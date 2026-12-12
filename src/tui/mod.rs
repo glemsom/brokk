@@ -25,6 +25,7 @@ pub mod settings;
 pub mod skill_picker;
 pub mod terminal;
 pub mod theme;
+pub mod transcript;
 pub mod trust_panel;
 
 use std::collections::{HashMap, VecDeque};
@@ -45,7 +46,7 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Para
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
@@ -58,7 +59,14 @@ use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::terminal::TerminalGuard;
+use crate::tui::transcript::{
+    Hitbox, HitboxAction, InteractionRegistry, TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL,
+    PRIORITY_TRANSCRIPT,
+};
 use crate::tui::trust_panel::{Face, TrustInfo};
+
+pub use crate::tui::transcript::{build_transcript_rows, tool_block_body, wrap_text};
+pub(crate) use crate::tui::transcript::{error_heading, plain_row, wrap_line_spans};
 
 /// Everything the TUI needs from the rest of the program.
 ///
@@ -259,25 +267,25 @@ struct TranscriptCacheKey {
     streaming: usize,
 }
 
-/// Cached rendered transcript rows, invalidated by tab/width/revision and
+/// Cached rendered transcript artifact, invalidated by tab/width/revision and
 /// throttled to [`REPARSE_INTERVAL`] while the revision changes rapidly.
 #[derive(Debug, Default)]
 struct TranscriptCache {
     key: Option<TranscriptCacheKey>,
-    rows: Vec<RenderedRow>,
+    artifact: TranscriptArtifact,
     parsed_at: Option<Instant>,
     parses: usize,
 }
 
 impl TranscriptCache {
-    fn rows(
+    fn artifact(
         &mut self,
         key: TranscriptCacheKey,
         now: Instant,
-        build: impl FnOnce() -> Vec<RenderedRow>,
-    ) -> &[RenderedRow] {
+        build: impl FnOnce() -> TranscriptArtifact,
+    ) -> &TranscriptArtifact {
         if self.key == Some(key) {
-            return &self.rows;
+            return &self.artifact;
         }
         // A tab/width change is a real layout change: rebuild immediately so a
         // resize or tab switch never shows the previous transcript. Only a
@@ -297,12 +305,12 @@ impl TranscriptCache {
                 .parsed_at
                 .is_some_and(|at| now.saturating_duration_since(at) < REPARSE_INTERVAL);
         if !throttled {
-            self.rows = build();
+            self.artifact = build();
             self.key = Some(key);
             self.parsed_at = Some(now);
             self.parses += 1;
         }
-        &self.rows
+        &self.artifact
     }
 }
 
@@ -377,6 +385,14 @@ pub struct App {
     pub trust: TrustInfo,
     /// Copy affordances placed by the trust rail on the last frame.
     pub trust_copy_hitboxes: Vec<trust_panel::CopyHitbox>,
+    /// Transcript hitboxes from the last frame, already mapped to screen space.
+    pub transcript_hitboxes: Vec<crate::tui::transcript::Hitbox>,
+    /// Frame-level interaction registry composed from transcript, tabs, and
+    /// trust affordances; the single place mouse events are resolved.
+    pub interaction: InteractionRegistry,
+    /// Transcript hitbox pressed on mouse-down, activated on release only if
+    /// no drag happened (drag always wins).
+    pending_hitbox: Option<Hitbox>,
     /// Which provenance value has keyboard copy focus (F6 cycles, Ctrl+Y
     /// copies).
     pub trust_copy_focus: Option<trust_panel::CopyField>,
@@ -465,6 +481,9 @@ impl App {
             pending_dispatches: Vec::new(),
             trust,
             trust_copy_hitboxes: Vec::new(),
+            transcript_hitboxes: Vec::new(),
+            interaction: InteractionRegistry::new(),
+            pending_hitbox: None,
             trust_copy_focus: None,
             face,
             selection: Selection::default(),
@@ -949,6 +968,12 @@ impl App {
     }
 
     /// Handles one mouse event.
+    ///
+    /// Resolution order is explicit: an open overlay owns the frame (handled at
+    /// the top), then the shared interaction registry resolves active controls
+    /// and transcript hitboxes by precedence. Drag-selection starts only on a
+    /// press, never on hover, and a drag always copies instead of activating a
+    /// transcript hitbox under the pointer.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> AppAction {
         if self.settings.is_some() {
             let action = self.settings.as_mut().map(|pane| pane.handle_mouse(mouse));
@@ -956,34 +981,31 @@ impl App {
         }
 
         let layout = self.layout;
+        let point = (mouse.column, mouse.row).into();
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(hit) = self
-                    .trust_copy_hitboxes
-                    .iter()
-                    .find(|hit| hit.rect.contains((mouse.column, mouse.row).into()))
-                    .cloned()
-                {
-                    self.trust_copy_focus = Some(hit.field);
-                    self.set_status(
-                        format!("✔ copied {}", hit.field.label()),
-                        Duration::from_millis(1500),
-                    );
-                    return AppAction::Copy(hit.value);
-                }
-                if let Some((_, index)) = self
-                    .tab_hitboxes
-                    .iter()
-                    .find(|(rect, _)| rect.contains((mouse.column, mouse.row).into()))
-                    .cloned()
-                {
-                    self.activate_tab(index);
-                    return AppAction::None;
-                }
-                if layout.main_inner.contains((mouse.column, mouse.row).into()) {
+                if let Some(hit) = self.interaction.hit(mouse.column, mouse.row).cloned() {
+                    if hit.priority <= PRIORITY_TRANSCRIPT {
+                        // A transcript hitbox is activated on release so a
+                        // drag that starts on it still selects text.
+                        self.pending_hitbox = None;
+                        if layout.main_inner.contains(point) {
+                            let pos = self.position_at(mouse.column, mouse.row);
+                            self.selection.start(pos);
+                            self.pending_hitbox = Some(hit);
+                        } else {
+                            self.selection.clear();
+                        }
+                    } else {
+                        self.pending_hitbox = None;
+                        return self.activate_hitbox(&hit);
+                    }
+                } else if layout.main_inner.contains(point) {
+                    self.pending_hitbox = None;
                     let pos = self.position_at(mouse.column, mouse.row);
                     self.selection.start(pos);
                 } else {
+                    self.pending_hitbox = None;
                     self.selection.clear();
                 }
             }
@@ -991,6 +1013,7 @@ impl App {
                 if self.selection.dragging && layout.main_inner.width > 0 {
                     let pos = self.position_at_clamped(mouse.column, mouse.row);
                     self.selection.drag_to(pos);
+                    self.pending_hitbox = None;
                 }
             }
             MouseEventKind::Up(MouseButton::Left) if self.selection.dragging => {
@@ -1002,12 +1025,74 @@ impl App {
                         format!("✔ copied {chars} chars to clipboard"),
                         Duration::from_millis(1500),
                     );
+                    self.pending_hitbox = None;
                     return AppAction::Copy(text);
                 }
+                // A press with no drag over a transcript hitbox activates it.
+                if let Some(hit) = self.pending_hitbox.take() {
+                    return self.activate_hitbox(&hit);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.pending_hitbox = None;
             }
             _ => {}
         }
         AppAction::None
+    }
+
+    /// Runs one resolved hitbox action.
+    fn activate_hitbox(&mut self, hit: &Hitbox) -> AppAction {
+        match &hit.action {
+            HitboxAction::Copy(value) => {
+                if let Some(copy) = self
+                    .trust_copy_hitboxes
+                    .iter()
+                    .find(|copy| copy.rect == hit.rect && copy.value == *value)
+                    .cloned()
+                {
+                    self.trust_copy_focus = Some(copy.field);
+                    self.set_status(
+                        format!("✔ copied {}", copy.field.label()),
+                        Duration::from_millis(1500),
+                    );
+                } else {
+                    let chars = value.chars().count();
+                    self.set_status(
+                        format!("✔ copied {chars} chars to clipboard"),
+                        Duration::from_millis(1500),
+                    );
+                }
+                AppAction::Copy(value.clone())
+            }
+            HitboxAction::ActivateTab(index) => {
+                self.activate_tab(*index);
+                AppAction::None
+            }
+            _ => AppAction::None,
+        }
+    }
+
+    /// Rebuilds the frame-level registry from the transcript artifact and the
+    /// active controls drawn this frame.
+    fn compose_interaction(&mut self, frame_area: Rect) {
+        self.interaction.begin_frame(frame_area);
+        self.interaction.clear();
+
+        let mut hitboxes = self.transcript_hitboxes.clone();
+        hitboxes.extend(self.tab_hitboxes.iter().map(|(rect, index)| Hitbox {
+            rect: *rect,
+            action: HitboxAction::ActivateTab(*index),
+            priority: PRIORITY_CONTROL,
+            z: 1,
+        }));
+        hitboxes.extend(self.trust_copy_hitboxes.iter().map(|copy| Hitbox {
+            rect: copy.rect,
+            action: HitboxAction::Copy(copy.value.clone()),
+            priority: PRIORITY_CONTROL,
+            z: 2,
+        }));
+        self.interaction.extend(hitboxes);
     }
 
     fn position_at(&self, column: u16, row: u16) -> Position {
@@ -1532,6 +1617,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         app.trust_copy_focus,
     );
     app.trust_copy_hitboxes = copies;
+    app.compose_interaction(frame.area());
     render_composer(frame, &areas, app);
     render_skill_picker(frame, &areas, app);
     let autocomplete_anchor = Rect::new(
@@ -1664,18 +1750,19 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         let tab = &app.tabs[tab_index];
         tab.blocks.len() == 1 && tab.blocks[0].kind == BlockKind::Welcome && tab.streaming.is_none()
     };
-    let rows: &[RenderedRow] = if welcome {
+    let artifact: &TranscriptArtifact = if welcome {
         // The empty state is a designed landing page, not a bare paragraph.
         let workspace = app.deps.workspace.display().to_string();
         let posture = app.trust.posture.clone();
-        app.transcript_cache.rows(key, now, || {
-            welcome_rows(width, inner.height as usize, &workspace, &posture)
+        app.transcript_cache.artifact(key, now, || {
+            transcript::welcome_rows(width, inner.height as usize, &workspace, &posture)
         })
     } else {
         let tab = &app.tabs[tab_index];
         app.transcript_cache
-            .rows(key, now, || build_transcript_rows(tab, width))
+            .artifact(key, now, || build_transcript_rows(tab, width))
     };
+    let rows: &[TranscriptRow] = &artifact.rows;
 
     let max_scroll = rows.len().saturating_sub(inner.height as usize);
     app.max_scroll = max_scroll;
@@ -1693,9 +1780,10 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     let lines: Vec<Line<'static>> = rows
         .iter()
         .enumerate()
-        .map(|(index, row)| styled_transcript_row(row, index, &app.selection))
+        .map(|(index, row)| transcript::styled_transcript_row(row, index, &app.selection))
         .collect();
-    app.rendered_rows = rows.iter().map(|row| row.text.clone()).collect();
+    app.rendered_rows = artifact.plain_rows();
+    app.transcript_hitboxes = artifact.screen_hitboxes(inner, app.scroll);
 
     frame.render_widget(
         Paragraph::new(lines)
@@ -1929,407 +2017,6 @@ fn render_queue_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
 }
 
-#[derive(Debug, Clone)]
-struct RenderedRow {
-    text: String,
-    spans: Vec<Span<'static>>,
-}
-
-fn blank_row() -> RenderedRow {
-    RenderedRow {
-        text: String::new(),
-        spans: Vec::new(),
-    }
-}
-
-fn plain_row(text: impl Into<String>, style: Style) -> RenderedRow {
-    let text = text.into();
-    RenderedRow {
-        spans: vec![Span::styled(text.clone(), style)],
-        text,
-    }
-}
-
-fn spans_row(spans: Vec<Span<'static>>) -> RenderedRow {
-    let text = spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect::<String>();
-    RenderedRow { text, spans }
-}
-
-/// Centers a span line inside `width`, preserving each span's style.
-fn centered_row(mut spans: Vec<Span<'static>>, width: usize) -> RenderedRow {
-    let used: usize = spans.iter().map(|span| span.content.width()).sum();
-    let pad = width.saturating_sub(used) / 2;
-    if pad > 0 {
-        spans.insert(0, Span::raw(" ".repeat(pad)));
-    }
-    spans_row(spans)
-}
-
-const WORDMARK: [&str; 5] = [
-    "  ██████  ██████   ██████  ██   ██ ██   ██  ",
-    "  ██   ██ ██   ██ ██    ██ ██  ██  ██  ██   ",
-    "  ██████  ██████  ██    ██ █████   █████    ",
-    "  ██   ██ ██   ██ ██    ██ ██  ██  ██  ██   ",
-    "  ██████  ██   ██  ██████  ██   ██ ██   ██  ",
-];
-
-/// The designed empty state: wordmark, welcome, hints, and the current
-/// workspace/posture. Lines are centered and padded to `width`.
-fn welcome_rows(width: usize, height: usize, workspace: &str, posture: &str) -> Vec<RenderedRow> {
-    let mut rows = Vec::new();
-    let wide = width >= 52 && height >= 18;
-    // A single quiet row gives the landing page breathing room without
-    // pushing the wordmark into the middle of a tall terminal.
-    let top_pad = usize::from(height >= 10);
-    for _ in 0..top_pad {
-        rows.push(blank_row());
-    }
-
-    if wide {
-        for line in WORDMARK {
-            rows.push(centered_row(
-                vec![Span::styled(line, theme::accent_bold())],
-                width,
-            ));
-        }
-    } else {
-        rows.push(centered_row(
-            vec![Span::styled("◈  B R O K K  ◈", theme::accent_bold())],
-            width,
-        ));
-    }
-    rows.push(centered_row(
-        vec![Span::styled(
-            "terminal-native coding assistant",
-            theme::muted(),
-        )],
-        width,
-    ));
-    rows.push(blank_row());
-    rows.push(centered_row(
-        vec![Span::styled("Ready when you are.", theme::text())],
-        width,
-    ));
-    rows.push(blank_row());
-    let hints = if width >= 60 {
-        Line::from(vec![
-            Span::styled("Enter", theme::accent()),
-            Span::styled(" send    ", theme::muted()),
-            Span::styled("@", theme::accent()),
-            Span::styled(" files    ", theme::muted()),
-            Span::styled("/", theme::accent()),
-            Span::styled(" skills    ", theme::muted()),
-            Span::styled("⇧Enter", theme::accent()),
-            Span::styled(" newline", theme::muted()),
-        ])
-    } else if width >= 36 {
-        Line::from(vec![
-            Span::styled("Enter", theme::accent()),
-            Span::styled(" send  ·  ", theme::muted()),
-            Span::styled("@", theme::accent()),
-            Span::styled(" files  ·  ", theme::muted()),
-            Span::styled("/", theme::accent()),
-            Span::styled(" skills", theme::muted()),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled("Enter", theme::accent()),
-            Span::styled(" send  ·  ", theme::muted()),
-            Span::styled("@", theme::accent()),
-            Span::styled(" files", theme::muted()),
-        ])
-    };
-    rows.push(centered_row(hints.spans, width));
-    rows.push(blank_row());
-    let posture_text = if posture.eq_ignore_ascii_case("bubblewrap") {
-        "bubblewrap · isolated"
-    } else {
-        "unsafe · no sandbox"
-    };
-    let posture_style = if posture.eq_ignore_ascii_case("bubblewrap") {
-        theme::healthy()
-    } else {
-        theme::warn()
-    };
-    if width >= 76 {
-        rows.push(centered_row(
-            vec![
-                Span::styled("workspace  ", theme::muted()),
-                Span::styled(workspace.to_string(), theme::faint()),
-                Span::styled("    sandbox  ", theme::muted()),
-                Span::styled(posture_text, posture_style),
-            ],
-            width,
-        ));
-    } else {
-        rows.push(centered_row(
-            vec![
-                Span::styled("workspace  ", theme::muted()),
-                Span::styled(workspace.to_string(), theme::faint()),
-            ],
-            width,
-        ));
-        rows.push(centered_row(
-            vec![
-                Span::styled("sandbox  ", theme::muted()),
-                Span::styled(posture_text, posture_style),
-            ],
-            width,
-        ));
-    }
-    rows
-}
-
-/// Classifies an error for the block header. Provider, network, and harness
-/// failures read differently but stay calm — never a raw stack dump.
-fn error_heading(message: &str) -> &'static str {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("network")
-        || lower.contains("connect")
-        || lower.contains("dns")
-        || lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("offline")
-    {
-        "⇅ network error"
-    } else if lower.contains("provider")
-        || lower.contains("api ")
-        || lower.contains("model")
-        || lower.contains("http")
-        || lower.contains("unauthorized")
-        || lower.contains("context window")
-    {
-        "◆ provider error"
-    } else if lower.contains("sandbox")
-        || lower.contains("bwrap")
-        || lower.contains("harness")
-        || lower.contains("socket")
-    {
-        "⚙ harness error"
-    } else {
-        "✖ error"
-    }
-}
-
-fn append_block_rows(rows: &mut Vec<RenderedRow>, kind: BlockKind, body: &str, width: usize) {
-    let (header, header_style, body_style, gutter_style) = match kind {
-        BlockKind::Welcome => (
-            "✦ brokk",
-            theme::accent_bold(),
-            theme::text(),
-            theme::border(),
-        ),
-        BlockKind::User => (
-            "▸ you",
-            theme::accent_bold(),
-            theme::text(),
-            theme::accent_dim(),
-        ),
-        BlockKind::Assistant => (
-            "◆ brokk",
-            theme::accent_bold(),
-            theme::text(),
-            theme::border(),
-        ),
-        BlockKind::Tool => (
-            "⌘ bash",
-            theme::accent_bold(),
-            theme::faint(),
-            theme::accent_dim(),
-        ),
-        BlockKind::Error => (
-            error_heading(body),
-            theme::error().add_modifier(Modifier::BOLD),
-            theme::text(),
-            theme::error(),
-        ),
-        BlockKind::Notice => (
-            "• notice",
-            theme::warn().add_modifier(Modifier::BOLD),
-            theme::warn(),
-            theme::warn(),
-        ),
-        BlockKind::Skill => (
-            "✦ skill",
-            theme::context().add_modifier(Modifier::BOLD),
-            theme::context(),
-            theme::context(),
-        ),
-    };
-    rows.push(plain_row(header, header_style));
-
-    if kind == BlockKind::Assistant {
-        for line in markdown::render_with_width(body, body_style, width as u16) {
-            for wrapped in wrap_line_spans(&line, width) {
-                let text = wrapped
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>();
-                rows.push(RenderedRow {
-                    text,
-                    spans: wrapped,
-                });
-            }
-        }
-    } else {
-        for line in body.split('\n') {
-            for wrapped in wrap_text(line, width.saturating_sub(2)) {
-                rows.push(spans_row(vec![
-                    Span::styled("│ ", gutter_style),
-                    Span::styled(wrapped, body_style),
-                ]));
-            }
-        }
-    }
-    rows.push(blank_row());
-}
-
-fn build_transcript_rows(tab: &AgentTab, width: usize) -> Vec<RenderedRow> {
-    let mut rows = Vec::new();
-    for block in &tab.blocks {
-        append_block_rows(&mut rows, block.kind, &block.body, width);
-    }
-    if let Some(streaming) = &tab.streaming {
-        append_block_rows(&mut rows, BlockKind::Assistant, streaming, width);
-    }
-    if rows.is_empty() {
-        rows.push(blank_row());
-    }
-    rows
-}
-
-/// Wraps a styled markdown line to `width` columns, preserving span styles.
-fn wrap_line_spans(line: &Line<'static>, width: usize) -> Vec<Vec<Span<'static>>> {
-    let width = width.max(1);
-    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut current: Vec<Span<'static>> = Vec::new();
-    let mut current_width = 0usize;
-
-    for span in &line.spans {
-        let mut buffer = String::new();
-        for ch in span.content.chars() {
-            let ch_width = ch.width().unwrap_or(0);
-            if current_width > 0 && current_width + ch_width > width {
-                if !buffer.is_empty() {
-                    current.push(Span::styled(std::mem::take(&mut buffer), span.style));
-                }
-                rows.push(std::mem::take(&mut current));
-                current_width = 0;
-            }
-            buffer.push(ch);
-            current_width += ch_width;
-        }
-        if !buffer.is_empty() {
-            current.push(Span::styled(buffer, span.style));
-        }
-    }
-
-    if !current.is_empty() || rows.is_empty() {
-        rows.push(current);
-    }
-    rows
-}
-
-fn styled_transcript_row(row: &RenderedRow, index: usize, selection: &Selection) -> Line<'static> {
-    if row.text.is_empty() || selection.is_empty() {
-        return Line::from(row.spans.clone());
-    }
-
-    let mut spans = Vec::new();
-    let mut col = 0usize;
-    for span in &row.spans {
-        let mut buffer = String::new();
-        let mut run_selected: Option<bool> = None;
-        for ch in span.content.chars() {
-            let ch_width = ch.width().unwrap_or(0);
-            let selected = selection.contains(index, col)
-                || (ch_width > 1 && selection.contains(index, col.saturating_add(1)));
-            if let Some(previous) = run_selected {
-                if previous != selected {
-                    let style = if previous {
-                        run_style(true, span.style)
-                    } else {
-                        span.style
-                    };
-                    spans.push(Span::styled(std::mem::take(&mut buffer), style));
-                }
-            }
-            run_selected = Some(selected);
-            buffer.push(ch);
-            col += ch_width;
-        }
-        if !buffer.is_empty() {
-            let style = if run_selected == Some(true) {
-                run_style(true, span.style)
-            } else {
-                span.style
-            };
-            spans.push(Span::styled(buffer, style));
-        }
-    }
-    Line::from(spans)
-}
-
-fn run_style(selected: bool, base: Style) -> Style {
-    if selected {
-        Style::default().fg(theme::BG).bg(theme::ACCENT)
-    } else {
-        base
-    }
-}
-
-/// Formats one tool block body from a start command and the finished outcome.
-fn tool_block_body(command: &str, outcome: &crate::bash::BashOutcome) -> String {
-    let (icon, status) = if outcome.interrupted {
-        ("✖", "interrupted".to_string())
-    } else if outcome.timed_out {
-        ("✖", "timed out".to_string())
-    } else {
-        match outcome.exit_code {
-            Some(0) => ("✓", "exit 0".to_string()),
-            Some(code) => ("✖", format!("exit {code}")),
-            None => match outcome.signal {
-                Some(signal) => ("✖", format!("signal {signal}")),
-                None => ("✖", "finished".to_string()),
-            },
-        }
-    };
-
-    let mut body = format!(
-        "$ {command}\n  {icon} {status} · {} bytes · {} lines",
-        outcome.bytes, outcome.lines
-    );
-
-    if outcome.inline {
-        if let Some((_, content)) = outcome.output.split_once("\n\n") {
-            let all: Vec<&str> = content.lines().collect();
-            let total = all.len();
-            for line in all.iter().take(12) {
-                body.push_str("\n  ");
-                body.push_str(line);
-            }
-            if total > 12 {
-                body.push_str(&format!("\n  … {} more lines", total - 12));
-            }
-        } else if outcome.output.starts_with("error:") {
-            body.push_str("\n  ");
-            body.push_str(&outcome.output);
-        }
-    } else if let Some(path) = &outcome.path {
-        body.push_str(&format!("\n  → {}", path.display()));
-    }
-
-    const MAX_CHARS: usize = 1800;
-    if body.chars().count() > MAX_CHARS {
-        body = body.chars().take(MAX_CHARS).collect();
-        body.push('…');
-    }
-    body
-}
-
 /// Parses `/<name> trailing text` into the name and trailing arguments.
 ///
 /// Returns `None` for anything that does not start with a non-empty skill name
@@ -2360,49 +2047,6 @@ fn skill_block_body(skill: &Skill) -> String {
         body.push_str("\nbody truncated to 32 KiB in context");
     }
     body
-}
-
-/// Wraps one logical line to `width` display columns, preserving words where
-/// possible and splitting overlong words.
-pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut current_width = 0usize;
-
-    for word in text.split(' ') {
-        let word_width = word.width();
-        if current_width > 0 && current_width + 1 + word_width > width {
-            out.push(std::mem::take(&mut current));
-            current_width = 0;
-        }
-        if current_width > 0 {
-            current.push(' ');
-            current_width += 1;
-        }
-        if word_width <= width {
-            current.push_str(word);
-            current_width += word_width;
-        } else {
-            for ch in word.chars() {
-                let ch_width = ch.width().unwrap_or(0);
-                if current_width > 0 && current_width + ch_width > width {
-                    out.push(std::mem::take(&mut current));
-                    current_width = 0;
-                }
-                current.push(ch);
-                current_width += ch_width;
-            }
-        }
-    }
-    if !current.is_empty() || out.is_empty() {
-        out.push(current);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -2988,6 +2632,102 @@ mod tests {
     }
 
     #[test]
+    fn drag_select_beats_transcript_hitbox_activation() {
+        let mut app = sample_app();
+        app.tabs.push(AgentTab::new("researcher", "subagent"));
+        let _ = draw(&mut app, 120, 40);
+        let inner = app.layout.main_inner;
+        let target_row = inner.y + 1;
+        app.interaction.push(Hitbox {
+            rect: Rect::new(inner.x, target_row, 20, 1),
+            action: HitboxAction::ActivateTab(1),
+            priority: PRIORITY_TRANSCRIPT,
+            z: 0,
+        });
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner.x,
+            row: target_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: inner.x + 8,
+            row: target_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: inner.x + 8,
+            row: target_row,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let AppAction::Copy(text) = action else {
+            panic!("a drag must copy, got {action:?}");
+        };
+        let expected: String = app.rendered_rows[1].chars().take(8).collect();
+        assert_eq!(text, expected);
+        assert_eq!(app.active_tab, 0, "the hitbox must not activate on a drag");
+    }
+
+    #[test]
+    fn hover_never_starts_a_selection() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 120, 40);
+        let inner = app.layout.main_inner;
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: inner.x + 3,
+            row: inner.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: inner.x + 3,
+            row: inner.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        assert_eq!(action, AppAction::None);
+        assert_eq!(app.selection, Selection::default());
+    }
+
+    #[test]
+    fn copying_every_visible_row_matches_the_rendered_plain_rows() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 120, 40);
+        let inner = app.layout.main_inner;
+        let last_row = inner.y + inner.height.saturating_sub(1);
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner.x,
+            row: inner.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: inner.right().saturating_sub(1),
+            row: last_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: inner.right().saturating_sub(1),
+            row: last_row,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let AppAction::Copy(text) = action else {
+            panic!("expected a copy action, got {action:?}");
+        };
+        assert_eq!(text, app.rendered_rows.join("\n"));
+    }
+
+    #[test]
     fn page_keys_scroll_the_transcript() {
         let mut app = sample_app();
         let _ = draw(&mut app, 100, 24);
@@ -3556,11 +3296,17 @@ mod tests {
             blocks: 1,
             streaming: 4,
         };
-        let _ = cache.rows(key, start, || vec![plain_row("a", theme::text())]);
+        let _ = cache.artifact(key, start, || {
+            TranscriptArtifact::from_rows(vec![plain_row("a", theme::text())])
+        });
         assert_eq!(cache.parses, 1);
 
         // Same state: no work at all.
-        let _ = cache.rows(key, start + Duration::from_millis(1), Vec::new);
+        let _ = cache.artifact(
+            key,
+            start + Duration::from_millis(1),
+            TranscriptArtifact::default,
+        );
         assert_eq!(cache.parses, 1);
 
         // Rapid deltas inside the window reuse the previous rows.
@@ -3569,17 +3315,25 @@ mod tests {
             streaming: 5,
             ..key
         };
-        let _ = cache.rows(next, start + Duration::from_millis(10), Vec::new);
+        let _ = cache.artifact(
+            next,
+            start + Duration::from_millis(10),
+            TranscriptArtifact::default,
+        );
         assert_eq!(cache.parses, 1, "rapid deltas must not reparse");
-        let _ = cache.rows(next, start + Duration::from_millis(20), Vec::new);
+        let _ = cache.artifact(
+            next,
+            start + Duration::from_millis(20),
+            TranscriptArtifact::default,
+        );
         assert_eq!(cache.parses, 1);
 
         // Once the window has elapsed, the freshest text is parsed.
-        let _ = cache.rows(next, start + Duration::from_millis(50), || {
-            vec![plain_row("b", theme::text())]
+        let _ = cache.artifact(next, start + Duration::from_millis(50), || {
+            TranscriptArtifact::from_rows(vec![plain_row("b", theme::text())])
         });
         assert_eq!(cache.parses, 2);
-        assert_eq!(cache.rows.len(), 1);
+        assert_eq!(cache.artifact.rows.len(), 1);
     }
 
     #[test]

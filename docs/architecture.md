@@ -42,6 +42,7 @@ architecture as implemented; product behavior lives in
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
+| `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/assets.rs` | embedded `assets/face.png` |
 | `src/logging.rs` | non-ANSI file logging |
 | `src/error.rs` | shared error type |
@@ -389,6 +390,25 @@ The TUI owns:
   rendering, and input. Known debt: transcript rendering, layout, and input
   mapping still live in `tui/mod.rs`; splitting them further is intentionally
   deferred.
+
+### Transcript artifact and interaction registry
+
+`tui/transcript.rs` renders one tab into a `TranscriptArtifact`: ordered
+`TranscriptRow`s (`text` is the exact plain copy text, `spans` the styled
+rendering, `links` future rich metadata) plus transcript-relative `Hitbox`es.
+The same module owns welcome/landing rows, text wrapping, markdown row
+assembly, and tool-card body formatting, so there is one source of truth for
+what the transcript says and where it is.
+
+`InteractionRegistry` composes those hitboxes with the frame's tab strips and
+trust-rail copy affordances into screen space, rebuilt every frame. Mouse
+resolution is centralized in `App::handle_mouse`: an open overlay wins, then
+active controls, then transcript hitboxes. A press on the transcript starts a
+drag-selection and defers hitbox activation to release, so drag-select always
+wins; hover never starts a selection. `InteractionRegistry::begin_frame` drops
+hitboxes when the frame size changes, so a resize cannot leave stale controls
+clickable. Copy text is only ever the artifact's plain rows (no escapes or
+decoration).
 
 ### ctl and subagents
 
