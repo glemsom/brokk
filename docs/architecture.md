@@ -43,8 +43,10 @@ architecture as implemented; product behavior lives in
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
+| `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
+| `src/tui/markdown.rs` | brand markdown styling, code/diff cards, and width-aware tables |
 | `src/assets.rs` | embedded `assets/face.png` |
 | `src/attachment.rs` | image attachment validation/normalization/storage and Kitty clipboard packets |
 | `src/logging.rs` | non-ANSI file logging |
@@ -449,11 +451,17 @@ The TUI owns:
   navigation, copy, scrolling, settings, and quit. It owns every key while open
   (filter text never reaches the composer, picker, or transcript), closes on
   Esc, and dispatches the same actions as the direct shortcuts.
-- terminal ownership: alt screen, OSC 10/11 set/restore with panic hook,
-  mouse capture, kitty keyboard enhancements where supported. Every non-cell
-  escape (default colors, graphics cleanup, synchronized output, title,
-  progress, notifications, pointer/focus) goes through `tui/effects.rs`; the
-  clean-exit guard and panic hook both call the same idempotent cleanup.
+- terminal ownership: alt screen, brand colors with panic hook, mouse capture,
+  kitty keyboard enhancements where supported. At startup Brokk queries and
+  saves the default fg/bg (OSC 10/11), all 16 ANSI palette entries (OSC 4),
+  cursor color (OSC 12), and selection fg/bg (OSC 17/19), then sets the fixed
+  brand values; child processes and syntax highlighting inherit the palette.
+  Every original is restored on clean exit and from the panic hook. Every
+  non-cell escape (default colors, palette, cursor, selection, graphics
+  cleanup, synchronized output, title, progress, notifications, pointer/focus)
+  goes through `tui/effects.rs`; the clean-exit guard and panic hook both call
+  the same idempotent cleanup. `manage_colors = false` skips the query and
+  every ownership sequence.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill; follow-up text messages still work.
 - `tui/controller.rs` owns settings application/persistence, subagent bridge
@@ -501,9 +509,110 @@ are logged through `tracing` without the raw replies, so no secrets leak.
 
 The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 `EndSynchronizedOutput` when the profile supports it. The clean-exit guard and
-panic hook both run the same idempotent cleanup: default fg/bg restore, palette
-/ cursor / selection restore, and `CleanupGraphics` (a no-op until graphics
-placements exist). Running cleanup twice is safe.
+panic hook both run the same idempotent cleanup: default fg/bg restore, ANSI
+palette / cursor / selection restore to the exact captured originals (or a
+terminal reset sequence when the query did not answer), and `CleanupGraphics`
+(a no-op until graphics placements exist). Running cleanup twice is safe.
+
+Terminal chrome is a small state machine in `tui/effects.rs` rather than render
+code. `App::chrome_state()` derives one of `Idle`, `Thinking`, `BashRunning`,
+`Interrupted`, `Error`, or `Done` from the active tab (busy + running tool calls,
+the sticky failed/done marker, and an interrupt flag set by Esc), and
+`TerminalChrome::apply` turns that snapshot into effects:
+
+- title: `brokk · <tab>` when idle, `brokk · <tab> · thinking|running|done|error|
+  interrupted` otherwise, emitted only when the state or active tab changes, so
+  streamed tokens never flicker the title;
+- progress (`OSC 9;4`): indeterminate while thinking or a bash call runs, error
+  on failure, cleared on completion, interruption, error dismissal, and quit;
+  updates are de-duplicated and rate-limited (`CHROME_PROGRESS_INTERVAL`);
+- notifications: only for completion/failure, only when focus reporting has
+  explicitly reported the terminal unfocused, only when
+  `terminal.notifications` is enabled, and no more than once per
+  `CHROME_NOTIFICATION_INTERVAL`, so duplicates from a failed turn's trailing
+  `Done` event are suppressed;
+- focus reporting: enabled after the probe when the profile supports it,
+  `FocusGained`/`FocusLost` update the state, and both clean exit and the panic
+  hook switch it back off (along with clearing any active progress).
+
+Unsupported terminals degrade silently: `Effects` gates progress and focus
+effects on `Capabilities`, while title/notification sequences are best-effort
+informational escapes that text-only terminals ignore.
+
+Brand ownership covers more than the default fg/bg. `src/tui/theme.rs` defines
+`ANSI_PALETTE` (16 fixed RGB entries: near-black, red, green, amber, blue,
+violet, cyan, text, then brighter variants), `CURSOR` (= accent), and
+`SELECTION_FG`/`SELECTION_BG` (= background on accent). Startup captures the
+originals with a short-timeout query and applies these values through
+`SetPaletteColor`, `SetCursorColor`, and `SetSelectionColors`. Because ANSI
+0–15 are terminal-owned, child-process output and syntax highlighting read as
+part of the same interface. `manage_colors = false` suppresses the query and
+all of these sequences.
+
+### Graphics layer and chrome spike
+
+`tui/graphics.rs` owns pixel identities, placements, z-order, and the bounded
+PNG cache. It never renders text: all text, selection, and copy behavior stays
+in ordinary ratatui cells. The ticket-32 spike composites one rounded, softly
+shadowed card behind the trust rail; the data model is a list of surfaces so
+the broader chrome work can add more.
+
+```rust
+pub struct ImageId(pub u32);
+pub struct GraphicKey(pub String);
+pub struct Placement {
+    pub key: GraphicKey,
+    pub id: ImageId,
+    pub z: i32,                 // negative draws behind text
+    pub mode: PlacementMode,    // Absolute { x,y,w,h } | Placeholder { x,y }
+    pub bytes_hash: u64,
+}
+pub struct GraphicsLayer { /* next_id, placements, bounded cache, commands */ }
+impl GraphicsLayer {
+    pub fn place(&mut self, key, z, mode, bytes: &[u8]) -> &Placement;
+    pub fn remove(&mut self, key: &GraphicKey);
+    pub fn clear(&mut self);
+    pub fn retain_visible(&mut self, rows: std::ops::Range<usize>);
+    pub fn retain_keys(&mut self, keys: &BTreeSet<GraphicKey>);
+    pub fn placements(&self) -> impl Iterator<Item = &Placement>;
+    pub fn take_effects(&mut self) -> Vec<Effect>;
+}
+pub struct ChromeSurface { /* key, rect, z, radius, inset, fill, border, shadow */ }
+pub struct ChromeSpec { pub surfaces: Vec<ChromeSurface> }
+pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Focus) -> ChromeSpec;
+pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8>;
+```
+
+Identifier and cache rules:
+
+- `place` reuses the existing `ImageId` when the content hash is unchanged, so
+  an idle frame emits no transmission and no new placement. Changed bytes
+  allocate a new id: the old image is deleted, the new PNG is retransmitted, and
+  a fresh placement is emitted.
+- Transmissions are `a=t,f=100` PNG chunks of at most 4096 base64 characters,
+  each with `q=2` so the terminal never sends replies. Re-placement uses
+  `a=p,i=<id>,p=1,z=<z>,q=2,C=1` after saving/moving/restoring the cursor, so
+  the frame's own cursor state is untouched. Deletes use `a=d` and are quiet.
+- The cache is bounded (`DEFAULT_BUDGET_BYTES`, 8 MiB) and evicts the
+  least-recently-used asset. Culling an off-screen placement deletes only the
+  placement (`d=p`) so the image data stays cached for scrollback.
+- `ChromeController` debounces regeneration: a changed layout/theme immediately
+  removes the old card (never stretched or stale), then regenerates after
+  `DEBOUNCE_FRAMES` stable frames. Cell-size changes invalidate the cache.
+
+Integration rules:
+
+- `App` holds the controller plus the probed `Capabilities`. `render` re-plans
+  chrome after layout; the event loop drains `take_effects()` and emits each as
+  `Effect::Graphics` *after* `terminal.draw` and before ending synchronized
+  output. Render code never writes escapes.
+- With graphics off, unusable, or inside a multiplexer (`is_graphics_usable()`
+  false) the controller holds no placements and emits nothing; the trust rail
+  renders exactly as before.
+- The card is main-tab only and hidden while settings, the palette, or the skill
+  picker is open. Hiding removes placements immediately. Clean exit and panic
+  are covered by the existing effects `CleanupGraphics` path, so no stale
+  placements survive.
 
 ### Transcript artifact and interaction registry
 
@@ -523,6 +632,30 @@ wins; hover never starts a selection. `InteractionRegistry::begin_frame` drops
 hitboxes when the frame size changes, so a resize cannot leave stale controls
 clickable. Copy text is only ever the artifact's plain rows (no escapes or
 decoration).
+
+### Markdown components: code cards, diffs, tables
+
+`tui/markdown.rs` exposes `render_code_aware`, the transcript's markdown entry
+point. It splits fenced code blocks out of the markdown stream and renders each
+as a card while the surrounding text keeps the normal `tui-markdown` pipeline.
+
+- A code card has a header row with language, optional filename (from an info
+  string such as `rust title=src/main.rs` or `rust filename=...`), line count,
+  and a `[copy]` affordance. Its hitbox is `HitboxAction::Copy(exact source)`
+  and is registered in the transcript artifact, so activation flows through the
+  same interaction registry as tabs and trust-rail copy. The copied text never
+  includes the fence, header, gutters, or escape sequences.
+- `diff`/`patch` cards color added (`+`) lines green and removed (`-`) lines
+  red on the brand palette, with hunk and file headers muted/accented. Copying
+  a diff yields the original patch text byte-for-byte.
+- Code rows stay one source line each and are not treated as rich links, so a
+  URL inside code is plain text. Code text remains ordinary cell spans and
+  participates in drag-selection.
+- Tables use `tui-markdown` width-aware cell wrapping and column alignment, and
+  now draw one quiet divider between body rows instead of a flat grid.
+- An unclosed fence (normal while streaming) still renders as a live card. The
+  existing transcript cache and `REPARSE_INTERVAL` throttle still bound how
+  often the whole transcript is re-parsed during deltas.
 
 ### ctl and subagents
 

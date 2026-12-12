@@ -20,6 +20,7 @@ pub mod autocomplete;
 pub mod composer;
 pub mod controller;
 pub mod effects;
+pub mod graphics;
 pub mod markdown;
 pub mod palette;
 pub mod selection;
@@ -60,6 +61,7 @@ use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
+use crate::tui::effects::{ChromeSnapshot, ChromeState, TerminalChrome};
 use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::settings::SettingsPane;
@@ -459,8 +461,17 @@ pub struct App {
     pub settings: Option<SettingsPane>,
     /// Frame counter for the busy spinner.
     pub spinner: usize,
+    /// Probed terminal capabilities; pixel chrome stays off until this says
+    /// graphics are usable.
+    capabilities: effects::Capabilities,
+    /// Pixel chrome state (debounce + graphics layer).
+    chrome: graphics::ChromeController,
     /// First reported usage instant, for the measured tok/s window.
     usage_started: Option<Instant>,
+    /// Terminal chrome state machine (title, progress, notifications).
+    pub terminal_chrome: TerminalChrome,
+    /// Set when Esc interrupted the active turn; cleared by the next turn.
+    chrome_interrupted: bool,
     /// Set by Ctrl+C.
     pub quit: bool,
 }
@@ -468,7 +479,7 @@ pub struct App {
 impl App {
     /// Builds the shell from [`TuiDeps`].
     pub fn new(deps: TuiDeps, face: Option<Face>) -> Self {
-        let (model, context_window, turn_cap) = {
+        let (model, context_window, turn_cap, notifications) = {
             let config = deps
                 .config
                 .read()
@@ -477,6 +488,7 @@ impl App {
                 config.provider.model.clone(),
                 config.provider.context_window,
                 config.session_turn_cap,
+                config.terminal.notifications,
             )
         };
         let mut trust = TrustInfo {
@@ -537,8 +549,57 @@ impl App {
             status: None,
             settings: None,
             spinner: 0,
+            capabilities: effects::Capabilities::text_only(),
+            chrome: graphics::ChromeController::default(),
             usage_started: None,
+            terminal_chrome: TerminalChrome::new(notifications),
+            chrome_interrupted: false,
             quit: false,
+        }
+    }
+
+    /// Stores the probed capability profile for pixel chrome.
+    pub fn set_capabilities(&mut self, capabilities: effects::Capabilities) {
+        self.capabilities = capabilities;
+    }
+
+    /// The pixel-chrome controller (diagnostics/tests).
+    pub fn chrome(&self) -> &graphics::ChromeController {
+        &self.chrome
+    }
+
+    /// Whether pixel chrome may be drawn for the current UI state.
+    ///
+    /// The ticket-32 card is intentionally main-tab only and disappears while
+    /// any modal overlay owns the frame.
+    fn chrome_visible(&self) -> bool {
+        self.active_tab == 0 && self.settings.is_none() && !self.palette.open && !self.picker.open
+    }
+
+    /// Re-plans pixel chrome after the layout is known. Pure state update; the
+    /// event loop drains the resulting effects after `terminal.draw`.
+    fn update_chrome(&mut self) {
+        let spec = if self.chrome_visible() {
+            Some(graphics::plan_chrome(
+                &self.layout,
+                graphics::ChromePalette::brand(),
+                graphics::Focus::Trust,
+            ))
+        } else {
+            None
+        };
+        let cell = self
+            .capabilities
+            .cell_size
+            .unwrap_or(graphics::DEFAULT_CELL_SIZE);
+        self.chrome.set_cell_size(cell);
+        self.chrome.update(spec, &self.capabilities);
+    }
+
+    /// Emits queued graphics effects through the effects seam.
+    pub fn flush_graphics(&mut self, effects: &mut effects::Effects) {
+        for effect in self.chrome.take_effects() {
+            effects.emit(effect);
         }
     }
 
@@ -580,6 +641,74 @@ impl App {
                 self.status = None;
             }
         }
+    }
+
+    /// Derives the terminal chrome state from the active tab.
+    ///
+    /// Busy wins over the tab's sticky done/failed marker so a new turn always
+    /// shows progress; an interrupt flag wins over busy so Esc clears progress
+    /// immediately while the runtime winds down.
+    pub fn chrome_state(&self) -> ChromeState {
+        if self.chrome_interrupted {
+            return ChromeState::Interrupted;
+        }
+        let tab = self.active();
+        if tab.is_busy() {
+            if tab.tool_blocks.is_empty() {
+                ChromeState::Thinking
+            } else {
+                ChromeState::BashRunning
+            }
+        } else if tab.status == TabStatus::Failed {
+            ChromeState::Error
+        } else if tab.status == TabStatus::Done {
+            ChromeState::Done
+        } else {
+            ChromeState::Idle
+        }
+    }
+
+    /// Snapshots the inputs the chrome state machine needs.
+    pub fn chrome_snapshot(&self) -> ChromeSnapshot {
+        let notifications_enabled = self
+            .deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminal
+            .notifications;
+        ChromeSnapshot {
+            tab: self.active().name.clone(),
+            state: self.chrome_state(),
+            notifications_enabled,
+        }
+    }
+
+    /// Applies derived chrome state, emitting only changed effects.
+    pub fn sync_chrome(&mut self, effects: &mut effects::Effects, now: Instant) {
+        let snapshot = self.chrome_snapshot();
+        self.terminal_chrome.apply(&snapshot, effects, now);
+    }
+
+    /// Flushes rate-limited chrome updates (called from the event-loop tick).
+    pub fn tick_chrome(&mut self, effects: &mut effects::Effects, now: Instant) {
+        self.terminal_chrome.tick(effects, now);
+    }
+
+    /// Enables focus reporting and publishes the initial title/progress.
+    pub fn start_chrome(&mut self, effects: &mut effects::Effects, now: Instant) {
+        self.terminal_chrome.enable_focus_reporting(effects);
+        self.sync_chrome(effects, now);
+    }
+
+    /// Records a terminal focus gained/lost event.
+    pub fn note_focus(&mut self, focused: bool) {
+        self.terminal_chrome.note_focus(focused);
+    }
+
+    /// Whether the terminal has explicitly reported focus.
+    pub fn chrome_focus(&self) -> Option<bool> {
+        self.terminal_chrome.focus()
     }
 
     fn set_status(&mut self, text: impl Into<String>, duration: Duration) {
@@ -896,6 +1025,7 @@ impl App {
             KeyCode::Esc => {
                 if let Some(cancel) = self.tabs[self.active_tab].cancel.clone() {
                     cancel.cancel();
+                    self.chrome_interrupted = true;
                     self.set_status("interrupting…", Duration::from_secs(2));
                 }
                 return AppAction::None;
@@ -1520,6 +1650,7 @@ impl App {
 
         self.tabs[index].cancel = Some(handle.cancel.clone());
         self.tabs[index].status = TabStatus::Running;
+        self.chrome_interrupted = false;
         self.trust.turns_used = runtime.turns_used();
         if index == self.active_tab {
             self.set_status("thinking…", Duration::from_secs(2));
@@ -1644,6 +1775,9 @@ impl App {
                 scroll = is_active;
             }
             AgentEvent::Notice(message) => {
+                if message == "interrupted" {
+                    self.chrome_interrupted = true;
+                }
                 self.tabs[index].blocks.push(TranscriptBlock {
                     kind: BlockKind::Notice,
                     body: message.clone(),
@@ -1718,7 +1852,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
     // Probe once after entering the alternate screen. Results are advisory:
     // slow/malformed/missing replies leave the terminal text-only.
     let capabilities = effects::probe();
-    guard.set_capabilities(capabilities);
+    guard.set_capabilities(capabilities.clone());
 
     // Query graphics only after entering the alternate screen; a failure or a
     // halfblock-only terminal simply yields the styled text placeholder.
@@ -1727,6 +1861,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         .and_then(|picker| Face::load(&picker));
 
     let mut app = App::new(deps, face);
+    app.set_capabilities(capabilities);
     let mut subagent_events = app.deps.subagent_events.take();
     let mut skill_invocations = app.deps.skill_invocations.take();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
@@ -1775,6 +1910,8 @@ async fn event_loop(
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    app.start_chrome(effects, Instant::now());
+
     loop {
         // Wrap every draw in synchronized output when the terminal supports
         // it, so streaming updates never tear.
@@ -1782,6 +1919,9 @@ async fn event_loop(
         let draw_result = terminal.draw(|frame| {
             render(frame, app);
         });
+        if draw_result.is_ok() {
+            app.flush_graphics(effects);
+        }
         effects.end_frame();
         draw_result?;
         if app.quit {
@@ -1818,7 +1958,8 @@ async fn event_loop(
                     }
                     Some(Ok(Event::Paste(text))) => app.handle_paste(&text),
                     Some(Ok(Event::Resize(_, _))) => {}
-                    Some(Ok(_)) => {}
+                    Some(Ok(Event::FocusGained)) => app.note_focus(true),
+                    Some(Ok(Event::FocusLost)) => app.note_focus(false),
                     Some(Err(error)) => return Err(error.into()),
                     None => break,
                 }
@@ -1844,6 +1985,9 @@ async fn event_loop(
             _ = tick.tick() => {}
         }
         app.tick();
+        let now = Instant::now();
+        app.sync_chrome(effects, now);
+        app.tick_chrome(effects, now);
     }
     Ok(())
 }
@@ -1979,6 +2123,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         }
     }
     app.layout = areas;
+    app.update_chrome();
 }
 
 fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
@@ -2766,6 +2911,117 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    fn graphical_app() -> App {
+        let mut app = sample_app();
+        app.set_capabilities(effects::Capabilities {
+            kitty_graphics: true,
+            cell_size: Some(effects::CellSize {
+                width: 8,
+                height: 16,
+            }),
+            ..effects::Capabilities::default()
+        });
+        app
+    }
+
+    fn flush_graphics(app: &mut App) -> Vec<effects::Effect> {
+        let caps = app.capabilities.clone();
+        let mut emitter =
+            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, false);
+        app.flush_graphics(&mut emitter);
+        emitter.recording_effects().unwrap().to_vec()
+    }
+
+    #[test]
+    fn pixel_chrome_appears_on_kitty_after_the_debounce_and_clears_on_overlay() {
+        let mut app = graphical_app();
+        // The first frame changes the target and waits for the size to settle.
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        assert!(flush_graphics(&mut app).is_empty());
+
+        // The second stable frame generates the card behind the trust rail.
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 1);
+        let effects = flush_graphics(&mut app);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("a=t,f=100")
+            )),
+            "PNG is transmitted: {effects:?}"
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence)
+                    if sequence.contains("a=p") && sequence.contains("z=-1")
+            )),
+            "placement is behind text: {effects:?}"
+        );
+        let placement = app.chrome().layer().ordered_placements()[0];
+        assert_eq!(
+            placement.mode,
+            graphics::PlacementMode::Absolute {
+                x: app.layout.trust.x,
+                y: app.layout.trust.y,
+                w: app.layout.trust.width,
+                h: app.layout.trust.height,
+            }
+        );
+
+        // Opening an overlay removes the card immediately, with no stale
+        // placement left behind.
+        app.palette.open = true;
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        let effects = flush_graphics(&mut app);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("a=d")
+            )),
+            "the card is deleted: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn switching_tabs_removes_the_pixel_card() {
+        let mut app = graphical_app();
+        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 1);
+
+        app.tabs.push(AgentTab::new("sub", "subagent"));
+        app.active_tab = 1;
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        let effects = flush_graphics(&mut app);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("a=d")
+            )),
+            "the card is deleted on tab switch: {effects:?}"
+        );
+
+        // Returning to the main tab re-arms the debounce and brings it back.
+        app.active_tab = 0;
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 1);
+    }
+
+    #[test]
+    fn text_only_terminals_never_plan_pixel_chrome() {
+        let mut app = sample_app();
+        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        assert!(flush_graphics(&mut app).is_empty());
     }
 
     #[test]
@@ -3597,6 +3853,111 @@ mod tests {
     }
 
     #[test]
+    fn chrome_state_derives_from_the_active_tab() {
+        let mut app = sample_app();
+        assert_eq!(app.chrome_state(), ChromeState::Idle);
+
+        app.tabs[0].cancel = Some(CancellationToken::new());
+        assert_eq!(app.chrome_state(), ChromeState::Thinking);
+
+        let block_index = app.tabs[0].blocks.len();
+        app.tabs[0]
+            .tool_blocks
+            .insert("call-1".to_string(), block_index);
+        assert_eq!(app.chrome_state(), ChromeState::BashRunning);
+
+        app.tabs[0].tool_blocks.clear();
+        app.tabs[0].cancel = None;
+        app.tabs[0].status = TabStatus::Failed;
+        assert_eq!(app.chrome_state(), ChromeState::Error);
+
+        // `Done` after a failure keeps the failure state, so a failed turn
+        // cannot look like a successful completion.
+        app.apply_agent_event(0, AgentEvent::Done);
+        assert_eq!(app.chrome_state(), ChromeState::Error);
+
+        app.tabs[0].status = TabStatus::Done;
+        assert_eq!(app.chrome_state(), ChromeState::Done);
+    }
+
+    #[test]
+    fn chrome_state_tracks_interruption_and_reset() {
+        let mut app = sample_app();
+        let cancel = CancellationToken::new();
+        app.tabs[0].cancel = Some(cancel);
+        app.tabs[0].status = TabStatus::Running;
+
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.chrome_state(), ChromeState::Interrupted);
+
+        // The interruption notice and Done keep the interrupted state visible
+        // until the next turn starts.
+        app.tabs[0].cancel = None;
+        app.apply_agent_event(0, AgentEvent::Notice("interrupted".to_string()));
+        app.apply_agent_event(0, AgentEvent::Done);
+        assert_eq!(app.chrome_state(), ChromeState::Interrupted);
+
+        app.chrome_interrupted = false;
+        assert_eq!(app.chrome_state(), ChromeState::Done);
+    }
+
+    #[test]
+    fn chrome_snapshot_uses_the_active_tab_and_config_notifications() {
+        let mut app = sample_app();
+        app.tabs.push(AgentTab::new("deploy", "release agent"));
+        app.active_tab = 1;
+        assert!(app.chrome_snapshot().notifications_enabled);
+
+        {
+            let mut config = app
+                .deps
+                .config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            config.terminal.notifications = false;
+        }
+
+        let snapshot = app.chrome_snapshot();
+        assert_eq!(snapshot.tab, "deploy");
+        assert!(!snapshot.notifications_enabled);
+    }
+
+    #[test]
+    fn chrome_sync_emits_only_on_state_changes_and_respects_focus() {
+        let mut emitter = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            effects::Capabilities {
+                progress_osc: true,
+                focus_reporting: true,
+                ..effects::Capabilities::default()
+            },
+            true,
+        );
+        let mut app = sample_app();
+        let t0 = Instant::now();
+        app.start_chrome(&mut emitter, t0);
+        let after_start = emitter.recording_effects().unwrap().len();
+
+        // Same idle state on a later frame emits nothing.
+        app.sync_chrome(&mut emitter, t0 + Duration::from_secs(1));
+        assert_eq!(emitter.recording_effects().unwrap().len(), after_start);
+
+        // Unfocused completion notifies exactly once.
+        app.note_focus(false);
+        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.sync_chrome(&mut emitter, t0 + Duration::from_secs(2));
+        app.tabs[0].cancel = None;
+        app.tabs[0].status = TabStatus::Done;
+        app.sync_chrome(&mut emitter, t0 + Duration::from_secs(3));
+
+        let events = emitter.recording_effects().unwrap();
+        assert!(events.contains(&effects::Effect::Notify {
+            title: "brokk · main".to_string(),
+            body: "turn complete".to_string(),
+        }));
+    }
+
+    #[test]
     fn submitting_while_busy_queues_and_clears_the_composer() {
         let mut app = sample_app();
         app.tabs[0].cancel = Some(CancellationToken::new());
@@ -3915,6 +4276,94 @@ mod tests {
         let mut app = conversation_app();
         let text = draw(&mut app, 120, 40);
         insta::assert_snapshot!("surface_conversation_120x40", text);
+    }
+
+    fn component_app(body: &str) -> App {
+        let mut app = sample_app();
+        app.tabs[0].blocks.clear();
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Assistant,
+            body: body.to_string(),
+        });
+        app
+    }
+
+    fn code_card_body() -> &'static str {
+        "Here is the entry point:\n\n```rust title=src/main.rs\nfn main() {\n    let greeting = \"hello\";\n    println!(\"{greeting}\");\n}\n```\n"
+    }
+
+    fn diff_card_body() -> &'static str {
+        "Change summary:\n\n```diff\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    old_call();\n+    new_call();\n }\n```\n"
+    }
+
+    fn table_body() -> &'static str {
+        "| Component | State | Notes |\n| :--- | :---: | ---: |\n| code cards | ready | long cells wrap inside the available width |\n| diffs | ready | added and removed rows keep a quiet gutter |\n| tables | ready | alignment and row separation stay readable |\n"
+    }
+
+    #[test]
+    fn code_card_snapshots_at_narrow_and_wide_widths() {
+        let mut narrow = component_app(code_card_body());
+        insta::assert_snapshot!("code_card_60x24", draw(&mut narrow, 60, 24));
+        let mut wide = component_app(code_card_body());
+        insta::assert_snapshot!("code_card_120x30", draw(&mut wide, 120, 30));
+    }
+
+    #[test]
+    fn diff_card_snapshots_at_narrow_and_wide_widths() {
+        let mut narrow = component_app(diff_card_body());
+        insta::assert_snapshot!("diff_card_60x24", draw(&mut narrow, 60, 24));
+        let mut wide = component_app(diff_card_body());
+        insta::assert_snapshot!("diff_card_120x30", draw(&mut wide, 120, 30));
+    }
+
+    #[test]
+    fn table_snapshots_at_narrow_and_wide_widths() {
+        let mut narrow = component_app(table_body());
+        insta::assert_snapshot!("table_60x24", draw(&mut narrow, 60, 24));
+        let mut wide = component_app(table_body());
+        insta::assert_snapshot!("table_120x30", draw(&mut wide, 120, 30));
+    }
+
+    #[test]
+    fn code_card_copy_hitbox_copies_exact_code_through_the_registry() {
+        let code = "fn main() {\n    let greeting = \"hello\";\n    println!(\"{greeting}\");\n}";
+        let mut app = component_app(&format!("```rust title=src/main.rs\n{code}\n```\n"));
+        let _ = draw(&mut app, 100, 30);
+
+        let hit = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| matches!(hitbox.action, HitboxAction::Copy(_)))
+            .cloned()
+            .expect("code card copy hitbox");
+        assert_eq!(hit.action, HitboxAction::Copy(code.to_string()));
+        assert_eq!(
+            app.interaction
+                .hit(hit.rect.x, hit.rect.y)
+                .map(|hit| &hit.action),
+            Some(&HitboxAction::Copy(code.to_string()))
+        );
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(action, AppAction::Copy(code.to_string()));
+
+        let rendered = app.rendered_rows.join("\n");
+        assert!(!rendered.contains('\u{1b}'), "escape sequence in rows");
+        assert!(
+            !rendered.contains("```"),
+            "fence leaked into visible transcript"
+        );
     }
 
     #[test]

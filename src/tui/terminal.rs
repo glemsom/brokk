@@ -26,7 +26,7 @@ use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::style::Color;
 
-use super::effects::{self, Capabilities, Effect, Effects, TerminalSink};
+use super::effects::{self, Capabilities, Effect, Effects, ProgressState, TerminalSink};
 use super::theme;
 
 /// Which of the terminal's default colors a sequence refers to.
@@ -94,13 +94,44 @@ pub struct SavedColors {
     pub foreground: Option<Rgb>,
     /// Original default background, if the terminal reported it.
     pub background: Option<Rgb>,
+    /// Original ANSI palette entries 0–15, if the terminal reported them.
+    pub palette: [Option<Rgb>; 16],
+    /// Original cursor color, if the terminal reported it.
+    pub cursor: Option<Rgb>,
+    /// Original selection foreground, if the terminal reported it.
+    pub selection_fg: Option<Rgb>,
+    /// Original selection background, if the terminal reported it.
+    pub selection_bg: Option<Rgb>,
     /// Whether color management was enabled at all.
     pub managed: bool,
+}
+
+impl SavedColors {
+    /// A managed capture with no reported values; every restore then falls back
+    /// to the terminal's own reset sequence.
+    pub fn managed_empty() -> Self {
+        Self {
+            managed: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Builds an OSC 10/11 query for both default colors.
 pub fn color_query_sequence() -> String {
     "\x1b]10;?\x1b\\\x1b]11;?\x1b\\".to_string()
+}
+
+/// Builds the full ownership query: default fg/bg, ANSI 0–15, cursor, and
+/// selection foreground/background. Every query has a short read timeout; a
+/// silent terminal simply leaves that slot `None` and it is reset on exit.
+pub fn ownership_query_sequence() -> String {
+    let mut out = color_query_sequence();
+    for index in 0..16u8 {
+        out.push_str(&format!("\x1b]4;{index};?\x1b\\"));
+    }
+    out.push_str("\x1b]12;?\x1b\\\x1b]17;?\x1b\\\x1b]19;?\x1b\\");
+    out
 }
 
 /// Builds the sequence that sets a default color.
@@ -182,6 +213,86 @@ pub fn parse_color_responses(input: &str) -> Vec<(ColorSlot, Rgb)> {
     found
 }
 
+/// Parses every ownership response (defaults, palette, cursor, selection)
+/// from a raw input buffer.
+///
+/// Terminals answer with either `BEL` or `ESC \` as the string terminator;
+/// unknown or malformed replies are ignored so a chatty terminal cannot break
+/// startup.
+pub fn parse_saved_colors(input: &str) -> SavedColors {
+    let mut saved = SavedColors::managed_empty();
+    let mut rest = input;
+    while let Some(start) = rest.find("\x1b]") {
+        let after = &rest[start + 2..];
+        let Some((body, consumed)) = osc_body(after) else {
+            break;
+        };
+        apply_osc_color(body, &mut saved);
+        rest = &after[consumed..];
+    }
+    saved
+}
+
+/// Splits one OSC body from `after` (the text following `ESC ]`).
+fn osc_body(after: &str) -> Option<(&str, usize)> {
+    let bel = after.find('\x07').map(|index| (index, 1));
+    let st = after.find("\x1b\\").map(|index| (index, 2));
+    let (end, terminator_len) = match (bel, st) {
+        (Some(left), Some(right)) => left.min(right),
+        (Some(found), None) | (None, Some(found)) => found,
+        (None, None) => return None,
+    };
+    Some((&after[..end], end + terminator_len))
+}
+
+/// Applies one parsed OSC body to `saved`, if it is an ownership response.
+fn apply_osc_color(body: &str, saved: &mut SavedColors) {
+    let Some((number, rest)) = body.split_once(';') else {
+        return;
+    };
+    match number {
+        "10" => {
+            if let Some(rgb) = parse_rgb_body(rest) {
+                saved.foreground = Some(rgb);
+            }
+        }
+        "11" => {
+            if let Some(rgb) = parse_rgb_body(rest) {
+                saved.background = Some(rgb);
+            }
+        }
+        "4" => {
+            let Some((index, value)) = rest.split_once(';') else {
+                return;
+            };
+            let Ok(index) = index.parse::<u8>() else {
+                return;
+            };
+            if let (Some(slot), Some(rgb)) =
+                (saved.palette.get_mut(index as usize), parse_rgb_body(value))
+            {
+                *slot = Some(rgb);
+            }
+        }
+        "12" => {
+            if let Some(rgb) = parse_rgb_body(rest) {
+                saved.cursor = Some(rgb);
+            }
+        }
+        "17" => {
+            if let Some(rgb) = parse_rgb_body(rest) {
+                saved.selection_fg = Some(rgb);
+            }
+        }
+        "19" => {
+            if let Some(rgb) = parse_rgb_body(rest) {
+                saved.selection_bg = Some(rgb);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Builds an OSC 52 clipboard sequence carrying plain text.
 pub fn osc52_sequence(text: &str) -> String {
     use base64::Engine as _;
@@ -216,7 +327,56 @@ fn color_restore_sequences(colors: SavedColors, caps: &Capabilities) -> String {
             out.push_str(&sequence);
         }
     }
+    for (index, saved) in colors.palette.iter().copied().enumerate() {
+        if let Some(sequence) = effects::sequence_for(
+            &Effect::RestorePaletteColor {
+                index: index as u8,
+                color: saved,
+            },
+            caps,
+        ) {
+            out.push_str(&sequence);
+        }
+    }
+    if let Some(sequence) = effects::sequence_for(&Effect::RestoreCursorColor(colors.cursor), caps)
+    {
+        out.push_str(&sequence);
+    }
+    if let Some(sequence) = effects::sequence_for(
+        &Effect::RestoreSelectionColors {
+            fg: colors.selection_fg,
+            bg: colors.selection_bg,
+        },
+        caps,
+    ) {
+        out.push_str(&sequence);
+    }
     out
+}
+
+/// Applies the brand ownership colors through `effects`, saving the captured
+/// originals so cleanup can restore them exactly.
+fn apply_brand_colors(effects: &mut Effects, saved: &SavedColors) {
+    if let Some(fg) = Rgb::from_color(theme::DEFAULT_FG) {
+        effects.set_default_color(ColorSlot::Foreground, fg, saved.foreground);
+    }
+    if let Some(bg) = Rgb::from_color(theme::DEFAULT_BG) {
+        effects.set_default_color(ColorSlot::Background, bg, saved.background);
+    }
+    for (index, color) in theme::ANSI_PALETTE.iter().copied().enumerate() {
+        if let Some(rgb) = Rgb::from_color(color) {
+            effects.set_palette_color(index as u8, rgb, saved.palette[index]);
+        }
+    }
+    if let Some(cursor) = Rgb::from_color(theme::CURSOR) {
+        effects.set_cursor_color(cursor, saved.cursor);
+    }
+    if let (Some(fg), Some(bg)) = (
+        Rgb::from_color(theme::SELECTION_FG),
+        Rgb::from_color(theme::SELECTION_BG),
+    ) {
+        effects.set_selection_colors(fg, bg, saved.selection_fg, saved.selection_bg);
+    }
 }
 
 /// Best-effort restore sequences, used by both the drop guard and panics.
@@ -249,6 +409,16 @@ fn panic_teardown_sequences(state: Option<PanicState>) -> String {
     if state.manage_colors {
         out.push_str(&color_restore_sequences(state.colors, &state.caps));
     }
+    // Chrome never outlives the process: clear progress and switch focus
+    // reporting back off before graphics cleanup.
+    if let Some(sequence) =
+        effects::sequence_for(&Effect::SetProgress(ProgressState::Clear), &state.caps)
+    {
+        out.push_str(&sequence);
+    }
+    if let Some(sequence) = effects::sequence_for(&Effect::SetFocusReporting(false), &state.caps) {
+        out.push_str(&sequence);
+    }
     if let Some(sequence) = effects::sequence_for(&Effect::CleanupGraphics, &state.caps) {
         out.push_str(&sequence);
     }
@@ -277,31 +447,26 @@ fn install_panic_hook() {
 /// newline), reads whatever arrives, and restores the previous mode. It never
 /// blocks longer than [`COLOR_QUERY_TIMEOUT`].
 pub fn query_default_colors() -> SavedColors {
-    let mut saved = SavedColors {
-        foreground: None,
-        background: None,
-        managed: true,
-    };
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return saved;
+        return SavedColors::managed_empty();
     }
 
     let wrote = {
         let mut stdout = io::stdout();
         stdout
-            .write_all(color_query_sequence().as_bytes())
+            .write_all(ownership_query_sequence().as_bytes())
             .and_then(|_| stdout.flush())
             .is_ok()
     };
     if !wrote {
-        return saved;
+        return SavedColors::managed_empty();
     }
 
     let _ = terminal::enable_raw_mode();
     let mut buffer = Vec::new();
     let deadline = Instant::now() + COLOR_QUERY_TIMEOUT;
-    let mut raw = [0u8; 256];
-    while Instant::now() < deadline && buffer.len() < 1024 {
+    let mut raw = [0u8; 1024];
+    while Instant::now() < deadline && buffer.len() < 8192 {
         if !stdin_ready(deadline) {
             break;
         }
@@ -313,14 +478,7 @@ pub fn query_default_colors() -> SavedColors {
     }
     let _ = terminal::disable_raw_mode();
 
-    let text = String::from_utf8_lossy(&buffer);
-    for (slot, rgb) in parse_color_responses(&text) {
-        match slot {
-            ColorSlot::Foreground => saved.foreground = Some(rgb),
-            ColorSlot::Background => saved.background = Some(rgb),
-        }
-    }
-    saved
+    parse_saved_colors(&String::from_utf8_lossy(&buffer))
 }
 
 /// Polls stdin for readability until `deadline` (bounded by 50 ms slices).
@@ -376,12 +534,7 @@ impl TerminalGuard {
 
         let saved = if manage_colors {
             let captured = query_default_colors();
-            if let Some(fg) = Rgb::from_color(theme::DEFAULT_FG) {
-                effects.set_default_color(ColorSlot::Foreground, fg, captured.foreground);
-            }
-            if let Some(bg) = Rgb::from_color(theme::DEFAULT_BG) {
-                effects.set_default_color(ColorSlot::Background, bg, captured.background);
-            }
+            apply_brand_colors(&mut effects, &captured);
             captured
         } else {
             SavedColors::default()
@@ -566,11 +719,175 @@ mod tests {
     }
 
     #[test]
+    fn ownership_query_asks_for_palette_cursor_and_selection() {
+        let query = ownership_query_sequence();
+        for index in 0..16 {
+            assert!(
+                query.contains(&format!("\x1b]4;{index};?")),
+                "missing palette query for index {index}"
+            );
+        }
+        assert!(query.contains("\x1b]10;?"));
+        assert!(query.contains("\x1b]11;?"));
+        assert!(query.contains("\x1b]12;?"));
+        assert!(query.contains("\x1b]17;?"));
+        assert!(query.contains("\x1b]19;?"));
+    }
+
+    #[test]
+    fn parses_palette_cursor_and_selection_responses() {
+        let input = concat!(
+            "\x1b]10;rgb:1111/2222/3333\x1b\\",
+            "\x1b]11;rgb:4444/5555/6666\x07",
+            "\x1b]4;0;rgb:0a0a/0d0d/1414\x07",
+            "\x1b]4;15;rgb:f2f2/f6f6/fcfc\x1b\\",
+            "\x1b]12;rgb:aaaa/bbbb/cccc\x07",
+            "\x1b]17;rgb:0101/0202/0303\x07",
+            "\x1b]19;rgb:0404/0505/0606\x07",
+        );
+        let saved = parse_saved_colors(input);
+        assert_eq!(saved.foreground, Some(Rgb::new(0x11, 0x22, 0x33)));
+        assert_eq!(saved.background, Some(Rgb::new(0x44, 0x55, 0x66)));
+        assert_eq!(saved.palette[0], Some(Rgb::new(0x0a, 0x0d, 0x14)));
+        assert_eq!(saved.palette[15], Some(Rgb::new(0xf2, 0xf6, 0xfc)));
+        assert_eq!(saved.palette[1], None);
+        assert_eq!(saved.cursor, Some(Rgb::new(0xaa, 0xbb, 0xcc)));
+        assert_eq!(saved.selection_fg, Some(Rgb::new(1, 2, 3)));
+        assert_eq!(saved.selection_bg, Some(Rgb::new(4, 5, 6)));
+        assert!(saved.managed);
+    }
+
+    #[test]
+    fn malformed_ownership_responses_are_ignored() {
+        let saved = parse_saved_colors("\x1b]4;99;rgb:ffff/0000/0000\x07\x1b]4;1;nope\x07");
+        assert_eq!(saved, SavedColors::managed_empty());
+    }
+
+    #[test]
+    fn apply_brand_colors_owns_palette_cursor_and_selection_and_restores_originals() {
+        let mut emitter = Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            Capabilities::text_only(),
+            true,
+        );
+        let saved = SavedColors {
+            foreground: Some(Rgb::new(1, 2, 3)),
+            background: Some(Rgb::new(4, 5, 6)),
+            palette: std::array::from_fn(|index| {
+                (index % 2 == 0).then(|| Rgb::new(index as u8, 0, 0))
+            }),
+            cursor: Some(Rgb::new(7, 8, 9)),
+            selection_fg: Some(Rgb::new(10, 11, 12)),
+            selection_bg: Some(Rgb::new(13, 14, 15)),
+            managed: true,
+        };
+
+        apply_brand_colors(&mut emitter, &saved);
+        let sets = emitter
+            .recording_effects()
+            .expect("recording sink")
+            .to_vec();
+        assert_eq!(
+            sets.iter()
+                .filter(|effect| matches!(effect, Effect::SetPaletteColor { .. }))
+                .count(),
+            16
+        );
+        assert!(sets.contains(&Effect::SetCursorColor(
+            Rgb::from_color(theme::CURSOR).unwrap()
+        )));
+        assert!(sets.contains(&Effect::SetSelectionColors {
+            fg: Rgb::from_color(theme::SELECTION_FG).unwrap(),
+            bg: Rgb::from_color(theme::SELECTION_BG).unwrap(),
+        }));
+
+        emitter.cleanup();
+        let all = emitter.recording_effects().expect("recording sink");
+        assert!(all.contains(&Effect::RestoreCursorColor(Some(Rgb::new(7, 8, 9)))));
+        assert!(all.contains(&Effect::RestoreSelectionColors {
+            fg: Some(Rgb::new(10, 11, 12)),
+            bg: Some(Rgb::new(13, 14, 15)),
+        }));
+        assert_eq!(
+            all.iter()
+                .filter(|effect| matches!(effect, Effect::RestorePaletteColor { .. }))
+                .count(),
+            16
+        );
+        assert!(all.contains(&Effect::RestorePaletteColor {
+            index: 0,
+            color: Some(Rgb::new(0, 0, 0)),
+        }));
+    }
+
+    #[test]
+    fn teardown_restores_palette_cursor_and_selection() {
+        let mut saved = SavedColors::managed_empty();
+        saved.foreground = Some(Rgb::new(0x12, 0x34, 0x56));
+        saved.palette[1] = Some(Rgb::new(1, 2, 3));
+        saved.cursor = Some(Rgb::new(4, 5, 6));
+        saved.selection_fg = Some(Rgb::new(7, 8, 9));
+        saved.selection_bg = Some(Rgb::new(10, 11, 12));
+
+        let seq = teardown_sequences(saved);
+        assert!(seq.contains("\x1b]4;1;rgb:0101/0202/0303"));
+        assert!(seq.contains("\x1b]12;rgb:0404/0505/0606"));
+        assert!(seq.contains("\x1b]17;rgb:0707/0808/0909"));
+        assert!(seq.contains("\x1b]19;rgb:0a0a/0b0b/0c0c"));
+        // Unreported entries reset to the terminal default instead.
+        assert!(seq.contains("\x1b]104;0\x07"));
+    }
+
+    #[test]
+    fn panic_teardown_restores_ownership_after_structural_teardown() {
+        let mut colors = SavedColors::managed_empty();
+        colors.palette[2] = Some(Rgb::new(0xaa, 0xbb, 0xcc));
+        colors.cursor = Some(Rgb::new(0x11, 0x22, 0x33));
+        let state = PanicState {
+            colors,
+            caps: Capabilities::text_only(),
+            manage_colors: true,
+        };
+        let seq = panic_teardown_sequences(Some(state));
+        assert!(seq.contains("\x1b[?1049l"));
+        assert!(seq.contains("\x1b]4;2;rgb:aaaa/bbbb/cccc"));
+        assert!(seq.contains("\x1b]12;rgb:1111/2222/3333"));
+    }
+
+    #[test]
+    fn panic_teardown_clears_progress_and_focus_reporting() {
+        let state = PanicState {
+            colors: SavedColors::default(),
+            caps: Capabilities {
+                progress_osc: true,
+                focus_reporting: true,
+                ..Capabilities::default()
+            },
+            manage_colors: false,
+        };
+        let seq = panic_teardown_sequences(Some(state));
+        assert!(seq.contains("\x1b]9;4;0\x07"));
+        assert!(seq.contains("\x1b[?1004l"));
+    }
+
+    #[test]
+    fn teardown_ctrl_and_quit_do_not_touch_chrome_on_text_only() {
+        // Text-only terminals simply get no chrome sequences.
+        let state = PanicState {
+            colors: SavedColors::default(),
+            caps: Capabilities::text_only(),
+            manage_colors: false,
+        };
+        let seq = panic_teardown_sequences(Some(state));
+        assert!(!seq.contains("\x1b]9;4;"));
+        assert!(!seq.contains("\x1b[?1004l"));
+    }
+
+    #[test]
     fn teardown_leaves_alternate_screen_and_restores_colors() {
         let saved = SavedColors {
             foreground: Some(Rgb::new(0x12, 0x34, 0x56)),
-            background: None,
-            managed: true,
+            ..SavedColors::managed_empty()
         };
         let seq = teardown_sequences(saved);
         assert!(seq.contains("\x1b[?1049l"));

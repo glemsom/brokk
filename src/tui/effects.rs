@@ -329,6 +329,259 @@ pub enum ProgressState {
     Clear,
 }
 
+/// The terminal-facing state derived from the active agent tab.
+///
+/// Chrome is never rendered ad hoc: this small state machine maps the live app
+/// state to a title suffix and a progress indicator, and only emits effects
+/// when the derived state actually changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromeState {
+    /// No turn has run, or the last result was acknowledged.
+    Idle,
+    /// A turn is running and the model is thinking/streaming.
+    Thinking,
+    /// A turn is running and a bash tool call is in flight.
+    BashRunning,
+    /// The user interrupted the running turn.
+    Interrupted,
+    /// The last turn failed.
+    Error,
+    /// The last turn completed successfully.
+    Done,
+}
+
+impl ChromeState {
+    /// Whether this state means work is actively in progress.
+    pub fn is_working(self) -> bool {
+        matches!(self, Self::Thinking | Self::BashRunning)
+    }
+
+    fn title_suffix(self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Thinking => Some("thinking"),
+            Self::BashRunning => Some("running"),
+            Self::Interrupted => Some("interrupted"),
+            Self::Error => Some("error"),
+            Self::Done => Some("done"),
+        }
+    }
+
+    fn progress(self) -> ProgressState {
+        match self {
+            Self::Idle | Self::Interrupted | Self::Done => ProgressState::Clear,
+            Self::Thinking | Self::BashRunning => ProgressState::Indeterminate,
+            Self::Error => ProgressState::Error,
+        }
+    }
+}
+
+/// Everything the chrome state machine needs to know about the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromeSnapshot {
+    /// Active tab name (never empty).
+    pub tab: String,
+    /// Derived terminal state for that tab.
+    pub state: ChromeState,
+    /// Whether the config allows desktop notifications.
+    pub notifications_enabled: bool,
+}
+
+/// Minimum spacing between progress updates.
+pub const CHROME_PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
+
+/// Minimum spacing between desktop notifications.
+pub const CHROME_NOTIFICATION_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Derives window-title/progress/notification intent from app state.
+///
+/// The machine is deliberately stateful: it remembers the last emitted title,
+/// progress, and notification so streamed tokens never touch the terminal
+/// chrome, and so rapid turn transitions cannot spam the terminal.
+pub struct TerminalChrome {
+    last_tab: Option<String>,
+    last_state: Option<ChromeState>,
+    last_title: Option<String>,
+    progress: Option<ProgressState>,
+    progress_at: Option<Instant>,
+    pending_progress: Option<ProgressState>,
+    reported_focus: Option<bool>,
+    focus_reporting: bool,
+    notifications_enabled: bool,
+    last_notification: Option<(ChromeState, String)>,
+    last_notification_at: Option<Instant>,
+}
+
+impl TerminalChrome {
+    /// Creates a chrome machine with the config's notification preference.
+    pub fn new(notifications_enabled: bool) -> Self {
+        Self {
+            last_tab: None,
+            last_state: None,
+            last_title: None,
+            progress: None,
+            progress_at: None,
+            pending_progress: None,
+            reported_focus: None,
+            focus_reporting: false,
+            notifications_enabled,
+            last_notification: None,
+            last_notification_at: None,
+        }
+    }
+
+    /// The last focus value reported by the terminal, if any.
+    ///
+    /// `None` means focus reporting is unsupported or has not reported yet;
+    /// notifications are gated on an explicit unfocused (`Some(false)`) signal.
+    pub fn focus(&self) -> Option<bool> {
+        self.reported_focus
+    }
+
+    /// Records a focus gained/lost event from the event loop.
+    pub fn note_focus(&mut self, focused: bool) {
+        self.reported_focus = Some(focused);
+    }
+
+    /// Enables terminal focus reporting when the profile supports it.
+    ///
+    /// [`Effects`] silently drops the effect on unsupported terminals.
+    pub fn enable_focus_reporting(&mut self, effects: &mut Effects) {
+        if self.focus_reporting {
+            return;
+        }
+        self.focus_reporting = true;
+        effects.emit(Effect::SetFocusReporting(true));
+    }
+
+    /// Applies one derived snapshot, emitting only changed effects.
+    pub fn apply(&mut self, snapshot: &ChromeSnapshot, effects: &mut Effects, now: Instant) {
+        self.notifications_enabled = snapshot.notifications_enabled;
+        let previous = self.last_state;
+        let state_changed = previous != Some(snapshot.state);
+        let tab_changed = self.last_tab.as_deref() != Some(snapshot.tab.as_str());
+
+        self.last_state = Some(snapshot.state);
+        self.last_tab = Some(snapshot.tab.clone());
+
+        if state_changed || tab_changed {
+            self.update_title(snapshot, effects);
+        }
+        if state_changed {
+            self.request_progress(snapshot.state.progress(), effects, now);
+            if !tab_changed {
+                self.maybe_notify(previous, snapshot, effects, now);
+            }
+        } else {
+            self.flush_progress(effects, now);
+        }
+    }
+
+    /// Flushes any progress update that was held back by rate limiting.
+    pub fn tick(&mut self, effects: &mut Effects, now: Instant) {
+        self.flush_progress(effects, now);
+    }
+
+    fn update_title(&mut self, snapshot: &ChromeSnapshot, effects: &mut Effects) {
+        let title = match snapshot.state.title_suffix() {
+            Some(suffix) => format!("brokk · {} · {suffix}", snapshot.tab),
+            None => format!("brokk · {}", snapshot.tab),
+        };
+        if self.last_title.as_deref() == Some(title.as_str()) {
+            return;
+        }
+        self.last_title = Some(title.clone());
+        effects.emit(Effect::SetTitle(title));
+    }
+
+    fn request_progress(&mut self, desired: ProgressState, effects: &mut Effects, now: Instant) {
+        // An idle terminal has nothing to clear.
+        if desired == ProgressState::Clear && self.progress.is_none() {
+            self.pending_progress = None;
+            return;
+        }
+        if self.progress == Some(desired) {
+            self.pending_progress = None;
+            return;
+        }
+        if self
+            .progress_at
+            .is_some_and(|at| now.saturating_duration_since(at) < CHROME_PROGRESS_INTERVAL)
+        {
+            self.pending_progress = Some(desired);
+            return;
+        }
+        self.emit_progress(desired, effects, now);
+    }
+
+    fn flush_progress(&mut self, effects: &mut Effects, now: Instant) {
+        let Some(desired) = self.pending_progress else {
+            return;
+        };
+        let due = self
+            .progress_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= CHROME_PROGRESS_INTERVAL);
+        if !due {
+            return;
+        }
+        self.pending_progress = None;
+        self.emit_progress(desired, effects, now);
+    }
+
+    fn emit_progress(&mut self, state: ProgressState, effects: &mut Effects, now: Instant) {
+        self.progress = Some(state);
+        self.progress_at = Some(now);
+        effects.emit(Effect::SetProgress(state));
+    }
+
+    fn maybe_notify(
+        &mut self,
+        previous: Option<ChromeState>,
+        snapshot: &ChromeSnapshot,
+        effects: &mut Effects,
+        now: Instant,
+    ) {
+        if !self.notifications_enabled {
+            return;
+        }
+        // Notifications are only sent when the terminal explicitly told us it
+        // is unfocused. Unknown/unsupported focus reporting stays silent.
+        if self.reported_focus != Some(false) {
+            return;
+        }
+        if !previous.is_some_and(ChromeState::is_working) {
+            return;
+        }
+        let body = match snapshot.state {
+            ChromeState::Done => "turn complete",
+            ChromeState::Error => "turn failed",
+            _ => return,
+        };
+        if self
+            .last_notification_at
+            .is_some_and(|at| now.saturating_duration_since(at) < CHROME_NOTIFICATION_INTERVAL)
+        {
+            return;
+        }
+        let key = (snapshot.state, snapshot.tab.clone());
+        if self.last_notification.as_ref() == Some(&key) {
+            // Identical notification repeated inside the rate-limit window.
+            if self
+                .last_notification_at
+                .is_some_and(|at| now.saturating_duration_since(at) < CHROME_NOTIFICATION_INTERVAL)
+            {
+                return;
+            }
+        }
+        effects.emit(Effect::Notify {
+            title: format!("brokk · {}", snapshot.tab),
+            body: body.to_string(),
+        });
+        self.last_notification = Some(key);
+        self.last_notification_at = Some(now);
+    }
+}
+
 /// Mouse pointer shape (`OSC 22`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerShape {
@@ -603,8 +856,13 @@ pub struct Effects {
     dirty_defaults: [bool; 2],
     saved_palette: BTreeMap<u8, Option<Rgb>>,
     dirty_palette: BTreeSet<u8>,
+    saved_cursor: Option<Rgb>,
     cursor_dirty: bool,
+    saved_selection_fg: Option<Rgb>,
+    saved_selection_bg: Option<Rgb>,
     selection_dirty: bool,
+    focus_reporting: bool,
+    progress_active: bool,
 }
 
 impl Effects {
@@ -619,8 +877,13 @@ impl Effects {
             dirty_defaults: [false, false],
             saved_palette: BTreeMap::new(),
             dirty_palette: BTreeSet::new(),
+            saved_cursor: None,
             cursor_dirty: false,
+            saved_selection_fg: None,
+            saved_selection_bg: None,
             selection_dirty: false,
+            focus_reporting: false,
+            progress_active: false,
         }
     }
 
@@ -638,6 +901,40 @@ impl Effects {
     pub fn set_default_color(&mut self, slot: ColorSlot, color: Rgb, saved: Option<Rgb>) {
         self.saved_defaults[slot_index(slot)] = saved;
         self.emit(Effect::SetDefaultColor { slot, color });
+    }
+
+    /// Sets one ANSI palette entry and remembers the original for cleanup.
+    pub fn set_palette_color(&mut self, index: u8, color: Rgb, saved: Option<Rgb>) {
+        if !self.manage_colors {
+            return;
+        }
+        self.saved_palette.insert(index, saved);
+        self.emit(Effect::SetPaletteColor { index, color });
+    }
+
+    /// Sets the cursor color and remembers the original for cleanup.
+    pub fn set_cursor_color(&mut self, color: Rgb, saved: Option<Rgb>) {
+        if !self.manage_colors {
+            return;
+        }
+        self.saved_cursor = saved;
+        self.emit(Effect::SetCursorColor(color));
+    }
+
+    /// Sets the selection foreground/background and remembers the originals.
+    pub fn set_selection_colors(
+        &mut self,
+        fg: Rgb,
+        bg: Rgb,
+        saved_fg: Option<Rgb>,
+        saved_bg: Option<Rgb>,
+    ) {
+        if !self.manage_colors {
+            return;
+        }
+        self.saved_selection_fg = saved_fg;
+        self.saved_selection_bg = saved_bg;
+        self.emit(Effect::SetSelectionColors { fg, bg });
     }
 
     /// Emits `effect` when supported; unsupported effects are silently skipped.
@@ -690,11 +987,24 @@ impl Effects {
                 });
             }
             if self.cursor_dirty {
-                self.emit(Effect::RestoreCursorColor(None));
+                self.emit(Effect::RestoreCursorColor(self.saved_cursor));
             }
             if self.selection_dirty {
-                self.emit(Effect::RestoreSelectionColors { fg: None, bg: None });
+                self.emit(Effect::RestoreSelectionColors {
+                    fg: self.saved_selection_fg,
+                    bg: self.saved_selection_bg,
+                });
             }
+        }
+
+        // Terminal chrome is always cleaned up, even when color management is
+        // off: progress must never be left running after quit or panic, and
+        // focus reporting must be switched back off.
+        if self.progress_active {
+            self.emit(Effect::SetProgress(ProgressState::Clear));
+        }
+        if self.focus_reporting {
+            self.emit(Effect::SetFocusReporting(false));
         }
 
         self.emit(Effect::CleanupGraphics);
@@ -740,6 +1050,10 @@ impl Effects {
             Effect::RestoreCursorColor(_) => self.cursor_dirty = false,
             Effect::SetSelectionColors { .. } => self.selection_dirty = true,
             Effect::RestoreSelectionColors { .. } => self.selection_dirty = false,
+            Effect::SetFocusReporting(enabled) => self.focus_reporting = *enabled,
+            Effect::SetProgress(state) => {
+                self.progress_active = !matches!(state, ProgressState::Clear);
+            }
             _ => {}
         }
     }
@@ -1029,6 +1343,84 @@ mod tests {
     }
 
     #[test]
+    fn palette_set_and_restore_use_the_captured_original() {
+        let mut emitter = recording(Capabilities::text_only(), true);
+        emitter.set_palette_color(0, Rgb::new(1, 2, 3), Some(Rgb::new(9, 9, 9)));
+        emitter.set_palette_color(15, Rgb::new(4, 5, 6), None);
+        emitter.cleanup();
+
+        assert_eq!(
+            effects(&mut emitter),
+            &[
+                Effect::SetPaletteColor {
+                    index: 0,
+                    color: Rgb::new(1, 2, 3),
+                },
+                Effect::SetPaletteColor {
+                    index: 15,
+                    color: Rgb::new(4, 5, 6),
+                },
+                Effect::RestorePaletteColor {
+                    index: 0,
+                    color: Some(Rgb::new(9, 9, 9)),
+                },
+                // No captured original means reset with OSC 104.
+                Effect::RestorePaletteColor {
+                    index: 15,
+                    color: None,
+                },
+                Effect::CleanupGraphics,
+            ]
+        );
+    }
+
+    #[test]
+    fn cursor_and_selection_set_and_restore_exactly() {
+        let mut emitter = recording(Capabilities::text_only(), true);
+        emitter.set_cursor_color(Rgb::new(0x2e, 0xe6, 0xf6), Some(Rgb::new(1, 2, 3)));
+        emitter.set_selection_colors(
+            Rgb::new(0x0a, 0x0d, 0x14),
+            Rgb::new(0x2e, 0xe6, 0xf6),
+            Some(Rgb::new(4, 5, 6)),
+            Some(Rgb::new(7, 8, 9)),
+        );
+        emitter.cleanup();
+
+        assert_eq!(
+            effects(&mut emitter),
+            &[
+                Effect::SetCursorColor(Rgb::new(0x2e, 0xe6, 0xf6)),
+                Effect::SetSelectionColors {
+                    fg: Rgb::new(0x0a, 0x0d, 0x14),
+                    bg: Rgb::new(0x2e, 0xe6, 0xf6),
+                },
+                Effect::RestoreCursorColor(Some(Rgb::new(1, 2, 3))),
+                Effect::RestoreSelectionColors {
+                    fg: Some(Rgb::new(4, 5, 6)),
+                    bg: Some(Rgb::new(7, 8, 9)),
+                },
+                Effect::CleanupGraphics,
+            ]
+        );
+    }
+
+    #[test]
+    fn palette_cursor_and_selection_are_suppressed_when_manage_colors_is_false() {
+        let mut emitter = recording(Capabilities::text_only(), false);
+        emitter.set_palette_color(4, Rgb::new(1, 2, 3), None);
+        emitter.set_cursor_color(Rgb::new(7, 7, 7), None);
+        emitter.set_selection_colors(Rgb::new(1, 1, 1), Rgb::new(2, 2, 2), None, None);
+        emitter.cleanup();
+        assert!(
+            effects(&mut emitter)
+                .iter()
+                .all(|effect| matches!(effect, Effect::CleanupGraphics)),
+            "{:?}",
+            effects(&mut emitter)
+        );
+    }
+
+    #[test]
     fn unsupported_effects_are_not_emitted() {
         let mut emitter = recording(Capabilities::text_only(), true);
         emitter.emit(Effect::SetProgress(ProgressState::Indeterminate));
@@ -1036,5 +1428,391 @@ mod tests {
         emitter.emit(Effect::SetFocusReporting(true));
         emitter.emit(Effect::Graphics("\x1b_Gi=1;AAAA\x1b\\".to_string()));
         assert!(effects(&mut emitter).is_empty());
+    }
+
+    fn chrome_caps() -> Capabilities {
+        Capabilities {
+            progress_osc: true,
+            focus_reporting: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn snapshot(tab: &str, state: ChromeState, notifications: bool) -> ChromeSnapshot {
+        ChromeSnapshot {
+            tab: tab.to_string(),
+            state,
+            notifications_enabled: notifications,
+        }
+    }
+
+    fn recorded(emitter: &mut Effects) -> Vec<Effect> {
+        effects(emitter).to_vec()
+    }
+
+    fn notifications(effects: &[Effect]) -> Vec<&Effect> {
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Notify { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn sequence_for_title_progress_notify_and_focus() {
+        let caps = chrome_caps();
+        assert_eq!(
+            sequence_for(&Effect::SetTitle("brokk · main".to_string()), &caps).as_deref(),
+            Some("\x1b]0;brokk · main\x07")
+        );
+        assert_eq!(
+            sequence_for(&Effect::SetProgress(ProgressState::Indeterminate), &caps).as_deref(),
+            Some("\x1b]9;4;3\x07")
+        );
+        assert_eq!(
+            sequence_for(&Effect::SetProgress(ProgressState::Error), &caps).as_deref(),
+            Some("\x1b]9;4;2;0\x07")
+        );
+        assert_eq!(
+            sequence_for(&Effect::SetProgress(ProgressState::Clear), &caps).as_deref(),
+            Some("\x1b]9;4;0\x07")
+        );
+        assert_eq!(
+            sequence_for(
+                &Effect::Notify {
+                    title: "brokk · main".to_string(),
+                    body: "turn complete".to_string(),
+                },
+                &caps,
+            )
+            .as_deref(),
+            Some("\x1b]9;brokk · main: turn complete\x07")
+        );
+        assert_eq!(
+            sequence_for(&Effect::SetFocusReporting(true), &caps).as_deref(),
+            Some("\x1b[?1004h")
+        );
+        assert_eq!(
+            sequence_for(&Effect::SetFocusReporting(false), &caps).as_deref(),
+            Some("\x1b[?1004l")
+        );
+    }
+
+    #[test]
+    fn chrome_state_transitions_emit_distinct_titles_and_progress() {
+        let mut emitter = recording(chrome_caps(), true);
+        let mut chrome = TerminalChrome::new(true);
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+
+        chrome.apply(&snapshot("main", ChromeState::Idle, true), &mut emitter, t0);
+
+        chrome.apply(
+            &snapshot("main", ChromeState::Thinking, true),
+            &mut emitter,
+            at(1),
+        );
+        chrome.apply(
+            &snapshot("main", ChromeState::BashRunning, true),
+            &mut emitter,
+            at(2),
+        );
+        chrome.apply(
+            &snapshot("main", ChromeState::Done, true),
+            &mut emitter,
+            at(3),
+        );
+        chrome.apply(
+            &snapshot("main", ChromeState::Idle, true),
+            &mut emitter,
+            at(4),
+        );
+        chrome.apply(
+            &snapshot("main", ChromeState::Error, true),
+            &mut emitter,
+            at(5),
+        );
+        // Dismissing the error returns to idle and clears progress.
+        chrome.apply(
+            &snapshot("main", ChromeState::Idle, true),
+            &mut emitter,
+            at(6),
+        );
+
+        assert_eq!(
+            recorded(&mut emitter),
+            vec![
+                Effect::SetTitle("brokk · main".to_string()),
+                Effect::SetTitle("brokk · main · thinking".to_string()),
+                Effect::SetProgress(ProgressState::Indeterminate),
+                // Thinking -> bash-running only changes the title; progress
+                // stays indeterminate.
+                Effect::SetTitle("brokk · main · running".to_string()),
+                Effect::SetTitle("brokk · main · done".to_string()),
+                Effect::SetProgress(ProgressState::Clear),
+                Effect::SetTitle("brokk · main".to_string()),
+                Effect::SetTitle("brokk · main · error".to_string()),
+                Effect::SetProgress(ProgressState::Error),
+                Effect::SetTitle("brokk · main".to_string()),
+                Effect::SetProgress(ProgressState::Clear),
+            ]
+        );
+    }
+
+    #[test]
+    fn interruption_clears_progress_and_changes_the_title() {
+        let mut emitter = recording(chrome_caps(), true);
+        let mut chrome = TerminalChrome::new(true);
+        let t0 = Instant::now();
+
+        chrome.apply(
+            &snapshot("main", ChromeState::Thinking, true),
+            &mut emitter,
+            t0,
+        );
+        chrome.apply(
+            &snapshot("main", ChromeState::Interrupted, true),
+            &mut emitter,
+            t0 + Duration::from_secs(1),
+        );
+
+        let all = recorded(&mut emitter);
+        assert!(all.contains(&Effect::SetTitle("brokk · main · interrupted".to_string())));
+        assert_eq!(all.last(), Some(&Effect::SetProgress(ProgressState::Clear)));
+        assert!(notifications(&all).is_empty());
+    }
+
+    #[test]
+    fn title_and_progress_are_not_re_emitted_for_streamed_tokens() {
+        let mut emitter = recording(chrome_caps(), true);
+        let mut chrome = TerminalChrome::new(true);
+        let t0 = Instant::now();
+
+        for frame in 0..20 {
+            chrome.apply(
+                &snapshot("main", ChromeState::Thinking, true),
+                &mut emitter,
+                t0 + Duration::from_millis(frame * 10),
+            );
+        }
+
+        let all = recorded(&mut emitter);
+        assert_eq!(
+            all.iter()
+                .filter(|effect| matches!(effect, Effect::SetTitle(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            all.iter()
+                .filter(|effect| matches!(effect, Effect::SetProgress(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn tab_changes_update_the_title_without_re_notifying() {
+        let mut emitter = recording(chrome_caps(), true);
+        let mut chrome = TerminalChrome::new(true);
+        chrome.note_focus(false);
+        let t0 = Instant::now();
+
+        chrome.apply(
+            &snapshot("main", ChromeState::Thinking, true),
+            &mut emitter,
+            t0,
+        );
+        chrome.apply(
+            &snapshot("deploy", ChromeState::Thinking, true),
+            &mut emitter,
+            t0 + Duration::from_secs(1),
+        );
+
+        let all = recorded(&mut emitter);
+        assert!(all.contains(&Effect::SetTitle("brokk · deploy · thinking".to_string())));
+        assert!(notifications(&all).is_empty());
+    }
+
+    #[test]
+    fn notifications_require_unfocused_terminal_and_enabled_config() {
+        let t0 = Instant::now();
+        let scenario = |focus: Option<bool>, enabled: bool| {
+            let mut emitter = recording(chrome_caps(), true);
+            let mut chrome = TerminalChrome::new(enabled);
+            if let Some(focus) = focus {
+                chrome.note_focus(focus);
+            }
+            chrome.apply(
+                &snapshot("main", ChromeState::Thinking, enabled),
+                &mut emitter,
+                t0,
+            );
+            chrome.apply(
+                &snapshot("main", ChromeState::Done, enabled),
+                &mut emitter,
+                t0 + Duration::from_secs(1),
+            );
+            recorded(&mut emitter)
+        };
+
+        // Unfocused + enabled: one completion notification.
+        let all = scenario(Some(false), true);
+        assert_eq!(
+            notifications(&all),
+            vec![&Effect::Notify {
+                title: "brokk · main".to_string(),
+                body: "turn complete".to_string(),
+            }]
+        );
+
+        // Focused: no notification.
+        assert!(notifications(&scenario(Some(true), true)).is_empty());
+        // Unknown focus (unsupported or not reported yet): no notification.
+        assert!(notifications(&scenario(None, true)).is_empty());
+        // Disabled in config: no notification even when unfocused.
+        assert!(notifications(&scenario(Some(false), false)).is_empty());
+    }
+
+    #[test]
+    fn failures_notify_when_unfocused_and_stay_rate_limited() {
+        let mut emitter = recording(chrome_caps(), true);
+        let mut chrome = TerminalChrome::new(true);
+        chrome.note_focus(false);
+        let t0 = Instant::now();
+
+        chrome.apply(
+            &snapshot("main", ChromeState::Thinking, true),
+            &mut emitter,
+            t0,
+        );
+        chrome.apply(
+            &snapshot("main", ChromeState::Error, true),
+            &mut emitter,
+            t0 + Duration::from_secs(1),
+        );
+        // A second failure inside the rate-limit window is suppressed.
+        chrome.apply(
+            &snapshot("main", ChromeState::Thinking, true),
+            &mut emitter,
+            t0 + Duration::from_secs(2),
+        );
+        chrome.apply(
+            &snapshot("main", ChromeState::Error, true),
+            &mut emitter,
+            t0 + Duration::from_secs(3),
+        );
+
+        let all = recorded(&mut emitter);
+        let notifications = notifications(&all);
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(
+            notifications[0],
+            &Effect::Notify {
+                title: "brokk · main".to_string(),
+                body: "turn failed".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn duplicate_completion_notifications_are_suppressed() {
+        let mut emitter = recording(chrome_caps(), true);
+        let mut chrome = TerminalChrome::new(true);
+        chrome.note_focus(false);
+        let t0 = Instant::now();
+
+        for (secs, state) in [
+            (0, ChromeState::Thinking),
+            (1, ChromeState::Done),
+            (2, ChromeState::Thinking),
+            (3, ChromeState::Done),
+        ] {
+            chrome.apply(
+                &snapshot("main", state, true),
+                &mut emitter,
+                t0 + Duration::from_secs(secs),
+            );
+        }
+
+        let all = recorded(&mut emitter);
+        assert_eq!(notifications(&all).len(), 1);
+    }
+
+    #[test]
+    fn progress_updates_are_rate_limited_and_flushed_on_tick() {
+        let mut emitter = recording(chrome_caps(), true);
+        let mut chrome = TerminalChrome::new(true);
+        let t0 = Instant::now();
+
+        chrome.apply(&snapshot("main", ChromeState::Idle, true), &mut emitter, t0);
+        chrome.apply(
+            &snapshot("main", ChromeState::Thinking, true),
+            &mut emitter,
+            t0 + Duration::from_millis(10),
+        );
+        assert!(recorded(&mut emitter).contains(&Effect::SetProgress(ProgressState::Indeterminate)));
+
+        // Completion arrives inside the rate-limit window: the clear is held
+        // back, then flushed on a later tick.
+        chrome.apply(
+            &snapshot("main", ChromeState::Done, true),
+            &mut emitter,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(!recorded(&mut emitter)
+            .iter()
+            .rev()
+            .any(|effect| matches!(effect, Effect::SetProgress(ProgressState::Clear))));
+
+        chrome.tick(&mut emitter, t0 + Duration::from_millis(30));
+        assert!(!recorded(&mut emitter)
+            .iter()
+            .rev()
+            .any(|effect| matches!(effect, Effect::SetProgress(ProgressState::Clear))));
+
+        chrome.tick(&mut emitter, t0 + Duration::from_millis(200));
+        assert_eq!(
+            recorded(&mut emitter).last(),
+            Some(&Effect::SetProgress(ProgressState::Clear))
+        );
+    }
+
+    #[test]
+    fn cleanup_clears_progress_and_disables_focus_reporting_once() {
+        let mut emitter = recording(chrome_caps(), true);
+        let mut chrome = TerminalChrome::new(true);
+        chrome.enable_focus_reporting(&mut emitter);
+        chrome.apply(
+            &snapshot("main", ChromeState::Thinking, true),
+            &mut emitter,
+            Instant::now(),
+        );
+
+        emitter.cleanup();
+        let first = recorded(&mut emitter);
+        assert!(first.contains(&Effect::SetProgress(ProgressState::Clear)));
+        assert!(first.contains(&Effect::SetFocusReporting(false)));
+
+        emitter.cleanup();
+        assert_eq!(recorded(&mut emitter).len(), first.len());
+    }
+
+    #[test]
+    fn unsupported_chrome_degrades_silently() {
+        let mut emitter = recording(Capabilities::text_only(), true);
+        let mut chrome = TerminalChrome::new(true);
+        chrome.enable_focus_reporting(&mut emitter);
+        chrome.apply(
+            &snapshot("main", ChromeState::Thinking, true),
+            &mut emitter,
+            Instant::now(),
+        );
+
+        let all = recorded(&mut emitter);
+        // Title has no capability gate; progress and focus reporting do.
+        assert_eq!(
+            all,
+            vec![Effect::SetTitle("brokk · main · thinking".to_string())]
+        );
     }
 }
