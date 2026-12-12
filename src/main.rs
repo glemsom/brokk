@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock};
 use clap::{Parser, Subcommand};
 
 use brokk::config::Config;
+use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
 use brokk::tui::{self, TuiDeps};
 
@@ -69,10 +70,12 @@ fn run(cli: Cli) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let posture = if cli.yolo_unsafe {
-        "unsafe"
-    } else {
-        "bubblewrap"
+    let workspace = match std::env::current_dir() {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            eprintln!("brokk: cannot determine workspace: {error}");
+            return ExitCode::from(1);
+        }
     };
     let session = match Session::create() {
         Ok(session) => session,
@@ -81,12 +84,28 @@ fn run(cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let posture = if cli.yolo_unsafe {
+        Posture::Unsafe
+    } else {
+        Posture::Bubblewrap
+    };
+    let sandbox = match Sandbox::with_posture(&config, &workspace, session.dir(), posture) {
+        Ok(sandbox) => sandbox,
+        Err(error) => {
+            eprintln!("brokk: startup aborted: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = sandbox.boot_check() {
+        eprintln!("brokk: startup aborted: {error}");
+        return ExitCode::from(1);
+    }
 
     let deps = TuiDeps {
         config: Arc::new(RwLock::new(config)),
         session,
-        workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        sandbox_posture: posture.to_string(),
+        workspace,
+        sandbox_posture: sandbox.posture().label().to_string(),
     };
 
     let runtime = match tokio::runtime::Runtime::new() {

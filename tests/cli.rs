@@ -32,6 +32,7 @@ fn default_run_loads_config_and_exits_cleanly() {
     Command::cargo_bin("brokk")
         .unwrap()
         .env("BROKK_CONFIG", &config)
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .assert()
         .success()
         .stdout(predicate::str::contains("ticket #4"));
