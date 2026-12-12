@@ -106,14 +106,6 @@ pub fn chip() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// Quiet chip used for secondary labels (the composer agent chip, queue chip).
-pub fn chip_quiet() -> Style {
-    Style::default()
-        .fg(ACCENT)
-        .bg(BORDER)
-        .add_modifier(Modifier::BOLD)
-}
-
 /// Selected row in a list/picker.
 pub fn selected() -> Style {
     Style::default()

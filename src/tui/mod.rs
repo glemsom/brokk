@@ -320,7 +320,7 @@ pub struct StatusLine {
 /// The layout computed for one frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LayoutAreas {
-    /// Top rail (tabs + model chip).
+    /// Top rail (tabs and workspace name).
     pub top_rail: Rect,
     /// Main conversation window including its border.
     pub main: Rect,
@@ -2652,6 +2652,10 @@ mod tests {
         let tabs_row = lines.next().expect("tab row");
         let workspace_row = lines.next().expect("workspace row");
 
+        assert!(
+            tabs_row.contains("▸ main (main orchestrator)"),
+            "tabs still render: {tabs_row}"
+        );
         assert!(!tabs_row.contains("gpt-5"), "no model chip: {tabs_row}");
         assert!(
             !tabs_row.contains("kitty-gfx"),
@@ -2662,6 +2666,28 @@ mod tests {
             "no liveness suffix: {tabs_row}"
         );
         assert_eq!(workspace_row.trim(), "⌂ workspace");
+    }
+
+    #[test]
+    fn tabs_reclaim_the_width_the_model_chip_used_to_reserve() {
+        let mut app = sample_app();
+        app.tabs.push(AgentTab::new("researcher", "subagent"));
+        let text = draw(&mut app, 60, 20);
+        let tabs_row = text.lines().next().expect("tab row");
+
+        // At 60 columns the second tab only fits in the space the old
+        // right-side model chip reserved.
+        assert!(
+            tabs_row.contains("researcher"),
+            "second tab uses the freed width: {tabs_row}"
+        );
+        let hitboxes = &app.tab_hitboxes;
+        assert_eq!(hitboxes.len(), 2, "both tabs have hitboxes");
+        assert!(
+            hitboxes[0].0.right() <= hitboxes[1].0.x,
+            "tabs must not overlap: {hitboxes:?}"
+        );
+        assert!(hitboxes[1].0.right() <= app.layout.top_rail.right());
     }
 
     #[test]

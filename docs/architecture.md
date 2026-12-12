@@ -352,7 +352,8 @@ configuration, so those extra fields are deliberate and supported.
 The TUI owns:
 
 - top rail: main agent tab first, subagent tabs after; click switches; each
-  tab shows name + short role/description.
+  tab shows name + short role/description. No model or renderer chip; the
+  workspace row shows only the workspace name.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
 - right rail: trust panel (face image, posture, cache %, tokens, context,
   turns/cap, session GUID/temp, git branch, skills invoked with U/W).
@@ -412,10 +413,9 @@ The TUI owns:
 The palette is a fixed brand set defined in `tui/theme.rs` and used by every
 surface: near-black background, subtle elevated panels, cyan/blue accent,
 violet for context, green for healthy/sandbox, amber for warnings, red for
-errors. The layout mirrors `example-mockup.png`: top rail with tabs and a
-right-aligned model chip, main window with bordered panel, right trust rail
-(~300px), composer with a `main` chip and footer hint line. Emojis and box
-drawing must render cleanly in Ghostty/kitty.
+errors. The layout mirrors `example-mockup.png`: top rail with tabs, main
+window with bordered panel, right trust rail (~300px), composer with a footer
+hint line. Emojis and box drawing must render cleanly in Ghostty/kitty.
 
 ## Testing seams
 
