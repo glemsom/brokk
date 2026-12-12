@@ -1,14 +1,20 @@
 //! Terminal UI shell (ticket #4): top rail, main window, trust rail, composer,
 //! and terminal ownership.
 //!
-//! Later tickets extend this module with the trust panel (#9), composer
-//! autocomplete/skill picker (#9), settings (#14), markdown/streaming polish
-//! (#15/#17), and the agent loop integration (#8). The seams those tickets
-//! need are deliberately small:
+//! The agent loop is wired in here (#8): each tab lazily owns an
+//! [`AgentRuntime`], composer submissions spawn turns, and one UI channel
+//! carries every tab's events into the event loop. Streaming assistant text is
+//! re-rendered as markdown each frame; tool runs, errors, notices, and live
+//! trust metrics all have distinct surfaces.
+//!
+//! Later tickets extend this module with settings (#14), composer
+//! autocomplete/queue (#15), and the final polish (#17). The seams those
+//! tickets need are deliberately small:
 //!
 //! - [`TuiDeps`] is the only constructor input; add fields additively.
 //! - [`App::handle_key`], [`App::handle_mouse`], and [`App::handle_paste`]
 //!   turn terminal input into state changes and return copy requests.
+//! - [`App::apply_agent_event`] is the single place agent events mutate the UI.
 //! - [`render`] is a pure function of `&mut App` and a [`ratatui::Frame`], so
 //!   frame snapshots use `TestBackend` without a real terminal.
 
@@ -21,23 +27,29 @@ pub mod terminal;
 pub mod theme;
 pub mod trust_panel;
 
+use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event, EventStream, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
+use crate::sandbox::Sandbox;
 use crate::tui::composer::{Composer, ComposerAction};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::terminal::TerminalGuard;
@@ -45,10 +57,8 @@ use crate::tui::trust_panel::{Face, TrustInfo};
 
 /// Everything the TUI needs from the rest of the program.
 ///
-/// Ticket #4 ships the shell before the provider, sandbox, and skill types are
-/// wired in. Later tickets extend this struct additively:
-/// `provider: Arc<dyn Provider>` (#7/#16), `sandbox: Arc<Sandbox>` (#5), and
-/// `skills: SkillLoader` (#11).
+/// Additive by design: later tickets add settings and skill state here rather
+/// than introducing a second constructor.
 pub struct TuiDeps {
     /// Shared configuration (settings edits land in ticket #14).
     pub config: Arc<RwLock<Config>>,
@@ -58,6 +68,12 @@ pub struct TuiDeps {
     pub workspace: PathBuf,
     /// Sandbox posture string: `bubblewrap` or `unsafe`.
     pub sandbox_posture: String,
+    /// Builds a provider from the current config at the start of every turn.
+    pub provider_factory: ProviderFactory,
+    /// Sandbox used for every `bash` call.
+    pub sandbox: Arc<Sandbox>,
+    /// Rendered system prompt for the agent.
+    pub system_prompt: String,
 }
 
 /// The type of a transcript block.
@@ -69,6 +85,8 @@ pub enum BlockKind {
     User,
     /// Assistant message.
     Assistant,
+    /// A `bash` tool run.
+    Tool,
     /// Non-fatal error block.
     Error,
     /// Notice/status event.
@@ -80,12 +98,12 @@ pub enum BlockKind {
 pub struct TranscriptBlock {
     /// Block kind, controlling the header and color.
     pub kind: BlockKind,
-    /// Body text (plain; markdown rendering arrives in #15).
+    /// Body text; assistant bodies are rendered as markdown.
     pub body: String,
 }
 
 /// One agent tab in the top rail.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentTab {
     /// Agent name (`main` for the orchestrator).
     pub name: String,
@@ -93,34 +111,69 @@ pub struct AgentTab {
     pub role: String,
     /// Transcript blocks for this agent.
     pub blocks: Vec<TranscriptBlock>,
+    /// Accumulated assistant text while a response is streaming.
+    pub streaming: Option<String>,
+    /// Lazily created agent runtime.
+    pub runtime: Option<AgentRuntime>,
+    /// Cancellation token for the running turn, if any.
+    pub cancel: Option<CancellationToken>,
+    /// Tool call id -> block index, so a finish can update its start block.
+    pub tool_blocks: HashMap<String, usize>,
+}
+
+impl std::fmt::Debug for AgentTab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentTab")
+            .field("name", &self.name)
+            .field("role", &self.role)
+            .field("blocks", &self.blocks.len())
+            .field("streaming", &self.streaming.is_some())
+            .field("busy", &self.is_busy())
+            .finish()
+    }
 }
 
 impl AgentTab {
+    /// Creates an empty agent tab.
+    pub fn new(name: impl Into<String>, role: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            role: role.into(),
+            blocks: Vec::new(),
+            streaming: None,
+            runtime: None,
+            cancel: None,
+            tool_blocks: HashMap::new(),
+        }
+    }
+
     /// Creates the main orchestrator tab with its welcome placeholder.
     pub fn main(workspace: &std::path::Path, posture: &str) -> Self {
         let body = format!(
             "Brokk is ready.\n\
              \n\
-             This shell already owns the terminal, the brand palette, and the copy pipeline.\n\
-             The agent loop, streaming, and interrupts arrive with ticket #8 — for now Enter\n\
-             appends a user message to this tab and clears the composer.\n\
+             Type a message and press Enter to start a turn. Brokk streams the answer,\n\
+             runs bash calls in the workspace, and keeps going until it has a final answer.\n\
+             Esc interrupts a running turn; Ctrl+C quits.\n\
              \n\
              workspace   {}\n\
              posture     {}\n\
              \n\
-             Try it: type a message, press Enter. Shift+Enter adds a newline. Drag across\n\
-             these rows to copy them with OSC 52.",
+             Shift+Enter adds a newline. Drag across these rows to copy them with OSC 52.",
             workspace.display(),
             posture
         );
-        Self {
-            name: "main".to_string(),
-            role: "main orchestrator".to_string(),
-            blocks: vec![TranscriptBlock {
-                kind: BlockKind::Welcome,
-                body,
-            }],
-        }
+        let mut tab = Self::new("main", "main orchestrator");
+        tab.blocks.push(TranscriptBlock {
+            kind: BlockKind::Welcome,
+            body,
+        });
+        tab
+    }
+
+    /// Whether a turn is running in this tab.
+    pub fn is_busy(&self) -> bool {
+        self.cancel.is_some() || self.runtime.as_ref().is_some_and(AgentRuntime::is_busy)
     }
 }
 
@@ -159,6 +212,8 @@ pub enum AppAction {
     Quit,
     /// Copy this plain text with OSC 52.
     Copy(String),
+    /// Start a turn with this prompt.
+    Submit(String),
 }
 
 /// The live TUI state.
@@ -188,6 +243,8 @@ pub struct App {
     pub tab_hitboxes: Vec<(Rect, usize)>,
     /// Transient footer status.
     pub status: Option<StatusLine>,
+    /// Frame counter for the busy spinner.
+    pub spinner: usize,
     /// Set by Ctrl+C.
     pub quit: bool,
 }
@@ -214,6 +271,10 @@ impl App {
             session_id: deps.session.id().to_string(),
             session_dir: deps.session.dir().to_path_buf(),
             context_window,
+            context_used: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: None,
             turns_used: 0,
             turn_cap,
             skills: Vec::new(),
@@ -232,6 +293,7 @@ impl App {
             layout: LayoutAreas::default(),
             tab_hitboxes: Vec::new(),
             status: None,
+            spinner: 0,
             quit: false,
         }
     }
@@ -252,8 +314,9 @@ impl App {
         self.scroll = usize::MAX;
     }
 
-    /// Removes expired status hints.
+    /// Removes expired status hints and advances the busy spinner.
     pub fn tick(&mut self) {
+        self.spinner = self.spinner.wrapping_add(1);
         if let Some(status) = &self.status {
             if Instant::now() >= status.until {
                 self.status = None;
@@ -333,13 +396,27 @@ impl App {
                 return AppAction::None;
             }
             KeyCode::Esc => {
-                self.set_status(
-                    "Esc is reserved for interrupting the turn (#8)",
-                    Duration::from_secs(2),
-                );
+                if let Some(cancel) = self.tabs[self.active_tab].cancel.clone() {
+                    cancel.cancel();
+                    self.set_status("interrupting…", Duration::from_secs(2));
+                }
                 return AppAction::None;
             }
             _ => {}
+        }
+
+        // Do not start a second concurrent turn. Ticket #15 will queue input.
+        if key.code == KeyCode::Enter
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+            && self.active().is_busy()
+        {
+            if !self.composer.is_empty() {
+                self.set_status(
+                    "agent is busy — wait for it or press Esc",
+                    Duration::from_secs(2),
+                );
+            }
+            return AppAction::None;
         }
 
         match self.composer.handle_key(key) {
@@ -348,11 +425,13 @@ impl App {
                 if !text.trim().is_empty() {
                     self.tabs[self.active_tab].blocks.push(TranscriptBlock {
                         kind: BlockKind::User,
-                        body: text,
+                        body: text.clone(),
                     });
                     self.scroll_to_end();
+                    AppAction::Submit(text)
+                } else {
+                    AppAction::None
                 }
-                AppAction::None
             }
         }
     }
@@ -435,6 +514,191 @@ impl App {
         });
         self.scroll_to_end();
     }
+
+    fn ensure_runtime(&mut self, index: usize) {
+        if self.tabs[index].runtime.is_some() {
+            return;
+        }
+        let runtime = AgentRuntime::new(AgentParams {
+            provider_factory: self.deps.provider_factory.clone(),
+            sandbox: self.deps.sandbox.clone(),
+            session: self.deps.session.clone(),
+            config: self.deps.config.clone(),
+            system_prompt: self.deps.system_prompt.clone(),
+        });
+        self.tabs[index].runtime = Some(runtime);
+    }
+
+    /// Starts a turn in the active tab and forwards its events into `ui_tx`.
+    ///
+    /// The caller has already appended the user block. On failure the composer
+    /// text is restored (see [`restore_after_failed_submit`](Self::restore_after_failed_submit)).
+    pub fn start_turn(
+        &mut self,
+        prompt: String,
+        ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+    ) -> anyhow::Result<()> {
+        let index = self.active_tab;
+        self.ensure_runtime(index);
+        let runtime = self.tabs[index]
+            .runtime
+            .as_ref()
+            .expect("runtime was just ensured")
+            .clone();
+        let handle = runtime.spawn_turn(prompt)?;
+        self.tabs[index].cancel = Some(handle.cancel.clone());
+        self.trust.turns_used = runtime.turns_used();
+        self.set_status("thinking…", Duration::from_secs(2));
+
+        let tx = ui_tx.clone();
+        let crate::agent::AgentHandle {
+            mut events, join, ..
+        } = handle;
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if tx.send((index, event)).is_err() {
+                    break;
+                }
+            }
+            let _ = join.await;
+        });
+        Ok(())
+    }
+
+    /// Undoes a user block for a turn that could not start and restores the
+    /// composer text.
+    pub fn restore_after_failed_submit(&mut self, prompt: String) {
+        let index = self.active_tab;
+        if let Some(last) = self.tabs[index].blocks.last() {
+            if last.kind == BlockKind::User && last.body == prompt {
+                self.tabs[index].blocks.pop();
+            }
+        }
+        self.composer.insert_text(&prompt);
+        self.scroll_to_end();
+    }
+
+    /// Applies one agent event for `index` to the UI state.
+    pub fn apply_agent_event(&mut self, index: usize, event: AgentEvent) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let is_active = index == self.active_tab;
+        let mut scroll = false;
+
+        match event {
+            AgentEvent::Status(text) => {
+                if is_active {
+                    self.set_status(text, Duration::from_secs(2));
+                }
+            }
+            AgentEvent::TextDelta(delta) => {
+                let tab = &mut self.tabs[index];
+                tab.streaming
+                    .get_or_insert_with(String::new)
+                    .push_str(&delta);
+                scroll = true;
+            }
+            AgentEvent::AssistantComplete(text) => {
+                let tab = &mut self.tabs[index];
+                tab.streaming = None;
+                if !text.is_empty() {
+                    tab.blocks.push(TranscriptBlock {
+                        kind: BlockKind::Assistant,
+                        body: text,
+                    });
+                }
+                scroll = true;
+            }
+            AgentEvent::ToolCallStarted {
+                call_id,
+                command,
+                timeout_secs,
+            } => {
+                let tab = &mut self.tabs[index];
+                let block_index = tab.blocks.len();
+                tab.blocks.push(TranscriptBlock {
+                    kind: BlockKind::Tool,
+                    body: format!("$ {command}\n  running · timeout {timeout_secs}s"),
+                });
+                tab.tool_blocks.insert(call_id, block_index);
+                scroll = true;
+            }
+            AgentEvent::ToolCallFinished { call_id, outcome } => {
+                let tab = &mut self.tabs[index];
+                if let Some(block_index) = tab.tool_blocks.remove(&call_id) {
+                    if let Some(block) = tab.blocks.get_mut(block_index) {
+                        let command = block
+                            .body
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .trim_start_matches("$ ")
+                            .to_string();
+                        block.body = tool_block_body(&command, &outcome);
+                    }
+                }
+                scroll = true;
+            }
+            AgentEvent::Usage(usage) => {
+                self.trust.tokens_in = self.trust.tokens_in.saturating_add(usage.input_tokens);
+                self.trust.tokens_out = self.trust.tokens_out.saturating_add(usage.output_tokens);
+                if let Some(cached) = usage.cached_tokens {
+                    self.trust.cached_tokens =
+                        Some(self.trust.cached_tokens.unwrap_or(0).saturating_add(cached));
+                }
+                self.trust.context_used =
+                    usage.input_tokens.saturating_add(usage.output_tokens) as usize;
+            }
+            AgentEvent::Error(message) => {
+                {
+                    let tab = &mut self.tabs[index];
+                    tab.blocks.push(TranscriptBlock {
+                        kind: BlockKind::Error,
+                        body: message.clone(),
+                    });
+                }
+                if is_active {
+                    let first = message.lines().next().unwrap_or(&message);
+                    self.set_status(format!("error: {first}"), Duration::from_secs(5));
+                }
+                scroll = is_active;
+            }
+            AgentEvent::Notice(message) => {
+                self.tabs[index].blocks.push(TranscriptBlock {
+                    kind: BlockKind::Notice,
+                    body: message.clone(),
+                });
+                if is_active {
+                    self.set_status(message, Duration::from_secs(4));
+                }
+                scroll = is_active;
+            }
+            AgentEvent::Done => {
+                let turns_used = {
+                    let tab = &mut self.tabs[index];
+                    tab.cancel = None;
+                    if let Some(text) = tab.streaming.take() {
+                        if !text.is_empty() {
+                            tab.blocks.push(TranscriptBlock {
+                                kind: BlockKind::Assistant,
+                                body: text,
+                            });
+                        }
+                    }
+                    tab.runtime.as_ref().map(AgentRuntime::turns_used)
+                };
+                if let Some(turns_used) = turns_used {
+                    self.trust.turns_used = turns_used;
+                }
+                scroll = is_active;
+            }
+        }
+
+        if scroll && is_active {
+            self.scroll_to_end();
+        }
+    }
 }
 
 /// Runs the TUI until the user quits.
@@ -462,15 +726,24 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         .and_then(|picker| Face::load(&picker));
 
     let mut app = App::new(deps, face);
-    let result = event_loop(&mut terminal, &mut app).await;
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+    let result = event_loop(&mut terminal, &mut app, &ui_tx, &mut ui_rx).await;
     guard.restore();
     result
 }
 
+type UiEvents = mpsc::UnboundedReceiver<(usize, AgentEvent)>;
+
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
+    ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+    ui_rx: &mut UiEvents,
 ) -> anyhow::Result<()> {
+    let mut terminal_events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         terminal.draw(|frame| {
             render(frame, app);
@@ -479,22 +752,40 @@ async fn event_loop(
             break;
         }
 
-        if event::poll(Duration::from_millis(50))? {
-            match event::read()? {
-                Event::Key(key) => {
-                    if let AppAction::Copy(text) = app.handle_key(key) {
-                        write_clipboard(&text)?;
+        tokio::select! {
+            maybe = terminal_events.next() => {
+                match maybe {
+                    Some(Ok(Event::Key(key))) => {
+                        match app.handle_key(key) {
+                            AppAction::Copy(text) => write_clipboard(&text)?,
+                            AppAction::Submit(prompt) => {
+                                if let Err(error) = app.start_turn(prompt.clone(), ui_tx) {
+                                    app.restore_after_failed_submit(prompt);
+                                    app.push_block(BlockKind::Error, error.to_string());
+                                    app.set_status("could not start turn", Duration::from_secs(4));
+                                }
+                            }
+                            AppAction::Quit | AppAction::None => {}
+                        }
                     }
-                }
-                Event::Mouse(mouse) => {
-                    if let AppAction::Copy(text) = app.handle_mouse(mouse) {
-                        write_clipboard(&text)?;
+                    Some(Ok(Event::Mouse(mouse))) => {
+                        if let AppAction::Copy(text) = app.handle_mouse(mouse) {
+                            write_clipboard(&text)?;
+                        }
                     }
+                    Some(Ok(Event::Paste(text))) => app.handle_paste(&text),
+                    Some(Ok(Event::Resize(_, _))) => {}
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(error.into()),
+                    None => break,
                 }
-                Event::Paste(text) => app.handle_paste(&text),
-                Event::Resize(_, _) => {}
-                _ => {}
             }
+            maybe = ui_rx.recv() => {
+                if let Some((index, event)) = maybe {
+                    app.apply_agent_event(index, event);
+                }
+            }
+            _ = tick.tick() => {}
         }
         app.tick();
     }
@@ -789,6 +1080,7 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     if footer.width == 0 || footer.height == 0 {
         return;
     }
+    let busy = app.active().is_busy();
     if let Some(status) = &app.status {
         frame.render_widget(
             Paragraph::new(Span::styled(
@@ -798,6 +1090,17 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
             .alignment(Alignment::Right),
             footer,
         );
+        return;
+    }
+
+    if busy {
+        const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let glyph = FRAMES[app.spinner % FRAMES.len()];
+        let line = Line::from(vec![
+            Span::styled(format!(" {glyph} agent working "), theme::accent_bold()),
+            Span::styled("· Esc to interrupt", theme::muted()),
+        ]);
+        frame.render_widget(Paragraph::new(line), footer);
         return;
     }
 
@@ -832,47 +1135,77 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
 #[derive(Debug, Clone)]
 struct RenderedRow {
     text: String,
-    style: Style,
+    spans: Vec<Span<'static>>,
 }
 
 fn blank_row() -> RenderedRow {
     RenderedRow {
         text: String::new(),
-        style: theme::text(),
+        spans: Vec::new(),
     }
+}
+
+fn plain_row(text: impl Into<String>, style: Style) -> RenderedRow {
+    let text = text.into();
+    RenderedRow {
+        spans: vec![Span::styled(text.clone(), style)],
+        text,
+    }
+}
+
+fn append_block_rows(rows: &mut Vec<RenderedRow>, kind: BlockKind, body: &str, width: usize) {
+    let (header, header_style, body_style) = match kind {
+        BlockKind::Welcome => ("✦ brokk", theme::accent_bold(), theme::text()),
+        BlockKind::User => ("▸ you", theme::accent_bold(), theme::accent()),
+        BlockKind::Assistant => ("◆ brokk", theme::accent_bold(), theme::text()),
+        BlockKind::Tool => (
+            "⌘ bash",
+            theme::accent_bold(),
+            Style::default().fg(theme::ACCENT_DIM),
+        ),
+        BlockKind::Error => (
+            "✖ error",
+            theme::error().add_modifier(Modifier::BOLD),
+            theme::error(),
+        ),
+        BlockKind::Notice => (
+            "• notice",
+            theme::warn().add_modifier(Modifier::BOLD),
+            theme::warn(),
+        ),
+    };
+    rows.push(plain_row(header, header_style));
+
+    if kind == BlockKind::Assistant {
+        for line in markdown::render(body, body_style) {
+            for wrapped in wrap_line_spans(&line, width) {
+                let text = wrapped
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>();
+                rows.push(RenderedRow {
+                    text,
+                    spans: wrapped,
+                });
+            }
+        }
+    } else {
+        for line in body.split('\n') {
+            for wrapped in wrap_text(line, width) {
+                rows.push(plain_row(wrapped, body_style));
+            }
+        }
+    }
+    rows.push(blank_row());
 }
 
 fn build_transcript_rows(tab: &AgentTab, width: usize) -> Vec<RenderedRow> {
     let mut rows = Vec::new();
     for block in &tab.blocks {
-        let (header, header_style, body_style) = match block.kind {
-            BlockKind::Welcome => ("✦ brokk", theme::accent_bold(), theme::text()),
-            BlockKind::User => ("▸ you", theme::accent_bold(), theme::accent()),
-            BlockKind::Assistant => ("◆ brokk", theme::accent_bold(), theme::text()),
-            BlockKind::Error => (
-                "✖ error",
-                theme::error().add_modifier(Modifier::BOLD),
-                theme::error(),
-            ),
-            BlockKind::Notice => (
-                "• notice",
-                theme::warn().add_modifier(Modifier::BOLD),
-                theme::warn(),
-            ),
-        };
-        rows.push(RenderedRow {
-            text: header.to_string(),
-            style: header_style,
-        });
-        for line in block.body.split('\n') {
-            for wrapped in wrap_text(line, width) {
-                rows.push(RenderedRow {
-                    text: wrapped,
-                    style: body_style,
-                });
-            }
-        }
-        rows.push(blank_row());
+        append_block_rows(&mut rows, block.kind, &block.body, width);
+    }
+    if let Some(streaming) = &tab.streaming {
+        append_block_rows(&mut rows, BlockKind::Assistant, streaming, width);
     }
     if rows.is_empty() {
         rows.push(blank_row());
@@ -880,34 +1213,74 @@ fn build_transcript_rows(tab: &AgentTab, width: usize) -> Vec<RenderedRow> {
     rows
 }
 
+/// Wraps a styled markdown line to `width` columns, preserving span styles.
+fn wrap_line_spans(line: &Line<'static>, width: usize) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut current_width = 0usize;
+
+    for span in &line.spans {
+        let mut buffer = String::new();
+        for ch in span.content.chars() {
+            let ch_width = ch.width().unwrap_or(0);
+            if current_width > 0 && current_width + ch_width > width {
+                if !buffer.is_empty() {
+                    current.push(Span::styled(std::mem::take(&mut buffer), span.style));
+                }
+                rows.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            buffer.push(ch);
+            current_width += ch_width;
+        }
+        if !buffer.is_empty() {
+            current.push(Span::styled(buffer, span.style));
+        }
+    }
+
+    if !current.is_empty() || rows.is_empty() {
+        rows.push(current);
+    }
+    rows
+}
+
 fn styled_transcript_row(row: &RenderedRow, index: usize, selection: &Selection) -> Line<'static> {
     if row.text.is_empty() || selection.is_empty() {
-        return Line::from(Span::styled(row.text.clone(), row.style));
+        return Line::from(row.spans.clone());
     }
 
     let mut spans = Vec::new();
-    let mut buffer = String::new();
-    let mut selected_run = false;
     let mut col = 0usize;
-    let mut started = false;
-    for ch in row.text.chars() {
-        let width = ch.width().unwrap_or(0);
-        let selected = selection.contains(index, col)
-            || (width > 1 && selection.contains(index, col.saturating_add(1)));
-        if started && selected != selected_run {
-            spans.push(Span::styled(
-                buffer.clone(),
-                run_style(selected_run, row.style),
-            ));
-            buffer.clear();
+    for span in &row.spans {
+        let mut buffer = String::new();
+        let mut run_selected: Option<bool> = None;
+        for ch in span.content.chars() {
+            let ch_width = ch.width().unwrap_or(0);
+            let selected = selection.contains(index, col)
+                || (ch_width > 1 && selection.contains(index, col.saturating_add(1)));
+            if let Some(previous) = run_selected {
+                if previous != selected {
+                    let style = if previous {
+                        run_style(true, span.style)
+                    } else {
+                        span.style
+                    };
+                    spans.push(Span::styled(std::mem::take(&mut buffer), style));
+                }
+            }
+            run_selected = Some(selected);
+            buffer.push(ch);
+            col += ch_width;
         }
-        started = true;
-        selected_run = selected;
-        buffer.push(ch);
-        col += width;
-    }
-    if !buffer.is_empty() {
-        spans.push(Span::styled(buffer, run_style(selected_run, row.style)));
+        if !buffer.is_empty() {
+            let style = if run_selected == Some(true) {
+                run_style(true, span.style)
+            } else {
+                span.style
+            };
+            spans.push(Span::styled(buffer, style));
+        }
     }
     Line::from(spans)
 }
@@ -918,6 +1291,55 @@ fn run_style(selected: bool, base: Style) -> Style {
     } else {
         base
     }
+}
+
+/// Formats one tool block body from a start command and the finished outcome.
+fn tool_block_body(command: &str, outcome: &crate::bash::BashOutcome) -> String {
+    let (icon, status) = if outcome.interrupted {
+        ("✖", "interrupted".to_string())
+    } else if outcome.timed_out {
+        ("✖", "timed out".to_string())
+    } else {
+        match outcome.exit_code {
+            Some(0) => ("✓", "exit 0".to_string()),
+            Some(code) => ("✖", format!("exit {code}")),
+            None => match outcome.signal {
+                Some(signal) => ("✖", format!("signal {signal}")),
+                None => ("✖", "finished".to_string()),
+            },
+        }
+    };
+
+    let mut body = format!(
+        "$ {command}\n  {icon} {status} · {} bytes · {} lines",
+        outcome.bytes, outcome.lines
+    );
+
+    if outcome.inline {
+        if let Some((_, content)) = outcome.output.split_once("\n\n") {
+            let all: Vec<&str> = content.lines().collect();
+            let total = all.len();
+            for line in all.iter().take(12) {
+                body.push_str("\n  ");
+                body.push_str(line);
+            }
+            if total > 12 {
+                body.push_str(&format!("\n  … {} more lines", total - 12));
+            }
+        } else if outcome.output.starts_with("error:") {
+            body.push_str("\n  ");
+            body.push_str(&outcome.output);
+        }
+    } else if let Some(path) = &outcome.path {
+        body.push_str(&format!("\n  → {}", path.display()));
+    }
+
+    const MAX_CHARS: usize = 1800;
+    if body.chars().count() > MAX_CHARS {
+        body = body.chars().take(MAX_CHARS).collect();
+        body.push('…');
+    }
+    body
 }
 
 /// Wraps one logical line to `width` display columns, preserving words where
@@ -971,14 +1393,29 @@ mod tests {
     use ratatui::buffer::Buffer;
 
     fn fixed_deps() -> TuiDeps {
-        let session =
-            crate::session::Session::create_in(&std::env::temp_dir().join("brokk-tui-tests"))
-                .unwrap();
+        let root = std::env::temp_dir().join("brokk-tui-tests");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let session = crate::session::Session::create_in(&root.join("sessions")).unwrap();
+        let config = Config::default();
+        let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
+            &config,
+            &workspace,
+            session.dir(),
+            crate::sandbox::Posture::Unsafe,
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let provider_factory: ProviderFactory =
+            Arc::new(|_| Err(anyhow::anyhow!("no provider in TUI tests")));
         TuiDeps {
-            config: Arc::new(RwLock::new(Config::default())),
+            config: Arc::new(RwLock::new(config)),
             session,
-            workspace: PathBuf::from("/home/brokk/workspace"),
+            workspace,
             sandbox_posture: "bubblewrap".to_string(),
+            provider_factory,
+            sandbox: Arc::new(sandbox),
+            system_prompt: "You are Brokk.".to_string(),
         }
     }
 
@@ -1052,7 +1489,7 @@ mod tests {
         }
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert_eq!(action, AppAction::None);
+        assert_eq!(action, AppAction::Submit("list the files".to_string()));
         assert!(app.composer.is_empty());
         let last = app.tabs[0].blocks.last().unwrap();
         assert_eq!(last.kind, BlockKind::User);
@@ -1070,14 +1507,12 @@ mod tests {
     #[test]
     fn tab_click_hitboxes_switch_the_active_tab() {
         let mut app = sample_app();
-        app.tabs.push(AgentTab {
-            name: "researcher".to_string(),
-            role: "subagent".to_string(),
-            blocks: vec![TranscriptBlock {
-                kind: BlockKind::Notice,
-                body: "looking around".to_string(),
-            }],
+        let mut tab = AgentTab::new("researcher", "subagent");
+        tab.blocks.push(TranscriptBlock {
+            kind: BlockKind::Notice,
+            body: "looking around".to_string(),
         });
+        app.tabs.push(tab);
         let _ = draw(&mut app, 120, 40);
 
         let target = app.tab_hitboxes[1].0;
@@ -1136,7 +1571,7 @@ mod tests {
         let mut app = sample_app();
         let _ = draw(&mut app, 100, 24);
         app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Assistant,
+            kind: BlockKind::Tool,
             body: (0..60)
                 .map(|i| format!("line {i}"))
                 .collect::<Vec<_>>()
@@ -1160,6 +1595,172 @@ mod tests {
         assert_eq!(wrap_text("hello world", 7), vec!["hello", "world"]);
         assert_eq!(wrap_text("abcdef", 3), vec!["abc", "def"]);
         assert_eq!(wrap_text("", 10), vec![""]);
+    }
+
+    fn tool_outcome() -> crate::bash::BashOutcome {
+        crate::bash::BashOutcome {
+            exit_code: Some(0),
+            signal: None,
+            output: "exit code: 0\n\nhello\n".to_string(),
+            inline: true,
+            path: Some(PathBuf::from("/tmp/session/output/0.log")),
+            bytes: 6,
+            lines: 1,
+            truncated: false,
+            timed_out: false,
+            interrupted: false,
+        }
+    }
+
+    #[test]
+    fn agent_events_update_blocks_and_live_trust_metrics() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 120, 40);
+
+        app.apply_agent_event(
+            0,
+            AgentEvent::Usage(crate::provider::Usage {
+                input_tokens: 1_000,
+                output_tokens: 200,
+                cached_tokens: Some(250),
+            }),
+        );
+        app.apply_agent_event(0, AgentEvent::TextDelta("# Heading\n\nbody".to_string()));
+        assert_eq!(app.tabs[0].streaming.as_deref(), Some("# Heading\n\nbody"));
+
+        app.apply_agent_event(
+            0,
+            AgentEvent::AssistantComplete("# Heading\n\nbody".to_string()),
+        );
+        assert!(app.tabs[0].streaming.is_none());
+        assert_eq!(
+            app.tabs[0].blocks.last().unwrap().kind,
+            BlockKind::Assistant
+        );
+
+        app.apply_agent_event(
+            0,
+            AgentEvent::ToolCallStarted {
+                call_id: "c1".to_string(),
+                command: "echo hello".to_string(),
+                timeout_secs: 120,
+            },
+        );
+        app.apply_agent_event(
+            0,
+            AgentEvent::ToolCallFinished {
+                call_id: "c1".to_string(),
+                outcome: tool_outcome(),
+            },
+        );
+        let tool = app.tabs[0]
+            .blocks
+            .iter()
+            .find(|block| block.kind == BlockKind::Tool)
+            .unwrap();
+        assert!(tool.body.contains("echo hello"), "{}", tool.body);
+        assert!(tool.body.contains('✓'), "{}", tool.body);
+        assert!(tool.body.contains("hello"), "{}", tool.body);
+
+        app.apply_agent_event(0, AgentEvent::Error("network down".to_string()));
+        app.apply_agent_event(0, AgentEvent::Notice("interrupted".to_string()));
+        app.apply_agent_event(0, AgentEvent::Done);
+
+        assert_eq!(app.trust.tokens_in, 1_000);
+        assert_eq!(app.trust.tokens_out, 200);
+        assert_eq!(app.trust.cached_tokens, Some(250));
+        assert_eq!(app.trust.context_used, 1_200);
+        assert_eq!(app.trust.cache_line(), "25.0%");
+        assert!(app.tabs[0]
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::Error && block.body.contains("network down")));
+        assert!(app.tabs[0]
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::Notice && block.body == "interrupted"));
+        assert!(app.tabs[0].cancel.is_none());
+    }
+
+    #[test]
+    fn streaming_assistant_text_renders_as_markdown_with_code() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 120, 40);
+        app.apply_agent_event(
+            0,
+            AgentEvent::TextDelta("```rust\nfn main() {}\n```\n".to_string()),
+        );
+
+        let text = draw(&mut app, 120, 40);
+
+        assert!(text.contains("fn main"), "{text}");
+    }
+
+    #[test]
+    fn errors_render_as_a_distinct_red_block_and_status() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 120, 40);
+        app.apply_agent_event(0, AgentEvent::Error("provider exploded".to_string()));
+
+        let text = draw(&mut app, 120, 40);
+
+        assert!(text.contains("provider exploded"), "{text}");
+        assert!(text.contains("error"), "{text}");
+        assert!(app
+            .status
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("provider exploded"));
+    }
+
+    #[test]
+    fn esc_cancels_the_running_turn_and_is_a_noop_when_idle() {
+        let mut app = sample_app();
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            AppAction::None
+        );
+
+        let cancel = CancellationToken::new();
+        app.tabs[0].cancel = Some(cancel.clone());
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        assert!(cancel.is_cancelled());
+        assert!(app.status.as_ref().unwrap().text.contains("interrupt"));
+    }
+
+    #[test]
+    fn submitting_while_busy_keeps_the_composer_text() {
+        let mut app = sample_app();
+        app.tabs[0].cancel = Some(CancellationToken::new());
+        for ch in "do not lose me".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::None);
+        assert_eq!(app.composer.text(), "do not lose me");
+        assert!(app.status.as_ref().unwrap().text.contains("busy"));
+    }
+
+    #[test]
+    fn markdown_line_wrapping_preserves_span_text() {
+        let line = Line::from(vec![
+            Span::styled("hello ", Style::default()),
+            Span::styled("world", Style::default()),
+        ]);
+        let rows = wrap_line_spans(&line, 6);
+        let joined: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(joined, vec!["hello ", "world"]);
     }
 
     #[test]

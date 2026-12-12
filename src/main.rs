@@ -188,8 +188,11 @@ fn run(cli: Cli) -> ExitCode {
     let deps = TuiDeps {
         config: Arc::new(RwLock::new(config)),
         session,
+        system_prompt: brokk::prompt::system_prompt(&workspace, &sandbox),
         workspace,
         sandbox_posture: sandbox.posture().label().to_string(),
+        provider_factory: Arc::new(brokk::provider::build),
+        sandbox: Arc::new(sandbox),
     };
 
     let ui_result = runtime.block_on(tui::run(deps));
