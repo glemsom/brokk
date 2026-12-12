@@ -80,8 +80,11 @@ impl Capabilities {
     /// replies degrade to text-only even on a terminal whose `$TERM` looks
     /// modern.
     pub fn from_probe_replies(replies: &str, env: ProbeEnv) -> Self {
-        let mut caps = Self::default();
-        caps.multiplexer = env.multiplexer.clone().or_else(|| env.detect_multiplexer());
+        let multiplexer = env.multiplexer.clone().or_else(|| env.detect_multiplexer());
+        let mut caps = Self {
+            multiplexer,
+            ..Self::default()
+        };
 
         let family = env.family();
         let sync = decrqm_supported(replies, 2026);
@@ -227,14 +230,18 @@ fn parse_cell_size(replies: &str) -> Option<CellSize> {
 /// How long the one-shot capability probe may wait for replies.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Queries emitted by [`probe`]. Text terminals ignore the unknown ones.
-fn probe_query_sequence() -> String {
+/// Queries emitted by [`probe_with_graphics`]. Text terminals ignore the
+/// unknown ones. The Kitty graphics query is omitted entirely when pixel
+/// graphics are disabled, so `graphics = "off"` never writes a graphics escape.
+fn probe_query_sequence(graphics: bool) -> String {
     let mut out = String::new();
     // DECRQM for synchronized output and focus reporting.
     out.push_str("\x1b[?2026$p\x1b[?1004$p");
-    // Cell size in pixels, primary device attributes, kitty graphics query.
+    // Cell size in pixels, primary device attributes.
     out.push_str("\x1b[16t\x1b[c");
-    out.push_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    if graphics {
+        out.push_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    }
     out
 }
 
@@ -243,6 +250,17 @@ fn probe_query_sequence() -> String {
 /// Call this after entering the alternate screen. It never blocks longer than
 /// the timeout, and any failure yields [`Capabilities::text_only`].
 pub fn probe() -> Capabilities {
+    probe_with_graphics(true)
+}
+
+/// Runs the capability probe with pixel graphics optionally disabled.
+///
+/// When `graphics` is `false`, the graphics query is not written. The profile
+/// still records the environment's family so a later settings change can enable
+/// pixel graphics without restarting; [`Effects::set_graphics_enabled`] and the
+/// app-level policy keep every graphics sequence suppressed until then. This is
+/// how `terminal.graphics = "off"` keeps even the startup probe text-only.
+pub fn probe_with_graphics(graphics: bool) -> Capabilities {
     let env = ProbeEnv::from_process();
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Capabilities::from_probe_replies("", env);
@@ -251,7 +269,7 @@ pub fn probe() -> Capabilities {
     let wrote = {
         let mut stdout = io::stdout();
         stdout
-            .write_all(probe_query_sequence().as_bytes())
+            .write_all(probe_query_sequence(graphics).as_bytes())
             .and_then(|_| stdout.flush())
             .is_ok()
     };
@@ -851,6 +869,7 @@ pub struct Effects {
     sink: Box<dyn EffectSink>,
     caps: Capabilities,
     manage_colors: bool,
+    graphics_enabled: bool,
     cleaned: bool,
     saved_defaults: [Option<Rgb>; 2],
     dirty_defaults: [bool; 2],
@@ -861,6 +880,10 @@ pub struct Effects {
     saved_selection_fg: Option<Rgb>,
     saved_selection_bg: Option<Rgb>,
     selection_dirty: bool,
+    desired_defaults: [Option<Rgb>; 2],
+    desired_palette: BTreeMap<u8, Rgb>,
+    desired_cursor: Option<Rgb>,
+    desired_selection: Option<(Rgb, Rgb)>,
     focus_reporting: bool,
     progress_active: bool,
 }
@@ -872,6 +895,7 @@ impl Effects {
             sink,
             caps,
             manage_colors,
+            graphics_enabled: true,
             cleaned: false,
             saved_defaults: [None, None],
             dirty_defaults: [false, false],
@@ -882,6 +906,10 @@ impl Effects {
             saved_selection_fg: None,
             saved_selection_bg: None,
             selection_dirty: false,
+            desired_defaults: [None; 2],
+            desired_palette: BTreeMap::new(),
+            desired_cursor: None,
+            desired_selection: None,
             focus_reporting: false,
             progress_active: false,
         }
@@ -897,14 +925,53 @@ impl Effects {
         self.caps = caps;
     }
 
+    /// Applies the live `terminal.graphics` policy.
+    ///
+    /// Capability support and policy are separate: a capable terminal can still
+    /// be configured to emit no pixel escapes. Callers should let the frame
+    /// delete existing placements before turning this off, then leave it off so
+    /// no new graphics escape is written.
+    pub fn set_graphics_enabled(&mut self, enabled: bool) {
+        self.graphics_enabled = enabled;
+    }
+
+    /// Whether pixel graphics are currently allowed by policy.
+    pub fn graphics_enabled(&self) -> bool {
+        self.graphics_enabled
+    }
+
+    /// Applies a live `terminal.manage_colors` change.
+    ///
+    /// Turning ownership off restores every color this emitter changed before
+    /// suppressing future sequences, so saving the settings toggle takes effect
+    /// without waiting for exit. Turning it back on simply permits new
+    /// ownership sequences; the caller re-applies the brand palette.
+    pub fn set_manage_colors(&mut self, enabled: bool) {
+        if self.manage_colors == enabled {
+            return;
+        }
+        if enabled {
+            self.manage_colors = true;
+            self.reapply_colors();
+        } else {
+            self.restore_colors();
+            self.manage_colors = false;
+        }
+    }
+
     /// Sets a default color and remembers the original for cleanup.
     pub fn set_default_color(&mut self, slot: ColorSlot, color: Rgb, saved: Option<Rgb>) {
+        self.desired_defaults[slot_index(slot)] = Some(color);
+        if !self.manage_colors {
+            return;
+        }
         self.saved_defaults[slot_index(slot)] = saved;
         self.emit(Effect::SetDefaultColor { slot, color });
     }
 
     /// Sets one ANSI palette entry and remembers the original for cleanup.
     pub fn set_palette_color(&mut self, index: u8, color: Rgb, saved: Option<Rgb>) {
+        self.desired_palette.insert(index, color);
         if !self.manage_colors {
             return;
         }
@@ -914,6 +981,7 @@ impl Effects {
 
     /// Sets the cursor color and remembers the original for cleanup.
     pub fn set_cursor_color(&mut self, color: Rgb, saved: Option<Rgb>) {
+        self.desired_cursor = Some(color);
         if !self.manage_colors {
             return;
         }
@@ -929,6 +997,7 @@ impl Effects {
         saved_fg: Option<Rgb>,
         saved_bg: Option<Rgb>,
     ) {
+        self.desired_selection = Some((fg, bg));
         if !self.manage_colors {
             return;
         }
@@ -968,34 +1037,7 @@ impl Effects {
             return;
         }
         self.cleaned = true;
-
-        if self.manage_colors {
-            for slot in [ColorSlot::Foreground, ColorSlot::Background] {
-                let index = slot_index(slot);
-                if self.dirty_defaults[index] {
-                    self.emit(Effect::RestoreDefaultColor {
-                        slot,
-                        saved: self.saved_defaults[index],
-                    });
-                }
-            }
-            let palette: Vec<u8> = self.dirty_palette.iter().copied().collect();
-            for index in palette {
-                self.emit(Effect::RestorePaletteColor {
-                    index,
-                    color: self.saved_palette.get(&index).copied().flatten(),
-                });
-            }
-            if self.cursor_dirty {
-                self.emit(Effect::RestoreCursorColor(self.saved_cursor));
-            }
-            if self.selection_dirty {
-                self.emit(Effect::RestoreSelectionColors {
-                    fg: self.saved_selection_fg,
-                    bg: self.saved_selection_bg,
-                });
-            }
-        }
+        self.restore_colors();
 
         // Terminal chrome is always cleaned up, even when color management is
         // off: progress must never be left running after quit or panic, and
@@ -1008,6 +1050,56 @@ impl Effects {
         }
 
         self.emit(Effect::CleanupGraphics);
+    }
+
+    /// Re-applies the last requested brand colors after ownership is enabled.
+    fn reapply_colors(&mut self) {
+        for slot in [ColorSlot::Foreground, ColorSlot::Background] {
+            if let Some(color) = self.desired_defaults[slot_index(slot)] {
+                self.emit(Effect::SetDefaultColor { slot, color });
+            }
+        }
+        for (index, color) in self.desired_palette.clone() {
+            self.emit(Effect::SetPaletteColor { index, color });
+        }
+        if let Some(color) = self.desired_cursor {
+            self.emit(Effect::SetCursorColor(color));
+        }
+        if let Some((fg, bg)) = self.desired_selection {
+            self.emit(Effect::SetSelectionColors { fg, bg });
+        }
+    }
+
+    /// Restores every owned color once. Safe to call when nothing is dirty.
+    fn restore_colors(&mut self) {
+        if !self.manage_colors {
+            return;
+        }
+        for slot in [ColorSlot::Foreground, ColorSlot::Background] {
+            let index = slot_index(slot);
+            if self.dirty_defaults[index] {
+                self.emit(Effect::RestoreDefaultColor {
+                    slot,
+                    saved: self.saved_defaults[index],
+                });
+            }
+        }
+        let palette: Vec<u8> = self.dirty_palette.iter().copied().collect();
+        for index in palette {
+            self.emit(Effect::RestorePaletteColor {
+                index,
+                color: self.saved_palette.get(&index).copied().flatten(),
+            });
+        }
+        if self.cursor_dirty {
+            self.emit(Effect::RestoreCursorColor(self.saved_cursor));
+        }
+        if self.selection_dirty {
+            self.emit(Effect::RestoreSelectionColors {
+                fg: self.saved_selection_fg,
+                bg: self.saved_selection_bg,
+            });
+        }
     }
 
     fn supports(&self, effect: &Effect) -> bool {
@@ -1026,8 +1118,9 @@ impl Effects {
             Effect::SetProgress(_) => self.caps.progress_osc,
             Effect::SetPointerShape(_) => self.caps.pointer_shapes,
             Effect::SetFocusReporting(_) => self.caps.focus_reporting,
-            Effect::Graphics(_) => self.caps.is_graphics_usable(),
-            Effect::CleanupGraphics => true,
+            Effect::Graphics(_) | Effect::CleanupGraphics => {
+                self.caps.is_graphics_usable() && self.graphics_enabled
+            }
             _ => true,
         }
     }
@@ -1251,6 +1344,30 @@ mod tests {
     }
 
     #[test]
+    fn graphics_policy_suppresses_pixel_escapes_even_on_a_capable_terminal() {
+        let caps = Capabilities {
+            kitty_graphics: true,
+            ..Capabilities::default()
+        };
+        let mut emitter = recording(caps, false);
+        emitter.set_graphics_enabled(false);
+        emitter.emit(Effect::Graphics("\x1b_Gi=1;AAAA\x1b\\".to_string()));
+        emitter.cleanup();
+        assert!(
+            effects(&mut emitter).is_empty(),
+            "graphics off writes no pixel escapes: {:?}",
+            effects(&mut emitter)
+        );
+
+        emitter.set_graphics_enabled(true);
+        emitter.emit(Effect::Graphics("\x1b_Gi=2;BBBB\x1b\\".to_string()));
+        assert!(matches!(
+            effects(&mut emitter).last(),
+            Some(Effect::Graphics(sequence)) if sequence.contains("Gi=2")
+        ));
+    }
+
+    #[test]
     fn recording_sink_asserts_synchronized_framing() {
         let caps = Capabilities {
             synchronized_output: true,
@@ -1297,9 +1414,8 @@ mod tests {
                     slot: ColorSlot::Foreground,
                     saved: Some(Rgb::new(9, 8, 7)),
                 },
-                // `CleanupGraphics` is recorded even though the text-only
-                // terminal sink turns it into a no-op.
-                Effect::CleanupGraphics,
+                // A text-only profile never writes the graphics delete-all
+                // escape, even during cleanup.
             ]
         );
     }
@@ -1369,7 +1485,6 @@ mod tests {
                     index: 15,
                     color: None,
                 },
-                Effect::CleanupGraphics,
             ]
         );
     }
@@ -1399,7 +1514,6 @@ mod tests {
                     fg: Some(Rgb::new(4, 5, 6)),
                     bg: Some(Rgb::new(7, 8, 9)),
                 },
-                Effect::CleanupGraphics,
             ]
         );
     }
@@ -1412,12 +1526,48 @@ mod tests {
         emitter.set_selection_colors(Rgb::new(1, 1, 1), Rgb::new(2, 2, 2), None, None);
         emitter.cleanup();
         assert!(
-            effects(&mut emitter)
-                .iter()
-                .all(|effect| matches!(effect, Effect::CleanupGraphics)),
-            "{:?}",
+            effects(&mut emitter).is_empty(),
+            "text-only cleanup writes no escapes: {:?}",
             effects(&mut emitter)
         );
+    }
+
+    #[test]
+    fn probe_query_omits_graphics_when_the_policy_is_off() {
+        let on = probe_query_sequence(true);
+        assert!(on.contains("\x1b_Gi=31"), "{on:?}");
+        let off = probe_query_sequence(false);
+        assert!(!off.contains("\x1b_G"), "{off:?}");
+        assert!(off.contains("\x1b[?2026$p"), "non-pixel probes still run");
+        assert!(off.contains("\x1b[16t"), "cell size still probes");
+    }
+
+    #[test]
+    fn disabling_color_management_restores_owned_colors_immediately() {
+        let mut emitter = recording(Capabilities::text_only(), true);
+        emitter.set_default_color(
+            ColorSlot::Foreground,
+            Rgb::new(1, 2, 3),
+            Some(Rgb::new(9, 8, 7)),
+        );
+        emitter.set_cursor_color(Rgb::new(7, 7, 7), None);
+        emitter.set_manage_colors(false);
+        let after_disable = effects(&mut emitter).to_vec();
+        assert!(after_disable.iter().any(|effect| matches!(
+            effect,
+            Effect::RestoreDefaultColor {
+                slot: ColorSlot::Foreground,
+                saved: Some(_),
+            }
+        )));
+        assert!(after_disable
+            .iter()
+            .any(|effect| matches!(effect, Effect::RestoreCursorColor(None))));
+
+        // Future ownership is suppressed; cleanup does not restore twice.
+        emitter.set_palette_color(1, Rgb::new(1, 1, 1), None);
+        emitter.cleanup();
+        assert_eq!(effects(&mut emitter), after_disable.as_slice());
     }
 
     #[test]

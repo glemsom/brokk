@@ -1,0 +1,182 @@
+# Kitty and Ghostty smoke checklist
+
+This is the manual acceptance pass for the rich TUI feature set. Run it in a real
+Kitty and a real Ghostty window, and again under each degradation condition.
+Headless CI can verify the effects seam, layouts, and state machines, but it
+cannot validate actual pixel compositing, terminal font fallback, pointer
+shapes, or host clipboard behavior. No screenshots can be produced in the
+headless build environment; attach real screenshots and a short design-review
+note against `example-mockup.png` when performing this checklist.
+
+## Preconditions
+
+- Set up a throwaway provider/model with a short streaming answer and a vision
+  model (or a locally mocked provider) so turns finish quickly.
+- Have one PNG screenshot, one JPEG, one animated GIF, and one unsupported file
+  (for example `notes.txt`) available on disk.
+- Confirm `~/.config/brokk/config.toml` starts with:
+
+  ```toml
+  [terminal]
+  manage_colors = true
+  graphics = "auto"
+  motion = "full"
+  notifications = true
+
+  [provider]
+  vision = true
+  ```
+
+- Save a copy of the config before the run so settings persistence can be
+  checked. Delete session state only after collecting evidence.
+
+## Layout and baseline
+
+- [ ] Launch Brokk at 120x40 and at 80x24. The top rail is one row of tabs, the
+      main window is bordered, the trust rail is on the right at wide widths and
+      hidden below 72 columns, and the composer sits at the bottom with its
+      footer hint.
+- [ ] The shell matches `example-mockup.png`'s intent: top rail, main window,
+      trust rail, composer, layered chrome when graphics are supported.
+- [ ] The face portrait appears in the trust rail at wide heights and shrinks or
+      gives way before core telemetry at short heights.
+- [ ] Resize while idle and while streaming. No stale image, stretched card,
+      duplicated tab, or clipped composer remains after the debounce settles.
+- [ ] The terminal title and progress indicator change only on turn state
+      changes, not on every streamed token. Title returns to `brokk · main` when
+      idle and progress clears on completion/interruption.
+
+## Streaming and transcript
+
+- [ ] Send a prompt with fenced code, a diff, a table, inline links, and a bare
+      URL. Text streams token-by-token without tearing or flicker.
+- [ ] Code cards show language, optional filename, line count, and `[copy]`.
+      Copy yields exactly the source with no fence, header, gutters, or escapes.
+- [ ] Diff cards color additions/removals and copy the original patch
+      byte-for-byte. Tables wrap by width and keep alignment and row separation.
+- [ ] Links are clickable with the expected pointer shape; unsafe schemes and
+      malformed targets are not clickable. Hover never starts a selection.
+- [ ] Drag-select across prose, code, a link, and a tool card. The copied text is
+      exactly the visible plain rows via OSC 52, with no hidden URLs or escapes.
+      Drag-select wins over link/card hitboxes.
+
+## Tool cards, retry, and errors
+
+- [ ] Run a command with short output and one with more than 12 logical lines.
+      The running timer updates in place; the long card collapses with an exact
+      `N lines hidden · expand` control and expands/collapses without losing
+      state across scroll, streaming, resize, or tab switch.
+- [ ] Copy a tool command exactly; retry a failed call. Retry starts a normal
+      visible turn with the command and compact failure summary, respects a busy
+      queue, and does not execute bash directly.
+- [ ] Induce a provider/harness error. It renders as a distinct error block, the
+      session stays alive, progress switches to error, and the next turn works.
+- [ ] Send Esc during a streaming turn and during a bash call. Partial text is
+      kept, the child process group is killed, progress clears, and the session
+      remains usable.
+
+## Command palette, mission control, and toasts
+
+- [ ] `Ctrl+K` opens the palette from ordinary input. Typing filters only the
+      palette, never the composer/picker/transcript. Esc closes it. Run tab,
+      copy, scroll, settings, mission-control, and quit actions and confirm they
+      match their direct shortcuts.
+- [ ] `F3` opens mission control with one card per tab. Up/Down, Enter, click,
+      Esc, and a second `F3` behave as documented. With one tab the overlay still
+      works. The palette's mission-control entry opens the same overlay.
+- [ ] Spawn two or three subagents. Completion/failure raises at most three
+      toasts, oldest first; hovering pauses dismissal, leaving resumes it, and a
+      click focuses the target tab and dismisses that toast. Toasts never cover
+      the composer.
+- [ ] With `terminal.notifications = false`, no desktop notification appears.
+      With it true, notifications appear only when the terminal was explicitly
+      unfocused and never more than once per three seconds.
+
+## Images
+
+- [ ] Paste a screenshot with the Kitty clipboard. A chip appears with MIME,
+      size, and remove hint; `Ctrl+X` removes the most recent image. Send it and
+      confirm the provider receives it and the transcript records metadata/path.
+- [ ] Drag a local PNG or a `file://` URL onto the terminal. It attaches through
+      validation; ordinary text paste still inserts text and a rejected drop
+      never leaks the raw path.
+- [ ] Attach four images, then a fifth. The fifth is rejected with the documented
+      count/byte/dimension hint. Try an unsupported file, an oversized image, and
+      an animated GIF; confirm actionable statuses and the first-frame note.
+- [ ] Send an assistant message containing `![alt](local.png)`. It renders inline
+      after the message. Remote, missing, and unsafe targets keep alt text and
+      are never fetched.
+- [ ] With graphics on, scroll a tall image partially off-screen and back. It is
+      cropped while visible, culled off-screen, and re-placed without
+      retransmission. Open zoom; the image appears above text, inline placements
+      disappear, Esc/click closes and restores them.
+- [ ] With graphics off (or in tmux/zellij), the same image shows a readable
+      placeholder with `click to zoom · open · copy`, sized stably while text
+      streams. Zoom shows the text placeholder; no pixel escape leaks.
+
+## Settings and degradation passes
+
+Repeat the whole flow, or the listed subset, under each condition:
+
+- [ ] **Graphics off**: set `graphics = "off"` from Settings and save. Pixel
+      chrome, face, inline images, and zoom turn off immediately without a
+      restart; text layout and all interactions remain. Re-enable it and confirm
+      chrome returns after the debounce. Restart and confirm the persisted value.
+- [ ] **Multiplexer**: run inside tmux and inside zellij. Confirm the same
+      text-only path, correct resize handling, palette ownership of tmux/zellij
+      panes where allowed, and no graphics query or placement escapes.
+- [ ] **Reduced motion**: set `motion = "reduced"`. The busy indicator is static,
+      while streaming, timers, toasts, and progress stay live. Restart and
+      confirm it persists.
+- [ ] **Color management off**: set `manage_colors = false` and save. Existing
+      brand colors are restored immediately, no new palette/cursor/selection/
+      default-color sequences are written, and the terminal keeps its own colors.
+      Re-enable and confirm brand colors return. Restart and confirm persistence.
+- [ ] **Notifications off**: set `notifications = false`. Finish an unfocused
+      turn and confirm no notification while the in-app status/toast is intact.
+      Restart and confirm it persists.
+- [ ] **Vision off**: set `vision = false`. Attach an image and send. The turn is
+      rejected with a clear composer status and the chip stays attached; no image
+      is silently dropped. Restart and confirm it persists.
+- [ ] **Unknown/text-only terminal**: run in a basic terminal or with a probe
+      that does not answer. There are no pixel escapes, placeholders are
+      readable, and the session stays fully usable.
+
+## Overlays, tabs, and focus precedence
+
+- [ ] Open settings, the command palette, the skill picker, `@` autocomplete,
+      mission control, and zoom in turn. Each owns input while open, hides or
+      dims shell chrome as designed, and restores the previous shell/chrome
+      state on close.
+- [ ] Switch tabs while images, a zoom overlay, a tool card, and a queue chip are
+      present. Placements and state are cleaned for the outgoing tab and rebuilt
+      for the incoming one; no stale rows, images, chips, or hitboxes remain.
+- [ ] Type while a turn is busy. The message queues with a chip; sending on a
+      different tab keeps queues isolated. The chip, image chip row, status
+      line, and toasts never overlap the composer input or each other.
+- [ ] Click a tab, trust-rail copy affordance, link, tool expand/collapse, retry,
+      mission card, toast, and zoom block. Clicks resolve at the correct
+      precedence, and a stale hitbox after resize is harmless.
+- [ ] With several subagent tabs, slash commands stay main-tab only; follow-up
+      text on subagent tabs still sends normally.
+
+## Exit and cleanup
+
+- [ ] `Ctrl+C` from idle and from a running turn. The alternate screen, mouse
+      capture, bracketed paste, keyboard enhancements, colors, selection,
+      cursor, focus reporting, progress, and graphics are restored.
+- [ ] Force a panic in a development build (or use an injected panic path) while
+      graphics/colors are active. The panic hook performs the same cleanup and
+      the shell prompt is usable, with no stale images or palette residue.
+- [ ] Exit and relaunch. Settings persist; no stale graphics or palette values
+      survive the previous process.
+
+## Evidence for design review
+
+- [ ] Capture Kitty and Ghostty screenshots for: idle shell, streaming answer
+      with code/diff/table, tool cards collapsed/expanded, command palette,
+      mission control with toasts, image chip/composer, inline images, and zoom.
+- [ ] Capture one screenshot each for graphics off, tmux/zellij, reduced motion,
+      and manage-colors off.
+- [ ] Write a short note comparing the captured frames to `example-mockup.png`:
+      what matches, intentional deviations, and any follow-up polish items.

@@ -510,7 +510,6 @@ pub const COLOR_QUERY_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Owns the terminal while the TUI runs and restores it on drop.
 pub struct TerminalGuard {
-    saved: SavedColors,
     keyboard_enhanced: bool,
     restored: bool,
     effects: Effects,
@@ -574,7 +573,6 @@ impl TerminalGuard {
 
         match setup {
             Ok(keyboard_enhanced) => Ok(Self {
-                saved,
                 keyboard_enhanced,
                 restored: false,
                 effects,

@@ -162,10 +162,12 @@ impl RetryCall {
 
     /// The first non-empty output lines, capped for a compact retry message.
     pub fn error_lines(&self) -> Vec<String> {
-        self.outcome
-            .inline
-            .then(|| tool_output_lines(&self.outcome))
-            .unwrap_or_default()
+        let lines = if self.outcome.inline {
+            tool_output_lines(&self.outcome)
+        } else {
+            Vec::new()
+        };
+        lines
             .into_iter()
             .filter(|line| !line.trim().is_empty())
             .take(RETRY_ERROR_LINES)
@@ -1062,6 +1064,7 @@ pub fn build_transcript_rows_with_cell(
 }
 
 /// Wraps a styled markdown line to `width` columns, preserving span styles.
+#[cfg(test)]
 pub(crate) fn wrap_line_spans(line: &Line<'static>, width: usize) -> Vec<Vec<Span<'static>>> {
     wrap_line_spans_with_offsets(line, width)
         .into_iter()

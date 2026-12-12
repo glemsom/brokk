@@ -320,17 +320,15 @@ fn parse_code_info(info: &str) -> (String, Option<String>) {
     let mut language = None;
     let mut filename = None;
     for token in info_tokens(info) {
-        if let Some((key, value)) = token.split_once('=') {
-            match key {
-                "title" | "filename" | "file" => {
-                    if !value.is_empty() {
-                        filename = Some(value.to_string());
-                    }
-                }
-                _ => {}
+        match token.split_once('=') {
+            Some((key, value))
+                if matches!(key, "title" | "filename" | "file") && !value.is_empty() =>
+            {
+                filename = Some(value.to_string());
             }
-        } else if language.is_none() {
-            language = Some(token);
+            Some(_) => {}
+            None if language.is_none() => language = Some(token),
+            None => {}
         }
     }
     (language.unwrap_or_default(), filename)
@@ -506,9 +504,9 @@ fn code_header(block: &CodeBlock, width: usize) -> MarkdownRow {
 }
 
 fn diff_line_style(line: &str) -> Style {
-    let color = if line.starts_with("+++") || line.starts_with("---") {
-        theme::MUTED
-    } else if line.starts_with("diff ")
+    let color = if line.starts_with("+++")
+        || line.starts_with("---")
+        || line.starts_with("diff ")
         || line.starts_with("index ")
         || line.starts_with("new file ")
         || line.starts_with("deleted file ")
@@ -667,8 +665,7 @@ fn bare_url_at(source: &str, index: usize) -> Option<(String, LinkTarget, usize)
         .unwrap_or(rest.len());
     let mut candidate = &rest[..end];
     loop {
-        let trimmed =
-            candidate.trim_end_matches(|ch: char| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'));
+        let trimmed = candidate.trim_end_matches(['.', ',', ';', ':', '!', '?']);
         if trimmed.ends_with(')') && trimmed.matches(')').count() > trimmed.matches('(').count() {
             candidate = &trimmed[..trimmed.len() - 1];
             continue;

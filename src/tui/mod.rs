@@ -57,7 +57,7 @@ use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::attachment::{
     self, Attachment, AttachmentOrigin, ClipboardPush, KittyClipboardAssembler,
 };
-use crate::config::Config;
+use crate::config::{Config, GraphicsMode, MotionMode};
 use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
@@ -79,6 +79,7 @@ use crate::tui::transcript::{
 use crate::tui::trust_panel::{Face, TrustInfo};
 
 pub use crate::tui::transcript::{build_transcript_rows, tool_block_body, wrap_text};
+#[cfg(test)]
 pub(crate) use crate::tui::transcript::{error_heading, plain_row, wrap_line_spans};
 
 /// Everything the TUI needs from the rest of the program.
@@ -693,6 +694,28 @@ impl App {
         self.capabilities = capabilities;
     }
 
+    /// Whether the user has allowed pixel graphics (`terminal.graphics`).
+    fn graphics_enabled(&self) -> bool {
+        self.deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminal
+            .graphics
+            == GraphicsMode::Auto
+    }
+
+    /// Whether the user asked for reduced motion (`terminal.motion`).
+    fn motion_reduced(&self) -> bool {
+        self.deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminal
+            .motion
+            == MotionMode::Reduced
+    }
+
     /// The pixel-chrome controller (diagnostics/tests).
     pub fn chrome(&self) -> &graphics::ChromeController {
         &self.chrome
@@ -743,7 +766,11 @@ impl App {
     /// debounces changes and reuses unchanged image ids.
     fn update_chrome(&mut self) {
         let palette = graphics::ChromePalette::brand();
-        let spec = if self.overlay_open() {
+        let spec = if !self.graphics_enabled() {
+            // `graphics = "off"` is a policy, not just a capability fallback:
+            // no new pixel chrome is planned even on a capable terminal.
+            None
+        } else if self.overlay_open() {
             Some(graphics::plan_overlay_chrome(
                 self.viewport,
                 self.overlay_card().unwrap_or_default(),
@@ -781,7 +808,11 @@ impl App {
 
     /// Whether inline images may be drawn for the current UI state.
     fn inline_visible(&self) -> bool {
-        self.settings.is_none() && !self.palette.open && !self.picker.open
+        self.graphics_enabled()
+            && self.settings.is_none()
+            && !self.palette.open
+            && !self.mission.open
+            && !self.picker.open
     }
 
     /// Re-plans inline images after the transcript layout is known.
@@ -1610,9 +1641,7 @@ impl App {
         mime: Option<&str>,
         origin: AttachmentOrigin,
     ) -> Result<Attachment, String> {
-        if let Err(message) = self.check_attachment_capacity() {
-            return Err(message);
-        }
+        self.check_attachment_capacity()?;
         match attachment::store(&self.deps.session, bytes, mime, origin) {
             Ok(attachment) => {
                 self.insert_pending_attachment(attachment);
@@ -1633,9 +1662,7 @@ impl App {
         path: &std::path::Path,
         origin: AttachmentOrigin,
     ) -> Result<Attachment, String> {
-        if let Err(message) = self.check_attachment_capacity() {
-            return Err(message);
-        }
+        self.check_attachment_capacity()?;
         match attachment::store_path(&self.deps.session, path, origin) {
             Ok(attachment) => {
                 self.insert_pending_attachment(attachment);
@@ -2514,12 +2541,16 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let manage_colors = deps
-        .config
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .terminal
-        .manage_colors;
+    let (manage_colors, graphics_allowed) = {
+        let config = deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            config.terminal.manage_colors,
+            config.terminal.graphics == GraphicsMode::Auto,
+        )
+    };
 
     let mut guard = TerminalGuard::enter(manage_colors)?;
     let backend = CrosstermBackend::new(io::stdout());
@@ -2527,15 +2558,20 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
     terminal.clear()?;
 
     // Probe once after entering the alternate screen. Results are advisory:
-    // slow/malformed/missing replies leave the terminal text-only.
-    let capabilities = effects::probe();
+    // slow/malformed/missing replies leave the terminal text-only. With
+    // graphics off the probe omits the Kitty graphics query entirely.
+    let capabilities = effects::probe_with_graphics(graphics_allowed);
     guard.set_capabilities(capabilities.clone());
 
     // Query graphics only after entering the alternate screen; a failure or a
     // halfblock-only terminal simply yields the styled text placeholder.
-    let face = ratatui_image::picker::Picker::from_query_stdio()
-        .ok()
-        .and_then(|picker| Face::load(&picker));
+    let face = if graphics_allowed {
+        ratatui_image::picker::Picker::from_query_stdio()
+            .ok()
+            .and_then(|picker| Face::load(&picker))
+    } else {
+        None
+    };
 
     let mut app = App::new(deps, face);
     app.set_capabilities(capabilities);
@@ -2590,6 +2626,17 @@ async fn event_loop(
     app.start_chrome(effects, Instant::now());
 
     loop {
+        // Settings can toggle color ownership mid-session; apply the latest
+        // policy before drawing so the next frame never writes a stale escape.
+        let manage_colors = app
+            .deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminal
+            .manage_colors;
+        effects.set_manage_colors(manage_colors);
+
         // Wrap every draw in synchronized output when the terminal supports
         // it, so streaming updates never tear.
         effects.begin_frame();
@@ -2600,6 +2647,10 @@ async fn event_loop(
             app.flush_graphics(effects);
         }
         effects.end_frame();
+        // Apply the graphics policy after this frame's flush: turning graphics
+        // off lets the frame that hid the placements delete them first, and
+        // turning them on is ready before the next debounced placement.
+        effects.set_graphics_enabled(app.graphics_enabled());
         draw_result?;
         if app.quit {
             break;
@@ -2822,13 +2873,15 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_top_rail(frame, &mut areas, app);
     render_main(frame, &mut areas, app);
     let trust_highlight = app.trust_copy_focus.or_else(|| app.hovered_copy_field());
-    let copies = trust_panel::render(
-        frame,
-        areas.trust,
-        &app.trust,
-        &mut app.face,
-        trust_highlight,
-    );
+    // The face is a pixel surface too: with graphics off the rail keeps its
+    // text fallback instead of drawing through the image protocol.
+    let mut hidden_face = None;
+    let face = if app.graphics_enabled() {
+        &mut app.face
+    } else {
+        &mut hidden_face
+    };
+    let copies = trust_panel::render(frame, areas.trust, &app.trust, face, trust_highlight);
     app.trust_copy_hitboxes = copies;
     render_composer(frame, &areas, app);
     render_tab_tooltip(frame, app);
@@ -3013,6 +3066,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         .map(|card| now.saturating_duration_since(card.started).as_secs())
         .max()
         .unwrap_or(0);
+    let draw_pixel_images = app.graphics_enabled() && app.capabilities.is_graphics_usable();
     let key = TranscriptCacheKey {
         tab: tab_index,
         width,
@@ -3078,7 +3132,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
             transcript::styled_transcript_row_with_hover(row, index, &app.selection, hover)
         })
         .collect();
-    if app.capabilities.is_graphics_usable() {
+    if draw_pixel_images {
         // The pixel image covers the reserved block; blank the text placeholder
         // so it never bleeds through transparent parts of the image.
         for image in &artifact.images {
@@ -3135,7 +3189,7 @@ fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     frame.render_widget(Clear, outer);
     frame.render_widget(block, outer);
     if inner.width > 0 && inner.height > 0 {
-        if app.capabilities.is_graphics_usable() {
+        if app.graphics_enabled() && app.capabilities.is_graphics_usable() {
             app.zoom_rect = Some(inner);
         } else {
             let lines = vec![
@@ -3251,7 +3305,13 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
 
     let left = if busy {
         const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        let glyph = FRAMES[app.spinner % FRAMES.len()];
+        // Reduced motion keeps a static working marker instead of animating
+        // the spinner, while still telling the user the turn is live.
+        let glyph = if app.motion_reduced() {
+            "●"
+        } else {
+            FRAMES[app.spinner % FRAMES.len()]
+        };
         Line::from(vec![
             Span::styled(format!(" {glyph} "), theme::accent_bold()),
             Span::styled("working", theme::accent()),
@@ -4342,6 +4402,72 @@ mod tests {
     }
 
     #[test]
+    fn graphics_off_suppresses_chrome_and_inline_pixels_on_a_capable_terminal() {
+        let mut app = graphical_app();
+        app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
+        let attachment = test_attachment(&app, "off-image", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+
+        let text = draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        assert_eq!(app.inline_controller().placement_count(), 0);
+        assert!(flush_graphics(&mut app).is_empty());
+        assert!(text.contains("off-image.png"), "{text}");
+        assert!(text.contains("80×40"), "{text}");
+
+        // Turning graphics back on reuses the already-probed capabilities and
+        // restores pixel chrome after the normal debounce, without a restart.
+        app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Auto;
+        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        assert!(
+            app.chrome().layer().placement_count() > 0,
+            "graphics can be re-enabled at runtime"
+        );
+    }
+
+    #[test]
+    fn reduced_motion_freezes_the_busy_spinner() {
+        let mut app = sample_app();
+        app.deps.config.write().unwrap().terminal.motion = MotionMode::Reduced;
+        app.tabs[0].cancel = Some(CancellationToken::new());
+
+        let first = draw(&mut app, 120, 40);
+        assert!(first.contains("● working"), "{first}");
+        app.spinner = 7;
+        let second = draw(&mut app, 120, 40);
+        assert_eq!(first, second, "reduced motion never animates the spinner");
+    }
+
+    #[test]
+    fn saving_graphics_off_from_settings_takes_effect_immediately_and_persists() {
+        let mut app = graphical_app();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        app.deps.config_path = Some(path.clone());
+
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        settings_navigate_to(&mut app, crate::tui::settings::Target::Graphics);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+        assert!(app.settings.is_none(), "{:?}", app.settings);
+        assert_eq!(
+            app.deps.config.read().unwrap().terminal.graphics,
+            GraphicsMode::Off
+        );
+        assert_eq!(
+            Config::load_from(&path).unwrap().terminal.graphics,
+            GraphicsMode::Off
+        );
+        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        assert!(flush_graphics(&mut app).is_empty());
+    }
+
+    #[test]
     fn inline_image_placeholder_snapshots_cover_wide_and_narrow_transcripts() {
         let mut app = sample_app();
         let attachment = Attachment {
@@ -4469,6 +4595,32 @@ mod tests {
             )),
             "tab switch deletes the image: {effects:?}"
         );
+    }
+
+    #[test]
+    fn mission_control_hides_inline_pixels_and_restores_them_when_closed() {
+        let mut app = graphical_app();
+        let attachment = test_attachment(&app, "mission-image", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.inline_controller().placement_count(), 1);
+        flush_graphics(&mut app);
+
+        app.open_mission_control();
+        draw(&mut app, 120, 40);
+        assert_eq!(app.inline_controller().placement_count(), 0);
+        let effects = flush_graphics(&mut app);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("a=d")
+            )),
+            "mission control culls the inline placement: {effects:?}"
+        );
+
+        app.close_mission_control();
+        draw(&mut app, 120, 40);
+        assert_eq!(app.inline_controller().placement_count(), 1);
     }
 
     #[test]

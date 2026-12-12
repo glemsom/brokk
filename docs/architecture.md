@@ -449,7 +449,9 @@ toggle, terminal color takeover, graphics (`auto`/`off`), motion
 (`full`/`reduced`), and notifications. `api_key_env` is shown read-only because
 it is the *name* of a secret variable, never the secret itself. Disabling vision
 rejects an attachment-bearing turn before it starts, with a composer/status
-message; it never silently drops images.
+message; it never silently drops images. Saving applies the terminal toggles
+live through the effects seam (see the degradation matrix below) and persists
+them in `config.toml`, so the next launch starts with the same policy.
 
 The TUI owns:
 
@@ -575,6 +577,23 @@ Unsupported terminals degrade silently: `Effects` gates progress and focus
 effects on `Capabilities`, while title/notification sequences are best-effort
 informational escapes that text-only terminals ignore.
 
+The configuration policy is a separate gate from the probed capability profile.
+`terminal.graphics = "off"` omits the Kitty graphics query at startup, suppresses
+`Effect::Graphics`/`Effect::CleanupGraphics` even on a capable terminal, and makes
+`App` plan no shell chrome, inline image, zoom, or face placement. Saving the
+toggle takes effect live: turning it off lets the next frame delete existing
+placements before suppression starts, and turning it on reuses the already-probed
+profile after the normal chrome debounce, so no restart is needed. A terminal in
+tmux/zellij uses the same text path because the multiplexer keeps
+`is_graphics_usable()` false. `terminal.motion = "reduced"` freezes the busy
+spinner (the last glyph stays put instead of animating); it does not change
+transcript layout, streaming, or image placement. `terminal.notifications` is
+read from the shared config on each chrome snapshot, so disabling it stops
+completion/failure notifications immediately. `terminal.manage_colors` is synced
+into the effects seam before every frame: disabling it restores the captured
+default/palette/cursor/selection values immediately and then suppresses all
+ownership sequences; re-enabling it re-applies the brand values.
+
 Brand ownership covers more than the default fg/bg. `src/tui/theme.rs` defines
 `ANSI_PALETTE` (16 fixed RGB entries: near-black, red, green, amber, blue,
 violet, cyan, text, then brighter variants), `CURSOR` (= accent), and
@@ -657,9 +676,10 @@ Integration rules:
   chrome after layout; the event loop drains `take_effects()` and emits each as
   `Effect::Graphics` *after* `terminal.draw` and before ending synchronized
   output. Render code never writes escapes.
-- With graphics off, unusable, or inside a multiplexer (`is_graphics_usable()`
-  false) the controller holds no placements and emits nothing; every surface
-  keeps its existing text layout and border.
+- With graphics off (policy) or unusable (capability/multiplexer) the controller
+  holds no placements and emits nothing; every surface keeps its existing text
+  layout and border. The two gates are independent, so a capable terminal can be
+  configured off and re-enabled without a restart.
 - Shell chrome belongs to the shell, not one tab, so switching tabs reuses the
   same image ids with no retransmission. While settings, the command palette,
   the skill picker, or `@` autocomplete is open, the shell plan is replaced by
@@ -920,6 +940,26 @@ it.
 - `brokk ctl skill <name>` prints the fixed header + body stripped of
   frontmatter, body capped at 32 KiB; unknown name exits 1.
 
+### Degradation matrix
+
+Every feature is usable without the optional terminal capabilities. The same
+settings/config fields drive the policy at runtime.
+
+| Condition | Behavior |
+|---|---|
+| Kitty or Ghostty with graphics on | Pixel chrome behind text, inline transcript images with sliced scroll/zoom, face image; text, selection, and copy remain ordinary cells. |
+| `terminal.graphics = "off"` | No graphics query or pixel escapes; text-only chrome borders, image placeholders, and face fallback. The toggle applies live and persists. |
+| tmux or zellij | `multiplexer` is recorded, `is_graphics_usable()` is false; full text UI, links, palette, mission control, toasts, and image metadata all still work. |
+| No Kitty graphics / unknown terminal | Probe degrades to `Capabilities::text_only()`; no pixel escapes, same text surfaces. |
+| `terminal.motion = "reduced"` | Busy spinner is static; streamed text, timers, and toasts still update. |
+| `terminal.notifications = false` | Completion/failure OSC notifications are suppressed; in-app status and toasts are unchanged. |
+| Terminal unfocused unknown | Notifications stay silent until focus reporting explicitly reports `FocusLost`. |
+| `terminal.manage_colors = false` | Startup query and every palette/cursor/selection/default-color sequence are skipped; disabling live restores captured values first. |
+| Clipboard paste unsupported | Kitty `OSC 5522` images are not available; ordinary bracketed-text paste and drag/drop path detection still work. |
+| `provider.vision = false` | An attachment-bearing turn is rejected before it starts with a composer/status message; attached chips are never silently dropped. |
+| No background HTML/image compositing | Inline/zoom image blocks keep readable placeholder rows (filename, MIME, size, dimensions, actions); copy text never includes image metadata. |
+| Panic or clean exit | Idempotent effects cleanup restores colors, clears progress/focus reporting, and deletes graphics only when the profile/policy allowed them. |
+
 ## Visual contract
 
 The palette is a fixed brand set defined in `tui/theme.rs` and used by every
@@ -941,4 +981,12 @@ footer hint line. Emojis and box drawing must render cleanly in Ghostty/kitty.
 - prompt renderer snapshots.
 - skill loader (collision, malformed, rescan).
 - TUI frames via `ratatui::backend::TestBackend` + insta.
+- Degradation regressions: graphics off on a capable profile, runtime
+  graphics re-enable, reduced motion spinner, live color-management toggles,
+  notification gating/rate limiting, image culling/cache reuse, overlay chrome
+  replacement/restore, and cleanup idempotence (including no graphics escape on
+  a text-only profile).
 - devbox configuration and toolchain pinning.
+
+Manual real-terminal acceptance lives in `docs/kitty-smoke.md`; CI cannot verify
+actual Kitty/Ghostty compositing.

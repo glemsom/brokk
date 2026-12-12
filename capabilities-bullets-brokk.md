@@ -134,6 +134,26 @@ Invoke a skill with: brokk ctl skill <name>  (paths below also point at supporti
 - Settings pane: user-facing configuration, including provider/model selection and the extra writable sandbox paths (extras)
 - Drag-select copies exactly the rendered rows (ANSI stripped) via the OSC 52 clipboard
 
+### Rich TUI support and fallbacks
+
+The full experience targets Kitty and Ghostty, but every feature degrades to a usable text UI. Settings are persisted in `config.toml` and terminal toggles apply live.
+
+| Feature | Kitty / Ghostty | Fallback / policy |
+|---|---|---|
+| Layered chrome (top rail, main window, trust rail, composer) | Pixel cards and focus glow behind ordinary text cells | Same bordered text layout; tmux/zellij, unknown terminals, or `graphics = "off"` emit no pixel escapes |
+| Inline images and zoom | Sliced Kitty graphics placements, zoom at positive z | Readable placeholder with filename, MIME, size, dimensions, `click to zoom · open · copy`; copy never includes image metadata |
+| Face portrait | Image protocol in the trust rail | Quiet text mark when graphics are unavailable or off |
+| Image input | Kitty clipboard paste, drag/drop `file://`/local paths, markdown local images, 4-image limits | Bracketed-text paste still works; unsupported/remote/oversized inputs are rejected with a clear composer status; `vision = false` rejects before a turn starts |
+| Selection and copy | Drag-select via OSC 52; links/cards/tools keep plain copy text | Same behavior without graphics; hover never starts a selection and drag-select beats hitboxes |
+| Terminal chrome | Title, OSC 9;4 progress, OSC notifications, focus reporting | Progress/focus effects are capability-gated; notifications are off unless enabled, unfocused, and rate-limited |
+| Colors | Brand default fg/bg, 16 ANSI entries, cursor, selection | `manage_colors = false` skips all ownership queries/sequences and restores captured values live |
+| Motion | Animated busy spinner | `motion = "reduced"` keeps a static working marker; animated GIFs always flatten to a first frame with a note |
+| Overlays | Command palette (`Ctrl+K`), mission control (`F3`), settings (`Ctrl+S`/`F2`), pickers, zoom | All are plain cell surfaces with the same input ownership and keyboard paths; dim/card pixel chrome is optional |
+| Toast notifications | In-app capped stack; optional desktop completion/failure notification | Toasts work with one tab and graphics off; desktop notifications require `terminal.notifications`, an explicit unfocused signal, and rate limiting |
+| Cleanup | Restores colors, progress, focus reporting, and graphics | Idempotent on clean exit and panic; text-only profiles write no graphics escapes |
+
+Real compositing and pointer behavior cannot be validated in headless CI; `docs/kitty-smoke.md` is the manual checklist for Kitty and Ghostty.
+
 ### Diagnostics and build
 - Must use devbox to build and test (So this can easily be reproduced). Tests should be efficient to run, and not prolong the build/development phase too much
 

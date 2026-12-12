@@ -825,10 +825,7 @@ mod tests {
             app.handle_key(key(KeyCode::Char(ch)));
         }
         assert_eq!(
-            app.palette
-                .selected_match()
-                .map(|hit| hit.entry.label)
-                .as_deref(),
+            app.palette.selected_match().map(|hit| hit.entry.label),
             Some("Mission control")
         );
         app.handle_key(key(KeyCode::Enter));
