@@ -20,9 +20,9 @@ expression: text
   │── Features ──                                                            │  
   │  skills                  enabled                                         │  
   │  terminal colors         brokk owns OSC 10/11 (next launch)              │  
-  │── Actions ──                                                             │  
-  │  save                    write config.toml & apply                       │  
-  │  cancel                  discard changes                                 │  
+  │  graphics                auto · use probed capabilities                  │  
+  │  motion                  full                                            │  
+  │  notifications           enabled                                         │  
   │↑/↓ move   Enter edit/toggle   Del remove path   Ctrl+S save   Esc cancel │  
   │  🔒  keys stay in env vars — never stored in config.toml                  │  
   ╰──────────────────────────────────────────────────────────────────────────╯

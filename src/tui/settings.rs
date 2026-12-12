@@ -20,7 +20,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::config::{Config, WireFormat};
+use crate::config::{Config, GraphicsMode, MotionMode, WireFormat};
 use crate::tui::theme;
 
 /// What the pane asks the TUI to do after a key or mouse event.
@@ -59,6 +59,12 @@ pub enum Target {
     SkillsEnabled,
     /// Terminal color takeover toggle.
     ManageColors,
+    /// Pixel graphics toggle (`Auto` / `Off`).
+    Graphics,
+    /// Motion toggle (`Full` / `Reduced`).
+    Motion,
+    /// Desktop notifications toggle.
+    Notifications,
     /// Save and apply.
     Save,
     /// Close without saving.
@@ -152,6 +158,9 @@ impl SettingsPane {
             Target::AddExtra,
             Target::SkillsEnabled,
             Target::ManageColors,
+            Target::Graphics,
+            Target::Motion,
+            Target::Notifications,
             Target::Save,
             Target::Cancel,
         ]);
@@ -248,6 +257,24 @@ impl SettingsPane {
                 self.config.terminal.manage_colors = !self.config.terminal.manage_colors;
                 self.error = None;
             }
+            Target::Graphics => {
+                self.config.terminal.graphics = match self.config.terminal.graphics {
+                    GraphicsMode::Auto => GraphicsMode::Off,
+                    GraphicsMode::Off => GraphicsMode::Auto,
+                };
+                self.error = None;
+            }
+            Target::Motion => {
+                self.config.terminal.motion = match self.config.terminal.motion {
+                    MotionMode::Full => MotionMode::Reduced,
+                    MotionMode::Reduced => MotionMode::Full,
+                };
+                self.error = None;
+            }
+            Target::Notifications => {
+                self.config.terminal.notifications = !self.config.terminal.notifications;
+                self.error = None;
+            }
             _ => {}
         }
     }
@@ -260,7 +287,12 @@ impl SettingsPane {
             Target::ContextWindow => self.begin_edit(TextTarget::ContextWindow),
             Target::SessionTurnCap => self.begin_edit(TextTarget::SessionTurnCap),
             Target::AddExtra => self.begin_edit(TextTarget::ExtraPath),
-            Target::WireFormat | Target::SkillsEnabled | Target::ManageColors => {
+            Target::WireFormat
+            | Target::SkillsEnabled
+            | Target::ManageColors
+            | Target::Graphics
+            | Target::Motion
+            | Target::Notifications => {
                 self.toggle_if_toggle();
             }
             Target::Save => return self.save(),
@@ -777,6 +809,34 @@ impl SettingsPane {
             },
             false,
         ));
+        rows.push(field(
+            Target::Graphics,
+            "graphics",
+            match self.config.terminal.graphics {
+                GraphicsMode::Auto => "auto · use probed capabilities".to_string(),
+                GraphicsMode::Off => "off · text only".to_string(),
+            },
+            false,
+        ));
+        rows.push(field(
+            Target::Motion,
+            "motion",
+            match self.config.terminal.motion {
+                MotionMode::Full => "full".to_string(),
+                MotionMode::Reduced => "reduced".to_string(),
+            },
+            false,
+        ));
+        rows.push(field(
+            Target::Notifications,
+            "notifications",
+            if self.config.terminal.notifications {
+                "enabled".to_string()
+            } else {
+                "disabled".to_string()
+            },
+            false,
+        ));
         rows.push(header("Actions"));
         rows.push(field(
             Target::Save,
@@ -947,6 +1007,20 @@ mod tests {
         navigate_to(&mut pane, Target::ManageColors);
         pane.handle_key(plain(KeyCode::Right));
         assert!(!pane.config().terminal.manage_colors);
+
+        navigate_to(&mut pane, Target::Graphics);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert_eq!(pane.config().terminal.graphics, GraphicsMode::Off);
+        pane.handle_key(plain(KeyCode::Char(' ')));
+        assert_eq!(pane.config().terminal.graphics, GraphicsMode::Auto);
+
+        navigate_to(&mut pane, Target::Motion);
+        pane.handle_key(plain(KeyCode::Right));
+        assert_eq!(pane.config().terminal.motion, MotionMode::Reduced);
+
+        navigate_to(&mut pane, Target::Notifications);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.config().terminal.notifications);
     }
 
     #[test]
