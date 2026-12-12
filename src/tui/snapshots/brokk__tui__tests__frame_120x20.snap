@@ -13,8 +13,8 @@ expression: text
 │                                                                                       │ │╰──────────────────────────╯│
 │                  Enter send    @ files    / skills    ⇧Enter newline                  │ │╭ TELEMETRY ───────────────╮│
 │                                                                                       │ ││Model  gpt-5              ││
-│      workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated      │ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
-│                                                                                       │ ││                          ││
+│      workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated      │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
+│                                                                                       │ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
 │                                                                                       │ │╰──────────────────────────╯│
 ╰───────────────────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮

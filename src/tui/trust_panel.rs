@@ -774,7 +774,7 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
             .map(|percent| format!("{percent:.1}%"))
             .unwrap_or_else(|| "—".to_string());
         let mut lines = vec![model_line(info)];
-        if inner.height >= 4 {
+        if inner.height >= 3 {
             lines.push(compact_metric_line(
                 "Cache",
                 &info.cache_line(),
@@ -782,6 +782,8 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
                 width,
                 theme::ACCENT,
             ));
+        }
+        if inner.height >= 4 {
             lines.push(compact_metric_line(
                 "Turns",
                 &turns,
@@ -1291,6 +1293,28 @@ mod tests {
                 "model leads telemetry at {width}x{height}: {first:?}\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn short_rails_keep_the_model_and_cache_visible() {
+        let text = draw(&populated(), 120, 20);
+        let lines: Vec<&str> = text.lines().collect();
+        let title = lines
+            .iter()
+            .position(|line| line.contains("TELEMETRY"))
+            .unwrap_or_else(|| panic!("telemetry card: {text}"));
+        assert!(
+            lines
+                .get(title + 1)
+                .is_some_and(|line| line.contains("gpt-5")),
+            "model leads telemetry: {text}"
+        );
+        assert!(
+            lines
+                .get(title + 2)
+                .is_some_and(|line| line.contains("Cache")),
+            "cache stays visible on short rails: {text}"
+        );
     }
 
     #[test]
