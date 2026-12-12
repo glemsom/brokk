@@ -36,7 +36,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use uuid::Uuid;
 
 use crate::config::Config;
 use crate::tui::composer::{Composer, ComposerAction};
@@ -46,20 +45,19 @@ use crate::tui::trust_panel::{Face, TrustInfo};
 
 /// Everything the TUI needs from the rest of the program.
 ///
-/// Ticket #3 introduces the real `Session`; until it lands the TUI takes the
-/// session id/dir it displays. Provider, sandbox, skills, and the agent runtime
-/// are added by their tickets.
+/// Ticket #4 ships the shell before the provider, sandbox, and skill types are
+/// wired in. Later tickets extend this struct additively:
+/// `provider: Arc<dyn Provider>` (#7/#16), `sandbox: Arc<Sandbox>` (#5), and
+/// `skills: SkillLoader` (#11).
 pub struct TuiDeps {
     /// Shared configuration (settings edits land in ticket #14).
     pub config: Arc<RwLock<Config>>,
+    /// This run's session (id + temp directory).
+    pub session: crate::session::Session,
     /// Workspace directory the session was launched from.
     pub workspace: PathBuf,
     /// Sandbox posture string: `bubblewrap` or `unsafe`.
     pub sandbox_posture: String,
-    /// Session GUID (ticket #3 will supply `Session::id`).
-    pub session_id: Uuid,
-    /// Session temp directory (ticket #3 will supply `Session::dir`).
-    pub session_dir: PathBuf,
 }
 
 /// The type of a transcript block.
@@ -213,8 +211,8 @@ impl App {
             posture: deps.sandbox_posture.clone(),
             workspace: deps.workspace.clone(),
             git_branch: crate::tui::trust_panel::read_git_branch(&deps.workspace),
-            session_id: deps.session_id.to_string(),
-            session_dir: deps.session_dir.clone(),
+            session_id: deps.session.id().to_string(),
+            session_dir: deps.session.dir().to_path_buf(),
             context_window,
             turns_used: 0,
             turn_cap,
@@ -973,17 +971,25 @@ mod tests {
     use ratatui::buffer::Buffer;
 
     fn fixed_deps() -> TuiDeps {
+        let session =
+            crate::session::Session::create_in(&std::env::temp_dir().join("brokk-tui-tests"))
+                .unwrap();
         TuiDeps {
             config: Arc::new(RwLock::new(Config::default())),
+            session,
             workspace: PathBuf::from("/home/brokk/workspace"),
             sandbox_posture: "bubblewrap".to_string(),
-            session_id: Uuid::parse_str("018f0a2c-1234-7abc-9def-0123456789ab").unwrap(),
-            session_dir: PathBuf::from("/run/brokk/018f0a2c"),
         }
     }
 
     fn sample_app() -> App {
-        App::new(fixed_deps(), None)
+        let mut app = App::new(fixed_deps(), None);
+        // Keep snapshots deterministic: a real session has a time-ordered id
+        // and a temp path, so pin the displayed values.
+        app.trust.session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
+        app.trust.session_dir = PathBuf::from("/run/brokk/018f0a2c");
+        app.trust.git_branch = "main".to_string();
+        app
     }
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {

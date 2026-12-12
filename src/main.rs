@@ -8,8 +8,8 @@ use std::sync::{Arc, RwLock};
 use clap::{Parser, Subcommand};
 
 use brokk::config::Config;
+use brokk::session::Session;
 use brokk::tui::{self, TuiDeps};
-use uuid::Uuid;
 
 /// Brokk: a terminal-native AI assistant for GNU/Linux.
 #[derive(Debug, Parser)]
@@ -74,15 +74,19 @@ fn run(cli: Cli) -> ExitCode {
     } else {
         "bubblewrap"
     };
-    let session_id = Uuid::now_v7();
-    let session_dir = session_root().join(session_id.to_string());
+    let session = match Session::create() {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("brokk: failed to create session: {error}");
+            return ExitCode::from(1);
+        }
+    };
 
     let deps = TuiDeps {
         config: Arc::new(RwLock::new(config)),
+        session,
         workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         sandbox_posture: posture.to_string(),
-        session_id,
-        session_dir,
     };
 
     let runtime = match tokio::runtime::Runtime::new() {
@@ -100,15 +104,4 @@ fn run(cli: Cli) -> ExitCode {
             ExitCode::from(1)
         }
     }
-}
-
-/// Where ticket #3's session directories will live.
-///
-/// The session lifecycle itself is ticket #3; the shell only needs the path it
-/// displays in the trust rail.
-fn session_root() -> PathBuf {
-    dirs::state_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("brokk")
-        .join("sessions")
 }

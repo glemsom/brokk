@@ -269,21 +269,21 @@ killed.
 
 ### tui
 
-Ticket #4 ships the shell before the provider/sandbox/skill types exist, so
-`TuiDeps` starts minimal and grows additively as tickets land:
+Ticket #4 ships the shell before the provider/sandbox/skill types are wired
+in, so `TuiDeps` starts with the session, workspace, and posture and grows
+additively:
 
 ```rust
 pub struct TuiDeps {
     pub config: Arc<RwLock<Config>>,
+    pub session: Session,
     pub workspace: PathBuf,
     pub sandbox_posture: String,   // "bubblewrap" | "unsafe"
-    pub session_id: uuid::Uuid,    // ticket #3 replaces with Session::id
-    pub session_dir: PathBuf,      // ticket #3 replaces with Session::dir
 }
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
 ```
 
-The target shape once #3/#5/#7/#8/#11 have landed is:
+The target shape once #5/#7/#11 have landed is:
 
 ```rust
 pub struct TuiDeps {

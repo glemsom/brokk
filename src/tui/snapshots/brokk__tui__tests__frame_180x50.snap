@@ -37,7 +37,7 @@ expression: text
 │                                                                                                                                              │  │╰──────────────────────────────╯│
 │                                                                                                                                              │  │                                │
 │                                                                                                                                              │  │╭ SESSION & VCS PROVENANCE ────╮│
-│                                                                                                                                              │  ││Git Branch     —              ││
+│                                                                                                                                              │  ││Git Branch     main           ││
 │                                                                                                                                              │  ││Session GUID   018f0a2c       ││
 │                                                                                                                                              │  ││[copy]                        ││
 │                                                                                                                                              │  ││Temp Path                     ││
