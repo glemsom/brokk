@@ -4,11 +4,11 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
 ---
                                                                                                                         
                                                                                                                         
-                                                                                          ╭─ TRUST & TELEMETRY ────────╮
-                                                                                          │╭ FACE ────────────────────╮│
-                                                                                          ││                          ││
-                                                                                          ││      ◈  B R O K K  ◈     ││
-                                                                                          │╰──────────────────────────╯│
+                                                                                          ╭────────────────────────────╮
+                                                                                          │                            │
+                                                                                          │          ◈ BROKK ◈         │
+                                                                                          │                            │
+                                                                                          │                            │
                                                                                           │                            │
                                                                                           │╭ SANDBOX POSTURE ─────────╮│
                                                                                           ││🛡 BUBBLEWRAP (isolated)   ││
@@ -16,6 +16,7 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                           │╰──────────────────────────╯│
                                                                                           │                            │
                                                                                           │╭ TELEMETRY ───────────────╮│
+                                                                                          ││Model  gpt-5              ││
                                                                                           ││Cache Hit  —              ││
                                                                                           ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
                                                                                           ││Turns  0 / 250            ││
@@ -33,7 +34,6 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                           ││Temp Path           [copy]││
                                                                                           ││/tmp/brokk/018f0a2c       ││
                                                                                           │╰──────────────────────────╯│
-                                                                                          │                            │
                                                                                           │                            │
                                                                                           │                            │
                                                                                           ╰────────────────────────────╯

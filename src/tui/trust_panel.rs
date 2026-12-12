@@ -436,18 +436,9 @@ pub fn render(
     let outer = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::border())
-        .style(Style::default().bg(theme::BG))
-        .title(Span::styled("─ TRUST & TELEMETRY ", theme::accent_bold()))
-        .title_alignment(Alignment::Left);
+        .style(Style::default().bg(theme::BG));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
-    if area.width > 34 {
-        frame.render_widget(
-            Paragraph::new(Span::styled("● LIVE 250ms ", theme::healthy()))
-                .alignment(Alignment::Right),
-            Rect::new(area.x, area.y, area.width.saturating_sub(1), 1),
-        );
-    }
 
     let height = inner.height;
     let mut remaining = inner;
@@ -490,11 +481,11 @@ pub fn render(
 
     // Telemetry is the live core; keep it even on short terminals.
     let metrics_height = if compact {
-        5
+        7
     } else if height >= 39 {
-        10
+        11
     } else if height >= 24 {
-        9
+        10
     } else {
         6
     };
@@ -528,37 +519,30 @@ fn render_face(frame: &mut Frame<'_>, area: Rect, face: &mut Option<Face>) {
     if area.height < 3 || area.width < 8 {
         return;
     }
-    let block = card("FACE", theme::ACCENT_DIM);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let image_area = Rect {
-        x: inner.x.saturating_add(1),
-        y: inner.y.saturating_add(1),
-        width: inner.width.saturating_sub(2),
-        height: inner.height.saturating_sub(2),
-    };
     match face {
-        Some(face) if image_area.width > 2 && image_area.height > 2 => {
+        Some(face) if area.width > 2 && area.height > 2 => {
             frame.render_stateful_widget(
                 StatefulImage::new().resize(Resize::Fit(None)),
-                image_area,
+                area,
                 &mut face.protocol,
             );
         }
         _ => {
-            let placeholder = Paragraph::new(vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "◈  B R O K K  ◈",
-                    Style::default()
-                        .fg(theme::ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled("graphics unavailable", theme::muted())),
-            ])
-            .alignment(Alignment::Center)
-            .style(Style::default().bg(theme::PANEL));
-            frame.render_widget(placeholder, inner);
+            let mut lines = Vec::new();
+            let padding = area.height.saturating_sub(1) / 2;
+            for _ in 0..padding {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                "◈ BROKK ◈",
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            let placeholder = Paragraph::new(lines)
+                .alignment(Alignment::Center)
+                .style(Style::default().bg(theme::BG));
+            frame.render_widget(placeholder, area);
         }
     }
 }
@@ -596,6 +580,13 @@ fn render_posture(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
             .wrap(Wrap { trim: true }),
         inner,
     );
+}
+
+fn model_line(info: &TrustInfo) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("Model  ", theme::muted()),
+        Span::styled(info.model.clone(), theme::accent_bold()),
+    ])
 }
 
 fn cache_header(info: &TrustInfo, include_saved: bool) -> Line<'static> {
@@ -753,8 +744,9 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
     } else {
         context_line(info)
     };
-    let lines = if inner.height >= 8 {
+    let lines = if inner.height >= 9 {
         vec![
+            model_line(info),
             cache_header(info, width >= 36),
             bar_line(info.cache_fraction(), width, theme::ACCENT),
             Line::from(Span::styled(turns_label.clone(), theme::muted())),
@@ -764,8 +756,9 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
             context.clone(),
             bar_line(context_fraction, width, context_color(context_fraction)),
         ]
-    } else if inner.height >= 5 {
+    } else if inner.height >= 8 {
         vec![
+            model_line(info),
             cache_header(info, width >= 36),
             bar_line(info.cache_fraction(), width, theme::ACCENT),
             Line::from(Span::styled(turns_label.clone(), theme::muted())),
@@ -780,23 +773,24 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
             .context_usage_percent()
             .map(|percent| format!("{percent:.1}%"))
             .unwrap_or_else(|| "—".to_string());
-        let mut lines = vec![
-            compact_metric_line(
+        let mut lines = vec![model_line(info)];
+        if inner.height >= 4 {
+            lines.push(compact_metric_line(
                 "Cache",
                 &info.cache_line(),
                 info.cache_fraction(),
                 width,
                 theme::ACCENT,
-            ),
-            compact_metric_line(
+            ));
+            lines.push(compact_metric_line(
                 "Turns",
                 &turns,
                 turn_fraction,
                 width,
                 turns_color(turn_fraction),
-            ),
-        ];
-        if inner.height >= 4 {
+            ));
+        }
+        if inner.height >= 5 {
             lines.push(token_line(info));
         }
         lines.push(compact_metric_line(
@@ -1259,6 +1253,44 @@ mod tests {
         assert_eq!(temp.rect.width, 6);
         assert!(guid.rect.y >= 2 && guid.rect.y < 50);
         assert!(temp.rect.y > guid.rect.y);
+    }
+
+    #[test]
+    fn face_renders_without_a_card_and_the_fallback_is_a_quiet_mark() {
+        let text = draw(&info("bubblewrap"), 80, 24);
+        assert!(!text.contains("FACE"), "no face card title: {text}");
+        assert!(
+            !text.contains("graphics unavailable"),
+            "no extra fallback hint text: {text}"
+        );
+        assert!(text.contains("◈ BROKK ◈"), "fallback mark: {text}");
+    }
+
+    #[test]
+    fn outer_border_has_no_title_and_no_live_indicator() {
+        let text = draw(&populated(), 180, 50);
+        assert!(!text.contains("TRUST"), "no rail title: {text}");
+        assert!(!text.contains("LIVE"), "no live indicator: {text}");
+        assert!(text.contains('╭'), "rounded outer border remains");
+    }
+
+    #[test]
+    fn telemetry_leads_with_the_active_model_at_every_rail_height() {
+        for (width, height) in [(80u16, 24u16), (120, 40), (180, 50)] {
+            let text = draw(&populated(), width, height);
+            let lines: Vec<&str> = text.lines().collect();
+            let title = lines
+                .iter()
+                .position(|line| line.contains("TELEMETRY"))
+                .unwrap_or_else(|| panic!("telemetry card at {width}x{height}: {text}"));
+            let first = lines
+                .get(title + 1)
+                .unwrap_or_else(|| panic!("telemetry content at {width}x{height}"));
+            assert!(
+                first.contains("gpt-5"),
+                "model leads telemetry at {width}x{height}: {first:?}\n{text}"
+            );
+        }
     }
 
     #[test]
