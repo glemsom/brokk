@@ -441,21 +441,39 @@ pub fn render(
         .title_alignment(Alignment::Left);
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
+    if area.width > 34 {
+        frame.render_widget(
+            Paragraph::new(Span::styled("● LIVE 250ms ", theme::healthy()))
+                .alignment(Alignment::Right),
+            Rect::new(area.x, area.y, area.width.saturating_sub(1), 1),
+        );
+    }
 
     let height = inner.height;
     let mut remaining = inner;
     let mut copies = Vec::new();
+    let compact = height < 20;
 
     // Face: generous when there is room, compact on normal terminals.
-    let face_height = if height >= 39 { 7 } else { 4 };
+    let face_height = if compact {
+        3
+    } else if height >= 39 {
+        7
+    } else {
+        4
+    };
     if remaining.height > 0 {
         let area = take(&mut remaining, face_height);
         render_face(frame, area, face);
-        gap(&mut remaining);
+        if !compact {
+            gap(&mut remaining);
+        }
     }
 
     // Posture: badge + writable summary + network wording.
-    let posture_height = if height >= 39 {
+    let posture_height = if compact {
+        3
+    } else if height >= 39 {
         5
     } else if height >= 20 {
         4
@@ -465,11 +483,15 @@ pub fn render(
     if remaining.height >= 3 {
         let area = take(&mut remaining, posture_height);
         render_posture(frame, area, info);
-        gap(&mut remaining);
+        if !compact {
+            gap(&mut remaining);
+        }
     }
 
     // Telemetry is the live core; keep it even on short terminals.
-    let metrics_height = if height >= 39 {
+    let metrics_height = if compact {
+        5
+    } else if height >= 39 {
         10
     } else if height >= 24 {
         9
@@ -578,9 +600,8 @@ fn render_posture(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
 
 fn cache_header(info: &TrustInfo, include_saved: bool) -> Line<'static> {
     let mut spans = vec![
-        Span::styled("Cache Hit", theme::muted()),
-        Span::raw("  "),
-        Span::styled(info.cache_line(), theme::text()),
+        Span::styled("Cache Hit  ", theme::muted()),
+        Span::styled(info.cache_line(), theme::accent_bold()),
     ];
     if include_saved {
         if let Some(saved) = info.cache_saved_line() {
@@ -592,10 +613,10 @@ fn cache_header(info: &TrustInfo, include_saved: bool) -> Line<'static> {
 
 fn token_line(info: &TrustInfo) -> Line<'static> {
     Line::from(vec![
-        Span::styled("IN ", theme::muted()),
-        Span::styled(info.tokens_in_line(), theme::text()),
-        Span::styled(" · OUT ", theme::muted()),
-        Span::styled(info.tokens_out_line(), theme::text()),
+        Span::styled("IN  ", theme::muted()),
+        Span::styled(info.tokens_in_line(), theme::accent_bold()),
+        Span::styled("    OUT  ", theme::muted()),
+        Span::styled(info.tokens_out_line(), theme::accent_bold()),
     ])
 }
 
@@ -630,6 +651,26 @@ fn context_line(info: &TrustInfo) -> Line<'static> {
         Span::styled(" / ", theme::muted()),
         Span::styled(format_tokens(info.context_window), theme::text()),
         Span::styled(" · ", theme::muted()),
+        Span::styled(percent, theme::context()),
+    ])
+}
+
+fn context_line_compact(info: &TrustInfo) -> Line<'static> {
+    let used = if info.has_usage() {
+        format_tokens(info.context_used)
+    } else {
+        "—".to_string()
+    };
+    let percent = info
+        .context_usage_percent()
+        .map(|percent| format!("{percent:.1}%"))
+        .unwrap_or_else(|| "—".to_string());
+    Line::from(vec![
+        Span::styled("Ctx ", theme::muted()),
+        Span::styled(used, theme::text()),
+        Span::styled("/", theme::muted()),
+        Span::styled(format_tokens(info.context_window), theme::text()),
+        Span::styled(" ", theme::muted()),
         Span::styled(percent, theme::context()),
     ])
 }
@@ -702,25 +743,35 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
     let context_fraction = info.context_fraction();
     let turn_fraction = info.turns_fraction();
     let width = inner.width;
+    let turns_label = if width < 32 {
+        format!("Turns  {} / {}", info.turns_used, info.turn_cap)
+    } else {
+        info.turns_line()
+    };
+    let context = if width < 34 {
+        context_line_compact(info)
+    } else {
+        context_line(info)
+    };
     let lines = if inner.height >= 8 {
         vec![
-            cache_header(info, true),
+            cache_header(info, width >= 36),
             bar_line(info.cache_fraction(), width, theme::ACCENT),
-            Line::from(Span::styled(info.turns_line(), theme::muted())),
+            Line::from(Span::styled(turns_label.clone(), theme::muted())),
             bar_line(turn_fraction, width, turns_color(turn_fraction)),
             token_line(info),
             derived_line(info),
-            context_line(info),
+            context.clone(),
             bar_line(context_fraction, width, context_color(context_fraction)),
         ]
     } else if inner.height >= 5 {
         vec![
-            cache_header(info, true),
+            cache_header(info, width >= 36),
             bar_line(info.cache_fraction(), width, theme::ACCENT),
-            Line::from(Span::styled(info.turns_line(), theme::muted())),
+            Line::from(Span::styled(turns_label.clone(), theme::muted())),
             bar_line(turn_fraction, width, turns_color(turn_fraction)),
             token_line(info),
-            context_line(info),
+            context.clone(),
             bar_line(context_fraction, width, context_color(context_fraction)),
         ]
     } else {
@@ -729,7 +780,7 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
             .context_usage_percent()
             .map(|percent| format!("{percent:.1}%"))
             .unwrap_or_else(|| "—".to_string());
-        vec![
+        let mut lines = vec![
             compact_metric_line(
                 "Cache",
                 &info.cache_line(),
@@ -744,15 +795,18 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
                 width,
                 turns_color(turn_fraction),
             ),
-            token_line(info),
-            compact_metric_line(
-                "Context",
-                &context_value,
-                context_fraction,
-                width,
-                context_color(context_fraction),
-            ),
-        ]
+        ];
+        if inner.height >= 4 {
+            lines.push(token_line(info));
+        }
+        lines.push(compact_metric_line(
+            "Context",
+            &context_value,
+            context_fraction,
+            width,
+            context_color(context_fraction),
+        ));
+        lines
     };
 
     frame.render_widget(

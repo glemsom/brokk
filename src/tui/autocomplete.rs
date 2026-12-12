@@ -16,7 +16,6 @@ use ignore::WalkBuilder;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState};
 use ratatui::Frame;
@@ -358,7 +357,7 @@ impl Autocomplete {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(theme::border_focused())
-            .style(Style::default().bg(theme::ELEVATED))
+            .style(theme::elevated())
             .title(title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -392,13 +391,8 @@ impl Autocomplete {
         };
 
         let list = List::new(items)
-            .style(Style::default().bg(theme::ELEVATED))
-            .highlight_style(
-                Style::default()
-                    .fg(theme::BG)
-                    .bg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            )
+            .style(theme::elevated())
+            .highlight_style(theme::selected())
             .highlight_symbol("▸ ");
         let mut state = ListState::default();
         state.select(Some(

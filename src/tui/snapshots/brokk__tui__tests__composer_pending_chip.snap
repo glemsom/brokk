@@ -2,33 +2,33 @@
 source: src/tui/mod.rs
 expression: text
 ---
-  ▸ main  (main orchestrator)                                          gpt-5  ·  kitty-gfx: active  
-─ /tmp/brokk-tui-tests/workspace   ───────────────────────────────────────────────────● LIVE 250ms ─
-╭ main (main orchestrator) ─────────────────────────────────────╮  ╭─ TRUST & TELEMETRY ───────────╮
-│✦ brokk                                                        │  │╭ FACE ───────────────────────╮│
-│Brokk is ready.                                                │  ││                             ││
-│                                                               │  ││       ◈  B R O K K  ◈       ││
-│Type a message and press Enter to start a turn. Brokk streams  │  │╰─────────────────────────────╯│
-│the answer,                                                    │  │                               │
-│runs bash calls in the workspace, and keeps going until it has │  │╭ SANDBOX POSTURE ────────────╮│
-│a final answer.                                                │  ││🛡 BUBBLEWRAP (isolated)      ││
-│Esc interrupts a running turn; Ctrl+C quits; Ctrl+S or F2 opens│  ││Writable  workspace + tmp    ││
-│settings.                                                      │  │╰─────────────────────────────╯│
-│                                                               │  │                               │
-│workspace   /tmp/brokk-tui-tests/workspace                     │  │╭ TELEMETRY ──────────────────╮│
-│posture     bubblewrap                                         │  ││Cache — ▱▱▱▱▱▱▱▱▱▱           ││
-│                                                               │  ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱     ││
-│Shift+Enter adds a newline. Drag across these rows to copy them│  ││IN — · OUT —                 ││
-│with OSC 52.                                                   │  ││Context — ▱▱▱▱▱▱▱▱▱▱         ││
-│                                                               │  │╰─────────────────────────────╯│
-│                                                               │  │                               │
-│                                                               │  │╭ SKILLS INVOKED ─────────────╮│
-│                                                               │  ││— none this session          ││
-│                                                               │  │╰─────────────────────────────╯│
-╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────╯  ╰───────────────────────────────╯
- ⏳  2 queued · run the tests                                                                        
+  ▸ main (main orchestrator)                                                                        
+  ⌂ workspace · ● live 250ms                                                              ◆ gpt-5   
+╭───────────────────────────────────────────────────────────────────╮ ╭─ TRUST & TELEMETRY ────────╮
+│                                                                   │ │╭ FACE ────────────────────╮│
+│             ██████  ██████   ██████  ██   ██ ██   ██              │ ││                          ││
+│             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██               │ ││      ◈  B R O K K  ◈     ││
+│             ██████  ██████  ██    ██ █████   █████                │ │╰──────────────────────────╯│
+│             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██               │ │                            │
+│             ██████  ██   ██  ██████  ██   ██ ██   ██              │ │╭ SANDBOX POSTURE ─────────╮│
+│                 terminal-native coding assistant                  │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                   │ ││Writable  workspace + tmp ││
+│                        Ready when you are.                        │ │╰──────────────────────────╯│
+│                                                                   │ │                            │
+│        Enter send    @ files    / skills    ⇧Enter newline        │ │╭ TELEMETRY ───────────────╮│
+│                                                                   │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
+│             workspace  /tmp/brokk-tui-tests/workspace             │ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
+│                  sandbox  bubblewrap · isolated                   │ ││IN  —    OUT  —           ││
+│                                                                   │ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
+│                                                                   │ │╰──────────────────────────╯│
+│                                                                   │ │                            │
+│                                                                   │ │╭ SKILLS INVOKED ──────────╮│
+│                                                                   │ ││— none this session       ││
+│                                                                   │ │╰──────────────────────────╯│
+╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────╯ ╰────────────────────────────╯
+▌  ⏳  2 queued  ·  run the tests                                                                    
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter for newline, Enter t│
+│ ▸ main  Ask Brokk anything…                                                                      │
 │                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send   ⇧Enter newline   @ files   busEsc interrupt · Ctrl+C quit · Ctrl+S settings · F6 copy
+ Enter send   Shift+Enter newline   @ files   / skills                      Esc · ^C · Ctrl+S · F6

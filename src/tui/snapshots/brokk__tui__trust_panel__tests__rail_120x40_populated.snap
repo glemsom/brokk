@@ -4,36 +4,36 @@ expression: "draw(&populated(), 120, 40)"
 ---
                                                                                                                         
                                                                                                                         
-                                                                                      ╭─ TRUST & TELEMETRY ────────────╮
-                                                                                      │╭ FACE ────────────────────────╮│
-                                                                                      ││                              ││
-                                                                                      ││        ◈  B R O K K  ◈       ││
-                                                                                      │╰──────────────────────────────╯│
-                                                                                      │                                │
-                                                                                      │╭ SANDBOX POSTURE ─────────────╮│
-                                                                                      ││🛡 BUBBLEWRAP (isolated)       ││
-                                                                                      ││Writable  workspace + tmp + 1x││
-                                                                                      │╰──────────────────────────────╯│
-                                                                                      │                                │
-                                                                                      │╭ TELEMETRY ───────────────────╮│
-                                                                                      ││Cache Hit  84.2% · 40.6k saved││
-                                                                                      ││▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱││
-                                                                                      ││Turns / Session Cap   14 / 50 ││
-                                                                                      ││▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-                                                                                      ││IN 48.2k · OUT 8.2k           ││
-                                                                                      ││Context 55.1k / 200.0k · 27.6%││
-                                                                                      ││▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-                                                                                      │╰──────────────────────────────╯│
-                                                                                      │                                │
-                                                                                      │╭ SESSION & VCS PROVENANCE ────╮│
-                                                                                      ││Git Branch  ⑂ feat/trust-panel││
-                                                                                      ││Session GUID            [copy]││
-                                                                                      ││0192c1c4-407a-7d91-a3e8-7c10f2││
-                                                                                      ││9bd401                        ││
-                                                                                      ││Temp Path               [copy]││
-                                                                                      ││/home/user/.local/state/brokk/││
-                                                                                      ││sessions/0192c1c4-407a-7d91-a3││
-                                                                                      ││e8-7c10f29bd401               ││
-                                                                                      │╰──────────────────────────────╯│
-                                                                                      │                                │
-                                                                                      ╰────────────────────────────────╯
+                                                                                          ╭─ TRUST & TELEMETRY ────────╮
+                                                                                          │╭ FACE ────────────────────╮│
+                                                                                          ││                          ││
+                                                                                          ││      ◈  B R O K K  ◈     ││
+                                                                                          │╰──────────────────────────╯│
+                                                                                          │                            │
+                                                                                          │╭ SANDBOX POSTURE ─────────╮│
+                                                                                          ││🛡 BUBBLEWRAP (isolated)   ││
+                                                                                          ││Writable  workspace + tmp ││
+                                                                                          │╰──────────────────────────╯│
+                                                                                          │                            │
+                                                                                          │╭ TELEMETRY ───────────────╮│
+                                                                                          ││Cache Hit  84.2%          ││
+                                                                                          ││▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱││
+                                                                                          ││Turns  14 / 50            ││
+                                                                                          ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+                                                                                          ││IN  48.2k    OUT  8.2k    ││
+                                                                                          ││Ctx 55.1k/200.0k 27.6%    ││
+                                                                                          ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+                                                                                          │╰──────────────────────────╯│
+                                                                                          │                            │
+                                                                                          │╭ SESSION & VCS PROVENANCE ╮│
+                                                                                          ││Git Branch  ⑂ feat/trust-p││
+                                                                                          ││Session GUID        [copy]││
+                                                                                          ││0192c1c4-407a-7d91-a3e8-7c││
+                                                                                          ││10f29bd401                ││
+                                                                                          ││Temp Path           [copy]││
+                                                                                          ││/home/user/.local/state/br││
+                                                                                          ││okk/sessions/0192c1c4-407a││
+                                                                                          ││-7d91-a3e8-7c10f29bd401   ││
+                                                                                          │╰──────────────────────────╯│
+                                                                                          │                            │
+                                                                                          ╰────────────────────────────╯

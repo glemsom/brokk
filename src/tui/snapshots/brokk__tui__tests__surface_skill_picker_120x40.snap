@@ -1,0 +1,44 @@
+---
+source: src/tui/mod.rs
+expression: text
+---
+  ▸ main (main orchestrator)                                                                                            
+  ⌂ project · ● live 250ms                                                                      ◆ gpt-5  ·  kitty-gfx   
+╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭─ TRUST & TELEMETRY ────────╮
+│                                                                                       │ │╭ FACE ────────────────────╮│
+│                       ██████  ██████   ██████  ██   ██ ██   ██                        │ ││                          ││
+│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ ││      ◈  B R O K K  ◈     ││
+│                       ██████  ██████  ██    ██ █████   █████                          │ │╰──────────────────────────╯│
+│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ │                            │
+│                       ██████  ██   ██  ██████  ██   ██ ██   ██                        │ │╭ SANDBOX POSTURE ─────────╮│
+│                           terminal-native coding assistant                            │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                       │ ││Writable  workspace + tmp ││
+│                                  Ready when you are.                                  │ │╰──────────────────────────╯│
+│                                                                                       │ │                            │
+│                  Enter send    @ files    / skills    ⇧Enter newline                  │ │╭ TELEMETRY ───────────────╮│
+│                                                                                       │ ││Cache Hit  —              ││
+│              workspace  /work/project    sandbox  bubblewrap · isolated               │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                       │ ││Turns  0 / 250            ││
+│                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                       │ ││IN  —    OUT  —           ││
+│                                                                                       │ ││Ctx —/200.0k —            ││
+│                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                       │ │╰──────────────────────────╯│
+│                                                                                       │ │                            │
+│                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
+│                                                                                       │ ││Git Branch  ⑂ main        ││
+│                                                                                       │ ││Session GUID        [copy]││
+│                                                                                       │ ││018f0a2c-1234-7abc-9def-01││
+│                                                                                       │ ││23456789ab                ││
+│                                                                                       │ ││Temp Path           [copy]││
+│                                                                                       │ ││/run/brokk/018f0a2c       ││
+│                                                                                       │ │╰──────────────────────────╯│
+│                                                                                       │ │                            │
+╭ / skills 1 match ─────────────────────────────────────────────────────────────────────╮ │                            │
+│▸ deploy              Deploy the app to staging                                        │ │                            │
+╰ ↑↓ move · Tab/Enter select · Esc close ───────────────────────────────────────────────╯ ╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ▸ main  Ask Brokk anything…                                                                                          │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter send   Shift+Enter newline   @ files   / skills                                          Esc · ^C · Ctrl+S · F6

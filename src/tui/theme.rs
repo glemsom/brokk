@@ -22,6 +22,9 @@ pub const BORDER_STRONG: Color = Color::Rgb(0x36, 0x42, 0x55);
 pub const TEXT: Color = Color::Rgb(0xc8, 0xd0, 0xdc);
 /// Secondary text and hints.
 pub const MUTED: Color = Color::Rgb(0x6f, 0x7a, 0x8c);
+/// De-emphasized text that must still be readable (blockquote bodies,
+/// disabled values).
+pub const FAINT: Color = Color::Rgb(0x8c, 0x98, 0xab);
 /// Cyan/blue brand accent.
 pub const ACCENT: Color = Color::Rgb(0x2e, 0xe6, 0xf6);
 /// Softer accent for secondary highlights.
@@ -65,6 +68,11 @@ pub fn accent_bold() -> Style {
     accent().add_modifier(Modifier::BOLD)
 }
 
+/// Dimmer accent used for gutters and code-adjacent chrome.
+pub fn accent_dim() -> Style {
+    Style::default().fg(ACCENT_DIM)
+}
+
 /// Healthy/success style.
 pub fn healthy() -> Style {
     Style::default().fg(HEALTHY)
@@ -83,6 +91,45 @@ pub fn error() -> Style {
 /// Violet context style.
 pub fn context() -> Style {
     Style::default().fg(CONTEXT)
+}
+
+/// Softer secondary text (blockquotes, disabled values).
+pub fn faint() -> Style {
+    Style::default().fg(FAINT)
+}
+
+/// Filled brand chip: accent background with the app background as text.
+pub fn chip() -> Style {
+    Style::default()
+        .fg(BG)
+        .bg(ACCENT)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Quiet chip used for secondary labels (the composer agent chip, queue chip).
+pub fn chip_quiet() -> Style {
+    Style::default()
+        .fg(ACCENT)
+        .bg(BORDER)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Selected row in a list/picker.
+pub fn selected() -> Style {
+    Style::default()
+        .fg(BG)
+        .bg(ACCENT)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// A panel card surface.
+pub fn panel() -> Style {
+    Style::default().bg(PANEL)
+}
+
+/// The elevated chrome surface used by rails and popups.
+pub fn elevated() -> Style {
+    Style::default().bg(ELEVATED)
 }
 
 /// Border style for panels.
@@ -127,7 +174,7 @@ mod tests {
     #[test]
     fn accent_palette_is_distinct() {
         let colors = [
-            BG, PANEL, ELEVATED, BORDER, TEXT, MUTED, ACCENT, CONTEXT, HEALTHY, WARN, ERROR,
+            BG, PANEL, ELEVATED, BORDER, TEXT, MUTED, FAINT, ACCENT, CONTEXT, HEALTHY, WARN, ERROR,
         ];
         for (i, left) in colors.iter().enumerate() {
             for right in colors.iter().skip(i + 1) {

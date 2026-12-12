@@ -655,7 +655,7 @@ impl SettingsPane {
         if area.height > 1 {
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    "  🔒 env var above holds the secret — keys are never read or stored in config.toml",
+                    "  🔒 keys stay in env vars — never stored in config.toml",
                     theme::muted(),
                 ))
                 .style(Style::default().bg(theme::PANEL)),
@@ -724,7 +724,7 @@ impl SettingsPane {
                 "secret source: gh auth token (never stored in config)".to_string()
             } else {
                 format!(
-                    "secret source: ${} (never read here, never stored in config)",
+                    "secret source: ${} (never stored in config)",
                     provider.api_key_env
                 )
             }),
