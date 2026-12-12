@@ -152,6 +152,18 @@ pub enum TranscriptEvent {
         source: String,
         bytes: u64,
     },
+    /// An image attachment sent with a user message. Bytes are never embedded;
+    /// `path` points at the stored copy in the session temp dir.
+    Attachment {
+        ts: String,
+        id: String,
+        mime: String,
+        bytes: u64,
+        width: u32,
+        height: u32,
+        path: String,
+        origin: String,
+    },
     /// A non-fatal harness/provider error.
     Error { ts: String, message: String },
     /// A non-fatal notice shown to the user.
@@ -227,6 +239,29 @@ impl TranscriptEvent {
             path: path.into(),
             source: source.into(),
             bytes,
+        }
+    }
+
+    /// An image attachment, stamped with the current UTC time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attachment(
+        id: impl Into<String>,
+        mime: impl Into<String>,
+        bytes: u64,
+        width: u32,
+        height: u32,
+        path: impl Into<String>,
+        origin: impl Into<String>,
+    ) -> Self {
+        Self::Attachment {
+            ts: now(),
+            id: id.into(),
+            mime: mime.into(),
+            bytes,
+            width,
+            height,
+            path: path.into(),
+            origin: origin.into(),
         }
     }
 
@@ -404,6 +439,18 @@ mod tests {
                     4096,
                 ),
             ),
+            (
+                "attachment",
+                TranscriptEvent::attachment(
+                    "att-1",
+                    "image/png",
+                    1234,
+                    640,
+                    480,
+                    "/tmp/session/attachments/att-1.png",
+                    "paste",
+                ),
+            ),
             ("error", TranscriptEvent::error("network down")),
             ("notice", TranscriptEvent::notice("turn cap reached")),
         ];
@@ -426,6 +473,7 @@ mod tests {
             TranscriptEvent::tool_call("id", "true", 1),
             TranscriptEvent::tool_result("id", None, "", false, None, 0, 0, false),
             TranscriptEvent::skill_invoked("s", "/p", "workspace", 0),
+            TranscriptEvent::attachment("id", "image/png", 1, 2, 3, "/p", "paste"),
             TranscriptEvent::error("e"),
             TranscriptEvent::notice("n"),
         ];
@@ -468,6 +516,35 @@ mod tests {
         assert_eq!(value["bytes"], 52);
         assert_eq!(value["lines"], 4);
         assert_eq!(value["truncated"], true);
+    }
+
+    #[test]
+    fn attachment_metadata_is_recorded_without_image_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let event = TranscriptEvent::attachment(
+            "att-1",
+            "image/png",
+            2048,
+            640,
+            480,
+            "/tmp/session/attachments/att-1.png",
+            "paste",
+        );
+
+        session.record(&event).unwrap();
+
+        let lines = read_lines(&session.transcript_path());
+        let value: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(value["type"], "attachment");
+        assert_eq!(value["id"], "att-1");
+        assert_eq!(value["mime"], "image/png");
+        assert_eq!(value["bytes"], 2048);
+        assert_eq!(value["width"], 640);
+        assert_eq!(value["height"], 480);
+        assert_eq!(value["origin"], "paste");
+        assert!(value.get("data").is_none());
+        assert!(value.get("data_base64").is_none());
     }
 
     #[test]

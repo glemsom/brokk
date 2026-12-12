@@ -26,6 +26,7 @@ expression: text
                 │  graphics                auto · use probed capabilities                              │                
                 │  motion                  full                                                        │                
                 │  notifications           enabled                                                     │                
+                │  vision                  images enabled · paste attaches a thumbnail chip            │                
                 │── Actions ──                                                                         │                
                 │  save                    write config.toml & apply                                   │                
                 │  cancel                  discard changes                                             │                

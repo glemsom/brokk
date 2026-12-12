@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod assets;
+pub mod attachment;
 pub mod bash;
 pub mod config;
 pub mod ctl;

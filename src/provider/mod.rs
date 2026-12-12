@@ -49,6 +49,25 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// One image part attached to a user message.
+///
+/// The bytes are already base64-encoded so adapters can put them straight into
+/// a `data:` URL without re-encoding the history on every provider call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePart {
+    /// MIME type, e.g. `image/png`.
+    pub mime: String,
+    /// Standard base64 encoding of the image bytes.
+    pub data_base64: String,
+}
+
+impl ImagePart {
+    /// Builds a `data:<mime>;base64,<data>` URL.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime, self.data_base64)
+    }
+}
+
 /// One message in the conversation history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -60,6 +79,8 @@ pub struct ChatMessage {
     pub tool_calls: Vec<ToolCall>,
     /// The tool call this message is the result of (tool messages).
     pub tool_call_id: Option<String>,
+    /// Images attached to a user message.
+    pub attachments: Vec<ImagePart>,
 }
 
 impl ChatMessage {
@@ -70,6 +91,7 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -80,6 +102,18 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.into()),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// Constructs a user message carrying text and image parts.
+    pub fn user_with_images(content: impl Into<String>, attachments: Vec<ImagePart>) -> Self {
+        Self {
+            role: Role::User,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            attachments,
         }
     }
 }

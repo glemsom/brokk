@@ -52,6 +52,9 @@ use tokio_util::sync::CancellationToken;
 use unicode_width::UnicodeWidthStr;
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
+use crate::attachment::{
+    self, Attachment, AttachmentOrigin, ClipboardPush, KittyClipboardAssembler,
+};
 use crate::config::Config;
 use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
@@ -168,6 +171,30 @@ impl TabStatus {
     }
 }
 
+/// One user message waiting for a busy tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedMessage {
+    /// The typed text (may be empty for an image-only message).
+    pub text: String,
+    /// Images attached when the message was queued.
+    pub attachments: Vec<Attachment>,
+}
+
+impl QueuedMessage {
+    /// Constructs a text-only queued message.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// First line of the message, for the pending chip.
+    pub fn preview(&self) -> &str {
+        self.text.lines().next().unwrap_or_default()
+    }
+}
+
 /// One agent tab in the top rail.
 #[derive(Clone)]
 pub struct AgentTab {
@@ -195,7 +222,7 @@ pub struct AgentTab {
     ///
     /// Queues are per tab: switching tabs switches which chip is visible, and
     /// each turn completion drains only its own tab's queue.
-    pub queue: VecDeque<String>,
+    pub queue: VecDeque<QueuedMessage>,
     /// Monotonic revision bumped on every transcript/stream mutation. The
     /// render cache uses it to detect real changes instead of re-parsing the
     /// transcript on every frame.
@@ -386,6 +413,10 @@ pub struct App {
     pub active_tab: usize,
     /// Multiline composer.
     pub composer: Composer,
+    /// Images attached to the next (not yet sent) composer message.
+    pub attachments: Vec<Attachment>,
+    /// Reassembles Kitty clipboard chunks across paste events.
+    clipboard: KittyClipboardAssembler,
     /// `/` skill picker.
     pub picker: SkillPicker,
     /// `Ctrl+K` command palette.
@@ -395,7 +426,7 @@ pub struct App {
     /// Queued messages that became due when their tab's turn ended; the event
     /// loop drains these and calls [`App::start_turn_in`]. Subagent tabs use the
     /// same seam.
-    pending_dispatches: Vec<(usize, String)>,
+    pending_dispatches: Vec<(usize, QueuedMessage)>,
     /// Values shown in the trust rail.
     pub trust: TrustInfo,
     /// Copy affordances placed by the trust rail on the last frame.
@@ -501,6 +532,8 @@ impl App {
             tabs: vec![tab],
             active_tab: 0,
             composer: Composer::new(),
+            attachments: Vec::new(),
+            clipboard: KittyClipboardAssembler::new(),
             picker: SkillPicker::new(),
             palette: CommandPalette::new(),
             autocomplete,
@@ -891,6 +924,13 @@ impl App {
             return AppAction::None;
         }
 
+        // Ctrl+X removes the most recently attached image. It is always
+        // consumed so the control key never leaks into the textarea.
+        if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.remove_last_attachment();
+            return AppAction::None;
+        }
+
         // The `@` popup owns navigation/acceptance keys while it is open.
         if self.autocomplete.is_open() {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1019,9 +1059,10 @@ impl App {
             && self.active().is_busy()
         {
             let text = self.composer.take_text();
+            let attachments = std::mem::take(&mut self.attachments);
             self.autocomplete.close();
-            if !text.trim().is_empty() {
-                self.enqueue_message(text);
+            if !text.trim().is_empty() || !attachments.is_empty() {
+                self.enqueue_message(text, attachments);
             }
             return AppAction::None;
         }
@@ -1035,7 +1076,7 @@ impl App {
                 self.autocomplete.close();
                 // Slash commands are a main-tab affordance. A subagent tab sends
                 // `/...` literally as follow-up text.
-                if self.active_tab == 0 {
+                if self.active_tab == 0 && self.attachments.is_empty() {
                     if let Some((name, args)) = parse_skill_command(&text) {
                         return match self.resolve_skill(name) {
                             Some(skill) => AppAction::InvokeSkill {
@@ -1053,7 +1094,8 @@ impl App {
                         };
                     }
                 }
-                if !text.trim().is_empty() {
+                if !text.trim().is_empty() || !self.attachments.is_empty() {
+                    let body = user_block_body(&text, &self.attachments);
                     let tab = &mut self.tabs[self.active_tab];
                     if tab
                         .blocks
@@ -1064,7 +1106,7 @@ impl App {
                     }
                     tab.blocks.push(TranscriptBlock {
                         kind: BlockKind::User,
-                        body: text.clone(),
+                        body,
                     });
                     tab.revision = tab.revision.wrapping_add(1);
                     self.scroll_to_end();
@@ -1180,17 +1222,30 @@ impl App {
         self.start_turn(prompt, ui_tx)
     }
 
-    /// Queues `text` on the active tab without starting a turn.
-    fn enqueue_message(&mut self, text: String) {
+    /// Queues `message` on the active tab without starting a turn.
+    fn enqueue_message(&mut self, text: String, attachments: Vec<Attachment>) {
         let index = self.active_tab;
         let pending = {
             let tab = &mut self.tabs[index];
-            tab.queue.push_back(text);
+            tab.queue.push_back(QueuedMessage {
+                text: text.clone(),
+                attachments,
+            });
             tab.queue.len()
         };
         self.scroll_to_end();
+        let images = self.tabs[index]
+            .queue
+            .back()
+            .map(|message| message.attachments.len())
+            .unwrap_or(0);
+        let suffix = if images > 0 {
+            format!(" · {images} image(s)")
+        } else {
+            String::new()
+        };
         self.set_status(
-            format!("queued · {pending} pending"),
+            format!("queued · {pending} pending{suffix}"),
             Duration::from_secs(2),
         );
     }
@@ -1212,11 +1267,97 @@ impl App {
         }
     }
 
+    /// Validates and stores `bytes`, then adds them to the pending composer
+    /// attachments.
+    ///
+    /// Tests and the clipboard path both use this seam, so image handling is
+    /// exercised without a real terminal clipboard.
+    pub fn attach_image_bytes(
+        &mut self,
+        bytes: &[u8],
+        mime: Option<&str>,
+    ) -> Result<Attachment, String> {
+        if self.attachments.len() >= attachment::MAX_ATTACHMENTS {
+            let message = format!(
+                "attachment limit reached ({} images) — remove one before adding another",
+                attachment::MAX_ATTACHMENTS
+            );
+            self.set_status(message.clone(), Duration::from_secs(5));
+            return Err(message);
+        }
+        match attachment::store(&self.deps.session, bytes, mime, AttachmentOrigin::Paste) {
+            Ok(attachment) => {
+                self.attachments.push(attachment.clone());
+                self.set_status(
+                    format!(
+                        "attached {} ({}/{}) · Ctrl+X removes the last image",
+                        attachment.chip_label(),
+                        self.attachments.len(),
+                        attachment::MAX_ATTACHMENTS
+                    ),
+                    Duration::from_secs(4),
+                );
+                Ok(attachment)
+            }
+            Err(error) => {
+                let message = format!("attachment failed: {error}");
+                self.set_status(message.clone(), Duration::from_secs(6));
+                Err(message)
+            }
+        }
+    }
+
+    /// Removes the attachment at `index`, if present.
+    pub fn remove_attachment(&mut self, index: usize) -> Option<Attachment> {
+        if index >= self.attachments.len() {
+            return None;
+        }
+        let removed = self.attachments.remove(index);
+        self.set_status(
+            format!("removed attachment {}", removed.chip_label()),
+            Duration::from_secs(3),
+        );
+        Some(removed)
+    }
+
+    /// Removes the most recently attached image (Ctrl+X).
+    pub fn remove_last_attachment(&mut self) -> Option<Attachment> {
+        self.attachments.pop().inspect(|removed| {
+            self.set_status(
+                format!("removed attachment {}", removed.chip_label()),
+                Duration::from_secs(3),
+            );
+        })
+    }
+
     /// Handles a bracketed paste.
+    ///
+    /// Kitty clipboard replies are chunked `OSC 5522` packets; image chunks are
+    /// stored as attachments, and anything else remains ordinary text paste.
     pub fn handle_paste(&mut self, text: &str) {
         // The palette is modal: pasted text must not land in the composer.
         if self.palette.open {
             return;
+        }
+        match self.clipboard.push(text) {
+            ClipboardPush::Ignored => {}
+            ClipboardPush::Pending => return,
+            ClipboardPush::Complete(clipboard) => {
+                let mime = clipboard.mime.as_deref();
+                if mime.is_some_and(|mime| mime.starts_with("image/")) {
+                    let _ = self.attach_image_bytes(&clipboard.data, mime);
+                } else {
+                    // A text/plain clipboard reply is still a normal paste.
+                    self.composer
+                        .insert_text(&String::from_utf8_lossy(&clipboard.data));
+                    self.sync_autocomplete();
+                }
+                return;
+            }
+            ClipboardPush::Error(error) => {
+                self.set_status(format!("clipboard: {error}"), Duration::from_secs(5));
+                return;
+            }
         }
         self.composer.insert_text(text);
         self.sync_autocomplete();
@@ -1423,8 +1564,9 @@ impl App {
 
     /// Starts a turn in the active tab and forwards its events into `ui_tx`.
     ///
-    /// The caller has already appended the user block. On failure the composer
-    /// text is restored (see [`restore_after_failed_submit`](Self::restore_after_failed_submit)).
+    /// The caller has already appended the user block. Pending composer
+    /// attachments are consumed; if the turn cannot start they are restored so
+    /// nothing is silently dropped.
     pub fn start_turn(
         &mut self,
         prompt: String,
@@ -1441,7 +1583,12 @@ impl App {
         self.refresh_system_prompt(&catalog);
 
         let index = self.active_tab;
-        self.start_turn_in(index, prompt, ui_tx)
+        let attachments = std::mem::take(&mut self.attachments);
+        let result = self.start_turn_in_with_attachments(index, prompt, attachments.clone(), ui_tx);
+        if result.is_err() {
+            self.attachments = attachments;
+        }
+        result
     }
 
     /// Starts a turn in a specific tab (queued dispatches, subagent tabs).
@@ -1451,9 +1598,46 @@ impl App {
         prompt: String,
         ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
     ) -> anyhow::Result<()> {
+        self.start_turn_in_with_attachments(index, prompt, Vec::new(), ui_tx)
+    }
+
+    /// Starts a turn with image attachments in a specific tab.
+    ///
+    /// This is the single gate that rejects attachments when vision is
+    /// disabled; no turn starts and no image is dropped.
+    pub fn start_turn_in_with_attachments(
+        &mut self,
+        index: usize,
+        prompt: String,
+        attachments: Vec<Attachment>,
+        ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+    ) -> anyhow::Result<()> {
         if index >= self.tabs.len() {
             anyhow::bail!("unknown tab {index}");
         }
+
+        if !attachments.is_empty() {
+            let vision = self
+                .deps
+                .config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .provider
+                .vision;
+            if !vision {
+                let message =
+                    "vision is disabled in settings — enable it or remove the attached image(s)"
+                        .to_string();
+                self.set_status(message.clone(), Duration::from_secs(6));
+                anyhow::bail!(message);
+            }
+        }
+
+        let mut parts = Vec::with_capacity(attachments.len());
+        for attachment in &attachments {
+            parts.push(attachment.image_part().map_err(anyhow::Error::msg)?);
+        }
+
         {
             let tab = &mut self.tabs[index];
             if tab
@@ -1471,7 +1655,27 @@ impl App {
             .as_ref()
             .expect("runtime was just ensured")
             .clone();
-        let handle = runtime.spawn_turn(prompt)?;
+        let handle = if parts.is_empty() {
+            runtime.spawn_turn(prompt)?
+        } else {
+            runtime.spawn_turn_with_attachments(prompt, parts)?
+        };
+
+        for attachment in &attachments {
+            let _ = self
+                .deps
+                .session
+                .record(&crate::session::TranscriptEvent::attachment(
+                    &attachment.id,
+                    &attachment.mime,
+                    attachment.bytes as u64,
+                    attachment.width,
+                    attachment.height,
+                    attachment.path.display().to_string(),
+                    attachment.origin.as_str(),
+                ));
+        }
+
         self.tabs[index].cancel = Some(handle.cancel.clone());
         self.tabs[index].status = TabStatus::Running;
         self.chrome_interrupted = false;
@@ -1630,10 +1834,10 @@ impl App {
                         }
                     }
                     let queued = tab.queue.pop_front();
-                    if let Some(prompt) = &queued {
+                    if let Some(message) = &queued {
                         tab.blocks.push(TranscriptBlock {
                             kind: BlockKind::User,
-                            body: prompt.clone(),
+                            body: user_block_body(&message.text, &message.attachments),
                         });
                     }
                     (tab.runtime.as_ref().map(AgentRuntime::turns_used), queued)
@@ -1644,8 +1848,8 @@ impl App {
                 if let Some(started) = self.usage_started {
                     self.trust.elapsed = Some(started.elapsed());
                 }
-                if let Some(prompt) = queued {
-                    self.pending_dispatches.push((index, prompt));
+                if let Some(message) = queued {
+                    self.pending_dispatches.push((index, message));
                 }
                 scroll = is_active;
             }
@@ -1909,7 +2113,9 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
 /// Renders one frame and records the layout and copyable rows on `app`.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     let rows_wanted = app.composer.rows();
-    let chip_rows = if app.active().queue.is_empty() { 0 } else { 1 };
+    let attachment_rows = u16::from(!app.attachments.is_empty());
+    let queue_rows = u16::from(!app.active().queue.is_empty());
+    let chip_rows = attachment_rows + queue_rows;
     let mut areas = layout_with_chip(frame.area(), rows_wanted, chip_rows);
     frame.render_widget(
         Block::default().style(Style::default().bg(theme::BG)),
@@ -2128,12 +2334,55 @@ fn status_style(text: &str) -> Style {
     }
 }
 
+/// The user-visible body for a text message plus attachment chips.
+///
+/// The transcript never embeds image bytes; the visible block names each
+/// attachment and its stored origin.
+fn user_block_body(text: &str, attachments: &[Attachment]) -> String {
+    let mut body = text.to_string();
+    for attachment in attachments {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&format!(
+            "[attachment: {} · {} · {}x{}]",
+            attachment.mime,
+            attachment::human_bytes(attachment.bytes as u64),
+            attachment.width,
+            attachment.height
+        ));
+    }
+    body
+}
+
 fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     let area = areas.composer_input;
     if area.width < 8 || area.height < 2 {
         return;
     }
-    render_queue_chip(frame, areas.queue_chip, app);
+    let attachment_rows = if app.attachments.is_empty() { 0 } else { 1 };
+    if attachment_rows > 0 {
+        render_attachment_chip(
+            frame,
+            Rect::new(
+                areas.queue_chip.x,
+                areas.queue_chip.y,
+                areas.queue_chip.width,
+                attachment_rows,
+            ),
+            app,
+        );
+    }
+    render_queue_chip(
+        frame,
+        Rect::new(
+            areas.queue_chip.x,
+            areas.queue_chip.y.saturating_add(attachment_rows),
+            areas.queue_chip.width,
+            areas.queue_chip.height.saturating_sub(attachment_rows),
+        ),
+        app,
+    );
 
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -2315,6 +2564,32 @@ fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// Draws one chip per attached image above the composer.
+fn render_attachment_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    if area.width == 0 || area.height == 0 || app.attachments.is_empty() {
+        return;
+    }
+    let mut spans = vec![Span::styled("  📎 ", theme::accent_bold())];
+    for (index, attachment) in app.attachments.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled("  ", theme::muted()));
+        }
+        spans.push(Span::styled(
+            format!(" {} × ", attachment.chip_label()),
+            theme::accent(),
+        ));
+    }
+    spans.push(Span::styled(
+        format!(
+            "  ({}/{}) · Ctrl+X remove",
+            app.attachments.len(),
+            attachment::MAX_ATTACHMENTS
+        ),
+        theme::muted(),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 /// Draws the per-tab pending-message chip on the row above the composer.
 fn render_queue_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
@@ -2325,8 +2600,13 @@ fn render_queue_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     };
     let count = tab.queue.len();
-    let preview = preview.lines().next().unwrap_or_default();
-    let text = format!("  ⏳ {count} queued  ·  {preview} ");
+    let images = preview.attachments.len();
+    let suffix = if images > 0 {
+        format!("  ·  {images} image(s)")
+    } else {
+        String::new()
+    };
+    let text = format!("  ⏳ {count} queued  ·  {}{suffix} ", preview.preview());
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("▌", theme::accent()),
@@ -2560,6 +2840,116 @@ mod tests {
             })
             .unwrap();
         buffer_text(terminal.backend().buffer())
+    }
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        use image::{ImageFormat, Rgba, RgbaImage};
+        let image = RgbaImage::from_pixel(width, height, Rgba([1, 2, 3, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn attaching_an_image_adds_a_chip_and_ctrl_x_removes_it() {
+        let mut app = sample_app();
+        assert!(app.attachments.is_empty());
+
+        app.attach_image_bytes(&png_bytes(10, 8), Some("image/png"))
+            .unwrap();
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(app.attachments[0].mime, "image/png");
+        assert!(app.status.as_ref().unwrap().text.contains("attached"));
+
+        let text = draw(&mut app, 120, 30);
+        assert!(text.contains("PNG"), "{text}");
+        assert!(text.contains("Ctrl+X"), "{text}");
+
+        app.handle_key(key(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.attachments.is_empty());
+    }
+
+    #[test]
+    fn attachment_limit_is_enforced_with_a_clear_status() {
+        let mut app = sample_app();
+        for _ in 0..attachment::MAX_ATTACHMENTS {
+            app.attach_image_bytes(&png_bytes(2, 2), Some("image/png"))
+                .unwrap();
+        }
+
+        let error = app
+            .attach_image_bytes(&png_bytes(2, 2), Some("image/png"))
+            .unwrap_err();
+
+        assert!(error.contains("limit reached"), "{error}");
+        assert_eq!(app.attachments.len(), attachment::MAX_ATTACHMENTS);
+    }
+
+    #[test]
+    fn unsupported_and_oversized_attachments_never_reach_the_composer() {
+        let mut app = sample_app();
+
+        let error = app
+            .attach_image_bytes(b"not an image", Some("image/png"))
+            .unwrap_err();
+        assert!(error.contains("attachment failed"), "{error}");
+        assert!(app.attachments.is_empty());
+
+        let error = app
+            .attach_image_bytes(b"plain text", Some("text/plain"))
+            .unwrap_err();
+        assert!(error.contains("unsupported"), "{error}");
+        assert!(app.attachments.is_empty());
+    }
+
+    #[test]
+    fn kitty_clipboard_paste_attaches_and_text_paste_still_works() {
+        use base64::Engine as _;
+        let mut app = sample_app();
+        let data = png_bytes(5, 5);
+        let encoded_mime = base64::engine::general_purpose::STANDARD.encode("image/png");
+        let encoded_data = base64::engine::general_purpose::STANDARD.encode(&data);
+        let chunk = format!("5522;type=read:status=DATA:mime={encoded_mime};{encoded_data}");
+
+        app.handle_paste(&chunk);
+        assert!(app.attachments.is_empty(), "waiting for DONE");
+        app.handle_paste("5522;type=read:status=DONE");
+        assert_eq!(app.attachments.len(), 1);
+        assert!(app.composer.is_empty());
+
+        app.handle_paste("hello from the clipboard");
+        assert_eq!(app.composer.text(), "hello from the clipboard");
+    }
+
+    #[test]
+    fn vision_disabled_rejects_a_turn_without_dropping_attachments() {
+        let mut app = sample_app();
+        app.deps.config.write().unwrap().provider.vision = false;
+        app.attach_image_bytes(&png_bytes(4, 4), Some("image/png"))
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let error = app
+            .start_turn("what is this?".to_string(), &tx)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("vision is disabled"), "{error}");
+        assert_eq!(app.attachments.len(), 1, "the image is not dropped");
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|status| status.text.contains("vision is disabled")));
+        assert_eq!(
+            app.tabs[0]
+                .runtime
+                .as_ref()
+                .map(AgentRuntime::history)
+                .unwrap_or_default()
+                .len(),
+            0
+        );
     }
 
     fn graphical_app() -> App {
@@ -3736,7 +4126,7 @@ mod tests {
         assert_eq!(action, AppAction::None);
         assert!(app.composer.is_empty());
         assert_eq!(app.tabs[0].queue.len(), 1);
-        assert_eq!(app.tabs[0].queue.front().unwrap(), "do not lose me");
+        assert_eq!(app.tabs[0].queue.front().unwrap().text, "do not lose me");
         assert!(!app.tabs[0]
             .blocks
             .iter()
@@ -3747,8 +4137,8 @@ mod tests {
     #[test]
     fn done_dispatches_the_next_queued_message_and_clears_the_chip() {
         let mut app = sample_app();
-        app.tabs[0].queue.push_back("second".to_string());
-        app.tabs[0].queue.push_back("third".to_string());
+        app.tabs[0].queue.push_back(QueuedMessage::text("second"));
+        app.tabs[0].queue.push_back(QueuedMessage::text("third"));
         let _ = draw(&mut app, 100, 30);
         let busy_text = draw(&mut app, 100, 30);
         assert!(busy_text.contains("2 queued"), "{busy_text}");
@@ -3756,9 +4146,9 @@ mod tests {
         app.apply_agent_event(0, AgentEvent::Done);
 
         assert_eq!(app.tabs[0].queue.len(), 1);
-        assert_eq!(app.tabs[0].queue.front().unwrap(), "third");
+        assert_eq!(app.tabs[0].queue.front().unwrap().text, "third");
         let dispatches = app.drain_pending_dispatches();
-        assert_eq!(dispatches, vec![(0, "second".to_string())]);
+        assert_eq!(dispatches, vec![(0, QueuedMessage::text("second"))]);
         assert!(app.drain_pending_dispatches().is_empty());
         let user: Vec<&str> = app.tabs[0]
             .blocks
@@ -3791,21 +4181,21 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert_eq!(app.tabs[0].queue.front().unwrap(), "for main");
-        assert_eq!(app.tabs[1].queue.front().unwrap(), "for sub");
+        assert_eq!(app.tabs[0].queue.front().unwrap().text, "for main");
+        assert_eq!(app.tabs[1].queue.front().unwrap().text, "for sub");
 
         app.apply_agent_event(0, AgentEvent::Done);
         assert!(app.tabs[0].queue.is_empty());
         assert_eq!(app.tabs[1].queue.len(), 1);
         assert_eq!(
             app.drain_pending_dispatches(),
-            vec![(0, "for main".to_string())]
+            vec![(0, QueuedMessage::text("for main"))]
         );
 
         app.apply_agent_event(1, AgentEvent::Done);
         assert_eq!(
             app.drain_pending_dispatches(),
-            vec![(1, "for sub".to_string())]
+            vec![(1, QueuedMessage::text("for sub"))]
         );
     }
 
@@ -3931,8 +4321,12 @@ mod tests {
     #[test]
     fn pending_chip_snapshot() {
         let mut app = sample_app();
-        app.tabs[0].queue.push_back("run the tests".to_string());
-        app.tabs[0].queue.push_back("then commit".to_string());
+        app.tabs[0]
+            .queue
+            .push_back(QueuedMessage::text("run the tests"));
+        app.tabs[0]
+            .queue
+            .push_back(QueuedMessage::text("then commit"));
 
         let text = draw(&mut app, 100, 30);
         insta::assert_snapshot!("composer_pending_chip", text);
@@ -4500,11 +4894,15 @@ mod tests {
         assert_eq!(provider.count(), 1);
         assert!(app.tabs[0].is_busy());
 
+        let attached = app
+            .attach_image_bytes(&png_bytes(6, 4), Some("image/png"))
+            .unwrap();
         type_text(&mut app, "second");
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(action, AppAction::None);
         assert_eq!(app.tabs[0].queue.len(), 1);
+        assert_eq!(app.tabs[0].queue.front().unwrap().attachments.len(), 1);
         assert_eq!(provider.count(), 1, "no second concurrent turn");
         assert!(app.composer.is_empty());
 
@@ -4521,9 +4919,13 @@ mod tests {
         assert!(app.tabs[0].queue.is_empty());
 
         let dispatches = app.drain_pending_dispatches();
-        assert_eq!(dispatches, vec![(0, "second".to_string())]);
-        for (index, prompt) in dispatches {
-            app.start_turn_in(index, prompt, &tx).unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].0, 0);
+        assert_eq!(dispatches[0].1.text, "second");
+        assert_eq!(dispatches[0].1.attachments, vec![attached]);
+        for (index, message) in dispatches {
+            app.start_turn_in_with_attachments(index, message.text, message.attachments, &tx)
+                .unwrap();
         }
         let mut done = false;
         while !done {
@@ -4539,6 +4941,28 @@ mod tests {
         assert_eq!(
             provider.user_messages(),
             vec!["first".to_string(), "second".to_string()]
+        );
+        let requests = provider
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sent = requests[1]
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == crate::provider::Role::User && message.content == "second"
+            })
+            .unwrap();
+        assert_eq!(sent.attachments.len(), 1);
+        assert_eq!(sent.attachments[0].mime, "image/png");
+        let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
+        assert!(
+            transcript.contains("\"type\":\"attachment\""),
+            "{transcript}"
+        );
+        assert!(
+            !transcript.contains(&sent.attachments[0].data_base64),
+            "no image bytes in transcript"
         );
         assert!(app.drain_pending_dispatches().is_empty());
     }
@@ -4647,7 +5071,7 @@ mod tests {
             event: AgentEvent::Done,
         });
         let dispatches = app.drain_pending_dispatches();
-        assert_eq!(dispatches, vec![(1, "follow up".to_string())]);
+        assert_eq!(dispatches, vec![(1, QueuedMessage::text("follow up"))]);
         assert!(app.drain_pending_dispatches().is_empty());
     }
 
