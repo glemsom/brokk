@@ -4,46 +4,46 @@ expression: "draw(&populated(), 180, 50)"
 ---
                                                                                                                                                                                     
                                                                                                                                                                                     
-                                                                                                                                                  ╭─ TRUST & TELEMETRY ────────────╮
-                                                                                                                                                  │╭ FACE ────────────────────────╮│
-                                                                                                                                                  ││                              ││
-                                                                                                                                                  ││        ◈  B R O K K  ◈       ││
-                                                                                                                                                  ││     graphics unavailable     ││
-                                                                                                                                                  ││                              ││
-                                                                                                                                                  ││                              ││
-                                                                                                                                                  │╰──────────────────────────────╯│
-                                                                                                                                                  │                                │
-                                                                                                                                                  │╭ SANDBOX POSTURE ─────────────╮│
-                                                                                                                                                  ││🛡 BUBBLEWRAP (isolated)       ││
-                                                                                                                                                  ││Writable  workspace + tmp + 1x││
-                                                                                                                                                  ││Network: shared / unfiltered  ││
-                                                                                                                                                  │╰──────────────────────────────╯│
-                                                                                                                                                  │                                │
-                                                                                                                                                  │╭ TELEMETRY ───────────────────╮│
-                                                                                                                                                  ││Cache Hit  84.2% · 40.6k saved││
-                                                                                                                                                  ││▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱││
-                                                                                                                                                  ││Turns / Session Cap   14 / 50 ││
-                                                                                                                                                  ││▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-                                                                                                                                                  ││IN 48.2k · OUT 8.2k           ││
-                                                                                                                                                  ││cost — · 820 tok/s            ││
-                                                                                                                                                  ││Context 55.1k / 200.0k · 27.6%││
-                                                                                                                                                  ││▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-                                                                                                                                                  │╰──────────────────────────────╯│
-                                                                                                                                                  │                                │
-                                                                                                                                                  │╭ SESSION & VCS PROVENANCE ────╮│
-                                                                                                                                                  ││Git Branch  ⑂ feat/trust-panel││
-                                                                                                                                                  ││Session GUID            [copy]││
-                                                                                                                                                  ││0192c1c4-407a-7d91-a3e8-7c10f2││
-                                                                                                                                                  ││9bd401                        ││
-                                                                                                                                                  ││Temp Path               [copy]││
-                                                                                                                                                  ││/home/user/.local/state/brokk/││
-                                                                                                                                                  ││sessions/0192c1c4-407a-7d91-a3││
-                                                                                                                                                  ││e8-7c10f29bd401               ││
-                                                                                                                                                  │╰──────────────────────────────╯│
-                                                                                                                                                  │                                │
-                                                                                                                                                  │╭ SKILLS INVOKED ──────────────╮│
-                                                                                                                                                  ││deploy [W]                    ││
-                                                                                                                                                  ││review [U]                    ││
-                                                                                                                                                  ││                              ││
-                                                                                                                                                  │╰──────────────────────────────╯│
-                                                                                                                                                  ╰────────────────────────────────╯
+                                                                                                                                       ╭─ TRUST & TELEMETRY ──────────● LIVE 250ms ╮
+                                                                                                                                       │╭ FACE ───────────────────────────────────╮│
+                                                                                                                                       ││                                         ││
+                                                                                                                                       ││             ◈  B R O K K  ◈             ││
+                                                                                                                                       ││          graphics unavailable           ││
+                                                                                                                                       ││                                         ││
+                                                                                                                                       ││                                         ││
+                                                                                                                                       │╰─────────────────────────────────────────╯│
+                                                                                                                                       │                                           │
+                                                                                                                                       │╭ SANDBOX POSTURE ────────────────────────╮│
+                                                                                                                                       ││🛡 BUBBLEWRAP (isolated)                  ││
+                                                                                                                                       ││Writable  workspace + tmp + 1x           ││
+                                                                                                                                       ││Network: shared / unfiltered             ││
+                                                                                                                                       │╰─────────────────────────────────────────╯│
+                                                                                                                                       │                                           │
+                                                                                                                                       │╭ TELEMETRY ──────────────────────────────╮│
+                                                                                                                                       ││Cache Hit  84.2% · 40.6k saved           ││
+                                                                                                                                       ││▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱││
+                                                                                                                                       ││Turns / Session Cap   14 / 50            ││
+                                                                                                                                       ││▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+                                                                                                                                       ││IN  48.2k    OUT  8.2k                   ││
+                                                                                                                                       ││cost — · 820 tok/s                       ││
+                                                                                                                                       ││Context 55.1k / 200.0k · 27.6%           ││
+                                                                                                                                       ││▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+                                                                                                                                       │╰─────────────────────────────────────────╯│
+                                                                                                                                       │                                           │
+                                                                                                                                       │╭ SESSION & VCS PROVENANCE ───────────────╮│
+                                                                                                                                       ││Git Branch  ⑂ feat/trust-panel           ││
+                                                                                                                                       ││Session GUID                       [copy]││
+                                                                                                                                       ││0192c1c4-407a-7d91-a3e8-7c10f29bd401     ││
+                                                                                                                                       ││Temp Path                          [copy]││
+                                                                                                                                       ││/home/user/.local/state/brokk/sessions/01││
+                                                                                                                                       ││92c1c4-407a-7d91-a3e8-7c10f29bd401       ││
+                                                                                                                                       │╰─────────────────────────────────────────╯│
+                                                                                                                                       │                                           │
+                                                                                                                                       │╭ SKILLS INVOKED ─────────────────────────╮│
+                                                                                                                                       ││deploy [W]                               ││
+                                                                                                                                       ││review [U]                               ││
+                                                                                                                                       ││                                         ││
+                                                                                                                                       │╰─────────────────────────────────────────╯│
+                                                                                                                                       │                                           │
+                                                                                                                                       │                                           │
+                                                                                                                                       ╰───────────────────────────────────────────╯

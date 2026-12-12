@@ -25,9 +25,7 @@ impl Composer {
     /// Creates the composer with the brand style and placeholder.
     pub fn new() -> Self {
         let mut textarea = TextArea::default();
-        textarea.set_placeholder_text(
-            "Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter for newline, Enter to execute)",
-        );
+        textarea.set_placeholder_text("Ask Brokk anything…");
         textarea.set_placeholder_style(theme::muted());
         textarea.set_style(Style::default().fg(theme::TEXT).bg(theme::ELEVATED));
         textarea.set_cursor_style(theme::accent());

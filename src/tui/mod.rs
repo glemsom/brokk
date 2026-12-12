@@ -42,7 +42,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -176,6 +176,10 @@ pub struct AgentTab {
     /// Queues are per tab: switching tabs switches which chip is visible, and
     /// each turn completion drains only its own tab's queue.
     pub queue: VecDeque<String>,
+    /// Monotonic revision bumped on every transcript/stream mutation. The
+    /// render cache uses it to detect real changes instead of re-parsing the
+    /// transcript on every frame.
+    pub revision: u64,
 }
 
 impl std::fmt::Debug for AgentTab {
@@ -203,6 +207,7 @@ impl AgentTab {
             cancel: None,
             tool_blocks: HashMap::new(),
             queue: VecDeque::new(),
+            revision: 0,
         }
     }
 
@@ -233,6 +238,68 @@ impl AgentTab {
     /// Whether a turn is running in this tab.
     pub fn is_busy(&self) -> bool {
         self.cancel.is_some() || self.runtime.as_ref().is_some_and(AgentRuntime::is_busy)
+    }
+}
+
+/// How often a changed transcript may re-parse its markdown while streaming.
+/// Deltas arrive far faster than a terminal can usefully repaint; ~30 fps is
+/// smooth to the eye and keeps syntect/highlight parsing bounded.
+pub const REPARSE_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Identifies one renderable transcript state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TranscriptCacheKey {
+    tab: usize,
+    width: usize,
+    revision: u64,
+    blocks: usize,
+    streaming: usize,
+}
+
+/// Cached rendered transcript rows, invalidated by tab/width/revision and
+/// throttled to [`REPARSE_INTERVAL`] while the revision changes rapidly.
+#[derive(Debug, Default)]
+struct TranscriptCache {
+    key: Option<TranscriptCacheKey>,
+    rows: Vec<RenderedRow>,
+    parsed_at: Option<Instant>,
+    parses: usize,
+}
+
+impl TranscriptCache {
+    fn rows(
+        &mut self,
+        key: TranscriptCacheKey,
+        now: Instant,
+        build: impl FnOnce() -> Vec<RenderedRow>,
+    ) -> &[RenderedRow] {
+        if self.key == Some(key) {
+            return &self.rows;
+        }
+        // A tab/width change is a real layout change: rebuild immediately so a
+        // resize or tab switch never shows the previous transcript. Only a
+        // rapidly changing stream — same tab, same block count, both frames
+        // streaming — is throttled; the next frame after the window rebuilds
+        // with the freshest text.
+        let rapid_stream = self.key.is_some_and(|old| {
+            old.tab == key.tab
+                && old.width == key.width
+                && old.blocks == key.blocks
+                && old.revision != key.revision
+                && old.streaming > 0
+                && key.streaming > 0
+        });
+        let throttled = rapid_stream
+            && self
+                .parsed_at
+                .is_some_and(|at| now.saturating_duration_since(at) < REPARSE_INTERVAL);
+        if !throttled {
+            self.rows = build();
+            self.key = Some(key);
+            self.parsed_at = Some(now);
+            self.parses += 1;
+        }
+        &self.rows
     }
 }
 
@@ -317,6 +384,13 @@ pub struct App {
     pub selection: Selection,
     /// Transcript scroll offset in rows.
     pub scroll: usize,
+    /// Whether new streaming text should keep the view pinned to the bottom.
+    /// Scrolling up clears this so reading history is never yanked away.
+    pub follow_tail: bool,
+    /// Maximum scroll offset from the last frame, so key scrolling can clamp.
+    max_scroll: usize,
+    /// Cached rendered transcript rows (see [`TranscriptCache`]).
+    transcript_cache: TranscriptCache,
     /// Exact plain rows rendered last frame (the copy source).
     pub rendered_rows: Vec<String>,
     /// Last frame's layout.
@@ -393,6 +467,9 @@ impl App {
             face,
             selection: Selection::default(),
             scroll: 0,
+            follow_tail: true,
+            max_scroll: 0,
+            transcript_cache: TranscriptCache::default(),
             rendered_rows: Vec::new(),
             layout: LayoutAreas::default(),
             tab_hitboxes: Vec::new(),
@@ -412,13 +489,27 @@ impl App {
 
     /// Scrolls by `delta` rows (positive scrolls down).
     pub fn scroll_by(&mut self, delta: isize) {
-        let next = self.scroll as isize + delta;
-        self.scroll = next.max(0) as usize;
+        let limit = self.max_scroll as isize;
+        let next = (self.scroll as isize + delta).clamp(0, limit.max(0));
+        self.scroll = next as usize;
+        self.follow_tail = self.scroll >= self.max_scroll && self.max_scroll > 0;
     }
 
     /// Scrolls to the end; rendering clamps to the real maximum.
     pub fn scroll_to_end(&mut self) {
         self.scroll = usize::MAX;
+        self.follow_tail = true;
+    }
+
+    /// How many times the transcript has been re-rendered (markdown parsed).
+    /// Tests use this to prove the streaming cache/throttle is effective.
+    pub fn transcript_render_count(&self) -> usize {
+        self.transcript_cache.parses
+    }
+
+    /// Whether the view is pinned to the newest transcript rows.
+    pub fn is_following_tail(&self) -> bool {
+        self.follow_tail
     }
 
     /// Removes expired status hints and advances the busy spinner.
@@ -551,6 +642,7 @@ impl App {
         if index < self.tabs.len() {
             self.active_tab = index;
             self.scroll = 0;
+            self.follow_tail = true;
             self.selection.clear();
         }
     }
@@ -679,6 +771,7 @@ impl App {
             }
             KeyCode::Home => {
                 self.scroll = 0;
+                self.follow_tail = false;
                 return AppAction::None;
             }
             KeyCode::End => {
@@ -772,10 +865,19 @@ impl App {
                     };
                 }
                 if !text.trim().is_empty() {
-                    self.tabs[self.active_tab].blocks.push(TranscriptBlock {
+                    let tab = &mut self.tabs[self.active_tab];
+                    if tab
+                        .blocks
+                        .first()
+                        .is_some_and(|block| block.kind == BlockKind::Welcome)
+                    {
+                        tab.blocks.clear();
+                    }
+                    tab.blocks.push(TranscriptBlock {
                         kind: BlockKind::User,
                         body: text.clone(),
                     });
+                    tab.revision = tab.revision.wrapping_add(1);
                     self.scroll_to_end();
                     AppAction::Submit(text)
                 } else {
@@ -848,10 +950,21 @@ impl App {
         let index = self.active_tab;
         self.record_skill_invocation(&skill);
 
-        self.tabs[index].blocks.push(TranscriptBlock {
-            kind: BlockKind::Skill,
-            body: skill_block_body(&skill),
-        });
+        {
+            let tab = &mut self.tabs[index];
+            if tab
+                .blocks
+                .first()
+                .is_some_and(|block| block.kind == BlockKind::Welcome)
+            {
+                tab.blocks.clear();
+            }
+            tab.blocks.push(TranscriptBlock {
+                kind: BlockKind::Skill,
+                body: skill_block_body(&skill),
+            });
+            tab.revision = tab.revision.wrapping_add(1);
+        }
         self.scroll_to_end();
 
         let prompt = if args.trim().is_empty() {
@@ -863,6 +976,7 @@ impl App {
             kind: BlockKind::User,
             body: prompt.clone(),
         });
+        self.tabs[index].revision = self.tabs[index].revision.wrapping_add(1);
 
         self.ensure_runtime(index);
         if let Some(runtime) = &self.tabs[index].runtime {
@@ -1002,10 +1116,12 @@ impl App {
 
     /// Appends a notice/error block without going through the composer.
     pub fn push_block(&mut self, kind: BlockKind, body: impl Into<String>) {
-        self.tabs[self.active_tab].blocks.push(TranscriptBlock {
+        let tab = &mut self.tabs[self.active_tab];
+        tab.blocks.push(TranscriptBlock {
             kind,
             body: body.into(),
         });
+        tab.revision = tab.revision.wrapping_add(1);
         self.scroll_to_end();
     }
 
@@ -1055,6 +1171,17 @@ impl App {
     ) -> anyhow::Result<()> {
         if index >= self.tabs.len() {
             anyhow::bail!("unknown tab {index}");
+        }
+        {
+            let tab = &mut self.tabs[index];
+            if tab
+                .blocks
+                .first()
+                .is_some_and(|block| block.kind == BlockKind::Welcome)
+            {
+                tab.blocks.clear();
+                tab.revision = tab.revision.wrapping_add(1);
+            }
         }
         self.ensure_runtime(index);
         let runtime = self.tabs[index]
@@ -1235,7 +1362,8 @@ impl App {
             }
         }
 
-        if scroll && is_active {
+        self.tabs[index].revision = self.tabs[index].revision.wrapping_add(1);
+        if scroll && is_active && self.follow_tail {
             self.scroll_to_end();
         }
     }
@@ -1491,11 +1619,12 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
         footer_height,
     );
 
-    // The trust rail needs room to be useful; below 64 columns the main window
-    // takes the full width instead of squeezing into an unreadable strip.
-    let (main, trust) = if body.width >= 64 {
-        let trust_width = 34u16.min(body.width / 3).max(24);
-        let gap = 2u16;
+    // The trust rail mirrors the mockup at roughly a quarter of the width and
+    // needs room to be useful; below 72 columns the main window takes the full
+    // width instead of squeezing into an unreadable strip.
+    let (main, trust) = if body.width >= 72 {
+        let trust_width = (body.width / 4).clamp(30, 48).min(body.width / 2);
+        let gap = 1u16;
         let main_width = body.width.saturating_sub(trust_width + gap);
         (
             Rect::new(body.x, body.y, main_width, body.height),
@@ -1543,7 +1672,16 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.trust_copy_hitboxes = copies;
     render_composer(frame, &areas, app);
     render_skill_picker(frame, &areas, app);
-    app.autocomplete.render(frame, areas.composer_input);
+    let autocomplete_anchor = Rect::new(
+        areas.main.x.saturating_add(1),
+        areas
+            .main
+            .y
+            .saturating_add(areas.main.height.saturating_sub(1)),
+        areas.main.width.saturating_sub(2),
+        1,
+    );
+    app.autocomplete.render(frame, autocomplete_anchor);
     if app.settings.is_some() {
         let area = frame.area();
         if let Some(settings) = app.settings.as_mut() {
@@ -1558,25 +1696,23 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let rail = Block::default()
-        .borders(Borders::BOTTOM)
-        .border_style(theme::border())
-        .style(Style::default().bg(theme::ELEVATED));
+    let rail = Block::default().style(theme::elevated());
     frame.render_widget(rail, area);
 
     let row = Rect::new(area.x, area.y, area.width, 1);
-    let chip = format!("{}  ·  kitty-gfx: active ", app.trust.model);
-    let chip_width = chip.width() as u16;
+    let model = app.trust.model.clone();
+    let chip_label = if area.width >= 110 {
+        format!(" ◆ {model}  ·  kitty-gfx ")
+    } else {
+        format!(" ◆ {model} ")
+    };
+    let chip_width = (chip_label.width() as u16).min(row.width);
     let chip_area = Rect::new(
         row.x
             .saturating_add(row.width.saturating_sub(chip_width.saturating_add(1))),
         row.y,
-        chip_width.min(row.width),
+        chip_width,
         1,
-    );
-    frame.render_widget(
-        Paragraph::new(Span::styled(chip, theme::accent_bold())).alignment(Alignment::Right),
-        chip_area,
     );
 
     let tabs_area = Rect::new(
@@ -1592,18 +1728,16 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         let label = if active {
             format!(" ▸ {} ", tab.name)
         } else {
-            format!("   {} ", tab.name)
+            format!(" {} ", tab.name)
         };
         let marker = tab
             .status
             .marker()
             .map(|glyph| format!(" {glyph}"))
             .unwrap_or_default();
-        let role = format!(" ({}){marker} ", tab.role);
+        let role = format!("({}){marker} ", tab.role);
         let role_style = if tab.status != TabStatus::Idle {
             tab.status.style()
-        } else if active {
-            theme::accent()
         } else {
             theme::muted()
         };
@@ -1613,51 +1747,65 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         if x + total > tabs_area.right() {
             break;
         }
-        let chip_style = if active {
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::ACCENT)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme::MUTED).bg(theme::ELEVATED)
-        };
         frame.render_widget(
-            Paragraph::new(Span::styled(label, chip_style)),
+            Paragraph::new(Span::styled(
+                label,
+                if active {
+                    theme::chip()
+                } else {
+                    theme::muted()
+                },
+            )),
             Rect::new(x, row.y, label_width, 1),
         );
-        frame.render_widget(
-            Paragraph::new(Span::styled(role, role_style)),
-            Rect::new(
-                x + label_width,
-                row.y,
-                role_width.min(tabs_area.right() - x - label_width),
-                1,
-            ),
-        );
+        if role_width > 0 {
+            frame.render_widget(
+                Paragraph::new(Span::styled(role, role_style)),
+                Rect::new(
+                    x + label_width,
+                    row.y,
+                    role_width.min(tabs_area.right() - x - label_width),
+                    1,
+                ),
+            );
+        }
         hitboxes.push((Rect::new(x, row.y, total, 1), index));
-        x += total + 2;
+        x += total + 1;
     }
     app.tab_hitboxes = hitboxes;
 
+    // Row two: live workspace on the left, provider/model chip on the right.
     if area.height > 1 {
         let second = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), 1);
-        let left = format!(" {} ", app.deps.workspace.display());
-        let right = "● LIVE 250ms ";
+        let workspace = app
+            .deps
+            .workspace
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| app.deps.workspace.display().to_string());
+        let left = format!(" ⌂ {workspace} ");
         frame.render_widget(
-            Paragraph::new(vec![Line::from(vec![
+            Paragraph::new(Line::from(vec![
                 Span::styled(left, theme::muted()),
-                Span::styled("  ", theme::muted()),
-            ])]),
+                Span::styled("·", theme::border_focused()),
+                Span::styled(" ● live 250ms ", theme::healthy()),
+            ])),
             Rect::new(
                 second.x,
                 second.y,
-                second.width.saturating_sub(right.width() as u16),
+                second.width.saturating_sub(chip_width.saturating_add(1)),
                 1,
             ),
         );
         frame.render_widget(
-            Paragraph::new(Span::styled(right, theme::healthy())).alignment(Alignment::Right),
-            second,
+            Paragraph::new(Span::styled(chip_label, theme::chip_quiet()))
+                .alignment(Alignment::Right),
+            Rect::new(
+                chip_area.x.saturating_sub(1).max(second.x),
+                second.y,
+                chip_width.min(second.width),
+                1,
+            ),
         );
     }
 }
@@ -1667,21 +1815,16 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     if area.width < 4 || area.height < 3 {
         return;
     }
-    let tab = app.active();
-    let (tab_name, tab_role) = (tab.name.clone(), tab.role.clone());
-    let title = Line::from(vec![
-        Span::styled(format!(" {tab_name} "), theme::accent_bold()),
-        Span::styled(format!("({tab_role}) "), theme::muted()),
-    ]);
-    let block = Block::bordered()
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::border_focused())
-        .style(Style::default().bg(theme::PANEL))
-        .title(title)
-        .title_bottom(Line::from(Span::styled(
+        .style(theme::panel());
+    if area.height >= 20 {
+        block = block.title_bottom(Line::from(Span::styled(
             " drag to copy · PgUp/PgDn scroll ",
             theme::muted(),
         )));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     areas.main_inner = inner;
@@ -1692,13 +1835,46 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     }
 
     let width = inner.width as usize;
-    let rows = {
-        let tab = app.active();
-        build_transcript_rows(tab, width)
+    let now = Instant::now();
+    let tab_index = app.active_tab.min(app.tabs.len() - 1);
+    let key = TranscriptCacheKey {
+        tab: tab_index,
+        width,
+        revision: app.tabs[tab_index].revision,
+        blocks: app.tabs[tab_index].blocks.len(),
+        streaming: app.tabs[tab_index]
+            .streaming
+            .as_ref()
+            .map_or(0, String::len),
     };
+    let welcome = {
+        let tab = &app.tabs[tab_index];
+        tab.blocks.len() == 1 && tab.blocks[0].kind == BlockKind::Welcome && tab.streaming.is_none()
+    };
+    let rows: &[RenderedRow] = if welcome {
+        // The empty state is a designed landing page, not a bare paragraph.
+        let workspace = app.deps.workspace.display().to_string();
+        let posture = app.trust.posture.clone();
+        app.transcript_cache.rows(key, now, || {
+            welcome_rows(width, inner.height as usize, &workspace, &posture)
+        })
+    } else {
+        let tab = &app.tabs[tab_index];
+        app.transcript_cache
+            .rows(key, now, || build_transcript_rows(tab, width))
+    };
+
     let max_scroll = rows.len().saturating_sub(inner.height as usize);
-    if app.scroll > max_scroll {
+    app.max_scroll = max_scroll;
+    if app.follow_tail {
         app.scroll = max_scroll;
+    } else {
+        if app.scroll > max_scroll {
+            app.scroll = max_scroll;
+        }
+        if app.scroll >= max_scroll {
+            app.follow_tail = true;
+        }
     }
 
     let lines: Vec<Line<'static>> = rows
@@ -1706,14 +1882,29 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         .enumerate()
         .map(|(index, row)| styled_transcript_row(row, index, &app.selection))
         .collect();
-    app.rendered_rows = rows.into_iter().map(|row| row.text).collect();
+    app.rendered_rows = rows.iter().map(|row| row.text.clone()).collect();
 
     frame.render_widget(
         Paragraph::new(lines)
-            .style(Style::default().bg(theme::PANEL))
+            .style(theme::panel())
             .scroll((app.scroll.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
+}
+
+fn status_style(text: &str) -> Style {
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("error") || lower.contains("failed") || lower.contains("could not") {
+        theme::error().add_modifier(Modifier::BOLD)
+    } else if lower.contains("thinking")
+        || lower.contains("working")
+        || lower.contains("interrupt")
+        || lower.contains("running")
+    {
+        theme::accent_bold()
+    } else {
+        theme::healthy().add_modifier(Modifier::BOLD)
+    }
 }
 
 fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
@@ -1726,20 +1917,14 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::border_focused())
-        .style(Style::default().bg(theme::ELEVATED));
+        .style(theme::elevated());
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let chip_width = 8u16.min(inner.width.saturating_sub(1));
     if chip_width >= 6 {
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                " ▸ main ",
-                Style::default()
-                    .fg(theme::BG)
-                    .bg(theme::ACCENT_DIM)
-                    .add_modifier(Modifier::BOLD),
-            )),
+            Paragraph::new(Span::styled(" ▸ main ", theme::chip_quiet())),
             Rect::new(inner.x, inner.y, chip_width, 1),
         );
     }
@@ -1759,39 +1944,23 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     }
     let busy = app.active().is_busy();
     if let Some(status) = &app.status {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                status.text.clone(),
-                theme::healthy().add_modifier(Modifier::BOLD),
-            ))
-            .alignment(Alignment::Right),
-            footer,
-        );
+        let line = Line::from(vec![
+            Span::styled(" ● ", status_style(&status.text)),
+            Span::styled(status.text.clone(), status_style(&status.text)),
+        ]);
+        frame.render_widget(Paragraph::new(line).alignment(Alignment::Right), footer);
         return;
     }
 
-    if busy {
+    let left = if busy {
         const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let glyph = FRAMES[app.spinner % FRAMES.len()];
-        let line = Line::from(vec![
-            Span::styled(format!(" {glyph} agent working "), theme::accent_bold()),
-            Span::styled("· Esc to interrupt", theme::muted()),
-        ]);
-        frame.render_widget(Paragraph::new(line), footer);
-        return;
-    }
-
-    let hints = if footer.width < 120 {
         Line::from(vec![
-            Span::styled("Enter", theme::accent()),
-            Span::styled(" send   ", theme::muted()),
-            Span::styled("⇧Enter", theme::accent()),
-            Span::styled(" newline   ", theme::muted()),
-            Span::styled("@", theme::accent()),
-            Span::styled(" files   ", theme::muted()),
-            Span::styled("busy → queued", theme::muted()),
+            Span::styled(format!(" {glyph} "), theme::accent_bold()),
+            Span::styled("working", theme::accent()),
+            Span::styled("  ·  Esc interrupts", theme::muted()),
         ])
-    } else {
+    } else if footer.width >= 140 {
         Line::from(vec![
             Span::styled("Enter", theme::accent()),
             Span::styled(" send   ", theme::muted()),
@@ -1801,26 +1970,62 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
             Span::styled(" files   ", theme::muted()),
             Span::styled("/", theme::accent()),
             Span::styled(" skills   ", theme::muted()),
-            Span::styled("·", theme::muted()),
+            Span::styled("·", theme::border_focused()),
             Span::styled("  busy → queued", theme::muted()),
         ])
-    };
-    let right = if footer.width < 100 {
-        "Esc · Ctrl+C · Ctrl+S · F6 "
+    } else if footer.width >= 96 {
+        Line::from(vec![
+            Span::styled("Enter", theme::accent()),
+            Span::styled(" send   ", theme::muted()),
+            Span::styled("Shift+Enter", theme::accent()),
+            Span::styled(" newline   ", theme::muted()),
+            Span::styled("@", theme::accent()),
+            Span::styled(" files   ", theme::muted()),
+            Span::styled("/", theme::accent()),
+            Span::styled(" skills", theme::muted()),
+        ])
     } else {
-        "Esc interrupt · Ctrl+C quit · Ctrl+S settings · F6 copy "
+        Line::from(vec![
+            Span::styled("Enter", theme::accent()),
+            Span::styled(" send  ", theme::muted()),
+            Span::styled("⇧Enter", theme::accent()),
+            Span::styled(" newline  ", theme::muted()),
+            Span::styled("@", theme::accent()),
+            Span::styled(" files", theme::muted()),
+        ])
     };
-    let left_area = Rect::new(
-        footer.x.saturating_add(1),
-        footer.y,
-        footer.width.saturating_sub(right.width() as u16),
-        1,
-    );
-    frame.render_widget(Paragraph::new(hints), left_area);
-    frame.render_widget(
-        Paragraph::new(Span::styled(right, theme::muted())).alignment(Alignment::Right),
-        footer,
-    );
+
+    let right = if footer.width >= 140 {
+        "Esc interrupt · Ctrl+C quit · Ctrl+S settings · F6 copy "
+    } else if footer.width >= 90 {
+        "Esc · ^C · Ctrl+S · F6 "
+    } else {
+        "Esc · ^C "
+    };
+    let right_width = right.width() as u16;
+    if footer.width > right_width + 8 {
+        let left_area = Rect::new(
+            footer.x.saturating_add(1),
+            footer.y,
+            footer.width.saturating_sub(right_width + 3),
+            1,
+        );
+        frame.render_widget(Paragraph::new(left), left_area);
+        frame.render_widget(
+            Paragraph::new(Span::styled(right, theme::muted())).alignment(Alignment::Right),
+            Rect::new(footer.x, footer.y, footer.width.saturating_sub(1), 1),
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(left),
+            Rect::new(
+                footer.x.saturating_add(1),
+                footer.y,
+                footer.width.saturating_sub(1),
+                1,
+            ),
+        );
+    }
 }
 
 /// Draws the `/` skill picker over the bottom of the conversation window.
@@ -1829,39 +2034,63 @@ fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
         return;
     }
     let visible = app.picker.matches.len().min(8) as u16;
-    let height = (visible + 2).min(areas.main.height);
+    let height = (visible + 2).max(3).min(areas.main.height);
+    let width = areas.main.width.min(96);
     let area = Rect::new(
         areas.main.x,
         areas.main.y + areas.main.height.saturating_sub(height),
-        areas.main.width,
+        width,
         height,
     );
     frame.render_widget(Clear, area);
 
-    let items: Vec<ListItem> = app
-        .picker
-        .matches
-        .iter()
-        .map(|skill| {
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{:<18}", skill.name), theme::accent_bold()),
-                Span::styled(skill.description.clone(), theme::muted()),
-            ]))
-        })
-        .collect();
+    let items: Vec<ListItem> = if app.picker.matches.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "  no matching skills — Esc closes ",
+            theme::muted(),
+        )))]
+    } else {
+        app.picker
+            .matches
+            .iter()
+            .map(|skill| {
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{:<20}", skill.name), theme::accent_bold()),
+                    Span::styled(skill.description.clone(), theme::muted()),
+                ]))
+            })
+            .collect()
+    };
+    let matches = app.picker.matches.len();
+    let meta = if app.picker.query.is_empty() {
+        format!(
+            "{matches} {} ",
+            if matches == 1 { "match" } else { "matches" }
+        )
+    } else {
+        format!(
+            "{} · {matches} {} ",
+            app.picker.query,
+            if matches == 1 { "match" } else { "matches" }
+        )
+    };
     let list = List::new(items)
         .block(
             Block::bordered()
                 .border_type(BorderType::Rounded)
                 .border_style(theme::border_focused())
-                .style(Style::default().bg(theme::ELEVATED))
-                .title(Span::styled(" / skills ", theme::accent_bold()))
+                .style(theme::elevated())
+                .title(Line::from(vec![
+                    Span::styled(" / skills ", theme::accent_bold()),
+                    Span::styled(meta, theme::muted()),
+                ]))
                 .title_bottom(Line::from(Span::styled(
                     " ↑↓ move · Tab/Enter select · Esc close ",
                     theme::muted(),
                 ))),
         )
-        .highlight_style(Style::default().fg(theme::BG).bg(theme::ACCENT))
+        .style(theme::elevated())
+        .highlight_style(theme::selected())
         .highlight_symbol("▸ ");
     let mut state = ListState::default();
     if !app.picker.matches.is_empty() {
@@ -1885,15 +2114,13 @@ fn render_queue_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
     };
     let count = tab.queue.len();
     let preview = preview.lines().next().unwrap_or_default();
-    let text = format!(" ⏳ {count} queued · {preview} ");
+    let text = format!("  ⏳ {count} queued  ·  {preview} ");
     frame.render_widget(
-        Paragraph::new(Span::styled(
-            text,
-            Style::default()
-                .fg(theme::BG)
-                .bg(theme::ACCENT_DIM)
-                .add_modifier(Modifier::BOLD),
-        )),
+        Paragraph::new(Line::from(vec![
+            Span::styled("▌", theme::accent()),
+            Span::styled(text, theme::muted().add_modifier(Modifier::BOLD)),
+        ]))
+        .style(theme::elevated()),
         area,
     );
 }
@@ -1919,36 +2146,219 @@ fn plain_row(text: impl Into<String>, style: Style) -> RenderedRow {
     }
 }
 
+fn spans_row(spans: Vec<Span<'static>>) -> RenderedRow {
+    let text = spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    RenderedRow { text, spans }
+}
+
+/// Centers a span line inside `width`, preserving each span's style.
+fn centered_row(mut spans: Vec<Span<'static>>, width: usize) -> RenderedRow {
+    let used: usize = spans.iter().map(|span| span.content.width()).sum();
+    let pad = width.saturating_sub(used) / 2;
+    if pad > 0 {
+        spans.insert(0, Span::raw(" ".repeat(pad)));
+    }
+    spans_row(spans)
+}
+
+const WORDMARK: [&str; 5] = [
+    "  ██████  ██████   ██████  ██   ██ ██   ██  ",
+    "  ██   ██ ██   ██ ██    ██ ██  ██  ██  ██   ",
+    "  ██████  ██████  ██    ██ █████   █████    ",
+    "  ██   ██ ██   ██ ██    ██ ██  ██  ██  ██   ",
+    "  ██████  ██   ██  ██████  ██   ██ ██   ██  ",
+];
+
+/// The designed empty state: wordmark, welcome, hints, and the current
+/// workspace/posture. Lines are centered and padded to `width`.
+fn welcome_rows(width: usize, height: usize, workspace: &str, posture: &str) -> Vec<RenderedRow> {
+    let mut rows = Vec::new();
+    let wide = width >= 52 && height >= 18;
+    // A single quiet row gives the landing page breathing room without
+    // pushing the wordmark into the middle of a tall terminal.
+    let top_pad = usize::from(height >= 10);
+    for _ in 0..top_pad {
+        rows.push(blank_row());
+    }
+
+    if wide {
+        for line in WORDMARK {
+            rows.push(centered_row(
+                vec![Span::styled(line, theme::accent_bold())],
+                width,
+            ));
+        }
+    } else {
+        rows.push(centered_row(
+            vec![Span::styled("◈  B R O K K  ◈", theme::accent_bold())],
+            width,
+        ));
+    }
+    rows.push(centered_row(
+        vec![Span::styled(
+            "terminal-native coding assistant",
+            theme::muted(),
+        )],
+        width,
+    ));
+    rows.push(blank_row());
+    rows.push(centered_row(
+        vec![Span::styled("Ready when you are.", theme::text())],
+        width,
+    ));
+    rows.push(blank_row());
+    let hints = if width >= 60 {
+        Line::from(vec![
+            Span::styled("Enter", theme::accent()),
+            Span::styled(" send    ", theme::muted()),
+            Span::styled("@", theme::accent()),
+            Span::styled(" files    ", theme::muted()),
+            Span::styled("/", theme::accent()),
+            Span::styled(" skills    ", theme::muted()),
+            Span::styled("⇧Enter", theme::accent()),
+            Span::styled(" newline", theme::muted()),
+        ])
+    } else if width >= 36 {
+        Line::from(vec![
+            Span::styled("Enter", theme::accent()),
+            Span::styled(" send  ·  ", theme::muted()),
+            Span::styled("@", theme::accent()),
+            Span::styled(" files  ·  ", theme::muted()),
+            Span::styled("/", theme::accent()),
+            Span::styled(" skills", theme::muted()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("Enter", theme::accent()),
+            Span::styled(" send  ·  ", theme::muted()),
+            Span::styled("@", theme::accent()),
+            Span::styled(" files", theme::muted()),
+        ])
+    };
+    rows.push(centered_row(hints.spans, width));
+    rows.push(blank_row());
+    let posture_text = if posture.eq_ignore_ascii_case("bubblewrap") {
+        "bubblewrap · isolated"
+    } else {
+        "unsafe · no sandbox"
+    };
+    let posture_style = if posture.eq_ignore_ascii_case("bubblewrap") {
+        theme::healthy()
+    } else {
+        theme::warn()
+    };
+    if width >= 76 {
+        rows.push(centered_row(
+            vec![
+                Span::styled("workspace  ", theme::muted()),
+                Span::styled(workspace.to_string(), theme::faint()),
+                Span::styled("    sandbox  ", theme::muted()),
+                Span::styled(posture_text, posture_style),
+            ],
+            width,
+        ));
+    } else {
+        rows.push(centered_row(
+            vec![
+                Span::styled("workspace  ", theme::muted()),
+                Span::styled(workspace.to_string(), theme::faint()),
+            ],
+            width,
+        ));
+        rows.push(centered_row(
+            vec![
+                Span::styled("sandbox  ", theme::muted()),
+                Span::styled(posture_text, posture_style),
+            ],
+            width,
+        ));
+    }
+    rows
+}
+
+/// Classifies an error for the block header. Provider, network, and harness
+/// failures read differently but stay calm — never a raw stack dump.
+fn error_heading(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("network")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("offline")
+    {
+        "⇅ network error"
+    } else if lower.contains("provider")
+        || lower.contains("api ")
+        || lower.contains("model")
+        || lower.contains("http")
+        || lower.contains("unauthorized")
+        || lower.contains("context window")
+    {
+        "◆ provider error"
+    } else if lower.contains("sandbox")
+        || lower.contains("bwrap")
+        || lower.contains("harness")
+        || lower.contains("socket")
+    {
+        "⚙ harness error"
+    } else {
+        "✖ error"
+    }
+}
+
 fn append_block_rows(rows: &mut Vec<RenderedRow>, kind: BlockKind, body: &str, width: usize) {
-    let (header, header_style, body_style) = match kind {
-        BlockKind::Welcome => ("✦ brokk", theme::accent_bold(), theme::text()),
-        BlockKind::User => ("▸ you", theme::accent_bold(), theme::accent()),
-        BlockKind::Assistant => ("◆ brokk", theme::accent_bold(), theme::text()),
+    let (header, header_style, body_style, gutter_style) = match kind {
+        BlockKind::Welcome => (
+            "✦ brokk",
+            theme::accent_bold(),
+            theme::text(),
+            theme::border(),
+        ),
+        BlockKind::User => (
+            "▸ you",
+            theme::accent_bold(),
+            theme::text(),
+            theme::accent_dim(),
+        ),
+        BlockKind::Assistant => (
+            "◆ brokk",
+            theme::accent_bold(),
+            theme::text(),
+            theme::border(),
+        ),
         BlockKind::Tool => (
             "⌘ bash",
             theme::accent_bold(),
-            Style::default().fg(theme::ACCENT_DIM),
+            theme::faint(),
+            theme::accent_dim(),
         ),
         BlockKind::Error => (
-            "✖ error",
+            error_heading(body),
             theme::error().add_modifier(Modifier::BOLD),
+            theme::text(),
             theme::error(),
         ),
         BlockKind::Notice => (
             "• notice",
             theme::warn().add_modifier(Modifier::BOLD),
             theme::warn(),
+            theme::warn(),
         ),
         BlockKind::Skill => (
             "✦ skill",
             theme::context().add_modifier(Modifier::BOLD),
+            theme::context(),
             theme::context(),
         ),
     };
     rows.push(plain_row(header, header_style));
 
     if kind == BlockKind::Assistant {
-        for line in markdown::render(body, body_style) {
+        for line in markdown::render_with_width(body, body_style, width as u16) {
             for wrapped in wrap_line_spans(&line, width) {
                 let text = wrapped
                     .iter()
@@ -1962,8 +2372,11 @@ fn append_block_rows(rows: &mut Vec<RenderedRow>, kind: BlockKind, body: &str, w
         }
     } else {
         for line in body.split('\n') {
-            for wrapped in wrap_text(line, width) {
-                rows.push(plain_row(wrapped, body_style));
+            for wrapped in wrap_text(line, width.saturating_sub(2)) {
+                rows.push(spans_row(vec![
+                    Span::styled("│ ", gutter_style),
+                    Span::styled(wrapped, body_style),
+                ]));
             }
         }
     }
@@ -2337,7 +2750,7 @@ mod tests {
         let areas = layout(Rect::new(0, 0, 120, 40), 2);
         assert!(areas.trust.width >= 24);
         assert!(areas.main.width >= 40);
-        assert_eq!(areas.main.x + areas.main.width + 2, areas.trust.x);
+        assert_eq!(areas.main.x + areas.main.width + 1, areas.trust.x);
     }
 
     #[test]
@@ -2562,7 +2975,11 @@ mod tests {
                 .join("\n"),
         });
         let _ = draw(&mut app, 100, 24);
-        assert_eq!(app.scroll, 0);
+        assert!(
+            app.is_following_tail(),
+            "new content keeps the view at the tail"
+        );
+        assert!(app.scroll > 0);
 
         app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE));
         assert!(app.scroll > 0);
@@ -2930,6 +3347,18 @@ mod tests {
     }
 
     #[test]
+    fn skill_picker_surface_snapshot() {
+        let mut app = app_with_fixture_skill();
+        app.deps.workspace = PathBuf::from("/work/project");
+        app.trust.session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
+        app.trust.session_dir = PathBuf::from("/run/brokk/018f0a2c");
+        app.trust.git_branch = "main".to_string();
+        app.open_skill_picker();
+        let text = draw(&mut app, 120, 40);
+        insta::assert_snapshot!("surface_skill_picker_120x40", text);
+    }
+
+    #[test]
     fn markdown_line_wrapping_preserves_span_text() {
         let line = Line::from(vec![
             Span::styled("hello ", Style::default()),
@@ -2966,6 +3395,193 @@ mod tests {
         let mut app = sample_app();
         let text = draw(&mut app, 180, 50);
         insta::assert_snapshot!("frame_180x50", text);
+    }
+
+    #[test]
+    fn frame_60x20_snapshot() {
+        let mut app = sample_app();
+        let text = draw(&mut app, 60, 20);
+        insta::assert_snapshot!("frame_60x20", text);
+    }
+
+    #[test]
+    fn frame_120x20_snapshot() {
+        let mut app = sample_app();
+        let text = draw(&mut app, 120, 20);
+        insta::assert_snapshot!("frame_120x20", text);
+    }
+
+    fn conversation_app() -> App {
+        let mut app = sample_app();
+        app.tabs[0].blocks.clear();
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::User,
+            body: "Summarise the repo and show a table".to_string(),
+        });
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Assistant,
+            body: "# Ship report 🚀\n\nBrokk **streams** answers and renders `inline code`.\n\n- fast sandboxed bash\n- [docs](https://example.com)\n\n| Surface | State |\n| --- | --- |\n| trust | ✅ live |\n| composer | ✅ ready |\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\n> Everything stays calm under pressure.\n"
+                .to_string(),
+        });
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Tool,
+            body:
+                "$ rg --files\n  ✓ exit 0 · 812 bytes · 24 lines\n  src/main.rs\n  src/tui/mod.rs"
+                    .to_string(),
+        });
+        app.trust.tokens_in = 46_900;
+        app.trust.tokens_out = 8_200;
+        app.trust.cached_tokens = Some(40_600);
+        app.trust.context_used = 55_100;
+        app.trust.turns_used = 14;
+        app.trust.turn_cap = 50;
+        app.trust.usage_reported = true;
+        app.trust.elapsed = Some(Duration::from_secs(10));
+        app.tabs[0].revision = 10;
+        app
+    }
+
+    #[test]
+    fn conversation_surface_snapshot() {
+        let mut app = conversation_app();
+        let text = draw(&mut app, 120, 40);
+        insta::assert_snapshot!("surface_conversation_120x40", text);
+    }
+
+    #[test]
+    fn error_and_status_surface_snapshot() {
+        let mut app = sample_app();
+        app.tabs[0].blocks.clear();
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Error,
+            body: "provider returned HTTP 500: upstream overloaded".to_string(),
+        });
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Error,
+            body: "network connection timed out while contacting the API".to_string(),
+        });
+        app.set_status("error: provider returned HTTP 500", Duration::from_secs(30));
+        app.tabs[0].revision = 3;
+        let text = draw(&mut app, 120, 24);
+        insta::assert_snapshot!("surface_error_status_120x24", text);
+    }
+
+    #[test]
+    fn unchanged_frames_reuse_the_transcript_cache() {
+        let mut app = conversation_app();
+        let _ = draw(&mut app, 120, 40);
+        let parses = app.transcript_render_count();
+        assert!(parses > 0);
+        for _ in 0..5 {
+            let _ = draw(&mut app, 120, 40);
+        }
+        assert_eq!(
+            app.transcript_render_count(),
+            parses,
+            "an unchanged transcript must not be re-parsed"
+        );
+    }
+
+    #[test]
+    fn tab_switch_and_resize_never_show_stale_rows() {
+        let mut app = conversation_app();
+        let _ = draw(&mut app, 120, 40);
+        let before = app.transcript_render_count();
+
+        let mut other = AgentTab::new("researcher", "subagent");
+        other.blocks.push(TranscriptBlock {
+            kind: BlockKind::Notice,
+            body: "subagent transcript must render immediately".to_string(),
+        });
+        app.tabs.push(other);
+        app.activate_tab(1);
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("subagent transcript"), "{text}");
+        let after_tab = app.transcript_render_count();
+        assert!(after_tab > before);
+
+        let _ = draw(&mut app, 90, 30);
+        assert!(
+            app.transcript_render_count() > after_tab,
+            "a resize must invalidate the cached width"
+        );
+    }
+
+    #[test]
+    fn errors_are_classified_for_calm_distinct_headers() {
+        assert_eq!(
+            error_heading("network connection timed out"),
+            "⇅ network error"
+        );
+        assert_eq!(
+            error_heading("provider returned HTTP 500"),
+            "◆ provider error"
+        );
+        assert_eq!(error_heading("sandbox failed to start"), "⚙ harness error");
+        assert_eq!(error_heading("something odd"), "✖ error");
+    }
+
+    #[test]
+    fn streaming_reparse_is_throttled_to_a_bounded_rate() {
+        let mut cache = TranscriptCache::default();
+        let start = Instant::now();
+        let key = TranscriptCacheKey {
+            tab: 0,
+            width: 40,
+            revision: 1,
+            blocks: 1,
+            streaming: 4,
+        };
+        let _ = cache.rows(key, start, || vec![plain_row("a", theme::text())]);
+        assert_eq!(cache.parses, 1);
+
+        // Same state: no work at all.
+        let _ = cache.rows(key, start + Duration::from_millis(1), Vec::new);
+        assert_eq!(cache.parses, 1);
+
+        // Rapid deltas inside the window reuse the previous rows.
+        let next = TranscriptCacheKey {
+            revision: 2,
+            streaming: 5,
+            ..key
+        };
+        let _ = cache.rows(next, start + Duration::from_millis(10), Vec::new);
+        assert_eq!(cache.parses, 1, "rapid deltas must not reparse");
+        let _ = cache.rows(next, start + Duration::from_millis(20), Vec::new);
+        assert_eq!(cache.parses, 1);
+
+        // Once the window has elapsed, the freshest text is parsed.
+        let _ = cache.rows(next, start + Duration::from_millis(50), || {
+            vec![plain_row("b", theme::text())]
+        });
+        assert_eq!(cache.parses, 2);
+        assert_eq!(cache.rows.len(), 1);
+    }
+
+    #[test]
+    fn scroll_position_is_preserved_while_streaming() {
+        let mut app = sample_app();
+        app.tabs[0].blocks.clear();
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Tool,
+            body: (0..80)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+        let _ = draw(&mut app, 100, 24);
+        assert!(app.scroll > 10);
+        app.scroll_by(-5);
+        let reading_at = app.scroll;
+        assert!(!app.is_following_tail());
+
+        app.apply_agent_event(0, AgentEvent::TextDelta("new token ".to_string()));
+        let _ = draw(&mut app, 100, 24);
+
+        assert_eq!(
+            app.scroll, reading_at,
+            "reading history must not be yanked to the tail"
+        );
     }
 
     #[test]

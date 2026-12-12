@@ -1,0 +1,44 @@
+---
+source: src/tui/mod.rs
+expression: text
+---
+  ▸ main (main orchestrator)                                                                                            
+  ⌂ workspace · ● live 250ms                                                                    ◆ gpt-5  ·  kitty-gfx   
+╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭─ TRUST & TELEMETRY ────────╮
+│▸ you                                                                                  │ │╭ FACE ────────────────────╮│
+││ Summarise the repo and show a table                                                  │ ││                          ││
+│                                                                                       │ ││      ◈  B R O K K  ◈     ││
+│◆ brokk                                                                                │ │╰──────────────────────────╯│
+│▍ Ship report 🚀                                                                        │ │                            │
+│                                                                                       │ │╭ SANDBOX POSTURE ─────────╮│
+│Brokk streams answers and renders inline code.                                         │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                       │ ││Writable  workspace + tmp ││
+│- fast sandboxed bash                                                                  │ │╰──────────────────────────╯│
+│- docs (https://example.com)                                                           │ │                            │
+│                                                                                       │ │╭ TELEMETRY ───────────────╮│
+│┌──────────┬──────────┐                                                                │ ││Cache Hit  86.6%          ││
+││ Surface  │ State    │                                                                │ ││▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱││
+│├──────────┼──────────┤                                                                │ ││Turns  14 / 50            ││
+││ trust    │ ✅  live  │                                                                │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+││ composer │ ✅  ready │                                                                │ ││IN  46.9k    OUT  8.2k    ││
+│└──────────┴──────────┘                                                                │ ││Ctx 55.1k/200.0k 27.6%    ││
+│                                                                                       │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│fn main() {                                                                            │ │╰──────────────────────────╯│
+│    println!("hello");                                                                 │ │                            │
+│}                                                                                      │ │╭ SESSION & VCS PROVENANCE ╮│
+│                                                                                       │ ││Git Branch  ⑂ main        ││
+│> Everything stays calm under pressure.                                                │ ││Session GUID        [copy]││
+│                                                                                       │ ││018f0a2c-1234-7abc-9def-01││
+│⌘ bash                                                                                 │ ││23456789ab                ││
+││ $ rg --files                                                                         │ ││Temp Path           [copy]││
+││ ✓ exit 0 · 812 bytes · 24 lines                                                      │ ││/run/brokk/018f0a2c       ││
+││ src/main.rs                                                                          │ │╰──────────────────────────╯│
+││ src/tui/mod.rs                                                                       │ │                            │
+│                                                                                       │ │                            │
+│                                                                                       │ │                            │
+╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────────────────────────╯ ╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ▸ main  Ask Brokk anything…                                                                                          │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter send   Shift+Enter newline   @ files   / skills                                          Esc · ^C · Ctrl+S · F6

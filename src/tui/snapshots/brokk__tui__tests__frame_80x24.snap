@@ -2,27 +2,27 @@
 source: src/tui/mod.rs
 expression: text
 ---
-  ▸ main  (main orchestrator)                      gpt-5  ·  kitty-gfx: active  
-─ /tmp/brokk-tui-tests/workspace   ───────────────────────────────● LIVE 250ms ─
-╭ main (main orchestrator) ────────────────────────╮  ╭─ TRUST & TELEMETRY ────╮
-│✦ brokk                                           │  │╭ FACE ────────────────╮│
-│Brokk is ready.                                   │  ││                      ││
-│                                                  │  ││    ◈  B R O K K  ◈   ││
-│Type a message and press Enter to start a turn.   │  │╰──────────────────────╯│
-│Brokk streams the answer,                         │  │                        │
-│runs bash calls in the workspace, and keeps going │  │╭ SANDBOX POSTURE ─────╮│
-│until it has a final answer.                      │  ││🛡 BUBBLEWRAP          ││
-│Esc interrupts a running turn; Ctrl+C quits;      │  │╰──────────────────────╯│
-│Ctrl+S or F2 opens settings.                      │  │                        │
-│                                                  │  │╭ TELEMETRY ───────────╮│
-│workspace   /tmp/brokk-tui-tests/workspace        │  ││Cache — ▱▱▱▱▱▱▱▱▱▱    ││
-│posture     bubblewrap                            │  ││Turns 0 / 250 ▱▱▱▱▱▱▱▱││
-│                                                  │  ││IN — · OUT —          ││
-│Shift+Enter adds a newline. Drag across these rows│  ││Context — ▱▱▱▱▱▱▱▱▱▱  ││
-│to copy them with OSC 52.                         │  │╰──────────────────────╯│
-╰ drag to copy · PgUp/PgDn scroll ─────────────────╯  ╰────────────────────────╯
+  ▸ main (main orchestrator)                                                    
+  ⌂ workspace · ● live 250ms                                          ◆ gpt-5   
+╭───────────────────────────────────────────────╮ ╭─ TRUST & TELEMETRY ────────╮
+│                                               │ │╭ FACE ────────────────────╮│
+│                ◈  B R O K K  ◈                │ ││                          ││
+│       terminal-native coding assistant        │ │╰──────────────────────────╯│
+│                                               │ │╭ SANDBOX POSTURE ─────────╮│
+│              Ready when you are.              │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                                               │ │╰──────────────────────────╯│
+│      Enter send  ·  @ files  ·  / skills      │ │╭ TELEMETRY ───────────────╮│
+│                                               │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
+│   workspace  /tmp/brokk-tui-tests/workspace   │ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
+│        sandbox  bubblewrap · isolated         │ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
+│                                               │ │╰──────────────────────────╯│
+│                                               │ │                            │
+│                                               │ │╭ SKILLS INVOKED ──────────╮│
+│                                               │ ││— none this session       ││
+│                                               │ │╰──────────────────────────╯│
+╰───────────────────────────────────────────────╯ ╰────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter │
+│ ▸ main  Ask Brokk anything…                                                  │
 │                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────╯
- Enter send   ⇧Enter newline   @ files   busy → queueEsc · Ctrl+C · Ctrl+S · F6
+ Enter send  ⇧Enter newline  @ files                                  Esc · ^C
