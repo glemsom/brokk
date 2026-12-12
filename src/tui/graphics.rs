@@ -58,6 +58,20 @@ pub const CHROME_TRUST_KEY: &str = "chrome:trust";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImageId(pub u32);
 
+/// A source rectangle in image pixels, used to draw only the visible slice of
+/// an inline image while it scrolls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceRect {
+    /// Left edge in source pixels.
+    pub x: u32,
+    /// Top edge in source pixels.
+    pub y: u32,
+    /// Width in source pixels.
+    pub w: u32,
+    /// Height in source pixels.
+    pub h: u32,
+}
+
 /// Where a placement lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementMode {
@@ -73,6 +87,22 @@ pub enum PlacementMode {
         /// Height in cells.
         h: u16,
     },
+    /// A visible slice of an image: the source rectangle is cropped out of the
+    /// full image and drawn into the cell rectangle. Used by inline transcript
+    /// images so partially visible images render correctly at any scroll
+    /// offset.
+    Sliced {
+        /// Left column (zero-based).
+        x: u16,
+        /// Top row (zero-based).
+        y: u16,
+        /// Width in cells.
+        w: u16,
+        /// Height in cells.
+        h: u16,
+        /// Pixels cropped from the source image.
+        source: SourceRect,
+    },
     /// A unicode-placeholder placement that scrolls with text.
     Placeholder {
         /// Left column (zero-based).
@@ -86,7 +116,9 @@ impl PlacementMode {
     /// The row range this placement can occupy.
     pub fn row_range(&self) -> std::ops::Range<usize> {
         match self {
-            Self::Absolute { y, h, .. } => *y as usize..(*y as usize).saturating_add(*h as usize),
+            Self::Absolute { y, h, .. } | Self::Sliced { y, h, .. } => {
+                *y as usize..(*y as usize).saturating_add(*h as usize)
+            }
             Self::Placeholder { y, .. } => *y as usize..(*y as usize).saturating_add(1),
         }
     }
@@ -442,6 +474,22 @@ pub fn placement_sequence(id: ImageId, z: i32, mode: PlacementMode) -> String {
             y.saturating_add(1),
             x.saturating_add(1),
             id.0
+        ),
+        PlacementMode::Sliced {
+            x,
+            y,
+            w,
+            h,
+            source,
+        } => format!(
+            "\x1b7\x1b[{};{}H\x1b_Ga=p,i={},p=1,z={z},q=2,C=1,x={},y={},w={},h={},c={w},r={h}\x1b\\\x1b8",
+            y.saturating_add(1),
+            x.saturating_add(1),
+            id.0,
+            source.x,
+            source.y,
+            source.w,
+            source.h,
         ),
         PlacementMode::Placeholder { x, y } => format!(
             "\x1b_Ga=p,i={},p=1,z={z},q=2,U=1,c=1,r=1,x={x},y={y}\x1b\\",
@@ -1128,6 +1176,32 @@ mod tests {
         assert!(sequence.contains("a=p,i=3,p=1,z=-1,q=2,C=1,c=30,r=8"));
         assert!(sequence.starts_with("\x1b7"), "saves cursor");
         assert!(sequence.ends_with("\x1b8"), "restores cursor");
+    }
+
+    #[test]
+    fn sliced_placement_crops_the_source_rectangle() {
+        let mode = PlacementMode::Sliced {
+            x: 4,
+            y: 6,
+            w: 20,
+            h: 3,
+            source: SourceRect {
+                x: 0,
+                y: 120,
+                w: 400,
+                h: 60,
+            },
+        };
+        let sequence = placement_sequence(ImageId(5), 0, mode);
+        assert!(
+            sequence.contains("\x1b[7;5H"),
+            "moves to the cell: {sequence}"
+        );
+        assert!(
+            sequence.contains("a=p,i=5,p=1,z=0,q=2,C=1,x=0,y=120,w=400,h=60,c=20,r=3"),
+            "{sequence}"
+        );
+        assert_eq!(mode.row_range(), 6..9);
     }
 
     #[test]
