@@ -43,6 +43,7 @@ architecture as implemented; product behavior lives in
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
+| `src/tui/markdown.rs` | brand markdown styling, code/diff cards, and width-aware tables |
 | `src/assets.rs` | embedded `assets/face.png` |
 | `src/logging.rs` | non-ANSI file logging |
 | `src/error.rs` | shared error type |
@@ -413,6 +414,30 @@ wins; hover never starts a selection. `InteractionRegistry::begin_frame` drops
 hitboxes when the frame size changes, so a resize cannot leave stale controls
 clickable. Copy text is only ever the artifact's plain rows (no escapes or
 decoration).
+
+### Markdown components: code cards, diffs, tables
+
+`tui/markdown.rs` exposes `render_code_aware`, the transcript's markdown entry
+point. It splits fenced code blocks out of the markdown stream and renders each
+as a card while the surrounding text keeps the normal `tui-markdown` pipeline.
+
+- A code card has a header row with language, optional filename (from an info
+  string such as `rust title=src/main.rs` or `rust filename=...`), line count,
+  and a `[copy]` affordance. Its hitbox is `HitboxAction::Copy(exact source)`
+  and is registered in the transcript artifact, so activation flows through the
+  same interaction registry as tabs and trust-rail copy. The copied text never
+  includes the fence, header, gutters, or escape sequences.
+- `diff`/`patch` cards color added (`+`) lines green and removed (`-`) lines
+  red on the brand palette, with hunk and file headers muted/accented. Copying
+  a diff yields the original patch text byte-for-byte.
+- Code rows stay one source line each and are not treated as rich links, so a
+  URL inside code is plain text. Code text remains ordinary cell spans and
+  participates in drag-selection.
+- Tables use `tui-markdown` width-aware cell wrapping and column alignment, and
+  now draw one quiet divider between body rows instead of a flat grid.
+- An unclosed fence (normal while streaming) still renders as a live card. The
+  existing transcript cache and `REPARSE_INTERVAL` throttle still bound how
+  often the whole transcript is re-parsed during deltas.
 
 ### ctl and subagents
 

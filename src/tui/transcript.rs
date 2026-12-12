@@ -464,9 +464,32 @@ fn append_block_rows(artifact: &mut TranscriptArtifact, kind: BlockKind, body: &
     artifact.rows.push(plain_row(header, header_style));
 
     if kind == BlockKind::Assistant {
-        for line in markdown::render_with_width(body, body_style, width as u16) {
-            for wrapped in wrap_line_spans(&line, width) {
-                artifact.rows.push(TranscriptRow::from_spans(wrapped));
+        for markdown::MarkdownRow {
+            spans,
+            copy,
+            wrappable,
+        } in markdown::render_code_aware(body, body_style, width as u16)
+        {
+            if wrappable {
+                let line = Line::from(spans);
+                for wrapped in wrap_line_spans(&line, width) {
+                    artifact.rows.push(TranscriptRow::from_spans(wrapped));
+                }
+            } else {
+                if let Some(copy) = copy {
+                    artifact.hitboxes.push(Hitbox {
+                        rect: Rect::new(
+                            copy.start.min(u16::MAX as usize) as u16,
+                            artifact.rows.len().min(u16::MAX as usize) as u16,
+                            copy.width.min(u16::MAX as usize) as u16,
+                            1,
+                        ),
+                        action: HitboxAction::Copy(copy.text),
+                        priority: PRIORITY_TRANSCRIPT,
+                        z: 0,
+                    });
+                }
+                artifact.rows.push(TranscriptRow::from_spans(spans));
             }
         }
     } else {
@@ -786,6 +809,63 @@ mod tests {
             HitboxAction::ActivateTab(1),
         ));
         assert!(registry.hit(20, 10).is_none());
+    }
+
+    fn assistant_tab(body: &str) -> AgentTab {
+        let mut tab = AgentTab::new("main", "main");
+        tab.blocks.push(super::super::TranscriptBlock {
+            kind: BlockKind::Assistant,
+            body: body.to_string(),
+        });
+        tab
+    }
+
+    #[test]
+    fn code_card_hitbox_copies_exact_code_and_rows_stay_plain() {
+        let code = "fn main() {\n    println!(\"hi\");\n}";
+        let tab = assistant_tab(&format!("```rust title=src/main.rs\n{code}\n```\n"));
+        let artifact = build_transcript_rows(&tab, 80);
+
+        let copy = artifact
+            .hitboxes
+            .iter()
+            .find_map(|hitbox| match &hitbox.action {
+                HitboxAction::Copy(text) => Some((hitbox, text)),
+                _ => None,
+            })
+            .expect("code card copy hitbox");
+        assert_eq!(copy.1, code);
+        assert_eq!(copy.0.priority, PRIORITY_TRANSCRIPT);
+        assert!(copy.0.rect.width > 0);
+
+        let visible = artifact.plain_rows().join("\n");
+        assert!(visible.contains("rust"), "{visible}");
+        assert!(visible.contains("src/main.rs"), "{visible}");
+        assert!(visible.contains("3 lines"), "{visible}");
+        assert!(!visible.contains('\u{1b}'), "escape sequence in rows");
+        for row in &artifact.rows {
+            assert!(row.links.is_empty(), "code rows must not carry links");
+        }
+    }
+
+    #[test]
+    fn diff_card_copies_the_original_patch_text() {
+        let patch = "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old();\n+new();";
+        let tab = assistant_tab(&format!("```diff\n{patch}\n```\n"));
+        let artifact = build_transcript_rows(&tab, 80);
+
+        let copied = artifact
+            .hitboxes
+            .iter()
+            .find_map(|hitbox| match &hitbox.action {
+                HitboxAction::Copy(text) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("diff copy hitbox");
+        assert_eq!(copied, patch);
+        let visible = artifact.plain_rows().join("\n");
+        assert!(visible.contains("+new();"), "{visible}");
+        assert!(visible.contains("-old();"), "{visible}");
     }
 
     #[test]
