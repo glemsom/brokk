@@ -12,14 +12,14 @@ expression: text
 │the answer,                                                    │  ││                             ││
 │runs bash calls in the workspace, and keeps going until it has │  ││                             ││
 │a final answer.                                                │  │╰─────────────────────────────╯│
-│Esc interrupts a running turn; Ctrl+C quits.                   │  │                               │
-│                                                               │  │╭ SANDBOX POSTURE ────────────╮│
-│workspace   /tmp/brokk-tui-tests/workspace                     │  ││🛡 BUBBLEWRAP (isolated)      ││
-│posture     bubblewrap                                         │  ││                             ││
-│                                                               │  ││Filesystem: workspace +      ││
-│Shift+Enter adds a newline. Drag across these rows to copy them│  ││session temp writable.       ││
-│with OSC 52.                                                   │  ││Network: shared / unfiltered.││
-│                                                               │  │╰─────────────────────────────╯│
+│Esc interrupts a running turn; Ctrl+C quits; Ctrl+S or F2 opens│  │                               │
+│settings.                                                      │  │╭ SANDBOX POSTURE ────────────╮│
+│                                                               │  ││🛡 BUBBLEWRAP (isolated)      ││
+│workspace   /tmp/brokk-tui-tests/workspace                     │  ││                             ││
+│posture     bubblewrap                                         │  ││Filesystem: workspace +      ││
+│                                                               │  ││session temp writable.       ││
+│Shift+Enter adds a newline. Drag across these rows to copy them│  ││Network: shared / unfiltered.││
+│with OSC 52.                                                   │  │╰─────────────────────────────╯│
 │                                                               │  │                               │
 │                                                               │  │╭ TELEMETRY ──────────────────╮│
 ╭ @ files src/ · 3 matches ────────────────────────────────────────────╮mpt Cache Hit   —         ││
@@ -31,4 +31,4 @@ expression: text
 │ ▸ main see @src/                                                                                 │
 │                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send   ⇧Enter newline   @ files   busy → queued    Esc interrupt · Ctrl+C quit · F2 settings
+ Enter send   ⇧Enter newline   @ files   busy → queued          Esc · Ctrl+C · Ctrl+S / F2 settings

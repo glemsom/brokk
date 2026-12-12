@@ -193,6 +193,7 @@ fn run(cli: Cli) -> ExitCode {
         sandbox_posture: sandbox.posture().label().to_string(),
         provider_factory: Arc::new(brokk::provider::build),
         sandbox: Arc::new(sandbox),
+        config_path: cli.config,
     };
 
     let ui_result = runtime.block_on(tui::run(deps));
