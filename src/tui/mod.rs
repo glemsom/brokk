@@ -3013,6 +3013,16 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     } else {
         app.mission_card_rects.clear();
     }
+    // The composer owns the terminal cursor while it is the active input.
+    // Overlays that consume keystrokes suppress it; the autocomplete popup does
+    // not, because typing continues in the composer underneath it.
+    let composer_focused =
+        app.settings.is_none() && !app.palette.open && !app.mission.open && !app.picker.open;
+    if composer_focused {
+        if let Some(position) = app.composer.textarea().rendered_cursor_position() {
+            frame.set_cursor_position(position);
+        }
+    }
     // Compose after every overlay has drawn its hitboxes so overlay-priority
     // controls (mission cards, toasts) are registered this frame.
     app.compose_interaction(frame.area());

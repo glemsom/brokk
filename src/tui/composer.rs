@@ -2,7 +2,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::Style;
-use tui_textarea::{CursorMove, Input, TextArea};
+use tui_textarea::{CursorMove, CursorRenderMode, Input, TextArea};
 
 use super::theme;
 
@@ -24,10 +24,11 @@ impl Composer {
     /// Creates the composer with the brand style and placeholder.
     pub fn new() -> Self {
         let mut textarea = TextArea::default();
-        textarea.set_placeholder_text("Ask Brokk anything…");
+        textarea.set_placeholder_text(" Ask Brokk anything…");
         textarea.set_placeholder_style(theme::muted());
         textarea.set_style(Style::default().fg(theme::TEXT).bg(theme::ELEVATED));
-        textarea.set_cursor_style(theme::accent());
+        textarea.set_cursor_line_style(Style::default().bg(theme::CURSOR_LINE));
+        textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
         Self { textarea }
     }
 
@@ -200,6 +201,32 @@ mod tests {
             composer.handle_key(key(KeyCode::Enter, KeyModifiers::SHIFT));
         }
         assert_eq!(composer.rows(), 8);
+    }
+
+    #[test]
+    fn cursor_line_is_not_underlined() {
+        let composer = Composer::new();
+        assert!(
+            !composer
+                .textarea()
+                .cursor_line_style()
+                .add_modifier
+                .contains(ratatui::style::Modifier::UNDERLINED),
+            "the active line must use a subtle tint, not an underline"
+        );
+        assert_eq!(
+            composer.textarea().cursor_line_style().bg,
+            Some(theme::CURSOR_LINE)
+        );
+    }
+
+    #[test]
+    fn composer_does_not_draw_its_own_cursor() {
+        let composer = Composer::new();
+        assert_eq!(
+            composer.textarea().cursor_render_mode(),
+            CursorRenderMode::Hidden
+        );
     }
 
     #[test]

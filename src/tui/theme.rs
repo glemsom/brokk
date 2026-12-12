@@ -14,6 +14,9 @@ pub const BG: Color = Color::Rgb(0x05, 0x06, 0x0a);
 pub const PANEL: Color = Color::Rgb(0x07, 0x09, 0x0d);
 /// Elevated surface: top rail, composer, selected chips.
 pub const ELEVATED: Color = Color::Rgb(0x0a, 0x0d, 0x12);
+/// Cursor-line tint: barely lifted from [`ELEVATED`], so the line being edited
+/// reads as focused without drawing a border or underline.
+pub const CURSOR_LINE: Color = Color::Rgb(0x0e, 0x13, 0x1a);
 /// Default border color: a cool steel blue that reads as intentional chrome
 /// rather than a hairline.
 pub const BORDER: Color = Color::Rgb(0x3d, 0x4d, 0x66);
@@ -71,9 +74,6 @@ pub const ANSI_PALETTE: [Color; 16] = [
     Color::Rgb(0x7a, 0xf5, 0xff), // bright cyan
     Color::Rgb(0xf2, 0xf6, 0xfc), // bright white
 ];
-
-/// The brand cursor color (OSC 12).
-pub const CURSOR: Color = ACCENT;
 
 /// Selection foreground (OSC 17): the app background on the accent fill.
 pub const SELECTION_FG: Color = BG;
@@ -211,6 +211,7 @@ mod tests {
             BG,
             PANEL,
             ELEVATED,
+            CURSOR_LINE,
             BORDER,
             BORDER_TOP,
             BORDER_BOTTOM,
@@ -275,7 +276,6 @@ mod tests {
 
     #[test]
     fn cursor_and_selection_use_readable_brand_pairs() {
-        assert_eq!(CURSOR, ACCENT);
         assert_eq!(SELECTION_BG, ACCENT);
         assert_eq!(SELECTION_FG, BG);
         assert_ne!(SELECTION_FG, SELECTION_BG);

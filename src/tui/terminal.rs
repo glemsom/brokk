@@ -368,9 +368,6 @@ fn apply_brand_colors(effects: &mut Effects, saved: &SavedColors) {
             effects.set_palette_color(index as u8, rgb, saved.palette[index]);
         }
     }
-    if let Some(cursor) = Rgb::from_color(theme::CURSOR) {
-        effects.set_cursor_color(cursor, saved.cursor);
-    }
     if let (Some(fg), Some(bg)) = (
         Rgb::from_color(theme::SELECTION_FG),
         Rgb::from_color(theme::SELECTION_BG),
@@ -785,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_brand_colors_owns_palette_cursor_and_selection_and_restores_originals() {
+    fn apply_brand_colors_owns_palette_and_selection_and_restores_originals() {
         let mut emitter = Effects::new(
             Box::new(effects::RecordingSink::default()),
             Capabilities::text_only(),
@@ -814,9 +811,12 @@ mod tests {
                 .count(),
             16
         );
-        assert!(sets.contains(&Effect::SetCursorColor(
-            Rgb::from_color(theme::CURSOR).unwrap()
-        )));
+        assert!(
+            !sets
+                .iter()
+                .any(|effect| matches!(effect, Effect::SetCursorColor(_))),
+            "the terminal cursor color stays the user's own"
+        );
         assert!(sets.contains(&Effect::SetSelectionColors {
             fg: Rgb::from_color(theme::SELECTION_FG).unwrap(),
             bg: Rgb::from_color(theme::SELECTION_BG).unwrap(),
@@ -824,7 +824,11 @@ mod tests {
 
         emitter.cleanup();
         let all = emitter.recording_effects().expect("recording sink");
-        assert!(all.contains(&Effect::RestoreCursorColor(Some(Rgb::new(7, 8, 9)))));
+        assert!(
+            !all.iter()
+                .any(|effect| matches!(effect, Effect::RestoreCursorColor(_))),
+            "an untouched cursor color needs no restore"
+        );
         assert!(all.contains(&Effect::RestoreSelectionColors {
             fg: Some(Rgb::new(10, 11, 12)),
             bg: Some(Rgb::new(13, 14, 15)),
