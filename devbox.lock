@@ -369,6 +369,54 @@
         }
       }
     },
+    "lynx@latest": {
+      "last_modified": "2026-12-10T05:00:50Z",
+      "resolved": "github:NixOS/nixpkgs/aa994752b26810444f71141fd14eb427c0748824#lynx",
+      "source": "devbox-search",
+      "version": "2.9.3",
+      "systems": {
+        "aarch64-darwin": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/ldp5fdbf44drgac2c60bk3vzk37rxw66-lynx-2.9.3",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/ldp5fdbf44drgac2c60bk3vzk37rxw66-lynx-2.9.3"
+        },
+        "aarch64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/0gc9n9a3hysc9s64ds77cvf3l6pddhpc-lynx-2.9.3",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/0gc9n9a3hysc9s64ds77cvf3l6pddhpc-lynx-2.9.3"
+        },
+        "x86_64-darwin": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/82d883sfj6m1zyighn5yfxh3dfrjdld3-lynx-2.9.3",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/82d883sfj6m1zyighn5yfxh3dfrjdld3-lynx-2.9.3"
+        },
+        "x86_64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/lygip4jnpx2vlkk584h1zlibm2ycj99n-lynx-2.9.3",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/lygip4jnpx2vlkk584h1zlibm2ycj99n-lynx-2.9.3"
+        }
+      }
+    },
     "patch@latest": {
       "last_modified": "2026-12-10T05:00:50Z",
       "resolved": "github:NixOS/nixpkgs/aa994752b26810444f71141fd14eb427c0748824#patch",

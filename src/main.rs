@@ -6,6 +6,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use brokk::config::Config;
+use brokk::sandbox::{Posture, Sandbox};
+use brokk::session::Session;
 
 /// Brokk: a terminal-native AI assistant for GNU/Linux.
 #[derive(Debug, Parser)]
@@ -50,25 +52,45 @@ fn run(cli: Cli) -> ExitCode {
     };
 
     match loaded {
-        Ok(config) => {
-            let posture = if cli.yolo_unsafe {
-                "unsafe"
-            } else {
-                "bubblewrap"
-            };
-            println!(
-                "brokk {} — config loaded (provider: {}, model: {}, posture: {}).",
-                env!("CARGO_PKG_VERSION"),
-                config.provider.name,
-                config.provider.model,
-                posture
-            );
-            println!("The TUI lands in ticket #4.");
-            ExitCode::SUCCESS
-        }
+        Ok(config) => match start(&config, cli.yolo_unsafe) {
+            Ok(sandbox) => {
+                println!(
+                    "brokk {} — config loaded (provider: {}, model: {}, posture: {}).",
+                    env!("CARGO_PKG_VERSION"),
+                    config.provider.name,
+                    config.provider.model,
+                    sandbox.posture()
+                );
+                println!("{}", sandbox.describe_paths());
+                println!("The TUI lands in ticket #4.");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("brokk: startup aborted: {error}");
+                ExitCode::from(1)
+            }
+        },
         Err(error) => {
             eprintln!("brokk: {error}");
             ExitCode::from(1)
         }
     }
+}
+
+/// Constructs the session-wide sandbox and verifies the host toolchain.
+///
+/// Both failures are fatal: Brokk fails closed rather than running unsandboxed
+/// or with a system prompt that lies about available tools.
+fn start(config: &Config, yolo_unsafe: bool) -> brokk::Result<Sandbox> {
+    let workspace = std::env::current_dir()
+        .map_err(|source| brokk::Error::other(format!("cannot determine workspace: {source}")))?;
+    let session = Session::create()?;
+    let posture = if yolo_unsafe {
+        Posture::Unsafe
+    } else {
+        Posture::Bubblewrap
+    };
+    let sandbox = Sandbox::with_posture(config, &workspace, session.dir(), posture)?;
+    sandbox.boot_check()?;
+    Ok(sandbox)
 }
