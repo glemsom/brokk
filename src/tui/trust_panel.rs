@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ratatui::layout::{Alignment, Rect};
+use ratatui::layout::{Alignment, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
@@ -413,6 +413,46 @@ fn take(area: &mut Rect, height: u16) -> Rect {
     out
 }
 
+/// Desired face height for a rail inner height: double the previous 3/4/7
+/// values. Kept separate so the doubling is testable.
+fn desired_face_height(height: u16) -> u16 {
+    if height < 20 {
+        6
+    } else if height >= 39 {
+        14
+    } else {
+        8
+    }
+}
+
+/// Reserves at least three rows for posture and five for telemetry. On a rail
+/// too short for the doubled face, the face shrinks rather than starving the
+/// sections the rail must keep.
+fn face_height_for(height: u16, remaining: u16) -> u16 {
+    const MIN_POSTURE: u16 = 3;
+    const MIN_TELEMETRY: u16 = 5;
+    let desired = desired_face_height(height);
+    let allowed = remaining.saturating_sub(MIN_POSTURE + MIN_TELEMETRY);
+    let height = desired.min(allowed);
+    if height >= 3 {
+        height
+    } else {
+        0
+    }
+}
+
+/// Places a fitted image in the middle of its area instead of the top-left.
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+}
+
 fn gap(area: &mut Rect) {
     if area.height > 0 {
         area.y = area.y.saturating_add(1);
@@ -445,18 +485,15 @@ pub fn render(
     let mut copies = Vec::new();
     let compact = height < 20;
 
-    // Face: generous when there is room, compact on normal terminals.
-    let face_height = if compact {
-        3
-    } else if height >= 39 {
-        7
-    } else {
-        4
-    };
-    if remaining.height > 0 {
+    // Face: the portrait is the rail's identity, so every size class gets
+    // double its old height. Posture and telemetry are the rail's core, so on
+    // rails too short to fit a doubled face alongside them the face gives way
+    // first instead of pushing telemetry off the rail.
+    let face_height = face_height_for(height, remaining.height);
+    if remaining.height > 0 && face_height > 0 {
         let area = take(&mut remaining, face_height);
         render_face(frame, area, face);
-        if !compact {
+        if height >= 39 {
             gap(&mut remaining);
         }
     }
@@ -481,7 +518,7 @@ pub fn render(
 
     // Telemetry is the live core; keep it even on short terminals.
     let metrics_height = if compact {
-        7
+        6
     } else if height >= 39 {
         11
     } else if height >= 24 {
@@ -494,11 +531,15 @@ pub fn render(
         render_metrics(frame, area, info);
     }
 
-    // Provenance (full GUID/path + copy affordances) when it fits.
-    let provenance_height = provenance_height(info, remaining.width);
-    let needed = provenance_height + u16::from(remaining.height > 0);
-    if remaining.height >= needed {
-        gap(&mut remaining);
+    // Provenance (full GUID/path + copy affordances) when it fits, truncated
+    // rather than dropped when the doubled face leaves it short. Copy
+    // affordances should survive even when a wrapped path loses a line.
+    let desired_provenance = provenance_height(info, remaining.width);
+    let provenance_height = desired_provenance.min(remaining.height);
+    if provenance_height >= 5 {
+        if remaining.height > provenance_height {
+            gap(&mut remaining);
+        }
         let area = take(&mut remaining, provenance_height);
         copies = render_provenance(frame, area, info, focused_copy);
     }
@@ -521,11 +562,17 @@ fn render_face(frame: &mut Frame<'_>, area: Rect, face: &mut Option<Face>) {
     }
     match face {
         Some(face) if area.width > 2 && area.height > 2 => {
-            frame.render_stateful_widget(
-                StatefulImage::new().resize(Resize::Fit(None)),
-                area,
-                &mut face.protocol,
-            );
+            let fitted = face
+                .protocol
+                .size_for(Resize::Fit(None), Size::new(area.width, area.height));
+            let image_area = centered(area, fitted.width, fitted.height);
+            if image_area.width > 0 && image_area.height > 0 {
+                frame.render_stateful_widget(
+                    StatefulImage::new().resize(Resize::Fit(None)),
+                    image_area,
+                    &mut face.protocol,
+                );
+            }
         }
         _ => {
             let mut lines = Vec::new();
@@ -1266,6 +1313,37 @@ mod tests {
             "no extra fallback hint text: {text}"
         );
         assert!(text.contains("◈ BROKK ◈"), "fallback mark: {text}");
+    }
+
+    #[test]
+    fn face_height_doubles_at_every_rail_size_class() {
+        assert_eq!(desired_face_height(15), 6);
+        assert_eq!(desired_face_height(31), 8);
+        assert_eq!(desired_face_height(41), 14);
+        assert_eq!(
+            (
+                desired_face_height(15),
+                desired_face_height(31),
+                desired_face_height(41)
+            ),
+            (3 * 2, 4 * 2, 7 * 2)
+        );
+    }
+
+    #[test]
+    fn short_rails_shrink_the_face_before_starving_core_sections() {
+        assert_eq!(face_height_for(11, 11), 3);
+        assert_eq!(face_height_for(13, 13), 5);
+        assert_eq!(face_height_for(15, 15), 6);
+        assert_eq!(face_height_for(41, 41), 14);
+    }
+
+    #[test]
+    fn fitted_face_is_centered_in_its_area() {
+        let area = Rect::new(10, 5, 30, 8);
+        assert_eq!(centered(area, 12, 8), Rect::new(19, 5, 12, 8));
+        assert_eq!(centered(area, 40, 8), Rect::new(10, 5, 30, 8));
+        assert_eq!(centered(area, 12, 2), Rect::new(19, 8, 12, 2));
     }
 
     #[test]

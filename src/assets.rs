@@ -17,4 +17,22 @@ mod tests {
         assert!(face_png_bytes().starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(face_png_bytes().len() > 1024);
     }
+
+    #[test]
+    fn face_has_no_transparent_blue_matte() {
+        let image = image::load_from_memory(face_png_bytes())
+            .expect("face decodes")
+            .to_rgba8();
+        // The source art carried saturated blue RGB on near-transparent
+        // pixels, which terminals rendered as a blue halo. The asset is
+        // flattened onto the rail background, so every pixel is opaque.
+        for (x, y, pixel) in image.enumerate_pixels() {
+            let [r, g, b, a] = pixel.0;
+            assert_eq!(a, 255, "near-transparent halo pixel at ({x}, {y})");
+            assert!(
+                !(b > 200 && r < 64 && g < 64),
+                "blue matte pixel at ({x}, {y}): {r},{g},{b}"
+            );
+        }
+    }
 }

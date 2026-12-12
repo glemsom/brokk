@@ -6,7 +6,10 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                                                         
                                                                                           ╭────────────────────────────╮
                                                                                           │                            │
+                                                                                          │                            │
+                                                                                          │                            │
                                                                                           │          ◈ BROKK ◈         │
+                                                                                          │                            │
                                                                                           │                            │
                                                                                           │                            │
                                                                                           │                            │
@@ -25,7 +28,6 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                           ││Ctx —/200.0k —            ││
                                                                                           ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
                                                                                           │╰──────────────────────────╯│
-                                                                                          │                            │
                                                                                           │╭ SESSION & VCS PROVENANCE ╮│
                                                                                           ││Git Branch  ⑂ main        ││
                                                                                           ││Session GUID        [copy]││
@@ -34,6 +36,4 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                           ││Temp Path           [copy]││
                                                                                           ││/tmp/brokk/018f0a2c       ││
                                                                                           │╰──────────────────────────╯│
-                                                                                          │                            │
-                                                                                          │                            │
                                                                                           ╰────────────────────────────╯

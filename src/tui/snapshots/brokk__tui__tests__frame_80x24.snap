@@ -6,20 +6,20 @@ expression: text
   ⌂ workspace                                                                   
 ╭───────────────────────────────────────────────╮ ╭────────────────────────────╮
 │                                               │ │                            │
-│                ◈  B R O K K  ◈                │ │          ◈ BROKK ◈         │
-│       terminal-native coding assistant        │ │                            │
-│                                               │ │╭ SANDBOX POSTURE ─────────╮│
-│              Ready when you are.              │ ││🛡 BUBBLEWRAP (isolated)   ││
-│                                               │ │╰──────────────────────────╯│
-│      Enter send  ·  @ files  ·  / skills      │ │╭ TELEMETRY ───────────────╮│
+│                ◈  B R O K K  ◈                │ │                            │
+│       terminal-native coding assistant        │ │          ◈ BROKK ◈         │
+│                                               │ │                            │
+│              Ready when you are.              │ │                            │
+│                                               │ │                            │
+│      Enter send  ·  @ files  ·  / skills      │ │╭ SANDBOX POSTURE ─────────╮│
+│                                               │ ││🛡 BUBBLEWRAP (isolated)   ││
+│   workspace  /tmp/brokk-tui-tests/workspace   │ │╰──────────────────────────╯│
+│        sandbox  bubblewrap · isolated         │ │╭ TELEMETRY ───────────────╮│
 │                                               │ ││Model  gpt-5              ││
-│   workspace  /tmp/brokk-tui-tests/workspace   │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
-│        sandbox  bubblewrap · isolated         │ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
-│                                               │ ││IN  —    OUT  —           ││
+│                                               │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
+│                                               │ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
 │                                               │ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
 │                                               │ │╰──────────────────────────╯│
-│                                               │ │                            │
-│                                               │ │                            │
 ╰───────────────────────────────────────────────╯ ╰────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ Ask Brokk anything…                                                          │

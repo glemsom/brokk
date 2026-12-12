@@ -6,25 +6,25 @@ expression: text
   ⌂ workspace                                                                                       
 ╭───────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
 │                                                                   │ │                            │
-│             ██████  ██████   ██████  ██   ██ ██   ██              │ │          ◈ BROKK ◈         │
+│             ██████  ██████   ██████  ██   ██ ██   ██              │ │                            │
 │             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██               │ │                            │
-│             ██████  ██████  ██    ██ █████   █████                │ │                            │
+│             ██████  ██████  ██    ██ █████   █████                │ │          ◈ BROKK ◈         │
 │             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██               │ │                            │
-│             ██████  ██   ██  ██████  ██   ██ ██   ██              │ │╭ SANDBOX POSTURE ─────────╮│
-│                 terminal-native coding assistant                  │ ││🛡 BUBBLEWRAP (isolated)   ││
-│                                                                   │ ││Writable  workspace + tmp ││
-│                        Ready when you are.                        │ │╰──────────────────────────╯│
+│             ██████  ██   ██  ██████  ██   ██ ██   ██              │ │                            │
+│                 terminal-native coding assistant                  │ │                            │
 │                                                                   │ │                            │
-│        Enter send    @ files    / skills    ⇧Enter newline        │ │╭ TELEMETRY ───────────────╮│
-│                                                                   │ ││Model  gpt-5              ││
-│             workspace  /tmp/brokk-tui-tests/workspace             │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
-│                  sandbox  bubblewrap · isolated                   │ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
-│                                                                   │ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
+│                        Ready when you are.                        │ │╭ SANDBOX POSTURE ─────────╮│
+│                                                                   │ ││🛡 BUBBLEWRAP (isolated)   ││
+│        Enter send    @ files    / skills    ⇧Enter newline        │ ││Writable  workspace + tmp ││
 │                                                                   │ │╰──────────────────────────╯│
-│╭ @ files src/ · 3 matches ───────────────────────────────────────╮│ │                            │
-││▸   📁  src/tui/                                                  ││ │╭ SKILLS INVOKED ──────────╮│
-││    📄  src/main.rs                                               ││ ││— none this session       ││
-││    📄  src/tui/mod.rs                                            ││ │╰──────────────────────────╯│
+│             workspace  /tmp/brokk-tui-tests/workspace             │ │                            │
+│                  sandbox  bubblewrap · isolated                   │ │╭ TELEMETRY ───────────────╮│
+│                                                                   │ ││Model  gpt-5              ││
+│                                                                   │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
+│╭ @ files src/ · 3 matches ───────────────────────────────────────╮│ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
+││▸   📁  src/tui/                                                  ││ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
+││    📄  src/main.rs                                               ││ │╰──────────────────────────╯│
+││    📄  src/tui/mod.rs                                            ││ │                            │
 │╰─────────────────────────────────────────────────────────────────╯│ │                            │
 ╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────╯ ╰────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮

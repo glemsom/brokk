@@ -6,7 +6,10 @@ expression: "draw(&populated(), 80, 24)"
                                                                                 
                                                   ╭────────────────────────────╮
                                                   │                            │
+                                                  │                            │
                                                   │          ◈ BROKK ◈         │
+                                                  │                            │
+                                                  │                            │
                                                   │                            │
                                                   │╭ SANDBOX POSTURE ─────────╮│
                                                   ││🛡 BUBBLEWRAP (isolated)   ││
@@ -15,9 +18,6 @@ expression: "draw(&populated(), 80, 24)"
                                                   ││Model  gpt-5              ││
                                                   ││Cache 84.2% ▰▰▰▰▰▰▰▰▱▱    ││
                                                   ││Turns 14 / 50 ▰▰▰▱▱▱▱▱▱▱  ││
-                                                  ││IN  48.2k    OUT  8.2k    ││
                                                   ││Context 27.6% ▰▰▰▱▱▱▱▱▱▱  ││
                                                   │╰──────────────────────────╯│
-                                                  │                            │
-                                                  │                            │
                                                   ╰────────────────────────────╯

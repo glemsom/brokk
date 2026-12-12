@@ -6,7 +6,10 @@ expression: "draw(&populated(), 120, 40)"
                                                                                                                         
                                                                                           ╭────────────────────────────╮
                                                                                           │                            │
+                                                                                          │                            │
+                                                                                          │                            │
                                                                                           │          ◈ BROKK ◈         │
+                                                                                          │                            │
                                                                                           │                            │
                                                                                           │                            │
                                                                                           │                            │
@@ -25,7 +28,6 @@ expression: "draw(&populated(), 120, 40)"
                                                                                           ││Ctx 55.1k/200.0k 27.6%    ││
                                                                                           ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
                                                                                           │╰──────────────────────────╯│
-                                                                                          │                            │
                                                                                           │╭ SESSION & VCS PROVENANCE ╮│
                                                                                           ││Git Branch  ⑂ feat/trust-p││
                                                                                           ││Session GUID        [copy]││
@@ -33,7 +35,5 @@ expression: "draw(&populated(), 120, 40)"
                                                                                           ││10f29bd401                ││
                                                                                           ││Temp Path           [copy]││
                                                                                           ││/home/user/.local/state/br││
-                                                                                          ││okk/sessions/0192c1c4-407a││
-                                                                                          ││-7d91-a3e8-7c10f29bd401   ││
                                                                                           │╰──────────────────────────╯│
                                                                                           ╰────────────────────────────╯

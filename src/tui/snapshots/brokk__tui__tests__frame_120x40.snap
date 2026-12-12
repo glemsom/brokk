@@ -6,18 +6,21 @@ expression: text
   ⌂ workspace                                                                                                           
 ╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
 │                                                                                       │ │                            │
-│                       ██████  ██████   ██████  ██   ██ ██   ██                        │ │          ◈ BROKK ◈         │
+│                       ██████  ██████   ██████  ██   ██ ██   ██                        │ │                            │
 │                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ │                            │
-│                       ██████  ██████  ██    ██ █████   █████                          │ │                            │
+│                       ██████  ██████  ██    ██ █████   █████                          │ │          ◈ BROKK ◈         │
 │                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ │                            │
-│                       ██████  ██   ██  ██████  ██   ██ ██   ██                        │ │╭ SANDBOX POSTURE ─────────╮│
-│                           terminal-native coding assistant                            │ ││🛡 BUBBLEWRAP (isolated)   ││
-│                                                                                       │ ││Writable  workspace + tmp ││
-│                                  Ready when you are.                                  │ │╰──────────────────────────╯│
+│                       ██████  ██   ██  ██████  ██   ██ ██   ██                        │ │                            │
+│                           terminal-native coding assistant                            │ │                            │
 │                                                                                       │ │                            │
-│                  Enter send    @ files    / skills    ⇧Enter newline                  │ │╭ TELEMETRY ───────────────╮│
+│                                  Ready when you are.                                  │ │╭ SANDBOX POSTURE ─────────╮│
+│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                  Enter send    @ files    / skills    ⇧Enter newline                  │ ││Writable  workspace + tmp ││
+│                                                                                       │ │╰──────────────────────────╯│
+│      workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated      │ │                            │
+│                                                                                       │ │╭ TELEMETRY ───────────────╮│
 │                                                                                       │ ││Model  gpt-5              ││
-│      workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated      │ ││Cache Hit  —              ││
+│                                                                                       │ ││Cache Hit  —              ││
 │                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
 │                                                                                       │ ││Turns  0 / 250            ││
 │                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
@@ -25,7 +28,6 @@ expression: text
 │                                                                                       │ ││Ctx —/200.0k —            ││
 │                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
 │                                                                                       │ │╰──────────────────────────╯│
-│                                                                                       │ │                            │
 │                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
 │                                                                                       │ ││Git Branch  ⑂ main        ││
 │                                                                                       │ ││Session GUID        [copy]││
@@ -34,8 +36,6 @@ expression: text
 │                                                                                       │ ││Temp Path           [copy]││
 │                                                                                       │ ││/run/brokk/018f0a2c       ││
 │                                                                                       │ │╰──────────────────────────╯│
-│                                                                                       │ │                            │
-│                                                                                       │ │                            │
 ╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────────────────────────╯ ╰────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ Ask Brokk anything…                                                                                                  │
