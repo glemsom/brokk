@@ -87,8 +87,22 @@ pub fn base() -> Style {
 }
 
 /// Body text on a panel.
+///
+/// Carries the panel surface, so it belongs to widgets that paint their own
+/// panel background. Inside a list row or an elevated card the row already
+/// supplies the surface — use [`body`](Self::body) there, because a background
+/// carried by a span's style overrides the row's base style.
 pub fn text() -> Style {
     Style::default().fg(TEXT).bg(PANEL)
+}
+
+/// Body text with no surface of its own.
+///
+/// Foreground only, so it composes over whatever surface the row, list, or
+/// card already painted. Use this for styled spans inside popups and lists;
+/// [`text`](Self::text) would drag [`PANEL`] in with it.
+pub fn body() -> Style {
+    Style::default().fg(TEXT)
 }
 
 /// Secondary/hint text.

@@ -422,11 +422,17 @@ fn display_rows(palette: &CommandPalette) -> Vec<DisplayRow> {
 }
 
 fn match_line(hit: &PaletteMatch, selected: bool, width: usize) -> Line<'static> {
+    // The card already paints `theme::elevated()`, so row text must not carry a
+    // surface of its own: a span background overrides the card's, and the
+    // selected row would show the surface behind the overlay instead of the
+    // accent bar.
     let base = if selected {
         theme::selected()
     } else {
-        theme::text()
+        theme::body()
     };
+    // On the selected row the card is the accent bar, so the shortcut stays
+    // readable with the bar's own colours rather than `theme::selected()`.
     let shortcut = if selected {
         theme::selected()
     } else {
@@ -450,7 +456,7 @@ fn label_spans(hit: &PaletteMatch, selected: bool) -> Vec<Span<'static>> {
     let base = if selected {
         theme::selected()
     } else {
-        theme::text()
+        theme::body()
     };
     let highlight = if selected {
         theme::selected().add_modifier(Modifier::UNDERLINED)

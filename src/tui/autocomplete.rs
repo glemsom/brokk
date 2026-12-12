@@ -17,7 +17,7 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState};
+use ratatui::widgets::{Block, BorderType, Clear, HighlightSpacing, List, ListItem, ListState};
 use ratatui::Frame;
 
 use super::theme;
@@ -377,10 +377,12 @@ impl Autocomplete {
                     } else {
                         entry.path.clone()
                     };
+                    // Surface-free styles: the list paints the row's surface,
+                    // and a background carried by a span would override it.
                     let name_style = if entry.is_dir {
                         theme::accent()
                     } else {
-                        theme::text()
+                        theme::body()
                     };
                     ListItem::new(Line::from(vec![
                         Span::styled(format!("  {icon} "), theme::muted()),
@@ -392,6 +394,10 @@ impl Autocomplete {
 
         let list = List::new(items)
             .style(theme::elevated())
+            // `Always` reserves the highlight symbol's width on every row, so
+            // unselected rows line up with the selected one instead of sitting
+            // one cell to the right of it.
+            .highlight_spacing(HighlightSpacing::Always)
             .highlight_style(theme::selected())
             .highlight_symbol("▸ ");
         let mut state = ListState::default();

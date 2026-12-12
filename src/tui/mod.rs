@@ -3694,6 +3694,7 @@ mod tests {
     use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
+    use ratatui::style::Color;
     use std::sync::Mutex;
     use tempfile::TempDir;
     use tokio::sync::Notify;
@@ -6669,6 +6670,117 @@ mod tests {
 
         let text = draw(&mut app, 100, 30);
         insta::assert_snapshot!("composer_autocomplete_popup", text);
+    }
+
+    /// Renders the popup buffer so a style regression can be asserted on cells
+    /// rather than glyphs.
+    fn draw_buffer(app: &mut App, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, app))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn popup_app(dir: &std::path::Path, text: &str) -> App {
+        let mut app = autocomplete_app(dir);
+        app.composer = Composer::with_text(text);
+        let line = app.composer.line_before_cursor();
+        app.autocomplete.refresh(&line);
+        app
+    }
+
+    /// Every cell the `@` popup paints must carry a surface from the popup's own
+    /// palette — never a surface dragged in from the window behind it.
+    ///
+    /// Regression: file names were styled with `theme::text()`, which carries
+    /// `PANEL` (the main window's surface). Because a span background overrides
+    /// the row base style, the unselected rows showed `PANEL` inside an
+    /// `ELEVATED` card and the selected row's trailing pad rendered
+    /// `theme::selected()`'s dark foreground on `PANEL` — near-black on
+    /// near-black, i.e. the selected row looked like a hole.
+    #[test]
+    fn autocomplete_popup_paints_only_its_own_surfaces() {
+        let dir = file_tree();
+        let mut app = popup_app(dir.path(), "see @src/");
+        let buffer = draw_buffer(&mut app, 100, 30);
+
+        let anchor = autocomplete_anchor(&app.layout);
+        let popup = app.autocomplete.popup_area(anchor);
+        let legal = [theme::ELEVATED, theme::ACCENT];
+
+        let mut foreign = Vec::new();
+        let mut unpainted = Vec::new();
+        for y in (popup.y + 1)..(popup.y + popup.height - 1) {
+            for x in (popup.x + 1)..(popup.x + popup.width - 1) {
+                let cell = &buffer[(x, y)];
+                let Some(bg) = cell.style().bg else { continue };
+                // A cell holding a glyph must carry a surface. Cells the widget
+                // never painted are the hidden half of a wide emoji: ratatui
+                // `reset()`s the cells a multi-width grapheme covers, so they
+                // legitimately fall back to the terminal default.
+                if bg == Color::Reset {
+                    if !cell.symbol().trim().is_empty() {
+                        unpainted.push((x, y, cell.symbol().to_string()));
+                    }
+                } else if !legal.contains(&bg) {
+                    foreign.push((x, y, cell.symbol().to_string(), bg));
+                }
+            }
+        }
+        assert!(
+            unpainted.is_empty(),
+            "popup left glyphs without a surface, e.g. {unpainted:?}"
+        );
+        assert!(
+            foreign.is_empty(),
+            "popup painted {} cells with a foreign surface, e.g. {:?}",
+            foreign.len(),
+            &foreign[..foreign.len().min(5)]
+        );
+
+        // The selected row is a solid accent bar with the app background as text.
+        let selected = &buffer[(popup.x + 3, popup.y + 1)];
+        assert_eq!(selected.style().bg, Some(theme::ACCENT));
+        assert_eq!(selected.style().fg, Some(theme::BG));
+    }
+
+    /// The same guarantee for the `⌘` command palette, whose rows are painted
+    /// through `Paragraph` and so carry whatever surface their spans name.
+    #[test]
+    fn command_palette_paints_only_its_own_surfaces() {
+        let mut app = sample_app();
+        app.palette.open();
+        let buffer = draw_buffer(&mut app, 100, 30);
+
+        let overlay = palette::overlay_area(buffer.area, &app.palette).expect("overlay open");
+        let legal = [theme::ELEVATED, theme::ACCENT];
+
+        let mut foreign = 0usize;
+        let mut sample = Vec::new();
+        let mut unpainted = 0usize;
+        for y in (overlay.y + 1)..(overlay.y + overlay.height - 1) {
+            for x in (overlay.x + 1)..(overlay.x + overlay.width - 1) {
+                let cell = &buffer[(x, y)];
+                let Some(bg) = cell.style().bg else { continue };
+                if bg == Color::Reset {
+                    if !cell.symbol().trim().is_empty() {
+                        unpainted += 1;
+                    }
+                } else if !legal.contains(&bg) {
+                    foreign += 1;
+                    if sample.len() < 5 {
+                        sample.push((x, y, cell.symbol().to_string(), bg));
+                    }
+                }
+            }
+        }
+        assert_eq!(unpainted, 0, "palette left glyphs without a surface");
+        assert_eq!(
+            foreign, 0,
+            "palette painted {foreign} cells with a foreign surface, e.g. {sample:?}"
+        );
     }
 
     #[test]
