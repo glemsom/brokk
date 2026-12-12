@@ -23,6 +23,7 @@ pub mod effects;
 pub mod graphics;
 pub mod inline_images;
 pub mod markdown;
+pub mod mission;
 pub mod palette;
 pub mod selection;
 pub mod settings;
@@ -64,6 +65,7 @@ use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
 use crate::tui::effects::{ChromeSnapshot, ChromeState, PointerShape, TerminalChrome};
 use crate::tui::inline_images::{InlineImage, InlineImageController, ZoomImage};
+use crate::tui::mission::{MissionControl, ToastStack};
 use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::settings::SettingsPane;
@@ -552,6 +554,14 @@ pub struct App {
     pub status: Option<StatusLine>,
     /// Open settings overlay, if any.
     pub settings: Option<SettingsPane>,
+    /// `F3` mission-control overlay.
+    pub mission: MissionControl,
+    /// Capped subagent completion/failure toasts.
+    pub toasts: ToastStack,
+    /// Card rectangles drawn by mission control on the last frame.
+    pub mission_card_rects: Vec<Rect>,
+    /// Toast rectangles and ids drawn on the last frame.
+    pub toast_hitboxes: Vec<(Rect, u64)>,
     /// Last frame's full viewport (used to dim behind overlays).
     pub viewport: Rect,
     /// Which pane currently owns visual focus (drives the chrome glow).
@@ -658,6 +668,10 @@ impl App {
             subagent_tabs: HashMap::new(),
             status: None,
             settings: None,
+            mission: MissionControl::new(),
+            toasts: ToastStack::new(),
+            mission_card_rects: Vec::new(),
+            toast_hitboxes: Vec::new(),
             viewport: Rect::default(),
             focus: graphics::Focus::Composer,
             spinner: 0,
@@ -693,6 +707,7 @@ impl App {
     fn overlay_open(&self) -> bool {
         self.settings.is_some()
             || self.palette.open
+            || self.mission.open
             || self.picker.open
             || self.autocomplete.is_open()
     }
@@ -700,6 +715,9 @@ impl App {
     /// The card rectangle of the topmost overlay, matching what its renderer
     /// draws. `None` when the frame is too small for a card.
     fn overlay_card(&self) -> Option<Rect> {
+        if self.mission.open {
+            return mission::overlay_area(self.viewport, self.tabs.len());
+        }
         if let Some(settings) = &self.settings {
             return settings.popup_area(self.viewport);
         }
@@ -874,6 +892,7 @@ impl App {
                 self.status = None;
             }
         }
+        self.tick_toasts(Instant::now());
     }
 
     /// Derives the terminal chrome state from the active tab.
@@ -1039,6 +1058,10 @@ impl App {
                 self.open_settings();
                 AppAction::None
             }
+            PaletteAction::MissionControl => {
+                self.open_mission_control();
+                AppAction::None
+            }
             PaletteAction::Quit => {
                 self.quit = true;
                 AppAction::Quit
@@ -1147,6 +1170,16 @@ impl App {
                     self.dispatch_palette(action)
                 }
             };
+        }
+
+        // Mission control is modal once open: it owns navigation, activation,
+        // and Esc. F3 opens it from any non-modal state.
+        if self.mission.open {
+            return self.handle_mission_key(key);
+        }
+        if key.code == KeyCode::F(3) {
+            self.open_mission_control();
+            return AppAction::None;
         }
 
         // Ordinary keys are composed in the composer, so it owns the focus
@@ -1795,6 +1828,10 @@ impl App {
             let action = self.settings.as_mut().map(|pane| pane.handle_mouse(mouse));
             return self.apply_settings_action(action);
         }
+        // Mission control is modal for the pointer too: only card hits act.
+        if self.mission.open {
+            return self.handle_mission_mouse(mouse);
+        }
         // The zoom overlay is modal for pointer input: any left click dismisses
         // it and is consumed so it cannot start a transcript selection behind
         // the image.
@@ -1820,6 +1857,7 @@ impl App {
             MouseEventKind::Moved => {
                 // Hover is visual only. It updates highlight/tooltip state and
                 // never starts selection or captures the drag.
+                self.hover_toast_at(mouse.column, mouse.row, Instant::now());
                 let hit = self.interaction.hit(mouse.column, mouse.row).cloned();
                 self.hover_hitbox = hit.clone();
                 if let Some((index, rect)) = hit.as_ref().and_then(|hit| match &hit.action {
@@ -1956,7 +1994,18 @@ impl App {
                 AppAction::OpenLink(target.clone())
             }
             HitboxAction::Retry { call_id } => self.retry_failed_call(call_id),
-            _ => AppAction::None,
+            HitboxAction::MissionCard(index) => {
+                let index = *index;
+                self.mission.close();
+                self.activate_tab(index);
+                AppAction::None
+            }
+            HitboxAction::FocusToast(id) => {
+                if let Some(toast) = self.toasts.dismiss(*id as u64) {
+                    self.activate_tab(toast.target_tab);
+                }
+                AppAction::None
+            }
         }
     }
 
@@ -2087,6 +2136,10 @@ impl App {
             priority: PRIORITY_CONTROL,
             z: 2,
         }));
+        hitboxes.extend(mission::overlay_hitboxes(
+            &self.mission_card_rects,
+            &self.toast_hitboxes,
+        ));
         self.interaction.extend(hitboxes);
     }
 
@@ -2777,11 +2830,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         trust_highlight,
     );
     app.trust_copy_hitboxes = copies;
-    app.compose_interaction(frame.area());
     render_composer(frame, &areas, app);
     render_tab_tooltip(frame, app);
     render_skill_picker(frame, &areas, app);
     app.autocomplete.render(frame, autocomplete_anchor(&areas));
+    app.toast_hitboxes = mission::render_toasts(frame, areas.main, &app.toasts);
     if app.zoom.is_some() {
         render_zoom(frame, frame.area(), app);
     } else {
@@ -2795,6 +2848,15 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
             settings.render(frame, area);
         }
     }
+    if app.mission.open {
+        let cards = app.mission_cards();
+        app.mission_card_rects = mission::render(frame, overlay_area, &app.mission, &cards);
+    } else {
+        app.mission_card_rects.clear();
+    }
+    // Compose after every overlay has drawn its hitboxes so overlay-priority
+    // controls (mission cards, toasts) are registered this frame.
+    app.compose_interaction(frame.area());
     app.layout = areas;
     app.update_chrome();
     app.update_inline_images();
@@ -4814,7 +4876,7 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
         assert_eq!(action, AppAction::None);
         assert!(app.palette.open);
-        assert_eq!(app.palette.matches.len(), 12);
+        assert_eq!(app.palette.matches.len(), 13);
         assert!(app.composer.is_empty());
 
         let action = app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));

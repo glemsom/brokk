@@ -48,6 +48,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/tui/markdown.rs` | brand markdown styling, code/diff cards, width-aware tables, and safe local image references |
+| `src/tui/mission.rs` | `F3` mission-control overlay and capped, hover-aware agent toasts |
 | `src/assets.rs` | embedded `assets/face.png` |
 | `src/attachment.rs` | image attachment validation/normalization/storage and Kitty clipboard packets |
 | `src/logging.rs` | non-ANSI file logging |
@@ -481,6 +482,11 @@ The TUI owns:
   navigation, copy, scrolling, settings, and quit. It owns every key while open
   (filter text never reaches the composer, picker, or transcript), closes on
   Esc, and dispatches the same actions as the direct shortcuts.
+- `F3` mission control (`tui/mission.rs`): a centered overlay listing every
+  agent tab as a card, plus capped completion/failure toasts for subagents.
+  Selecting a card (click or Up/Down + Enter) focuses that tab and closes the
+  overlay; Esc closes it. The palette's "Mission control" entry opens the same
+  overlay.
 - terminal ownership: alt screen, brand colors with panic hook, mouse capture,
   kitty keyboard enhancements where supported. At startup Brokk queries and
   saves the default fg/bg (OSC 10/11), all 16 ANSI palette entries (OSC 4),
@@ -830,6 +836,44 @@ concurrent turn. Esc cancels a retried turn exactly like any other turn. Retry
 messages carry no attachments, but they use the same `QueuedMessage` queue path
 as attachment-bearing follow-ups, so attachment context preserved on other
 queued messages is unaffected.
+
+### Mission control and agent toasts
+
+`tui/mission.rs` owns the `F3` overlay and the subagent toast stack. The
+overlay lists every agent tab (including `main`) as a three-row card: name and
+role with status, runtime turns plus token/elapsed telemetry, and the first
+line of the tab's most recent transcript block.
+
+Cards are derived from the same state the rail and trust panel render:
+
+- name/role/status come from `AgentTab` (`status` is exactly
+  `TabStatus::label` and uses the rail's status color);
+- turns come from each tab's own `AgentRuntime::turns_used()`, falling back to
+  `TrustInfo::turns_used` for the main tab before its runtime exists;
+- token totals and measured elapsed time come from `TrustInfo`
+  (`tokens_in_line`, `tokens_out_line`, `elapsed`). Token totals are
+  session-global in the trust rail, so every card shows the same shared value
+  rather than inventing a divergent per-tab counter.
+
+The overlay is a centered elevated card, dimmed through the existing overlay
+chrome plan when graphics are usable, and identical in text-only mode. Card
+rows are ordinary cells; the renderer returns one screen-space rectangle per
+card, which `App::compose_interaction` registers as
+`HitboxAction::MissionCard(index)` with `PRIORITY_OVERLAY`. Up/Down move the
+selection, Enter and a click both activate it, and Esc (or a second `F3`)
+closes. A single-tab session behaves the same way.
+
+Subagent completion and failure raise toasts from the `Finished` bridge event.
+`ToastStack` keeps insertion order, caps at `MAX_TOASTS = 3` (oldest dropped
+first), and auto-dismisses after `TOAST_TTL` (5 s). Both the clock
+(`push_at`, `tick`) and the TTL (`ToastStack::with_ttl`) are injectable for
+tests. Hovering a toast pauses its timer and leaving resumes it by shifting
+`created` forward by the hovered span; hover is resolved from the previous
+frame's toast rectangles and never starts a selection. A click is
+`HitboxAction::FocusToast(id)` with overlay priority: it dismisses that toast
+and activates its `target_tab`. Toasts render only inside the main/transcript
+area, which the layout always ends above the composer, so they cannot cover
+it.
 
 ### ctl and subagents
 

@@ -31,6 +31,8 @@ pub enum PaletteAction {
     PreviousTab,
     /// Activate the main agent tab.
     MainTab,
+    /// Open mission control (`F3`).
+    MissionControl,
     /// Copy the visible transcript rows.
     CopyTranscript,
     /// Copy the session GUID.
@@ -83,7 +85,12 @@ const ENTRIES: &[PaletteEntry] = &[
         shortcut: "F1",
         action: PaletteAction::MainTab,
     },
-    // TODO(ticket 44): mission control entry once `mission.rs` lands.
+    PaletteEntry {
+        group: "Navigation",
+        label: "Mission control",
+        shortcut: "F3",
+        action: PaletteAction::MissionControl,
+    },
     PaletteEntry {
         group: "Session",
         label: "Copy transcript",
