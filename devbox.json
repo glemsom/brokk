@@ -1,0 +1,28 @@
+{
+  "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/0.19.0/.schema/devbox.schema.json",
+  "packages": [
+    "rustc@latest",
+    "cargo@latest",
+    "git@latest",
+    "ripgrep@latest",
+    "jq@latest",
+    "curl@latest",
+    "patch@latest",
+    "python3@latest",
+    "bubblewrap@latest",
+    "xdg-utils@latest",
+    "yq@latest",
+    "rustfmt@latest",
+    "clippy@latest"
+  ],
+  "shell": {
+    "init_hook": [
+      "echo 'Brokk devbox shell ready'"
+    ],
+    "scripts": {
+      "test": [
+        "cargo test"
+      ]
+    }
+  }
+}
