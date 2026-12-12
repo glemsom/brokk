@@ -42,6 +42,8 @@ architecture as implemented; product behavior lives in
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
+| `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
+| `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/assets.rs` | embedded `assets/face.png` |
 | `src/logging.rs` | non-ANSI file logging |
 | `src/error.rs` | shared error type |
@@ -78,9 +80,21 @@ pub struct SandboxConfig {
     pub env_allowlist: Vec<String>,     // extra vars; base set fixed
 }
 
-pub struct TerminalConfig { pub manage_colors: bool }  // default true
-pub struct SkillsConfig { pub enabled: bool }          // default true
+pub struct TerminalConfig {
+    pub manage_colors: bool,          // default true
+    pub graphics: GraphicsMode,       // Auto | Off, default Auto
+    pub motion: MotionMode,           // Full | Reduced, default Full
+    pub notifications: bool,          // default true
+}
+pub enum GraphicsMode { Auto, Off }   // serde snake_case
+pub enum MotionMode { Full, Reduced } // serde snake_case
+pub struct SkillsConfig { pub enabled: bool }  // default true
 ```
+
+`manage_colors = false` keeps the terminal's own default foreground/background
+and suppresses *all* ownership sequences: palette, cursor, selection, default
+fg/bg. The other terminal fields are additive serde defaults, so old config
+files keep loading.
 
 `Config::load()` reads `~/.config/brokk/config.toml` (respecting the
 `BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
@@ -363,8 +377,9 @@ source) so the trust panel can show model-initiated use; subagent handlers do
 not report there.
 
 The settings pane edits provider name, base URL, model, wire format, context
-window, session turn cap, extra writable paths, the skills toggle, and terminal
-color takeover. `api_key_env` is shown read-only because it is the *name* of a
+window, session turn cap, extra writable paths, the skills toggle, terminal
+color takeover, graphics (`auto`/`off`), motion (`full`/`reduced`), and
+notifications. `api_key_env` is shown read-only because it is the *name* of a
 secret variable, never the secret itself.
 
 The TUI owns:
@@ -381,7 +396,10 @@ The TUI owns:
 - settings overlay (`Ctrl+S` or `F2`), Esc interrupt, Ctrl+C quit, F6/Ctrl+Y
   copy focus, drag-select copy via OSC 52.
 - terminal ownership: alt screen, OSC 10/11 set/restore with panic hook,
-  mouse capture, kitty keyboard enhancements where supported.
+  mouse capture, kitty keyboard enhancements where supported. Every non-cell
+  escape (default colors, graphics cleanup, synchronized output, title,
+  progress, notifications, pointer/focus) goes through `tui/effects.rs`; the
+  clean-exit guard and panic hook both call the same idempotent cleanup.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill; follow-up text messages still work.
 - `tui/controller.rs` owns settings application/persistence, subagent bridge
@@ -389,6 +407,49 @@ The TUI owns:
   rendering, and input. Known debt: transcript rendering, layout, and input
   mapping still live in `tui/mod.rs`; splitting them further is intentionally
   deferred.
+
+### terminal profile + effects seam
+
+`tui/effects.rs` is the only place that turns intent into non-cell escape
+sequences. Render code and modules emit `Effect` values; they never write raw
+escapes. `Effects` gates each effect on the probed `Capabilities` and on
+`manage_colors`, then hands it to an `EffectSink`. Production uses
+`TerminalSink` (stdout); tests use `RecordingSink` and assert exact sequences
+through the pure `sequence_for(&Effect, &Capabilities)` builder.
+
+The capability profile is advisory and session-scoped:
+
+```rust
+pub struct Capabilities {
+    pub kitty_graphics: bool,
+    pub unicode_placeholders: bool,
+    pub graphics_animation: bool,
+    pub shared_memory: bool,
+    pub clipboard_paste: bool,
+    pub synchronized_output: bool,
+    pub progress_osc: bool,
+    pub hyperlinks: bool,
+    pub pointer_shapes: bool,
+    pub text_sizing: bool,
+    pub focus_reporting: bool,
+    pub cell_size: Option<CellSize>,
+    pub multiplexer: Option<String>,   // "tmux" | "zellij"
+}
+```
+
+`probe()` runs once after entering the alternate screen, writes its queries,
+and reads replies with a bounded timeout (250 ms, `PROBE_TIMEOUT`); it never
+blocks startup. `Capabilities::from_probe_replies(replies, env)` is the pure
+parser used by tests. Empty, malformed, or timed-out replies degrade to
+`Capabilities::text_only()` (the detected multiplexer is still recorded) and
+are logged through `tracing` without the raw replies, so no secrets leak.
+`is_graphics_usable()` is `kitty_graphics && multiplexer.is_none()`.
+
+The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
+`EndSynchronizedOutput` when the profile supports it. The clean-exit guard and
+panic hook both run the same idempotent cleanup: default fg/bg restore, palette
+/ cursor / selection restore, and `CleanupGraphics` (a no-op until graphics
+placements exist). Running cleanup twice is safe.
 
 ### ctl and subagents
 

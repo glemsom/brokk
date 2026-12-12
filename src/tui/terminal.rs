@@ -26,6 +26,7 @@ use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::style::Color;
 
+use super::effects::{self, Capabilities, Effect, Effects, TerminalSink};
 use super::theme;
 
 /// Which of the terminal's default colors a sequence refers to.
@@ -188,33 +189,71 @@ pub fn osc52_sequence(text: &str) -> String {
     format!("\x1b]52;c;{encoded}\x07")
 }
 
-/// Best-effort restore sequences, used by both the drop guard and panics.
-fn teardown_sequences(colors: SavedColors) -> String {
+/// Structural teardown that does not touch colors or graphics.
+fn structural_teardown_sequences() -> String {
     let mut out = String::new();
     out.push_str("\x1b[?25h"); // show cursor
     out.push_str("\x1b[?2004l"); // bracketed paste off
     out.push_str("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"); // mouse off
     out.push_str("\x1b[<u"); // pop kitty keyboard flags (if any)
     out.push_str("\x1b[?1049l"); // leave alternate screen
-    if colors.managed {
-        out.push_str(&restore_color_sequence(
-            ColorSlot::Foreground,
-            colors.foreground,
-        ));
-        out.push_str(&restore_color_sequence(
-            ColorSlot::Background,
-            colors.background,
-        ));
+    out
+}
+
+/// Appends the color restores for `colors` through the effects seam.
+fn color_restore_sequences(colors: SavedColors, caps: &Capabilities) -> String {
+    if !colors.managed {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (slot, saved) in [
+        (ColorSlot::Foreground, colors.foreground),
+        (ColorSlot::Background, colors.background),
+    ] {
+        if let Some(sequence) =
+            effects::sequence_for(&Effect::RestoreDefaultColor { slot, saved }, caps)
+        {
+            out.push_str(&sequence);
+        }
     }
     out
 }
 
-/// The originals, shared with the panic hook.
-static SAVED: Mutex<SavedColors> = Mutex::new(SavedColors {
-    foreground: None,
-    background: None,
-    managed: false,
-});
+/// Best-effort restore sequences, used by both the drop guard and panics.
+fn teardown_sequences(colors: SavedColors) -> String {
+    let caps = Capabilities::text_only();
+    format!(
+        "{}{}",
+        structural_teardown_sequences(),
+        color_restore_sequences(colors, &caps)
+    )
+}
+
+/// State the panic hook needs to clean up without borrowing the guard.
+#[derive(Debug, Clone)]
+struct PanicState {
+    colors: SavedColors,
+    caps: Capabilities,
+    manage_colors: bool,
+}
+
+/// The live terminal state, shared with the panic hook.
+static PANIC_STATE: Mutex<Option<PanicState>> = Mutex::new(None);
+
+/// Sequences the panic hook writes: structural teardown plus effects cleanup.
+fn panic_teardown_sequences(state: Option<PanicState>) -> String {
+    let Some(state) = state else {
+        return structural_teardown_sequences();
+    };
+    let mut out = structural_teardown_sequences();
+    if state.manage_colors {
+        out.push_str(&color_restore_sequences(state.colors, &state.caps));
+    }
+    if let Some(sequence) = effects::sequence_for(&Effect::CleanupGraphics, &state.caps) {
+        out.push_str(&sequence);
+    }
+    out
+}
 
 /// Installs the panic hook exactly once.
 fn install_panic_hook() {
@@ -222,9 +261,9 @@ fn install_panic_hook() {
     ONCE.call_once(|| {
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            let colors = SAVED.lock().map(|c| *c).unwrap_or_default();
+            let state = PANIC_STATE.lock().ok().and_then(|state| state.clone());
             let mut stdout = io::stdout();
-            let _ = stdout.write_all(teardown_sequences(colors).as_bytes());
+            let _ = stdout.write_all(panic_teardown_sequences(state).as_bytes());
             let _ = stdout.flush();
             let _ = terminal::disable_raw_mode();
             previous(info);
@@ -316,33 +355,45 @@ pub struct TerminalGuard {
     saved: SavedColors,
     keyboard_enhanced: bool,
     restored: bool,
+    effects: Effects,
 }
 
 impl TerminalGuard {
     /// Takes ownership of the terminal.
     ///
     /// When `manage_colors` is false the OSC 10/11 takeover is skipped
-    /// entirely (including the query).
+    /// entirely (including the query). Non-cell escapes flow through
+    /// [`Effects`]; capabilities start text-only until [`Self::set_capabilities`]
+    /// stores the probe result.
     pub fn enter(manage_colors: bool) -> io::Result<Self> {
         install_panic_hook();
 
+        let mut effects = Effects::new(
+            Box::new(TerminalSink),
+            Capabilities::text_only(),
+            manage_colors,
+        );
+
         let saved = if manage_colors {
             let captured = query_default_colors();
-            if let Ok(mut shared) = SAVED.lock() {
-                *shared = captured;
-            }
-            let mut stdout = io::stdout();
             if let Some(fg) = Rgb::from_color(theme::DEFAULT_FG) {
-                stdout.write_all(set_color_sequence(ColorSlot::Foreground, fg).as_bytes())?;
+                effects.set_default_color(ColorSlot::Foreground, fg, captured.foreground);
             }
             if let Some(bg) = Rgb::from_color(theme::DEFAULT_BG) {
-                stdout.write_all(set_color_sequence(ColorSlot::Background, bg).as_bytes())?;
+                effects.set_default_color(ColorSlot::Background, bg, captured.background);
             }
-            stdout.flush()?;
             captured
         } else {
             SavedColors::default()
         };
+
+        if let Ok(mut shared) = PANIC_STATE.lock() {
+            *shared = Some(PanicState {
+                colors: saved,
+                caps: effects.capabilities().clone(),
+                manage_colors,
+            });
+        }
 
         let setup = (|| -> io::Result<bool> {
             terminal::enable_raw_mode()?;
@@ -373,15 +424,39 @@ impl TerminalGuard {
                 saved,
                 keyboard_enhanced,
                 restored: false,
+                effects,
             }),
             Err(error) => {
                 let mut stdout = io::stdout();
                 let _ = stdout.write_all(teardown_sequences(saved).as_bytes());
                 let _ = stdout.flush();
                 let _ = terminal::disable_raw_mode();
+                if let Ok(mut shared) = PANIC_STATE.lock() {
+                    *shared = None;
+                }
                 Err(error)
             }
         }
+    }
+
+    /// Stores the probed capability profile in the effects seam.
+    pub fn set_capabilities(&mut self, caps: Capabilities) {
+        self.effects.set_capabilities(caps.clone());
+        if let Ok(mut shared) = PANIC_STATE.lock() {
+            if let Some(state) = shared.as_mut() {
+                state.caps = caps;
+            }
+        }
+    }
+
+    /// The effects seam used by the event loop.
+    pub fn effects_mut(&mut self) -> &mut Effects {
+        &mut self.effects
+    }
+
+    /// The current effects seam state.
+    pub fn effects(&self) -> &Effects {
+        &self.effects
     }
 
     /// Restores the terminal. Idempotent; also called from [`Drop`].
@@ -401,24 +476,13 @@ impl TerminalGuard {
             LeaveAlternateScreen,
             Show
         );
-        if self.saved.managed {
-            if let Some(fg) = self.saved.foreground {
-                let _ = stdout.write_all(set_color_sequence(ColorSlot::Foreground, fg).as_bytes());
-            } else {
-                let _ = stdout
-                    .write_all(restore_color_sequence(ColorSlot::Foreground, None).as_bytes());
-            }
-            if let Some(bg) = self.saved.background {
-                let _ = stdout.write_all(set_color_sequence(ColorSlot::Background, bg).as_bytes());
-            } else {
-                let _ = stdout
-                    .write_all(restore_color_sequence(ColorSlot::Background, None).as_bytes());
-            }
-        }
+        // Default colors and graphics are owned by the effects seam; cleanup is
+        // idempotent and safe to run after a panic or a second call.
+        self.effects.cleanup();
         let _ = stdout.flush();
         let _ = terminal::disable_raw_mode();
-        if let Ok(mut shared) = SAVED.lock() {
-            *shared = SavedColors::default();
+        if let Ok(mut shared) = PANIC_STATE.lock() {
+            *shared = None;
         }
     }
 }

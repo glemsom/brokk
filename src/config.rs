@@ -75,6 +75,34 @@ pub struct SandboxConfig {
 pub struct TerminalConfig {
     /// Whether Brokk manages the terminal's default foreground/background.
     pub manage_colors: bool,
+    /// Pixel graphics policy.
+    pub graphics: GraphicsMode,
+    /// Animation/motion policy.
+    pub motion: MotionMode,
+    /// Whether desktop notifications are allowed.
+    pub notifications: bool,
+}
+
+/// Pixel graphics policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphicsMode {
+    /// Use the probed capability profile.
+    #[default]
+    Auto,
+    /// Never emit graphics sequences.
+    Off,
+}
+
+/// Motion/animation policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionMode {
+    /// Full animations.
+    #[default]
+    Full,
+    /// Reduce or skip animations.
+    Reduced,
 }
 
 /// Skills behavior settings.
@@ -114,6 +142,9 @@ impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
             manage_colors: true,
+            graphics: GraphicsMode::Auto,
+            motion: MotionMode::Full,
+            notifications: true,
         }
     }
 }
@@ -193,6 +224,9 @@ mod tests {
         assert_eq!(config.provider.context_window, 200_000);
         assert_eq!(config.provider.wire_format, WireFormat::Chat);
         assert!(config.terminal.manage_colors);
+        assert_eq!(config.terminal.graphics, GraphicsMode::Auto);
+        assert_eq!(config.terminal.motion, MotionMode::Full);
+        assert!(config.terminal.notifications);
         assert!(config.skills.enabled);
         assert!(config.sandbox.extra_writable_paths.is_empty());
         assert!(config.sandbox.env_allowlist.is_empty());
@@ -241,6 +275,33 @@ model = "custom-model"
     }
 
     #[test]
+    fn terminal_modes_use_snake_case_and_default_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.toml");
+        std::fs::write(
+            &path,
+            r#"
+[terminal]
+graphics = "off"
+motion = "reduced"
+notifications = false
+"#,
+        )
+        .unwrap();
+
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.terminal.graphics, GraphicsMode::Off);
+        assert_eq!(loaded.terminal.motion, MotionMode::Reduced);
+        assert!(!loaded.terminal.notifications);
+        // Missing `manage_colors` keeps its default.
+        assert!(loaded.terminal.manage_colors);
+
+        let text = toml::to_string_pretty(&loaded).unwrap();
+        assert!(text.contains("graphics = \"off\""));
+        assert!(text.contains("motion = \"reduced\""));
+    }
+
+    #[test]
     fn save_and_load_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/config.toml");
@@ -258,6 +319,9 @@ model = "custom-model"
             },
             terminal: TerminalConfig {
                 manage_colors: false,
+                graphics: GraphicsMode::Off,
+                motion: MotionMode::Reduced,
+                notifications: false,
             },
             skills: SkillsConfig { enabled: false },
         };

@@ -19,6 +19,7 @@
 pub mod autocomplete;
 pub mod composer;
 pub mod controller;
+pub mod effects;
 pub mod markdown;
 pub mod selection;
 pub mod settings;
@@ -1304,6 +1305,11 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
+    // Probe once after entering the alternate screen. Results are advisory:
+    // slow/malformed/missing replies leave the terminal text-only.
+    let capabilities = effects::probe();
+    guard.set_capabilities(capabilities);
+
     // Query graphics only after entering the alternate screen; a failure or a
     // halfblock-only terminal simply yields the styled text placeholder.
     let face = ratatui_image::picker::Picker::from_query_stdio()
@@ -1321,6 +1327,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         &mut ui_rx,
         &mut subagent_events,
         &mut skill_invocations,
+        guard.effects_mut(),
     )
     .await;
     guard.restore();
@@ -1352,15 +1359,21 @@ async fn event_loop(
     ui_rx: &mut UiEvents,
     subagent_rx: &mut Option<SubagentEvents>,
     skill_rx: &mut Option<SkillInvocations>,
+    effects: &mut effects::Effects,
 ) -> anyhow::Result<()> {
     let mut terminal_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        terminal.draw(|frame| {
+        // Wrap every draw in synchronized output when the terminal supports
+        // it, so streaming updates never tear.
+        effects.begin_frame();
+        let draw_result = terminal.draw(|frame| {
             render(frame, app);
-        })?;
+        });
+        effects.end_frame();
+        draw_result?;
         if app.quit {
             break;
         }
