@@ -265,6 +265,11 @@ pub struct App {
     pending_dispatches: Vec<(usize, String)>,
     /// Values shown in the trust rail.
     pub trust: TrustInfo,
+    /// Copy affordances placed by the trust rail on the last frame.
+    pub trust_copy_hitboxes: Vec<trust_panel::CopyHitbox>,
+    /// Which provenance value has keyboard copy focus (F6 cycles, Ctrl+Y
+    /// copies).
+    pub trust_copy_focus: Option<trust_panel::CopyField>,
     /// Face image state; `None` renders the text placeholder.
     pub face: Option<Face>,
     /// Drag-selection over the transcript.
@@ -283,6 +288,8 @@ pub struct App {
     pub settings: Option<SettingsPane>,
     /// Frame counter for the busy spinner.
     pub spinner: usize,
+    /// First reported usage instant, for the measured tok/s window.
+    usage_started: Option<Instant>,
     /// Set by Ctrl+C.
     pub quit: bool,
 }
@@ -301,13 +308,13 @@ impl App {
                 config.session_turn_cap,
             )
         };
-        let trust = TrustInfo {
+        let mut trust = TrustInfo {
             model,
             posture: deps.sandbox_posture.clone(),
             workspace: deps.workspace.clone(),
             git_branch: crate::tui::trust_panel::read_git_branch(&deps.workspace),
-            session_id: deps.session.id().to_string(),
-            session_dir: deps.session.dir().to_path_buf(),
+            session_id: String::new(),
+            session_dir: PathBuf::new(),
             context_window,
             context_used: 0,
             tokens_in: 0,
@@ -316,7 +323,17 @@ impl App {
             turns_used: 0,
             turn_cap,
             skills: Vec::new(),
+            writable_paths: deps
+                .sandbox
+                .writable()
+                .all()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            usage_reported: false,
+            elapsed: None,
         };
+        trust.set_session(&deps.session);
         let tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
         let autocomplete = Autocomplete::new(deps.workspace.clone());
         Self {
@@ -328,6 +345,8 @@ impl App {
             autocomplete,
             pending_dispatches: Vec::new(),
             trust,
+            trust_copy_hitboxes: Vec::new(),
+            trust_copy_focus: None,
             face,
             selection: Selection::default(),
             scroll: 0,
@@ -337,6 +356,7 @@ impl App {
             status: None,
             settings: None,
             spinner: 0,
+            usage_started: None,
             quit: false,
         }
     }
@@ -491,6 +511,29 @@ impl App {
         }
     }
 
+    /// Records a skill invocation in the trust rail.
+    ///
+    /// Additive seam for #11: slash-command and `brokk ctl skill` paths call
+    /// this with `"user"` or `"workspace"`; the rail renders the U/W marker.
+    pub fn note_skill_invoked(&mut self, name: impl Into<String>, source: &str) {
+        self.trust.note_skill(name, source);
+    }
+
+    /// Cycles keyboard copy focus through the provenance values (F6).
+    fn cycle_trust_copy_focus(&mut self) {
+        use trust_panel::CopyField;
+        self.trust_copy_focus = match self.trust_copy_focus {
+            None => Some(CopyField::SessionGuid),
+            Some(CopyField::SessionGuid) => Some(CopyField::SessionTemp),
+            Some(CopyField::SessionTemp) => None,
+        };
+        let text = match self.trust_copy_focus {
+            Some(field) => format!("trust copy focus: {} — Ctrl+Y copies", field.label()),
+            None => "trust copy focus cleared".to_string(),
+        };
+        self.set_status(text, Duration::from_secs(3));
+    }
+
     /// Handles one key press.
     pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
         if key.kind == crossterm::event::KeyEventKind::Release {
@@ -600,6 +643,21 @@ impl App {
             }
             KeyCode::F(1) => {
                 self.activate_tab(0);
+                return AppAction::None;
+            }
+            KeyCode::F(6) => {
+                self.cycle_trust_copy_focus();
+                return AppAction::None;
+            }
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(field) = self.trust_copy_focus {
+                    let value = self.trust.copy_value(field);
+                    self.set_status(
+                        format!("✔ copied {}", field.label()),
+                        Duration::from_millis(1500),
+                    );
+                    return AppAction::Copy(value);
+                }
                 return AppAction::None;
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -835,6 +893,19 @@ impl App {
         let layout = self.layout;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(hit) = self
+                    .trust_copy_hitboxes
+                    .iter()
+                    .find(|hit| hit.rect.contains((mouse.column, mouse.row).into()))
+                    .cloned()
+                {
+                    self.trust_copy_focus = Some(hit.field);
+                    self.set_status(
+                        format!("✔ copied {}", hit.field.label()),
+                        Duration::from_millis(1500),
+                    );
+                    return AppAction::Copy(hit.value);
+                }
                 if let Some((_, index)) = self
                     .tab_hitboxes
                     .iter()
@@ -1055,6 +1126,9 @@ impl App {
                 scroll = true;
             }
             AgentEvent::Usage(usage) => {
+                let started = *self.usage_started.get_or_insert_with(Instant::now);
+                self.trust.usage_reported = true;
+                self.trust.elapsed = Some(started.elapsed());
                 self.trust.tokens_in = self.trust.tokens_in.saturating_add(usage.input_tokens);
                 self.trust.tokens_out = self.trust.tokens_out.saturating_add(usage.output_tokens);
                 if let Some(cached) = usage.cached_tokens {
@@ -1111,6 +1185,9 @@ impl App {
                 };
                 if let Some(turns_used) = turns_used {
                     self.trust.turns_used = turns_used;
+                }
+                if let Some(started) = self.usage_started {
+                    self.trust.elapsed = Some(started.elapsed());
                 }
                 if let Some(prompt) = queued {
                     self.pending_dispatches.push((index, prompt));
@@ -1329,7 +1406,14 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 
     render_top_rail(frame, &mut areas, app);
     render_main(frame, &mut areas, app);
-    trust_panel::render(frame, areas.trust, &app.trust, &mut app.face);
+    let copies = trust_panel::render(
+        frame,
+        areas.trust,
+        &app.trust,
+        &mut app.face,
+        app.trust_copy_focus,
+    );
+    app.trust_copy_hitboxes = copies;
     render_composer(frame, &areas, app);
     render_skill_picker(frame, &areas, app);
     app.autocomplete.render(frame, areas.composer_input);
@@ -1590,9 +1674,9 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         ])
     };
     let right = if footer.width < 100 {
-        "Esc · Ctrl+C · Ctrl+S "
+        "Esc · Ctrl+C · Ctrl+S · F6 "
     } else {
-        "Esc · Ctrl+C · Ctrl+S / F2 settings "
+        "Esc interrupt · Ctrl+C quit · Ctrl+S settings · F6 copy "
     };
     let left_area = Rect::new(
         footer.x.saturating_add(1),
@@ -2748,6 +2832,78 @@ mod tests {
         let mut app = sample_app();
         let text = draw(&mut app, 180, 50);
         insta::assert_snapshot!("frame_180x50", text);
+    }
+
+    #[test]
+    fn trust_copy_hitbox_click_copies_the_full_value() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 180, 50);
+
+        let hit = app
+            .trust_copy_hitboxes
+            .iter()
+            .find(|hit| hit.field == crate::tui::trust_panel::CopyField::SessionGuid)
+            .cloned()
+            .expect("session GUID copy affordance");
+
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.rect.x + 1,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        assert_eq!(action, AppAction::Copy(app.trust.session_id.clone()));
+        assert_eq!(
+            app.trust_copy_focus,
+            Some(crate::tui::trust_panel::CopyField::SessionGuid)
+        );
+        assert!(app.status.as_ref().unwrap().text.contains("copied"));
+    }
+
+    #[test]
+    fn trust_copy_keyboard_focus_cycles_and_copies() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 180, 50);
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert_eq!(
+            app.trust_copy_focus,
+            Some(crate::tui::trust_panel::CopyField::SessionGuid)
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            AppAction::Copy(app.trust.session_id.clone())
+        );
+
+        app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+        assert_eq!(
+            app.trust_copy_focus,
+            Some(crate::tui::trust_panel::CopyField::SessionTemp)
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            AppAction::Copy(app.trust.session_dir.display().to_string())
+        );
+
+        app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+        assert_eq!(app.trust_copy_focus, None);
+    }
+
+    #[test]
+    fn skill_invocations_are_recorded_for_the_trust_rail() {
+        let mut app = sample_app();
+        app.note_skill_invoked("deploy", "user");
+        app.note_skill_invoked("review", "workspace");
+        app.note_skill_invoked("deploy", "workspace");
+
+        assert_eq!(
+            app.trust.skills,
+            vec![("deploy".to_string(), 'W'), ("review".to_string(), 'W')]
+        );
     }
 
     #[test]

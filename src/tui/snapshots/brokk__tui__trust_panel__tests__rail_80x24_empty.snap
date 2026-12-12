@@ -1,0 +1,23 @@
+---
+source: src/tui/trust_panel.rs
+expression: "draw(&info(\"bubblewrap\"), 80, 24)"
+---
+                                                                                
+                                                                                
+                                                      ╭─ TRUST & TELEMETRY ────╮
+                                                      │╭ FACE ────────────────╮│
+                                                      ││                      ││
+                                                      ││    ◈  B R O K K  ◈   ││
+                                                      │╰──────────────────────╯│
+                                                      │                        │
+                                                      │╭ SANDBOX POSTURE ─────╮│
+                                                      ││🛡 BUBBLEWRAP          ││
+                                                      │╰──────────────────────╯│
+                                                      │                        │
+                                                      │╭ TELEMETRY ───────────╮│
+                                                      ││Cache — ▱▱▱▱▱▱▱▱▱▱    ││
+                                                      ││Turns 0 / 250 ▱▱▱▱▱▱▱▱││
+                                                      ││IN — · OUT —          ││
+                                                      ││Context — ▱▱▱▱▱▱▱▱▱▱  ││
+                                                      │╰──────────────────────╯│
+                                                      ╰────────────────────────╯
