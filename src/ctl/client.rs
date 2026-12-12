@@ -74,6 +74,12 @@ pub fn render_result(method: &str, result: &Value) -> String {
             Some(true) => "notified".to_string(),
             _ => render_json(result),
         },
+        "subagent_spawn" => result
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "subagent_status" => render_subagent_status(result),
         _ => match result {
             Value::String(text) => text.clone(),
             other => render_json(other),
@@ -83,6 +89,22 @@ pub fn render_result(method: &str, result: &Value) -> String {
 
 fn render_json(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+/// One-line subagent status: `<id> <state> · <elapsed>s`.
+fn render_subagent_status(result: &Value) -> String {
+    let id = result
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("subagent");
+    let status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    match result.get("elapsed_secs").and_then(Value::as_u64) {
+        Some(elapsed) => format!("{id} {status} · {elapsed}s"),
+        None => format!("{id} {status}"),
+    }
 }
 
 #[cfg(test)]
@@ -118,9 +140,28 @@ mod tests {
     }
 
     #[test]
+    fn renders_subagent_spawn_as_the_job_id() {
+        assert_eq!(
+            render_result("subagent_spawn", &json!({ "id": "job-1", "name": "x" })),
+            "job-1"
+        );
+    }
+
+    #[test]
+    fn renders_subagent_status_on_one_line() {
+        assert_eq!(
+            render_result(
+                "subagent_status",
+                &json!({ "id": "job-1", "status": "running", "elapsed_secs": 3 })
+            ),
+            "job-1 running · 3s"
+        );
+    }
+
+    #[test]
     fn renders_unexpected_shapes_as_json() {
         let value = json!({ "job": "abc", "status": "running" });
-        let rendered = render_result("subagent_status", &value);
+        let rendered = render_result("mystery_method", &value);
         let reparsed: Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(reparsed, value);
     }
