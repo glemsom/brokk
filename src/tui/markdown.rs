@@ -15,6 +15,7 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use tui_markdown::{from_str_with_options, BuiltinCodeTheme, Options, StyleSheet};
+use unicode_width::UnicodeWidthStr;
 
 use crate::tui::theme;
 
@@ -126,7 +127,7 @@ pub fn render(markdown: &str, base: Style) -> Vec<Line<'static>> {
 pub fn render_with_width(markdown: &str, base: Style, width: u16) -> Vec<Line<'static>> {
     let options = Options::new(BrandStyleSheet)
         .table_width(width.max(1))
-        .table_row_dividers(false)
+        .table_row_dividers(true)
         .code_theme(BuiltinCodeTheme::Base16OceanDark);
     let text = from_str_with_options(markdown, &options);
     text.lines
@@ -146,6 +147,381 @@ pub fn render_with_width(markdown: &str, base: Style, width: u16) -> Vec<Line<'s
             Line::from(spans)
         })
         .collect()
+}
+
+/// One rendered markdown row with an optional exact-copy region.
+///
+/// `copy` is set on a code card's header row: the region marks the `[copy]`
+/// affordance and carries the exact source text (never the fence or card
+/// chrome). Rows without a copy region are ordinary markdown rows and may be
+/// wrapped by the transcript.
+#[derive(Debug, Clone)]
+pub struct MarkdownRow {
+    /// Styled spans making up the row.
+    pub spans: Vec<Span<'static>>,
+    /// Optional exact-copy region on this row.
+    pub copy: Option<CopyRegion>,
+    /// Whether the transcript may wrap this row to the pane width. Code card
+    /// rows stay on one source line so their text remains exact.
+    pub wrappable: bool,
+}
+
+/// An exact-copy hitbox inside one rendered row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyRegion {
+    /// Starting display column (inclusive).
+    pub start: usize,
+    /// Display width of the affordance.
+    pub width: usize,
+    /// Exact plain text copied by activating the affordance.
+    pub text: String,
+}
+
+struct CodeBlock {
+    language: String,
+    filename: Option<String>,
+    code: String,
+    lines: Vec<String>,
+}
+
+enum Segment<'a> {
+    Markdown(&'a str),
+    Code(CodeBlock),
+}
+
+fn info_tokens(info: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in info.chars() {
+        match quote {
+            Some(opening) if ch == opening => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn parse_code_info(info: &str) -> (String, Option<String>) {
+    let mut language = None;
+    let mut filename = None;
+    for token in info_tokens(info) {
+        if let Some((key, value)) = token.split_once('=') {
+            match key {
+                "title" | "filename" | "file" => {
+                    if !value.is_empty() {
+                        filename = Some(value.to_string());
+                    }
+                }
+                _ => {}
+            }
+        } else if language.is_none() {
+            language = Some(token);
+        }
+    }
+    (language.unwrap_or_default(), filename)
+}
+
+/// Parses an opening fence: up to three leading spaces, at least three
+/// backticks or tildes, and the remaining info string.
+fn parse_opening_fence(line: &str) -> Option<(char, usize, String)> {
+    let spaces = line.len() - line.trim_start_matches(' ').len();
+    if spaces > 3 {
+        return None;
+    }
+    let rest = &line[spaces..];
+    let marker = rest.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let count = rest.chars().take_while(|ch| *ch == marker).count();
+    if count < 3 {
+        return None;
+    }
+    let info = rest[count..].trim().to_string();
+    Some((marker, count, info))
+}
+
+fn is_closing_fence(line: &str, marker: char, count: usize) -> bool {
+    let spaces = line.len() - line.trim_start_matches(' ').len();
+    if spaces > 3 {
+        return false;
+    }
+    let rest = &line[spaces..];
+    let run = rest.chars().take_while(|ch| *ch == marker).count();
+    run >= count && rest[run..].trim().is_empty()
+}
+
+fn split_segments(markdown: &str) -> Vec<Segment<'_>> {
+    let mut segments = Vec::new();
+    let mut markdown_start = 0usize;
+    let mut position = 0usize;
+    let mut open: Option<(char, usize, usize, String)> = None;
+
+    while position < markdown.len() {
+        let line_end = markdown[position..]
+            .find('\n')
+            .map(|offset| position + offset + 1)
+            .unwrap_or(markdown.len());
+        let raw = &markdown[position..line_end];
+        let line = raw.trim_end_matches(['\n', '\r']);
+
+        match &open {
+            None => {
+                if let Some((marker, count, info)) = parse_opening_fence(line) {
+                    if position > markdown_start {
+                        segments.push(Segment::Markdown(&markdown[markdown_start..position]));
+                    }
+                    open = Some((marker, count, line_end, info));
+                }
+            }
+            Some((marker, count, content_start, info)) => {
+                if is_closing_fence(line, *marker, *count) {
+                    segments.push(Segment::Code(make_code_block(
+                        info,
+                        &markdown[*content_start..position],
+                    )));
+                    markdown_start = line_end;
+                    open = None;
+                }
+            }
+        }
+        position = line_end;
+    }
+
+    if let Some((_, _, content_start, info)) = open {
+        // An unclosed fence is normal while streaming: keep rendering it as a
+        // live card rather than falling back to raw markdown.
+        segments.push(Segment::Code(make_code_block(
+            &info,
+            &markdown[content_start..],
+        )));
+        markdown_start = markdown.len();
+    }
+    if markdown_start < markdown.len() {
+        segments.push(Segment::Markdown(&markdown[markdown_start..]));
+    }
+    segments
+}
+
+fn make_code_block(info: &str, content: &str) -> CodeBlock {
+    let (language, filename) = parse_code_info(info);
+    let code = content.strip_suffix('\n').unwrap_or(content).to_string();
+    let lines = if code.is_empty() {
+        Vec::new()
+    } else {
+        code.split('\n').map(str::to_string).collect()
+    };
+    CodeBlock {
+        language,
+        filename,
+        code,
+        lines,
+    }
+}
+
+fn card_border() -> Style {
+    Style::default().fg(theme::BORDER).bg(theme::ELEVATED)
+}
+
+fn code_surface() -> Style {
+    Style::default().fg(theme::TEXT).bg(theme::ELEVATED)
+}
+
+fn truncate_to_width(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + ch_width > width {
+            break;
+        }
+        out.push(ch);
+        used += ch_width;
+    }
+    out
+}
+
+fn code_label(block: &CodeBlock) -> String {
+    let language = if block.language.is_empty() {
+        "code"
+    } else {
+        block.language.as_str()
+    };
+    let count = block.lines.len();
+    let noun = if count == 1 { "line" } else { "lines" };
+    match &block.filename {
+        Some(filename) => format!("{language} · {filename} · {count} {noun}"),
+        None => format!("{language} · {count} {noun}"),
+    }
+}
+
+fn code_header(block: &CodeBlock, width: usize) -> MarkdownRow {
+    let prefix = "  ╭─ ";
+    let suffix = " [copy] ─╮";
+    let prefix_width = prefix.width();
+    let suffix_width = suffix.width();
+    let available = width.saturating_sub(prefix_width + suffix_width);
+    let label = truncate_to_width(&code_label(block), available);
+    let label_width = label.width();
+    let fill = available.saturating_sub(label_width);
+    let copy_start = prefix_width + label_width + fill + 1;
+
+    let fill = if fill > 0 {
+        format!(" {}", "─".repeat(fill - 1))
+    } else {
+        String::new()
+    };
+
+    MarkdownRow {
+        spans: vec![
+            Span::styled(prefix.to_string(), card_border()),
+            Span::styled(label, theme::accent_bold()),
+            Span::styled(fill, card_border()),
+            Span::styled(" [copy] ".to_string(), theme::accent()),
+            Span::styled("─╮".to_string(), card_border()),
+        ],
+        copy: Some(CopyRegion {
+            start: copy_start,
+            width: 6,
+            text: block.code.clone(),
+        }),
+        wrappable: false,
+    }
+}
+
+fn diff_line_style(line: &str) -> Style {
+    let color = if line.starts_with("+++") || line.starts_with("---") {
+        theme::MUTED
+    } else if line.starts_with("diff ")
+        || line.starts_with("index ")
+        || line.starts_with("new file ")
+        || line.starts_with("deleted file ")
+        || line.starts_with("similarity ")
+    {
+        theme::MUTED
+    } else if line.starts_with("@@") {
+        theme::ACCENT_DIM
+    } else if line.starts_with('+') {
+        theme::HEALTHY
+    } else if line.starts_with('-') {
+        theme::ERROR
+    } else {
+        theme::TEXT
+    };
+    Style::default().fg(color).bg(theme::ELEVATED)
+}
+
+fn code_line_row(line: &str, is_diff: bool) -> MarkdownRow {
+    let mut spans = vec![Span::styled("  │ ".to_string(), card_border())];
+    if is_diff {
+        let style = diff_line_style(line);
+        if let Some((gutter, rest)) = line.split_at_checked(1) {
+            spans.push(Span::styled(
+                gutter.to_string(),
+                style.add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(rest.to_string(), style));
+        } else {
+            spans.push(Span::styled(line.to_string(), style));
+        }
+    } else {
+        spans.push(Span::styled(line.to_string(), code_surface()));
+    }
+    MarkdownRow {
+        spans,
+        copy: None,
+        wrappable: false,
+    }
+}
+
+fn code_card_rows(block: &CodeBlock, width: usize) -> Vec<MarkdownRow> {
+    let is_diff = matches!(block.language.as_str(), "diff" | "patch");
+    let mut rows = vec![code_header(block, width)];
+    for line in &block.lines {
+        rows.push(code_line_row(line, is_diff));
+    }
+    rows.push(MarkdownRow {
+        spans: vec![Span::styled(
+            format!("  ╰{}╯", "─".repeat(width.saturating_sub(4))),
+            card_border(),
+        )],
+        copy: None,
+        wrappable: false,
+    });
+    rows
+}
+
+/// Renders markdown with fenced code blocks as cards.
+///
+/// Markdown segments keep the normal [`render_with_width`] pipeline (headings,
+/// links, tables); fenced blocks become card rows with a header and a
+/// `[copy]` region carrying the exact source. Rows that are not card rows stay
+/// wrappable by the transcript.
+pub fn render_code_aware(markdown: &str, base: Style, width: u16) -> Vec<MarkdownRow> {
+    let width = width.max(1) as usize;
+    let mut rows: Vec<MarkdownRow> = Vec::new();
+    let mut after_card = false;
+
+    for segment in split_segments(markdown) {
+        match segment {
+            Segment::Markdown(text) => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                for line in render_with_width(text, base, width as u16) {
+                    // `tui-markdown` may emit its own surrounding blank line;
+                    // keep exactly one between a card and the next block.
+                    let blank = line.spans.iter().all(|span| span.content.is_empty());
+                    if blank
+                        && (after_card
+                            || rows
+                                .last()
+                                .is_some_and(|row| row.spans.iter().all(|s| s.content.is_empty())))
+                    {
+                        continue;
+                    }
+                    rows.push(MarkdownRow {
+                        spans: line.spans,
+                        copy: None,
+                        wrappable: true,
+                    });
+                }
+                after_card = false;
+            }
+            Segment::Code(block) => {
+                if !rows.is_empty()
+                    && !rows
+                        .last()
+                        .is_some_and(|row| row.spans.iter().all(|span| span.content.is_empty()))
+                {
+                    rows.push(MarkdownRow {
+                        spans: vec![Span::styled(String::new(), base)],
+                        copy: None,
+                        wrappable: true,
+                    });
+                }
+                rows.extend(code_card_rows(&block, width));
+                rows.push(MarkdownRow {
+                    spans: vec![Span::styled(String::new(), base)],
+                    copy: None,
+                    wrappable: true,
+                });
+                after_card = true;
+            }
+        }
+    }
+    rows
 }
 
 /// The brand markdown surface: body text on the panel background.
@@ -255,6 +631,130 @@ mod tests {
     fn emoji_survive_rendering() {
         let lines = render("🚀 shipped ✅", panel_style());
         assert!(plain_text(&lines).contains("🚀"));
+    }
+
+    fn rendered_text(rows: &[MarkdownRow]) -> String {
+        rows.iter()
+            .map(|row| {
+                row.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn fenced_code_renders_as_a_card_with_language_filename_and_line_count() {
+        let markdown = "```rust title=src/main.rs\nfn main() {\n    println!(\"hi\");\n}\n```\n";
+        let rows = render_code_aware(markdown, panel_style(), 80);
+        let text = rendered_text(&rows);
+
+        assert!(text.contains("rust"), "card language missing: {text}");
+        assert!(
+            text.contains("src/main.rs"),
+            "card filename missing: {text}"
+        );
+        assert!(text.contains("3 lines"), "card line count missing: {text}");
+        assert!(text.contains("[copy]"), "copy affordance missing: {text}");
+        assert!(!text.contains('\u{1b}'), "escape sequence leaked: {text:?}");
+    }
+
+    #[test]
+    fn code_card_copy_is_exact_code_without_fence_or_chrome() {
+        let code = "fn main() {\n    println!(\"hi\");\n}";
+        let markdown = format!("```rust filename=src/main.rs\n{code}\n```\n");
+        let rows = render_code_aware(&markdown, panel_style(), 80);
+
+        let copy = rows
+            .iter()
+            .find_map(|row| row.copy.as_ref())
+            .expect("code card copy region");
+        assert_eq!(copy.text, code);
+        assert!(!copy.text.contains("```"), "fence leaked into copy");
+        assert!(!copy.text.contains("[copy]"), "chrome leaked into copy");
+        assert!(!copy.text.contains('\u{1b}'), "escape sequence in copy");
+    }
+
+    #[test]
+    fn diff_lines_get_added_removed_and_hunk_colors_with_gutters() {
+        let patch =
+            "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,2 @@\n-old();\n+new();\n context();";
+        let markdown = format!("```diff\n{patch}\n```\n");
+        let rows = render_code_aware(&markdown, panel_style(), 80);
+
+        let added = rows
+            .iter()
+            .find(|row| rendered_text(std::slice::from_ref(row)).contains("+new();"))
+            .expect("added line");
+        let removed = rows
+            .iter()
+            .find(|row| rendered_text(std::slice::from_ref(row)).contains("-old();"))
+            .expect("removed line");
+        let added_color = added
+            .spans
+            .iter()
+            .find(|span| span.content.contains("new();"))
+            .and_then(|span| span.style.fg);
+        let removed_color = removed
+            .spans
+            .iter()
+            .find(|span| span.content.contains("old();"))
+            .and_then(|span| span.style.fg);
+        assert_eq!(added_color, Some(theme::HEALTHY));
+        assert_eq!(removed_color, Some(theme::ERROR));
+
+        let copy = rows
+            .iter()
+            .find_map(|row| row.copy.as_ref())
+            .expect("diff copy region");
+        assert_eq!(copy.text, patch, "copy must be the original patch");
+    }
+
+    #[test]
+    fn links_inside_code_blocks_are_plain_text_not_rich_links() {
+        let markdown = "```text\nhttps://example.com/?a=1&b=2\n```\n";
+        let rows = render_code_aware(markdown, panel_style(), 80);
+        for span in rows.iter().flat_map(|row| row.spans.iter()) {
+            assert!(
+                !span.style.add_modifier.contains(Modifier::UNDERLINED),
+                "code must not become a clickable link: {span:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_rows_are_separated_by_one_subtle_divider() {
+        let table = "| Name | State |\n| :--- | ---: |\n| alpha | ready |\n| beta | waiting |\n";
+        let lines = render_with_width(table, panel_style(), 60);
+        let text = plain_text(&lines);
+
+        assert!(text.contains("alpha"), "{text}");
+        assert!(
+            text.contains('├') && text.contains('┼'),
+            "expected a single row divider: {text}"
+        );
+        // One divider under the header and exactly one between the two body
+        // rows: a single quiet line, never a doubled rule.
+        assert_eq!(
+            text.matches('├').count(),
+            2,
+            "header plus one body-row divider: {text}"
+        );
+    }
+
+    #[test]
+    fn unclosed_streaming_fence_still_renders_as_a_card() {
+        let rows = render_code_aware("```rust\nfn main() {", panel_style(), 80);
+        let text = rendered_text(&rows);
+        assert!(text.contains("rust"), "{text}");
+        assert!(text.contains("fn main() {"), "{text}");
+        let copy = rows
+            .iter()
+            .find_map(|row| row.copy.as_ref())
+            .expect("streaming code copy region");
+        assert_eq!(copy.text, "fn main() {");
     }
 
     #[test]

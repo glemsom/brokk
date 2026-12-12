@@ -20,6 +20,7 @@ pub mod autocomplete;
 pub mod composer;
 pub mod controller;
 pub mod effects;
+pub mod graphics;
 pub mod markdown;
 pub mod palette;
 pub mod selection;
@@ -429,6 +430,11 @@ pub struct App {
     pub settings: Option<SettingsPane>,
     /// Frame counter for the busy spinner.
     pub spinner: usize,
+    /// Probed terminal capabilities; pixel chrome stays off until this says
+    /// graphics are usable.
+    capabilities: effects::Capabilities,
+    /// Pixel chrome state (debounce + graphics layer).
+    chrome: graphics::ChromeController,
     /// First reported usage instant, for the measured tok/s window.
     usage_started: Option<Instant>,
     /// Terminal chrome state machine (title, progress, notifications).
@@ -510,10 +516,57 @@ impl App {
             status: None,
             settings: None,
             spinner: 0,
+            capabilities: effects::Capabilities::text_only(),
+            chrome: graphics::ChromeController::default(),
             usage_started: None,
             chrome: TerminalChrome::new(notifications),
             chrome_interrupted: false,
             quit: false,
+        }
+    }
+
+    /// Stores the probed capability profile for pixel chrome.
+    pub fn set_capabilities(&mut self, capabilities: effects::Capabilities) {
+        self.capabilities = capabilities;
+    }
+
+    /// The pixel-chrome controller (diagnostics/tests).
+    pub fn chrome(&self) -> &graphics::ChromeController {
+        &self.chrome
+    }
+
+    /// Whether pixel chrome may be drawn for the current UI state.
+    ///
+    /// The ticket-32 card is intentionally main-tab only and disappears while
+    /// any modal overlay owns the frame.
+    fn chrome_visible(&self) -> bool {
+        self.active_tab == 0 && self.settings.is_none() && !self.palette.open && !self.picker.open
+    }
+
+    /// Re-plans pixel chrome after the layout is known. Pure state update; the
+    /// event loop drains the resulting effects after `terminal.draw`.
+    fn update_chrome(&mut self) {
+        let spec = if self.chrome_visible() {
+            Some(graphics::plan_chrome(
+                &self.layout,
+                graphics::ChromePalette::brand(),
+                graphics::Focus::Trust,
+            ))
+        } else {
+            None
+        };
+        let cell = self
+            .capabilities
+            .cell_size
+            .unwrap_or(graphics::DEFAULT_CELL_SIZE);
+        self.chrome.set_cell_size(cell);
+        self.chrome.update(spec, &self.capabilities);
+    }
+
+    /// Emits queued graphics effects through the effects seam.
+    pub fn flush_graphics(&mut self, effects: &mut effects::Effects) {
+        for effect in self.chrome.take_effects() {
+            effects.emit(effect);
         }
     }
 
@@ -1595,7 +1648,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
     // Probe once after entering the alternate screen. Results are advisory:
     // slow/malformed/missing replies leave the terminal text-only.
     let capabilities = effects::probe();
-    guard.set_capabilities(capabilities);
+    guard.set_capabilities(capabilities.clone());
 
     // Query graphics only after entering the alternate screen; a failure or a
     // halfblock-only terminal simply yields the styled text placeholder.
@@ -1604,6 +1657,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         .and_then(|picker| Face::load(&picker));
 
     let mut app = App::new(deps, face);
+    app.set_capabilities(capabilities);
     let mut subagent_events = app.deps.subagent_events.take();
     let mut skill_invocations = app.deps.skill_invocations.take();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
@@ -1661,6 +1715,9 @@ async fn event_loop(
         let draw_result = terminal.draw(|frame| {
             render(frame, app);
         });
+        if draw_result.is_ok() {
+            app.flush_graphics(effects);
+        }
         effects.end_frame();
         draw_result?;
         if app.quit {
@@ -1860,6 +1917,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         }
     }
     app.layout = areas;
+    app.update_chrome();
 }
 
 fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
@@ -2463,6 +2521,117 @@ mod tests {
             })
             .unwrap();
         buffer_text(terminal.backend().buffer())
+    }
+
+    fn graphical_app() -> App {
+        let mut app = sample_app();
+        app.set_capabilities(effects::Capabilities {
+            kitty_graphics: true,
+            cell_size: Some(effects::CellSize {
+                width: 8,
+                height: 16,
+            }),
+            ..effects::Capabilities::default()
+        });
+        app
+    }
+
+    fn flush_graphics(app: &mut App) -> Vec<effects::Effect> {
+        let caps = app.capabilities.clone();
+        let mut emitter =
+            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, false);
+        app.flush_graphics(&mut emitter);
+        emitter.recording_effects().unwrap().to_vec()
+    }
+
+    #[test]
+    fn pixel_chrome_appears_on_kitty_after_the_debounce_and_clears_on_overlay() {
+        let mut app = graphical_app();
+        // The first frame changes the target and waits for the size to settle.
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        assert!(flush_graphics(&mut app).is_empty());
+
+        // The second stable frame generates the card behind the trust rail.
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 1);
+        let effects = flush_graphics(&mut app);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("a=t,f=100")
+            )),
+            "PNG is transmitted: {effects:?}"
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence)
+                    if sequence.contains("a=p") && sequence.contains("z=-1")
+            )),
+            "placement is behind text: {effects:?}"
+        );
+        let placement = app.chrome().layer().ordered_placements()[0];
+        assert_eq!(
+            placement.mode,
+            graphics::PlacementMode::Absolute {
+                x: app.layout.trust.x,
+                y: app.layout.trust.y,
+                w: app.layout.trust.width,
+                h: app.layout.trust.height,
+            }
+        );
+
+        // Opening an overlay removes the card immediately, with no stale
+        // placement left behind.
+        app.palette.open = true;
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        let effects = flush_graphics(&mut app);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("a=d")
+            )),
+            "the card is deleted: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn switching_tabs_removes_the_pixel_card() {
+        let mut app = graphical_app();
+        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 1);
+
+        app.tabs.push(AgentTab::new("sub", "subagent"));
+        app.active_tab = 1;
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        let effects = flush_graphics(&mut app);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("a=d")
+            )),
+            "the card is deleted on tab switch: {effects:?}"
+        );
+
+        // Returning to the main tab re-arms the debounce and brings it back.
+        app.active_tab = 0;
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 1);
+    }
+
+    #[test]
+    fn text_only_terminals_never_plan_pixel_chrome() {
+        let mut app = sample_app();
+        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        assert!(flush_graphics(&mut app).is_empty());
     }
 
     #[test]
@@ -3713,6 +3882,94 @@ mod tests {
         let mut app = conversation_app();
         let text = draw(&mut app, 120, 40);
         insta::assert_snapshot!("surface_conversation_120x40", text);
+    }
+
+    fn component_app(body: &str) -> App {
+        let mut app = sample_app();
+        app.tabs[0].blocks.clear();
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Assistant,
+            body: body.to_string(),
+        });
+        app
+    }
+
+    fn code_card_body() -> &'static str {
+        "Here is the entry point:\n\n```rust title=src/main.rs\nfn main() {\n    let greeting = \"hello\";\n    println!(\"{greeting}\");\n}\n```\n"
+    }
+
+    fn diff_card_body() -> &'static str {
+        "Change summary:\n\n```diff\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    old_call();\n+    new_call();\n }\n```\n"
+    }
+
+    fn table_body() -> &'static str {
+        "| Component | State | Notes |\n| :--- | :---: | ---: |\n| code cards | ready | long cells wrap inside the available width |\n| diffs | ready | added and removed rows keep a quiet gutter |\n| tables | ready | alignment and row separation stay readable |\n"
+    }
+
+    #[test]
+    fn code_card_snapshots_at_narrow_and_wide_widths() {
+        let mut narrow = component_app(code_card_body());
+        insta::assert_snapshot!("code_card_60x24", draw(&mut narrow, 60, 24));
+        let mut wide = component_app(code_card_body());
+        insta::assert_snapshot!("code_card_120x30", draw(&mut wide, 120, 30));
+    }
+
+    #[test]
+    fn diff_card_snapshots_at_narrow_and_wide_widths() {
+        let mut narrow = component_app(diff_card_body());
+        insta::assert_snapshot!("diff_card_60x24", draw(&mut narrow, 60, 24));
+        let mut wide = component_app(diff_card_body());
+        insta::assert_snapshot!("diff_card_120x30", draw(&mut wide, 120, 30));
+    }
+
+    #[test]
+    fn table_snapshots_at_narrow_and_wide_widths() {
+        let mut narrow = component_app(table_body());
+        insta::assert_snapshot!("table_60x24", draw(&mut narrow, 60, 24));
+        let mut wide = component_app(table_body());
+        insta::assert_snapshot!("table_120x30", draw(&mut wide, 120, 30));
+    }
+
+    #[test]
+    fn code_card_copy_hitbox_copies_exact_code_through_the_registry() {
+        let code = "fn main() {\n    let greeting = \"hello\";\n    println!(\"{greeting}\");\n}";
+        let mut app = component_app(&format!("```rust title=src/main.rs\n{code}\n```\n"));
+        let _ = draw(&mut app, 100, 30);
+
+        let hit = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| matches!(hitbox.action, HitboxAction::Copy(_)))
+            .cloned()
+            .expect("code card copy hitbox");
+        assert_eq!(hit.action, HitboxAction::Copy(code.to_string()));
+        assert_eq!(
+            app.interaction
+                .hit(hit.rect.x, hit.rect.y)
+                .map(|hit| &hit.action),
+            Some(&HitboxAction::Copy(code.to_string()))
+        );
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(action, AppAction::Copy(code.to_string()));
+
+        let rendered = app.rendered_rows.join("\n");
+        assert!(!rendered.contains('\u{1b}'), "escape sequence in rows");
+        assert!(
+            !rendered.contains("```"),
+            "fence leaked into visible transcript"
+        );
     }
 
     #[test]
