@@ -621,8 +621,6 @@ pub struct App {
     pub toast_hitboxes: Vec<(Rect, mission::ToastId)>,
     /// Last frame's full viewport (used to dim behind overlays).
     pub viewport: Rect,
-    /// Which pane currently owns visual focus (drives the chrome glow).
-    focus: graphics::Focus,
     /// Frame counter for the busy spinner.
     pub spinner: usize,
     /// Probed terminal capabilities; pixel chrome stays off until this says
@@ -733,7 +731,6 @@ impl App {
             mission_card_rects: Vec::new(),
             toast_hitboxes: Vec::new(),
             viewport: Rect::default(),
-            focus: graphics::Focus::Composer,
             spinner: 0,
             capabilities: effects::Capabilities::text_only(),
             chrome: graphics::ChromeController::default(),
@@ -779,11 +776,6 @@ impl App {
     /// The pixel-chrome controller (diagnostics/tests).
     pub fn chrome(&self) -> &graphics::ChromeController {
         &self.chrome
-    }
-
-    /// The pane whose focus glow is currently visible.
-    pub fn focus(&self) -> graphics::Focus {
-        self.focus
     }
 
     /// Whether any modal or anchored overlay owns the frame right now.
@@ -837,11 +829,7 @@ impl App {
                 palette,
             ))
         } else {
-            Some(graphics::plan_shell_chrome(
-                &self.layout,
-                palette,
-                self.focus,
-            ))
+            Some(graphics::plan_shell_chrome(&self.layout, palette))
         };
         let cell = self
             .capabilities
@@ -1285,12 +1273,7 @@ impl App {
             return self.apply_app_action(PaletteAction::MissionControl);
         }
 
-        // Ordinary keys are composed in the composer, so it owns the focus
-        // glow whenever no overlay is up.
-        self.focus = graphics::Focus::Composer;
-
-        // Ctrl+K opens from any non-modal state; settings and the `/` picker
-        // already returned above, so they keep input ownership.
+        // Ordinary keys are composed in the composer.
         if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.autocomplete.close();
             self.clear_inline_images();
@@ -1860,7 +1843,6 @@ impl App {
         if self.palette.open {
             return;
         }
-        self.focus = graphics::Focus::Composer;
         // Terminals that advertise drag-and-drop deliver a path or `file://` URL
         // as a bracketed paste. Route it through the same validation/storage
         // path as a clipboard image instead of inserting the raw path as text.
@@ -1935,15 +1917,6 @@ impl App {
 
         let layout = self.layout;
         let point = (mouse.column, mouse.row).into();
-        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-            self.focus = if layout.trust.contains(point) {
-                graphics::Focus::Trust
-            } else if layout.main.contains(point) {
-                graphics::Focus::Main
-            } else {
-                graphics::Focus::Composer
-            };
-        }
         match mouse.kind {
             MouseEventKind::Moved => {
                 // Hover is visual only. It updates highlight/tooltip state and
@@ -3168,7 +3141,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     }
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused())
+        .border_style(theme::border())
         .style(theme::panel());
     if area.height >= 20 {
         block = block.title_bottom(Line::from(Span::styled(
@@ -3413,7 +3386,7 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
 
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused())
+        .border_style(theme::border())
         .style(theme::elevated());
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -3460,7 +3433,7 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
             Span::styled(" files   ", theme::muted()),
             Span::styled("/", theme::accent()),
             Span::styled(" skills   ", theme::muted()),
-            Span::styled("·", theme::border_focused()),
+            Span::styled("·", theme::border()),
             Span::styled("  busy → queued", theme::muted()),
         ])
     } else if footer.width >= 96 {
@@ -3592,7 +3565,7 @@ fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
         .block(
             Block::bordered()
                 .border_type(BorderType::Rounded)
-                .border_style(theme::border_focused())
+                .border_style(theme::border())
                 .style(theme::elevated())
                 .title(Line::from(vec![
                     Span::styled(" / skills ", theme::accent_bold()),
@@ -4288,9 +4261,9 @@ mod tests {
         assert!(!flush_graphics(&mut app).is_empty());
 
         // The second stable frame generates the full shell: backdrop + four
-        // cards + the composer focus glow + the face.
+        // cards + the face.
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
         let effects = flush_graphics(&mut app);
         assert!(
             effects.iter().any(|effect| matches!(
@@ -4322,13 +4295,6 @@ mod tests {
                 h: app.layout.trust.height,
             }
         );
-        assert!(
-            app.chrome()
-                .layer()
-                .placements()
-                .any(|placement| placement.key.0 == graphics::CHROME_GLOW_COMPOSER_KEY),
-            "the focused composer carries a glow"
-        );
 
         // Opening an overlay removes the shell immediately, then replaces it
         // with a dimmed backdrop plus an elevated card.
@@ -4358,7 +4324,7 @@ mod tests {
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 1);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
     }
 
     #[test]
@@ -4366,7 +4332,7 @@ mod tests {
         let mut app = graphical_app();
         draw(&mut app, 120, 40);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
         let before: Vec<_> = app
             .chrome()
             .layer()
@@ -4378,7 +4344,7 @@ mod tests {
         app.tabs.push(AgentTab::new("sub", "subagent"));
         app.active_tab = 1;
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
         let after: Vec<_> = app
             .chrome()
             .layer()
@@ -4393,66 +4359,46 @@ mod tests {
     }
 
     #[test]
-    fn focus_changes_move_the_glow_and_release_the_old_asset() {
+    fn pane_clicks_do_not_change_chrome_or_release_images() {
         let mut app = graphical_app();
         draw(&mut app, 120, 40);
         draw(&mut app, 120, 40);
-        let old_glow = app
+        let before: Vec<_> = app
             .chrome()
             .layer()
             .placements()
-            .find(|placement| placement.key.0 == graphics::CHROME_GLOW_COMPOSER_KEY)
-            .map(|placement| placement.id)
-            .expect("composer glow");
-        let unchanged: Vec<_> = app
-            .chrome()
-            .layer()
-            .placements()
-            .filter(|placement| !placement.key.0.starts_with("chrome:glow:"))
             .map(|placement| (placement.key.clone(), placement.id))
             .collect();
         flush_graphics(&mut app);
 
-        let trust = app.layout.trust;
-        app.handle_mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: trust.x + 1,
-            row: trust.y + 1,
-            modifiers: KeyModifiers::NONE,
-        });
-
-        draw(&mut app, 120, 40);
-        draw(&mut app, 120, 40);
-        let placements: Vec<&graphics::Placement> = app.chrome().layer().placements().collect();
-        assert!(placements
-            .iter()
-            .any(|placement| placement.key.0 == graphics::CHROME_GLOW_TRUST_KEY));
-        assert!(
-            !placements
-                .iter()
-                .any(|placement| placement.key.0 == graphics::CHROME_GLOW_COMPOSER_KEY),
-            "no stale composer glow: {placements:?}"
-        );
-        let after_cards: Vec<_> = app
-            .chrome()
-            .layer()
-            .placements()
-            .filter(|placement| !placement.key.0.starts_with("chrome:glow:"))
-            .map(|placement| (placement.key.clone(), placement.id))
-            .collect();
-        assert_eq!(
-            unchanged, after_cards,
-            "focus changes reuse every unchanged card image"
-        );
-        let effects = flush_graphics(&mut app);
-        assert!(
-            effects.iter().any(|effect| matches!(
-                effect,
-                effects::Effect::Graphics(g)
-                    if graphics_text(&effects::Effect::Graphics(g.clone())).contains(&format!("a=d,d=i,i={}", old_glow.0))
-            )),
-            "the old glow image is released: {effects:?}"
-        );
+        for (column, row) in [
+            (app.layout.trust.x + 1, app.layout.trust.y + 1),
+            (app.layout.main.x + 1, app.layout.main.y + 1),
+            (
+                app.layout.composer_input.x + 1,
+                app.layout.composer_input.y + 1,
+            ),
+        ] {
+            app.handle_mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+            draw(&mut app, 120, 40);
+            draw(&mut app, 120, 40);
+            let after: Vec<_> = app
+                .chrome()
+                .layer()
+                .placements()
+                .map(|placement| (placement.key.clone(), placement.id))
+                .collect();
+            assert_eq!(before, after, "clicking a pane keeps the same chrome");
+            assert!(
+                flush_graphics(&mut app).is_empty(),
+                "clicking a pane retransmits nothing"
+            );
+        }
     }
 
     fn assert_overlay_chrome(app: &App, name: &str, expected: Rect) {

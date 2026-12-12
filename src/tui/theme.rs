@@ -14,10 +14,13 @@ pub const BG: Color = Color::Rgb(0x0a, 0x0d, 0x14);
 pub const PANEL: Color = Color::Rgb(0x0f, 0x13, 0x1b);
 /// Elevated surface: top rail, composer, selected chips.
 pub const ELEVATED: Color = Color::Rgb(0x15, 0x1a, 0x24);
-/// Default border color.
-pub const BORDER: Color = Color::Rgb(0x23, 0x2b, 0x39);
-/// Brighter border for focused surfaces.
-pub const BORDER_STRONG: Color = Color::Rgb(0x36, 0x42, 0x55);
+/// Default border color: a cool steel blue that reads as intentional chrome
+/// rather than a hairline.
+pub const BORDER: Color = Color::Rgb(0x3d, 0x4d, 0x66);
+/// Bright top edge of the pixel border gradient.
+pub const BORDER_TOP: Color = Color::Rgb(0x5a, 0x74, 0x98);
+/// Deep bottom edge of the pixel border gradient.
+pub const BORDER_BOTTOM: Color = Color::Rgb(0x2a, 0x35, 0x47);
 /// Primary body text.
 pub const TEXT: Color = Color::Rgb(0xc8, 0xd0, 0xdc);
 /// Secondary text and hints.
@@ -168,14 +171,9 @@ pub fn elevated() -> Style {
     Style::default().bg(ELEVATED)
 }
 
-/// Border style for panels.
+/// Border style for every panel and popup.
 pub fn border() -> Style {
     Style::default().fg(BORDER)
-}
-
-/// Border style for a focused/active panel.
-pub fn border_focused() -> Style {
-    Style::default().fg(BORDER_STRONG)
 }
 
 #[cfg(test)]
@@ -210,7 +208,20 @@ mod tests {
     #[test]
     fn accent_palette_is_distinct() {
         let colors = [
-            BG, PANEL, ELEVATED, BORDER, TEXT, MUTED, FAINT, ACCENT, CONTEXT, HEALTHY, WARN, ERROR,
+            BG,
+            PANEL,
+            ELEVATED,
+            BORDER,
+            BORDER_TOP,
+            BORDER_BOTTOM,
+            TEXT,
+            MUTED,
+            FAINT,
+            ACCENT,
+            CONTEXT,
+            HEALTHY,
+            WARN,
+            ERROR,
         ];
         for (i, left) in colors.iter().enumerate() {
             for right in colors.iter().skip(i + 1) {

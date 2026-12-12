@@ -356,7 +356,7 @@ impl Autocomplete {
         ]);
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(theme::border_focused())
+            .border_style(theme::border())
             .style(theme::elevated())
             .title(title);
         let inner = block.inner(area);

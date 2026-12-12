@@ -188,7 +188,7 @@ pub fn render(
     frame.render_widget(Clear, overlay);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused())
+        .border_style(theme::border())
         .style(theme::elevated())
         .title(Line::from(vec![
             Span::styled(" ⚑ mission control ", theme::accent_bold()),
@@ -465,11 +465,6 @@ pub fn render_toasts(
         }
         let rect = Rect::new(x, y, width, 3);
         frame.render_widget(Clear, rect);
-        let border = if toast.hovered {
-            theme::border_focused()
-        } else {
-            theme::border()
-        };
         let title_style = if toast.hovered {
             theme::accent_bold()
         } else {
@@ -477,7 +472,7 @@ pub fn render_toasts(
         };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(border)
+            .border_style(theme::border())
             .style(theme::elevated())
             .title(Line::from(Span::styled(
                 format!(" {} ", toast.title),

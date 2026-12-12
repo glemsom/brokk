@@ -9,7 +9,7 @@
 //!
 //! Ticket 33 extends the spike to the whole shell: an ambient backdrop behind
 //! the work area, elevated cards for the top rail, main window, trust rail and
-//! composer, a focus glow, and dimmed/elevated overlay chrome. The data model
+//! composer, and dimmed/elevated overlay chrome. The data model
 //! remains a general list of surfaces so tickets 42+ can add more without
 //! changing the API.
 //!
@@ -66,12 +66,6 @@ pub const CHROME_COMPOSER_KEY: &str = "chrome:composer";
 pub const CHROME_OVERLAY_DIM_KEY: &str = "chrome:overlay-dim";
 /// The elevated card behind the active modal overlay.
 pub const CHROME_OVERLAY_CARD_KEY: &str = "chrome:overlay-card";
-/// Focus glow keys, one per possible pane.
-pub const CHROME_GLOW_MAIN_KEY: &str = "chrome:glow:main";
-/// Focus glow around the trust rail.
-pub const CHROME_GLOW_TRUST_KEY: &str = "chrome:glow:trust";
-/// Focus glow around the composer.
-pub const CHROME_GLOW_COMPOSER_KEY: &str = "chrome:glow:composer";
 /// The trust-rail face image, placed on the shared graphics layer.
 pub const CHROME_FACE_KEY: &str = "chrome:face";
 
@@ -511,19 +505,6 @@ pub struct Shadow {
     pub color: Rgba,
 }
 
-/// Which pane owns focus, so a later ticket can add a focus glow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Focus {
-    /// No explicit focus.
-    None,
-    /// The trust rail.
-    Trust,
-    /// The main transcript.
-    Main,
-    /// The composer.
-    Composer,
-}
-
 /// The brand palette used by the chrome plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChromePalette {
@@ -531,12 +512,14 @@ pub struct ChromePalette {
     pub fill: Rgba,
     /// Elevated card fill (top rail, composer, overlay cards).
     pub elevated: Rgba,
-    /// Card border.
+    /// Top edge of the card border gradient.
     pub border: Rgba,
+    /// Bottom edge of the card border gradient.
+    pub border_bottom: Rgba,
     /// Shadow color.
     pub shadow: Rgba,
-    /// Focus glow.
-    pub glow: Rgba,
+    /// Overlay accent.
+    pub accent: Rgba,
     /// Top color of the ambient backdrop gradient.
     pub backdrop_top: Rgba,
     /// Bottom color of the ambient backdrop gradient.
@@ -551,10 +534,11 @@ impl ChromePalette {
         Self {
             fill: Rgba::from_color(theme::PANEL).unwrap_or(Rgba::new(15, 19, 27, 255)),
             elevated: Rgba::from_color(theme::ELEVATED).unwrap_or(Rgba::new(21, 26, 36, 255)),
-            border: Rgba::from_color(theme::BORDER_STRONG)
-                .unwrap_or(Rgba::new(0x36, 0x42, 0x55, 255)),
+            border: Rgba::from_color(theme::BORDER_TOP).unwrap_or(Rgba::new(0x5a, 0x74, 0x98, 255)),
+            border_bottom: Rgba::from_color(theme::BORDER_BOTTOM)
+                .unwrap_or(Rgba::new(0x2a, 0x35, 0x47, 255)),
             shadow: Rgba::new(0, 0, 0, 150),
-            glow: Rgba::from_color(theme::ACCENT).unwrap_or(Rgba::new(46, 230, 246, 255)),
+            accent: Rgba::from_color(theme::ACCENT).unwrap_or(Rgba::new(46, 230, 246, 255)),
             backdrop_top: Rgba::from_color(theme::BG).unwrap_or(Rgba::new(10, 13, 20, 255)),
             // A quiet cyan/indigo wash at the bottom keeps the brand visible
             // while staying far darker than any text surface.
@@ -583,6 +567,8 @@ pub struct ChromeSurface {
     pub gradient: Option<Rgba>,
     /// Card border.
     pub border: Rgba,
+    /// Optional bottom color for a vertical border gradient.
+    pub border_gradient: Option<Rgba>,
     /// Optional drop shadow.
     pub shadow: Option<Shadow>,
 }
@@ -606,17 +592,17 @@ pub struct ChromeSpec {
     pub surfaces: Vec<ChromeSurface>,
 }
 
-/// The full shell chrome plan: ambient backdrop, elevated cards for every
-/// surface, and one focus glow.
+/// The full shell chrome plan: ambient backdrop and elevated cards for every
+/// surface.
 ///
 /// Kept as the historical entry point; ticket 33 callers use
 /// [`plan_shell_chrome`] which carries the same behaviour.
-pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Focus) -> ChromeSpec {
-    plan_shell_chrome(layout, palette, focus)
+pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec {
+    plan_shell_chrome(layout, palette)
 }
 
 /// Plans chrome for the ordinary shell (no modal overlay).
-pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Focus) -> ChromeSpec {
+pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec {
     let mut surfaces = Vec::new();
     let area = shell_area(layout);
     if area.width > 0 && area.height > 0 {
@@ -629,6 +615,7 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Fo
             fill: palette.backdrop_top,
             gradient: Some(palette.backdrop_bottom),
             border: Rgba::new(0, 0, 0, 0),
+            border_gradient: None,
             shadow: None,
         });
     }
@@ -649,6 +636,7 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Fo
             fill: palette.elevated,
             gradient: Some(palette.fill),
             border: palette.border,
+            border_gradient: Some(palette.border_bottom),
             shadow: Some(Shadow {
                 blur: 4,
                 ..card_shadow
@@ -665,6 +653,7 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Fo
             fill: palette.fill,
             gradient: None,
             border: palette.border,
+            border_gradient: Some(palette.border_bottom),
             shadow: Some(card_shadow),
         });
     }
@@ -678,6 +667,7 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Fo
             fill: palette.fill,
             gradient: None,
             border: palette.border,
+            border_gradient: Some(palette.border_bottom),
             shadow: Some(card_shadow),
         });
     }
@@ -691,26 +681,8 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Fo
             fill: palette.elevated,
             gradient: Some(palette.fill),
             border: palette.border,
+            border_gradient: Some(palette.border_bottom),
             shadow: Some(card_shadow),
-        });
-    }
-
-    if let Some((key, rect)) = focus_glow(layout, focus) {
-        surfaces.push(ChromeSurface {
-            key: GraphicKey::new(key),
-            rect,
-            z: -4,
-            radius_px: 12,
-            inset_px: 4,
-            fill: Rgba::new(palette.glow.r, palette.glow.g, palette.glow.b, 0),
-            gradient: None,
-            border: Rgba::new(palette.glow.r, palette.glow.g, palette.glow.b, 190),
-            shadow: Some(Shadow {
-                dx: 0,
-                dy: 0,
-                blur: 10,
-                color: Rgba::new(palette.glow.r, palette.glow.g, palette.glow.b, 90),
-            }),
         });
     }
 
@@ -735,6 +707,7 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
                 palette.dim.a.saturating_add(20),
             )),
             border: Rgba::new(0, 0, 0, 0),
+            border_gradient: None,
             shadow: None,
         });
     }
@@ -748,11 +721,12 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
             fill: palette.elevated,
             gradient: Some(palette.fill),
             border: Rgba::new(
-                palette.glow.r,
-                palette.glow.g,
-                palette.glow.b,
+                palette.accent.r,
+                palette.accent.g,
+                palette.accent.b,
                 palette.border.a,
             ),
+            border_gradient: Some(palette.border_bottom),
             shadow: Some(Shadow {
                 dx: 0,
                 dy: 4,
@@ -798,16 +772,6 @@ pub fn shell_area(layout: &LayoutAreas) -> Rect {
     area.unwrap_or_default()
 }
 
-fn focus_glow(layout: &LayoutAreas, focus: Focus) -> Option<(&'static str, Rect)> {
-    let (key, rect) = match focus {
-        Focus::None => return None,
-        Focus::Main => (CHROME_GLOW_MAIN_KEY, layout.main),
-        Focus::Trust => (CHROME_GLOW_TRUST_KEY, layout.trust),
-        Focus::Composer => (CHROME_GLOW_COMPOSER_KEY, layout.composer_input),
-    };
-    (rect.width > 0 && rect.height > 0).then_some((key, rect))
-}
-
 /// Renders one surface to PNG bytes using the `image` crate.
 ///
 /// The canvas is exactly the surface rectangle in pixels. Transparent corners
@@ -842,9 +806,9 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
         for y in 0..height {
             for x in 0..width {
                 // A drop shadow only exists outside its shape. Without this,
-                // a surface with a transparent fill (the focus glow) would
-                // paint its shadow across its whole interior, tinting the
-                // pane behind it.
+                // a surface with a partially transparent fill would paint its
+                // shadow across its whole interior, tinting whatever sits
+                // behind it.
                 let body_coverage = rounded_rect_coverage(
                     x as f32,
                     y as f32,
@@ -919,6 +883,23 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
     // One-pixel-ish border: the body minus an inset copy.
     let border_width = f32::from(cell.width.max(1)) / 8.0;
     for y in 0..height {
+        let t = ((y as f32 - inset) / body_height.max(1.0)).clamp(0.0, 1.0);
+        let border = match surface.border_gradient {
+            Some(bottom) => {
+                let lerp = |top: u8, end: u8| -> u8 {
+                    (f32::from(top) + (f32::from(end) - f32::from(top)) * t)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                Rgba::new(
+                    lerp(surface.border.r, bottom.r),
+                    lerp(surface.border.g, bottom.g),
+                    lerp(surface.border.b, bottom.b),
+                    lerp(surface.border.a, bottom.a),
+                )
+            }
+            None => surface.border,
+        };
         for x in 0..width {
             let outer =
                 rounded_rect_coverage(x as f32, y as f32, body_width, body_height, radius, inset);
@@ -934,12 +915,12 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
             if coverage <= 0.0 {
                 continue;
             }
-            let alpha = (f32::from(surface.border.a) * coverage).round() as u8;
+            let alpha = (f32::from(border.a) * coverage).round() as u8;
             blend_pixel(
                 &mut image,
                 x,
                 y,
-                image::Rgba([surface.border.r, surface.border.g, surface.border.b, alpha]),
+                image::Rgba([border.r, border.g, border.b, alpha]),
             );
         }
     }
@@ -1013,15 +994,14 @@ fn blend_pixel(image: &mut image::RgbaImage, x: u32, y: u32, source: image::Rgba
 /// regenerated (debounce).
 pub const DEBOUNCE_FRAMES: u8 = 2;
 
-/// Whether two specs share the same non-glow surface geometry.
+/// Whether two specs share the same surface geometry.
 ///
-/// Focus-only changes keep the cards alive so their image ids are reused; a
-/// resize or an overlay swap changes the base geometry and clears immediately.
+/// An unchanged layout keeps the cards alive so their image ids are reused; a
+/// resize or an overlay swap changes the geometry and clears immediately.
 fn same_base_geometry(left: &ChromeSpec, right: &ChromeSpec) -> bool {
     let base = |spec: &ChromeSpec| {
         spec.surfaces
             .iter()
-            .filter(|surface| !surface.key.0.starts_with("chrome:glow:"))
             .map(|surface| (surface.key.clone(), surface.rect))
             .collect::<BTreeMap<_, _>>()
     };
@@ -1102,11 +1082,11 @@ impl ChromeController {
         };
 
         if self.pending.as_ref() != Some(&spec) {
-            // A new target. Unchanged base geometry (for example a focus-only
-            // change) keeps the current cards alive so their image ids and
-            // cache entries survive; a resize or overlay swap clears the old
-            // (now misaligned) chrome right away. Either way the new plan waits
-            // for the size to settle before spending pixels on it.
+            // A new target. Unchanged geometry keeps the current cards alive
+            // so their image ids and cache entries survive; a resize or
+            // overlay swap clears the old (now misaligned) chrome right away.
+            // Either way the new plan waits for the size to settle before
+            // spending pixels on it.
             let previous = self.pending.as_ref().or(self.applied.as_ref());
             let geometry_changed = previous
                 .map(|previous| !same_base_geometry(previous, &spec))
@@ -1240,6 +1220,7 @@ mod tests {
                 fill: Rgba::new(10, 20, 30, 255),
                 gradient: None,
                 border: Rgba::new(40, 50, 60, 255),
+                border_gradient: None,
                 shadow: Some(Shadow {
                     dx: 2,
                     dy: 3,
@@ -1603,47 +1584,6 @@ mod tests {
         assert!(!controller.take_effects().is_empty());
     }
 
-    #[test]
-    fn focus_change_replaces_the_glow_without_leaving_the_old_one() {
-        let layout = crate::tui::layout(Rect::new(0, 0, 100, 30), 2);
-        let mut controller = ChromeController::default();
-
-        let trust = plan_shell_chrome(&layout, ChromePalette::brand(), Focus::Trust);
-        controller.update(Some(trust.clone()), &graphical_caps());
-        controller.update(Some(trust), &graphical_caps());
-        assert!(controller.is_applied());
-        let old_glow = controller
-            .layer()
-            .placements()
-            .find(|placement| placement.key.0 == CHROME_GLOW_TRUST_KEY)
-            .map(|placement| placement.id)
-            .expect("trust glow is applied");
-        controller.take_effects();
-
-        let composer = plan_shell_chrome(&layout, ChromePalette::brand(), Focus::Composer);
-        controller.update(Some(composer.clone()), &graphical_caps());
-        controller.update(Some(composer), &graphical_caps());
-        let placements: Vec<&Placement> = controller.layer().placements().collect();
-        assert!(placements
-            .iter()
-            .any(|placement| placement.key.0 == CHROME_GLOW_COMPOSER_KEY));
-        assert!(
-            !placements
-                .iter()
-                .any(|placement| placement.key.0 == CHROME_GLOW_TRUST_KEY),
-            "no stale trust glow: {placements:?}"
-        );
-        let effects = controller.take_effects();
-        assert!(
-            effects.iter().any(|effect| matches!(
-                effect,
-                Effect::Graphics(g)
-                    if graphics_text(g).contains(&format!("a=d,d=i,i={}", old_glow.0))
-            )),
-            "the old glow image is released: {effects:?}"
-        );
-    }
-
     fn keys(spec: &ChromeSpec) -> Vec<&str> {
         spec.surfaces
             .iter()
@@ -1661,7 +1601,7 @@ mod tests {
     #[test]
     fn shell_plan_covers_every_surface_and_keeps_cards_behind_text() {
         let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
-        let spec = plan_shell_chrome(&layout, ChromePalette::brand(), Focus::Composer);
+        let spec = plan_shell_chrome(&layout, ChromePalette::brand());
 
         assert_eq!(
             keys(&spec),
@@ -1671,7 +1611,6 @@ mod tests {
                 CHROME_MAIN_KEY,
                 CHROME_TRUST_KEY,
                 CHROME_COMPOSER_KEY,
-                CHROME_GLOW_COMPOSER_KEY,
             ]
         );
         assert_eq!(
@@ -1685,41 +1624,22 @@ mod tests {
             surface(&spec, CHROME_COMPOSER_KEY).rect,
             layout.composer_input
         );
-        assert_eq!(
-            surface(&spec, CHROME_GLOW_COMPOSER_KEY).rect,
-            layout.composer_input
-        );
         for surface in &spec.surfaces {
             assert!(surface.z < 0, "chrome sits behind text: {surface:?}");
         }
         assert!(surface(&spec, CHROME_BACKDROP_KEY).gradient.is_some());
         assert!(surface(&spec, CHROME_TRUST_KEY).shadow.is_some());
-    }
-
-    #[test]
-    fn focus_glow_moves_to_the_active_pane() {
-        let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
-        let trust = plan_shell_chrome(&layout, ChromePalette::brand(), Focus::Trust);
-        let main = plan_shell_chrome(&layout, ChromePalette::brand(), Focus::Main);
-        let composer = plan_shell_chrome(&layout, ChromePalette::brand(), Focus::Composer);
-        let none = plan_shell_chrome(&layout, ChromePalette::brand(), Focus::None);
-
-        assert!(keys(&trust).contains(&CHROME_GLOW_TRUST_KEY));
-        assert!(!keys(&trust).contains(&CHROME_GLOW_COMPOSER_KEY));
-        assert!(keys(&main).contains(&CHROME_GLOW_MAIN_KEY));
-        assert!(keys(&composer).contains(&CHROME_GLOW_COMPOSER_KEY));
-        assert!(!keys(&none)
-            .iter()
-            .any(|key| key.starts_with("chrome:glow:")));
-        assert_eq!(surface(&trust, CHROME_GLOW_TRUST_KEY).rect, layout.trust);
-        assert_eq!(surface(&main, CHROME_GLOW_MAIN_KEY).rect, layout.main);
+        assert!(
+            surface(&spec, CHROME_MAIN_KEY).border_gradient.is_some(),
+            "card borders carry the static brand gradient"
+        );
     }
 
     #[test]
     fn narrow_layouts_plan_no_trust_card_but_keep_the_shell() {
         let layout = crate::tui::layout(Rect::new(0, 0, 60, 40), 3);
         assert_eq!(layout.trust.width, 0);
-        let spec = plan_shell_chrome(&layout, ChromePalette::brand(), Focus::Composer);
+        let spec = plan_shell_chrome(&layout, ChromePalette::brand());
         assert!(!keys(&spec).contains(&CHROME_TRUST_KEY));
         assert!(keys(&spec).contains(&CHROME_BACKDROP_KEY));
         assert!(keys(&spec).contains(&CHROME_MAIN_KEY));
@@ -1765,33 +1685,29 @@ mod tests {
     }
 
     #[test]
-    fn focus_glow_does_not_tint_the_whole_pane() {
+    fn card_borders_render_a_static_vertical_gradient() {
         let layout = LayoutAreas {
             main: Rect::new(0, 0, 80, 20),
-            composer_input: Rect::new(0, 22, 80, 3),
             ..LayoutAreas::default()
         };
-        let spec = plan_shell_chrome(&layout, ChromePalette::brand(), Focus::Composer);
-        let glow = spec
-            .surfaces
-            .iter()
-            .find(|surface| surface.key.0 == CHROME_GLOW_COMPOSER_KEY)
-            .expect("composer glow");
+        let spec = plan_shell_chrome(&layout, ChromePalette::brand());
+        let main = surface(&spec, CHROME_MAIN_KEY);
         let cell = CellSize {
             width: 8,
             height: 16,
         };
-        let png = render_chrome_png(glow, cell);
+        let png = render_chrome_png(main, cell);
         let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
-        let center = decoded.get_pixel(decoded.width() / 2, decoded.height() / 2);
-        assert_eq!(
-            center[3], 0,
-            "focus glow must leave the pane interior untouched, got {center:?}"
-        );
-        let border = decoded.get_pixel(3, decoded.height() / 2);
+        let x = decoded.width() / 2;
+        let top = decoded.get_pixel(x, f32::from(main.inset_px) as u32);
+        let bottom = decoded.get_pixel(x, decoded.height() - f32::from(main.inset_px) as u32 - 1);
+        assert!(top[3] > 0 && bottom[3] > 0, "border is rendered");
+        let luminance = |pixel: &image::Rgba<u8>| {
+            u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])
+        };
         assert!(
-            border[3] > 0,
-            "the focus glow outline must still render, got {border:?}"
+            luminance(top) > luminance(bottom),
+            "the border fades from a bright top to a deep bottom: {top:?} vs {bottom:?}"
         );
     }
 

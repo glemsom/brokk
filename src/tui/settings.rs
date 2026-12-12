@@ -613,9 +613,9 @@ impl SettingsPane {
     fn render_row(&self, frame: &mut Frame<'_>, rect: Rect, row: &Row) {
         let line = match &row.kind {
             RowKind::Header(text) => Line::from(vec![
-                Span::styled("── ", theme::border_focused()),
+                Span::styled("── ", theme::border()),
                 Span::styled(text.clone(), theme::accent_bold()),
-                Span::styled(" ──", theme::border_focused()),
+                Span::styled(" ──", theme::border()),
             ]),
             RowKind::Note(text) => Line::from(Span::styled(format!("  {text}"), theme::muted())),
             RowKind::Field {

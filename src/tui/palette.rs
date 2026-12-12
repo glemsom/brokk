@@ -389,7 +389,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, palette: &CommandPalette) {
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused())
+        .border_style(theme::border())
         .style(theme::elevated())
         .title(Line::from(vec![
             Span::styled(" ⌘ commands ", theme::accent_bold()),

@@ -632,10 +632,11 @@ all of these sequences.
 `tui/graphics.rs` owns pixel identities, placements, z-order, and the bounded
 PNG cache. It never renders text: all text, selection, and copy behavior stays
 in ordinary ratatui cells. Chrome is planned declaratively from the layout,
-theme, focus, and any open overlay as a list of surfaces: an ambient brand
+theme, and any open overlay as a list of surfaces: an ambient brand
 backdrop behind the work area, elevated cards behind the top rail, main window,
-trust rail, and composer, one focus glow, and a dimmed backdrop plus elevated
-card while an overlay owns the frame.
+trust rail, and composer, and a dimmed backdrop plus elevated card while an
+overlay owns the frame. Card borders carry a static vertical brand gradient so
+every surface reads as finished without any focus-dependent styling.
 
 ```rust
 pub struct ImageId(pub u32);
@@ -658,20 +659,19 @@ impl GraphicsLayer {
     pub fn placements(&self) -> impl Iterator<Item = &Placement>;
     pub fn take_effects(&mut self) -> Vec<Effect>;
 }
-pub struct ChromeSurface { /* key, rect, z, radius, inset, fill, gradient, border, shadow */ }
+pub struct ChromeSurface { /* key, rect, z, radius, inset, fill, gradient, border, border_gradient, shadow */ }
 pub struct ChromeSpec { pub surfaces: Vec<ChromeSurface> }
-pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Focus) -> ChromeSpec;
-pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Focus) -> ChromeSpec;
+pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec;
+pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec;
 pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette) -> ChromeSpec;
 pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8>;
 ```
 
-The shell plan uses z=-10 for the ambient backdrop, z=-5 for the four cards,
-and z=-4 for the focus glow, so every decoration stays behind ordinary text
-cells. The focus enum (`Main`, `Trust`, `Composer`, `None`) selects at most one
-glow key; pointer presses update `App::focus`, and ordinary typing focuses the
-composer. Overlay chrome uses z=-30 for the full-frame dim layer and z=-20 for
-the card. Renderers expose their popup rectangle
+The shell plan uses z=-10 for the ambient backdrop and z=-5 for the four cards,
+so every decoration stays behind ordinary text cells. There is no focus glow:
+all panes share the same static border treatment, and pointer presses never
+re-plan chrome. Overlay chrome uses z=-30 for the full-frame dim layer and z=-20
+for the card. Renderers expose their popup rectangle
 (`SettingsPane::popup_area`, `palette::overlay_area`, the autocomplete
 `popup_area`, and the skill-picker area) so the pixel card and the text card
 always match.
@@ -715,7 +715,7 @@ Integration rules:
   the overlay dim/card plan; closing the overlay restores the shell after the
   same debounce. Clean exit and panic are covered by the existing effects
   `CleanupGraphics` path, so no stale placements survive.
-- Resize, cell-size, theme/palette, and focus changes invalidate the plan.
+- Resize, cell-size, and theme/palette changes invalidate the plan.
   Unchanged surfaces also keep their image id and cache entry, so an idle or
   same-size frame neither regenerates nor re-transmits PNGs.
 
