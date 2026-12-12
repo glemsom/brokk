@@ -318,18 +318,28 @@ fn group_rank(group: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// The centered palette overlay rectangle, or `None` when the frame is too
+/// small for a bordered card.
+pub fn overlay_area(area: Rect, palette: &CommandPalette) -> Option<Rect> {
+    if !palette.open || area.width < 12 || area.height < 4 {
+        return None;
+    }
+    let width = area.width.saturating_sub(4).min(72);
+    let rows = display_rows(palette);
+    let max_visible = area.height.saturating_sub(2).max(1) as usize;
+    let visible = rows.len().min(max_visible);
+    let height = visible as u16 + 2;
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    Some(Rect::new(x, y, width, height))
+}
+
 /// Draws the palette as a centered elevated overlay over `area`.
 pub fn render(frame: &mut Frame<'_>, area: Rect, palette: &CommandPalette) {
-    if !palette.open {
+    let Some(overlay) = overlay_area(area, palette) else {
         return;
-    }
-    // Small terminals still get a usable list; below this there is no room for
-    // a bordered overlay without swallowing the whole frame.
-    if area.width < 12 || area.height < 4 {
-        return;
-    }
-
-    let width = area.width.saturating_sub(4).min(72);
+    };
+    let width = overlay.width;
     let inner_width = width.saturating_sub(2) as usize;
     let rows = display_rows(palette);
     let selected_row = rows
@@ -339,12 +349,8 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, palette: &CommandPalette) {
     let max_visible = area.height.saturating_sub(2).max(1) as usize;
     let visible = rows.len().min(max_visible);
     let start = selected_row.saturating_sub(visible.saturating_sub(1));
-    let height = visible as u16 + 2;
 
     frame.render_widget(Clear, area);
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let overlay = Rect::new(x, y, width, height);
 
     let lines: Vec<Line<'static>> = if rows.is_empty() {
         vec![Line::from(Span::styled(

@@ -427,6 +427,10 @@ pub struct App {
     pub status: Option<StatusLine>,
     /// Open settings overlay, if any.
     pub settings: Option<SettingsPane>,
+    /// Last frame's full viewport (used to dim behind overlays).
+    pub viewport: Rect,
+    /// Which pane currently owns visual focus (drives the chrome glow).
+    focus: graphics::Focus,
     /// Frame counter for the busy spinner.
     pub spinner: usize,
     /// Probed terminal capabilities; pixel chrome stays off until this says
@@ -509,6 +513,8 @@ impl App {
             subagent_tabs: HashMap::new(),
             status: None,
             settings: None,
+            viewport: Rect::default(),
+            focus: graphics::Focus::Composer,
             spinner: 0,
             capabilities: effects::Capabilities::text_only(),
             chrome: graphics::ChromeController::default(),
@@ -527,25 +533,59 @@ impl App {
         &self.chrome
     }
 
-    /// Whether pixel chrome may be drawn for the current UI state.
-    ///
-    /// The ticket-32 card is intentionally main-tab only and disappears while
-    /// any modal overlay owns the frame.
-    fn chrome_visible(&self) -> bool {
-        self.active_tab == 0 && self.settings.is_none() && !self.palette.open && !self.picker.open
+    /// The pane whose focus glow is currently visible.
+    pub fn focus(&self) -> graphics::Focus {
+        self.focus
+    }
+
+    /// Whether any modal or anchored overlay owns the frame right now.
+    fn overlay_open(&self) -> bool {
+        self.settings.is_some()
+            || self.palette.open
+            || self.picker.open
+            || self.autocomplete.is_open()
+    }
+
+    /// The card rectangle of the topmost overlay, matching what its renderer
+    /// draws. `None` when the frame is too small for a card.
+    fn overlay_card(&self) -> Option<Rect> {
+        if let Some(settings) = &self.settings {
+            return settings.popup_area(self.viewport);
+        }
+        if self.palette.open {
+            return palette::overlay_area(self.viewport, &self.palette);
+        }
+        if self.autocomplete.is_open() {
+            let anchor = autocomplete_anchor(&self.layout);
+            let area = self.autocomplete.popup_area(anchor);
+            return (area.width >= 12 && area.height >= 3).then_some(area);
+        }
+        if self.picker.open {
+            return skill_picker_area(&self.layout, &self.picker);
+        }
+        None
     }
 
     /// Re-plans pixel chrome after the layout is known. Pure state update; the
     /// event loop drains the resulting effects after `terminal.draw`.
+    ///
+    /// The shell plan covers every tab; an open overlay replaces it with a
+    /// dimmed backdrop plus an elevated card. Either way the controller
+    /// debounces changes and reuses unchanged image ids.
     fn update_chrome(&mut self) {
-        let spec = if self.chrome_visible() {
-            Some(graphics::plan_chrome(
-                &self.layout,
-                graphics::ChromePalette::brand(),
-                graphics::Focus::Trust,
+        let palette = graphics::ChromePalette::brand();
+        let spec = if self.overlay_open() {
+            Some(graphics::plan_overlay_chrome(
+                self.viewport,
+                self.overlay_card().unwrap_or_default(),
+                palette,
             ))
         } else {
-            None
+            Some(graphics::plan_shell_chrome(
+                &self.layout,
+                palette,
+                self.focus,
+            ))
         };
         let cell = self
             .capabilities
@@ -798,6 +838,10 @@ impl App {
                 }
             };
         }
+
+        // Ordinary keys are composed in the composer, so it owns the focus
+        // glow whenever no overlay is up.
+        self.focus = graphics::Focus::Composer;
 
         // Ctrl+K opens from any non-modal state; settings and the `/` picker
         // already returned above, so they keep input ownership.
@@ -1133,6 +1177,7 @@ impl App {
         if self.palette.open {
             return;
         }
+        self.focus = graphics::Focus::Composer;
         self.composer.insert_text(text);
         self.sync_autocomplete();
     }
@@ -1157,6 +1202,15 @@ impl App {
 
         let layout = self.layout;
         let point = (mouse.column, mouse.row).into();
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.focus = if layout.trust.contains(point) {
+                graphics::Focus::Trust
+            } else if layout.main.contains(point) {
+                graphics::Focus::Main
+            } else {
+                graphics::Focus::Composer
+            };
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(hit) = self.interaction.hit(mouse.column, mouse.row).cloned() {
@@ -1790,6 +1844,7 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
 
 /// Renders one frame and records the layout and copyable rows on `app`.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
+    app.viewport = frame.area();
     let rows_wanted = app.composer.rows();
     let chip_rows = if app.active().queue.is_empty() { 0 } else { 1 };
     let mut areas = layout_with_chip(frame.area(), rows_wanted, chip_rows);
@@ -1811,16 +1866,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.compose_interaction(frame.area());
     render_composer(frame, &areas, app);
     render_skill_picker(frame, &areas, app);
-    let autocomplete_anchor = Rect::new(
-        areas.main.x.saturating_add(1),
-        areas
-            .main
-            .y
-            .saturating_add(areas.main.height.saturating_sub(1)),
-        areas.main.width.saturating_sub(2),
-        1,
-    );
-    app.autocomplete.render(frame, autocomplete_anchor);
+    app.autocomplete.render(frame, autocomplete_anchor(&areas));
     let overlay_area = frame.area();
     palette::render(frame, overlay_area, &app.palette);
     if app.settings.is_some() {
@@ -2110,20 +2156,40 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     }
 }
 
-/// Draws the `/` skill picker over the bottom of the conversation window.
-fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
-    if !app.picker.open || areas.main.width < 8 || areas.main.height < 4 {
-        return;
+/// Anchor row for the `@` popup, just above the composer border.
+fn autocomplete_anchor(areas: &LayoutAreas) -> Rect {
+    Rect::new(
+        areas.main.x.saturating_add(1),
+        areas
+            .main
+            .y
+            .saturating_add(areas.main.height.saturating_sub(1)),
+        areas.main.width.saturating_sub(2),
+        1,
+    )
+}
+
+/// The `/` skill picker card rectangle, shared by rendering and chrome.
+fn skill_picker_area(areas: &LayoutAreas, picker: &SkillPicker) -> Option<Rect> {
+    if !picker.open || areas.main.width < 8 || areas.main.height < 4 {
+        return None;
     }
-    let visible = app.picker.matches.len().min(8) as u16;
+    let visible = picker.matches.len().min(8) as u16;
     let height = (visible + 2).max(3).min(areas.main.height);
     let width = areas.main.width.min(96);
-    let area = Rect::new(
+    Some(Rect::new(
         areas.main.x,
         areas.main.y + areas.main.height.saturating_sub(height),
         width,
         height,
-    );
+    ))
+}
+
+/// Draws the `/` skill picker over the bottom of the conversation window.
+fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
+    let Some(area) = skill_picker_area(areas, &app.picker) else {
+        return;
+    };
     frame.render_widget(Clear, area);
 
     let items: Vec<ListItem> = if app.picker.matches.is_empty() {
@@ -2458,16 +2524,17 @@ mod tests {
     }
 
     #[test]
-    fn pixel_chrome_appears_on_kitty_after_the_debounce_and_clears_on_overlay() {
+    fn pixel_chrome_appears_on_kitty_after_the_debounce_and_overlays_replace_it() {
         let mut app = graphical_app();
         // The first frame changes the target and waits for the size to settle.
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 0);
         assert!(flush_graphics(&mut app).is_empty());
 
-        // The second stable frame generates the card behind the trust rail.
+        // The second stable frame generates the full shell: backdrop + four
+        // cards + the composer focus glow.
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 1);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
         let effects = flush_graphics(&mut app);
         assert!(
             effects.iter().any(|effect| matches!(
@@ -2480,13 +2547,18 @@ mod tests {
             effects.iter().any(|effect| matches!(
                 effect,
                 effects::Effect::Graphics(sequence)
-                    if sequence.contains("a=p") && sequence.contains("z=-1")
+                    if sequence.contains("a=p") && sequence.contains("z=-10")
             )),
-            "placement is behind text: {effects:?}"
+            "the backdrop sits behind everything: {effects:?}"
         );
-        let placement = app.chrome().layer().ordered_placements()[0];
+        let trust = app
+            .chrome()
+            .layer()
+            .placements()
+            .find(|placement| placement.key.0 == graphics::CHROME_TRUST_KEY)
+            .expect("trust card");
         assert_eq!(
-            placement.mode,
+            trust.mode,
             graphics::PlacementMode::Absolute {
                 x: app.layout.trust.x,
                 y: app.layout.trust.y,
@@ -2494,9 +2566,16 @@ mod tests {
                 h: app.layout.trust.height,
             }
         );
+        assert!(
+            app.chrome()
+                .layer()
+                .placements()
+                .any(|placement| placement.key.0 == graphics::CHROME_GLOW_COMPOSER_KEY),
+            "the focused composer carries a glow"
+        );
 
-        // Opening an overlay removes the card immediately, with no stale
-        // placement left behind.
+        // Opening an overlay removes the shell immediately, then replaces it
+        // with a dimmed backdrop plus an elevated card.
         app.palette.open = true;
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 0);
@@ -2506,36 +2585,192 @@ mod tests {
                 effect,
                 effects::Effect::Graphics(sequence) if sequence.contains("a=d")
             )),
-            "the card is deleted: {effects:?}"
+            "shell chrome is deleted: {effects:?}"
         );
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 2);
+        let placements: Vec<&graphics::Placement> = app.chrome().layer().placements().collect();
+        assert!(placements
+            .iter()
+            .any(|placement| placement.key.0 == graphics::CHROME_OVERLAY_DIM_KEY));
+        assert!(placements
+            .iter()
+            .any(|placement| placement.key.0 == graphics::CHROME_OVERLAY_CARD_KEY));
+
+        // Closing the overlay restores the shell after the debounce.
+        app.palette.close();
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
     }
 
     #[test]
-    fn switching_tabs_removes_the_pixel_card() {
+    fn switching_tabs_keeps_shell_chrome_and_reuses_its_images() {
         let mut app = graphical_app();
         draw(&mut app, 120, 40);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 1);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
+        let before: Vec<_> = app
+            .chrome()
+            .layer()
+            .placements()
+            .map(|placement| (placement.key.clone(), placement.id))
+            .collect();
+        flush_graphics(&mut app);
 
         app.tabs.push(AgentTab::new("sub", "subagent"));
         app.active_tab = 1;
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 0);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
+        let after: Vec<_> = app
+            .chrome()
+            .layer()
+            .placements()
+            .map(|placement| (placement.key.clone(), placement.id))
+            .collect();
+        assert_eq!(before, after, "shell chrome is reused across tabs");
+        assert!(
+            flush_graphics(&mut app).is_empty(),
+            "an unchanged tab does not retransmit or replace chrome"
+        );
+    }
+
+    #[test]
+    fn focus_changes_move_the_glow_and_release_the_old_asset() {
+        let mut app = graphical_app();
+        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        let old_glow = app
+            .chrome()
+            .layer()
+            .placements()
+            .find(|placement| placement.key.0 == graphics::CHROME_GLOW_COMPOSER_KEY)
+            .map(|placement| placement.id)
+            .expect("composer glow");
+        let unchanged: Vec<_> = app
+            .chrome()
+            .layer()
+            .placements()
+            .filter(|placement| !placement.key.0.starts_with("chrome:glow:"))
+            .map(|placement| (placement.key.clone(), placement.id))
+            .collect();
+        flush_graphics(&mut app);
+
+        let trust = app.layout.trust;
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: trust.x + 1,
+            row: trust.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        let placements: Vec<&graphics::Placement> = app.chrome().layer().placements().collect();
+        assert!(placements
+            .iter()
+            .any(|placement| placement.key.0 == graphics::CHROME_GLOW_TRUST_KEY));
+        assert!(
+            !placements
+                .iter()
+                .any(|placement| placement.key.0 == graphics::CHROME_GLOW_COMPOSER_KEY),
+            "no stale composer glow: {placements:?}"
+        );
+        let after_cards: Vec<_> = app
+            .chrome()
+            .layer()
+            .placements()
+            .filter(|placement| !placement.key.0.starts_with("chrome:glow:"))
+            .map(|placement| (placement.key.clone(), placement.id))
+            .collect();
+        assert_eq!(
+            unchanged, after_cards,
+            "focus changes reuse every unchanged card image"
+        );
         let effects = flush_graphics(&mut app);
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence) if sequence.contains("a=d")
+                effects::Effect::Graphics(sequence)
+                    if sequence.contains(&format!("a=d,d=i,i={}", old_glow.0))
             )),
-            "the card is deleted on tab switch: {effects:?}"
+            "the old glow image is released: {effects:?}"
         );
+    }
 
-        // Returning to the main tab re-arms the debounce and brings it back.
-        app.active_tab = 0;
-        draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 0);
-        draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 1);
+    fn assert_overlay_chrome(app: &App, name: &str, expected: Rect) {
+        let placements: Vec<&graphics::Placement> = app.chrome().layer().placements().collect();
+        let dim = placements
+            .iter()
+            .find(|placement| placement.key.0 == graphics::CHROME_OVERLAY_DIM_KEY)
+            .unwrap_or_else(|| panic!("{name}: dim backdrop in {placements:?}"));
+        let card = placements
+            .iter()
+            .find(|placement| placement.key.0 == graphics::CHROME_OVERLAY_CARD_KEY)
+            .unwrap_or_else(|| panic!("{name}: elevated card in {placements:?}"));
+        assert_eq!(
+            dim.mode,
+            graphics::PlacementMode::Absolute {
+                x: app.viewport.x,
+                y: app.viewport.y,
+                w: app.viewport.width,
+                h: app.viewport.height,
+            },
+            "{name}: the dim layer covers the frame"
+        );
+        assert_eq!(
+            card.mode,
+            graphics::PlacementMode::Absolute {
+                x: expected.x,
+                y: expected.y,
+                w: expected.width,
+                h: expected.height,
+            },
+            "{name}: the card matches the renderer"
+        );
+        assert_eq!(placements.len(), 2, "{name}: only dim + card");
+    }
+
+    #[test]
+    fn every_overlay_gets_a_dimmed_backdrop_and_an_elevated_card() {
+        let mut palette_app = graphical_app();
+        palette_app.palette.open = true;
+        draw(&mut palette_app, 120, 40);
+        draw(&mut palette_app, 120, 40);
+        let card = palette::overlay_area(palette_app.viewport, &palette_app.palette).unwrap();
+        assert_overlay_chrome(&palette_app, "palette", card);
+
+        let mut settings_app = graphical_app();
+        settings_app.open_settings();
+        draw(&mut settings_app, 120, 40);
+        draw(&mut settings_app, 120, 40);
+        let card = settings_app
+            .settings
+            .as_ref()
+            .unwrap()
+            .popup_area(settings_app.viewport)
+            .unwrap();
+        assert_overlay_chrome(&settings_app, "settings", card);
+
+        let mut picker_app = graphical_app();
+        picker_app.picker.open = true;
+        draw(&mut picker_app, 120, 40);
+        draw(&mut picker_app, 120, 40);
+        let card = skill_picker_area(&picker_app.layout, &picker_app.picker).unwrap();
+        assert_overlay_chrome(&picker_app, "picker", card);
+
+        let files = file_tree();
+        let mut autocomplete_app = graphical_app();
+        autocomplete_app.autocomplete = Autocomplete::new(files.path());
+        type_text(&mut autocomplete_app, "@s");
+        assert!(autocomplete_app.autocomplete.is_open());
+        draw(&mut autocomplete_app, 120, 40);
+        draw(&mut autocomplete_app, 120, 40);
+        let card = autocomplete_app
+            .autocomplete
+            .popup_area(autocomplete_anchor(&autocomplete_app.layout));
+        assert_overlay_chrome(&autocomplete_app, "autocomplete", card);
     }
 
     #[test]

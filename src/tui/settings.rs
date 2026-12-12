@@ -523,26 +523,33 @@ impl SettingsPane {
         Ok(self.config.clone())
     }
 
-    /// Renders the centered overlay.
-    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        self.hitboxes.clear();
+    /// The centered popup rectangle for `area`, or `None` when the terminal is
+    /// too small to render the pane.
+    pub fn popup_area(&self, area: Rect) -> Option<Rect> {
         if area.width < 20 || area.height < 6 {
-            return;
+            return None;
         }
-
-        let rows = self.rows();
-        let desired_height = (rows.len() as u16).saturating_add(4);
+        let desired_height = (self.rows().len() as u16).saturating_add(4);
         let width = area.width.saturating_sub(4).clamp(16, 88);
         let height = desired_height
             .min(area.height.saturating_sub(2))
             .max(6)
             .min(area.height);
-        let popup = Rect::new(
+        Some(Rect::new(
             area.x + area.width.saturating_sub(width) / 2,
             area.y + area.height.saturating_sub(height) / 2,
             width,
             height,
-        );
+        ))
+    }
+
+    /// Renders the centered overlay.
+    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        self.hitboxes.clear();
+        let Some(popup) = self.popup_area(area) else {
+            return;
+        };
+        let rows = self.rows();
 
         frame.render_widget(Clear, popup);
         let title = Line::from(vec![
