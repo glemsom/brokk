@@ -149,6 +149,15 @@ pub fn selected() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// Hover highlight for clickable transcript controls. Reads as interactive
+/// without competing with the bright selection colour.
+pub fn hover() -> Style {
+    Style::default()
+        .fg(BG)
+        .bg(ACCENT_DIM)
+        .add_modifier(Modifier::BOLD)
+}
+
 /// A panel card surface.
 pub fn panel() -> Style {
     Style::default().bg(PANEL)

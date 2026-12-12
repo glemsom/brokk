@@ -61,14 +61,14 @@ use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
-use crate::tui::effects::{ChromeSnapshot, ChromeState, TerminalChrome};
+use crate::tui::effects::{ChromeSnapshot, ChromeState, PointerShape, TerminalChrome};
 use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
-    build_transcript_rows_at, Hitbox, HitboxAction, InteractionRegistry, ToolCard,
+    build_transcript_rows_at, Hitbox, HitboxAction, InteractionRegistry, LinkTarget, ToolCard,
     TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL, PRIORITY_TRANSCRIPT,
 };
 use crate::tui::trust_panel::{Face, TrustInfo};
@@ -158,6 +158,16 @@ impl TabStatus {
             Self::Running => Some("●"),
             Self::Done => Some("✓"),
             Self::Failed => Some("✖"),
+        }
+    }
+
+    /// Human-readable state for the tab tooltip.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
         }
     }
 
@@ -401,6 +411,55 @@ pub enum AppAction {
         /// Text typed after `/<name>`.
         args: String,
     },
+    /// Open a safe link through the host opener.
+    OpenLink(LinkTarget),
+}
+
+/// Transcript hitboxes that keyboard traversal can reach, ordered visually.
+fn transcript_focus_targets(hitboxes: &[Hitbox]) -> Vec<Hitbox> {
+    let mut hitboxes: Vec<Hitbox> = hitboxes
+        .iter()
+        .filter(|hitbox| {
+            matches!(
+                hitbox.action,
+                HitboxAction::OpenLink(_)
+                    | HitboxAction::Copy(_)
+                    | HitboxAction::Expand { .. }
+                    | HitboxAction::Collapse { .. }
+                    | HitboxAction::Retry { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    hitboxes.sort_by_key(|hitbox| (hitbox.rect.y, hitbox.rect.x, hitbox.rect.width));
+    hitboxes.dedup_by(|a, b| a.action == b.action && a.rect == b.rect);
+    hitboxes
+}
+
+/// Maps a hovered/focused screen hitbox to `(row, start, end)` in the
+/// transcript's rendered row/column space.
+fn transcript_hover_range_for(
+    hover: Option<&Hitbox>,
+    focused: Option<&Hitbox>,
+    inner: Rect,
+    scroll: usize,
+) -> Option<(usize, usize, usize)> {
+    let hit = hover
+        .filter(|hit| hit.priority <= PRIORITY_TRANSCRIPT)
+        .or(focused)?;
+    if hit.priority > PRIORITY_TRANSCRIPT
+        || hit.rect.x < inner.x
+        || hit.rect.x >= inner.right()
+        || hit.rect.y < inner.y
+    {
+        return None;
+    }
+    let row = (hit.rect.y - inner.y) as usize + scroll;
+    let start = (hit.rect.x - inner.x) as usize;
+    let end = start
+        .saturating_add(hit.rect.width as usize)
+        .min(inner.width as usize);
+    (start < end).then_some((row, start, end))
 }
 
 /// The live TUI state.
@@ -436,6 +495,16 @@ pub struct App {
     /// Frame-level interaction registry composed from transcript, tabs, and
     /// trust affordances; the single place mouse events are resolved.
     pub interaction: InteractionRegistry,
+    /// The hitbox under the pointer (visual only; never starts a selection).
+    pub hover_hitbox: Option<Hitbox>,
+    /// Tab index under the pointer, for hover styling and the tooltip.
+    pub hover_tab: Option<usize>,
+    /// Last hovered tab rectangle, used to anchor the tooltip.
+    pub hover_tab_rect: Option<Rect>,
+    /// Keyboard focus index into the transcript's interactive hitboxes.
+    pub transcript_focus: Option<usize>,
+    /// Last pointer shape emitted to the terminal.
+    pointer_shape: PointerShape,
     /// Transcript hitbox pressed on mouse-down, activated on release only if
     /// no drag happened (drag always wins).
     pending_hitbox: Option<Hitbox>,
@@ -542,6 +611,11 @@ impl App {
             trust_copy_hitboxes: Vec::new(),
             transcript_hitboxes: Vec::new(),
             interaction: InteractionRegistry::new(),
+            hover_hitbox: None,
+            hover_tab: None,
+            hover_tab_rect: None,
+            transcript_focus: None,
+            pointer_shape: PointerShape::Default,
             pending_hitbox: None,
             trust_copy_focus: None,
             face,
@@ -827,6 +901,10 @@ impl App {
             self.scroll = 0;
             self.follow_tail = true;
             self.selection.clear();
+            self.transcript_focus = None;
+            self.hover_hitbox = None;
+            self.hover_tab = None;
+            self.hover_tab_rect = None;
             // Subagent tabs have no slash-command UI; leaving main closes any
             // picker that was already open.
             if index != 0 {
@@ -975,6 +1053,45 @@ impl App {
         {
             self.open_settings();
             return AppAction::None;
+        }
+
+        // Tooltips and transcript keyboard focus are dismissed before any
+        // global shortcut runs, so Esc never interrupts a turn just to close
+        // a hover affordance.
+        if key.code == KeyCode::Esc {
+            if self.hover_tab.is_some() || self.hover_tab_rect.is_some() {
+                self.hover_tab = None;
+                self.hover_tab_rect = None;
+                return AppAction::None;
+            }
+            if self.transcript_focus.is_some() {
+                self.transcript_focus = None;
+                return AppAction::None;
+            }
+        }
+
+        // Alt+Left/Right walks interactive transcript controls. The composer
+        // only sees ordinary text keys, so typing still works while focused.
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Left => {
+                    self.move_transcript_focus(-1);
+                    return AppAction::None;
+                }
+                KeyCode::Right => {
+                    self.move_transcript_focus(1);
+                    return AppAction::None;
+                }
+                _ => {}
+            }
+        }
+
+        // Enter activates the focused transcript control instead of submitting.
+        if key.code == KeyCode::Enter && self.transcript_focus.is_some() {
+            if let Some(hit) = self.focused_transcript_hitbox() {
+                return self.activate_hitbox(&hit);
+            }
+            self.transcript_focus = None;
         }
 
         match key.code {
@@ -1384,6 +1501,23 @@ impl App {
         let layout = self.layout;
         let point = (mouse.column, mouse.row).into();
         match mouse.kind {
+            MouseEventKind::Moved => {
+                // Hover is visual only. It updates highlight/tooltip state and
+                // never starts selection or captures the drag.
+                let hit = self.interaction.hit(mouse.column, mouse.row).cloned();
+                self.hover_hitbox = hit.clone();
+                if let Some((index, rect)) = hit.as_ref().and_then(|hit| match &hit.action {
+                    HitboxAction::ActivateTab(index) => Some((*index, hit.rect)),
+                    _ => None,
+                }) {
+                    self.hover_tab = Some(index);
+                    self.hover_tab_rect = Some(rect);
+                } else {
+                    self.hover_tab = None;
+                    self.hover_tab_rect = None;
+                }
+                return AppAction::None;
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(hit) = self.interaction.hit(mouse.column, mouse.row).cloned() {
                     if hit.priority <= PRIORITY_TRANSCRIPT {
@@ -1490,7 +1624,69 @@ impl App {
                 }
                 AppAction::None
             }
+            HitboxAction::OpenLink(target) => {
+                let raw = match target {
+                    LinkTarget::Url(url) => url.clone(),
+                    LinkTarget::File(path) => path.display().to_string(),
+                };
+                if crate::ctl::methods::safe_target(&raw).is_none() {
+                    self.set_status("ignored unsafe link", Duration::from_secs(4));
+                    return AppAction::None;
+                }
+                AppAction::OpenLink(target.clone())
+            }
             _ => AppAction::None,
+        }
+    }
+
+    /// The trust-rail copy affordance under the pointer, if any.
+    fn hovered_copy_field(&self) -> Option<trust_panel::CopyField> {
+        let hit = self.hover_hitbox.as_ref()?;
+        self.trust_copy_hitboxes
+            .iter()
+            .find(|copy| copy.rect == hit.rect)
+            .map(|copy| copy.field)
+    }
+
+    /// Transcript hitboxes that keyboard traversal can reach, ordered visually.
+    fn transcript_focus_targets(&self) -> Vec<Hitbox> {
+        transcript_focus_targets(&self.transcript_hitboxes)
+    }
+
+    /// The currently focused transcript hitbox.
+    fn focused_transcript_hitbox(&self) -> Option<Hitbox> {
+        let targets = self.transcript_focus_targets();
+        self.transcript_focus
+            .and_then(|index| targets.get(index).cloned())
+    }
+
+    /// Moves keyboard focus across transcript controls, wrapping at the ends.
+    fn move_transcript_focus(&mut self, delta: isize) {
+        let count = self.transcript_focus_targets().len();
+        if count == 0 {
+            self.transcript_focus = None;
+            self.set_status("no interactive transcript controls", Duration::from_secs(2));
+            return;
+        }
+        let next = match self.transcript_focus {
+            Some(current) => (current as isize + delta).rem_euclid(count as isize) as usize,
+            None if delta >= 0 => 0,
+            None => count - 1,
+        };
+        self.transcript_focus = Some(next);
+    }
+
+    /// Emits a pointer-shape change when the pointer enters or leaves a
+    /// clickable surface. Capability gating happens inside `Effects`.
+    pub fn sync_pointer(&mut self, effects: &mut effects::Effects) {
+        let desired = if self.hover_hitbox.is_some() {
+            PointerShape::Pointer
+        } else {
+            PointerShape::Default
+        };
+        if self.pointer_shape != desired {
+            self.pointer_shape = desired;
+            effects.emit(effects::Effect::SetPointerShape(desired));
         }
     }
 
@@ -1965,6 +2161,7 @@ async fn event_loop(
                     Some(Ok(Event::Key(key))) => {
                         match app.handle_key(key) {
                             AppAction::Copy(text) => write_clipboard(&text)?,
+                            AppAction::OpenLink(target) => open_link(app, &target),
                             AppAction::Submit(prompt) => {
                                 if let Err(error) = app.start_turn(prompt.clone(), ui_tx) {
                                     app.restore_after_failed_submit(prompt);
@@ -1983,8 +2180,10 @@ async fn event_loop(
                         }
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
-                        if let AppAction::Copy(text) = app.handle_mouse(mouse) {
-                            write_clipboard(&text)?;
+                        match app.handle_mouse(mouse) {
+                            AppAction::Copy(text) => write_clipboard(&text)?,
+                            AppAction::OpenLink(target) => open_link(app, &target),
+                            _ => {}
                         }
                     }
                     Some(Ok(Event::Paste(text))) => app.handle_paste(&text),
@@ -2016,6 +2215,7 @@ async fn event_loop(
             _ = tick.tick() => {}
         }
         app.tick();
+        app.sync_pointer(effects);
         let now = Instant::now();
         app.sync_chrome(effects, now);
         app.tick_chrome(effects, now);
@@ -2027,6 +2227,43 @@ fn write_clipboard(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout();
     stdout.write_all(terminal::osc52_sequence(text).as_bytes())?;
     stdout.flush()
+}
+
+/// Validates and opens one transcript link, reporting success or failure as a
+/// non-fatal footer status. The opener is spawned without a shell.
+fn open_link(app: &mut App, target: &LinkTarget) {
+    match open_link_target(target) {
+        Ok(opened) => app.set_status(format!("↗ opened {opened}"), Duration::from_secs(3)),
+        Err(error) => app.set_status(
+            format!("could not open link: {error}"),
+            Duration::from_secs(5),
+        ),
+    }
+}
+
+/// Opens a link through the default host opener after re-validating its target.
+fn open_link_target(target: &LinkTarget) -> io::Result<String> {
+    use crate::ctl::methods::XdgOpen;
+    open_link_target_with(&XdgOpen, target)
+}
+
+/// Injectable link opener used by tests without spawning `xdg-open`.
+fn open_link_target_with(
+    opener: &dyn crate::ctl::methods::Opener,
+    target: &LinkTarget,
+) -> io::Result<String> {
+    let raw = match target {
+        LinkTarget::Url(url) => url.clone(),
+        LinkTarget::File(path) => path.display().to_string(),
+    };
+    let safe = crate::ctl::methods::safe_target(&raw).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsafe or missing target: {raw}"),
+        )
+    })?;
+    opener.open(&safe)?;
+    Ok(safe)
 }
 
 /// Computes the responsive shell layout.
@@ -2124,16 +2361,18 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 
     render_top_rail(frame, &mut areas, app);
     render_main(frame, &mut areas, app);
+    let trust_highlight = app.trust_copy_focus.or_else(|| app.hovered_copy_field());
     let copies = trust_panel::render(
         frame,
         areas.trust,
         &app.trust,
         &mut app.face,
-        app.trust_copy_focus,
+        trust_highlight,
     );
     app.trust_copy_hitboxes = copies;
     app.compose_interaction(frame.area());
     render_composer(frame, &areas, app);
+    render_tab_tooltip(frame, app);
     render_skill_picker(frame, &areas, app);
     let autocomplete_anchor = Rect::new(
         areas.main.x.saturating_add(1),
@@ -2177,6 +2416,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
     let mut hitboxes = Vec::new();
     for (index, tab) in app.tabs.iter().enumerate() {
         let active = index == app.active_tab;
+        let hovered = app.hover_tab == Some(index);
         let label = if active {
             format!(" ▸ {} ", tab.name)
         } else {
@@ -2190,6 +2430,8 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         let role = format!("({}){marker} ", tab.role);
         let role_style = if tab.status != TabStatus::Idle {
             tab.status.style()
+        } else if hovered {
+            theme::text()
         } else {
             theme::muted()
         };
@@ -2202,7 +2444,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         frame.render_widget(
             Paragraph::new(Span::styled(
                 label,
-                if active {
+                if active || hovered {
                     theme::chip()
                 } else {
                     theme::muted()
@@ -2225,6 +2467,46 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         x += total + 1;
     }
     app.tab_hitboxes = hitboxes;
+}
+
+fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
+    if app.settings.is_some() || app.palette.open || app.picker.open || app.autocomplete.is_open() {
+        return;
+    }
+    let Some(index) = app.hover_tab else {
+        return;
+    };
+    let Some(tab) = app.tabs.get(index) else {
+        return;
+    };
+    let Some(anchor) = app.hover_tab_rect else {
+        return;
+    };
+    let text = format!("{} · {} · {}", tab.name, tab.role, tab.status.label());
+    let frame_area = frame.area();
+    if frame_area.width < 8 || frame_area.height < 5 {
+        return;
+    }
+    let width = (text.width() as u16 + 4).min(frame_area.width);
+    if width == 0 {
+        return;
+    }
+    let x = anchor.x.min(frame_area.right().saturating_sub(width));
+    let y = if anchor.y + 3 < frame_area.bottom() {
+        anchor.y + 1
+    } else {
+        anchor.y.saturating_sub(3)
+    };
+    let area = Rect::new(x, y, width, 3);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent_dim())
+        .style(theme::elevated());
+    frame.render_widget(
+        Paragraph::new(Span::styled(text, theme::text())).block(block),
+        area,
+    );
 }
 
 fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
@@ -2303,10 +2585,24 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         }
     }
 
+    let focus_targets = transcript_focus_targets(&app.transcript_hitboxes);
+    let focused = app
+        .transcript_focus
+        .and_then(|index| focus_targets.get(index).cloned());
+    let hover_range = transcript_hover_range_for(
+        app.hover_hitbox.as_ref(),
+        focused.as_ref(),
+        inner,
+        app.scroll,
+    );
     let lines: Vec<Line<'static>> = rows
         .iter()
         .enumerate()
-        .map(|(index, row)| transcript::styled_transcript_row(row, index, &app.selection))
+        .map(|(index, row)| {
+            let hover = hover_range
+                .and_then(|(hover_row, start, end)| (index == hover_row).then_some((start, end)));
+            transcript::styled_transcript_row_with_hover(row, index, &app.selection, hover)
+        })
         .collect();
     app.rendered_rows = artifact.plain_rows();
     app.transcript_hitboxes = artifact.screen_hitboxes(inner, app.scroll);
@@ -3689,6 +3985,293 @@ mod tests {
 
         assert_eq!(action, AppAction::None);
         assert_eq!(app.selection, Selection::default());
+    }
+
+    #[test]
+    fn hovering_a_tab_shows_role_and_state_tooltip_and_never_mutates_the_transcript() {
+        let mut app = sample_app();
+        let mut tab = AgentTab::new("researcher", "subagent");
+        tab.status = TabStatus::Running;
+        tab.blocks.push(TranscriptBlock {
+            kind: BlockKind::Notice,
+            body: "looking around".to_string(),
+        });
+        app.tabs.push(tab);
+        let _ = draw(&mut app, 120, 40);
+        let revision = app.tabs[0].revision;
+        let target = app.tab_hitboxes[1].0;
+
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: target.x + 1,
+            row: target.y,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        assert_eq!(action, AppAction::None);
+        assert_eq!(app.hover_tab, Some(1));
+        assert_eq!(app.selection, Selection::default());
+        assert_eq!(app.tabs[0].revision, revision, "hover must not mutate rows");
+
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("researcher · subagent · running"), "{text}");
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.hover_tab, None);
+        let text = draw(&mut app, 120, 40);
+        assert!(!text.contains("researcher · subagent · running"), "{text}");
+
+        // Hover again, then Esc dismisses the tooltip without starting a turn.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: target.x + 1,
+            row: target.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert_eq!(app.hover_tab, None);
+    }
+
+    fn link_app(markdown: &str) -> App {
+        component_app(markdown)
+    }
+
+    fn link_hitbox(app: &App) -> Hitbox {
+        app.transcript_hitboxes
+            .iter()
+            .find(|hitbox| matches!(hitbox.action, HitboxAction::OpenLink(_)))
+            .cloned()
+            .expect("open-link hitbox")
+    }
+
+    fn move_to(app: &mut App, hit: &Hitbox) {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn hovering_a_link_tracks_it_without_selection_and_shapes_the_pointer_when_supported() {
+        let mut app = link_app("Read [the docs](https://example.com) now.");
+        let _ = draw(&mut app, 100, 30);
+        let hit = link_hitbox(&app);
+
+        move_to(&mut app, &hit);
+        assert_eq!(
+            app.hover_hitbox.as_ref().map(|h| &h.action),
+            Some(&hit.action)
+        );
+        assert_eq!(app.selection, Selection::default());
+
+        let caps = effects::Capabilities {
+            pointer_shapes: true,
+            ..effects::Capabilities::default()
+        };
+        let mut supported =
+            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, true);
+        app.sync_pointer(&mut supported);
+        let recorded = supported.recording_effects().unwrap().to_vec();
+        assert!(
+            recorded.contains(&effects::Effect::SetPointerShape(PointerShape::Pointer)),
+            "{recorded:?}"
+        );
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.sync_pointer(&mut supported);
+        let recorded = supported.recording_effects().unwrap().to_vec();
+        assert_eq!(
+            recorded.last(),
+            Some(&effects::Effect::SetPointerShape(PointerShape::Default)),
+            "{recorded:?}"
+        );
+    }
+
+    #[test]
+    fn pointer_shapes_are_never_emitted_when_the_terminal_lacks_support() {
+        let mut app = link_app("Read [the docs](https://example.com) now.");
+        let _ = draw(&mut app, 100, 30);
+        let hit = link_hitbox(&app);
+        move_to(&mut app, &hit);
+
+        let mut unsupported = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            effects::Capabilities::text_only(),
+            true,
+        );
+        app.sync_pointer(&mut unsupported);
+        assert!(
+            unsupported
+                .recording_effects()
+                .unwrap()
+                .iter()
+                .all(|effect| !matches!(effect, effects::Effect::SetPointerShape(_))),
+            "text-only terminal must not receive pointer shapes"
+        );
+    }
+
+    #[test]
+    fn clicking_a_safe_url_or_local_file_returns_an_open_link_action() {
+        let mut app = link_app("Read [the docs](https://example.com/docs) now.");
+        let _ = draw(&mut app, 100, 30);
+        let hit = link_hitbox(&app);
+        assert_eq!(
+            click(&mut app, &hit),
+            AppAction::OpenLink(LinkTarget::Url("https://example.com/docs".into()))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, b"notes").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let mut app = link_app(&format!("Read [notes]({path}) now."));
+        let _ = draw(&mut app, 100, 30);
+        let hit = link_hitbox(&app);
+        assert_eq!(
+            click(&mut app, &hit),
+            AppAction::OpenLink(LinkTarget::File(file))
+        );
+    }
+
+    #[test]
+    fn unsafe_links_never_become_clickable_or_openable() {
+        let mut app = link_app("[bad](javascript:alert(1)) [worse](data:text/html,x)");
+        let _ = draw(&mut app, 100, 30);
+        assert!(
+            app.transcript_hitboxes
+                .iter()
+                .all(|hitbox| !matches!(hitbox.action, HitboxAction::OpenLink(_))),
+            "unsafe schemes must be ignored: {:?}",
+            app.transcript_hitboxes
+        );
+    }
+
+    #[test]
+    fn keyboard_focus_traverses_transcript_controls_and_enter_matches_a_click() {
+        let mut app = link_app("Read [the docs](https://example.com) now.");
+        let _ = draw(&mut app, 100, 30);
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Right, KeyModifiers::ALT)),
+            AppAction::None
+        );
+        let focused = app.focused_transcript_hitbox().expect("focused link");
+        assert_eq!(focused.action, link_hitbox(&app).action);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            AppAction::OpenLink(LinkTarget::Url("https://example.com".into()))
+        );
+
+        // Ordinary typing still reaches the composer while focus is active.
+        type_text(&mut app, "hello");
+        assert_eq!(app.composer.text(), "hello");
+
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.transcript_focus, None);
+    }
+
+    #[test]
+    fn drag_selection_still_wins_over_a_hovered_link() {
+        let mut app = link_app("Read [the docs](https://example.com) now.");
+        let _ = draw(&mut app, 100, 30);
+        let hit = link_hitbox(&app);
+        move_to(&mut app, &hit);
+        assert!(matches!(
+            app.hover_hitbox.as_ref().map(|h| &h.action),
+            Some(HitboxAction::OpenLink(_))
+        ));
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: hit.rect.x + 4,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: hit.rect.x + 4,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let AppAction::Copy(text) = action else {
+            panic!("a drag over a link must copy, got {action:?}");
+        };
+        assert!(!text.is_empty());
+    }
+
+    struct RecordingOpener {
+        targets: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingOpener {
+        fn new() -> Self {
+            Self {
+                targets: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn targets(&self) -> Vec<String> {
+            self.targets.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::ctl::methods::Opener for RecordingOpener {
+        fn open(&self, target: &str) -> io::Result<()> {
+            self.targets.lock().unwrap().push(target.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn link_opening_validates_without_spawning_a_real_opener() {
+        let opener = RecordingOpener::new();
+        let opened =
+            open_link_target_with(&opener, &LinkTarget::Url("https://example.com/docs".into()))
+                .unwrap();
+        assert_eq!(opened, "https://example.com/docs");
+        assert_eq!(opener.targets(), vec!["https://example.com/docs"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, b"notes").unwrap();
+        open_link_target_with(&opener, &LinkTarget::File(file.clone())).unwrap();
+        assert_eq!(
+            opener.targets().last(),
+            Some(&file.to_string_lossy().into_owned())
+        );
+
+        let targets_before = opener.targets().len();
+        assert!(
+            open_link_target_with(&opener, &LinkTarget::Url("javascript:alert(1)".into())).is_err()
+        );
+        assert!(open_link_target_with(
+            &opener,
+            &LinkTarget::File(PathBuf::from("/definitely/not/here"))
+        )
+        .is_err());
+        assert_eq!(opener.targets().len(), targets_before);
     }
 
     #[test]

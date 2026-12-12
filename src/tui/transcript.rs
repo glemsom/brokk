@@ -565,13 +565,44 @@ fn append_block_rows(artifact: &mut TranscriptArtifact, kind: BlockKind, body: &
         for markdown::MarkdownRow {
             spans,
             copy,
+            links,
             wrappable,
         } in markdown::render_code_aware(body, body_style, width as u16)
         {
             if wrappable {
                 let line = Line::from(spans);
-                for wrapped in wrap_line_spans(&line, width) {
-                    artifact.rows.push(TranscriptRow::from_spans(wrapped));
+                for (wrapped, offset) in wrap_line_spans_with_offsets(&line, width) {
+                    let row_index = artifact.rows.len();
+                    let mut row = TranscriptRow::from_spans(wrapped);
+                    let row_width = row.text.width();
+                    for link in &links {
+                        let start = link.start.max(offset);
+                        let end = link.end.min(offset + row_width);
+                        if start >= end {
+                            continue;
+                        }
+                        let range = LinkRange {
+                            start: start - offset,
+                            end: end - offset,
+                            target: link.target.clone(),
+                        };
+                        let rect_width = (range.end - range.start).min(u16::MAX as usize) as u16;
+                        if rect_width > 0 {
+                            artifact.hitboxes.push(Hitbox {
+                                rect: Rect::new(
+                                    range.start.min(u16::MAX as usize) as u16,
+                                    row_index.min(u16::MAX as usize) as u16,
+                                    rect_width,
+                                    1,
+                                ),
+                                action: HitboxAction::OpenLink(range.target.clone()),
+                                priority: PRIORITY_TRANSCRIPT,
+                                z: 2,
+                            });
+                        }
+                        row.links.push(range);
+                    }
+                    artifact.rows.push(row);
                 }
             } else {
                 if let Some(copy) = copy {
@@ -792,10 +823,23 @@ pub fn build_transcript_rows_at(tab: &AgentTab, width: usize, now: Instant) -> T
 
 /// Wraps a styled markdown line to `width` columns, preserving span styles.
 pub(crate) fn wrap_line_spans(line: &Line<'static>, width: usize) -> Vec<Vec<Span<'static>>> {
+    wrap_line_spans_with_offsets(line, width)
+        .into_iter()
+        .map(|(spans, _)| spans)
+        .collect()
+}
+
+/// Wraps a styled line, returning each wrapped row together with the display
+/// column offset where it starts in the original unwrapped row.
+pub(crate) fn wrap_line_spans_with_offsets(
+    line: &Line<'static>,
+    width: usize,
+) -> Vec<(Vec<Span<'static>>, usize)> {
     let width = width.max(1);
-    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut rows: Vec<(Vec<Span<'static>>, usize)> = Vec::new();
     let mut current: Vec<Span<'static>> = Vec::new();
     let mut current_width = 0usize;
+    let mut row_offset = 0usize;
 
     for span in &line.spans {
         let mut buffer = String::new();
@@ -805,7 +849,8 @@ pub(crate) fn wrap_line_spans(line: &Line<'static>, width: usize) -> Vec<Vec<Spa
                 if !buffer.is_empty() {
                     current.push(Span::styled(std::mem::take(&mut buffer), span.style));
                 }
-                rows.push(std::mem::take(&mut current));
+                rows.push((std::mem::take(&mut current), row_offset));
+                row_offset += current_width;
                 current_width = 0;
             }
             buffer.push(ch);
@@ -817,7 +862,7 @@ pub(crate) fn wrap_line_spans(line: &Line<'static>, width: usize) -> Vec<Vec<Spa
     }
 
     if !current.is_empty() || rows.is_empty() {
-        rows.push(current);
+        rows.push((current, row_offset));
     }
     rows
 }
@@ -828,7 +873,20 @@ pub fn styled_transcript_row(
     index: usize,
     selection: &Selection,
 ) -> Line<'static> {
-    if row.text.is_empty() || selection.is_empty() {
+    styled_transcript_row_with_hover(row, index, selection, None)
+}
+
+/// Applies selection and hover styling to one transcript row.
+///
+/// Selection wins over hover, so a drag never loses its highlight to a
+/// pointer resting over a hitbox.
+pub fn styled_transcript_row_with_hover(
+    row: &TranscriptRow,
+    index: usize,
+    selection: &Selection,
+    hover: Option<(usize, usize)>,
+) -> Line<'static> {
+    if row.text.is_empty() || (selection.is_empty() && hover.is_none()) {
         return Line::from(row.spans.clone());
     }
 
@@ -836,40 +894,39 @@ pub fn styled_transcript_row(
     let mut col = 0usize;
     for span in &row.spans {
         let mut buffer = String::new();
-        let mut run_selected: Option<bool> = None;
+        let mut run_state: Option<(bool, bool)> = None;
         for ch in span.content.chars() {
             let ch_width = ch.width().unwrap_or(0);
-            let selected = selection.contains(index, col)
-                || (ch_width > 1 && selection.contains(index, col.saturating_add(1)));
-            if let Some(previous) = run_selected {
-                if previous != selected {
-                    let style = if previous {
-                        run_style(true, span.style)
-                    } else {
-                        span.style
-                    };
+            let selected = !selection.is_empty()
+                && (selection.contains(index, col)
+                    || (ch_width > 1 && selection.contains(index, col.saturating_add(1))));
+            let hovered = hover.is_some_and(|(start, end)| col >= start && col < end);
+            if let Some(previous) = run_state {
+                if previous != (selected, hovered) {
+                    let style = row_char_style(selected, hovered, span.style);
                     spans.push(Span::styled(std::mem::take(&mut buffer), style));
                 }
             }
-            run_selected = Some(selected);
+            run_state = Some((selected, hovered));
             buffer.push(ch);
             col += ch_width;
         }
         if !buffer.is_empty() {
-            let style = if run_selected == Some(true) {
-                run_style(true, span.style)
-            } else {
-                span.style
-            };
-            spans.push(Span::styled(buffer, style));
+            let (selected, hovered) = run_state.unwrap_or((false, false));
+            spans.push(Span::styled(
+                buffer,
+                row_char_style(selected, hovered, span.style),
+            ));
         }
     }
     Line::from(spans)
 }
 
-fn run_style(selected: bool, base: Style) -> Style {
+fn row_char_style(selected: bool, hovered: bool, base: Style) -> Style {
     if selected {
         Style::default().fg(theme::BG).bg(theme::ACCENT)
+    } else if hovered {
+        theme::hover()
     } else {
         base
     }
@@ -1116,6 +1173,58 @@ mod tests {
         for row in &artifact.rows {
             assert!(row.links.is_empty(), "code rows must not carry links");
         }
+    }
+
+    #[test]
+    fn assistant_markdown_links_produce_open_link_hitboxes_without_leaking_targets() {
+        let tab = assistant_tab("Read [the docs](https://example.com/secret) now.");
+        let artifact = build_transcript_rows(&tab, 80);
+
+        let (row_index, row) = artifact
+            .rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.text.contains("the docs"))
+            .expect("row with link label");
+        assert_eq!(row.links.len(), 1);
+        let link = &row.links[0];
+        assert_eq!(
+            link.target,
+            LinkTarget::Url("https://example.com/secret".into())
+        );
+        assert_eq!(&row.text[link.start..link.end], "the docs");
+
+        let hit = artifact
+            .hitboxes
+            .iter()
+            .find(|hitbox| hitbox.action == HitboxAction::OpenLink(link.target.clone()))
+            .expect("open-link hitbox");
+        assert_eq!(hit.rect.y as usize, row_index);
+        assert_eq!(hit.rect.x as usize, link.start);
+        assert_eq!(hit.rect.width as usize, link.end - link.start);
+
+        // Copy text is exactly the visible row: no escapes and no hidden URL
+        // metadata beyond whatever the renderer actually shows.
+        assert_eq!(artifact.plain_rows()[row_index], row.text);
+        assert!(!artifact.plain_rows()[row_index].contains('\u{1b}'));
+    }
+
+    #[test]
+    fn wrapped_link_rows_keep_ranges_aligned_to_the_right_row() {
+        let tab = assistant_tab("prefix words before [docs](https://example.com) after");
+        let artifact = build_transcript_rows(&tab, 20);
+        let links: Vec<_> = artifact
+            .rows
+            .iter()
+            .flat_map(|row| row.links.iter())
+            .collect();
+        assert_eq!(links.len(), 1, "a wrapped link should still map: {links:?}");
+        let row = artifact
+            .rows
+            .iter()
+            .find(|row| !row.links.is_empty())
+            .unwrap();
+        assert_eq!(&row.text[links[0].start..links[0].end], "docs");
     }
 
     #[test]

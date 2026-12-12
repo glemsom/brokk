@@ -633,6 +633,39 @@ hitboxes when the frame size changes, so a resize cannot leave stale controls
 clickable. Copy text is only ever the artifact's plain rows (no escapes or
 decoration).
 
+### Hover, links, pointer shapes, and tooltips
+
+`MouseEventKind::Moved` updates hover state only: it never starts a selection,
+captures a drag, or mutates the transcript. The hovered hitbox is resolved
+through the same `InteractionRegistry` as clicks, so tabs, transcript links,
+copy affordances, expand/collapse controls, and trust-rail copy rows all behave
+consistently. A hovered control is painted with the hover style; drag-selection
+always wins, and selection styling takes precedence over hover.
+
+Assistant markdown rows carry `LinkRange` metadata for inline markdown links and
+safe bare URLs. Only `http`, `https`, `file`, and existing local paths survive;
+control characters, malformed targets, and unsafe schemes are dropped before a
+hitbox is created. A link target is re-validated through the same
+`ctl::methods::safe_target` helper used by the escape-hatch opener, so clicking a
+link never hands an arbitrary scheme or shell fragment to the host. Links inside
+fenced code/diff cards stay plain text. Copy text remains exactly the visible
+plain rows: no escape sequences and no hidden URL metadata.
+
+Activation returns `AppAction::OpenLink(LinkTarget)`; the event loop opens it
+through `xdg-open` spawned directly (no shell) and turns failures into a
+non-fatal footer status. Pointer shapes are requested through
+`Effect::SetPointerShape` only while over a clickable surface and reset to the
+default on leave; `Effects` suppresses them unless
+`Capabilities.pointer_shapes` is set. Hovering a tab also draws a small tooltip
+with its name, role, and current status, dismissed by moving away or Esc.
+
+Keyboard traversal reaches the interactive transcript controls without taking
+keys from the composer or modal inputs. `Alt+Left`/`Alt+Right` walk links, copy
+affordances, and expand/collapse controls in visual order; Enter activates the
+focused control with the same action as a click, and Esc clears focus.
+Settings, the palette, the skill picker, autocomplete, and ordinary composer
+text keep precedence.
+
 ### Markdown components: code cards, diffs, tables
 
 `tui/markdown.rs` exposes `render_code_aware`, the transcript's markdown entry
