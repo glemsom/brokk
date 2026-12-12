@@ -12,17 +12,17 @@ expression: text
 │Brokk streams the answer,                         │  ││                      ││
 │runs bash calls in the workspace, and keeps going │  ││                      ││
 │until it has a final answer.                      │  │╰──────────────────────╯│
-│Esc interrupts a running turn; Ctrl+C quits.      │  │                        │
-│                                                  │  │╭ SANDBOX POSTURE ─────╮│
-│workspace   /tmp/brokk-tui-tests/workspace        │  ││🛡 BUBBLEWRAP          ││
-│posture     bubblewrap                            │  ││(isolated)            ││
-│                                                  │  ││                      ││
-│Shift+Enter adds a newline. Drag across these rows│  ││Filesystem: workspace ││
-│to copy them with OSC 52.                         │  ││+ session temp        ││
-│                                                  │  │╰──────────────────────╯│
+│Esc interrupts a running turn; Ctrl+C quits;      │  │                        │
+│Ctrl+S or F2 opens settings.                      │  │╭ SANDBOX POSTURE ─────╮│
+│                                                  │  ││🛡 BUBBLEWRAP          ││
+│workspace   /tmp/brokk-tui-tests/workspace        │  ││(isolated)            ││
+│posture     bubblewrap                            │  ││                      ││
+│                                                  │  ││Filesystem: workspace ││
+│Shift+Enter adds a newline. Drag across these rows│  ││+ session temp        ││
+│to copy them with OSC 52.                         │  │╰──────────────────────╯│
 ╰ drag to copy · PgUp/PgDn scroll ─────────────────╯  ╰────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter │
 │                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────╯
- Enter send   ⇧Enter newline   @ files   busy → queued        Esc · Ctrl+C · F2
+ Enter send   ⇧Enter newline   @ files   busy → queued    Esc · Ctrl+C · Ctrl+S

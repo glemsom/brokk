@@ -10,7 +10,7 @@ expression: text
 │                                                                                  │  ││        ◈  B R O K K  ◈       ││
 │Type a message and press Enter to start a turn. Brokk streams the answer,         │  ││     graphics unavailable     ││
 │runs bash calls in the workspace, and keeps going until it has a final answer.    │  ││                              ││
-│Esc interrupts a running turn; Ctrl+C quits.                                      │  ││                              ││
+│Esc interrupts a running turn; Ctrl+C quits; Ctrl+S or F2 opens settings.         │  ││                              ││
 │                                                                                  │  ││                              ││
 │workspace   /tmp/brokk-tui-tests/workspace                                        │  ││                              ││
 │posture     bubblewrap                                                            │  ││                              ││
@@ -41,4 +41,4 @@ expression: text
 │ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter for newline, Enter to execute)          │
 │                                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send   Shift+Enter newline   @ files   / skills   ·  busy → queued     Esc interrupt · Ctrl+C quit · F2 settings
+ Enter send   Shift+Enter newline   @ files   / skills   ·  busy → queued           Esc · Ctrl+C · Ctrl+S / F2 settings

@@ -194,6 +194,16 @@ impl AgentRuntime {
         })
     }
 
+    /// Swaps the sandbox and system prompt used by subsequent turns.
+    ///
+    /// Settings changes that alter the writable-path set or its model-facing
+    /// description call this on every live runtime so the next turn sees the
+    /// new environment without resetting history or the session.
+    pub fn update_session(&mut self, sandbox: Arc<Sandbox>, system_prompt: String) {
+        self.params.sandbox = sandbox;
+        self.params.system_prompt = system_prompt;
+    }
+
     /// The in-memory conversation history.
     pub fn history(&self) -> Vec<ChatMessage> {
         self.lock().history.clone()

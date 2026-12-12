@@ -50,11 +50,12 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
 use crate::tui::selection::{selected_text, Position, Selection};
+use crate::tui::settings::{SettingsAction, SettingsPane};
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::trust_panel::{Face, TrustInfo};
@@ -80,6 +81,9 @@ pub struct TuiDeps {
     pub system_prompt: String,
     /// Shared skill loader; the composer picker rescans it on open.
     pub skills: Arc<RwLock<SkillLoader>>,
+    /// Explicit config file written by the settings pane (the `--config`
+    /// override). `None` means [`Config::save`], which honors `BROKK_CONFIG`.
+    pub config_path: Option<PathBuf>,
 }
 
 /// The type of a transcript block.
@@ -168,7 +172,7 @@ impl AgentTab {
              \n\
              Type a message and press Enter to start a turn. Brokk streams the answer,\n\
              runs bash calls in the workspace, and keeps going until it has a final answer.\n\
-             Esc interrupts a running turn; Ctrl+C quits.\n\
+             Esc interrupts a running turn; Ctrl+C quits; Ctrl+S or F2 opens settings.\n\
              \n\
              workspace   {}\n\
              posture     {}\n\
@@ -275,6 +279,8 @@ pub struct App {
     pub tab_hitboxes: Vec<(Rect, usize)>,
     /// Transient footer status.
     pub status: Option<StatusLine>,
+    /// Open settings overlay, if any.
+    pub settings: Option<SettingsPane>,
     /// Frame counter for the busy spinner.
     pub spinner: usize,
     /// Set by Ctrl+C.
@@ -329,6 +335,7 @@ impl App {
             layout: LayoutAreas::default(),
             tab_hitboxes: Vec::new(),
             status: None,
+            settings: None,
             spinner: 0,
             quit: false,
         }
@@ -367,6 +374,114 @@ impl App {
         });
     }
 
+    /// Opens the settings overlay over a snapshot of the shared config.
+    pub fn open_settings(&mut self) {
+        let config = self
+            .deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        self.settings = Some(SettingsPane::new(&config));
+    }
+
+    fn apply_settings_action(&mut self, action: Option<SettingsAction>) -> AppAction {
+        match action {
+            Some(SettingsAction::Close) => {
+                self.settings = None;
+                AppAction::None
+            }
+            Some(SettingsAction::Save(config)) => {
+                self.save_settings(config);
+                AppAction::None
+            }
+            Some(SettingsAction::None) | None => AppAction::None,
+        }
+    }
+
+    /// Persists and applies a settings config without resetting the session.
+    ///
+    /// The sandbox is rebuilt only when the writable-path set changed, the
+    /// system prompt is re-rendered, and every live runtime is pointed at the
+    /// new environment for its next turn. Provider/model/context settings are
+    /// already read from the shared config at each turn start, so only the
+    /// shared `Arc<RwLock<Config>>` needs updating for them to take effect.
+    fn save_settings(&mut self, config: Config) {
+        let extras_changed = {
+            let current = self
+                .deps
+                .config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            current.sandbox.extra_writable_paths != config.sandbox.extra_writable_paths
+        };
+
+        let new_sandbox = if extras_changed {
+            let posture = if self.deps.sandbox_posture == Posture::Unsafe.label() {
+                Posture::Unsafe
+            } else {
+                Posture::Bubblewrap
+            };
+            match Sandbox::with_posture(
+                &config,
+                &self.deps.workspace,
+                self.deps.session.dir(),
+                posture,
+            ) {
+                Ok(sandbox) => Some(sandbox),
+                Err(error) => {
+                    let message = format!("cannot apply sandbox extras: {error:#}");
+                    if let Some(settings) = self.settings.as_mut() {
+                        settings.set_error(message.clone());
+                    }
+                    self.set_status(message, Duration::from_secs(6));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let saved = match &self.deps.config_path {
+            Some(path) => config.save_to(path),
+            None => config.save(),
+        };
+        if let Err(error) = saved {
+            let message = format!("could not save config: {error:#}");
+            if let Some(settings) = self.settings.as_mut() {
+                settings.set_error(message.clone());
+            }
+            self.set_status(message, Duration::from_secs(6));
+            return;
+        }
+
+        *self
+            .deps
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
+        if let Some(sandbox) = new_sandbox {
+            self.deps.sandbox = Arc::new(sandbox);
+        }
+        self.deps.system_prompt =
+            crate::prompt::system_prompt(&self.deps.workspace, &self.deps.sandbox);
+
+        for tab in &mut self.tabs {
+            if let Some(runtime) = tab.runtime.as_mut() {
+                runtime.update_session(self.deps.sandbox.clone(), self.deps.system_prompt.clone());
+            }
+        }
+
+        self.trust.model = config.provider.model.clone();
+        self.trust.context_window = config.provider.context_window;
+        self.trust.turn_cap = config.session_turn_cap;
+        self.settings = None;
+        self.set_status(
+            "✔ settings saved — provider/model apply to the next turn",
+            Duration::from_secs(4),
+        );
+    }
+
     /// Switches to a tab by index.
     pub fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
@@ -385,6 +500,11 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.quit = true;
             return AppAction::Quit;
+        }
+
+        if self.settings.is_some() {
+            let action = self.settings.as_mut().map(|pane| pane.handle_key(key));
+            return self.apply_settings_action(action);
         }
 
         // The `/` picker owns every key while it is open so filter text never
@@ -452,6 +572,13 @@ impl App {
             }
         }
 
+        if key.code == KeyCode::F(2)
+            || (key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            self.open_settings();
+            return AppAction::None;
+        }
+
         match key.code {
             KeyCode::PageUp => {
                 let step = self.layout.main_inner.height.max(1) as isize;
@@ -473,13 +600,6 @@ impl App {
             }
             KeyCode::F(1) => {
                 self.activate_tab(0);
-                return AppAction::None;
-            }
-            KeyCode::F(2) => {
-                self.set_status(
-                    "Settings pane arrives with ticket #14",
-                    Duration::from_secs(2),
-                );
                 return AppAction::None;
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -707,6 +827,11 @@ impl App {
 
     /// Handles one mouse event.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> AppAction {
+        if self.settings.is_some() {
+            let action = self.settings.as_mut().map(|pane| pane.handle_mouse(mouse));
+            return self.apply_settings_action(action);
+        }
+
         let layout = self.layout;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1208,6 +1333,12 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_composer(frame, &areas, app);
     render_skill_picker(frame, &areas, app);
     app.autocomplete.render(frame, areas.composer_input);
+    if app.settings.is_some() {
+        let area = frame.area();
+        if let Some(settings) = app.settings.as_mut() {
+            settings.render(frame, area);
+        }
+    }
     app.layout = areas;
 }
 
@@ -1459,9 +1590,9 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         ])
     };
     let right = if footer.width < 100 {
-        "Esc · Ctrl+C · F2 "
+        "Esc · Ctrl+C · Ctrl+S "
     } else {
-        "Esc interrupt · Ctrl+C quit · F2 settings "
+        "Esc · Ctrl+C · Ctrl+S / F2 settings "
     };
     let left_area = Rect::new(
         footer.x.saturating_add(1),
@@ -1881,6 +2012,7 @@ mod tests {
             sandbox: Arc::new(sandbox),
             system_prompt: "You are Brokk.".to_string(),
             skills,
+            config_path: None,
         }
     }
 
@@ -1928,6 +2060,7 @@ mod tests {
                 sandbox: Arc::new(sandbox),
                 system_prompt: "You are Brokk.".to_string(),
                 skills: Arc::new(RwLock::new(loader)),
+                config_path: None,
             },
             None,
         )
@@ -2771,5 +2904,186 @@ mod tests {
             vec!["first".to_string(), "second".to_string()]
         );
         assert!(app.drain_pending_dispatches().is_empty());
+    }
+
+    fn type_into_settings(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+    }
+
+    fn settings_clear_field(app: &mut App) {
+        app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+        for _ in 0..200 {
+            app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE));
+        }
+    }
+
+    fn settings_navigate_to(app: &mut App, target: crate::tui::settings::Target) {
+        for _ in 0..64 {
+            if app
+                .settings
+                .as_ref()
+                .is_some_and(|pane| pane.selected_target() == target)
+            {
+                return;
+            }
+            app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+        }
+        panic!("settings target {target:?} not reachable");
+    }
+
+    #[test]
+    fn ctrl_s_and_f2_open_settings_and_esc_closes_without_saving() {
+        let mut app = sample_app();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        app.deps.config_path = Some(path.clone());
+
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(app.settings.is_some());
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.settings.is_none());
+
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.settings.is_some());
+
+        // Edit the model, then Esc: the working copy is discarded.
+        settings_navigate_to(&mut app, crate::tui::settings::Target::Model);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        settings_clear_field(&mut app);
+        type_into_settings(&mut app, "discarded-model");
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        assert!(app.settings.is_none());
+        assert_eq!(app.deps.config.read().unwrap().provider.model, "gpt-5");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn settings_footer_documents_the_shortcut() {
+        let mut app = sample_app();
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("Ctrl+S"), "{text}");
+    }
+
+    #[test]
+    fn saved_extras_rebuild_the_sandbox_and_system_prompt() {
+        let mut app = sample_app();
+        app.deps.sandbox_posture = "unsafe".to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let extra = dir.path().join("extra-writable");
+        app.deps.config_path = Some(path.clone());
+
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        settings_navigate_to(&mut app, crate::tui::settings::Target::AddExtra);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        type_into_settings(&mut app, &extra.display().to_string());
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+        assert!(app.settings.is_none(), "{:?}", app.settings);
+        assert_eq!(
+            app.deps.sandbox.writable().extras,
+            vec![extra.clone()],
+            "sandbox should be rebuilt with the new extras"
+        );
+        assert!(
+            app.deps
+                .system_prompt
+                .contains(&extra.display().to_string()),
+            "system prompt should describe the new writable path"
+        );
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.sandbox.extra_writable_paths, vec![extra]);
+        assert_eq!(
+            app.deps
+                .config
+                .read()
+                .unwrap()
+                .sandbox
+                .extra_writable_paths
+                .len(),
+            1
+        );
+    }
+
+    struct ModelRecordingFactory {
+        seen: std::sync::Mutex<Vec<crate::config::ProviderConfig>>,
+    }
+
+    struct DoneProvider;
+
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for DoneProvider {
+        fn name(&self) -> &str {
+            "done"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            _request: crate::provider::ProviderRequest,
+            tx: tokio::sync::mpsc::Sender<anyhow::Result<crate::provider::StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            let _ = tx.send(Ok(crate::provider::StreamEvent::Done)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_provider_and_model_apply_to_the_next_turn() {
+        let mut app = sample_app();
+        app.deps.sandbox_posture = "unsafe".to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        app.deps.config_path = Some(path);
+
+        let factory = Arc::new(ModelRecordingFactory {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let recorded = factory.clone();
+        app.deps.provider_factory = Arc::new(move |config| {
+            recorded
+                .seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(config.clone());
+            Ok(Arc::new(DoneProvider))
+        });
+
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        settings_navigate_to(&mut app, crate::tui::settings::Target::Model);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        settings_clear_field(&mut app);
+        type_into_settings(&mut app, "next-model");
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+        assert!(app.settings.is_none());
+        assert_eq!(app.deps.config.read().unwrap().provider.model, "next-model");
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        app.start_turn("hi".to_string(), &tx).unwrap();
+        while let Some((index, event)) = rx.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+
+        let seen = factory
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].model, "next-model");
     }
 }

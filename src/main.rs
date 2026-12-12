@@ -214,6 +214,7 @@ fn run(cli: Cli) -> ExitCode {
         provider_factory: Arc::new(brokk::provider::build),
         sandbox: Arc::new(sandbox),
         skills,
+        config_path: cli.config,
     };
 
     let ui_result = runtime.block_on(tui::run(deps));
