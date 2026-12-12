@@ -105,6 +105,108 @@ pub fn format_elapsed(elapsed: Duration) -> String {
     format!("{:.1}s", elapsed.as_secs_f64())
 }
 
+/// Whether a completed outcome represents a failed call worth retrying.
+///
+/// `exit_code` is `None` when a signal Brokk did not send killed the process;
+/// timeouts and interrupts both report exit 124, so they count as failures too.
+pub fn tool_call_failed(outcome: &BashOutcome) -> bool {
+    !matches!(outcome.exit_code, Some(0))
+}
+
+/// Stable per-call data needed to retry a failed `bash` call after its turn
+/// ends, keyed by provider call id on the tab.
+///
+/// Retry never re-runs the shell from the UI: it builds a compact message with
+/// the original command and a short failure summary, then starts a normal
+/// agent turn through [`crate::tui::App::start_turn_in`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryCall {
+    /// Provider call id the failed card used.
+    pub call_id: String,
+    /// Exact command the model originally asked to run.
+    pub command: String,
+    /// Completion outcome captured at `ToolCallFinished`.
+    pub outcome: BashOutcome,
+}
+
+impl RetryCall {
+    /// Captures retry data for a failed card.
+    pub fn new(
+        call_id: impl Into<String>,
+        command: impl Into<String>,
+        outcome: BashOutcome,
+    ) -> Self {
+        Self {
+            call_id: call_id.into(),
+            command: command.into(),
+            outcome,
+        }
+    }
+
+    /// A compact one-line failure summary (exit code, signal, timeout, or
+    /// interrupt).
+    pub fn summary(&self) -> String {
+        let outcome = &self.outcome;
+        if outcome.interrupted {
+            "interrupted".to_string()
+        } else if outcome.timed_out {
+            "timed out (exit 124)".to_string()
+        } else if let Some(code) = outcome.exit_code {
+            format!("exit {code}")
+        } else if let Some(signal) = outcome.signal {
+            format!("signal {signal}")
+        } else {
+            "failed".to_string()
+        }
+    }
+
+    /// The first non-empty output lines, capped for a compact retry message.
+    pub fn error_lines(&self) -> Vec<String> {
+        self.outcome
+            .inline
+            .then(|| tool_output_lines(&self.outcome))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|line| !line.trim().is_empty())
+            .take(RETRY_ERROR_LINES)
+            .map(|line| {
+                if line.chars().count() > RETRY_ERROR_LINE_WIDTH {
+                    let mut shortened: String = line.chars().take(RETRY_ERROR_LINE_WIDTH).collect();
+                    shortened.push('…');
+                    shortened
+                } else {
+                    line
+                }
+            })
+            .collect()
+    }
+
+    /// Builds the visible user message a retry starts a turn with.
+    pub fn prompt(&self) -> String {
+        let mut prompt =
+            String::from("Retry this failed bash call. Diagnose the failure and try again.\n\n");
+        prompt.push_str("Command:\n");
+        prompt.push_str(&self.command);
+        prompt.push_str("\n\nFailure: ");
+        prompt.push_str(&self.summary());
+        let lines = self.error_lines();
+        if !lines.is_empty() {
+            prompt.push_str("\nFirst output lines:\n");
+            for line in lines {
+                prompt.push_str(&line);
+                prompt.push('\n');
+            }
+        }
+        prompt.pop();
+        prompt
+    }
+}
+
+/// Leading output lines included in a retry message.
+pub const RETRY_ERROR_LINES: usize = 3;
+/// Maximum characters per output line included in a retry message.
+pub const RETRY_ERROR_LINE_WIDTH: usize = 200;
+
 /// Extracts the plain output lines a completed card should show.
 pub fn tool_output_lines(outcome: &BashOutcome) -> Vec<String> {
     if !outcome.inline {
@@ -630,13 +732,44 @@ fn append_block_rows(artifact: &mut TranscriptArtifact, kind: BlockKind, body: &
         for markdown::MarkdownRow {
             spans,
             copy,
+            links,
             wrappable,
         } in markdown::render_code_aware(body, body_style, width as u16)
         {
             if wrappable {
                 let line = Line::from(spans);
-                for wrapped in wrap_line_spans(&line, width) {
-                    artifact.rows.push(TranscriptRow::from_spans(wrapped));
+                for (wrapped, offset) in wrap_line_spans_with_offsets(&line, width) {
+                    let row_index = artifact.rows.len();
+                    let mut row = TranscriptRow::from_spans(wrapped);
+                    let row_width = row.text.width();
+                    for link in &links {
+                        let start = link.start.max(offset);
+                        let end = link.end.min(offset + row_width);
+                        if start >= end {
+                            continue;
+                        }
+                        let range = LinkRange {
+                            start: start - offset,
+                            end: end - offset,
+                            target: link.target.clone(),
+                        };
+                        let rect_width = (range.end - range.start).min(u16::MAX as usize) as u16;
+                        if rect_width > 0 {
+                            artifact.hitboxes.push(Hitbox {
+                                rect: Rect::new(
+                                    range.start.min(u16::MAX as usize) as u16,
+                                    row_index.min(u16::MAX as usize) as u16,
+                                    rect_width,
+                                    1,
+                                ),
+                                action: HitboxAction::OpenLink(range.target.clone()),
+                                priority: PRIORITY_TRANSCRIPT,
+                                z: 2,
+                            });
+                        }
+                        row.links.push(range);
+                    }
+                    artifact.rows.push(row);
                 }
             } else {
                 if let Some(copy) = copy {
@@ -706,6 +839,7 @@ fn append_tool_card_rows(
     artifact: &mut TranscriptArtifact,
     card: &ToolCard,
     expanded: bool,
+    can_retry: bool,
     width: usize,
     now: Instant,
 ) {
@@ -781,6 +915,20 @@ fn append_tool_card_rows(
         .rows
         .push(plain_row(format!("  {status_text}"), status_style));
 
+    // Retry is offered only for a failed call whose turn has ended; activating
+    // it starts a normal agent turn with the command and a compact failure
+    // summary. The shell never executes the command itself.
+    if can_retry {
+        push_control_row(
+            artifact,
+            "  ↻ retry failed call".to_string(),
+            HitboxAction::Retry {
+                call_id: card.key().to_string(),
+            },
+            width,
+        );
+    }
+
     // Output: plain selectable rows in both collapsed and expanded states.
     if let Some(outcome) = &card.outcome {
         let lines = tool_output_lines(outcome);
@@ -851,6 +999,7 @@ pub fn build_transcript_rows_with_cell(
                 &mut artifact,
                 card,
                 tab.expanded_calls.contains(card.key()),
+                !tab.is_busy() && tab.retry_calls.contains_key(card.key()),
                 width,
                 now,
             ),
@@ -875,10 +1024,23 @@ pub fn build_transcript_rows_with_cell(
 
 /// Wraps a styled markdown line to `width` columns, preserving span styles.
 pub(crate) fn wrap_line_spans(line: &Line<'static>, width: usize) -> Vec<Vec<Span<'static>>> {
+    wrap_line_spans_with_offsets(line, width)
+        .into_iter()
+        .map(|(spans, _)| spans)
+        .collect()
+}
+
+/// Wraps a styled line, returning each wrapped row together with the display
+/// column offset where it starts in the original unwrapped row.
+pub(crate) fn wrap_line_spans_with_offsets(
+    line: &Line<'static>,
+    width: usize,
+) -> Vec<(Vec<Span<'static>>, usize)> {
     let width = width.max(1);
-    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut rows: Vec<(Vec<Span<'static>>, usize)> = Vec::new();
     let mut current: Vec<Span<'static>> = Vec::new();
     let mut current_width = 0usize;
+    let mut row_offset = 0usize;
 
     for span in &line.spans {
         let mut buffer = String::new();
@@ -888,7 +1050,8 @@ pub(crate) fn wrap_line_spans(line: &Line<'static>, width: usize) -> Vec<Vec<Spa
                 if !buffer.is_empty() {
                     current.push(Span::styled(std::mem::take(&mut buffer), span.style));
                 }
-                rows.push(std::mem::take(&mut current));
+                rows.push((std::mem::take(&mut current), row_offset));
+                row_offset += current_width;
                 current_width = 0;
             }
             buffer.push(ch);
@@ -900,7 +1063,7 @@ pub(crate) fn wrap_line_spans(line: &Line<'static>, width: usize) -> Vec<Vec<Spa
     }
 
     if !current.is_empty() || rows.is_empty() {
-        rows.push(current);
+        rows.push((current, row_offset));
     }
     rows
 }
@@ -911,7 +1074,20 @@ pub fn styled_transcript_row(
     index: usize,
     selection: &Selection,
 ) -> Line<'static> {
-    if row.text.is_empty() || selection.is_empty() {
+    styled_transcript_row_with_hover(row, index, selection, None)
+}
+
+/// Applies selection and hover styling to one transcript row.
+///
+/// Selection wins over hover, so a drag never loses its highlight to a
+/// pointer resting over a hitbox.
+pub fn styled_transcript_row_with_hover(
+    row: &TranscriptRow,
+    index: usize,
+    selection: &Selection,
+    hover: Option<(usize, usize)>,
+) -> Line<'static> {
+    if row.text.is_empty() || (selection.is_empty() && hover.is_none()) {
         return Line::from(row.spans.clone());
     }
 
@@ -919,40 +1095,39 @@ pub fn styled_transcript_row(
     let mut col = 0usize;
     for span in &row.spans {
         let mut buffer = String::new();
-        let mut run_selected: Option<bool> = None;
+        let mut run_state: Option<(bool, bool)> = None;
         for ch in span.content.chars() {
             let ch_width = ch.width().unwrap_or(0);
-            let selected = selection.contains(index, col)
-                || (ch_width > 1 && selection.contains(index, col.saturating_add(1)));
-            if let Some(previous) = run_selected {
-                if previous != selected {
-                    let style = if previous {
-                        run_style(true, span.style)
-                    } else {
-                        span.style
-                    };
+            let selected = !selection.is_empty()
+                && (selection.contains(index, col)
+                    || (ch_width > 1 && selection.contains(index, col.saturating_add(1))));
+            let hovered = hover.is_some_and(|(start, end)| col >= start && col < end);
+            if let Some(previous) = run_state {
+                if previous != (selected, hovered) {
+                    let style = row_char_style(selected, hovered, span.style);
                     spans.push(Span::styled(std::mem::take(&mut buffer), style));
                 }
             }
-            run_selected = Some(selected);
+            run_state = Some((selected, hovered));
             buffer.push(ch);
             col += ch_width;
         }
         if !buffer.is_empty() {
-            let style = if run_selected == Some(true) {
-                run_style(true, span.style)
-            } else {
-                span.style
-            };
-            spans.push(Span::styled(buffer, style));
+            let (selected, hovered) = run_state.unwrap_or((false, false));
+            spans.push(Span::styled(
+                buffer,
+                row_char_style(selected, hovered, span.style),
+            ));
         }
     }
     Line::from(spans)
 }
 
-fn run_style(selected: bool, base: Style) -> Style {
+fn row_char_style(selected: bool, hovered: bool, base: Style) -> Style {
     if selected {
         Style::default().fg(theme::BG).bg(theme::ACCENT)
+    } else if hovered {
+        theme::hover()
     } else {
         base
     }
@@ -1199,6 +1374,58 @@ mod tests {
         for row in &artifact.rows {
             assert!(row.links.is_empty(), "code rows must not carry links");
         }
+    }
+
+    #[test]
+    fn assistant_markdown_links_produce_open_link_hitboxes_without_leaking_targets() {
+        let tab = assistant_tab("Read [the docs](https://example.com/secret) now.");
+        let artifact = build_transcript_rows(&tab, 80);
+
+        let (row_index, row) = artifact
+            .rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.text.contains("the docs"))
+            .expect("row with link label");
+        assert_eq!(row.links.len(), 1);
+        let link = &row.links[0];
+        assert_eq!(
+            link.target,
+            LinkTarget::Url("https://example.com/secret".into())
+        );
+        assert_eq!(&row.text[link.start..link.end], "the docs");
+
+        let hit = artifact
+            .hitboxes
+            .iter()
+            .find(|hitbox| hitbox.action == HitboxAction::OpenLink(link.target.clone()))
+            .expect("open-link hitbox");
+        assert_eq!(hit.rect.y as usize, row_index);
+        assert_eq!(hit.rect.x as usize, link.start);
+        assert_eq!(hit.rect.width as usize, link.end - link.start);
+
+        // Copy text is exactly the visible row: no escapes and no hidden URL
+        // metadata beyond whatever the renderer actually shows.
+        assert_eq!(artifact.plain_rows()[row_index], row.text);
+        assert!(!artifact.plain_rows()[row_index].contains('\u{1b}'));
+    }
+
+    #[test]
+    fn wrapped_link_rows_keep_ranges_aligned_to_the_right_row() {
+        let tab = assistant_tab("prefix words before [docs](https://example.com) after");
+        let artifact = build_transcript_rows(&tab, 20);
+        let links: Vec<_> = artifact
+            .rows
+            .iter()
+            .flat_map(|row| row.links.iter())
+            .collect();
+        assert_eq!(links.len(), 1, "a wrapped link should still map: {links:?}");
+        let row = artifact
+            .rows
+            .iter()
+            .find(|row| !row.links.is_empty())
+            .unwrap();
+        assert_eq!(&row.text[links[0].start..links[0].end], "docs");
     }
 
     #[test]
@@ -1457,5 +1684,97 @@ mod tests {
         let visible = build_transcript_rows(&tab, 80).plain_rows().join("\n");
         assert!(visible.contains("✖ failed · exit 101 · 2.5s"), "{visible}");
         assert!(visible.contains("boom"), "{visible}");
+    }
+
+    fn retry_from(card: &ToolCard) -> RetryCall {
+        RetryCall::new(
+            card.call_id.clone(),
+            card.command.clone(),
+            card.outcome.clone().expect("completed card"),
+        )
+    }
+
+    #[test]
+    fn retry_affordance_is_offered_only_for_a_recorded_failed_call() {
+        let mut failed =
+            ToolCard::new("call-1", "cargo test", 30).with_fixed_elapsed(Duration::from_secs(1));
+        failed.finish(outcome_with_lines(&["boom".to_string()], 101));
+        let mut tab = tool_tab(failed.clone());
+
+        let artifact = build_transcript_rows(&tab, 80);
+        assert!(artifact
+            .hitboxes
+            .iter()
+            .all(|hitbox| !matches!(hitbox.action, HitboxAction::Retry { .. })));
+        assert!(!artifact.plain_rows().join("\n").contains("retry"));
+
+        tab.retry_calls.insert("call-1".into(), retry_from(&failed));
+        let artifact = build_transcript_rows(&tab, 80);
+        assert!(artifact
+            .plain_rows()
+            .join("\n")
+            .contains("retry failed call"));
+        assert!(artifact.hitboxes.iter().any(|hitbox| {
+            hitbox.action
+                == HitboxAction::Retry {
+                    call_id: "call-1".into(),
+                }
+        }));
+    }
+
+    #[test]
+    fn retry_affordance_is_hidden_while_the_tab_is_busy() {
+        let mut failed =
+            ToolCard::new("call-1", "cargo test", 30).with_fixed_elapsed(Duration::from_secs(1));
+        failed.finish(outcome_with_lines(&["boom".to_string()], 101));
+        let mut tab = tool_tab(failed.clone());
+        tab.retry_calls.insert("call-1".into(), retry_from(&failed));
+        tab.cancel = Some(tokio_util::sync::CancellationToken::new());
+
+        let artifact = build_transcript_rows(&tab, 80);
+        assert!(artifact
+            .hitboxes
+            .iter()
+            .all(|hitbox| !matches!(hitbox.action, HitboxAction::Retry { .. })));
+    }
+
+    #[test]
+    fn retry_prompt_carries_the_command_and_compact_failure_summary() {
+        let outcome = outcome_with_lines(
+            &[
+                "error: expected `;`".to_string(),
+                "error: aborting due to previous error".to_string(),
+                "third line".to_string(),
+                "fourth line".to_string(),
+            ],
+            101,
+        );
+        let retry = RetryCall::new("call-1", "cargo check", outcome);
+        let prompt = retry.prompt();
+
+        assert!(prompt.contains("Command:\ncargo check"), "{prompt}");
+        assert!(prompt.contains("Failure: exit 101"), "{prompt}");
+        assert!(prompt.contains("error: expected `;`"), "{prompt}");
+        assert!(prompt.contains("third line"), "{prompt}");
+        assert!(!prompt.contains("fourth line"), "{prompt}");
+    }
+
+    #[test]
+    fn failure_summary_covers_signal_timeout_and_interrupt() {
+        let mut outcome = outcome_with_lines(&[], 1);
+        outcome.exit_code = None;
+        outcome.signal = Some(9);
+        assert_eq!(RetryCall::new("c", "x", outcome).summary(), "signal 9");
+
+        let mut outcome = outcome_with_lines(&[], 124);
+        outcome.timed_out = true;
+        assert_eq!(
+            RetryCall::new("c", "x", outcome).summary(),
+            "timed out (exit 124)"
+        );
+
+        let mut outcome = outcome_with_lines(&[], 124);
+        outcome.interrupted = true;
+        assert_eq!(RetryCall::new("c", "x", outcome).summary(), "interrupted");
     }
 }

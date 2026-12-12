@@ -17,6 +17,7 @@ use ratatui::text::{Line, Span};
 use tui_markdown::{from_str_with_options, BuiltinCodeTheme, Options, StyleSheet};
 use unicode_width::UnicodeWidthStr;
 
+use super::transcript::{LinkRange, LinkTarget};
 use crate::tui::theme;
 
 /// Default table/code wrap width when a caller does not know the pane width.
@@ -161,6 +162,8 @@ pub struct MarkdownRow {
     pub spans: Vec<Span<'static>>,
     /// Optional exact-copy region on this row.
     pub copy: Option<CopyRegion>,
+    /// Rich link metadata for safe inline links and bare URLs.
+    pub links: Vec<LinkRange>,
     /// Whether the transcript may wrap this row to the pane width. Code card
     /// rows stay on one source line so their text remains exact.
     pub wrappable: bool,
@@ -396,6 +399,7 @@ fn code_header(block: &CodeBlock, width: usize) -> MarkdownRow {
             width: 6,
             text: block.code.clone(),
         }),
+        links: Vec::new(),
         wrappable: false,
     }
 }
@@ -441,6 +445,7 @@ fn code_line_row(line: &str, is_diff: bool) -> MarkdownRow {
     MarkdownRow {
         spans,
         copy: None,
+        links: Vec::new(),
         wrappable: false,
     }
 }
@@ -457,9 +462,199 @@ fn code_card_rows(block: &CodeBlock, width: usize) -> Vec<MarkdownRow> {
             card_border(),
         )],
         copy: None,
+        links: Vec::new(),
         wrappable: false,
     });
     rows
+}
+
+/// Extracts a safe link target from raw markdown link text.
+///
+/// Only `http`, `https`, `file`, and existing local paths survive. Unsafe
+/// schemes, control characters, and malformed targets return `None` and are
+/// never handed to the host opener.
+fn link_target(raw: &str) -> Option<LinkTarget> {
+    let raw = raw.trim();
+    let raw = raw
+        .strip_prefix('<')
+        .and_then(|inner| inner.strip_suffix('>'))
+        .unwrap_or(raw)
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let safe = crate::ctl::methods::safe_target(raw)?;
+    match url::Url::parse(&safe) {
+        Ok(_) => Some(LinkTarget::Url(safe)),
+        Err(_) => Some(LinkTarget::File(std::path::PathBuf::from(safe))),
+    }
+}
+
+/// Parses `[label](target)` starting at `open`, returning the safe descriptor
+/// (if any) and the byte offset just past the closing paren.
+fn parse_inline_link(source: &str, open: usize) -> Option<(Option<(String, LinkTarget)>, usize)> {
+    let after = &source[open + 1..];
+    let label_end = after.find(']')?;
+    let label = &after[..label_end];
+    let close_bracket = open + 1 + label_end;
+    if !source[close_bracket + 1..].starts_with('(') {
+        return None;
+    }
+    let target_start = close_bracket + 2;
+    let target_len = source[target_start..].find(')')?;
+    let raw_target = &source[target_start..target_start + target_len];
+    let end = target_start + target_len + 1;
+    if raw_target.chars().any(char::is_control) {
+        return Some((None, end));
+    }
+    // An optional markdown title follows the target in quotes; the target is
+    // the first token unless the target itself was angle-bracketed.
+    let target_text = if raw_target.trim_start().starts_with('<') {
+        raw_target
+            .split_once('<')
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .map(|(inner, _)| inner)
+            .unwrap_or(raw_target)
+    } else {
+        raw_target.split_whitespace().next().unwrap_or("")
+    };
+    Some((
+        link_target(target_text).map(|target| (label.to_string(), target)),
+        end,
+    ))
+}
+
+fn strip_inline_markup(label: &str) -> String {
+    label
+        .chars()
+        .filter(|ch| !matches!(ch, '*' | '_' | '`' | '~'))
+        .collect()
+}
+
+fn is_url_boundary(source: &str, index: usize) -> bool {
+    if index == 0 {
+        return true;
+    }
+    source[..index]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_')
+}
+
+fn bare_url_at(source: &str, index: usize) -> Option<(String, LinkTarget, usize)> {
+    let rest = &source[index..];
+    let lower = rest.to_ascii_lowercase();
+    if !lower.starts_with("http://")
+        && !lower.starts_with("https://")
+        && !lower.starts_with("file://")
+    {
+        return None;
+    }
+    if !is_url_boundary(source, index) {
+        return None;
+    }
+    let end = rest
+        .char_indices()
+        .find(|(_, ch)| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '<' | '>' | '"' | '\'' | '`' | '[' | ']' | '{' | '}' | '|'
+                )
+        })
+        .map(|(offset, _)| offset)
+        .unwrap_or(rest.len());
+    let mut candidate = &rest[..end];
+    loop {
+        let trimmed =
+            candidate.trim_end_matches(|ch: char| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'));
+        if trimmed.ends_with(')') && trimmed.matches(')').count() > trimmed.matches('(').count() {
+            candidate = &trimmed[..trimmed.len() - 1];
+            continue;
+        }
+        candidate = trimmed;
+        break;
+    }
+    if candidate.is_empty() {
+        return None;
+    }
+    let target = link_target(candidate)?;
+    Some((candidate.to_string(), target, index + candidate.len()))
+}
+
+/// Finds safe inline markdown links and bare URLs in one markdown segment.
+fn extract_inline_links(source: &str) -> Vec<(String, LinkTarget)> {
+    let mut links = Vec::new();
+    let mut index = 0;
+    while index < source.len() {
+        let ch = source[index..].chars().next().unwrap_or('\0');
+        if ch == '[' {
+            if let Some((descriptor, end)) = parse_inline_link(source, index) {
+                if let Some(descriptor) = descriptor {
+                    links.push(descriptor);
+                }
+                index = end;
+                continue;
+            }
+        }
+        if matches!(ch, 'h' | 'H' | 'f' | 'F') {
+            if let Some((display, target, end)) = bare_url_at(source, index) {
+                links.push((display, target));
+                index = end;
+                continue;
+            }
+        }
+        index += ch.len_utf8();
+    }
+    links
+}
+
+fn row_plain_text(row: &MarkdownRow) -> String {
+    row.spans.iter().map(|span| span.content.as_ref()).collect()
+}
+
+fn find_display_text(text: &str, from: usize, label: &str) -> Option<(usize, usize)> {
+    if from > text.len() {
+        return None;
+    }
+    let stripped = strip_inline_markup(label);
+    for candidate in [label, stripped.as_str()] {
+        if candidate.is_empty() {
+            continue;
+        }
+        if let Some(offset) = text[from..].find(candidate) {
+            return Some((from + offset, candidate.len()));
+        }
+    }
+    None
+}
+
+/// Attaches link ranges to rendered rows by matching their display text in
+/// source order. Blank lines and surrounding markup do not disturb the order.
+fn attach_links(rows: &mut [MarkdownRow], descriptors: Vec<(String, LinkTarget)>) {
+    use std::collections::HashMap;
+
+    let plains: Vec<String> = rows.iter().map(row_plain_text).collect();
+    let mut row_cursor = 0usize;
+    let mut used: HashMap<usize, usize> = HashMap::new();
+    for (label, target) in descriptors {
+        for row_index in row_cursor..rows.len() {
+            let from = used.get(&row_index).copied().unwrap_or(0);
+            if let Some((start_byte, len)) = find_display_text(&plains[row_index], from, &label) {
+                let before = &plains[row_index][..start_byte];
+                let start = before.width();
+                let end = start + plains[row_index][start_byte..start_byte + len].width();
+                rows[row_index].links.push(LinkRange {
+                    start,
+                    end,
+                    target: target.clone(),
+                });
+                used.insert(row_index, start_byte + len);
+                row_cursor = row_index;
+                break;
+            }
+        }
+    }
 }
 
 /// Renders markdown with fenced code blocks as cards.
@@ -479,10 +674,21 @@ pub fn render_code_aware(markdown: &str, base: Style, width: u16) -> Vec<Markdow
                 if text.trim().is_empty() {
                     continue;
                 }
-                for line in render_with_width(text, base, width as u16) {
+                let mut segment_rows: Vec<MarkdownRow> =
+                    render_with_width(text, base, width as u16)
+                        .into_iter()
+                        .map(|line| MarkdownRow {
+                            spans: line.spans,
+                            copy: None,
+                            links: Vec::new(),
+                            wrappable: true,
+                        })
+                        .collect();
+                attach_links(&mut segment_rows, extract_inline_links(text));
+                for row in segment_rows {
                     // `tui-markdown` may emit its own surrounding blank line;
                     // keep exactly one between a card and the next block.
-                    let blank = line.spans.iter().all(|span| span.content.is_empty());
+                    let blank = row.spans.iter().all(|span| span.content.is_empty());
                     if blank
                         && (after_card
                             || rows
@@ -491,11 +697,7 @@ pub fn render_code_aware(markdown: &str, base: Style, width: u16) -> Vec<Markdow
                     {
                         continue;
                     }
-                    rows.push(MarkdownRow {
-                        spans: line.spans,
-                        copy: None,
-                        wrappable: true,
-                    });
+                    rows.push(row);
                 }
                 after_card = false;
             }
@@ -508,6 +710,7 @@ pub fn render_code_aware(markdown: &str, base: Style, width: u16) -> Vec<Markdow
                     rows.push(MarkdownRow {
                         spans: vec![Span::styled(String::new(), base)],
                         copy: None,
+                        links: Vec::new(),
                         wrappable: true,
                     });
                 }
@@ -515,6 +718,7 @@ pub fn render_code_aware(markdown: &str, base: Style, width: u16) -> Vec<Markdow
                 rows.push(MarkdownRow {
                     spans: vec![Span::styled(String::new(), base)],
                     copy: None,
+                    links: Vec::new(),
                     wrappable: true,
                 });
                 after_card = true;
@@ -722,6 +926,85 @@ mod tests {
                 "code must not become a clickable link: {span:?}"
             );
         }
+        assert!(
+            rows.iter().all(|row| row.links.is_empty()),
+            "code rows must not carry link metadata"
+        );
+    }
+
+    #[test]
+    fn markdown_links_carry_safe_targets_and_display_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, b"notes").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let markdown = format!("See [docs](https://example.com) and [notes]({path}) here.");
+
+        let rows = render_code_aware(&markdown, panel_style(), 80);
+        let links: Vec<_> = rows.iter().flat_map(|row| row.links.iter()).collect();
+
+        assert_eq!(links.len(), 2, "expected two rich links: {links:?}");
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Url("https://example.com".into())
+        );
+        assert_eq!(links[1].target, LinkTarget::File(file));
+
+        let text = rendered_text(&rows);
+        for link in links {
+            let label = match &link.target {
+                LinkTarget::Url(_) => "docs",
+                LinkTarget::File(_) => "notes",
+            };
+            let start = text.find(label).expect("label in rendered text");
+            assert_eq!(link.start, start);
+            assert_eq!(link.end, start + label.len());
+        }
+        assert!(
+            !text.contains('\u{1b}'),
+            "escape sequence leaked into rows: {text:?}"
+        );
+    }
+
+    #[test]
+    fn bare_urls_become_links_and_unsafe_targets_are_ignored() {
+        let markdown =
+            "visit https://example.com/a?b=1. or [bad](javascript:alert(1)) or [bad2](vbscript:x)";
+        let rows = render_code_aware(markdown, panel_style(), 80);
+        let links: Vec<_> = rows.iter().flat_map(|row| row.links.iter()).collect();
+
+        assert_eq!(links.len(), 1, "only the safe URL is a link: {links:?}");
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Url("https://example.com/a?b=1".into())
+        );
+        let text = rendered_text(&rows);
+        let start = text.find("https://example.com/a?b=1").unwrap();
+        assert_eq!(links[0].start, start);
+        assert_eq!(links[0].end, start + "https://example.com/a?b=1".len());
+        assert!(
+            !links
+                .iter()
+                .any(|link| matches!(&link.target, LinkTarget::Url(url) if url.contains("javascript") || url.contains("vbscript"))),
+            "unsafe schemes must not become links: {links:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_or_control_character_targets_are_ignored() {
+        let markdown = "[x](https://example.com\nnext) [y](<https://example.com/ok>)";
+        let rows = render_code_aware(markdown, panel_style(), 80);
+        let links: Vec<_> = rows.iter().flat_map(|row| row.links.iter()).collect();
+
+        assert_eq!(
+            links.len(),
+            1,
+            "only the well-formed target survives: {links:?}"
+        );
+        assert_eq!(
+            links[0].target,
+            LinkTarget::Url("https://example.com/ok".into())
+        );
     }
 
     #[test]

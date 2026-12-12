@@ -225,6 +225,15 @@ impl CtlHandler for HostCtl {
     }
 }
 
+/// Returns the validated target when it is safe to hand to the host opener.
+///
+/// Shared by the escape-hatch handler and the TUI transcript links so both
+/// accept exactly the same targets: `http`, `https`, or `file` URLs, or an
+/// existing local path. Unsafe schemes and control characters are rejected.
+pub fn safe_target(target: &str) -> Option<String> {
+    validate_target(target).ok()
+}
+
 /// Rejects empty/control-character targets and non-browser URL schemes.
 ///
 /// A plain path must exist on the host; a URL must use `http`, `https`, or
@@ -407,6 +416,29 @@ mod tests {
             assert!(!error.to_string().is_empty(), "target {target:?}");
         }
         assert!(opener.targets().is_empty());
+    }
+
+    #[test]
+    fn safe_target_accepts_browser_urls_and_existing_paths_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, b"notes").unwrap();
+
+        assert_eq!(
+            safe_target("https://example.com/a?b=c"),
+            Some("https://example.com/a?b=c".to_string())
+        );
+        assert_eq!(
+            safe_target("file:///tmp/x"),
+            Some("file:///tmp/x".to_string())
+        );
+        assert_eq!(
+            safe_target(&file.to_string_lossy()),
+            Some(file.to_string_lossy().into_owned())
+        );
+        assert_eq!(safe_target("/definitely/not/here"), None);
+        assert_eq!(safe_target("javascript:alert(1)"), None);
+        assert_eq!(safe_target("https://example.com\nnext"), None);
     }
 
     #[tokio::test]

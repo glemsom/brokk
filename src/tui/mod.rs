@@ -62,7 +62,7 @@ use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
-use crate::tui::effects::{ChromeSnapshot, ChromeState, TerminalChrome};
+use crate::tui::effects::{ChromeSnapshot, ChromeState, PointerShape, TerminalChrome};
 use crate::tui::inline_images::{InlineImage, InlineImageController, ZoomImage};
 use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
@@ -70,8 +70,9 @@ use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
-    build_transcript_rows_with_cell, Hitbox, HitboxAction, InteractionRegistry, ToolCard,
-    TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL, PRIORITY_TRANSCRIPT,
+    build_transcript_rows_with_cell, tool_call_failed, Hitbox, HitboxAction, InteractionRegistry,
+    LinkTarget, RetryCall, ToolCard, TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL,
+    PRIORITY_TRANSCRIPT,
 };
 use crate::tui::trust_panel::{Face, TrustInfo};
 
@@ -163,6 +164,16 @@ impl TabStatus {
         }
     }
 
+    /// Human-readable state for the tab tooltip.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+
     fn style(self) -> Style {
         match self {
             Self::Idle => theme::muted(),
@@ -223,6 +234,9 @@ pub struct AgentTab {
     pub block_attachments: HashMap<usize, Vec<Attachment>>,
     /// Tool-card expansion keys expanded in this tab, keyed by stable call id.
     pub expanded_calls: HashSet<String>,
+    /// Failed calls available for retry, keyed by provider call id. Populated
+    /// on `ToolCallFinished`; the card only offers retry when this tab is idle.
+    pub retry_calls: HashMap<String, RetryCall>,
     /// Messages submitted while this tab's agent was busy, oldest first.
     ///
     /// Queues are per tab: switching tabs switches which chip is visible, and
@@ -261,6 +275,7 @@ impl AgentTab {
             tool_cards: HashMap::new(),
             block_attachments: HashMap::new(),
             expanded_calls: HashSet::new(),
+            retry_calls: HashMap::new(),
             queue: VecDeque::new(),
             revision: 0,
         }
@@ -314,6 +329,8 @@ struct TranscriptCacheKey {
     /// Cell size used for inline image aspect-ratio layout.
     cell_width: u16,
     cell_height: u16,
+    /// Busy tabs hide the retry affordance, so it invalidates cached artifacts.
+    busy: bool,
 }
 
 /// Cached rendered transcript artifact, invalidated by tab/width/revision and
@@ -410,6 +427,55 @@ pub enum AppAction {
         /// Text typed after `/<name>`.
         args: String,
     },
+    /// Open a safe link through the host opener.
+    OpenLink(LinkTarget),
+}
+
+/// Transcript hitboxes that keyboard traversal can reach, ordered visually.
+fn transcript_focus_targets(hitboxes: &[Hitbox]) -> Vec<Hitbox> {
+    let mut hitboxes: Vec<Hitbox> = hitboxes
+        .iter()
+        .filter(|hitbox| {
+            matches!(
+                hitbox.action,
+                HitboxAction::OpenLink(_)
+                    | HitboxAction::Copy(_)
+                    | HitboxAction::Expand { .. }
+                    | HitboxAction::Collapse { .. }
+                    | HitboxAction::Retry { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    hitboxes.sort_by_key(|hitbox| (hitbox.rect.y, hitbox.rect.x, hitbox.rect.width));
+    hitboxes.dedup_by(|a, b| a.action == b.action && a.rect == b.rect);
+    hitboxes
+}
+
+/// Maps a hovered/focused screen hitbox to `(row, start, end)` in the
+/// transcript's rendered row/column space.
+fn transcript_hover_range_for(
+    hover: Option<&Hitbox>,
+    focused: Option<&Hitbox>,
+    inner: Rect,
+    scroll: usize,
+) -> Option<(usize, usize, usize)> {
+    let hit = hover
+        .filter(|hit| hit.priority <= PRIORITY_TRANSCRIPT)
+        .or(focused)?;
+    if hit.priority > PRIORITY_TRANSCRIPT
+        || hit.rect.x < inner.x
+        || hit.rect.x >= inner.right()
+        || hit.rect.y < inner.y
+    {
+        return None;
+    }
+    let row = (hit.rect.y - inner.y) as usize + scroll;
+    let start = (hit.rect.x - inner.x) as usize;
+    let end = start
+        .saturating_add(hit.rect.width as usize)
+        .min(inner.width as usize);
+    (start < end).then_some((row, start, end))
 }
 
 /// The live TUI state.
@@ -445,6 +511,16 @@ pub struct App {
     /// Frame-level interaction registry composed from transcript, tabs, and
     /// trust affordances; the single place mouse events are resolved.
     pub interaction: InteractionRegistry,
+    /// The hitbox under the pointer (visual only; never starts a selection).
+    pub hover_hitbox: Option<Hitbox>,
+    /// Tab index under the pointer, for hover styling and the tooltip.
+    pub hover_tab: Option<usize>,
+    /// Last hovered tab rectangle, used to anchor the tooltip.
+    pub hover_tab_rect: Option<Rect>,
+    /// Keyboard focus index into the transcript's interactive hitboxes.
+    pub transcript_focus: Option<usize>,
+    /// Last pointer shape emitted to the terminal.
+    pointer_shape: PointerShape,
     /// Transcript hitbox pressed on mouse-down, activated on release only if
     /// no drag happened (drag always wins).
     pending_hitbox: Option<Hitbox>,
@@ -476,6 +552,10 @@ pub struct App {
     pub status: Option<StatusLine>,
     /// Open settings overlay, if any.
     pub settings: Option<SettingsPane>,
+    /// Last frame's full viewport (used to dim behind overlays).
+    pub viewport: Rect,
+    /// Which pane currently owns visual focus (drives the chrome glow).
+    focus: graphics::Focus,
     /// Frame counter for the busy spinner.
     pub spinner: usize,
     /// Probed terminal capabilities; pixel chrome stays off until this says
@@ -559,6 +639,11 @@ impl App {
             trust_copy_hitboxes: Vec::new(),
             transcript_hitboxes: Vec::new(),
             interaction: InteractionRegistry::new(),
+            hover_hitbox: None,
+            hover_tab: None,
+            hover_tab_rect: None,
+            transcript_focus: None,
+            pointer_shape: PointerShape::Default,
             pending_hitbox: None,
             trust_copy_focus: None,
             face,
@@ -573,6 +658,8 @@ impl App {
             subagent_tabs: HashMap::new(),
             status: None,
             settings: None,
+            viewport: Rect::default(),
+            focus: graphics::Focus::Composer,
             spinner: 0,
             capabilities: effects::Capabilities::text_only(),
             chrome: graphics::ChromeController::default(),
@@ -597,25 +684,59 @@ impl App {
         &self.chrome
     }
 
-    /// Whether pixel chrome may be drawn for the current UI state.
-    ///
-    /// The ticket-32 card is intentionally main-tab only and disappears while
-    /// any modal overlay owns the frame.
-    fn chrome_visible(&self) -> bool {
-        self.active_tab == 0 && self.settings.is_none() && !self.palette.open && !self.picker.open
+    /// The pane whose focus glow is currently visible.
+    pub fn focus(&self) -> graphics::Focus {
+        self.focus
+    }
+
+    /// Whether any modal or anchored overlay owns the frame right now.
+    fn overlay_open(&self) -> bool {
+        self.settings.is_some()
+            || self.palette.open
+            || self.picker.open
+            || self.autocomplete.is_open()
+    }
+
+    /// The card rectangle of the topmost overlay, matching what its renderer
+    /// draws. `None` when the frame is too small for a card.
+    fn overlay_card(&self) -> Option<Rect> {
+        if let Some(settings) = &self.settings {
+            return settings.popup_area(self.viewport);
+        }
+        if self.palette.open {
+            return palette::overlay_area(self.viewport, &self.palette);
+        }
+        if self.autocomplete.is_open() {
+            let anchor = autocomplete_anchor(&self.layout);
+            let area = self.autocomplete.popup_area(anchor);
+            return (area.width >= 12 && area.height >= 3).then_some(area);
+        }
+        if self.picker.open {
+            return skill_picker_area(&self.layout, &self.picker);
+        }
+        None
     }
 
     /// Re-plans pixel chrome after the layout is known. Pure state update; the
     /// event loop drains the resulting effects after `terminal.draw`.
+    ///
+    /// The shell plan covers every tab; an open overlay replaces it with a
+    /// dimmed backdrop plus an elevated card. Either way the controller
+    /// debounces changes and reuses unchanged image ids.
     fn update_chrome(&mut self) {
-        let spec = if self.chrome_visible() {
-            Some(graphics::plan_chrome(
-                &self.layout,
-                graphics::ChromePalette::brand(),
-                graphics::Focus::Trust,
+        let palette = graphics::ChromePalette::brand();
+        let spec = if self.overlay_open() {
+            Some(graphics::plan_overlay_chrome(
+                self.viewport,
+                self.overlay_card().unwrap_or_default(),
+                palette,
             ))
         } else {
-            None
+            Some(graphics::plan_shell_chrome(
+                &self.layout,
+                palette,
+                self.focus,
+            ))
         };
         let cell = self
             .capabilities
@@ -935,6 +1056,10 @@ impl App {
             self.scroll = 0;
             self.follow_tail = true;
             self.selection.clear();
+            self.transcript_focus = None;
+            self.hover_hitbox = None;
+            self.hover_tab = None;
+            self.hover_tab_rect = None;
             // Subagent tabs have no slash-command UI; leaving main closes any
             // picker that was already open.
             if index != 0 {
@@ -1024,6 +1149,10 @@ impl App {
             };
         }
 
+        // Ordinary keys are composed in the composer, so it owns the focus
+        // glow whenever no overlay is up.
+        self.focus = graphics::Focus::Composer;
+
         // Ctrl+K opens from any non-modal state; settings and the `/` picker
         // already returned above, so they keep input ownership.
         if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1084,6 +1213,45 @@ impl App {
         {
             self.open_settings();
             return AppAction::None;
+        }
+
+        // Tooltips and transcript keyboard focus are dismissed before any
+        // global shortcut runs, so Esc never interrupts a turn just to close
+        // a hover affordance.
+        if key.code == KeyCode::Esc {
+            if self.hover_tab.is_some() || self.hover_tab_rect.is_some() {
+                self.hover_tab = None;
+                self.hover_tab_rect = None;
+                return AppAction::None;
+            }
+            if self.transcript_focus.is_some() {
+                self.transcript_focus = None;
+                return AppAction::None;
+            }
+        }
+
+        // Alt+Left/Right walks interactive transcript controls. The composer
+        // only sees ordinary text keys, so typing still works while focused.
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Left => {
+                    self.move_transcript_focus(-1);
+                    return AppAction::None;
+                }
+                KeyCode::Right => {
+                    self.move_transcript_focus(1);
+                    return AppAction::None;
+                }
+                _ => {}
+            }
+        }
+
+        // Enter activates the focused transcript control instead of submitting.
+        if key.code == KeyCode::Enter && self.transcript_focus.is_some() {
+            if let Some(hit) = self.focused_transcript_hitbox() {
+                return self.activate_hitbox(&hit);
+            }
+            self.transcript_focus = None;
         }
 
         match key.code {
@@ -1460,6 +1628,7 @@ impl App {
         if self.palette.open {
             return;
         }
+        self.focus = graphics::Focus::Composer;
         match self.clipboard.push(text) {
             ClipboardPush::Ignored => {}
             ClipboardPush::Pending => return,
@@ -1513,7 +1682,33 @@ impl App {
 
         let layout = self.layout;
         let point = (mouse.column, mouse.row).into();
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.focus = if layout.trust.contains(point) {
+                graphics::Focus::Trust
+            } else if layout.main.contains(point) {
+                graphics::Focus::Main
+            } else {
+                graphics::Focus::Composer
+            };
+        }
         match mouse.kind {
+            MouseEventKind::Moved => {
+                // Hover is visual only. It updates highlight/tooltip state and
+                // never starts selection or captures the drag.
+                let hit = self.interaction.hit(mouse.column, mouse.row).cloned();
+                self.hover_hitbox = hit.clone();
+                if let Some((index, rect)) = hit.as_ref().and_then(|hit| match &hit.action {
+                    HitboxAction::ActivateTab(index) => Some((*index, hit.rect)),
+                    _ => None,
+                }) {
+                    self.hover_tab = Some(index);
+                    self.hover_tab_rect = Some(rect);
+                } else {
+                    self.hover_tab = None;
+                    self.hover_tab_rect = None;
+                }
+                return AppAction::None;
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(hit) = self.interaction.hit(mouse.column, mouse.row).cloned() {
                     if hit.priority <= PRIORITY_TRANSCRIPT {
@@ -1624,8 +1819,128 @@ impl App {
                 self.open_zoom(id);
                 AppAction::None
             }
+            HitboxAction::OpenLink(target) => {
+                let raw = match target {
+                    LinkTarget::Url(url) => url.clone(),
+                    LinkTarget::File(path) => path.display().to_string(),
+                };
+                if crate::ctl::methods::safe_target(&raw).is_none() {
+                    self.set_status("ignored unsafe link", Duration::from_secs(4));
+                    return AppAction::None;
+                }
+                AppAction::OpenLink(target.clone())
+            }
+            HitboxAction::Retry { call_id } => self.retry_failed_call(call_id),
             _ => AppAction::None,
         }
+    }
+
+    /// The trust-rail copy affordance under the pointer, if any.
+    fn hovered_copy_field(&self) -> Option<trust_panel::CopyField> {
+        let hit = self.hover_hitbox.as_ref()?;
+        self.trust_copy_hitboxes
+            .iter()
+            .find(|copy| copy.rect == hit.rect)
+            .map(|copy| copy.field)
+    }
+
+    /// Transcript hitboxes that keyboard traversal can reach, ordered visually.
+    fn transcript_focus_targets(&self) -> Vec<Hitbox> {
+        transcript_focus_targets(&self.transcript_hitboxes)
+    }
+
+    /// The currently focused transcript hitbox.
+    fn focused_transcript_hitbox(&self) -> Option<Hitbox> {
+        let targets = self.transcript_focus_targets();
+        self.transcript_focus
+            .and_then(|index| targets.get(index).cloned())
+    }
+
+    /// Moves keyboard focus across transcript controls, wrapping at the ends.
+    fn move_transcript_focus(&mut self, delta: isize) {
+        let count = self.transcript_focus_targets().len();
+        if count == 0 {
+            self.transcript_focus = None;
+            self.set_status("no interactive transcript controls", Duration::from_secs(2));
+            return;
+        }
+        let next = match self.transcript_focus {
+            Some(current) => (current as isize + delta).rem_euclid(count as isize) as usize,
+            None if delta >= 0 => 0,
+            None => count - 1,
+        };
+        self.transcript_focus = Some(next);
+    }
+
+    /// Emits a pointer-shape change when the pointer enters or leaves a
+    /// clickable surface. Capability gating happens inside `Effects`.
+    pub fn sync_pointer(&mut self, effects: &mut effects::Effects) {
+        let desired = if self.hover_hitbox.is_some() {
+            PointerShape::Pointer
+        } else {
+            PointerShape::Default
+        };
+        if self.pointer_shape != desired {
+            self.pointer_shape = desired;
+            effects.emit(effects::Effect::SetPointerShape(desired));
+        }
+    }
+
+    /// Handles a retry request for a failed tool call.
+    ///
+    /// The UI never executes the command. It records a notice, then either
+    /// starts a normal turn with a visible user message or, if the tab became
+    /// busy after the card was drawn, enqueues the message for the existing
+    /// `Done` dispatch path. Either way the retry prompt goes through the same
+    /// `start_turn_in` loop as a typed message, so Esc cancels it normally.
+    fn retry_failed_call(&mut self, call_id: &str) -> AppAction {
+        let index = self.active_tab;
+        let Some(retry) = self.tabs[index].retry_calls.get(call_id).cloned() else {
+            return AppAction::None;
+        };
+        let prompt = retry.prompt();
+        let notice = format!("↻ retry requested · {call_id} · {}", retry.summary());
+        {
+            let tab = &mut self.tabs[index];
+            if tab
+                .blocks
+                .first()
+                .is_some_and(|block| block.kind == BlockKind::Welcome)
+            {
+                tab.blocks.remove(0);
+            }
+            tab.blocks.push(TranscriptBlock {
+                kind: BlockKind::Notice,
+                body: notice.clone(),
+            });
+            tab.revision = tab.revision.wrapping_add(1);
+        }
+        if index == 0 {
+            let _ = self
+                .deps
+                .session
+                .record(&crate::session::TranscriptEvent::notice(notice));
+        }
+
+        if self.tabs[index].is_busy() {
+            self.enqueue_message(prompt, Vec::new());
+            self.set_status(
+                "retry queued · dispatches when the turn ends",
+                Duration::from_secs(3),
+            );
+            return AppAction::None;
+        }
+
+        {
+            let tab = &mut self.tabs[index];
+            tab.blocks.push(TranscriptBlock {
+                kind: BlockKind::User,
+                body: prompt.clone(),
+            });
+            tab.revision = tab.revision.wrapping_add(1);
+        }
+        self.scroll_to_end();
+        AppAction::Submit(prompt)
     }
 
     /// Rebuilds the frame-level registry from the transcript artifact and the
@@ -1898,16 +2213,22 @@ impl App {
             AgentEvent::ToolCallFinished { call_id, outcome } => {
                 let tab = &mut self.tabs[index];
                 if let Some(block_index) = tab.tool_blocks.remove(&call_id) {
-                    let command = tab
-                        .tool_cards
-                        .get_mut(&block_index)
-                        .map(|card| {
-                            card.finish(outcome.clone());
-                            card.command.clone()
-                        })
-                        .unwrap_or_default();
+                    let mut command = String::new();
+                    if let Some(card) = tab.tool_cards.get_mut(&block_index) {
+                        card.finish(outcome.clone());
+                        command = card.command.clone();
+                    }
                     if let Some(block) = tab.blocks.get_mut(block_index) {
                         block.body = tool_block_body(&command, &outcome);
+                    }
+                    // A failed call becomes retryable once this turn ends; the
+                    // record is keyed by call id so render never depends on row
+                    // position, scrolling, or streaming.
+                    if !command.is_empty() && tool_call_failed(&outcome) {
+                        tab.retry_calls
+                            .insert(call_id.clone(), RetryCall::new(call_id, command, outcome));
+                    } else {
+                        tab.retry_calls.remove(&call_id);
                     }
                 }
                 scroll = true;
@@ -2105,6 +2426,7 @@ async fn event_loop(
                     Some(Ok(Event::Key(key))) => {
                         match app.handle_key(key) {
                             AppAction::Copy(text) => write_clipboard(&text)?,
+                            AppAction::OpenLink(target) => open_link(app, &target),
                             AppAction::Submit(prompt) => {
                                 if let Err(error) = app.start_turn(prompt.clone(), ui_tx) {
                                     app.restore_after_failed_submit(prompt);
@@ -2123,8 +2445,19 @@ async fn event_loop(
                         }
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
-                        if let AppAction::Copy(text) = app.handle_mouse(mouse) {
-                            write_clipboard(&text)?;
+                        match app.handle_mouse(mouse) {
+                            AppAction::Copy(text) => write_clipboard(&text)?,
+                            AppAction::OpenLink(target) => open_link(app, &target),
+                            // Transcript controls (retry) submit through the
+                            // same normal-turn path as typed messages.
+                            AppAction::Submit(prompt) => {
+                                if let Err(error) = app.start_turn(prompt.clone(), ui_tx) {
+                                    app.restore_after_failed_submit(prompt);
+                                    app.push_block(BlockKind::Error, error.to_string());
+                                    app.set_status("could not start turn", Duration::from_secs(4));
+                                }
+                            }
+                            AppAction::Quit | AppAction::InvokeSkill { .. } | AppAction::None => {}
                         }
                     }
                     Some(Ok(Event::Paste(text))) => app.handle_paste(&text),
@@ -2156,6 +2489,7 @@ async fn event_loop(
             _ = tick.tick() => {}
         }
         app.tick();
+        app.sync_pointer(effects);
         let now = Instant::now();
         app.sync_chrome(effects, now);
         app.tick_chrome(effects, now);
@@ -2167,6 +2501,43 @@ fn write_clipboard(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout();
     stdout.write_all(terminal::osc52_sequence(text).as_bytes())?;
     stdout.flush()
+}
+
+/// Validates and opens one transcript link, reporting success or failure as a
+/// non-fatal footer status. The opener is spawned without a shell.
+fn open_link(app: &mut App, target: &LinkTarget) {
+    match open_link_target(target) {
+        Ok(opened) => app.set_status(format!("↗ opened {opened}"), Duration::from_secs(3)),
+        Err(error) => app.set_status(
+            format!("could not open link: {error}"),
+            Duration::from_secs(5),
+        ),
+    }
+}
+
+/// Opens a link through the default host opener after re-validating its target.
+fn open_link_target(target: &LinkTarget) -> io::Result<String> {
+    use crate::ctl::methods::XdgOpen;
+    open_link_target_with(&XdgOpen, target)
+}
+
+/// Injectable link opener used by tests without spawning `xdg-open`.
+fn open_link_target_with(
+    opener: &dyn crate::ctl::methods::Opener,
+    target: &LinkTarget,
+) -> io::Result<String> {
+    let raw = match target {
+        LinkTarget::Url(url) => url.clone(),
+        LinkTarget::File(path) => path.display().to_string(),
+    };
+    let safe = crate::ctl::methods::safe_target(&raw).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsafe or missing target: {raw}"),
+        )
+    })?;
+    opener.open(&safe)?;
+    Ok(safe)
 }
 
 /// Computes the responsive shell layout.
@@ -2252,6 +2623,7 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
 
 /// Renders one frame and records the layout and copyable rows on `app`.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
+    app.viewport = frame.area();
     let rows_wanted = app.composer.rows();
     let attachment_rows = u16::from(!app.attachments.is_empty());
     let queue_rows = u16::from(!app.active().queue.is_empty());
@@ -2264,27 +2636,20 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 
     render_top_rail(frame, &mut areas, app);
     render_main(frame, &mut areas, app);
+    let trust_highlight = app.trust_copy_focus.or_else(|| app.hovered_copy_field());
     let copies = trust_panel::render(
         frame,
         areas.trust,
         &app.trust,
         &mut app.face,
-        app.trust_copy_focus,
+        trust_highlight,
     );
     app.trust_copy_hitboxes = copies;
     app.compose_interaction(frame.area());
     render_composer(frame, &areas, app);
+    render_tab_tooltip(frame, app);
     render_skill_picker(frame, &areas, app);
-    let autocomplete_anchor = Rect::new(
-        areas.main.x.saturating_add(1),
-        areas
-            .main
-            .y
-            .saturating_add(areas.main.height.saturating_sub(1)),
-        areas.main.width.saturating_sub(2),
-        1,
-    );
-    app.autocomplete.render(frame, autocomplete_anchor);
+    app.autocomplete.render(frame, autocomplete_anchor(&areas));
     if app.zoom.is_some() {
         render_zoom(frame, frame.area(), app);
     } else {
@@ -2323,6 +2688,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
     let mut hitboxes = Vec::new();
     for (index, tab) in app.tabs.iter().enumerate() {
         let active = index == app.active_tab;
+        let hovered = app.hover_tab == Some(index);
         let label = if active {
             format!(" ▸ {} ", tab.name)
         } else {
@@ -2336,6 +2702,8 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         let role = format!("({}){marker} ", tab.role);
         let role_style = if tab.status != TabStatus::Idle {
             tab.status.style()
+        } else if hovered {
+            theme::text()
         } else {
             theme::muted()
         };
@@ -2348,7 +2716,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         frame.render_widget(
             Paragraph::new(Span::styled(
                 label,
-                if active {
+                if active || hovered {
                     theme::chip()
                 } else {
                     theme::muted()
@@ -2371,6 +2739,46 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         x += total + 1;
     }
     app.tab_hitboxes = hitboxes;
+}
+
+fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
+    if app.settings.is_some() || app.palette.open || app.picker.open || app.autocomplete.is_open() {
+        return;
+    }
+    let Some(index) = app.hover_tab else {
+        return;
+    };
+    let Some(tab) = app.tabs.get(index) else {
+        return;
+    };
+    let Some(anchor) = app.hover_tab_rect else {
+        return;
+    };
+    let text = format!("{} · {} · {}", tab.name, tab.role, tab.status.label());
+    let frame_area = frame.area();
+    if frame_area.width < 8 || frame_area.height < 5 {
+        return;
+    }
+    let width = (text.width() as u16 + 4).min(frame_area.width);
+    if width == 0 {
+        return;
+    }
+    let x = anchor.x.min(frame_area.right().saturating_sub(width));
+    let y = if anchor.y + 3 < frame_area.bottom() {
+        anchor.y + 1
+    } else {
+        anchor.y.saturating_sub(3)
+    };
+    let area = Rect::new(x, y, width, 3);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent_dim())
+        .style(theme::elevated());
+    frame.render_widget(
+        Paragraph::new(Span::styled(text, theme::text())).block(block),
+        area,
+    );
 }
 
 fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
@@ -2423,6 +2831,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         elapsed_secs,
         cell_width: cell.width,
         cell_height: cell.height,
+        busy: app.tabs[tab_index].is_busy(),
     };
     let welcome = {
         let tab = &app.tabs[tab_index];
@@ -2456,10 +2865,24 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         }
     }
 
+    let focus_targets = transcript_focus_targets(&app.transcript_hitboxes);
+    let focused = app
+        .transcript_focus
+        .and_then(|index| focus_targets.get(index).cloned());
+    let hover_range = transcript_hover_range_for(
+        app.hover_hitbox.as_ref(),
+        focused.as_ref(),
+        inner,
+        app.scroll,
+    );
     let mut lines: Vec<Line<'static>> = rows
         .iter()
         .enumerate()
-        .map(|(index, row)| transcript::styled_transcript_row(row, index, &app.selection))
+        .map(|(index, row)| {
+            let hover = hover_range
+                .and_then(|(hover_row, start, end)| (index == hover_row).then_some((start, end)));
+            transcript::styled_transcript_row_with_hover(row, index, &app.selection, hover)
+        })
         .collect();
     if app.capabilities.is_graphics_usable() {
         // The pixel image covers the reserved block; blank the text placeholder
@@ -2708,20 +3131,40 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     }
 }
 
-/// Draws the `/` skill picker over the bottom of the conversation window.
-fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
-    if !app.picker.open || areas.main.width < 8 || areas.main.height < 4 {
-        return;
+/// Anchor row for the `@` popup, just above the composer border.
+fn autocomplete_anchor(areas: &LayoutAreas) -> Rect {
+    Rect::new(
+        areas.main.x.saturating_add(1),
+        areas
+            .main
+            .y
+            .saturating_add(areas.main.height.saturating_sub(1)),
+        areas.main.width.saturating_sub(2),
+        1,
+    )
+}
+
+/// The `/` skill picker card rectangle, shared by rendering and chrome.
+fn skill_picker_area(areas: &LayoutAreas, picker: &SkillPicker) -> Option<Rect> {
+    if !picker.open || areas.main.width < 8 || areas.main.height < 4 {
+        return None;
     }
-    let visible = app.picker.matches.len().min(8) as u16;
+    let visible = picker.matches.len().min(8) as u16;
     let height = (visible + 2).max(3).min(areas.main.height);
     let width = areas.main.width.min(96);
-    let area = Rect::new(
+    Some(Rect::new(
         areas.main.x,
         areas.main.y + areas.main.height.saturating_sub(height),
         width,
         height,
-    );
+    ))
+}
+
+/// Draws the `/` skill picker over the bottom of the conversation window.
+fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
+    let Some(area) = skill_picker_area(areas, &app.picker) else {
+        return;
+    };
     frame.render_widget(Clear, area);
 
     let items: Vec<ListItem> = if app.picker.matches.is_empty() {
@@ -3245,16 +3688,17 @@ mod tests {
     }
 
     #[test]
-    fn pixel_chrome_appears_on_kitty_after_the_debounce_and_clears_on_overlay() {
+    fn pixel_chrome_appears_on_kitty_after_the_debounce_and_overlays_replace_it() {
         let mut app = graphical_app();
         // The first frame changes the target and waits for the size to settle.
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 0);
         assert!(flush_graphics(&mut app).is_empty());
 
-        // The second stable frame generates the card behind the trust rail.
+        // The second stable frame generates the full shell: backdrop + four
+        // cards + the composer focus glow.
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 1);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
         let effects = flush_graphics(&mut app);
         assert!(
             effects.iter().any(|effect| matches!(
@@ -3267,13 +3711,18 @@ mod tests {
             effects.iter().any(|effect| matches!(
                 effect,
                 effects::Effect::Graphics(sequence)
-                    if sequence.contains("a=p") && sequence.contains("z=-1")
+                    if sequence.contains("a=p") && sequence.contains("z=-10")
             )),
-            "placement is behind text: {effects:?}"
+            "the backdrop sits behind everything: {effects:?}"
         );
-        let placement = app.chrome().layer().ordered_placements()[0];
+        let trust = app
+            .chrome()
+            .layer()
+            .placements()
+            .find(|placement| placement.key.0 == graphics::CHROME_TRUST_KEY)
+            .expect("trust card");
         assert_eq!(
-            placement.mode,
+            trust.mode,
             graphics::PlacementMode::Absolute {
                 x: app.layout.trust.x,
                 y: app.layout.trust.y,
@@ -3281,9 +3730,16 @@ mod tests {
                 h: app.layout.trust.height,
             }
         );
+        assert!(
+            app.chrome()
+                .layer()
+                .placements()
+                .any(|placement| placement.key.0 == graphics::CHROME_GLOW_COMPOSER_KEY),
+            "the focused composer carries a glow"
+        );
 
-        // Opening an overlay removes the card immediately, with no stale
-        // placement left behind.
+        // Opening an overlay removes the shell immediately, then replaces it
+        // with a dimmed backdrop plus an elevated card.
         app.palette.open = true;
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 0);
@@ -3293,36 +3749,192 @@ mod tests {
                 effect,
                 effects::Effect::Graphics(sequence) if sequence.contains("a=d")
             )),
-            "the card is deleted: {effects:?}"
+            "shell chrome is deleted: {effects:?}"
         );
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 2);
+        let placements: Vec<&graphics::Placement> = app.chrome().layer().placements().collect();
+        assert!(placements
+            .iter()
+            .any(|placement| placement.key.0 == graphics::CHROME_OVERLAY_DIM_KEY));
+        assert!(placements
+            .iter()
+            .any(|placement| placement.key.0 == graphics::CHROME_OVERLAY_CARD_KEY));
+
+        // Closing the overlay restores the shell after the debounce.
+        app.palette.close();
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
     }
 
     #[test]
-    fn switching_tabs_removes_the_pixel_card() {
+    fn switching_tabs_keeps_shell_chrome_and_reuses_its_images() {
         let mut app = graphical_app();
         draw(&mut app, 120, 40);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 1);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
+        let before: Vec<_> = app
+            .chrome()
+            .layer()
+            .placements()
+            .map(|placement| (placement.key.clone(), placement.id))
+            .collect();
+        flush_graphics(&mut app);
 
         app.tabs.push(AgentTab::new("sub", "subagent"));
         app.active_tab = 1;
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 0);
+        assert_eq!(app.chrome().layer().placement_count(), 6);
+        let after: Vec<_> = app
+            .chrome()
+            .layer()
+            .placements()
+            .map(|placement| (placement.key.clone(), placement.id))
+            .collect();
+        assert_eq!(before, after, "shell chrome is reused across tabs");
+        assert!(
+            flush_graphics(&mut app).is_empty(),
+            "an unchanged tab does not retransmit or replace chrome"
+        );
+    }
+
+    #[test]
+    fn focus_changes_move_the_glow_and_release_the_old_asset() {
+        let mut app = graphical_app();
+        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        let old_glow = app
+            .chrome()
+            .layer()
+            .placements()
+            .find(|placement| placement.key.0 == graphics::CHROME_GLOW_COMPOSER_KEY)
+            .map(|placement| placement.id)
+            .expect("composer glow");
+        let unchanged: Vec<_> = app
+            .chrome()
+            .layer()
+            .placements()
+            .filter(|placement| !placement.key.0.starts_with("chrome:glow:"))
+            .map(|placement| (placement.key.clone(), placement.id))
+            .collect();
+        flush_graphics(&mut app);
+
+        let trust = app.layout.trust;
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: trust.x + 1,
+            row: trust.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        let placements: Vec<&graphics::Placement> = app.chrome().layer().placements().collect();
+        assert!(placements
+            .iter()
+            .any(|placement| placement.key.0 == graphics::CHROME_GLOW_TRUST_KEY));
+        assert!(
+            !placements
+                .iter()
+                .any(|placement| placement.key.0 == graphics::CHROME_GLOW_COMPOSER_KEY),
+            "no stale composer glow: {placements:?}"
+        );
+        let after_cards: Vec<_> = app
+            .chrome()
+            .layer()
+            .placements()
+            .filter(|placement| !placement.key.0.starts_with("chrome:glow:"))
+            .map(|placement| (placement.key.clone(), placement.id))
+            .collect();
+        assert_eq!(
+            unchanged, after_cards,
+            "focus changes reuse every unchanged card image"
+        );
         let effects = flush_graphics(&mut app);
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence) if sequence.contains("a=d")
+                effects::Effect::Graphics(sequence)
+                    if sequence.contains(&format!("a=d,d=i,i={}", old_glow.0))
             )),
-            "the card is deleted on tab switch: {effects:?}"
+            "the old glow image is released: {effects:?}"
         );
+    }
 
-        // Returning to the main tab re-arms the debounce and brings it back.
-        app.active_tab = 0;
-        draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 0);
-        draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 1);
+    fn assert_overlay_chrome(app: &App, name: &str, expected: Rect) {
+        let placements: Vec<&graphics::Placement> = app.chrome().layer().placements().collect();
+        let dim = placements
+            .iter()
+            .find(|placement| placement.key.0 == graphics::CHROME_OVERLAY_DIM_KEY)
+            .unwrap_or_else(|| panic!("{name}: dim backdrop in {placements:?}"));
+        let card = placements
+            .iter()
+            .find(|placement| placement.key.0 == graphics::CHROME_OVERLAY_CARD_KEY)
+            .unwrap_or_else(|| panic!("{name}: elevated card in {placements:?}"));
+        assert_eq!(
+            dim.mode,
+            graphics::PlacementMode::Absolute {
+                x: app.viewport.x,
+                y: app.viewport.y,
+                w: app.viewport.width,
+                h: app.viewport.height,
+            },
+            "{name}: the dim layer covers the frame"
+        );
+        assert_eq!(
+            card.mode,
+            graphics::PlacementMode::Absolute {
+                x: expected.x,
+                y: expected.y,
+                w: expected.width,
+                h: expected.height,
+            },
+            "{name}: the card matches the renderer"
+        );
+        assert_eq!(placements.len(), 2, "{name}: only dim + card");
+    }
+
+    #[test]
+    fn every_overlay_gets_a_dimmed_backdrop_and_an_elevated_card() {
+        let mut palette_app = graphical_app();
+        palette_app.palette.open = true;
+        draw(&mut palette_app, 120, 40);
+        draw(&mut palette_app, 120, 40);
+        let card = palette::overlay_area(palette_app.viewport, &palette_app.palette).unwrap();
+        assert_overlay_chrome(&palette_app, "palette", card);
+
+        let mut settings_app = graphical_app();
+        settings_app.open_settings();
+        draw(&mut settings_app, 120, 40);
+        draw(&mut settings_app, 120, 40);
+        let card = settings_app
+            .settings
+            .as_ref()
+            .unwrap()
+            .popup_area(settings_app.viewport)
+            .unwrap();
+        assert_overlay_chrome(&settings_app, "settings", card);
+
+        let mut picker_app = graphical_app();
+        picker_app.picker.open = true;
+        draw(&mut picker_app, 120, 40);
+        draw(&mut picker_app, 120, 40);
+        let card = skill_picker_area(&picker_app.layout, &picker_app.picker).unwrap();
+        assert_overlay_chrome(&picker_app, "picker", card);
+
+        let files = file_tree();
+        let mut autocomplete_app = graphical_app();
+        autocomplete_app.autocomplete = Autocomplete::new(files.path());
+        type_text(&mut autocomplete_app, "@s");
+        assert!(autocomplete_app.autocomplete.is_open());
+        draw(&mut autocomplete_app, 120, 40);
+        draw(&mut autocomplete_app, 120, 40);
+        let card = autocomplete_app
+            .autocomplete
+            .popup_area(autocomplete_anchor(&autocomplete_app.layout));
+        assert_overlay_chrome(&autocomplete_app, "autocomplete", card);
     }
 
     #[test]
@@ -4164,6 +4776,293 @@ mod tests {
     }
 
     #[test]
+    fn hovering_a_tab_shows_role_and_state_tooltip_and_never_mutates_the_transcript() {
+        let mut app = sample_app();
+        let mut tab = AgentTab::new("researcher", "subagent");
+        tab.status = TabStatus::Running;
+        tab.blocks.push(TranscriptBlock {
+            kind: BlockKind::Notice,
+            body: "looking around".to_string(),
+        });
+        app.tabs.push(tab);
+        let _ = draw(&mut app, 120, 40);
+        let revision = app.tabs[0].revision;
+        let target = app.tab_hitboxes[1].0;
+
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: target.x + 1,
+            row: target.y,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        assert_eq!(action, AppAction::None);
+        assert_eq!(app.hover_tab, Some(1));
+        assert_eq!(app.selection, Selection::default());
+        assert_eq!(app.tabs[0].revision, revision, "hover must not mutate rows");
+
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("researcher · subagent · running"), "{text}");
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.hover_tab, None);
+        let text = draw(&mut app, 120, 40);
+        assert!(!text.contains("researcher · subagent · running"), "{text}");
+
+        // Hover again, then Esc dismisses the tooltip without starting a turn.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: target.x + 1,
+            row: target.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert_eq!(app.hover_tab, None);
+    }
+
+    fn link_app(markdown: &str) -> App {
+        component_app(markdown)
+    }
+
+    fn link_hitbox(app: &App) -> Hitbox {
+        app.transcript_hitboxes
+            .iter()
+            .find(|hitbox| matches!(hitbox.action, HitboxAction::OpenLink(_)))
+            .cloned()
+            .expect("open-link hitbox")
+    }
+
+    fn move_to(app: &mut App, hit: &Hitbox) {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn hovering_a_link_tracks_it_without_selection_and_shapes_the_pointer_when_supported() {
+        let mut app = link_app("Read [the docs](https://example.com) now.");
+        let _ = draw(&mut app, 100, 30);
+        let hit = link_hitbox(&app);
+
+        move_to(&mut app, &hit);
+        assert_eq!(
+            app.hover_hitbox.as_ref().map(|h| &h.action),
+            Some(&hit.action)
+        );
+        assert_eq!(app.selection, Selection::default());
+
+        let caps = effects::Capabilities {
+            pointer_shapes: true,
+            ..effects::Capabilities::default()
+        };
+        let mut supported =
+            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, true);
+        app.sync_pointer(&mut supported);
+        let recorded = supported.recording_effects().unwrap().to_vec();
+        assert!(
+            recorded.contains(&effects::Effect::SetPointerShape(PointerShape::Pointer)),
+            "{recorded:?}"
+        );
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.sync_pointer(&mut supported);
+        let recorded = supported.recording_effects().unwrap().to_vec();
+        assert_eq!(
+            recorded.last(),
+            Some(&effects::Effect::SetPointerShape(PointerShape::Default)),
+            "{recorded:?}"
+        );
+    }
+
+    #[test]
+    fn pointer_shapes_are_never_emitted_when_the_terminal_lacks_support() {
+        let mut app = link_app("Read [the docs](https://example.com) now.");
+        let _ = draw(&mut app, 100, 30);
+        let hit = link_hitbox(&app);
+        move_to(&mut app, &hit);
+
+        let mut unsupported = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            effects::Capabilities::text_only(),
+            true,
+        );
+        app.sync_pointer(&mut unsupported);
+        assert!(
+            unsupported
+                .recording_effects()
+                .unwrap()
+                .iter()
+                .all(|effect| !matches!(effect, effects::Effect::SetPointerShape(_))),
+            "text-only terminal must not receive pointer shapes"
+        );
+    }
+
+    #[test]
+    fn clicking_a_safe_url_or_local_file_returns_an_open_link_action() {
+        let mut app = link_app("Read [the docs](https://example.com/docs) now.");
+        let _ = draw(&mut app, 100, 30);
+        let hit = link_hitbox(&app);
+        assert_eq!(
+            click(&mut app, &hit),
+            AppAction::OpenLink(LinkTarget::Url("https://example.com/docs".into()))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, b"notes").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let mut app = link_app(&format!("Read [notes]({path}) now."));
+        let _ = draw(&mut app, 100, 30);
+        let hit = link_hitbox(&app);
+        assert_eq!(
+            click(&mut app, &hit),
+            AppAction::OpenLink(LinkTarget::File(file))
+        );
+    }
+
+    #[test]
+    fn unsafe_links_never_become_clickable_or_openable() {
+        let mut app = link_app("[bad](javascript:alert(1)) [worse](data:text/html,x)");
+        let _ = draw(&mut app, 100, 30);
+        assert!(
+            app.transcript_hitboxes
+                .iter()
+                .all(|hitbox| !matches!(hitbox.action, HitboxAction::OpenLink(_))),
+            "unsafe schemes must be ignored: {:?}",
+            app.transcript_hitboxes
+        );
+    }
+
+    #[test]
+    fn keyboard_focus_traverses_transcript_controls_and_enter_matches_a_click() {
+        let mut app = link_app("Read [the docs](https://example.com) now.");
+        let _ = draw(&mut app, 100, 30);
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Right, KeyModifiers::ALT)),
+            AppAction::None
+        );
+        let focused = app.focused_transcript_hitbox().expect("focused link");
+        assert_eq!(focused.action, link_hitbox(&app).action);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            AppAction::OpenLink(LinkTarget::Url("https://example.com".into()))
+        );
+
+        // Ordinary typing still reaches the composer while focus is active.
+        type_text(&mut app, "hello");
+        assert_eq!(app.composer.text(), "hello");
+
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.transcript_focus, None);
+    }
+
+    #[test]
+    fn drag_selection_still_wins_over_a_hovered_link() {
+        let mut app = link_app("Read [the docs](https://example.com) now.");
+        let _ = draw(&mut app, 100, 30);
+        let hit = link_hitbox(&app);
+        move_to(&mut app, &hit);
+        assert!(matches!(
+            app.hover_hitbox.as_ref().map(|h| &h.action),
+            Some(HitboxAction::OpenLink(_))
+        ));
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: hit.rect.x + 4,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: hit.rect.x + 4,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let AppAction::Copy(text) = action else {
+            panic!("a drag over a link must copy, got {action:?}");
+        };
+        assert!(!text.is_empty());
+    }
+
+    struct RecordingOpener {
+        targets: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingOpener {
+        fn new() -> Self {
+            Self {
+                targets: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn targets(&self) -> Vec<String> {
+            self.targets.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::ctl::methods::Opener for RecordingOpener {
+        fn open(&self, target: &str) -> io::Result<()> {
+            self.targets.lock().unwrap().push(target.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn link_opening_validates_without_spawning_a_real_opener() {
+        let opener = RecordingOpener::new();
+        let opened =
+            open_link_target_with(&opener, &LinkTarget::Url("https://example.com/docs".into()))
+                .unwrap();
+        assert_eq!(opened, "https://example.com/docs");
+        assert_eq!(opener.targets(), vec!["https://example.com/docs"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.md");
+        std::fs::write(&file, b"notes").unwrap();
+        open_link_target_with(&opener, &LinkTarget::File(file.clone())).unwrap();
+        assert_eq!(
+            opener.targets().last(),
+            Some(&file.to_string_lossy().into_owned())
+        );
+
+        let targets_before = opener.targets().len();
+        assert!(
+            open_link_target_with(&opener, &LinkTarget::Url("javascript:alert(1)".into())).is_err()
+        );
+        assert!(open_link_target_with(
+            &opener,
+            &LinkTarget::File(PathBuf::from("/definitely/not/here"))
+        )
+        .is_err());
+        assert_eq!(opener.targets().len(), targets_before);
+    }
+
+    #[test]
     fn copying_every_visible_row_matches_the_rendered_plain_rows() {
         let mut app = sample_app();
         let _ = draw(&mut app, 120, 40);
@@ -4360,6 +5259,269 @@ mod tests {
         let rendered = app.rendered_rows.join("\n");
         assert!(!rendered.contains('\u{1b}'), "escape sequence in rows");
         assert!(rendered.contains("$ git status --short"), "{rendered}");
+    }
+
+    fn apply_failed_tool_call(app: &mut App, call_id: &str, command: &str) {
+        app.apply_agent_event(
+            0,
+            AgentEvent::ToolCallStarted {
+                call_id: call_id.to_string(),
+                command: command.to_string(),
+                timeout_secs: 120,
+            },
+        );
+        app.apply_agent_event(
+            0,
+            AgentEvent::ToolCallFinished {
+                call_id: call_id.to_string(),
+                outcome: tool_outcome_with_lines(2, 101),
+            },
+        );
+    }
+
+    fn retry_hitbox(app: &App) -> Option<Hitbox> {
+        app.transcript_hitboxes
+            .iter()
+            .find(|hitbox| matches!(hitbox.action, HitboxAction::Retry { .. }))
+            .cloned()
+    }
+
+    async fn drain_turn(
+        app: &mut App,
+        rx: &mut mpsc::UnboundedReceiver<(usize, AgentEvent)>,
+    ) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        loop {
+            let (index, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("turn timed out")
+                .expect("ui channel closed");
+            let done = matches!(event, AgentEvent::Done);
+            events.push(event.clone());
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn retry_is_offered_only_after_the_failed_turn_ends() {
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+
+        // A running call has no retry; a finished failed call does while idle.
+        app.tabs[0].blocks.clear();
+        app.apply_agent_event(
+            0,
+            AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_string(),
+                command: "cargo test".to_string(),
+                timeout_secs: 120,
+            },
+        );
+        let _ = draw(&mut app, 120, 30);
+        assert!(retry_hitbox(&app).is_none(), "running call offered retry");
+
+        app.apply_agent_event(
+            0,
+            AgentEvent::ToolCallFinished {
+                call_id: "call-1".to_string(),
+                outcome: tool_outcome_with_lines(2, 101),
+            },
+        );
+        let _ = draw(&mut app, 120, 30);
+        assert!(
+            retry_hitbox(&app).is_some(),
+            "idle failed call has no retry"
+        );
+
+        // Start the next turn: the failed card is now historical, and retry
+        // must disappear while the tab is busy.
+        app.start_turn_in(0, "keep going".to_string(), &tx).unwrap();
+        let _ = draw(&mut app, 120, 30);
+        assert!(app.tabs[0].is_busy());
+        assert!(
+            retry_hitbox(&app).is_none(),
+            "retry offered while the turn is running"
+        );
+
+        provider.release.notify_one();
+        let _ = drain_turn(&mut app, &mut rx).await;
+        let _ = draw(&mut app, 120, 30);
+        assert!(!app.tabs[0].is_busy());
+        assert!(
+            retry_hitbox(&app).is_some(),
+            "retry missing after turn ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_click_starts_the_normal_loop_with_command_and_failure_summary() {
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        apply_failed_tool_call(&mut app, "call-7", "cargo test --quiet");
+        let _ = draw(&mut app, 120, 30);
+
+        let hit = retry_hitbox(&app).expect("retry hitbox");
+        assert_eq!(
+            app.interaction
+                .hit(hit.rect.x, hit.rect.y)
+                .map(|hit| &hit.action),
+            Some(&HitboxAction::Retry {
+                call_id: "call-7".into(),
+            })
+        );
+        let action = click(&mut app, &hit);
+        let AppAction::Submit(prompt) = action else {
+            panic!("retry did not submit a turn: {action:?}");
+        };
+        assert!(prompt.contains("cargo test --quiet"), "{prompt}");
+        assert!(prompt.contains("Failure: exit 101"), "{prompt}");
+        assert!(prompt.contains("output line 0"), "{prompt}");
+        assert_eq!(
+            app.tabs[0].blocks.last().map(|block| block.kind),
+            Some(BlockKind::User)
+        );
+        assert_eq!(
+            app.tabs[0].blocks.last().map(|block| &block.body),
+            Some(&prompt)
+        );
+
+        // The retry prompt is a normal turn: the provider sees it and no bash
+        // runs until the model asks for one.
+        provider.release.notify_one();
+        app.start_turn(prompt.clone(), &tx).unwrap();
+        let events = drain_turn(&mut app, &mut rx).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ToolCallStarted { .. })),
+            "UI executed bash directly: {events:?}"
+        );
+        let messages = provider.user_messages();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("cargo test --quiet"), "{messages:?}");
+        assert!(messages[0].contains("Failure: exit 101"), "{messages:?}");
+
+        let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
+        assert!(transcript.contains("retry requested"), "{transcript}");
+        assert!(transcript.contains("cargo test --quiet"), "{transcript}");
+    }
+
+    #[tokio::test]
+    async fn retry_while_busy_queues_one_message_and_never_starts_a_duplicate_turn() {
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+
+        app.start_turn_in(0, "first".to_string(), &tx).unwrap();
+        for _ in 0..100 {
+            if provider.count() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        apply_failed_tool_call(&mut app, "call-9", "false");
+        let _ = draw(&mut app, 120, 30);
+        assert!(retry_hitbox(&app).is_none(), "busy tab rendered retry");
+
+        // A stale hitbox (drawn before the turn started) must queue rather than
+        // launch a second concurrent turn.
+        let stale = Hitbox {
+            rect: Rect::new(0, 0, 10, 1),
+            action: HitboxAction::Retry {
+                call_id: "call-9".into(),
+            },
+            priority: PRIORITY_TRANSCRIPT,
+            z: 1,
+        };
+        assert_eq!(app.activate_hitbox(&stale), AppAction::None);
+        assert_eq!(app.tabs[0].queue.len(), 1);
+        assert_eq!(provider.count(), 1, "duplicate concurrent turn");
+
+        provider.release.notify_one();
+        let _ = drain_turn(&mut app, &mut rx).await;
+        assert!(app.tabs[0].queue.is_empty());
+        let dispatches = app.drain_pending_dispatches();
+        assert_eq!(dispatches.len(), 1);
+        assert!(dispatches[0].1.text.contains("false"), "{dispatches:?}");
+        for (index, message) in dispatches {
+            app.start_turn_in(index, message.text, &tx).unwrap();
+        }
+        let _ = drain_turn(&mut app, &mut rx).await;
+        assert_eq!(provider.count(), 2);
+        let messages = provider.user_messages();
+        assert_eq!(messages[0], "first");
+        assert!(messages[1].contains("Command:\nfalse"), "{messages:?}");
+        assert!(messages[1].contains("Failure: exit 101"), "{messages:?}");
+    }
+
+    #[tokio::test]
+    async fn esc_cancels_a_retried_turn_like_any_other_turn() {
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        apply_failed_tool_call(&mut app, "call-5", "sleep 1");
+        let _ = draw(&mut app, 120, 30);
+        let hit = retry_hitbox(&app).expect("retry hitbox");
+        let AppAction::Submit(prompt) = click(&mut app, &hit) else {
+            panic!("retry did not submit");
+        };
+
+        app.start_turn(prompt, &tx).unwrap();
+        for _ in 0..100 {
+            if provider.count() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(app.tabs[0].is_busy());
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert!(
+            app.tabs[0]
+                .cancel
+                .as_ref()
+                .is_some_and(|cancel| cancel.is_cancelled()),
+            "Esc did not cancel the retried turn"
+        );
+
+        // Let the provider stream finish now that cancellation is visible.
+        provider.release.notify_one();
+        let events = drain_turn(&mut app, &mut rx).await;
+        assert!(
+            events.iter().any(
+                |event| matches!(event, AgentEvent::Notice(message) if message == "interrupted")
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -4972,6 +6134,17 @@ mod tests {
         let mut failure = tool_card_app(failure_card);
         insta::assert_snapshot!("tool_card_failure_120x30", draw(&mut failure, 120, 30));
 
+        let mut retry_card = ToolCard::new("call-retry", "cargo test", 120)
+            .with_fixed_elapsed(Duration::from_millis(2500));
+        retry_card.finish(tool_outcome_with_lines(2, 101));
+        let retry_call =
+            RetryCall::new("call-retry", "cargo test", tool_outcome_with_lines(2, 101));
+        let mut retry = tool_card_app(retry_card);
+        retry.tabs[0]
+            .retry_calls
+            .insert("call-retry".to_string(), retry_call);
+        insta::assert_snapshot!("tool_card_retry_120x30", draw(&mut retry, 120, 30));
+
         let mut collapsed_card = ToolCard::new("call-collapsed", "seq 30", 120)
             .with_fixed_elapsed(Duration::from_millis(1200));
         collapsed_card.finish(tool_outcome_with_lines(30, 0));
@@ -5116,6 +6289,7 @@ mod tests {
             elapsed_secs: 0,
             cell_width: 8,
             cell_height: 16,
+            busy: false,
         };
         let _ = cache.artifact(key, start, || {
             TranscriptArtifact::from_rows(vec![plain_row("a", theme::text())])
