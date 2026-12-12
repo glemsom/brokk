@@ -43,6 +43,7 @@ architecture as implemented; product behavior lives in
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
+| `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/assets.rs` | embedded `assets/face.png` |
@@ -455,6 +456,71 @@ The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 panic hook both run the same idempotent cleanup: default fg/bg restore, palette
 / cursor / selection restore, and `CleanupGraphics` (a no-op until graphics
 placements exist). Running cleanup twice is safe.
+
+### Graphics layer and chrome spike
+
+`tui/graphics.rs` owns pixel identities, placements, z-order, and the bounded
+PNG cache. It never renders text: all text, selection, and copy behavior stays
+in ordinary ratatui cells. The ticket-32 spike composites one rounded, softly
+shadowed card behind the trust rail; the data model is a list of surfaces so
+the broader chrome work can add more.
+
+```rust
+pub struct ImageId(pub u32);
+pub struct GraphicKey(pub String);
+pub struct Placement {
+    pub key: GraphicKey,
+    pub id: ImageId,
+    pub z: i32,                 // negative draws behind text
+    pub mode: PlacementMode,    // Absolute { x,y,w,h } | Placeholder { x,y }
+    pub bytes_hash: u64,
+}
+pub struct GraphicsLayer { /* next_id, placements, bounded cache, commands */ }
+impl GraphicsLayer {
+    pub fn place(&mut self, key, z, mode, bytes: &[u8]) -> &Placement;
+    pub fn remove(&mut self, key: &GraphicKey);
+    pub fn clear(&mut self);
+    pub fn retain_visible(&mut self, rows: std::ops::Range<usize>);
+    pub fn retain_keys(&mut self, keys: &BTreeSet<GraphicKey>);
+    pub fn placements(&self) -> impl Iterator<Item = &Placement>;
+    pub fn take_effects(&mut self) -> Vec<Effect>;
+}
+pub struct ChromeSurface { /* key, rect, z, radius, inset, fill, border, shadow */ }
+pub struct ChromeSpec { pub surfaces: Vec<ChromeSurface> }
+pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Focus) -> ChromeSpec;
+pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8>;
+```
+
+Identifier and cache rules:
+
+- `place` reuses the existing `ImageId` when the content hash is unchanged, so
+  an idle frame emits no transmission and no new placement. Changed bytes
+  allocate a new id: the old image is deleted, the new PNG is retransmitted, and
+  a fresh placement is emitted.
+- Transmissions are `a=t,f=100` PNG chunks of at most 4096 base64 characters,
+  each with `q=2` so the terminal never sends replies. Re-placement uses
+  `a=p,i=<id>,p=1,z=<z>,q=2,C=1` after saving/moving/restoring the cursor, so
+  the frame's own cursor state is untouched. Deletes use `a=d` and are quiet.
+- The cache is bounded (`DEFAULT_BUDGET_BYTES`, 8 MiB) and evicts the
+  least-recently-used asset. Culling an off-screen placement deletes only the
+  placement (`d=p`) so the image data stays cached for scrollback.
+- `ChromeController` debounces regeneration: a changed layout/theme immediately
+  removes the old card (never stretched or stale), then regenerates after
+  `DEBOUNCE_FRAMES` stable frames. Cell-size changes invalidate the cache.
+
+Integration rules:
+
+- `App` holds the controller plus the probed `Capabilities`. `render` re-plans
+  chrome after layout; the event loop drains `take_effects()` and emits each as
+  `Effect::Graphics` *after* `terminal.draw` and before ending synchronized
+  output. Render code never writes escapes.
+- With graphics off, unusable, or inside a multiplexer (`is_graphics_usable()`
+  false) the controller holds no placements and emits nothing; the trust rail
+  renders exactly as before.
+- The card is main-tab only and hidden while settings, the palette, or the skill
+  picker is open. Hiding removes placements immediately. Clean exit and panic
+  are covered by the existing effects `CleanupGraphics` path, so no stale
+  placements survive.
 
 ### Transcript artifact and interaction registry
 

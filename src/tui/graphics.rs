@@ -1,0 +1,1252 @@
+//! Graphics layer: image identities, placements, z-order, caching, and the
+//! declarative chrome plan.
+//!
+//! This module never renders text. It owns the *pixel* side of the TUI and
+//! turns a [`ChromeSpec`] into Kitty graphics protocol sequences. Those
+//! sequences are emitted exclusively through [`crate::tui::effects::Effect::Graphics`];
+//! render code still draws ordinary ratatui cells on top with `z < 0`
+//! placements behind them.
+//!
+//! The ticket-32 spike deliberately ships one surface (a rounded, softly
+//! shadowed card behind the trust rail), but the data model is a general list
+//! of surfaces so tickets 33/42 can add chrome without changing the API.
+//!
+//! Safety rules:
+//! - Every sequence is built by a pure function, so tests assert exact bytes.
+//! - All builders use `q=2` (no terminal replies).
+//! - [`ChromeController`] does nothing when `capabilities.is_graphics_usable()`
+//!   is false, so text-only terminals and multiplexers keep the existing rail
+//!   with no pixel escapes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+
+use base64::Engine as _;
+use ratatui::layout::Rect;
+
+use super::effects::{Capabilities, CellSize, Effect};
+use super::theme;
+use super::LayoutAreas;
+
+/// Fallback cell size in pixels when the terminal did not answer the probe.
+pub const DEFAULT_CELL_SIZE: CellSize = CellSize {
+    width: 8,
+    height: 16,
+};
+
+/// Default memory budget for cached PNG assets.
+pub const DEFAULT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum base64 payload per kitty graphics escape code.
+const CHUNK_BYTES: usize = 4096;
+
+/// Stable identity for one graphic surface.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GraphicKey(pub String);
+
+impl GraphicKey {
+    /// Creates a key from any stable string.
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
+}
+
+/// The stable key used for the ticket-32 trust-rail card.
+pub const CHROME_TRUST_KEY: &str = "chrome:trust";
+
+/// A kitty image id (always non-zero).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ImageId(pub u32);
+
+/// Where a placement lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementMode {
+    /// A cell rectangle. The image is positioned at the cursor and covers
+    /// exactly `w` columns by `h` rows.
+    Absolute {
+        /// Left column (zero-based).
+        x: u16,
+        /// Top row (zero-based).
+        y: u16,
+        /// Width in cells.
+        w: u16,
+        /// Height in cells.
+        h: u16,
+    },
+    /// A unicode-placeholder placement that scrolls with text.
+    Placeholder {
+        /// Left column (zero-based).
+        x: u16,
+        /// Top row (zero-based).
+        y: u16,
+    },
+}
+
+impl PlacementMode {
+    /// The row range this placement can occupy.
+    pub fn row_range(&self) -> std::ops::Range<usize> {
+        match self {
+            Self::Absolute { y, h, .. } => *y as usize..(*y as usize).saturating_add(*h as usize),
+            Self::Placeholder { y, .. } => *y as usize..(*y as usize).saturating_add(1),
+        }
+    }
+}
+
+/// One live placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    /// Stable surface identity.
+    pub key: GraphicKey,
+    /// The terminal image id.
+    pub id: ImageId,
+    /// Stacking order; negative draws behind text.
+    pub z: i32,
+    /// How the image maps to cells.
+    pub mode: PlacementMode,
+    /// Content hash used to detect changed assets.
+    pub bytes_hash: u64,
+}
+
+/// One queued graphics command, converted into an [`Effect::Graphics`] on
+/// drain. Tests inspect the resulting sequences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GraphicCommand {
+    Transmit(ImageId, Vec<u8>),
+    Place(ImageId, i32, PlacementMode),
+    Delete(ImageId),
+    DeletePlacement(ImageId),
+}
+
+#[derive(Debug, Clone)]
+struct CachedAsset {
+    id: ImageId,
+    bytes_hash: u64,
+    bytes: usize,
+    last_used: u64,
+}
+
+/// The graphics layer: deterministic ids, a bounded asset cache, placements,
+/// and z-order.
+#[derive(Debug)]
+pub struct GraphicsLayer {
+    next_id: u32,
+    placements: BTreeMap<GraphicKey, Placement>,
+    cache: BTreeMap<GraphicKey, CachedAsset>,
+    transmitted: BTreeSet<ImageId>,
+    budget_bytes: usize,
+    cached_bytes: usize,
+    clock: u64,
+    commands: Vec<GraphicCommand>,
+}
+
+impl Default for GraphicsLayer {
+    fn default() -> Self {
+        Self::new(DEFAULT_BUDGET_BYTES)
+    }
+}
+
+impl GraphicsLayer {
+    /// Creates a layer with a bounded PNG cache.
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            next_id: 1,
+            placements: BTreeMap::new(),
+            cache: BTreeMap::new(),
+            transmitted: BTreeSet::new(),
+            budget_bytes,
+            cached_bytes: 0,
+            clock: 0,
+            commands: Vec::new(),
+        }
+    }
+
+    /// Places `bytes` under `key`, reusing the image id when the content hash
+    /// is unchanged (no retransmission). A content change allocates a new id
+    /// and queues a delete of the old image before transmitting.
+    pub fn place(
+        &mut self,
+        key: GraphicKey,
+        z: i32,
+        mode: PlacementMode,
+        bytes: &[u8],
+    ) -> &Placement {
+        let hash = hash_bytes(bytes);
+        let previous_placement = self.placements.get(&key).cloned();
+        let previous_cache = self.cache.get(&key).cloned();
+
+        let id = match &previous_cache {
+            Some(cached) if cached.bytes_hash == hash => cached.id,
+            _ => {
+                if let Some(cached) = &previous_cache {
+                    self.queue_delete(cached.id);
+                    self.transmitted.remove(&cached.id);
+                    self.cached_bytes = self.cached_bytes.saturating_sub(cached.bytes);
+                }
+                let id = self.allocate_id();
+                self.transmitted.insert(id);
+                self.commands
+                    .push(GraphicCommand::Transmit(id, bytes.to_vec()));
+                self.cache.insert(
+                    key.clone(),
+                    CachedAsset {
+                        id,
+                        bytes_hash: hash,
+                        bytes: bytes.len(),
+                        last_used: 0,
+                    },
+                );
+                self.cached_bytes = self.cached_bytes.saturating_add(bytes.len());
+                id
+            }
+        };
+
+        let placement = Placement {
+            key: key.clone(),
+            id,
+            z,
+            mode,
+            bytes_hash: hash,
+        };
+        let needs_place = match &previous_placement {
+            Some(previous) => previous.id != id || previous.z != z || previous.mode != mode,
+            None => true,
+        };
+        self.placements.insert(key.clone(), placement);
+        if needs_place {
+            self.commands.push(GraphicCommand::Place(id, z, mode));
+        }
+
+        self.touch(&key);
+        self.enforce_budget(&key);
+
+        self.placements
+            .get(&key)
+            .expect("the just-placed key must survive budget eviction")
+    }
+
+    /// Removes a placement and frees its cached asset. Idempotent.
+    pub fn remove(&mut self, key: &GraphicKey) {
+        let placement_id = self.placements.remove(key).map(|placement| placement.id);
+        let cache_id = self.cache.remove(key).map(|cached| {
+            self.cached_bytes = self.cached_bytes.saturating_sub(cached.bytes);
+            self.transmitted.remove(&cached.id);
+            cached.id
+        });
+        let mut deleted = BTreeSet::new();
+        for id in [placement_id, cache_id].into_iter().flatten() {
+            if deleted.insert(id) {
+                self.queue_delete(id);
+            }
+        }
+    }
+
+    /// Removes every placement and cached asset. Idempotent.
+    pub fn clear(&mut self) {
+        let ids: BTreeSet<ImageId> = self
+            .placements
+            .values()
+            .map(|placement| placement.id)
+            .chain(self.transmitted.iter().copied())
+            .chain(self.cache.values().map(|cached| cached.id))
+            .collect();
+        for id in ids {
+            self.queue_delete(id);
+        }
+        self.placements.clear();
+        self.cache.clear();
+        self.transmitted.clear();
+        self.cached_bytes = 0;
+    }
+
+    /// Drops placements whose rows do not intersect `visible_rows`.
+    ///
+    /// Cached assets stay available for a later re-placement.
+    pub fn retain_visible(&mut self, visible_rows: std::ops::Range<usize>) {
+        let stale: Vec<GraphicKey> = self
+            .placements
+            .iter()
+            .filter(|(_, placement)| {
+                let rows = placement.mode.row_range();
+                rows.start >= visible_rows.end || rows.end <= visible_rows.start
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            self.remove_placement_only(&key);
+        }
+    }
+
+    /// Drops placements whose key is not in `keys`. Cached assets stay.
+    pub fn retain_keys(&mut self, keys: &BTreeSet<GraphicKey>) {
+        let stale: Vec<GraphicKey> = self
+            .placements
+            .keys()
+            .filter(|key| !keys.contains(*key))
+            .cloned()
+            .collect();
+        for key in stale {
+            self.remove_placement_only(&key);
+        }
+    }
+
+    /// Placements in stable key order.
+    pub fn placements(&self) -> impl Iterator<Item = &Placement> {
+        self.placements.values()
+    }
+
+    /// Placements sorted by z-index then id, the order chrome should be
+    /// emitted in (lower z paints further back).
+    pub fn ordered_placements(&self) -> Vec<&Placement> {
+        let mut placements: Vec<&Placement> = self.placements.values().collect();
+        placements.sort_by_key(|placement| (placement.z, placement.id));
+        placements
+    }
+
+    /// Number of live placements.
+    pub fn placement_count(&self) -> usize {
+        self.placements.len()
+    }
+
+    /// Bytes currently held by the cache.
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+
+    /// The configured cache budget.
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    /// Drains queued commands into graphics effects.
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        let commands = std::mem::take(&mut self.commands);
+        let mut effects = Vec::new();
+        for command in commands {
+            match command {
+                GraphicCommand::Transmit(id, bytes) => {
+                    for sequence in transmit_sequences(id, &bytes) {
+                        effects.push(Effect::Graphics(sequence));
+                    }
+                }
+                GraphicCommand::Place(id, z, mode) => {
+                    effects.push(Effect::Graphics(placement_sequence(id, z, mode)));
+                }
+                GraphicCommand::Delete(id) => {
+                    effects.push(Effect::Graphics(delete_sequence(id)));
+                }
+                GraphicCommand::DeletePlacement(id) => {
+                    effects.push(Effect::Graphics(delete_placement_sequence(id)));
+                }
+            }
+        }
+        effects
+    }
+
+    fn remove_placement_only(&mut self, key: &GraphicKey) {
+        if let Some(placement) = self.placements.remove(key) {
+            // Remove only the on-screen placement so the transmitted image
+            // stays cached for a later re-placement (scroll culling).
+            self.commands
+                .push(GraphicCommand::DeletePlacement(placement.id));
+        }
+    }
+
+    fn queue_delete(&mut self, id: ImageId) {
+        // The id may still have a placement even when the cache entry was
+        // already evicted; deleting is harmless and keeps cleanup honest.
+        self.transmitted.remove(&id);
+        self.commands.push(GraphicCommand::Delete(id));
+    }
+
+    fn allocate_id(&mut self) -> ImageId {
+        // Image id zero is reserved by the protocol.
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        let id = ImageId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn touch(&mut self, key: &GraphicKey) {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some(cached) = self.cache.get_mut(key) {
+            cached.last_used = self.clock;
+        }
+    }
+
+    fn enforce_budget(&mut self, keep: &GraphicKey) {
+        while self.cached_bytes > self.budget_bytes {
+            let victim = self
+                .cache
+                .iter()
+                .filter(|(key, _)| *key != keep)
+                .min_by_key(|(_, cached)| cached.last_used)
+                .map(|(key, _)| key.clone());
+            let Some(victim) = victim else {
+                // The only asset is the one `place` just returned; budgets
+                // smaller than a single asset cannot evict it safely.
+                break;
+            };
+            self.remove(&victim);
+        }
+    }
+}
+
+/// Hashes asset bytes for cache/identity checks.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Builds the chunked kitty transmission for a PNG asset.
+///
+/// The first chunk carries `a=t,f=100`; every chunk suppresses replies with
+/// `q=2`. Chunks are at most [`CHUNK_BYTES`] base64 characters.
+pub fn transmit_sequences(id: ImageId, png: &[u8]) -> Vec<String> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+    let chunks: Vec<&str> = if encoded.is_empty() {
+        vec![""]
+    } else {
+        encoded
+            .as_bytes()
+            .chunks(CHUNK_BYTES)
+            .map(|chunk| std::str::from_utf8(chunk).expect("base64 is ASCII"))
+            .collect()
+    };
+    let last = chunks.len().saturating_sub(1);
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            let more = if index == last { 0 } else { 1 };
+            if index == 0 {
+                format!("\x1b_Ga=t,f=100,i={},q=2,m={more};{chunk}\x1b\\", id.0)
+            } else {
+                format!("\x1b_Gm={more};{chunk}\x1b\\")
+            }
+        })
+        .collect()
+}
+
+/// Builds a kitty placement sequence.
+///
+/// Absolute placements save the cursor, move to the cell, place the image at
+/// `z` (negative = behind text) with `C=1` so the terminal does not move the
+/// cursor, and restore the cursor. Placeholder placements are virtual (`U=1`).
+pub fn placement_sequence(id: ImageId, z: i32, mode: PlacementMode) -> String {
+    match mode {
+        PlacementMode::Absolute { x, y, w, h } => format!(
+            "\x1b7\x1b[{};{}H\x1b_Ga=p,i={},p=1,z={z},q=2,C=1,c={w},r={h}\x1b\\\x1b8",
+            y.saturating_add(1),
+            x.saturating_add(1),
+            id.0
+        ),
+        PlacementMode::Placeholder { x, y } => format!(
+            "\x1b_Ga=p,i={},p=1,z={z},q=2,U=1,c=1,r=1,x={x},y={y}\x1b\\",
+            id.0
+        ),
+    }
+}
+
+/// Builds a kitty delete sequence for one image id (data and placements).
+pub fn delete_sequence(id: ImageId) -> String {
+    format!("\x1b_Ga=d,d=i,i={},q=2\x1b\\", id.0)
+}
+
+/// Builds a kitty delete sequence for one placement, keeping the image data.
+pub fn delete_placement_sequence(id: ImageId) -> String {
+    format!("\x1b_Ga=d,d=p,i={},p=1,q=2\x1b\\", id.0)
+}
+
+/// An eight-bit RGBA color used by the chrome plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgba {
+    /// Red.
+    pub r: u8,
+    /// Green.
+    pub g: u8,
+    /// Blue.
+    pub b: u8,
+    /// Alpha.
+    pub a: u8,
+}
+
+impl Rgba {
+    /// Creates a new color.
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Full-opacity color from a ratatui RGB color.
+    pub fn from_color(color: ratatui::style::Color) -> Option<Self> {
+        match color {
+            ratatui::style::Color::Rgb(r, g, b) => Some(Self::new(r, g, b, 255)),
+            _ => None,
+        }
+    }
+}
+
+/// A soft drop shadow described declaratively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shadow {
+    /// Horizontal offset in pixels.
+    pub dx: i32,
+    /// Vertical offset in pixels.
+    pub dy: i32,
+    /// Fade distance in pixels.
+    pub blur: u16,
+    /// Shadow color; alpha is the peak opacity.
+    pub color: Rgba,
+}
+
+/// Which pane owns focus, so a later ticket can add a focus glow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    /// No explicit focus.
+    None,
+    /// The trust rail.
+    Trust,
+    /// The main transcript.
+    Main,
+    /// The composer.
+    Composer,
+}
+
+/// The brand palette used by the chrome plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChromePalette {
+    /// Card fill.
+    pub fill: Rgba,
+    /// Card border.
+    pub border: Rgba,
+    /// Shadow color.
+    pub shadow: Rgba,
+    /// Focus glow (reserved for ticket 33).
+    pub glow: Rgba,
+}
+
+impl ChromePalette {
+    /// Builds the palette from the fixed brand theme.
+    pub fn brand() -> Self {
+        Self {
+            fill: Rgba::from_color(theme::PANEL).unwrap_or(Rgba::new(15, 19, 27, 255)),
+            border: Rgba::from_color(theme::BORDER_STRONG)
+                .unwrap_or(Rgba::new(0x36, 0x42, 0x55, 255)),
+            shadow: Rgba::new(0, 0, 0, 150),
+            glow: Rgba::from_color(theme::ACCENT).unwrap_or(Rgba::new(46, 230, 246, 255)),
+        }
+    }
+}
+
+/// One declarative chrome surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromeSurface {
+    /// Stable graphic identity.
+    pub key: GraphicKey,
+    /// Cell rectangle the image covers.
+    pub rect: Rect,
+    /// Stacking order; negative draws behind text.
+    pub z: i32,
+    /// Corner radius in pixels.
+    pub radius_px: u16,
+    /// Inset from the canvas edge, leaving room for the shadow.
+    pub inset_px: u16,
+    /// Card fill.
+    pub fill: Rgba,
+    /// Card border.
+    pub border: Rgba,
+    /// Optional drop shadow.
+    pub shadow: Option<Shadow>,
+}
+
+impl ChromeSurface {
+    /// The placement mode this surface uses.
+    pub fn mode(&self) -> PlacementMode {
+        PlacementMode::Absolute {
+            x: self.rect.x,
+            y: self.rect.y,
+            w: self.rect.width,
+            h: self.rect.height,
+        }
+    }
+}
+
+/// A declarative description of every pixel surface in one frame.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChromeSpec {
+    /// Surfaces in painting order (lower z first).
+    pub surfaces: Vec<ChromeSurface>,
+}
+
+/// Plans the chrome surfaces for the current layout.
+///
+/// Ticket 32 ships exactly one surface: the rounded, shadowed card behind the
+/// trust rail. The surface list is the extension point for tickets 33/42.
+pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette, _focus: Focus) -> ChromeSpec {
+    let mut surfaces = Vec::new();
+    if layout.trust.width > 0 && layout.trust.height > 0 {
+        surfaces.push(ChromeSurface {
+            key: GraphicKey::new(CHROME_TRUST_KEY),
+            rect: layout.trust,
+            z: -1,
+            radius_px: 10,
+            inset_px: 3,
+            fill: palette.fill,
+            border: palette.border,
+            shadow: Some(Shadow {
+                dx: 2,
+                dy: 3,
+                blur: 6,
+                color: palette.shadow,
+            }),
+        });
+    }
+    ChromeSpec { surfaces }
+}
+
+/// Renders one surface to PNG bytes using the `image` crate.
+///
+/// The canvas is exactly the surface rectangle in pixels. Transparent corners
+/// and the shadow fade let the terminal background show through, while the
+/// opaque card body keeps text readable on top.
+pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
+    let width = u32::from(surface.rect.width).saturating_mul(u32::from(cell.width));
+    let height = u32::from(surface.rect.height).saturating_mul(u32::from(cell.height));
+    if width == 0 || height == 0 || cell.width == 0 || cell.height == 0 {
+        return Vec::new();
+    }
+
+    let mut image = image::RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 0]));
+    let canvas = width as f32;
+    let canvas_h = height as f32;
+    let inset = f32::from(
+        surface
+            .inset_px
+            .min(surface.rect.width)
+            .min(surface.rect.height),
+    );
+    let radius = f32::from(surface.radius_px)
+        .min((canvas - inset * 2.0) / 2.0)
+        .min((canvas_h - inset * 2.0) / 2.0)
+        .max(0.0);
+
+    if let Some(shadow) = surface.shadow {
+        let blur = f32::from(shadow.blur).max(0.5);
+        for y in 0..height {
+            for x in 0..width {
+                let px = x as f32 - shadow.dx as f32;
+                let py = y as f32 - shadow.dy as f32;
+                let distance = rounded_rect_sdf(
+                    px,
+                    py,
+                    canvas - inset * 2.0,
+                    canvas_h - inset * 2.0,
+                    radius,
+                    inset,
+                );
+                let coverage = (1.0 - distance / blur).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let alpha = (f32::from(shadow.color.a) * coverage).round() as u8;
+                blend_pixel(
+                    &mut image,
+                    x,
+                    y,
+                    image::Rgba([shadow.color.r, shadow.color.g, shadow.color.b, alpha]),
+                );
+            }
+        }
+    }
+
+    let body_width = canvas - inset * 2.0;
+    let body_height = canvas_h - inset * 2.0;
+    for y in 0..height {
+        for x in 0..width {
+            let coverage =
+                rounded_rect_coverage(x as f32, y as f32, body_width, body_height, radius, inset);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let alpha = (f32::from(surface.fill.a) * coverage).round() as u8;
+            blend_pixel(
+                &mut image,
+                x,
+                y,
+                image::Rgba([surface.fill.r, surface.fill.g, surface.fill.b, alpha]),
+            );
+        }
+    }
+
+    // One-pixel-ish border: the body minus an inset copy.
+    let border_width = f32::from(cell.width.max(1)) / 8.0;
+    for y in 0..height {
+        for x in 0..width {
+            let outer =
+                rounded_rect_coverage(x as f32, y as f32, body_width, body_height, radius, inset);
+            let inner = rounded_rect_coverage(
+                x as f32,
+                y as f32,
+                body_width - border_width * 2.0,
+                body_height - border_width * 2.0,
+                (radius - border_width).max(0.0),
+                inset + border_width,
+            );
+            let coverage = (outer - inner).clamp(0.0, 1.0);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let alpha = (f32::from(surface.border.a) * coverage).round() as u8;
+            blend_pixel(
+                &mut image,
+                x,
+                y,
+                image::Rgba([surface.border.r, surface.border.g, surface.border.b, alpha]),
+            );
+        }
+    }
+
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    if image::ImageEncoder::write_image(
+        encoder,
+        image.as_raw(),
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    )
+    .is_err()
+    {
+        return Vec::new();
+    }
+    out
+}
+
+/// Signed distance to a rounded rectangle whose top-left corner is `inset`.
+fn rounded_rect_sdf(x: f32, y: f32, width: f32, height: f32, radius: f32, inset: f32) -> f32 {
+    let half_w = width / 2.0;
+    let half_h = height / 2.0;
+    let px = (x - inset - half_w).abs() - (half_w - radius);
+    let py = (y - inset - half_h).abs() - (half_h - radius);
+    let outside = (px.max(0.0).powi(2) + py.max(0.0).powi(2)).sqrt();
+    let inside = px.max(py).min(0.0);
+    outside + inside - radius
+}
+
+/// Antialiased coverage for a rounded rectangle.
+fn rounded_rect_coverage(x: f32, y: f32, width: f32, height: f32, radius: f32, inset: f32) -> f32 {
+    if width <= 0.0 || height <= 0.0 {
+        return 0.0;
+    }
+    let sdf = rounded_rect_sdf(x + 0.5, y + 0.5, width, height, radius, inset);
+    (0.5 - sdf).clamp(0.0, 1.0)
+}
+
+/// Source-over blend of one RGBA pixel.
+fn blend_pixel(image: &mut image::RgbaImage, x: u32, y: u32, source: image::Rgba<u8>) {
+    if x >= image.width() || y >= image.height() {
+        return;
+    }
+    let destination = *image.get_pixel(x, y);
+    let src_alpha = f32::from(source[3]) / 255.0;
+    if src_alpha <= 0.0 {
+        return;
+    }
+    let dst_alpha = f32::from(destination[3]) / 255.0;
+    let out_alpha = src_alpha + dst_alpha * (1.0 - src_alpha);
+    let channel = |src: u8, dst: u8| -> u8 {
+        let value = (f32::from(src) * src_alpha + f32::from(dst) * dst_alpha * (1.0 - src_alpha))
+            / out_alpha.max(f32::EPSILON);
+        value.round().clamp(0.0, 255.0) as u8
+    };
+    image.put_pixel(
+        x,
+        y,
+        image::Rgba([
+            channel(source[0], destination[0]),
+            channel(source[1], destination[1]),
+            channel(source[2], destination[2]),
+            (out_alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+        ]),
+    );
+}
+
+/// How many stable frames a new chrome spec must survive before the card is
+/// regenerated (debounce).
+pub const DEBOUNCE_FRAMES: u8 = 2;
+
+/// Owns the graphics layer plus chrome debounce/cache state.
+#[derive(Debug)]
+pub struct ChromeController {
+    layer: GraphicsLayer,
+    applied: Option<ChromeSpec>,
+    pending: Option<ChromeSpec>,
+    pending_frames: u8,
+    cell: CellSize,
+}
+
+impl Default for ChromeController {
+    fn default() -> Self {
+        Self::new(DEFAULT_BUDGET_BYTES)
+    }
+}
+
+impl ChromeController {
+    /// Creates a controller with a bounded cache.
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            layer: GraphicsLayer::new(budget_bytes),
+            applied: None,
+            pending: None,
+            pending_frames: 0,
+            cell: DEFAULT_CELL_SIZE,
+        }
+    }
+
+    /// The underlying graphics layer (for diagnostics/tests).
+    pub fn layer(&self) -> &GraphicsLayer {
+        &self.layer
+    }
+
+    /// The cell size used for rendering.
+    pub fn cell_size(&self) -> CellSize {
+        self.cell
+    }
+
+    /// Updates the pixel cell size. A change invalidates the current card so
+    /// it is regenerated at the new scale.
+    pub fn set_cell_size(&mut self, cell: CellSize) {
+        let cell = if cell.width == 0 || cell.height == 0 {
+            DEFAULT_CELL_SIZE
+        } else {
+            cell
+        };
+        if self.cell != cell {
+            self.cell = cell;
+            self.applied = None;
+            self.pending = None;
+            self.pending_frames = 0;
+            self.layer.clear();
+        }
+    }
+
+    /// Requests the desired chrome for this frame.
+    ///
+    /// `None` (or unusable capabilities) removes every placement immediately.
+    /// A changed spec is held for [`DEBOUNCE_FRAMES`] stable frames before the
+    /// PNG is regenerated, so a drag-resize never paints stretched chrome.
+    pub fn update(&mut self, spec: Option<ChromeSpec>, caps: &Capabilities) {
+        if !caps.is_graphics_usable() {
+            self.hide();
+            return;
+        }
+        let Some(spec) = spec else {
+            self.hide();
+            return;
+        };
+
+        if self.pending.as_ref() != Some(&spec) {
+            // A new target: remove the old (now misaligned) card right away,
+            // then wait for the size to settle before spending pixels on it.
+            self.layer.clear();
+            self.applied = None;
+            self.pending = Some(spec);
+            self.pending_frames = 1;
+            return;
+        }
+
+        if self.applied.as_ref() == Some(&spec) {
+            return;
+        }
+
+        self.pending_frames = self.pending_frames.saturating_add(1);
+        if self.pending_frames >= DEBOUNCE_FRAMES {
+            self.apply(&spec);
+        }
+    }
+
+    /// Drains queued graphics effects.
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        self.layer.take_effects()
+    }
+
+    /// Whether a card matching the current spec is displayed.
+    pub fn is_applied(&self) -> bool {
+        self.applied.is_some()
+    }
+
+    fn apply(&mut self, spec: &ChromeSpec) {
+        let mut visible = BTreeSet::new();
+        let mut surfaces: Vec<&ChromeSurface> = spec.surfaces.iter().collect();
+        surfaces.sort_by(|left, right| (left.z, &left.key).cmp(&(right.z, &right.key)));
+        for surface in surfaces {
+            if surface.rect.width == 0 || surface.rect.height == 0 {
+                continue;
+            }
+            let png = render_chrome_png(surface, self.cell);
+            if png.is_empty() {
+                continue;
+            }
+            visible.insert(surface.key.clone());
+            self.layer
+                .place(surface.key.clone(), surface.z, surface.mode(), &png);
+        }
+        self.layer.retain_keys(&visible);
+        self.applied = Some(spec.clone());
+    }
+
+    fn hide(&mut self) {
+        if self.applied.is_some() || self.pending.is_some() || self.layer.placement_count() > 0 {
+            self.layer.clear();
+        }
+        self.applied = None;
+        self.pending = None;
+        self.pending_frames = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::effects::{Capabilities, RecordingSink};
+
+    fn key(name: &str) -> GraphicKey {
+        GraphicKey::new(name)
+    }
+
+    fn absolute(x: u16, y: u16, w: u16, h: u16) -> PlacementMode {
+        PlacementMode::Absolute { x, y, w, h }
+    }
+
+    fn graphical_caps() -> Capabilities {
+        Capabilities {
+            kitty_graphics: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn spec(width: u16, height: u16) -> ChromeSpec {
+        ChromeSpec {
+            surfaces: vec![ChromeSurface {
+                key: key(CHROME_TRUST_KEY),
+                rect: Rect::new(80, 1, width, height),
+                z: -1,
+                radius_px: 10,
+                inset_px: 3,
+                fill: Rgba::new(10, 20, 30, 255),
+                border: Rgba::new(40, 50, 60, 255),
+                shadow: Some(Shadow {
+                    dx: 2,
+                    dy: 3,
+                    blur: 6,
+                    color: Rgba::new(0, 0, 0, 150),
+                }),
+            }],
+        }
+    }
+
+    #[test]
+    fn place_reuses_identity_for_identical_bytes() {
+        let mut layer = GraphicsLayer::new(DEFAULT_BUDGET_BYTES);
+        let first = layer
+            .place(key("chrome:trust"), -1, absolute(0, 0, 4, 2), b"same")
+            .clone();
+        let first_effects = layer.take_effects();
+        assert_eq!(first_effects.len(), 2, "transmit + place");
+
+        let second = layer
+            .place(key("chrome:trust"), -1, absolute(0, 0, 4, 2), b"same")
+            .clone();
+        assert_eq!(first.id, second.id, "same bytes reuse the image id");
+        assert!(
+            layer.take_effects().is_empty(),
+            "nothing is retransmitted or replaced"
+        );
+    }
+
+    #[test]
+    fn changed_bytes_allocate_a_new_id_and_retransmit() {
+        let mut layer = GraphicsLayer::new(DEFAULT_BUDGET_BYTES);
+        let first = layer
+            .place(key("chrome:trust"), -1, absolute(0, 0, 4, 2), b"one")
+            .clone();
+        layer.take_effects();
+
+        let second = layer
+            .place(key("chrome:trust"), -1, absolute(0, 0, 4, 2), b"two")
+            .clone();
+        assert_ne!(first.id, second.id);
+        let effects = layer.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Graphics(sequence) if sequence.contains(&format!(
+                    "a=d,d=i,i={}",
+                    first.id.0
+                ))
+            )),
+            "old image is deleted: {effects:?}"
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Graphics(sequence) if sequence.contains("a=t,f=100")
+            )),
+            "new asset is transmitted: {effects:?}"
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Graphics(sequence) if sequence.contains(&format!(
+                    "a=p,i={}",
+                    second.id.0
+                ))
+            )),
+            "new placement is emitted: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn ordered_placements_sort_by_z_then_id() {
+        let mut layer = GraphicsLayer::new(DEFAULT_BUDGET_BYTES);
+        layer.place(key("front"), 5, absolute(0, 0, 2, 1), b"front");
+        layer.place(key("back"), -2, absolute(0, 1, 2, 1), b"back");
+        let ordered = layer.ordered_placements();
+        assert_eq!(ordered[0].key, key("back"));
+        assert_eq!(ordered[0].z, -2);
+        assert_eq!(ordered[1].key, key("front"));
+        assert_eq!(ordered[1].z, 5);
+    }
+
+    #[test]
+    fn retain_visible_culls_offscreen_placements() {
+        let mut layer = GraphicsLayer::new(DEFAULT_BUDGET_BYTES);
+        let visible = layer
+            .place(key("visible"), -1, absolute(0, 2, 4, 2), b"visible")
+            .clone();
+        let hidden = layer
+            .place(key("hidden"), -1, absolute(0, 30, 4, 2), b"hidden")
+            .clone();
+        layer.take_effects();
+
+        layer.retain_visible(0..10);
+        let keys: Vec<&GraphicKey> = layer.placements().map(|placement| &placement.key).collect();
+        assert_eq!(keys, vec![&key("visible")]);
+        let effects = layer.take_effects();
+        assert_eq!(effects.len(), 1);
+        assert!(matches!(
+            &effects[0],
+            Effect::Graphics(sequence)
+                if sequence.contains(&format!("a=d,d=p,i={}", hidden.id.0))
+        ));
+        // The culled asset stays cached for reuse.
+        assert_eq!(layer.cached_bytes(), b"visible".len() + b"hidden".len());
+        assert_eq!(
+            layer
+                .place(key("visible"), -1, absolute(0, 2, 4, 2), b"visible")
+                .id,
+            visible.id
+        );
+    }
+
+    #[test]
+    fn clear_and_remove_are_idempotent() {
+        let mut layer = GraphicsLayer::new(DEFAULT_BUDGET_BYTES);
+        layer.place(key("a"), -1, absolute(0, 0, 2, 2), b"a");
+        layer.place(key("b"), -1, absolute(0, 2, 2, 2), b"b");
+        layer.take_effects();
+
+        layer.clear();
+        let first = layer.take_effects();
+        assert_eq!(first.len(), 2, "one delete per transmitted image");
+        layer.clear();
+        assert!(layer.take_effects().is_empty());
+        assert_eq!(layer.placement_count(), 0);
+        assert_eq!(layer.cached_bytes(), 0);
+
+        layer.remove(&key("missing"));
+        assert!(layer.take_effects().is_empty());
+    }
+
+    #[test]
+    fn cache_is_bounded() {
+        let budget = 8;
+        let mut layer = GraphicsLayer::new(budget);
+        layer.place(key("a"), -1, absolute(0, 0, 1, 1), b"1234");
+        layer.place(key("b"), -1, absolute(0, 1, 1, 1), b"5678");
+        layer.place(key("c"), -1, absolute(0, 2, 1, 1), b"9012");
+        assert!(layer.cached_bytes() <= budget, "{}", layer.cached_bytes());
+    }
+
+    #[test]
+    fn placement_mode_change_reuses_the_image_but_replaces_the_placement() {
+        let mut layer = GraphicsLayer::new(DEFAULT_BUDGET_BYTES);
+        let first = layer
+            .place(key("a"), -1, absolute(0, 0, 2, 2), b"asset")
+            .clone();
+        layer.take_effects();
+
+        let moved = layer
+            .place(key("a"), -1, absolute(4, 5, 2, 2), b"asset")
+            .clone();
+        assert_eq!(first.id, moved.id);
+        let effects = layer.take_effects();
+        assert_eq!(effects.len(), 1, "only a new placement");
+        assert!(matches!(
+            &effects[0],
+            Effect::Graphics(sequence)
+                if sequence.contains("a=p") && sequence.contains("\x1b[6;5H")
+        ));
+    }
+
+    #[test]
+    fn transmission_is_chunked_with_quiet_replies() {
+        let sequences = transmit_sequences(ImageId(7), &vec![0u8; 6000]);
+        assert!(sequences.len() > 1, "large assets are chunked");
+        assert!(sequences[0].contains("a=t,f=100,i=7,q=2,m=1;"));
+        assert!(sequences.last().unwrap().contains("m=0;"));
+        for sequence in &sequences {
+            assert!(sequence.starts_with("\x1b_G"));
+            assert!(sequence.ends_with("\x1b\\"));
+            let payload = sequence
+                .split_once(';')
+                .and_then(|(_, rest)| rest.strip_suffix("\x1b\\"))
+                .unwrap();
+            assert!(payload.len() <= CHUNK_BYTES, "chunk too large");
+        }
+    }
+
+    #[test]
+    fn placement_sequences_are_behind_text_and_do_not_move_the_cursor() {
+        let sequence = placement_sequence(ImageId(3), -1, absolute(20, 10, 30, 8));
+        assert!(
+            sequence.contains("\x1b[11;21H"),
+            "moves to the cell: {sequence}"
+        );
+        assert!(sequence.contains("a=p,i=3,p=1,z=-1,q=2,C=1,c=30,r=8"));
+        assert!(sequence.starts_with("\x1b7"), "saves cursor");
+        assert!(sequence.ends_with("\x1b8"), "restores cursor");
+    }
+
+    #[test]
+    fn delete_and_clear_sequences_are_quiet() {
+        assert_eq!(delete_sequence(ImageId(9)), "\x1b_Ga=d,d=i,i=9,q=2\x1b\\");
+    }
+
+    #[test]
+    fn chrome_controller_no_ops_when_graphics_are_unusable() {
+        let mut controller = ChromeController::default();
+        controller.update(Some(spec(40, 20)), &Capabilities::text_only());
+        assert_eq!(controller.layer().placement_count(), 0);
+        assert!(controller.take_effects().is_empty());
+
+        controller.update(Some(spec(40, 20)), &graphical_caps());
+        assert_eq!(controller.layer().placement_count(), 0, "debounce");
+        controller.update(Some(spec(40, 20)), &graphical_caps());
+        assert_eq!(controller.layer().placement_count(), 1);
+        assert!(!controller.take_effects().is_empty());
+
+        // Going text-only removes the placement without emitting pixel work
+        // through the controller (the effects seam handles global cleanup).
+        controller.update(Some(spec(40, 20)), &Capabilities::text_only());
+        assert_eq!(controller.layer().placement_count(), 0);
+    }
+
+    #[test]
+    fn chrome_controller_debounces_resizes_and_clears_on_hide() {
+        let mut controller = ChromeController::default();
+        controller.update(Some(spec(40, 20)), &graphical_caps());
+        controller.update(Some(spec(40, 20)), &graphical_caps());
+        assert!(controller.is_applied());
+        let first = controller.take_effects();
+        assert!(!first.is_empty());
+
+        // A new size clears the old card immediately and waits.
+        controller.update(Some(spec(42, 20)), &graphical_caps());
+        assert!(!controller.is_applied());
+        let cleared = controller.take_effects();
+        assert!(
+            cleared.iter().all(
+                |effect| matches!(effect, Effect::Graphics(sequence) if sequence.contains("a=d"))
+            ),
+            "{cleared:?}"
+        );
+        controller.update(Some(spec(42, 20)), &graphical_caps());
+        assert!(controller.is_applied());
+
+        // Hiding (tab switch/overlay) removes every placement.
+        controller.update(None, &graphical_caps());
+        assert_eq!(controller.layer().placement_count(), 0);
+        assert!(!controller.take_effects().is_empty());
+    }
+
+    #[test]
+    fn plan_chrome_aligns_the_trust_card_with_the_rail() {
+        let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
+        let spec = plan_chrome(&layout, ChromePalette::brand(), Focus::Trust);
+        assert_eq!(spec.surfaces.len(), 1);
+        let surface = &spec.surfaces[0];
+        assert_eq!(surface.rect, layout.trust);
+        assert_eq!(surface.key, key(CHROME_TRUST_KEY));
+        assert!(surface.z < 0, "the card sits behind text");
+        assert!(surface.shadow.is_some());
+    }
+
+    #[test]
+    fn narrow_layouts_plan_no_trust_card() {
+        let layout = crate::tui::layout(Rect::new(0, 0, 60, 40), 3);
+        assert_eq!(layout.trust.width, 0);
+        let spec = plan_chrome(&layout, ChromePalette::brand(), Focus::None);
+        assert!(spec.surfaces.is_empty());
+    }
+
+    #[test]
+    fn chrome_png_matches_the_cell_rectangle_and_is_transparent_at_the_corners() {
+        let surface = spec(10, 4).surfaces.pop().unwrap();
+        let cell = CellSize {
+            width: 8,
+            height: 16,
+        };
+        let png = render_chrome_png(&surface, cell);
+        assert!(!png.is_empty());
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded.width(), 80);
+        assert_eq!(decoded.height(), 64);
+        assert_eq!(decoded.get_pixel(0, 0)[3], 0, "corner is transparent");
+        assert_eq!(
+            decoded.get_pixel(decoded.width() / 2, decoded.height() / 2)[3],
+            255,
+            "card body is opaque"
+        );
+    }
+
+    #[test]
+    fn chrome_effects_flow_through_recording_sink() {
+        let caps = graphical_caps();
+        let mut effects =
+            crate::tui::effects::Effects::new(Box::new(RecordingSink::default()), caps, false);
+        let mut controller = ChromeController::default();
+        controller.update(Some(spec(20, 10)), &effects.capabilities().clone());
+        controller.update(Some(spec(20, 10)), &effects.capabilities().clone());
+        for effect in controller.take_effects() {
+            effects.emit(effect);
+        }
+        let recorded = effects.recording_effects().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|effect| matches!(effect, Effect::Graphics(sequence) if sequence.contains("a=t,f=100"))),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(
+                |effect| matches!(effect, Effect::Graphics(sequence) if sequence.contains("a=p"))
+            ),
+            "{recorded:?}"
+        );
+    }
+}
