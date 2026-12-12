@@ -1,12 +1,10 @@
 //! Provider trait, wire-format adapters, and auth (tickets #7 and #16).
 //!
-//! [`build`] selects an adapter from [`ProviderConfig::wire_format`]. Ticket #7
-//! implements the OpenAI-compatible `chat/completions` adapter; the Responses
-//! adapter lands with ticket #16.
+//! [`build`] selects an adapter from [`ProviderConfig::wire_format`]: the
+//! OpenAI-compatible `chat/completions` adapter or the Responses adapter
+//! (including GitHub Copilot).
 
 use std::sync::Arc;
-
-use anyhow::bail;
 
 use crate::config::{ProviderConfig, WireFormat};
 
@@ -153,10 +151,7 @@ pub trait Provider: Send + Sync {
 pub fn build(config: &ProviderConfig) -> anyhow::Result<Arc<dyn Provider>> {
     match config.wire_format {
         WireFormat::Chat => Ok(Arc::new(chat::ChatProvider::new(config)?)),
-        WireFormat::Responses => bail!(
-            "provider \"{}\" uses the Responses wire format, which is not implemented yet (ticket #16)",
-            config.name
-        ),
+        WireFormat::Responses => Ok(Arc::new(responses::ResponsesProvider::new(config)?)),
     }
 }
 
@@ -188,13 +183,18 @@ mod tests {
     }
 
     #[test]
-    fn build_rejects_responses_until_ticket_16() {
-        let result = build(&config(WireFormat::Responses));
-
-        let error = match result {
-            Ok(_) => panic!("Responses should not build until ticket #16"),
-            Err(error) => error.to_string(),
+    fn build_selects_responses_for_responses_wire_format() {
+        let env_name = "BROKK_TEST_BUILD_RESPONSES_KEY";
+        std::env::set_var(env_name, "test-key");
+        let config = ProviderConfig {
+            api_key_env: env_name.to_string(),
+            ..config(WireFormat::Responses)
         };
-        assert!(error.contains("Responses"), "unexpected error: {error}");
+
+        let result = build(&config);
+
+        std::env::remove_var(env_name);
+        let provider = result.expect("expected a Responses provider");
+        assert_eq!(provider.name(), "test");
     }
 }
