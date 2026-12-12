@@ -721,9 +721,10 @@ first few output lines). It uses the same `start_turn_in`/`AppAction::Submit`
 path as typed input, so the agent records the `UserMessage`. If the tab became
 busy after the card was drawn, the retry message is pushed onto the existing
 per-tab queue and dispatched on the next `Done`, never as a duplicate
-concurrent turn. Esc cancels a retried turn exactly like any other turn, and
-the retry prompt's attachments are empty (the queue path stays compatible with
-attachment-bearing messages when they exist).
+concurrent turn. Esc cancels a retried turn exactly like any other turn. Retry
+messages carry no attachments, but they use the same `QueuedMessage` queue path
+as attachment-bearing follow-ups, so attachment context preserved on other
+queued messages is unaffected.
 
 ### ctl and subagents
 

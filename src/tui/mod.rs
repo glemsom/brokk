@@ -1592,7 +1592,7 @@ impl App {
         }
 
         if self.tabs[index].is_busy() {
-            self.enqueue_message(prompt);
+            self.enqueue_message(prompt, Vec::new());
             self.set_status(
                 "retry queued · dispatches when the turn ends",
                 Duration::from_secs(3),
@@ -4408,9 +4408,9 @@ mod tests {
         assert!(app.tabs[0].queue.is_empty());
         let dispatches = app.drain_pending_dispatches();
         assert_eq!(dispatches.len(), 1);
-        assert!(dispatches[0].1.contains("false"), "{dispatches:?}");
-        for (index, prompt) in dispatches {
-            app.start_turn_in(index, prompt, &tx).unwrap();
+        assert!(dispatches[0].1.text.contains("false"), "{dispatches:?}");
+        for (index, message) in dispatches {
+            app.start_turn_in(index, message.text, &tx).unwrap();
         }
         let _ = drain_turn(&mut app, &mut rx).await;
         assert_eq!(provider.count(), 2);
