@@ -642,6 +642,7 @@ impl App {
         if index < self.tabs.len() {
             self.active_tab = index;
             self.scroll = 0;
+            self.follow_tail = true;
             self.selection.clear();
         }
     }
