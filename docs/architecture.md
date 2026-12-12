@@ -459,7 +459,7 @@ The TUI owns:
   click switches; each tab shows name + short role/description. No model,
   renderer, or workspace chip.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
-- right rail: trust panel with model, posture, cache hit/saved, tokens in/out,
+- right rail: trust panel with model, posture, cache hit, tokens in/out,
   context bar, turns/cap, tok/s and cost when available, workspace name + session
   GUID/temp with copy affordances, git branch, and skills invoked with U/W.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
@@ -636,7 +636,16 @@ theme, and any open overlay as a list of surfaces: an ambient brand
 backdrop behind the work area, elevated cards behind the top rail, main window,
 trust rail, and composer, and a dimmed backdrop plus elevated card while an
 overlay owns the frame. Card borders carry a static vertical brand gradient so
-every surface reads as finished without any focus-dependent styling.
+every surface reads as finished without any focus-dependent styling. Each card
+also reserves shadow bleed outside its layout rectangle and renders an ambient
+shadow plus a tight contact shadow into it; the composer adds one low-alpha
+accent rim along the top edge.
+
+When pixel chrome is active the renderers keep the cell border rectangle for
+layout but leave its border cells blank, so the Kitty hairline is the only
+outline. The text-only path keeps `Block::bordered(Rounded)` as its fallback.
+This is why the same inner rectangles drive transcript, composer, and rail
+geometry in both modes.
 
 ```rust
 pub struct ImageId(pub u32);
@@ -659,12 +668,15 @@ impl GraphicsLayer {
     pub fn placements(&self) -> impl Iterator<Item = &Placement>;
     pub fn take_effects(&mut self) -> Vec<Effect>;
 }
-pub struct ChromeSurface { /* key, rect, z, radius, inset, fill, gradient, border, border_gradient, shadow */ }
-pub struct ChromeSpec { pub surfaces: Vec<ChromeSurface> }
+pub struct ChromeSurface { /* key, rect, z, radius, inset, bleed_x, bleed_y,
+                             fill, gradient, border, border_gradient,
+                             shadow, ambient_shadow, rim */ }
+pub struct ChromeSpec { pub viewport: Rect, pub surfaces: Vec<ChromeSurface> }
 pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec;
 pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec;
 pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette) -> ChromeSpec;
 pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8>;
+pub fn render_chrome_png_in(surface: &ChromeSurface, canvas: Rect, cell: CellSize) -> Vec<u8>;
 ```
 
 The shell plan uses z=-10 for the ambient backdrop and z=-5 for the four cards,
@@ -1007,9 +1019,10 @@ The palette is a fixed brand set defined in `tui/theme.rs` and used by every
 surface: near-black background, subtle elevated panels, cyan/blue accent,
 violet for context, green for healthy/sandbox, amber for warnings, red for
 errors. The layout mirrors `example-mockup.png`: top rail with tabs, main
-window with bordered panel, right trust rail roughly a quarter of the terminal
-width (clamped to 30–48 columns and hidden below 72 columns), composer with a
-footer hint line. Emojis and box drawing must render cleanly in Ghostty/kitty.
+window as a quiet floating card, right trust rail roughly a quarter of the
+terminal width (clamped to 30–48 columns and hidden below 72 columns), composer
+as the slightly stronger card with a subtle accent rim, and a footer hint line.
+Emojis and box drawing must render cleanly in Ghostty/kitty.
 
 ## Testing seams
 

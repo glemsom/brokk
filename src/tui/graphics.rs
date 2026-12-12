@@ -560,8 +560,12 @@ pub struct ChromeSurface {
     pub z: i32,
     /// Corner radius in pixels.
     pub radius_px: u16,
-    /// Inset from the canvas edge, leaving room for the shadow.
+    /// Inset from the card edge to the body, in pixels.
     pub inset_px: u16,
+    /// Extra cells reserved on the left and right for the shadow bleed.
+    pub bleed_x: u16,
+    /// Extra cells reserved on the top and bottom for the shadow bleed.
+    pub bleed_y: u16,
     /// Card fill.
     pub fill: Rgba,
     /// Optional bottom color for a vertical fill gradient.
@@ -570,25 +574,63 @@ pub struct ChromeSurface {
     pub border: Rgba,
     /// Optional bottom color for a vertical border gradient.
     pub border_gradient: Option<Rgba>,
-    /// Optional drop shadow.
+    /// Tight contact shadow, drawn closest to the card edge.
     pub shadow: Option<Shadow>,
+    /// Wide ambient shadow, drawn behind the contact shadow.
+    pub ambient_shadow: Option<Shadow>,
+    /// Optional one-pixel accent line along the top edge.
+    pub rim: Option<Rgba>,
 }
 
 impl ChromeSurface {
     /// The placement mode this surface uses.
     pub fn mode(&self) -> PlacementMode {
+        self.mode_for(self.rect)
+    }
+
+    /// The placement mode for an expanded canvas around this surface.
+    pub fn mode_for(&self, canvas: Rect) -> PlacementMode {
         PlacementMode::Absolute {
-            x: self.rect.x,
-            y: self.rect.y,
-            w: self.rect.width,
-            h: self.rect.height,
+            x: canvas.x,
+            y: canvas.y,
+            w: canvas.width,
+            h: canvas.height,
         }
+    }
+
+    /// The canvas rectangle, expanded for shadow bleed and clamped to
+    /// `viewport`.
+    pub fn canvas_rect(&self, viewport: Rect) -> Rect {
+        if self.bleed_x == 0 && self.bleed_y == 0 {
+            return self.rect;
+        }
+        let viewport = if viewport.width == 0 || viewport.height == 0 {
+            self.rect
+        } else {
+            viewport
+        };
+        let left = self.bleed_x.min(self.rect.x.saturating_sub(viewport.x));
+        let top = self.bleed_y.min(self.rect.y.saturating_sub(viewport.y));
+        let right = self
+            .bleed_x
+            .min(viewport.right().saturating_sub(self.rect.right()));
+        let bottom = self
+            .bleed_y
+            .min(viewport.bottom().saturating_sub(self.rect.bottom()));
+        Rect::new(
+            self.rect.x.saturating_sub(left),
+            self.rect.y.saturating_sub(top),
+            self.rect.width.saturating_add(left).saturating_add(right),
+            self.rect.height.saturating_add(top).saturating_add(bottom),
+        )
     }
 }
 
 /// A declarative description of every pixel surface in one frame.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChromeSpec {
+    /// The whole viewport, used to clip shadow bleed at screen edges.
+    pub viewport: Rect,
     /// Surfaces in painting order (lower z first).
     pub surfaces: Vec<ChromeSurface>,
 }
@@ -613,19 +655,29 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> Chrome
             z: -10,
             radius_px: 0,
             inset_px: 0,
+            bleed_x: 0,
+            bleed_y: 0,
             fill: palette.backdrop_top,
             gradient: Some(palette.backdrop_bottom),
             border: Rgba::new(0, 0, 0, 0),
             border_gradient: None,
             shadow: None,
+            ambient_shadow: None,
+            rim: None,
         });
     }
 
-    let card_shadow = Shadow {
-        dx: 2,
-        dy: 3,
-        blur: 6,
+    let contact_shadow = Shadow {
+        dx: 0,
+        dy: 2,
+        blur: 4,
         color: palette.shadow,
+    };
+    let ambient_shadow = Shadow {
+        dx: 0,
+        dy: 8,
+        blur: 20,
+        color: Rgba::new(0, 0, 0, 55),
     };
     if layout.top_rail.width > 0 && layout.top_rail.height > 0 {
         surfaces.push(ChromeSurface {
@@ -634,14 +686,25 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> Chrome
             z: -5,
             radius_px: 5,
             inset_px: 1,
+            bleed_x: 1,
+            bleed_y: 1,
             fill: palette.elevated,
             gradient: Some(palette.fill),
             border: palette.border,
             border_gradient: Some(palette.border_bottom),
             shadow: Some(Shadow {
-                blur: 4,
-                ..card_shadow
+                dx: 0,
+                dy: 1,
+                blur: 2,
+                color: palette.shadow,
             }),
+            ambient_shadow: Some(Shadow {
+                dx: 0,
+                dy: 4,
+                blur: 10,
+                color: Rgba::new(0, 0, 0, 40),
+            }),
+            rim: None,
         });
     }
     if layout.main.width > 0 && layout.main.height > 0 {
@@ -651,11 +714,15 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> Chrome
             z: -5,
             radius_px: 10,
             inset_px: 2,
+            bleed_x: 2,
+            bleed_y: 1,
             fill: palette.fill,
             gradient: None,
             border: palette.border,
             border_gradient: Some(palette.border_bottom),
-            shadow: Some(card_shadow),
+            shadow: Some(contact_shadow),
+            ambient_shadow: Some(ambient_shadow),
+            rim: None,
         });
     }
     if layout.trust.width > 0 && layout.trust.height > 0 {
@@ -665,11 +732,25 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> Chrome
             z: -5,
             radius_px: 10,
             inset_px: 3,
+            bleed_x: 2,
+            bleed_y: 1,
             fill: palette.fill,
             gradient: None,
             border: palette.border,
             border_gradient: Some(palette.border_bottom),
-            shadow: Some(card_shadow),
+            shadow: Some(Shadow {
+                dx: 0,
+                dy: 1,
+                blur: 3,
+                color: palette.shadow,
+            }),
+            ambient_shadow: Some(Shadow {
+                dx: 0,
+                dy: 6,
+                blur: 16,
+                color: Rgba::new(0, 0, 0, 50),
+            }),
+            rim: None,
         });
     }
     if layout.composer_input.width > 0 && layout.composer_input.height > 0 {
@@ -679,15 +760,37 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> Chrome
             z: -5,
             radius_px: 8,
             inset_px: 2,
+            bleed_x: 2,
+            bleed_y: 1,
             fill: palette.elevated,
             gradient: Some(palette.fill),
             border: palette.border,
             border_gradient: Some(palette.border_bottom),
-            shadow: Some(card_shadow),
+            shadow: Some(Shadow {
+                dx: 0,
+                dy: 2,
+                blur: 4,
+                color: Rgba::new(0, 0, 0, 170),
+            }),
+            ambient_shadow: Some(Shadow {
+                dx: 0,
+                dy: 10,
+                blur: 24,
+                color: Rgba::new(0, 0, 0, 65),
+            }),
+            rim: Some(Rgba::new(
+                palette.accent.r,
+                palette.accent.g,
+                palette.accent.b,
+                150,
+            )),
         });
     }
 
-    ChromeSpec { surfaces }
+    ChromeSpec {
+        viewport: area,
+        surfaces,
+    }
 }
 
 /// Plans the dimmed backdrop plus elevated card for an open overlay.
@@ -700,6 +803,8 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
             z: -30,
             radius_px: 0,
             inset_px: 0,
+            bleed_x: 0,
+            bleed_y: 0,
             fill: palette.dim,
             gradient: Some(Rgba::new(
                 palette.dim.r,
@@ -710,6 +815,8 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
             border: Rgba::new(0, 0, 0, 0),
             border_gradient: None,
             shadow: None,
+            ambient_shadow: None,
+            rim: None,
         });
     }
     if card.width > 0 && card.height > 0 {
@@ -719,6 +826,8 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
             z: -20,
             radius_px: 12,
             inset_px: 3,
+            bleed_x: 2,
+            bleed_y: 2,
             fill: palette.elevated,
             gradient: Some(palette.fill),
             border: Rgba::new(
@@ -730,13 +839,23 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
             border_gradient: Some(palette.border_bottom),
             shadow: Some(Shadow {
                 dx: 0,
-                dy: 4,
-                blur: 12,
+                dy: 2,
+                blur: 4,
                 color: palette.shadow,
             }),
+            ambient_shadow: Some(Shadow {
+                dx: 0,
+                dy: 10,
+                blur: 24,
+                color: Rgba::new(0, 0, 0, 70),
+            }),
+            rim: None,
         });
     }
-    ChromeSpec { surfaces }
+    ChromeSpec {
+        viewport: frame_area,
+        surfaces,
+    }
 }
 
 /// The union of every non-empty shell rectangle, i.e. the whole viewport.
@@ -775,34 +894,58 @@ pub fn shell_area(layout: &LayoutAreas) -> Rect {
 
 /// Renders one surface to PNG bytes using the `image` crate.
 ///
-/// The canvas is exactly the surface rectangle in pixels. Transparent corners
-/// and the shadow fade let the terminal background show through, while the
-/// opaque card body keeps text readable on top.
+/// The canvas includes the surface's shadow bleed so the soft edges have room
+/// to fade instead of being clipped by the card rectangle.
 pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
-    let width = u32::from(surface.rect.width).saturating_mul(u32::from(cell.width));
-    let height = u32::from(surface.rect.height).saturating_mul(u32::from(cell.height));
+    let canvas = Rect::new(
+        surface.rect.x.saturating_sub(surface.bleed_x),
+        surface.rect.y.saturating_sub(surface.bleed_y),
+        surface
+            .rect
+            .width
+            .saturating_add(surface.bleed_x.saturating_mul(2)),
+        surface
+            .rect
+            .height
+            .saturating_add(surface.bleed_y.saturating_mul(2)),
+    );
+    render_chrome_png_in(surface, canvas, cell)
+}
+
+/// Renders one surface into `canvas` (which must contain its card rectangle).
+pub fn render_chrome_png_in(surface: &ChromeSurface, canvas: Rect, cell: CellSize) -> Vec<u8> {
+    let width = u32::from(canvas.width).saturating_mul(u32::from(cell.width));
+    let height = u32::from(canvas.height).saturating_mul(u32::from(cell.height));
     if width == 0 || height == 0 || cell.width == 0 || cell.height == 0 {
         return Vec::new();
     }
 
     let mut image = image::RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 0]));
-    let canvas = width as f32;
-    let canvas_h = height as f32;
     let inset = f32::from(
         surface
             .inset_px
             .min(surface.rect.width)
             .min(surface.rect.height),
     );
+    let body_left =
+        f32::from(surface.rect.x.saturating_sub(canvas.x)) * f32::from(cell.width) + inset;
+    let body_top =
+        f32::from(surface.rect.y.saturating_sub(canvas.y)) * f32::from(cell.height) + inset;
+    let body_width = f32::from(surface.rect.width) * f32::from(cell.width) - inset * 2.0;
+    let body_height = f32::from(surface.rect.height) * f32::from(cell.height) - inset * 2.0;
+    if body_width <= 0.0 || body_height <= 0.0 {
+        return Vec::new();
+    }
     let radius = f32::from(surface.radius_px)
-        .min((canvas - inset * 2.0) / 2.0)
-        .min((canvas_h - inset * 2.0) / 2.0)
+        .min(body_width / 2.0)
+        .min(body_height / 2.0)
         .max(0.0);
 
-    let body_width = canvas - inset * 2.0;
-    let body_height = canvas_h - inset * 2.0;
-
-    if let Some(shadow) = surface.shadow {
+    // Ambient first, then the tight contact shadow on top of it.
+    for shadow in [surface.ambient_shadow, surface.shadow]
+        .into_iter()
+        .flatten()
+    {
         let blur = f32::from(shadow.blur).max(0.5);
         for y in 0..height {
             for x in 0..width {
@@ -813,24 +956,19 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
                 let body_coverage = rounded_rect_coverage(
                     x as f32,
                     y as f32,
+                    body_left,
+                    body_top,
                     body_width,
                     body_height,
                     radius,
-                    inset,
                 );
                 if body_coverage >= 1.0 {
                     continue;
                 }
                 let px = x as f32 - shadow.dx as f32;
                 let py = y as f32 - shadow.dy as f32;
-                let distance = rounded_rect_sdf(
-                    px,
-                    py,
-                    canvas - inset * 2.0,
-                    canvas_h - inset * 2.0,
-                    radius,
-                    inset,
-                );
+                let distance =
+                    rounded_rect_sdf(px, py, body_left, body_top, body_width, body_height, radius);
                 let coverage = (1.0 - distance / blur).clamp(0.0, 1.0) * (1.0 - body_coverage);
                 if coverage <= 0.0 {
                     continue;
@@ -848,7 +986,7 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
 
     for y in 0..height {
         // Vertical gradient from `fill` at the top to `gradient` at the bottom.
-        let t = ((y as f32 - inset) / body_height.max(1.0)).clamp(0.0, 1.0);
+        let t = ((y as f32 - body_top) / body_height.max(1.0)).clamp(0.0, 1.0);
         let (r, g, b, a) = match surface.gradient {
             Some(bottom) => {
                 let lerp = |top: u8, end: u8| -> u8 {
@@ -871,8 +1009,15 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
             ),
         };
         for x in 0..width {
-            let coverage =
-                rounded_rect_coverage(x as f32, y as f32, body_width, body_height, radius, inset);
+            let coverage = rounded_rect_coverage(
+                x as f32,
+                y as f32,
+                body_left,
+                body_top,
+                body_width,
+                body_height,
+                radius,
+            );
             if coverage <= 0.0 {
                 continue;
             }
@@ -884,7 +1029,7 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
     // One-pixel-ish border: the body minus an inset copy.
     let border_width = f32::from(cell.width.max(1)) / 8.0;
     for y in 0..height {
-        let t = ((y as f32 - inset) / body_height.max(1.0)).clamp(0.0, 1.0);
+        let t = ((y as f32 - body_top) / body_height.max(1.0)).clamp(0.0, 1.0);
         let border = match surface.border_gradient {
             Some(bottom) => {
                 let lerp = |top: u8, end: u8| -> u8 {
@@ -902,15 +1047,23 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
             None => surface.border,
         };
         for x in 0..width {
-            let outer =
-                rounded_rect_coverage(x as f32, y as f32, body_width, body_height, radius, inset);
+            let outer = rounded_rect_coverage(
+                x as f32,
+                y as f32,
+                body_left,
+                body_top,
+                body_width,
+                body_height,
+                radius,
+            );
             let inner = rounded_rect_coverage(
                 x as f32,
                 y as f32,
+                body_left + border_width,
+                body_top + border_width,
                 body_width - border_width * 2.0,
                 body_height - border_width * 2.0,
                 (radius - border_width).max(0.0),
-                inset + border_width,
             );
             let coverage = (outer - inner).clamp(0.0, 1.0);
             if coverage <= 0.0 {
@@ -923,6 +1076,42 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
                 y,
                 image::Rgba([border.r, border.g, border.b, alpha]),
             );
+        }
+    }
+
+    if let Some(rim) = surface.rim {
+        // A one-pixel accent line along the top border arc. It replaces the
+        // old focus glow as the only colour cue on an otherwise static card.
+        for y in 0..height {
+            if y as f32 >= body_top + 1.0 {
+                break;
+            }
+            for x in 0..width {
+                let outer = rounded_rect_coverage(
+                    x as f32,
+                    y as f32,
+                    body_left,
+                    body_top,
+                    body_width,
+                    body_height,
+                    radius,
+                );
+                let inner = rounded_rect_coverage(
+                    x as f32,
+                    y as f32,
+                    body_left + border_width,
+                    body_top + border_width,
+                    body_width - border_width * 2.0,
+                    body_height - border_width * 2.0,
+                    (radius - border_width).max(0.0),
+                );
+                let coverage = (outer - inner).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let alpha = (f32::from(rim.a) * coverage).round() as u8;
+                blend_pixel(&mut image, x, y, image::Rgba([rim.r, rim.g, rim.b, alpha]));
+            }
         }
     }
 
@@ -942,23 +1131,40 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
     out
 }
 
-/// Signed distance to a rounded rectangle whose top-left corner is `inset`.
-fn rounded_rect_sdf(x: f32, y: f32, width: f32, height: f32, radius: f32, inset: f32) -> f32 {
+/// Signed distance to a rounded rectangle whose top-left corner is
+/// `(left, top)`.
+fn rounded_rect_sdf(
+    x: f32,
+    y: f32,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> f32 {
     let half_w = width / 2.0;
     let half_h = height / 2.0;
-    let px = (x - inset - half_w).abs() - (half_w - radius);
-    let py = (y - inset - half_h).abs() - (half_h - radius);
+    let px = (x - left - half_w).abs() - (half_w - radius);
+    let py = (y - top - half_h).abs() - (half_h - radius);
     let outside = (px.max(0.0).powi(2) + py.max(0.0).powi(2)).sqrt();
     let inside = px.max(py).min(0.0);
     outside + inside - radius
 }
 
 /// Antialiased coverage for a rounded rectangle.
-fn rounded_rect_coverage(x: f32, y: f32, width: f32, height: f32, radius: f32, inset: f32) -> f32 {
+fn rounded_rect_coverage(
+    x: f32,
+    y: f32,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> f32 {
     if width <= 0.0 || height <= 0.0 {
         return 0.0;
     }
-    let sdf = rounded_rect_sdf(x + 0.5, y + 0.5, width, height, radius, inset);
+    let sdf = rounded_rect_sdf(x + 0.5, y + 0.5, left, top, width, height, radius);
     (0.5 - sdf).clamp(0.0, 1.0)
 }
 
@@ -1169,13 +1375,18 @@ impl ChromeController {
             if surface.rect.width == 0 || surface.rect.height == 0 {
                 continue;
             }
-            let png = render_chrome_png(surface, self.cell);
+            let canvas = surface.canvas_rect(spec.viewport);
+            let png = render_chrome_png_in(surface, canvas, self.cell);
             if png.is_empty() {
                 continue;
             }
             visible.insert(surface.key.clone());
-            self.layer
-                .place(surface.key.clone(), surface.z, surface.mode(), &png);
+            self.layer.place(
+                surface.key.clone(),
+                surface.z,
+                surface.mode_for(canvas),
+                &png,
+            );
         }
         // The face is placed by `update_face` after the chrome plan, but the
         // plan application must not cull it or drop its cached transmission.
@@ -1225,12 +1436,15 @@ mod tests {
 
     fn spec(width: u16, height: u16) -> ChromeSpec {
         ChromeSpec {
+            viewport: Rect::new(0, 0, 120, 40),
             surfaces: vec![ChromeSurface {
                 key: key(CHROME_TRUST_KEY),
                 rect: Rect::new(80, 1, width, height),
                 z: -1,
                 radius_px: 10,
                 inset_px: 3,
+                bleed_x: 2,
+                bleed_y: 1,
                 fill: Rgba::new(10, 20, 30, 255),
                 gradient: None,
                 border: Rgba::new(40, 50, 60, 255),
@@ -1241,6 +1455,8 @@ mod tests {
                     blur: 6,
                     color: Rgba::new(0, 0, 0, 150),
                 }),
+                ambient_shadow: None,
+                rim: None,
             }],
         }
     }
@@ -1688,6 +1904,43 @@ mod tests {
             surface(&spec, CHROME_MAIN_KEY).border_gradient.is_some(),
             "card borders carry the static brand gradient"
         );
+        assert!(
+            surface(&spec, CHROME_MAIN_KEY).ambient_shadow.is_some(),
+            "cards carry a soft ambient shadow"
+        );
+        assert!(
+            surface(&spec, CHROME_MAIN_KEY).bleed_x > 0,
+            "cards reserve pixels for the shadow bleed"
+        );
+        assert!(
+            surface(&spec, CHROME_COMPOSER_KEY).rim.is_some(),
+            "the composer carries the single accent rim"
+        );
+    }
+
+    #[test]
+    fn card_shadows_render_into_the_bleed_outside_the_body() {
+        let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
+        let spec = plan_shell_chrome(&layout, ChromePalette::brand());
+        let main = surface(&spec, CHROME_MAIN_KEY);
+        let cell = CellSize {
+            width: 8,
+            height: 16,
+        };
+        let png = render_chrome_png(main, cell);
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+
+        let canvas_x = main.rect.x.saturating_sub(main.bleed_x);
+        let body_left =
+            u32::from(main.rect.x - canvas_x) * u32::from(cell.width) + u32::from(main.inset_px);
+        let body_right = body_left + u32::from(main.rect.width) * u32::from(cell.width)
+            - u32::from(main.inset_px) * 2;
+        let x = (body_right + 4).min(decoded.width() - 1);
+        let y = decoded.height() / 2;
+        assert!(
+            decoded.get_pixel(x, y)[3] > 0,
+            "the shadow is painted outside the card body"
+        );
     }
 
     #[test]
@@ -1729,8 +1982,8 @@ mod tests {
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
 
         let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
-        assert_eq!(decoded.width(), 80);
-        assert_eq!(decoded.height(), 64);
+        assert_eq!(decoded.width(), (10 + 2 * 2) * 8);
+        assert_eq!(decoded.height(), (4 + 2) * 16);
         assert_eq!(decoded.get_pixel(0, 0)[3], 0, "corner is transparent");
         assert_eq!(
             decoded.get_pixel(decoded.width() / 2, decoded.height() / 2)[3],
@@ -1754,8 +2007,11 @@ mod tests {
         let png = render_chrome_png(main, cell);
         let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
         let x = decoded.width() / 2;
-        let top = decoded.get_pixel(x, f32::from(main.inset_px) as u32);
-        let bottom = decoded.get_pixel(x, decoded.height() - f32::from(main.inset_px) as u32 - 1);
+        let top_pad = u32::from(main.bleed_y) * u32::from(cell.height);
+        let bottom_pad = top_pad;
+        let inset = u32::from(main.inset_px);
+        let top = decoded.get_pixel(x, top_pad + inset);
+        let bottom = decoded.get_pixel(x, decoded.height() - bottom_pad - inset - 1);
         assert!(top[3] > 0 && bottom[3] > 0, "border is rendered");
         let luminance = |pixel: &image::Rgba<u8>| {
             u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])

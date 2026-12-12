@@ -236,21 +236,6 @@ impl TrustInfo {
         }
     }
 
-    /// The number of tokens served from cache, when reported.
-    pub fn cache_saved_tokens(&self) -> Option<u64> {
-        if self.has_usage() {
-            self.cached_tokens
-        } else {
-            None
-        }
-    }
-
-    /// `40.6k saved`, or `None` when the provider has not reported cache use.
-    pub fn cache_saved_line(&self) -> Option<String> {
-        self.cache_saved_tokens()
-            .map(|tokens| format!("{} saved", format_token_count(tokens)))
-    }
-
     /// Cache bar fraction (`0.0..=1.0`).
     pub fn cache_fraction(&self) -> f64 {
         self.cache_hit_percent()
@@ -463,18 +448,24 @@ pub fn render(
     area: Rect,
     info: &TrustInfo,
     highlighted_copy: Option<CopyField>,
-    face_pixels: bool,
+    pixel_chrome: bool,
 ) -> Vec<CopyHitbox> {
     if area.width < 12 || area.height < 3 {
         return Vec::new();
     }
 
-    let outer = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border())
-        .style(Style::default().bg(theme::BG));
-    let inner = outer.inner(area);
-    frame.render_widget(outer, area);
+    // The pixel card owns the rail outline when graphics are active. Keep the
+    // same inner rectangle as the text card so the face and cards do not move.
+    let inner = Block::bordered().inner(area);
+    if pixel_chrome {
+        frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
+    } else {
+        let outer = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::border())
+            .style(Style::default().bg(theme::BG));
+        frame.render_widget(outer, area);
+    }
 
     let height = inner.height;
     let mut remaining = inner;
@@ -489,7 +480,7 @@ pub fn render(
     let face_height = face_height_for(height);
     if remaining.height > 0 && face_height > 0 {
         let area = take(&mut remaining, face_height);
-        render_face(frame, area, face_pixels);
+        render_face(frame, area, pixel_chrome);
         if size == RailSize::Tall {
             gap(&mut remaining);
         }
@@ -630,17 +621,11 @@ fn model_line(info: &TrustInfo) -> Line<'static> {
     ])
 }
 
-fn cache_header(info: &TrustInfo, include_saved: bool) -> Line<'static> {
-    let mut spans = vec![
+fn cache_header(info: &TrustInfo) -> Line<'static> {
+    Line::from(vec![
         Span::styled("Cache Hit  ", theme::muted()),
         Span::styled(info.cache_line(), theme::accent_bold()),
-    ];
-    if include_saved {
-        if let Some(saved) = info.cache_saved_line() {
-            spans.push(Span::styled(format!(" · {saved}"), theme::muted()));
-        }
-    }
-    Line::from(spans)
+    ])
 }
 
 fn token_line(info: &TrustInfo) -> Line<'static> {
@@ -828,7 +813,7 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
     let lines = if inner.height >= 9 {
         vec![
             model_line(info),
-            cache_header(info, width >= 36),
+            cache_header(info),
             bar_line(info.cache_fraction(), width, theme::ACCENT),
             Line::from(Span::styled(turns_label.clone(), theme::muted())),
             bar_line(turn_fraction, width, turns_color(turn_fraction)),
@@ -840,7 +825,7 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
     } else if inner.height >= 8 {
         vec![
             model_line(info),
-            cache_header(info, width >= 36),
+            cache_header(info),
             bar_line(info.cache_fraction(), width, theme::ACCENT),
             Line::from(Span::styled(turns_label.clone(), theme::muted())),
             bar_line(turn_fraction, width, turns_color(turn_fraction)),
@@ -1239,7 +1224,6 @@ mod tests {
         let info = info("bubblewrap");
         assert!(!info.has_usage());
         assert_eq!(info.cache_line(), "—");
-        assert_eq!(info.cache_saved_line(), None);
         assert_eq!(info.tokens_in_line(), "—");
         assert_eq!(info.tokens_out_line(), "—");
         assert_eq!(info.context_usage_percent(), None);
@@ -1249,7 +1233,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_math_reports_percent_and_saved_tokens() {
+    fn cache_math_reports_percent() {
         let mut info = info("bubblewrap");
         info.tokens_in = 48_200;
         info.tokens_out = 8_200;
@@ -1257,7 +1241,6 @@ mod tests {
         info.usage_reported = true;
 
         assert_eq!(info.cache_line(), "84.2%");
-        assert_eq!(info.cache_saved_line().as_deref(), Some("40.6k saved"));
         assert!((info.cache_hit_percent().unwrap() - 84.232).abs() < 0.01);
         assert!(info.cache_fraction() > 0.84 && info.cache_fraction() < 0.85);
     }

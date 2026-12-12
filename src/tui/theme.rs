@@ -21,9 +21,9 @@ pub const CURSOR_LINE: Color = Color::Rgb(0x0e, 0x13, 0x1a);
 /// rather than a hairline.
 pub const BORDER: Color = Color::Rgb(0x3d, 0x4d, 0x66);
 /// Bright top edge of the pixel border gradient.
-pub const BORDER_TOP: Color = Color::Rgb(0x5a, 0x74, 0x98);
+pub const BORDER_TOP: Color = Color::Rgb(0x34, 0x44, 0x5c);
 /// Deep bottom edge of the pixel border gradient.
-pub const BORDER_BOTTOM: Color = Color::Rgb(0x2a, 0x35, 0x47);
+pub const BORDER_BOTTOM: Color = Color::Rgb(0x1f, 0x29, 0x37);
 /// Primary body text.
 pub const TEXT: Color = Color::Rgb(0xc8, 0xd0, 0xdc);
 /// Secondary text and hints.

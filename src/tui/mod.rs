@@ -2983,11 +2983,17 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // The face is a pixel surface too, but it now goes through the shared
     // graphics layer. With graphics off (or unusable) the rail keeps its text
     // fallback instead of drawing through a second image protocol.
-    let face_pixels = app.graphics_enabled() && app.capabilities.is_graphics_usable();
-    app.face_rect = face_pixels
+    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    app.face_rect = pixel_chrome
         .then(|| trust_panel::face_area(areas.trust))
         .flatten();
-    let copies = trust_panel::render(frame, areas.trust, &app.trust, trust_highlight, face_pixels);
+    let copies = trust_panel::render(
+        frame,
+        areas.trust,
+        &app.trust,
+        trust_highlight,
+        pixel_chrome,
+    );
     app.trust_copy_hitboxes = copies;
     render_composer(frame, &areas, app);
     render_tab_tooltip(frame, app);
@@ -3149,18 +3155,39 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     if area.width < 4 || area.height < 3 {
         return;
     }
-    let mut block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border())
-        .style(theme::panel());
-    if area.height >= 20 {
-        block = block.title_bottom(Line::from(Span::styled(
-            " drag to copy · PgUp/PgDn scroll ",
-            theme::muted(),
-        )));
+    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let inner = Block::bordered().inner(area);
+    if pixel_chrome {
+        // The pixel card owns the outline; keep the border cells blank so the
+        // Kitty hairline and shadow are not drawn over by box glyphs.
+        frame.render_widget(Block::default().style(theme::panel()), area);
+        if area.height >= 20 {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    " drag to copy · PgUp/PgDn scroll ",
+                    theme::muted(),
+                )),
+                Rect::new(
+                    area.x.saturating_add(1),
+                    area.y.saturating_add(area.height.saturating_sub(1)),
+                    area.width.saturating_sub(2),
+                    1,
+                ),
+            );
+        }
+    } else {
+        let mut block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::border())
+            .style(theme::panel());
+        if area.height >= 20 {
+            block = block.title_bottom(Line::from(Span::styled(
+                " drag to copy · PgUp/PgDn scroll ",
+                theme::muted(),
+            )));
+        }
+        frame.render_widget(block, area);
     }
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
     areas.main_inner = inner;
     app.layout.main_inner = inner;
 
@@ -3394,12 +3421,19 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         app,
     );
 
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border())
-        .style(theme::elevated());
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let inner = Block::bordered().inner(area);
+    if pixel_chrome {
+        // The elevated pixel card is the composer's only border; the cell
+        // border would otherwise sit on top of its accent rim and shadow.
+        frame.render_widget(Block::default().style(theme::elevated()), area);
+    } else {
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::border())
+            .style(theme::elevated());
+        frame.render_widget(block, area);
+    }
 
     if inner.width > 0 && inner.height > 0 {
         frame.render_widget(app.composer.textarea(), inner);
@@ -4300,10 +4334,10 @@ mod tests {
         assert_eq!(
             trust.mode,
             graphics::PlacementMode::Absolute {
-                x: app.layout.trust.x,
-                y: app.layout.trust.y,
-                w: app.layout.trust.width,
-                h: app.layout.trust.height,
+                x: app.layout.trust.x.saturating_sub(2),
+                y: app.layout.trust.y.saturating_sub(1),
+                w: app.layout.trust.width.saturating_add(2),
+                h: app.layout.trust.height.saturating_add(2),
             }
         );
 
@@ -4432,15 +4466,20 @@ mod tests {
             },
             "{name}: the dim layer covers the frame"
         );
+        let bleed = 2;
+        let left = bleed.min(expected.x.saturating_sub(app.viewport.x));
+        let top = bleed.min(expected.y.saturating_sub(app.viewport.y));
+        let right = bleed.min(app.viewport.right().saturating_sub(expected.right()));
+        let bottom = bleed.min(app.viewport.bottom().saturating_sub(expected.bottom()));
         assert_eq!(
             card.mode,
             graphics::PlacementMode::Absolute {
-                x: expected.x,
-                y: expected.y,
-                w: expected.width,
-                h: expected.height,
+                x: expected.x.saturating_sub(left),
+                y: expected.y.saturating_sub(top),
+                w: expected.width.saturating_add(left).saturating_add(right),
+                h: expected.height.saturating_add(top).saturating_add(bottom),
             },
-            "{name}: the card matches the renderer"
+            "{name}: the card matches the renderer with shadow bleed"
         );
         assert_eq!(placements.len(), 2, "{name}: only dim + card");
     }
@@ -4484,6 +4523,41 @@ mod tests {
             .autocomplete
             .popup_area(autocomplete_anchor(&autocomplete_app.layout));
         assert_overlay_chrome(&autocomplete_app, "autocomplete", card);
+    }
+
+    #[test]
+    fn pixel_chrome_owns_the_outline_for_card_panels() {
+        let mut app = graphical_app();
+        let text = draw(&mut app, 120, 40);
+        let glyph = |rect: Rect| {
+            text.lines()
+                .nth(rect.y as usize)
+                .and_then(|line| line.chars().nth(rect.x as usize))
+                .unwrap_or('?')
+        };
+        for (name, rect) in [
+            ("main", app.layout.main),
+            ("trust", app.layout.trust),
+            ("composer", app.layout.composer_input),
+        ] {
+            assert_ne!(
+                glyph(rect),
+                '╭',
+                "{name} keeps its cell border on top of the pixel card"
+            );
+        }
+
+        // The text-only path still draws the rounded border as its outline.
+        let mut plain = sample_app();
+        let text = draw(&mut plain, 120, 40);
+        let top_left = |rect: Rect| {
+            text.lines()
+                .nth(rect.y as usize)
+                .and_then(|line| line.chars().nth(rect.x as usize))
+                .unwrap_or('?')
+        };
+        assert_eq!(top_left(plain.layout.main), '╭');
+        assert_eq!(top_left(plain.layout.composer_input), '╭');
     }
 
     #[test]
