@@ -2511,6 +2511,34 @@ mod tests {
     }
 
     #[test]
+    fn switching_tabs_removes_the_pixel_card() {
+        let mut app = graphical_app();
+        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 1);
+
+        app.tabs.push(AgentTab::new("sub", "subagent"));
+        app.active_tab = 1;
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        let effects = flush_graphics(&mut app);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("a=d")
+            )),
+            "the card is deleted on tab switch: {effects:?}"
+        );
+
+        // Returning to the main tab re-arms the debounce and brings it back.
+        app.active_tab = 0;
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 0);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 1);
+    }
+
+    #[test]
     fn text_only_terminals_never_plan_pixel_chrome() {
         let mut app = sample_app();
         draw(&mut app, 120, 40);
