@@ -37,11 +37,15 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Hard cap for a model-supplied per-call timeout, in seconds.
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
 
-/// Fixed in-sandbox path where Brokk's own executable is bound.
+/// Fixed in-sandbox directory holding Brokk's own executable.
 ///
 /// `/run` exists on GNU/Linux hosts and can be replaced by a read-only tmpfs,
 /// giving us a stable directory without having to create a path in the
-/// read-only host root.
+/// read-only host root. The directory is prepended to the sandbox `PATH` so
+/// `brokk ctl` resolves by name.
+pub const SANDBOX_BROKK_BIN_DIR: &str = "/run/brokk/bin";
+
+/// Fixed in-sandbox path where Brokk's own executable is bound.
 pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
 
 /// Host tools verified at startup, in the order the system prompt lists them.
@@ -411,7 +415,16 @@ fn sandbox_env(
     for name in BASE_ENV {
         let key = OsStr::new(name);
         if let Some(value) = host.get(key) {
-            env.push((key.to_os_string(), value.clone()));
+            // Make the bound brokk executable resolvable as `brokk ctl`.
+            let value = if *name == "PATH" {
+                let mut path = OsString::from(SANDBOX_BROKK_BIN_DIR);
+                path.push(":");
+                path.push(value);
+                path
+            } else {
+                value.clone()
+            };
+            env.push((key.to_os_string(), value));
             seen.push(key.to_os_string());
         }
     }
@@ -723,10 +736,8 @@ mod tests {
             "--clearenv must precede --setenv"
         );
 
-        assert_eq!(
-            env_value(&argv, "PATH"),
-            Some(&*fixture.bin.to_string_lossy())
-        );
+        let expected_path = format!("{SANDBOX_BROKK_BIN_DIR}:{}", fixture.bin.display());
+        assert_eq!(env_value(&argv, "PATH"), Some(expected_path.as_str()));
         assert_eq!(env_value(&argv, "HOME"), Some("/home/tester"));
         assert_eq!(env_value(&argv, "USER"), Some("tester"));
         assert_eq!(env_value(&argv, "LANG"), Some("C.UTF-8"));
@@ -974,7 +985,7 @@ mod tests {
         let extras_quoted = extras.to_string_lossy().replace('\'', "'\\''");
         let script = format!(
             "echo stdout-works\n\
-             test -x '{SANDBOX_BROKK_EXE}' && echo brokk-reachable\n\
+             test -x '{SANDBOX_BROKK_EXE}' && command -v brokk && echo brokk-reachable\n\
              echo inside > inside.txt\n\
              echo extra > '{extras_quoted}/extra.txt'\n\
              if echo nope > '{outside_quoted}' 2>/dev/null; then\n\
