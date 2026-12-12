@@ -170,6 +170,19 @@ impl AgentRuntime {
     /// Returns an error if a turn is already running; the UI must not start a
     /// second concurrent turn.
     pub fn spawn_turn(&self, prompt: String) -> anyhow::Result<AgentHandle> {
+        self.spawn_turn_with_attachments(prompt, Vec::new())
+    }
+
+    /// Starts one user turn carrying image parts.
+    ///
+    /// The multimodal user message is stored in history as-is, so every later
+    /// provider call in the turn sees the same images. Returns an error if a
+    /// turn is already running.
+    pub fn spawn_turn_with_attachments(
+        &self,
+        prompt: String,
+        attachments: Vec<crate::provider::ImagePart>,
+    ) -> anyhow::Result<AgentHandle> {
         {
             let mut state = self.lock();
             if state.busy {
@@ -185,7 +198,16 @@ impl AgentRuntime {
         let system_prompt = self.system_prompt.clone();
         let turn_cancel = cancel.clone();
         let join = tokio::spawn(async move {
-            run_turn(params, inner, system_prompt, prompt, turn_cancel, tx).await;
+            run_turn(
+                params,
+                inner,
+                system_prompt,
+                prompt,
+                attachments,
+                turn_cancel,
+                tx,
+            )
+            .await;
         });
 
         Ok(AgentHandle {
@@ -232,10 +254,20 @@ async fn run_turn(
     inner: Arc<Mutex<AgentState>>,
     system_prompt: Arc<Mutex<String>>,
     prompt: String,
+    attachments: Vec<crate::provider::ImagePart>,
     cancel: CancellationToken,
     tx: mpsc::UnboundedSender<AgentEvent>,
 ) {
-    let result = drive_turn(&params, &inner, &system_prompt, &prompt, &cancel, &tx).await;
+    let result = drive_turn(
+        &params,
+        &inner,
+        &system_prompt,
+        &prompt,
+        &attachments,
+        &cancel,
+        &tx,
+    )
+    .await;
 
     if let Err(message) = result {
         record_or_warn(&params.session, TranscriptEvent::error(message.clone()));
@@ -254,6 +286,7 @@ async fn drive_turn(
     inner: &Arc<Mutex<AgentState>>,
     system_prompt: &Arc<Mutex<String>>,
     prompt: &str,
+    attachments: &[crate::provider::ImagePart],
     cancel: &CancellationToken,
     tx: &mpsc::UnboundedSender<AgentEvent>,
 ) -> Result<(), String> {
@@ -283,7 +316,13 @@ async fn drive_turn(
             return Ok(());
         }
         state.turns_used += 1;
-        state.history.push(ChatMessage::text(Role::User, prompt));
+        if attachments.is_empty() {
+            state.history.push(ChatMessage::text(Role::User, prompt));
+        } else {
+            state
+                .history
+                .push(ChatMessage::user_with_images(prompt, attachments.to_vec()));
+        }
     }
     record_or_warn(&params.session, TranscriptEvent::user_message(prompt));
 
@@ -420,6 +459,7 @@ async fn drive_turn(
                 content: text.clone(),
                 tool_calls: calls.clone(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             });
         }
         if !text.is_empty() {
@@ -1029,6 +1069,34 @@ mod tests {
             ["user_message", "assistant_message"]
         );
         assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn multimodal_turn_keeps_images_in_history_and_the_request() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("I see it"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+        let images = vec![crate::provider::ImagePart {
+            mime: "image/png".to_string(),
+            data_base64: "aW1hZ2U=".to_string(),
+        }];
+
+        let mut handle = runtime
+            .spawn_turn_with_attachments("what is this?".to_string(), images.clone())
+            .unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let user = &runtime.history()[0];
+        assert_eq!(user.role, Role::User);
+        assert_eq!(user.content, "what is this?");
+        assert_eq!(user.attachments, images);
+
+        let request = &provider.requests()[0];
+        assert_eq!(request.messages[0].attachments, images);
     }
 
     #[tokio::test]

@@ -65,6 +65,8 @@ pub enum Target {
     Motion,
     /// Desktop notifications toggle.
     Notifications,
+    /// Vision/image-attachment toggle.
+    Vision,
     /// Save and apply.
     Save,
     /// Close without saving.
@@ -161,6 +163,7 @@ impl SettingsPane {
             Target::Graphics,
             Target::Motion,
             Target::Notifications,
+            Target::Vision,
             Target::Save,
             Target::Cancel,
         ]);
@@ -275,6 +278,10 @@ impl SettingsPane {
                 self.config.terminal.notifications = !self.config.terminal.notifications;
                 self.error = None;
             }
+            Target::Vision => {
+                self.config.provider.vision = !self.config.provider.vision;
+                self.error = None;
+            }
             _ => {}
         }
     }
@@ -292,7 +299,8 @@ impl SettingsPane {
             | Target::ManageColors
             | Target::Graphics
             | Target::Motion
-            | Target::Notifications => {
+            | Target::Notifications
+            | Target::Vision => {
                 self.toggle_if_toggle();
             }
             Target::Save => return self.save(),
@@ -523,26 +531,33 @@ impl SettingsPane {
         Ok(self.config.clone())
     }
 
-    /// Renders the centered overlay.
-    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        self.hitboxes.clear();
+    /// The centered popup rectangle for `area`, or `None` when the terminal is
+    /// too small to render the pane.
+    pub fn popup_area(&self, area: Rect) -> Option<Rect> {
         if area.width < 20 || area.height < 6 {
-            return;
+            return None;
         }
-
-        let rows = self.rows();
-        let desired_height = (rows.len() as u16).saturating_add(4);
+        let desired_height = (self.rows().len() as u16).saturating_add(4);
         let width = area.width.saturating_sub(4).clamp(16, 88);
         let height = desired_height
             .min(area.height.saturating_sub(2))
             .max(6)
             .min(area.height);
-        let popup = Rect::new(
+        Some(Rect::new(
             area.x + area.width.saturating_sub(width) / 2,
             area.y + area.height.saturating_sub(height) / 2,
             width,
             height,
-        );
+        ))
+    }
+
+    /// Renders the centered overlay.
+    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        self.hitboxes.clear();
+        let Some(popup) = self.popup_area(area) else {
+            return;
+        };
+        let rows = self.rows();
 
         frame.render_widget(Clear, popup);
         let title = Line::from(vec![
@@ -837,6 +852,16 @@ impl SettingsPane {
             },
             false,
         ));
+        rows.push(field(
+            Target::Vision,
+            "vision",
+            if self.config.provider.vision {
+                "images enabled · paste attaches a thumbnail chip".to_string()
+            } else {
+                "disabled · image attachments are rejected before a turn".to_string()
+            },
+            false,
+        ));
         rows.push(header("Actions"));
         rows.push(field(
             Target::Save,
@@ -1021,6 +1046,10 @@ mod tests {
         navigate_to(&mut pane, Target::Notifications);
         pane.handle_key(plain(KeyCode::Enter));
         assert!(!pane.config().terminal.notifications);
+
+        navigate_to(&mut pane, Target::Vision);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.config().provider.vision);
     }
 
     #[test]

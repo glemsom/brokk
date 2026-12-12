@@ -108,16 +108,21 @@ impl App {
     }
 
     /// Takes the prompts whose turns became due, for the event loop to start.
-    pub fn drain_pending_dispatches(&mut self) -> Vec<(usize, String)> {
+    pub fn drain_pending_dispatches(&mut self) -> Vec<(usize, QueuedMessage)> {
         std::mem::take(&mut self.pending_dispatches)
     }
 
     /// Starts every due queued turn, restoring the queue entry on failure.
     pub(crate) fn dispatch_pending(&mut self, ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>) {
-        for (index, prompt) in self.drain_pending_dispatches() {
-            if let Err(error) = self.start_turn_in(index, prompt.clone(), ui_tx) {
+        for (index, message) in self.drain_pending_dispatches() {
+            if let Err(error) = self.start_turn_in_with_attachments(
+                index,
+                message.text.clone(),
+                message.attachments.clone(),
+                ui_tx,
+            ) {
                 if let Some(tab) = self.tabs.get_mut(index) {
-                    tab.queue.push_front(prompt);
+                    tab.queue.push_front(message);
                 }
                 self.apply_agent_event(index, AgentEvent::Error(error.to_string()));
             }

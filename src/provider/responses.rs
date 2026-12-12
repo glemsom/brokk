@@ -226,10 +226,27 @@ pub fn build_request_body(model: &str, request: &ProviderRequest) -> Value {
 fn push_message(input: &mut Vec<Value>, message: &ChatMessage) {
     match message.role {
         Role::User | Role::System => {
-            input.push(json!({
-                "role": "user",
-                "content": [{ "type": "input_text", "text": message.content }],
-            }));
+            if message.attachments.is_empty() {
+                input.push(json!({
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": message.content }],
+                }));
+            } else {
+                let mut content = Vec::with_capacity(message.attachments.len() + 1);
+                if !message.content.is_empty() {
+                    content.push(json!({ "type": "input_text", "text": message.content }));
+                }
+                for image in &message.attachments {
+                    content.push(json!({
+                        "type": "input_image",
+                        "image_url": image.data_url(),
+                    }));
+                }
+                input.push(json!({
+                    "role": "user",
+                    "content": content,
+                }));
+            }
         }
         Role::Assistant => {
             if !message.content.is_empty() {
@@ -538,6 +555,7 @@ mod tests {
                         arguments: r#"{"command":"ls"}"#.to_string(),
                     }],
                     tool_call_id: None,
+                    attachments: Vec::new(),
                 },
                 ChatMessage::tool_result("call_1", "file.txt"),
             ],
@@ -627,6 +645,35 @@ mod tests {
     }
 
     #[test]
+    fn user_images_serialize_as_input_image_items() {
+        let mut request = request();
+        request.messages = vec![ChatMessage::user_with_images(
+            "what is this?",
+            vec![crate::provider::ImagePart {
+                mime: "image/jpeg".to_string(),
+                data_base64: "aGVsbG8=".to_string(),
+            }],
+        )];
+
+        let body = build_request_body("gpt-test", &request);
+        let content = &body["input"][0]["content"];
+
+        assert_eq!(body["input"][0]["role"], "user");
+        assert_eq!(content[0]["type"], "input_text");
+        assert_eq!(content[0]["text"], "what is this?");
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(content[1]["image_url"], "data:image/jpeg;base64,aGVsbG8=");
+    }
+
+    #[test]
+    fn text_only_input_keeps_the_input_text_shape() {
+        let body = build_request_body("gpt-test", &request());
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(body["input"][0]["content"][0]["text"], "hello");
+        assert_eq!(body["input"][0]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn request_body_omits_empty_assistant_text_but_keeps_call_order() {
         let mut request = request();
         request.messages = vec![
@@ -647,6 +694,7 @@ mod tests {
                     },
                 ],
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage::tool_result("call_a", "a"),
             ChatMessage::tool_result("call_b", "b"),
