@@ -872,13 +872,13 @@ the same block without losing the running timer. The card renders:
 - the captured output as ordinary selectable rows.
 
 Output longer than `COLLAPSE_THRESHOLD_ROWS` (12 logical lines) collapses by
-default to a head/tail preview plus an exact `N lines hidden · expand` control.
-Expanding shows the full output and a `N lines · collapse` control. The hidden
-count is the number of logical output lines not in the preview. Both controls
-are `HitboxAction::Expand`/`Collapse` with the call id as key, so activation
-flows through the existing interaction registry. Expansion state lives in the
-tab's `expanded_calls` set, keyed by call id rather than row position, so
-scrolling, streaming deltas, tab switches, and resizes preserve it. The command
+default to a head preview plus an exact `N lines hidden · expand` control at the
+end of the card. Expanding shows the full output and a `N lines · collapse`
+control. The hidden count is the number of logical output lines not in the
+preview. Both controls are `HitboxAction::Expand`/`Collapse` with the call id as
+key, so activation flows through the existing interaction registry. Expansion
+state lives in the tab's `expanded_calls` set, keyed by call id rather than row
+position, so scrolling, streaming deltas, tab switches, and resizes preserve it. The command
 row registers a `HitboxAction::Copy(exact command)`; copied text never includes
 the prompt, gutters, or escapes. Running timers are derived from `Instant` on
 render and the transcript cache keys on whole elapsed seconds, so they update in

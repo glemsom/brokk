@@ -13,10 +13,10 @@ expression: "draw(&mut collapsed, 120, 40)"
 ││ output line 3                                                                        │ │                            │
 ││ output line 4                                                                        │ │                            │
 ││ output line 5                                                                        │ │╭ SANDBOX POSTURE ─────────╮│
-│  … 21 lines hidden · expand                                                           │ ││🛡 BUBBLEWRAP (isolated)   ││
-││ output line 27                                                                       │ ││Writable  workspace + tmp ││
-││ output line 28                                                                       │ │╰──────────────────────────╯│
-││ output line 29                                                                       │ │                            │
+│  … 24 lines hidden · expand                                                           │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                       │ ││Writable  workspace + tmp ││
+│                                                                                       │ │╰──────────────────────────╯│
+│                                                                                       │ │                            │
 │                                                                                       │ │╭ TELEMETRY ───────────────╮│
 │                                                                                       │ ││Model  gpt-5              ││
 │                                                                                       │ ││Cache Hit  —              ││

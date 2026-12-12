@@ -33,8 +33,6 @@ use crate::bash::BashOutcome;
 pub const COLLAPSE_THRESHOLD_ROWS: usize = 12;
 /// Number of leading output lines shown in a collapsed card.
 pub const PREVIEW_HEAD_ROWS: usize = 6;
-/// Number of trailing output lines shown in a collapsed card.
-pub const PREVIEW_TAIL_ROWS: usize = 3;
 
 /// Structured state for one `bash` tool call rendered as a status card.
 ///
@@ -976,11 +974,10 @@ fn append_tool_card_rows(
         let collapsible = lines.len() > COLLAPSE_THRESHOLD_ROWS;
         if collapsible && !expanded {
             let head = PREVIEW_HEAD_ROWS.min(lines.len());
-            let tail = PREVIEW_TAIL_ROWS.min(lines.len().saturating_sub(head));
             for line in &lines[..head] {
                 push_wrapped_output(artifact, line, width, theme::faint(), theme::border());
             }
-            let hidden = lines.len().saturating_sub(head + tail);
+            let hidden = lines.len().saturating_sub(head);
             push_control_row(
                 artifact,
                 format!("  … {hidden} lines hidden · expand"),
@@ -989,9 +986,6 @@ fn append_tool_card_rows(
                 },
                 width,
             );
-            for line in &lines[lines.len() - tail..] {
-                push_wrapped_output(artifact, line, width, theme::faint(), theme::border());
-            }
         } else {
             for line in &lines {
                 push_wrapped_output(artifact, line, width, theme::faint(), theme::border());
@@ -1680,7 +1674,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_tool_card_reports_exact_hidden_count_and_head_tail_preview() {
+    fn collapsed_tool_card_reports_exact_hidden_count_and_head_preview() {
         let lines = numbered_lines(30);
         let card =
             ToolCard::new("call-1", "seq 30", 120).with_fixed_elapsed(Duration::from_millis(1200));
@@ -1690,15 +1684,19 @@ mod tests {
 
         let artifact = build_transcript_rows(&tab, 80);
         let visible = artifact.plain_rows().join("\n");
-        let hidden = 30 - PREVIEW_HEAD_ROWS - PREVIEW_TAIL_ROWS;
+        let hidden = 30 - PREVIEW_HEAD_ROWS;
 
         assert!(
             visible.contains(&format!("{hidden} lines hidden · expand")),
             "{visible}"
         );
         assert!(visible.contains("line 0"), "{visible}");
-        assert!(visible.contains("line 29"), "{visible}");
+        assert!(
+            !visible.contains(&format!("line {}", PREVIEW_HEAD_ROWS)),
+            "collapsed card leaked a line past the head preview: {visible}"
+        );
         assert!(!visible.contains("line 15"), "{visible}");
+        assert!(!visible.contains("line 29"), "{visible}");
         assert!(artifact.hitboxes.iter().any(|hitbox| {
             hitbox.action
                 == HitboxAction::Expand {
