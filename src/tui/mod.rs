@@ -2210,8 +2210,8 @@ fn welcome_rows(width: usize, height: usize, workspace: &str, posture: &str) -> 
         width,
     ));
     rows.push(blank_row());
-    rows.push(centered_row(
-        vec![
+    let hints = if width >= 60 {
+        Line::from(vec![
             Span::styled("Enter", theme::accent()),
             Span::styled(" send    ", theme::muted()),
             Span::styled("@", theme::accent()),
@@ -2220,9 +2220,25 @@ fn welcome_rows(width: usize, height: usize, workspace: &str, posture: &str) -> 
             Span::styled(" skills    ", theme::muted()),
             Span::styled("⇧Enter", theme::accent()),
             Span::styled(" newline", theme::muted()),
-        ],
-        width,
-    ));
+        ])
+    } else if width >= 36 {
+        Line::from(vec![
+            Span::styled("Enter", theme::accent()),
+            Span::styled(" send  ·  ", theme::muted()),
+            Span::styled("@", theme::accent()),
+            Span::styled(" files  ·  ", theme::muted()),
+            Span::styled("/", theme::accent()),
+            Span::styled(" skills", theme::muted()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("Enter", theme::accent()),
+            Span::styled(" send  ·  ", theme::muted()),
+            Span::styled("@", theme::accent()),
+            Span::styled(" files", theme::muted()),
+        ])
+    };
+    rows.push(centered_row(hints.spans, width));
     rows.push(blank_row());
     let posture_text = if posture.eq_ignore_ascii_case("bubblewrap") {
         "bubblewrap · isolated"

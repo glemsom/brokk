@@ -11,7 +11,7 @@ expression: text
 │                                               │ │╭ SANDBOX POSTURE ─────────╮│
 │              Ready when you are.              │ ││🛡 BUBBLEWRAP (isolated)   ││
 │                                               │ │╰──────────────────────────╯│
-│Enter send    @ files    / skills    ⇧Enter new│ │╭ TELEMETRY ───────────────╮│
+│      Enter send  ·  @ files  ·  / skills      │ │╭ TELEMETRY ───────────────╮│
 │                                               │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
 │   workspace  /tmp/brokk-tui-tests/workspace   │ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
 │        sandbox  bubblewrap · isolated         │ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
