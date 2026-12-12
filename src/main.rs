@@ -6,8 +6,10 @@ use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 
 use clap::{Parser, Subcommand};
+use serde_json::Value;
 
 use brokk::config::Config;
+use brokk::ctl::{cli, client, CtlArgs, CtlHandler, CtlServer, HostCtl};
 use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
 use brokk::tui::{self, TuiDeps};
@@ -32,19 +34,73 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Talk to the running session's escape-hatch socket (not yet implemented).
-    Ctl,
+    /// Talk to the running session's escape-hatch socket.
+    Ctl(CtlArgs),
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Command::Ctl) => {
-            eprintln!("brokk ctl is not implemented yet (ticket #10)");
-            ExitCode::from(3)
-        }
+        Some(Command::Ctl(args)) => run_ctl(args),
         None => run(cli),
+    }
+}
+
+/// `brokk ctl`: a stateless client. It deliberately loads no config and
+/// creates no session/sandbox, so it works inside bwrap with only `BROKK_SOCK`.
+fn run_ctl(args: CtlArgs) -> ExitCode {
+    if args.list {
+        print!("{}", cli::list_text());
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(method) = args.method else {
+        eprintln!("brokk ctl: a method is required (try `brokk ctl --list` or `brokk ctl --help`)");
+        return ExitCode::from(cli::EXIT_BAD_USAGE);
+    };
+
+    let prepared = match method.prepare() {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            eprintln!("brokk ctl: {message}");
+            return ExitCode::from(cli::EXIT_BAD_USAGE);
+        }
+    };
+
+    let Some(socket) = std::env::var_os("BROKK_SOCK") else {
+        eprintln!("brokk ctl: BROKK_SOCK is not set; are you running inside a Brokk session?");
+        return ExitCode::from(cli::EXIT_UNREACHABLE);
+    };
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("brokk ctl: cannot initialize runtime: {error}");
+            return ExitCode::from(cli::EXIT_UNREACHABLE);
+        }
+    };
+
+    match runtime.block_on(client::call(&PathBuf::from(socket), &prepared.request)) {
+        Ok(response) if response.ok => {
+            let result = response.result.unwrap_or(Value::Null);
+            println!("{}", client::render_result(prepared.method, &result));
+            ExitCode::SUCCESS
+        }
+        Ok(response) => {
+            let message = response
+                .error
+                .unwrap_or_else(|| "harness reported an error".to_string());
+            eprintln!("{message}");
+            ExitCode::from(cli::EXIT_METHOD_ERROR)
+        }
+        Err(error) => {
+            eprintln!("brokk ctl: {error}");
+            ExitCode::from(cli::EXIT_UNREACHABLE)
+        }
     }
 }
 
@@ -84,6 +140,10 @@ fn run(cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let socket_path = session.socket_path();
+    // Set the socket path before building the sandbox: the sandbox takes its
+    // environment snapshot now, and every `bash` call must receive BROKK_SOCK.
+    std::env::set_var("BROKK_SOCK", &socket_path);
     let posture = if cli.yolo_unsafe {
         Posture::Unsafe
     } else {
@@ -101,13 +161,6 @@ fn run(cli: Cli) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let deps = TuiDeps {
-        config: Arc::new(RwLock::new(config)),
-        session,
-        workspace,
-        sandbox_posture: sandbox.posture().label().to_string(),
-    };
-
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -116,11 +169,39 @@ fn run(cli: Cli) -> ExitCode {
         }
     };
 
-    match runtime.block_on(tui::run(deps)) {
-        Ok(()) => ExitCode::SUCCESS,
+    // The escape-hatch server lives on the session socket, which the sandbox
+    // already mounts writable; `BROKK_SOCK` tells both host children and
+    // sandboxed bash where it is. Start it before the UI owns the terminal.
+    let handler: Arc<dyn CtlHandler> = Arc::new(HostCtl::new());
+    let ctl = {
+        let _guard = runtime.enter();
+        CtlServer::start(socket_path, handler)
+    };
+    let ctl = match ctl {
+        Ok(ctl) => ctl,
         Err(error) => {
-            eprintln!("brokk: {error}");
-            ExitCode::from(1)
+            eprintln!("brokk: startup aborted: {error}");
+            return ExitCode::from(1);
         }
+    };
+
+    let deps = TuiDeps {
+        config: Arc::new(RwLock::new(config)),
+        session,
+        workspace,
+        sandbox_posture: sandbox.posture().label().to_string(),
+    };
+
+    let ui_result = runtime.block_on(tui::run(deps));
+    let ctl_result = runtime.block_on(ctl.shutdown());
+
+    if let Err(error) = ui_result {
+        eprintln!("brokk: {error}");
+        return ExitCode::from(1);
     }
+    if let Err(error) = ctl_result {
+        eprintln!("brokk: ctl shutdown failed: {error}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
 }
