@@ -9,6 +9,8 @@
 //! The picker deliberately lives in its own module so ticket #15's composer
 //! autocomplete and queue work can evolve independently.
 
+use std::collections::HashSet;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -38,6 +40,8 @@ pub struct SkillPicker {
     pub selected: usize,
     /// Skills matching the query, best first.
     pub matches: Vec<Skill>,
+    /// Names whose user copy is overridden by a workspace copy.
+    shadowed: HashSet<String>,
     all: Vec<Skill>,
     matcher: Matcher,
 }
@@ -50,6 +54,7 @@ impl SkillPicker {
             query: String::new(),
             selected: 0,
             matches: Vec::new(),
+            shadowed: HashSet::new(),
             all: Vec::new(),
             matcher: Matcher::new(Config::DEFAULT),
         }
@@ -59,10 +64,20 @@ impl SkillPicker {
     pub fn open(&mut self, loader: &mut SkillLoader) {
         loader.scan();
         self.all = loader.skills().to_vec();
+        self.shadowed = loader
+            .shadowed()
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect();
         self.query.clear();
         self.selected = 0;
         self.matches = self.all.clone();
         self.open = true;
+    }
+
+    /// Whether `name` is a workspace skill overriding a user skill.
+    pub fn is_shadowed(&self, name: &str) -> bool {
+        self.shadowed.contains(name)
     }
 
     /// Closes the picker without changing the composer.
@@ -194,6 +209,29 @@ mod tests {
         assert!(picker.open);
         assert_eq!(picker.matches.len(), 1);
         assert_eq!(picker.matches[0].name, "deploy");
+    }
+
+    #[test]
+    fn workspace_overrides_are_recorded_for_the_picker_badge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user");
+        let workspace = tmp.path().join("workspace");
+        for (root, description) in [(&user, "User deploy"), (&workspace, "Project deploy")] {
+            let dir = root.join("deploy");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(crate::skills::SKILL_FILE),
+                format!("---\nname: deploy\ndescription: {description}\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        let mut loader = SkillLoader::with_roots(&user, &workspace);
+        let mut picker = SkillPicker::new();
+        picker.open(&mut loader);
+
+        assert_eq!(picker.matches.len(), 1);
+        assert!(picker.is_shadowed("deploy"));
+        assert!(!picker.is_shadowed("other"));
     }
 
     #[test]

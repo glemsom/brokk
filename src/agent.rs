@@ -6,8 +6,9 @@
 //! is deliberately no per-turn cap on tool calls: the session turn cap and the
 //! context-window estimate are the runaway guards.
 //!
-//! The provider is rebuilt from the current config at the start of every turn,
-//! so changing the model in the settings pane applies to the next turn. The
+//! The provider config, turn cap, and context window are snapshotted once at
+//! the start of every turn and the provider is built once, so changing the
+//! model in the settings pane applies to the next turn (never mid-turn). The
 //! same cancellation token reaches the provider stream and every `bash` child;
 //! Esc therefore stops the stream and kills the whole process group, keeping
 //! partial output on screen and in the transcript.
@@ -237,9 +238,7 @@ async fn run_turn(
     let result = drive_turn(&params, &inner, &system_prompt, &prompt, &cancel, &tx).await;
 
     if let Err(message) = result {
-        let _ = params
-            .session
-            .record(&TranscriptEvent::error(message.clone()));
+        record_or_warn(&params.session, TranscriptEvent::error(message.clone()));
         let _ = tx.send(AgentEvent::Error(message));
     }
 
@@ -258,12 +257,19 @@ async fn drive_turn(
     cancel: &CancellationToken,
     tx: &mpsc::UnboundedSender<AgentEvent>,
 ) -> Result<(), String> {
-    let (turn_cap, provider_config) = {
+    // Freeze everything a turn depends on. Settings saved while the turn runs
+    // (even between provider calls) must not change this turn's model, context
+    // window, or provider instance.
+    let (turn_cap, provider_config, context_window) = {
         let config = params
             .config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (config.session_turn_cap, config.provider.clone())
+        (
+            config.session_turn_cap,
+            config.provider.clone(),
+            config.provider.context_window,
+        )
     };
 
     {
@@ -279,7 +285,7 @@ async fn drive_turn(
         state.turns_used += 1;
         state.history.push(ChatMessage::text(Role::User, prompt));
     }
-    record(&params.session, TranscriptEvent::user_message(prompt))?;
+    record_or_warn(&params.session, TranscriptEvent::user_message(prompt));
 
     let provider = (params.provider_factory)(&provider_config)
         .map_err(|error| format!("failed to build provider: {error:#}"))?;
@@ -290,16 +296,7 @@ async fn drive_turn(
             return Ok(());
         }
 
-        let (model, context_window) = {
-            let config = params
-                .config
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                config.provider.model.clone(),
-                config.provider.context_window,
-            )
-        };
+        let model = provider_config.model.clone();
         let (history, usage_base) = {
             let state = lock_state(inner);
             (state.history.clone(), state.usage_base)
@@ -426,7 +423,7 @@ async fn drive_turn(
             });
         }
         if !text.is_empty() {
-            record(&params.session, TranscriptEvent::assistant_message(&text))?;
+            record_or_warn(&params.session, TranscriptEvent::assistant_message(&text));
         }
         record_usage_base(inner, usage);
 
@@ -472,10 +469,10 @@ async fn run_tool_call(
         command: parsed.command.clone(),
         timeout_secs,
     });
-    record(
+    record_or_warn(
         &params.session,
         TranscriptEvent::tool_call(&call_id, &parsed.command, timeout_secs),
-    )?;
+    );
 
     let seq = {
         let mut state = lock_state(inner);
@@ -494,7 +491,7 @@ async fn run_tool_call(
     .await
     .map_err(|error| format!("bash tool failed: {error:#}"))?;
 
-    record(&params.session, outcome.transcript_event(&call_id))?;
+    record_or_warn(&params.session, outcome.transcript_event(&call_id));
     {
         let mut state = lock_state(inner);
         state
@@ -520,10 +517,10 @@ fn invalid_tool_call(
         command: command.clone(),
         timeout_secs,
     });
-    record(
+    record_or_warn(
         &params.session,
         TranscriptEvent::tool_call(&call_id, &command, timeout_secs),
-    )?;
+    );
 
     let outcome = BashOutcome {
         exit_code: None,
@@ -537,7 +534,7 @@ fn invalid_tool_call(
         timed_out: false,
         interrupted: false,
     };
-    record(&params.session, outcome.transcript_event(&call_id))?;
+    record_or_warn(&params.session, outcome.transcript_event(&call_id));
     {
         let mut state = lock_state(inner);
         state
@@ -566,9 +563,7 @@ fn finish_interrupted(
             .history
             .push(ChatMessage::text(Role::Assistant, content.clone()));
     }
-    let _ = params
-        .session
-        .record(&TranscriptEvent::assistant_message(content));
+    record_or_warn(&params.session, TranscriptEvent::assistant_message(content));
     if !text.is_empty() {
         let _ = tx.send(AgentEvent::AssistantComplete(text.to_string()));
     }
@@ -585,9 +580,7 @@ fn append_assistant_text(
         let mut state = lock_state(inner);
         state.history.push(ChatMessage::text(Role::Assistant, text));
     }
-    let _ = params
-        .session
-        .record(&TranscriptEvent::assistant_message(text));
+    record_or_warn(&params.session, TranscriptEvent::assistant_message(text));
     let _ = tx.send(AgentEvent::AssistantComplete(text.to_string()));
 }
 
@@ -612,14 +605,19 @@ fn lock_state(inner: &Arc<Mutex<AgentState>>) -> std::sync::MutexGuard<'_, Agent
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn record(session: &Session, event: TranscriptEvent) -> Result<(), String> {
-    session
-        .record(&event)
-        .map_err(|error| format!("failed to record transcript event: {error}"))
+/// Records one transcript event without aborting the turn on failure.
+///
+/// Harness errors are non-fatal (the product contract), and the transcript is
+/// observability rather than the source of truth: a full disk or a removed
+/// session dir must not turn a working answer into an error block.
+fn record_or_warn(session: &Session, event: TranscriptEvent) {
+    if let Err(error) = session.record(&event) {
+        tracing::warn!(%error, "failed to record transcript event");
+    }
 }
 
 fn record_notice(params: &AgentParams, message: &str) {
-    let _ = params.session.record(&TranscriptEvent::notice(message));
+    record_or_warn(&params.session, TranscriptEvent::notice(message));
 }
 
 #[derive(serde::Deserialize)]
@@ -877,6 +875,86 @@ mod tests {
         }
     }
 
+    /// Records each request, then mutates the shared config between calls.
+    ///
+    /// Used to prove a turn snapshots its provider config at turn start.
+    struct ConfigMutatingProvider {
+        scripts: Mutex<VecDeque<Script>>,
+        requests: Mutex<Vec<ProviderRequest>>,
+        config: Arc<RwLock<Config>>,
+    }
+
+    impl ConfigMutatingProvider {
+        fn new(scripts: Vec<Script>, config: Arc<RwLock<Config>>) -> Arc<Self> {
+            Arc::new(Self {
+                scripts: Mutex::new(scripts.into()),
+                requests: Mutex::new(Vec::new()),
+                config,
+            })
+        }
+
+        fn requests(&self) -> Vec<ProviderRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ConfigMutatingProvider {
+        fn name(&self) -> &str {
+            "config-mutating"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+            // Simulate a settings save arriving between provider calls.
+            self.config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .provider
+                .model = "changed-mid-turn".to_string();
+            let script = self
+                .scripts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front();
+            match script {
+                Some(Script::Events(events)) => {
+                    let mut done = false;
+                    for event in events {
+                        done |= matches!(event, StreamEvent::Done);
+                        if tx.send(Ok(event)).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    if !done {
+                        let _ = tx.send(Ok(StreamEvent::Done)).await;
+                    }
+                    Ok(())
+                }
+                Some(Script::Error(message)) => Err(anyhow!(message)),
+                None => {
+                    let _ = tx.send(Ok(StreamEvent::Done)).await;
+                    Ok(())
+                }
+            }
+        }
+    }
+
     /// Sends one delta, then waits for cancellation (mid-stream interrupt test).
     struct SlowProvider;
 
@@ -1089,6 +1167,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_model_is_frozen_for_the_whole_turn() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = ConfigMutatingProvider::new(
+            vec![
+                Script::Events(vec![tool_call("call-1", "echo ok"), StreamEvent::Done]),
+                Script::Events(vec![text_delta("finished"), StreamEvent::Done]),
+            ],
+            harness.config.clone(),
+        );
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("run it".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].model, "gpt-5");
+        assert_eq!(
+            requests[1].model, "gpt-5",
+            "a mid-turn settings change must not reach the current turn"
+        );
+        assert_eq!(
+            harness.config.read().unwrap().provider.model,
+            "changed-mid-turn",
+            "the shared config itself did change"
+        );
+    }
+
+    #[tokio::test]
+    async fn transcript_failure_does_not_abort_the_turn() {
+        let harness = Harness::new(Posture::Unsafe);
+        // A directory at the transcript path makes every record call fail.
+        std::fs::create_dir(harness.session.transcript_path()).unwrap();
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("answer survives"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider);
+
+        let mut handle = runtime.spawn_turn("hi".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert!(
+            events.contains(&AgentEvent::AssistantComplete(
+                "answer survives".to_string()
+            )),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_))),
+            "harness transcript errors are warnings, not turn failures: {events:?}"
+        );
+        assert_eq!(events.last(), Some(&AgentEvent::Done));
+    }
+
+    #[tokio::test]
     async fn turn_cap_emits_a_notice_without_calling_the_provider() {
         let harness = Harness::new(Posture::Unsafe);
         {
@@ -1264,6 +1402,7 @@ mod tests {
                 || lower.contains("operation not permitted")
             {
                 eprintln!("skipping real bwrap agent test: {lower}");
+                tracing::warn!(reason = %lower, "skipping real bwrap agent test");
                 return;
             }
         }

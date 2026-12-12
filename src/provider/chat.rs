@@ -17,11 +17,9 @@ use url::Url;
 
 use crate::config::ProviderConfig;
 use crate::provider::{
-    auth, ChatMessage, Provider, ProviderRequest, Role, StreamEvent, ToolCall, Usage,
+    auth, describe_stream_error, ChatMessage, Provider, ProviderRequest, Role, StreamEvent,
+    ToolCall, Usage,
 };
-
-/// Maximum number of body characters included in a provider error message.
-const ERROR_SNIPPET_CHARS: usize = 500;
 
 /// OpenAI-compatible chat/completions provider.
 #[derive(Debug, Clone)]
@@ -381,39 +379,6 @@ fn provider_error(value: &Value) -> anyhow::Error {
         .map(str::to_string)
         .unwrap_or_else(|| value.to_string());
     anyhow!("provider error: {message}")
-}
-
-async fn describe_stream_error(error: reqwest_eventsource::Error) -> String {
-    use reqwest_eventsource::Error as SourceError;
-
-    match error {
-        SourceError::InvalidStatusCode(status, response) => {
-            let body = response.text().await.unwrap_or_default();
-            format!("provider returned HTTP {status}: {}", snippet(&body))
-        }
-        SourceError::InvalidContentType(content_type, response) => {
-            let body = response.text().await.unwrap_or_default();
-            format!(
-                "provider returned unexpected content type {content_type:?}: {}",
-                snippet(&body)
-            )
-        }
-        SourceError::Transport(error) => format!("provider request failed: {error}"),
-        SourceError::StreamEnded => "provider stream ended unexpectedly".to_string(),
-        other => format!("provider stream error: {other}"),
-    }
-}
-
-fn snippet(body: &str) -> String {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return "<empty response body>".to_string();
-    }
-    let mut snippet: String = trimmed.chars().take(ERROR_SNIPPET_CHARS).collect();
-    if trimmed.chars().count() > ERROR_SNIPPET_CHARS {
-        snippet.push('…');
-    }
-    snippet
 }
 
 #[cfg(test)]

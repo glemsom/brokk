@@ -20,6 +20,7 @@
 
 pub mod autocomplete;
 pub mod composer;
+pub mod controller;
 pub mod markdown;
 pub mod selection;
 pub mod settings;
@@ -52,11 +53,11 @@ use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
 use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
-use crate::subagent::{JobState, SubagentTabInfo, SubagentUiEvent};
+use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
 use crate::tui::selection::{selected_text, Position, Selection};
-use crate::tui::settings::{SettingsAction, SettingsPane};
+use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::trust_panel::{Face, TrustInfo};
@@ -83,6 +84,10 @@ pub struct TuiDeps {
     /// Optional bridge from the subagent manager into this UI. `None` in tests
     /// and when subagents are not wired.
     pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
+    /// Optional bridge for model-initiated `brokk ctl skill` calls in the main
+    /// session, so the trust panel can record them. Subagent calls never
+    /// report here. `None` in tests.
+    pub skill_invocations: Option<mpsc::UnboundedReceiver<(String, String)>>,
     /// Shared skill loader; the composer picker rescans it on open.
     pub skills: Arc<RwLock<SkillLoader>>,
     /// Explicit config file written by the settings pane (the `--config`
@@ -540,103 +545,6 @@ impl App {
         self.settings = Some(SettingsPane::new(&config));
     }
 
-    fn apply_settings_action(&mut self, action: Option<SettingsAction>) -> AppAction {
-        match action {
-            Some(SettingsAction::Close) => {
-                self.settings = None;
-                AppAction::None
-            }
-            Some(SettingsAction::Save(config)) => {
-                self.save_settings(config);
-                AppAction::None
-            }
-            Some(SettingsAction::None) | None => AppAction::None,
-        }
-    }
-
-    /// Persists and applies a settings config without resetting the session.
-    ///
-    /// The sandbox is rebuilt only when the writable-path set changed, the
-    /// system prompt is re-rendered, and every live runtime is pointed at the
-    /// new environment for its next turn. Provider/model/context settings are
-    /// already read from the shared config at each turn start, so only the
-    /// shared `Arc<RwLock<Config>>` needs updating for them to take effect.
-    fn save_settings(&mut self, config: Config) {
-        let extras_changed = {
-            let current = self
-                .deps
-                .config
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            current.sandbox.extra_writable_paths != config.sandbox.extra_writable_paths
-        };
-
-        let new_sandbox = if extras_changed {
-            let posture = if self.deps.sandbox_posture == Posture::Unsafe.label() {
-                Posture::Unsafe
-            } else {
-                Posture::Bubblewrap
-            };
-            match Sandbox::with_posture(
-                &config,
-                &self.deps.workspace,
-                self.deps.session.dir(),
-                posture,
-            ) {
-                Ok(sandbox) => Some(sandbox),
-                Err(error) => {
-                    let message = format!("cannot apply sandbox extras: {error:#}");
-                    if let Some(settings) = self.settings.as_mut() {
-                        settings.set_error(message.clone());
-                    }
-                    self.set_status(message, Duration::from_secs(6));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-
-        let saved = match &self.deps.config_path {
-            Some(path) => config.save_to(path),
-            None => config.save(),
-        };
-        if let Err(error) = saved {
-            let message = format!("could not save config: {error:#}");
-            if let Some(settings) = self.settings.as_mut() {
-                settings.set_error(message.clone());
-            }
-            self.set_status(message, Duration::from_secs(6));
-            return;
-        }
-
-        *self
-            .deps
-            .config
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
-        if let Some(sandbox) = new_sandbox {
-            self.deps.sandbox = Arc::new(sandbox);
-        }
-        self.deps.system_prompt =
-            crate::prompt::system_prompt(&self.deps.workspace, &self.deps.sandbox);
-
-        for tab in &mut self.tabs {
-            if let Some(runtime) = tab.runtime.as_mut() {
-                runtime.update_session(self.deps.sandbox.clone(), self.deps.system_prompt.clone());
-            }
-        }
-
-        self.trust.model = config.provider.model.clone();
-        self.trust.context_window = config.provider.context_window;
-        self.trust.turn_cap = config.session_turn_cap;
-        self.settings = None;
-        self.set_status(
-            "✔ settings saved — provider/model apply to the next turn",
-            Duration::from_secs(4),
-        );
-    }
-
     /// Switches to a tab by index.
     pub fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
@@ -644,6 +552,11 @@ impl App {
             self.scroll = 0;
             self.follow_tail = true;
             self.selection.clear();
+            // Subagent tabs have no slash-command UI; leaving main closes any
+            // picker that was already open.
+            if index != 0 {
+                self.picker.close();
+            }
         }
     }
 
@@ -821,8 +734,13 @@ impl App {
             _ => {}
         }
 
-        // `/` at the start of an empty composer opens the skill picker.
-        if key.code == KeyCode::Char('/') && key.modifiers.is_empty() && self.composer.is_empty() {
+        // `/` at the start of an empty composer opens the skill picker — but
+        // only on the main tab. On subagent tabs `/` is ordinary text.
+        if self.active_tab == 0
+            && key.code == KeyCode::Char('/')
+            && key.modifiers.is_empty()
+            && self.composer.is_empty()
+        {
             self.open_skill_picker();
             return AppAction::None;
         }
@@ -848,21 +766,25 @@ impl App {
             }
             ComposerAction::Submit(text) => {
                 self.autocomplete.close();
-                if let Some((name, args)) = parse_skill_command(&text) {
-                    return match self.resolve_skill(name) {
-                        Some(skill) => AppAction::InvokeSkill {
-                            skill,
-                            args: args.to_string(),
-                        },
-                        None => {
-                            // Unknown skill: keep the typed text, send nothing.
-                            self.composer.set_text(&text);
-                            let message = format!("unknown skill: /{name}");
-                            self.push_block(BlockKind::Error, message.clone());
-                            self.set_status(message, Duration::from_secs(5));
-                            AppAction::None
-                        }
-                    };
+                // Slash commands are a main-tab affordance. A subagent tab sends
+                // `/...` literally as follow-up text.
+                if self.active_tab == 0 {
+                    if let Some((name, args)) = parse_skill_command(&text) {
+                        return match self.resolve_skill(name) {
+                            Some(skill) => AppAction::InvokeSkill {
+                                skill,
+                                args: args.to_string(),
+                            },
+                            None => {
+                                // Unknown skill: keep the typed text, send nothing.
+                                self.composer.set_text(&text);
+                                let message = format!("unknown skill: /{name}");
+                                self.push_block(BlockKind::Error, message.clone());
+                                self.set_status(message, Duration::from_secs(5));
+                                AppAction::None
+                            }
+                        };
+                    }
                 }
                 if !text.trim().is_empty() {
                     let tab = &mut self.tabs[self.active_tab];
@@ -888,7 +810,13 @@ impl App {
     }
 
     /// Opens the `/` picker, rescanning the loader first.
+    ///
+    /// Only the main tab has slash-command UI; subagent tabs return without
+    /// opening anything.
     pub fn open_skill_picker(&mut self) {
+        if self.active_tab != 0 {
+            return;
+        }
         let catalog = {
             let mut loader = self
                 .deps
@@ -1015,14 +943,6 @@ impl App {
                     .replace_before_cursor(column - start_col, &format!("@{path} "));
             }
         }
-    }
-
-    /// Takes the prompts whose turns became due, for the event loop to start.
-    ///
-    /// Ticket #12 uses the same seam for subagent tabs: enqueue on the tab,
-    /// then call [`start_turn_in`](Self::start_turn_in) for each drained pair.
-    pub fn drain_pending_dispatches(&mut self) -> Vec<(usize, String)> {
-        std::mem::take(&mut self.pending_dispatches)
     }
 
     /// Handles a bracketed paste.
@@ -1367,64 +1287,6 @@ impl App {
             self.scroll_to_end();
         }
     }
-
-    /// Applies one bridge event from the subagent manager.
-    ///
-    /// A spawned job becomes a tab after `main`; its runtime is the job's own,
-    /// so `start_turn_in` and the per-tab queue work unchanged. Job events are
-    /// routed through the same [`Self::apply_agent_event`] path as the main
-    /// agent, so markdown/tool/error rendering is identical.
-    pub fn apply_subagent_event(&mut self, event: SubagentUiEvent) {
-        match event {
-            SubagentUiEvent::Spawned(info) => self.add_subagent_tab(info),
-            SubagentUiEvent::Event { id, event } => {
-                if let Some(index) = self.subagent_tabs.get(&id).copied() {
-                    self.apply_agent_event(index, event);
-                }
-            }
-            SubagentUiEvent::Finished { id, state } => {
-                if let Some(index) = self.subagent_tabs.get(&id).copied() {
-                    let name = {
-                        let tab = &mut self.tabs[index];
-                        // A queued follow-up may already have started on this
-                        // tab; do not let the old job's finish overwrite it.
-                        if tab.cancel.is_none() {
-                            tab.status = match state {
-                                JobState::Running => TabStatus::Running,
-                                JobState::Done => TabStatus::Done,
-                                JobState::Failed => TabStatus::Failed,
-                            };
-                        }
-                        tab.name.clone()
-                    };
-                    if index == self.active_tab {
-                        self.set_status(
-                            format!("subagent {name} {}", state.as_str()),
-                            Duration::from_secs(3),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    fn add_subagent_tab(&mut self, info: SubagentTabInfo) {
-        let mut tab = AgentTab::new(info.name, info.role);
-        tab.status = TabStatus::Running;
-        tab.runtime = Some(info.runtime);
-        tab.cancel = Some(info.cancel);
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::User,
-            body: info.prompt,
-        });
-        let index = self.tabs.len();
-        self.tabs.push(tab);
-        self.subagent_tabs.insert(info.id.clone(), index);
-        self.set_status(
-            format!("subagent {} spawned", info.id),
-            Duration::from_secs(3),
-        );
-    }
 }
 
 /// Runs the TUI until the user quits.
@@ -1453,6 +1315,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
 
     let mut app = App::new(deps, face);
     let mut subagent_events = app.deps.subagent_events.take();
+    let mut skill_invocations = app.deps.skill_invocations.take();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
     let result = event_loop(
         &mut terminal,
@@ -1460,6 +1323,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         &ui_tx,
         &mut ui_rx,
         &mut subagent_events,
+        &mut skill_invocations,
     )
     .await;
     guard.restore();
@@ -1468,8 +1332,16 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
 
 type UiEvents = mpsc::UnboundedReceiver<(usize, AgentEvent)>;
 type SubagentEvents = mpsc::UnboundedReceiver<SubagentUiEvent>;
+type SkillInvocations = mpsc::UnboundedReceiver<(String, String)>;
 
 async fn next_subagent_event(rx: &mut Option<SubagentEvents>) -> Option<SubagentUiEvent> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_skill_invocation(rx: &mut Option<SkillInvocations>) -> Option<(String, String)> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -1482,6 +1354,7 @@ async fn event_loop(
     ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
     ui_rx: &mut UiEvents,
     subagent_rx: &mut Option<SubagentEvents>,
+    skill_rx: &mut Option<SkillInvocations>,
 ) -> anyhow::Result<()> {
     let mut terminal_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -1533,27 +1406,19 @@ async fn event_loop(
             maybe = ui_rx.recv() => {
                 if let Some((index, event)) = maybe {
                     app.apply_agent_event(index, event);
-                    for (index, prompt) in app.drain_pending_dispatches() {
-                        if let Err(error) = app.start_turn_in(index, prompt.clone(), ui_tx) {
-                            if let Some(tab) = app.tabs.get_mut(index) {
-                                tab.queue.push_front(prompt);
-                            }
-                            app.apply_agent_event(index, AgentEvent::Error(error.to_string()));
-                        }
-                    }
+                    app.dispatch_pending(ui_tx);
                 }
             }
             maybe = next_subagent_event(subagent_rx) => {
                 if let Some(event) = maybe {
                     app.apply_subagent_event(event);
-                    for (index, prompt) in app.drain_pending_dispatches() {
-                        if let Err(error) = app.start_turn_in(index, prompt.clone(), ui_tx) {
-                            if let Some(tab) = app.tabs.get_mut(index) {
-                                tab.queue.push_front(prompt);
-                            }
-                            app.apply_agent_event(index, AgentEvent::Error(error.to_string()));
-                        }
-                    }
+                    app.dispatch_pending(ui_tx);
+                }
+            }
+            maybe = next_skill_invocation(skill_rx) => {
+                if let Some((name, source)) = maybe {
+                    // Model-initiated `brokk ctl skill` in the main session.
+                    app.note_skill_invoked(name, &source);
                 }
             }
             _ = tick.tick() => {}
@@ -2054,10 +1919,14 @@ fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
             .matches
             .iter()
             .map(|skill| {
-                ListItem::new(Line::from(vec![
+                let mut spans = vec![
                     Span::styled(format!("{:<20}", skill.name), theme::accent_bold()),
                     Span::styled(skill.description.clone(), theme::muted()),
-                ]))
+                ];
+                if app.picker.is_shadowed(&skill.name) {
+                    spans.push(Span::styled("  override (W over U)", theme::warn()));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect()
     };
@@ -2641,6 +2510,7 @@ mod tests {
             sandbox: Arc::new(sandbox),
             system_prompt: "You are Brokk.".to_string(),
             subagent_events: None,
+            skill_invocations: None,
             skills,
             config_path: None,
         }
@@ -2690,6 +2560,54 @@ mod tests {
                 sandbox: Arc::new(sandbox),
                 system_prompt: "You are Brokk.".to_string(),
                 subagent_events: None,
+                skill_invocations: None,
+                skills: Arc::new(RwLock::new(loader)),
+                config_path: None,
+            },
+            None,
+        )
+    }
+
+    fn app_with_override_skill() -> App {
+        let root = tempfile::tempdir().unwrap().keep();
+        let workspace = root.join("workspace");
+        let user_skills = root.join("user-skills");
+        for (root, description) in [
+            (&user_skills, "User deploy"),
+            (&workspace.join(".agents/skills"), "Project deploy"),
+        ] {
+            let deploy = root.join("deploy");
+            std::fs::create_dir_all(&deploy).unwrap();
+            std::fs::write(
+                deploy.join(crate::skills::SKILL_FILE),
+                format!("---\nname: deploy\ndescription: {description}\n---\n\nbody\n"),
+            )
+            .unwrap();
+        }
+        let session = crate::session::Session::create_in(&root.join("sessions")).unwrap();
+        let config = Config::default();
+        let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
+            &config,
+            &workspace,
+            session.dir(),
+            crate::sandbox::Posture::Unsafe,
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let loader = SkillLoader::with_roots(user_skills, workspace.join(".agents/skills"));
+        let provider_factory: ProviderFactory =
+            Arc::new(|_| Err(anyhow::anyhow!("no provider in TUI tests")));
+        App::new(
+            TuiDeps {
+                config: Arc::new(RwLock::new(config)),
+                session,
+                workspace,
+                sandbox_posture: "bubblewrap".to_string(),
+                provider_factory,
+                sandbox: Arc::new(sandbox),
+                system_prompt: "You are Brokk.".to_string(),
+                subagent_events: None,
+                skill_invocations: None,
                 skills: Arc::new(RwLock::new(loader)),
                 config_path: None,
             },
@@ -2801,6 +2719,61 @@ mod tests {
 
         assert!(!app.picker.open);
         assert_eq!(app.composer.text(), "/deploy ");
+    }
+
+    #[test]
+    fn workspace_overrides_are_marked_in_the_picker() {
+        let mut app = app_with_override_skill();
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("override (W over U)"), "{text}");
+    }
+
+    #[test]
+    fn slash_on_a_subagent_tab_is_ordinary_text() {
+        let mut app = app_with_fixture_skill();
+        let info = subagent_info(&app, "job-slash", "follow up");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        app.activate_tab(1);
+        // Let the follow-up land as a fresh turn rather than the busy queue.
+        app.tabs[1].cancel = None;
+
+        for ch in "/deploy fix".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(!app.picker.open, "subagent tabs have no skill picker");
+        assert_eq!(app.composer.text(), "/deploy fix");
+
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, AppAction::Submit("/deploy fix".to_string()));
+    }
+
+    #[test]
+    fn switching_away_from_main_closes_an_open_picker() {
+        let mut app = app_with_fixture_skill();
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.picker.open);
+
+        let info = subagent_info(&app, "job-switch", "other");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        app.activate_tab(1);
+        assert!(!app.picker.open);
+    }
+
+    #[tokio::test]
+    async fn ctl_skill_invocations_update_the_trust_rail() {
+        let mut deps = fixed_deps();
+        let (tx, rx) = mpsc::unbounded_channel();
+        deps.skill_invocations = Some(rx);
+        let mut app = App::new(deps, None);
+        let mut rx = app.deps.skill_invocations.take();
+
+        tx.send(("deploy".to_string(), "workspace".to_string()))
+            .unwrap();
+        let (name, source) = next_skill_invocation(&mut rx).await.expect("event");
+        app.note_skill_invoked(name, &source);
+
+        assert_eq!(app.trust.skills, vec![("deploy".to_string(), 'W')]);
     }
 
     #[test]

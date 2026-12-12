@@ -155,6 +155,47 @@ pub fn build(config: &ProviderConfig) -> anyhow::Result<Arc<dyn Provider>> {
     }
 }
 
+/// Maximum number of body characters included in a provider error message.
+pub(crate) const ERROR_SNIPPET_CHARS: usize = 500;
+
+/// Turns a lower-level SSE transport error into a model-facing message.
+///
+/// Shared by both wire-format adapters so HTTP/error wording never drifts
+/// between them; event parsing stays adapter-specific.
+pub(crate) async fn describe_stream_error(error: reqwest_eventsource::Error) -> String {
+    use reqwest_eventsource::Error as SourceError;
+
+    match error {
+        SourceError::InvalidStatusCode(status, response) => {
+            let body = response.text().await.unwrap_or_default();
+            format!("provider returned HTTP {status}: {}", snippet(&body))
+        }
+        SourceError::InvalidContentType(content_type, response) => {
+            let body = response.text().await.unwrap_or_default();
+            format!(
+                "provider returned unexpected content type {content_type:?}: {}",
+                snippet(&body)
+            )
+        }
+        SourceError::Transport(error) => format!("provider request failed: {error}"),
+        SourceError::StreamEnded => "provider stream ended unexpectedly".to_string(),
+        other => format!("provider stream error: {other}"),
+    }
+}
+
+/// Trims an HTTP error body to a short, single-snippet message.
+pub(crate) fn snippet(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return "<empty response body>".to_string();
+    }
+    let mut snippet: String = trimmed.chars().take(ERROR_SNIPPET_CHARS).collect();
+    if trimmed.chars().count() > ERROR_SNIPPET_CHARS {
+        snippet.push('…');
+    }
+    snippet
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

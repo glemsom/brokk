@@ -15,6 +15,10 @@ Tickets are GitHub issues #2–#17 under spec #1.
   `AgentEvent::Error` plus a status line; the session stays alive.
 - Secrets only come from environment variables named by config. Never write
   keys to disk.
+- Logging: `main` installs a non-ANSI file subscriber under
+  `$XDG_STATE_HOME/brokk/brokk.log` (`src/logging.rs`) because the TUI owns
+  stdout. Malformed-skill warnings and transcript write failures go there; no
+  secrets are logged.
 - `src/main.rs`, `src/lib.rs`, `Cargo.toml`, and this document are shared
   integration points: change them as additively as possible.
 - Every module owns its tests. Prefer behavior-level tests and `insta`
@@ -239,7 +243,7 @@ pub type ProviderFactory =
     Arc<dyn Fn(&ProviderConfig) -> anyhow::Result<Arc<dyn Provider>> + Send + Sync>;
 
 pub struct AgentParams {
-    pub provider_factory: ProviderFactory, // called at the start of every turn
+    pub provider_factory: ProviderFactory, // called once at the start of every turn
     pub sandbox: Arc<Sandbox>,
     pub session: Session,
     pub config: Arc<RwLock<Config>>,       // turn cap + provider/model/context_window
@@ -269,6 +273,10 @@ pub struct AgentRuntime { /* Arc<Mutex<state>>, params */ }
 impl AgentRuntime {
     pub fn new(params: AgentParams) -> Self;
     pub fn spawn_turn(&self, prompt: String) -> anyhow::Result<AgentHandle>; // Err if busy
+    pub fn update_session(&mut self, sandbox: Arc<Sandbox>, system_prompt: String);
+    pub fn set_system_prompt(&self, prompt: impl Into<String>);
+    pub fn system_prompt(&self) -> String;
+    pub fn inject_user_message(&self, content: impl Into<String>);
     pub fn history(&self) -> Vec<ChatMessage>;
     pub fn turns_used(&self) -> u32;
     pub fn is_busy(&self) -> bool;
@@ -277,9 +285,11 @@ impl AgentRuntime {
 
 One `AgentRuntime` represents one agent (main or subagent). A turn appends the
 user message, then loops until the model returns text with no tool calls. The
-provider is rebuilt from the current config at the start of every turn (so a
-settings change applies next turn); the request is built from the current
-model/context window each provider call. Multiple `bash` calls in one response
+turn snapshots the provider config, turn cap, and context window once at turn
+start and builds the provider once (so a settings change applies only to the
+next turn, never between tool calls in the current one). `set_system_prompt` and
+`inject_user_message` let the TUI refresh the skill catalog and add a skill body
+without recreating the runtime. Multiple `bash` calls in one response
 run sequentially. Each call's `BashOutcome` is recorded and fed back as a
 `Tool` message. The loop enforces the session turn cap (notice, no provider
 call) and the ~90% context estimate (API usage base + tiktoken for messages
@@ -326,8 +336,18 @@ pub struct TuiDeps {
     pub workspace: PathBuf,
     pub sandbox_posture: String,           // "bubblewrap" | "unsafe"
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
+    pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>, // #12
+    pub skill_invocations: Option<mpsc::UnboundedReceiver<(String, String)>>, // #11
+    pub skills: Arc<RwLock<SkillLoader>>,  // #11; picker rescans this
 }
 ```
+
+`skill_invocations` carries main-session `brokk ctl skill` events (name,
+source) so the trust panel can show model-initiated use; subagent handlers do
+not report there. The settings pane intentionally edits a little more than the
+original ticket minimum (`base_url`, `wire_format`, `context_window`,
+`session_turn_cap`, skills, colors): the product spec defines it as user-facing
+configuration, so those extra fields are deliberate and supported.
 
 The TUI owns:
 
@@ -341,6 +361,12 @@ The TUI owns:
 - settings overlay, Esc interrupt, Ctrl+C quit, drag-select copy via OSC 52.
 - terminal ownership: alt screen, OSC 10/11 set/restore with panic hook,
   mouse capture, kitty keyboard enhancements where supported.
+- slash commands are main-tab only: on a subagent tab `/` is ordinary text and
+  never opens the picker or invokes a skill; follow-up text messages still work.
+- `tui/controller.rs` owns settings application/persistence, subagent bridge
+  routing, and queued-message dispatch to keep `tui/mod.rs` focused on layout,
+  rendering, and input. Known debt: transcript rendering and permissions still
+  live in `tui/mod.rs`; splitting them further is intentionally deferred.
 
 ### ctl and subagents
 
@@ -351,10 +377,18 @@ The TUI owns:
 - `brokk ctl --list` and `--help` self-document.
 - Methods: `open_in_browser`, `notify`, `subagent` (spawn/wait/status),
   `skill`.
-- Each subagent gets its own `Session` (own temp dir + socket); the server for
-  a subagent's socket rejects `subagent` (depth 1). Max 4 concurrent jobs.
+- `SubagentManagerParams.handler_factory: Arc<dyn Fn(&Session) -> Arc<dyn CtlHandler> + Send + Sync>`
+  builds a base handler bound to each subagent's own `Session` (so `brokk ctl
+  skill` records in that subagent's transcript); `DepthLimited` wraps it. The
+  main handler is `SubagentCtl::new(SkillCtl(HostCtl), manager)`, and the main
+  `SkillCtl` may carry a notifier into the TUI trust panel.
+- Each subagent gets its own `Session` (own temp dir + socket) and a config
+  snapshot taken at spawn time, so later main-agent settings changes do not
+  leak into running or follow-up subagent turns. The server for a subagent's
+  socket rejects `subagent` (depth 1). Max 4 concurrent jobs.
 - `subagent --wait` blocks up to the bash call timeout; Esc kills the wait,
-  not the job.
+  not the job. A failed job's wait is a method error (exit 1) carrying the
+  failure message, never a successful empty answer.
 
 ### prompt and skills
 
@@ -365,9 +399,11 @@ The TUI owns:
   `PromptContext` + `render` expose the same renderer to tests. #13 owns the
   final wording and snapshots.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
-  `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins; malformed
-  skills warn+skip; rescan when `/` opens. Slash invocation injects the body
-  as its own context message and records `skill_invoked`.
+  `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
+  is marked `override (W over U)` in the `/` picker; malformed skills warn (to
+  the log file) and skip; rescan when `/` opens. Slash invocation injects the
+  body as its own context message and records `skill_invoked`; model-initiated
+  `brokk ctl skill` in the main session also notifies the trust panel.
 - `brokk ctl skill <name>` prints the fixed header + body stripped of
   frontmatter, body capped at 32 KiB; unknown name exits 1.
 
