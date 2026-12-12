@@ -12,11 +12,15 @@
 //! `main.rs` composes the handlers explicitly:
 //!
 //! ```text
-//! base   = HostCtl::new()              (#11 will wrap a SkillCtl here)
-//! manager = SubagentManager::new(... base.clone() ...)
+//! base     = SkillCtl::new(HostCtl::new(), skills, session)
+//! manager  = SubagentManager::new(... base.clone() ...)
 //! main ctl = SubagentCtl::new(base, manager)   -> start on the main socket
 //! sub ctl  = DepthLimited::new(base)            -> start on each subagent socket
 //! ```
+//!
+//! If skills are unavailable, pass a plain `HostCtl` as `base`; the
+//! `DepthLimited` wrapper delegates `skill` unchanged and the base decides
+//! whether to answer or return its method error.
 //!
 //! Keeping the base handler separate from [`SubagentCtl`] is what prevents a
 //! cycle: subagent servers never see the spawn methods. Ticket #11 (skills) and
