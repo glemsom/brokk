@@ -16,6 +16,7 @@ use ignore::WalkBuilder;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, HighlightSpacing, List, ListItem, ListState};
 use ratatui::Frame;
@@ -337,7 +338,12 @@ impl Autocomplete {
     }
 
     /// Draws the popup above the composer, if open.
-    pub fn render(&self, frame: &mut Frame<'_>, anchor: Rect) {
+    ///
+    /// `highlight` is chosen by the caller because the popup can sit over pixel
+    /// chrome. Kitty draws a negative-z card above cell backgrounds but below
+    /// glyphs, so a selected-row fill is invisible there; the caller passes a
+    /// foreground-only style in that case so the highlighted file stays legible.
+    pub fn render(&self, frame: &mut Frame<'_>, anchor: Rect, highlight: Style) {
         if !self.open {
             return;
         }
@@ -398,7 +404,7 @@ impl Autocomplete {
             // unselected rows line up with the selected one instead of sitting
             // one cell to the right of it.
             .highlight_spacing(HighlightSpacing::Always)
-            .highlight_style(theme::selected())
+            .highlight_style(highlight)
             .highlight_symbol("▸ ");
         let mut state = ListState::default();
         state.select(Some(

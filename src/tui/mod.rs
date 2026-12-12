@@ -2998,7 +2998,16 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_composer(frame, &areas, app);
     render_tab_tooltip(frame, app);
     render_skill_picker(frame, &areas, app);
-    app.autocomplete.render(frame, autocomplete_anchor(&areas));
+    // A selected-row fill is invisible when pixel chrome draws a card behind the
+    // popup on Kitty: the image sits above cell backgrounds and below glyphs.
+    // Carry the selection in the foreground there so the file stays readable.
+    let autocomplete_highlight = if pixel_chrome {
+        theme::accent_bold()
+    } else {
+        theme::selected()
+    };
+    app.autocomplete
+        .render(frame, autocomplete_anchor(&areas), autocomplete_highlight);
     app.toast_hitboxes = mission::render_toasts(frame, areas.main, &app.toasts);
     if app.zoom.is_some() {
         render_zoom(frame, frame.area(), app);
@@ -6895,6 +6904,51 @@ mod tests {
         let selected = &buffer[(popup.x + 3, popup.y + 1)];
         assert_eq!(selected.style().bg, Some(theme::ACCENT));
         assert_eq!(selected.style().fg, Some(theme::BG));
+    }
+
+    /// The selected `@` row must stay legible when pixel chrome hides its fill.
+    ///
+    /// Kitty draws a negative-z card above cell backgrounds but below glyphs, so
+    /// on a real graphical terminal the selected row's accent fill vanishes and
+    /// only the foreground survives. `TestBackend` still reports the fill, which
+    /// is why the plain test above cannot catch this. Assert the selected row
+    /// carries its highlight in the foreground and contrasts with the card.
+    #[test]
+    fn autocomplete_selection_is_legible_over_pixel_chrome() {
+        let dir = file_tree();
+        let mut app = graphical_app();
+        app.autocomplete = Autocomplete::new(dir.path());
+        app.composer = Composer::with_text("see @src/");
+        let line = app.composer.line_before_cursor();
+        app.autocomplete.refresh(&line);
+        let buffer = draw_buffer(&mut app, 100, 30);
+
+        let anchor = autocomplete_anchor(&app.layout);
+        let popup = app.autocomplete.popup_area(anchor);
+        let row = popup.y + 1;
+
+        let mut checked = 0usize;
+        for x in (popup.x + 1)..(popup.x + popup.width - 1) {
+            let cell = &buffer[(x, row)];
+            if cell.symbol().trim().is_empty() {
+                continue;
+            }
+            checked += 1;
+            assert_eq!(
+                cell.style().bg,
+                Some(theme::ELEVATED),
+                "selected glyph {:?} at x={x} relies on a fill that pixel chrome hides",
+                cell.symbol()
+            );
+            let fg = cell.style().fg.expect("selected glyph has a foreground");
+            let ratio = contrast_ratio(fg, theme::ELEVATED);
+            assert!(
+                ratio >= 4.5,
+                "selected glyph {:?} at x={x} has only {ratio:.2}:1 contrast against the card",
+                cell.symbol()
+            );
+        }
+        assert!(checked >= 8, "checked only {checked} selected-row glyphs");
     }
 
     /// The same guarantee for the `⌘` command palette, whose rows are painted
