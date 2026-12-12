@@ -1,3 +1,491 @@
 //! Session directory and JSONL transcript (ticket #3).
 //!
-//! Skeleton only: session lifecycle lands with the session ticket.
+//! Each run gets its own directory under the XDG state dir
+//! (`$XDG_STATE_HOME/brokk/sessions/<uuid-v7>/`, defaulting to
+//! `~/.local/state/...`). The directory is the session temp dir exposed to the
+//! rest of the app and mounted writable into the sandbox:
+//!
+//! - `output/<n>.log` — captured command output (ticket #6)
+//! - `brokk.sock` — escape-hatch socket (reserved here, served by ticket #10)
+//! - `transcript.jsonl` — append-only, one self-describing JSON line per event
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::error::{Error, Result};
+
+/// A single Brokk run: a time-ordered id plus its state directory.
+///
+/// Cheap to clone; transcripts are appended with `O_APPEND` per record, so
+/// clones (or `Arc<Session>`) can record concurrently without coordination.
+#[derive(Debug, Clone)]
+pub struct Session {
+    id: Uuid,
+    dir: PathBuf,
+}
+
+impl Session {
+    /// Creates a new session directory under the XDG state dir.
+    pub fn create() -> Result<Self> {
+        Self::create_in(&sessions_root())
+    }
+
+    /// Creates a new session directory under an explicit sessions root.
+    ///
+    /// The session lives at `<root>/<uuid-v7>/`; `output/` is created eagerly.
+    pub fn create_in(root: &Path) -> Result<Self> {
+        let id = Uuid::now_v7();
+        let dir = root.join(id.to_string());
+        std::fs::create_dir_all(dir.join("output"))?;
+        Ok(Self { id, dir })
+    }
+
+    /// Session id (UUID v7, time ordered).
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// Session directory, i.e. `$SESSION_TMP`.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Directory that holds captured command output: `<dir>/output`.
+    pub fn output_dir(&self) -> PathBuf {
+        self.dir.join("output")
+    }
+
+    /// Path of the append-only JSONL transcript.
+    pub fn transcript_path(&self) -> PathBuf {
+        self.dir.join("transcript.jsonl")
+    }
+
+    /// Path reserved for the escape-hatch socket (served by ticket #10).
+    pub fn socket_path(&self) -> PathBuf {
+        self.dir.join("brokk.sock")
+    }
+
+    /// Opens an existing session directory.
+    pub fn open(dir: &Path) -> Result<Self> {
+        if !dir.is_dir() {
+            return Err(Error::other(format!(
+                "session directory does not exist: {}",
+                dir.display()
+            )));
+        }
+        let name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error::other(format!("invalid session directory: {}", dir.display())))?;
+        let id = Uuid::parse_str(name).map_err(|source| {
+            Error::other(format!(
+                "session directory name is not a UUID ({}): {source}",
+                dir.display()
+            ))
+        })?;
+        Ok(Self {
+            id,
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    /// Appends exactly one JSON line describing `event`.
+    ///
+    /// The file is opened with `create` + `append`, so existing lines are never
+    /// rewritten, even when several clones record concurrently.
+    pub fn record(&self, event: &TranscriptEvent) -> Result<()> {
+        let mut line = serde_json::to_string(event).map_err(|source| {
+            Error::other(format!("failed to serialize transcript event: {source}"))
+        })?;
+        line.push('\n');
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.transcript_path())?;
+        file.write_all(line.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// One self-describing transcript line, tagged with `"type"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TranscriptEvent {
+    /// A message typed by the user.
+    UserMessage { ts: String, content: String },
+    /// A completed assistant message.
+    AssistantMessage { ts: String, content: String },
+    /// A `bash` tool call issued by the model.
+    ToolCall {
+        ts: String,
+        call_id: String,
+        command: String,
+        timeout_secs: u64,
+    },
+    /// The exact result the model saw for a tool call.
+    ToolResult {
+        ts: String,
+        call_id: String,
+        exit_code: Option<i32>,
+        output: String,
+        inline: bool,
+        path: Option<String>,
+        bytes: u64,
+        lines: u64,
+        truncated: bool,
+    },
+    /// A skill invocation (`/name` or `brokk ctl skill`).
+    SkillInvoked {
+        ts: String,
+        name: String,
+        path: String,
+        source: String,
+        bytes: u64,
+    },
+    /// A non-fatal harness/provider error.
+    Error { ts: String, message: String },
+    /// A non-fatal notice shown to the user.
+    Notice { ts: String, message: String },
+}
+
+impl TranscriptEvent {
+    /// A user message stamped with the current UTC time.
+    pub fn user_message(content: impl Into<String>) -> Self {
+        Self::UserMessage {
+            ts: now(),
+            content: content.into(),
+        }
+    }
+
+    /// An assistant message stamped with the current UTC time.
+    pub fn assistant_message(content: impl Into<String>) -> Self {
+        Self::AssistantMessage {
+            ts: now(),
+            content: content.into(),
+        }
+    }
+
+    /// A `bash` tool call stamped with the current UTC time.
+    pub fn tool_call(
+        call_id: impl Into<String>,
+        command: impl Into<String>,
+        timeout_secs: u64,
+    ) -> Self {
+        Self::ToolCall {
+            ts: now(),
+            call_id: call_id.into(),
+            command: command.into(),
+            timeout_secs,
+        }
+    }
+
+    /// The exact result the model saw, stamped with the current UTC time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_result(
+        call_id: impl Into<String>,
+        exit_code: Option<i32>,
+        output: impl Into<String>,
+        inline: bool,
+        path: Option<String>,
+        bytes: u64,
+        lines: u64,
+        truncated: bool,
+    ) -> Self {
+        Self::ToolResult {
+            ts: now(),
+            call_id: call_id.into(),
+            exit_code,
+            output: output.into(),
+            inline,
+            path,
+            bytes,
+            lines,
+            truncated,
+        }
+    }
+
+    /// A skill invocation, stamped with the current UTC time.
+    pub fn skill_invoked(
+        name: impl Into<String>,
+        path: impl Into<String>,
+        source: impl Into<String>,
+        bytes: u64,
+    ) -> Self {
+        Self::SkillInvoked {
+            ts: now(),
+            name: name.into(),
+            path: path.into(),
+            source: source.into(),
+            bytes,
+        }
+    }
+
+    /// An error event, stamped with the current UTC time.
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::Error {
+            ts: now(),
+            message: message.into(),
+        }
+    }
+
+    /// A notice event, stamped with the current UTC time.
+    pub fn notice(message: impl Into<String>) -> Self {
+        Self::Notice {
+            ts: now(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Current UTC time as RFC3339 with millisecond precision.
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Returns the sessions root: `$XDG_STATE_HOME/brokk/sessions` (or
+/// `~/.local/state/brokk/sessions`).
+fn sessions_root() -> PathBuf {
+    let state = dirs::state_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from(".local/state"));
+    state.join("brokk").join("sessions")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_unique_session_dirs() {
+        let root = tempfile::tempdir().unwrap();
+
+        let a = Session::create_in(root.path()).unwrap();
+        let b = Session::create_in(root.path()).unwrap();
+
+        assert_ne!(a.id(), b.id());
+        assert_ne!(a.dir(), b.dir());
+        assert_eq!(a.dir().parent(), Some(root.path()));
+        assert_eq!(a.id().get_version_num(), 7);
+    }
+
+    #[test]
+    fn creates_output_dir_eagerly_and_reserves_socket_path() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+
+        assert!(session.dir().is_dir());
+        assert!(session.output_dir().is_dir());
+        assert_eq!(session.output_dir(), session.dir().join("output"));
+        assert_eq!(
+            session.transcript_path(),
+            session.dir().join("transcript.jsonl")
+        );
+        assert_eq!(session.socket_path(), session.dir().join("brokk.sock"));
+        assert!(!session.socket_path().exists());
+    }
+
+    #[test]
+    fn xdg_state_home_override_is_respected() {
+        let state = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("XDG_STATE_HOME");
+        std::env::set_var("XDG_STATE_HOME", state.path());
+
+        let session = Session::create();
+        match previous {
+            Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+            None => std::env::remove_var("XDG_STATE_HOME"),
+        }
+        let session = session.unwrap();
+
+        assert_eq!(
+            session.dir().parent(),
+            Some(state.path().join("brokk/sessions").as_path())
+        );
+        assert!(session.output_dir().is_dir());
+    }
+
+    fn user_message(content: &str) -> TranscriptEvent {
+        TranscriptEvent::user_message(content)
+    }
+
+    fn read_lines(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn record_appends_one_self_describing_json_line_per_event() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+
+        session
+            .record(&user_message("hello"))
+            .expect("record user message");
+        session
+            .record(&TranscriptEvent::assistant_message("hi there"))
+            .expect("record assistant message");
+
+        let lines = read_lines(&session.transcript_path());
+        assert_eq!(lines.len(), 2);
+
+        let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(first["type"], "user_message");
+        assert_eq!(first["content"], "hello");
+        assert_eq!(second["type"], "assistant_message");
+        assert_eq!(second["content"], "hi there");
+    }
+
+    #[test]
+    fn recording_never_rewrites_existing_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+
+        session.record(&user_message("first")).unwrap();
+        let after_first = std::fs::read_to_string(session.transcript_path()).unwrap();
+
+        session.record(&TranscriptEvent::notice("second")).unwrap();
+        let after_second = std::fs::read_to_string(session.transcript_path()).unwrap();
+
+        assert!(after_second.starts_with(&after_first));
+        assert_eq!(after_second.lines().count(), 2);
+    }
+
+    #[test]
+    fn deserializes_a_handwritten_line() {
+        let line = r#"{"type":"user_message","ts":"2026-12-12T10:00:00.000Z","content":"hi"}"#;
+
+        let event: TranscriptEvent = serde_json::from_str(line).unwrap();
+
+        assert_eq!(
+            event,
+            TranscriptEvent::UserMessage {
+                ts: "2026-12-12T10:00:00.000Z".to_string(),
+                content: "hi".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn all_variants_round_trip_with_snake_case_tags() {
+        let events = vec![
+            ("user_message", TranscriptEvent::user_message("user text")),
+            (
+                "assistant_message",
+                TranscriptEvent::assistant_message("assistant text"),
+            ),
+            (
+                "tool_call",
+                TranscriptEvent::tool_call("call-1", "echo hi", 120),
+            ),
+            (
+                "tool_result",
+                TranscriptEvent::tool_result("call-1", Some(0), "hi\n", true, None, 3, 1, false),
+            ),
+            (
+                "skill_invoked",
+                TranscriptEvent::skill_invoked(
+                    "deploy",
+                    "/home/u/.agents/skills/deploy",
+                    "user",
+                    4096,
+                ),
+            ),
+            ("error", TranscriptEvent::error("network down")),
+            ("notice", TranscriptEvent::notice("turn cap reached")),
+        ];
+
+        for (tag, event) in events {
+            let json = serde_json::to_string(&event).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(value["type"], tag, "tag for {json}");
+
+            let parsed: TranscriptEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, event, "round trip for {json}");
+        }
+    }
+
+    #[test]
+    fn generated_timestamps_are_rfc3339() {
+        let events = [
+            TranscriptEvent::user_message("u"),
+            TranscriptEvent::assistant_message("a"),
+            TranscriptEvent::tool_call("id", "true", 1),
+            TranscriptEvent::tool_result("id", None, "", false, None, 0, 0, false),
+            TranscriptEvent::skill_invoked("s", "/p", "workspace", 0),
+            TranscriptEvent::error("e"),
+            TranscriptEvent::notice("n"),
+        ];
+
+        for event in events {
+            let value = serde_json::to_value(&event).unwrap();
+            let ts = value["ts"].as_str().expect("ts string");
+            let parsed = chrono::DateTime::parse_from_rfc3339(ts).expect("rfc3339 timestamp");
+            assert_eq!(parsed.offset().local_minus_utc(), 0, "timestamps are UTC");
+        }
+    }
+
+    #[test]
+    fn tool_result_preserves_the_model_facing_output_verbatim() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let output = "line one\nline \"two\"\nbackslash \\ tab\tend 日本語\n";
+
+        let event = TranscriptEvent::tool_result(
+            "call-9",
+            Some(42),
+            output,
+            false,
+            Some("/tmp/sess/output/9.log".to_string()),
+            52,
+            4,
+            true,
+        );
+        session.record(&event).unwrap();
+
+        let lines = read_lines(&session.transcript_path());
+        assert_eq!(lines.len(), 1, "embedded newlines must not split the JSONL");
+        let value: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(value["type"], "tool_result");
+        assert_eq!(value["call_id"], "call-9");
+        assert_eq!(value["exit_code"], 42);
+        assert_eq!(value["output"], output);
+        assert_eq!(value["inline"], false);
+        assert_eq!(value["path"], "/tmp/sess/output/9.log");
+        assert_eq!(value["bytes"], 52);
+        assert_eq!(value["lines"], 4);
+        assert_eq!(value["truncated"], true);
+    }
+
+    #[test]
+    fn transcript_survives_reopening_the_session() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let id = session.id();
+        let dir = session.dir().to_path_buf();
+        session.record(&user_message("before reopen")).unwrap();
+        drop(session);
+
+        let reopened = Session::open(&dir).unwrap();
+        assert_eq!(reopened.id(), id);
+        assert_eq!(reopened.transcript_path(), dir.join("transcript.jsonl"));
+        reopened
+            .record(&TranscriptEvent::notice("after reopen"))
+            .unwrap();
+
+        let lines = read_lines(&reopened.transcript_path());
+        assert_eq!(lines.len(), 2);
+        let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(first["content"], "before reopen");
+        assert_eq!(second["message"], "after reopen");
+    }
+}
