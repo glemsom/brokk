@@ -205,8 +205,13 @@ mod tests {
         let text = result.as_str().unwrap();
 
         assert!(text.starts_with("[brokk skill]\n"));
-        assert_eq!(text.matches('x').count(), crate::skills::MAX_BODY_BYTES);
+        let (body, warning) = text
+            .split_once("\n\n")
+            .and_then(|(_, rest)| rest.split_once("\n\ntruncated — full file at "))
+            .expect("header, body, and truncation line");
+        assert_eq!(body.len(), crate::skills::MAX_BODY_BYTES);
+        assert!(body.chars().all(|ch| ch == 'x'));
+        assert!(warning.contains("deploy/SKILL.md"));
         assert_eq!(text.matches("truncated — full file at").count(), 1);
-        assert!(text.contains("deploy/SKILL.md"));
     }
 }
