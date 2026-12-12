@@ -65,8 +65,8 @@ use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
-    build_transcript_rows_at, Hitbox, HitboxAction, InteractionRegistry, ToolCard,
-    TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL, PRIORITY_TRANSCRIPT,
+    build_transcript_rows_at, tool_call_failed, Hitbox, HitboxAction, InteractionRegistry,
+    RetryCall, ToolCard, TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL, PRIORITY_TRANSCRIPT,
 };
 use crate::tui::trust_panel::{Face, TrustInfo};
 
@@ -191,6 +191,9 @@ pub struct AgentTab {
     pub tool_cards: HashMap<usize, ToolCard>,
     /// Tool-card expansion keys expanded in this tab, keyed by stable call id.
     pub expanded_calls: HashSet<String>,
+    /// Failed calls available for retry, keyed by provider call id. Populated
+    /// on `ToolCallFinished`; the card only offers retry when this tab is idle.
+    pub retry_calls: HashMap<String, RetryCall>,
     /// Messages submitted while this tab's agent was busy, oldest first.
     ///
     /// Queues are per tab: switching tabs switches which chip is visible, and
@@ -228,6 +231,7 @@ impl AgentTab {
             tool_blocks: HashMap::new(),
             tool_cards: HashMap::new(),
             expanded_calls: HashSet::new(),
+            retry_calls: HashMap::new(),
             queue: VecDeque::new(),
             revision: 0,
         }
@@ -278,6 +282,8 @@ struct TranscriptCacheKey {
     streaming: usize,
     /// Whole elapsed seconds for running tool cards, so timers update in place.
     elapsed_secs: u64,
+    /// Busy tabs hide the retry affordance, so it invalidates cached artifacts.
+    busy: bool,
 }
 
 /// Cached rendered transcript artifact, invalidated by tab/width/revision and
@@ -1349,8 +1355,66 @@ impl App {
                 }
                 AppAction::None
             }
+            HitboxAction::Retry { call_id } => self.retry_failed_call(call_id),
             _ => AppAction::None,
         }
+    }
+
+    /// Handles a retry request for a failed tool call.
+    ///
+    /// The UI never executes the command. It records a notice, then either
+    /// starts a normal turn with a visible user message or, if the tab became
+    /// busy after the card was drawn, enqueues the message for the existing
+    /// `Done` dispatch path. Either way the retry prompt goes through the same
+    /// `start_turn_in` loop as a typed message, so Esc cancels it normally.
+    fn retry_failed_call(&mut self, call_id: &str) -> AppAction {
+        let index = self.active_tab;
+        let Some(retry) = self.tabs[index].retry_calls.get(call_id).cloned() else {
+            return AppAction::None;
+        };
+        let prompt = retry.prompt();
+        let notice = format!("↻ retry requested · {call_id} · {}", retry.summary());
+        {
+            let tab = &mut self.tabs[index];
+            if tab
+                .blocks
+                .first()
+                .is_some_and(|block| block.kind == BlockKind::Welcome)
+            {
+                tab.blocks.remove(0);
+            }
+            tab.blocks.push(TranscriptBlock {
+                kind: BlockKind::Notice,
+                body: notice.clone(),
+            });
+            tab.revision = tab.revision.wrapping_add(1);
+        }
+        if index == 0 {
+            let _ = self
+                .deps
+                .session
+                .record(&crate::session::TranscriptEvent::notice(notice));
+        }
+
+        if self.tabs[index].is_busy() {
+            self.enqueue_message(prompt);
+            self.set_status(
+                "retry queued · dispatches when the turn ends",
+                Duration::from_secs(3),
+            );
+            return AppAction::None;
+        }
+
+        {
+            let tab = &mut self.tabs[index];
+            tab.blocks.push(TranscriptBlock {
+                kind: BlockKind::User,
+                body: prompt.clone(),
+            });
+            tab.revision = tab.revision.wrapping_add(1);
+        }
+        self.scroll_to_end();
+        AppAction::Submit(prompt)
     }
 
     /// Rebuilds the frame-level registry from the transcript artifact and the
@@ -1559,16 +1623,22 @@ impl App {
             AgentEvent::ToolCallFinished { call_id, outcome } => {
                 let tab = &mut self.tabs[index];
                 if let Some(block_index) = tab.tool_blocks.remove(&call_id) {
-                    let command = tab
-                        .tool_cards
-                        .get_mut(&block_index)
-                        .map(|card| {
-                            card.finish(outcome.clone());
-                            card.command.clone()
-                        })
-                        .unwrap_or_default();
+                    let mut command = String::new();
+                    if let Some(card) = tab.tool_cards.get_mut(&block_index) {
+                        card.finish(outcome.clone());
+                        command = card.command.clone();
+                    }
                     if let Some(block) = tab.blocks.get_mut(block_index) {
                         block.body = tool_block_body(&command, &outcome);
+                    }
+                    // A failed call becomes retryable once this turn ends; the
+                    // record is keyed by call id so render never depends on row
+                    // position, scrolling, or streaming.
+                    if !command.is_empty() && tool_call_failed(&outcome) {
+                        tab.retry_calls
+                            .insert(call_id.clone(), RetryCall::new(call_id, command, outcome));
+                    } else {
+                        tab.retry_calls.remove(&call_id);
                     }
                 }
                 scroll = true;
@@ -1779,8 +1849,18 @@ async fn event_loop(
                         }
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
-                        if let AppAction::Copy(text) = app.handle_mouse(mouse) {
-                            write_clipboard(&text)?;
+                        match app.handle_mouse(mouse) {
+                            AppAction::Copy(text) => write_clipboard(&text)?,
+                            // Transcript controls (retry) submit through the
+                            // same normal-turn path as typed messages.
+                            AppAction::Submit(prompt) => {
+                                if let Err(error) = app.start_turn(prompt.clone(), ui_tx) {
+                                    app.restore_after_failed_submit(prompt);
+                                    app.push_block(BlockKind::Error, error.to_string());
+                                    app.set_status("could not start turn", Duration::from_secs(4));
+                                }
+                            }
+                            AppAction::Quit | AppAction::InvokeSkill { .. } | AppAction::None => {}
                         }
                     }
                     Some(Ok(Event::Paste(text))) => app.handle_paste(&text),
@@ -2065,6 +2145,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
             .as_ref()
             .map_or(0, String::len),
         elapsed_secs,
+        busy: app.tabs[tab_index].is_busy(),
     };
     let welcome = {
         let tab = &app.tabs[tab_index];
@@ -3500,6 +3581,269 @@ mod tests {
         assert!(rendered.contains("$ git status --short"), "{rendered}");
     }
 
+    fn apply_failed_tool_call(app: &mut App, call_id: &str, command: &str) {
+        app.apply_agent_event(
+            0,
+            AgentEvent::ToolCallStarted {
+                call_id: call_id.to_string(),
+                command: command.to_string(),
+                timeout_secs: 120,
+            },
+        );
+        app.apply_agent_event(
+            0,
+            AgentEvent::ToolCallFinished {
+                call_id: call_id.to_string(),
+                outcome: tool_outcome_with_lines(2, 101),
+            },
+        );
+    }
+
+    fn retry_hitbox(app: &App) -> Option<Hitbox> {
+        app.transcript_hitboxes
+            .iter()
+            .find(|hitbox| matches!(hitbox.action, HitboxAction::Retry { .. }))
+            .cloned()
+    }
+
+    async fn drain_turn(
+        app: &mut App,
+        rx: &mut mpsc::UnboundedReceiver<(usize, AgentEvent)>,
+    ) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        loop {
+            let (index, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("turn timed out")
+                .expect("ui channel closed");
+            let done = matches!(event, AgentEvent::Done);
+            events.push(event.clone());
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn retry_is_offered_only_after_the_failed_turn_ends() {
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+
+        // A running call has no retry; a finished failed call does while idle.
+        app.tabs[0].blocks.clear();
+        app.apply_agent_event(
+            0,
+            AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_string(),
+                command: "cargo test".to_string(),
+                timeout_secs: 120,
+            },
+        );
+        let _ = draw(&mut app, 120, 30);
+        assert!(retry_hitbox(&app).is_none(), "running call offered retry");
+
+        app.apply_agent_event(
+            0,
+            AgentEvent::ToolCallFinished {
+                call_id: "call-1".to_string(),
+                outcome: tool_outcome_with_lines(2, 101),
+            },
+        );
+        let _ = draw(&mut app, 120, 30);
+        assert!(
+            retry_hitbox(&app).is_some(),
+            "idle failed call has no retry"
+        );
+
+        // Start the next turn: the failed card is now historical, and retry
+        // must disappear while the tab is busy.
+        app.start_turn_in(0, "keep going".to_string(), &tx).unwrap();
+        let _ = draw(&mut app, 120, 30);
+        assert!(app.tabs[0].is_busy());
+        assert!(
+            retry_hitbox(&app).is_none(),
+            "retry offered while the turn is running"
+        );
+
+        provider.release.notify_one();
+        let _ = drain_turn(&mut app, &mut rx).await;
+        let _ = draw(&mut app, 120, 30);
+        assert!(!app.tabs[0].is_busy());
+        assert!(
+            retry_hitbox(&app).is_some(),
+            "retry missing after turn ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_click_starts_the_normal_loop_with_command_and_failure_summary() {
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        apply_failed_tool_call(&mut app, "call-7", "cargo test --quiet");
+        let _ = draw(&mut app, 120, 30);
+
+        let hit = retry_hitbox(&app).expect("retry hitbox");
+        assert_eq!(
+            app.interaction
+                .hit(hit.rect.x, hit.rect.y)
+                .map(|hit| &hit.action),
+            Some(&HitboxAction::Retry {
+                call_id: "call-7".into(),
+            })
+        );
+        let action = click(&mut app, &hit);
+        let AppAction::Submit(prompt) = action else {
+            panic!("retry did not submit a turn: {action:?}");
+        };
+        assert!(prompt.contains("cargo test --quiet"), "{prompt}");
+        assert!(prompt.contains("Failure: exit 101"), "{prompt}");
+        assert!(prompt.contains("output line 0"), "{prompt}");
+        assert_eq!(
+            app.tabs[0].blocks.last().map(|block| block.kind),
+            Some(BlockKind::User)
+        );
+        assert_eq!(
+            app.tabs[0].blocks.last().map(|block| &block.body),
+            Some(&prompt)
+        );
+
+        // The retry prompt is a normal turn: the provider sees it and no bash
+        // runs until the model asks for one.
+        provider.release.notify_one();
+        app.start_turn(prompt.clone(), &tx).unwrap();
+        let events = drain_turn(&mut app, &mut rx).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ToolCallStarted { .. })),
+            "UI executed bash directly: {events:?}"
+        );
+        let messages = provider.user_messages();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("cargo test --quiet"), "{messages:?}");
+        assert!(messages[0].contains("Failure: exit 101"), "{messages:?}");
+
+        let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
+        assert!(transcript.contains("retry requested"), "{transcript}");
+        assert!(transcript.contains("cargo test --quiet"), "{transcript}");
+    }
+
+    #[tokio::test]
+    async fn retry_while_busy_queues_one_message_and_never_starts_a_duplicate_turn() {
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+
+        app.start_turn_in(0, "first".to_string(), &tx).unwrap();
+        for _ in 0..100 {
+            if provider.count() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        apply_failed_tool_call(&mut app, "call-9", "false");
+        let _ = draw(&mut app, 120, 30);
+        assert!(retry_hitbox(&app).is_none(), "busy tab rendered retry");
+
+        // A stale hitbox (drawn before the turn started) must queue rather than
+        // launch a second concurrent turn.
+        let stale = Hitbox {
+            rect: Rect::new(0, 0, 10, 1),
+            action: HitboxAction::Retry {
+                call_id: "call-9".into(),
+            },
+            priority: PRIORITY_TRANSCRIPT,
+            z: 1,
+        };
+        assert_eq!(app.activate_hitbox(&stale), AppAction::None);
+        assert_eq!(app.tabs[0].queue.len(), 1);
+        assert_eq!(provider.count(), 1, "duplicate concurrent turn");
+
+        provider.release.notify_one();
+        let _ = drain_turn(&mut app, &mut rx).await;
+        assert!(app.tabs[0].queue.is_empty());
+        let dispatches = app.drain_pending_dispatches();
+        assert_eq!(dispatches.len(), 1);
+        assert!(dispatches[0].1.contains("false"), "{dispatches:?}");
+        for (index, prompt) in dispatches {
+            app.start_turn_in(index, prompt, &tx).unwrap();
+        }
+        let _ = drain_turn(&mut app, &mut rx).await;
+        assert_eq!(provider.count(), 2);
+        let messages = provider.user_messages();
+        assert_eq!(messages[0], "first");
+        assert!(messages[1].contains("Command:\nfalse"), "{messages:?}");
+        assert!(messages[1].contains("Failure: exit 101"), "{messages:?}");
+    }
+
+    #[tokio::test]
+    async fn esc_cancels_a_retried_turn_like_any_other_turn() {
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        apply_failed_tool_call(&mut app, "call-5", "sleep 1");
+        let _ = draw(&mut app, 120, 30);
+        let hit = retry_hitbox(&app).expect("retry hitbox");
+        let AppAction::Submit(prompt) = click(&mut app, &hit) else {
+            panic!("retry did not submit");
+        };
+
+        app.start_turn(prompt, &tx).unwrap();
+        for _ in 0..100 {
+            if provider.count() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(app.tabs[0].is_busy());
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert!(
+            app.tabs[0]
+                .cancel
+                .as_ref()
+                .is_some_and(|cancel| cancel.is_cancelled()),
+            "Esc did not cancel the retried turn"
+        );
+
+        // Let the provider stream finish now that cancellation is visible.
+        provider.release.notify_one();
+        let events = drain_turn(&mut app, &mut rx).await;
+        assert!(
+            events.iter().any(
+                |event| matches!(event, AgentEvent::Notice(message) if message == "interrupted")
+            ),
+            "{events:?}"
+        );
+    }
+
     #[test]
     fn agent_events_update_blocks_and_live_trust_metrics() {
         let mut app = sample_app();
@@ -4106,6 +4450,17 @@ mod tests {
         let mut failure = tool_card_app(failure_card);
         insta::assert_snapshot!("tool_card_failure_120x30", draw(&mut failure, 120, 30));
 
+        let mut retry_card = ToolCard::new("call-retry", "cargo test", 120)
+            .with_fixed_elapsed(Duration::from_millis(2500));
+        retry_card.finish(tool_outcome_with_lines(2, 101));
+        let retry_call =
+            RetryCall::new("call-retry", "cargo test", tool_outcome_with_lines(2, 101));
+        let mut retry = tool_card_app(retry_card);
+        retry.tabs[0]
+            .retry_calls
+            .insert("call-retry".to_string(), retry_call);
+        insta::assert_snapshot!("tool_card_retry_120x30", draw(&mut retry, 120, 30));
+
         let mut collapsed_card = ToolCard::new("call-collapsed", "seq 30", 120)
             .with_fixed_elapsed(Duration::from_millis(1200));
         collapsed_card.finish(tool_outcome_with_lines(30, 0));
@@ -4248,6 +4603,7 @@ mod tests {
             blocks: 1,
             streaming: 4,
             elapsed_secs: 0,
+            busy: false,
         };
         let _ = cache.artifact(key, start, || {
             TranscriptArtifact::from_rows(vec![plain_row("a", theme::text())])

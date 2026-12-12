@@ -635,6 +635,28 @@ render and the transcript cache keys on whole elapsed seconds, so they update in
 place without reparsing on every frame. Tests can pin `ToolCard::fixed_elapsed`
 for deterministic snapshots.
 
+### Retry on failed tool calls
+
+A failed `bash` card offers a `↻ retry failed call` control once its turn has
+ended. Failure state is captured on `ToolCallFinished` into a `RetryCall`
+record keyed by the stable provider call id (`AgentTab::retry_calls`), holding
+the exact command and `BashOutcome`; the card itself only exposes
+`HitboxAction::Retry { call_id }` when the tab is idle, so a running turn never
+shows a retry control.
+
+Activating the hitbox goes through the interaction registry and
+`App::handle_mouse`. The UI never executes the command: it records a
+`Notice` in the tab (and in the main session transcript), then starts a normal
+agent turn with a visible user message containing the original command and a
+compact failure summary (exit code, signal, timeout, or interrupt, plus the
+first few output lines). It uses the same `start_turn_in`/`AppAction::Submit`
+path as typed input, so the agent records the `UserMessage`. If the tab became
+busy after the card was drawn, the retry message is pushed onto the existing
+per-tab queue and dispatched on the next `Done`, never as a duplicate
+concurrent turn. Esc cancels a retried turn exactly like any other turn, and
+the retry prompt's attachments are empty (the queue path stays compatible with
+attachment-bearing messages when they exist).
+
 ### ctl and subagents
 
 - Socket `$SESSION_TMP/brokk.sock`, 0600, newline-delimited JSON, envelope
