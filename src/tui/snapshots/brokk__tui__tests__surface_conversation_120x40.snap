@@ -3,7 +3,6 @@ source: src/tui/mod.rs
 expression: text
 ---
   ▸ main (main orchestrator)                                                                                            
-  ⌂ workspace                                                                                                           
 ╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
 │▸ you                                                                                  │ │                            │
 ││ Summarise the repo and show a table                                                  │ │                            │
@@ -31,9 +30,10 @@ expression: text
 │                                                                                       │ │                            │
 │⌘ bash                                                                                 │ │╭ SESSION & VCS PROVENANCE ╮│
 ││ $ rg --files                                                                         │ ││Git Branch  ⑂ main        ││
-││ ✓ exit 0 · 812 bytes · 24 lines                                                      │ ││Session GUID        [copy]││
-││ src/main.rs                                                                          │ ││018f0a2c-1234-7abc-9def-0…││
-││ src/tui/mod.rs                                                                       │ ││Temp Path           [copy]││
+││ ✓ exit 0 · 812 bytes · 24 lines                                                      │ ││Workspace   ⌂ workspace   ││
+││ src/main.rs                                                                          │ ││Session GUID        [copy]││
+││ src/tui/mod.rs                                                                       │ ││018f0a2c-1234-7abc-9def-0…││
+│                                                                                       │ ││Temp Path           [copy]││
 │                                                                                       │ ││/run/brokk/018f0a2c       ││
 │                                                                                       │ │╰──────────────────────────╯│
 ╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────────────────────────╯ ╰────────────────────────────╯

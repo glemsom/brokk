@@ -120,6 +120,15 @@ impl TrustInfo {
         }
     }
 
+    /// The workspace's display name: its final path component, or the full
+    /// path when there is none (for example the filesystem root).
+    fn workspace_name(&self) -> String {
+        self.workspace
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.workspace.display().to_string())
+    }
+
     /// Records a skill invocation; repeated invocations update the source
     /// marker rather than duplicating the row.
     pub fn note_skill(&mut self, name: impl Into<String>, source: &str) {
@@ -545,7 +554,7 @@ pub fn render(
     // when it fits with a separating gap, otherwise a single-line-per-value
     // card so both values and copy targets stay visible. Dropping the whole
     // card is the last resort.
-    const COMPACT_PROVENANCE_HEIGHT: u16 = 7;
+    const COMPACT_PROVENANCE_HEIGHT: u16 = 8;
     let full_provenance = provenance_height(info, remaining.width);
     let (provenance_height, compact_provenance) = if remaining.height > full_provenance {
         (full_provenance, false)
@@ -997,10 +1006,16 @@ fn copy_row(
     (line, template)
 }
 
+/// Workspace row prefix in the provenance card. Kept as named pieces so the
+/// label/icon and the width reserved for the name cannot drift apart.
+const WORKSPACE_LABEL: &str = "Workspace   ";
+const WORKSPACE_ICON: &str = "⌂ ";
+
 fn provenance_height(info: &TrustInfo, width: u16) -> u16 {
     let inner_width = width.saturating_sub(2).max(1);
     let temp = info.session_dir.display().to_string();
     let content = 1
+        + 1
         + 1
         + wrap_text(&info.session_id, inner_width).len()
         + 1
@@ -1037,6 +1052,20 @@ fn render_provenance(
         Span::styled("Git Branch  ", theme::muted()),
         Span::styled("⑂ ", theme::accent()),
         Span::styled(info.git_branch.clone(), theme::accent()),
+    ]));
+    templates.push(None);
+
+    lines.push(Line::from(vec![
+        Span::styled(WORKSPACE_LABEL, theme::muted()),
+        Span::styled(WORKSPACE_ICON, theme::accent()),
+        Span::styled(
+            ellipsize(
+                &info.workspace_name(),
+                width
+                    .saturating_sub(WORKSPACE_LABEL.width() as u16 + WORKSPACE_ICON.width() as u16),
+            ),
+            theme::text(),
+        ),
     ]));
     templates.push(None);
 
@@ -1353,6 +1382,38 @@ mod tests {
 
         picker.set_protocol_type(ProtocolType::Kitty);
         assert!(Face::load(&picker).is_some());
+    }
+
+    #[test]
+    fn provenance_shows_the_workspace_name_next_to_the_branch() {
+        let info = populated();
+        assert_eq!(info.workspace_name(), "project");
+        let text = draw(&info, 120, 40);
+        let lines: Vec<&str> = text.lines().collect();
+        let branch = lines
+            .iter()
+            .position(|line| line.contains("Git Branch"))
+            .unwrap_or_else(|| panic!("git branch row: {text}"));
+        assert!(
+            lines[branch].contains("feat/trust-p"),
+            "branch row: {}",
+            lines[branch]
+        );
+        let workspace = lines
+            .get(branch + 1)
+            .unwrap_or_else(|| panic!("workspace row: {text}"));
+        assert!(
+            workspace.contains("Workspace"),
+            "workspace row: {workspace}"
+        );
+        assert!(workspace.contains("project"), "workspace name: {workspace}");
+    }
+
+    #[test]
+    fn workspace_name_falls_back_to_the_full_path_without_a_final_component() {
+        let mut info = info("bubblewrap");
+        info.workspace = PathBuf::from("/");
+        assert_eq!(info.workspace_name(), "/");
     }
 
     #[test]

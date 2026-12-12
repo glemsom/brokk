@@ -3,7 +3,6 @@ source: src/tui/trust_panel.rs
 expression: "draw(&info(\"bubblewrap\"), 80, 24)"
 ---
                                                                                 
-                                                                                
                                                   ╭────────────────────────────╮
                                                   │                            │
                                                   │                            │
@@ -20,4 +19,5 @@ expression: "draw(&info(\"bubblewrap\"), 80, 24)"
                                                   ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
                                                   ││Ctx — · tok —/—           ││
                                                   │╰──────────────────────────╯│
+                                                  │                            │
                                                   ╰────────────────────────────╯

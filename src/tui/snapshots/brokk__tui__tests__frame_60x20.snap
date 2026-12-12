@@ -3,7 +3,6 @@ source: src/tui/mod.rs
 expression: text
 ---
   ▸ main (main orchestrator)                                
-  ⌂ workspace                                               
 ╭──────────────────────────────────────────────────────────╮
 │                                                          │
 │                     ◈  B R O K K  ◈                      │
@@ -15,6 +14,7 @@ expression: text
 │                                                          │
 │        workspace  /tmp/brokk-tui-tests/workspace         │
 │              sandbox  bubblewrap · isolated              │
+│                                                          │
 │                                                          │
 ╰──────────────────────────────────────────────────────────╯
 ╭──────────────────────────────────────────────────────────╮

@@ -351,12 +351,13 @@ configuration, so those extra fields are deliberate and supported.
 
 The TUI owns:
 
-- top rail: main agent tab first, subagent tabs after; click switches; each
-  tab shows name + short role/description. No model or renderer chip; the
-  workspace row shows only the workspace name.
+- top rail: a single row of tabs: main agent tab first, subagent tabs after;
+  click switches; each tab shows name + short role/description. No model,
+  renderer, or workspace chip.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
 - right rail: trust panel (face image, posture, cache %, tokens, context,
-  turns/cap, session GUID/temp, git branch, skills invoked with U/W).
+  turns/cap, workspace name + session GUID/temp, git branch, skills invoked
+  with U/W).
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
   busy queue chip; Enter sends.
 - settings overlay, Esc interrupt, Ctrl+C quit, drag-select copy via OSC 52.

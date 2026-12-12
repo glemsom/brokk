@@ -3,7 +3,6 @@ source: src/tui/mod.rs
 expression: text
 ---
   ▸ main (main orchestrator)                                                                                                                                                        
-  ⌂ workspace                                                                                                                                                                       
 ╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮ ╭───────────────────────────────────────────╮
 │                                                                                                                                    │ │                                           │
 │                                              ██████  ██████   ██████  ██   ██ ██   ██                                              │ │                                           │
@@ -40,6 +39,7 @@ expression: text
 │                                                                                                                                    │ │                                           │
 │                                                                                                                                    │ │╭ SESSION & VCS PROVENANCE ───────────────╮│
 │                                                                                                                                    │ ││Git Branch  ⑂ main                       ││
+│                                                                                                                                    │ ││Workspace   ⌂ workspace                  ││
 │                                                                                                                                    │ ││Session GUID                       [copy]││
 │                                                                                                                                    │ ││018f0a2c-1234-7abc-9def-0123456789ab     ││
 │                                                                                                                                    │ ││Temp Path                          [copy]││
