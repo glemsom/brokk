@@ -779,19 +779,9 @@ impl App {
         }
     }
 
-    /// Records a skill invocation in the transcript and trust panel.
-    pub fn note_skill_invoked(&mut self, skill: &Skill) {
-        let marker = skill.source.marker();
-        if let Some(entry) = self
-            .trust
-            .skills
-            .iter_mut()
-            .find(|(name, _)| name == &skill.name)
-        {
-            entry.1 = marker;
-        } else {
-            self.trust.skills.push((skill.name.clone(), marker));
-        }
+    /// Records a skill invocation in the transcript and trust rail.
+    fn record_skill_invocation(&mut self, skill: &Skill) {
+        self.note_skill_invoked(&skill.name, skill.source.as_str());
         let _ = self
             .deps
             .session
@@ -812,7 +802,7 @@ impl App {
         ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
     ) -> anyhow::Result<()> {
         let index = self.active_tab;
-        self.note_skill_invoked(&skill);
+        self.record_skill_invocation(&skill);
 
         self.tabs[index].blocks.push(TranscriptBlock {
             kind: BlockKind::Skill,
