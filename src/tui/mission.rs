@@ -107,11 +107,11 @@ pub struct MissionCard {
     pub status_style: Style,
     /// Runtime turns as `used / cap`.
     pub turns: String,
-    /// Cumulative input tokens (session-global, as shown by the trust rail).
+    /// This tab's cumulative input tokens.
     pub tokens_in: String,
-    /// Cumulative output tokens (session-global, as shown by the trust rail).
+    /// This tab's cumulative output tokens.
     pub tokens_out: String,
-    /// Measured elapsed time, or `—` before usage arrives.
+    /// This tab's measured elapsed time, or `—` before usage arrives.
     pub elapsed: String,
     /// First line of the tab's most recent transcript block.
     pub activity: String,
@@ -134,32 +134,32 @@ pub fn cards(tabs: &[AgentTab], trust: &TrustInfo) -> Vec<MissionCard> {
                 status: tab.status.label().to_string(),
                 status_style: tab.status.style(),
                 turns: format!("{turns} / {}", trust.turn_cap),
-                tokens_in: trust.tokens_in_line(),
-                tokens_out: trust.tokens_out_line(),
-                elapsed: trust
-                    .elapsed
-                    .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
-                    .unwrap_or_else(|| "—".to_string()),
+                tokens_in: tab.tokens_in_line(),
+                tokens_out: tab.tokens_out_line(),
+                elapsed: tab.elapsed_line(),
                 activity: last_activity(tab),
             }
         })
         .collect()
 }
 
-/// The first line of the tab's most recent non-empty block, or streaming text.
+/// The tab's tracked activity line, falling back to the newest transcript block.
 fn last_activity(tab: &AgentTab) -> String {
-    let body = tab
+    let derived = tab
         .blocks
         .iter()
         .rev()
         .find(|block| !block.body.trim().is_empty())
         .map(|block| block.body.as_str())
-        .or(tab.streaming.as_deref());
-    body.and_then(|body| body.lines().find(|line| !line.trim().is_empty()))
+        .or(tab.streaming.as_deref())
+        .and_then(|body| body.lines().find(|line| !line.trim().is_empty()))
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .unwrap_or("no activity yet")
-        .to_string()
+        .map(str::to_string);
+    tab.last_activity
+        .clone()
+        .or(derived)
+        .unwrap_or_else(|| "no activity yet".to_string())
 }
 
 /// The centered mission-control card rectangle.
@@ -292,11 +292,15 @@ fn card_lines(card: &MissionCard, selected: bool, width: usize) -> Vec<Line<'sta
     vec![first, second, third]
 }
 
+/// Stable identifier for one toast, used by hitboxes without casts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ToastId(pub u64);
+
 /// One transient agent toast.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
     /// Stable id (also used by [`HitboxAction::FocusToast`]).
-    pub id: u64,
+    pub id: ToastId,
     /// Short headline (`subagent <name> done`).
     pub title: String,
     /// One-line detail (last answer/error line).
@@ -354,7 +358,7 @@ impl ToastStack {
     }
 
     /// One toast by id.
-    pub fn get(&self, id: u64) -> Option<&Toast> {
+    pub fn get(&self, id: ToastId) -> Option<&Toast> {
         self.toasts.iter().find(|toast| toast.id == id)
     }
 
@@ -364,7 +368,7 @@ impl ToastStack {
         title: impl Into<String>,
         body: impl Into<String>,
         target_tab: usize,
-    ) -> u64 {
+    ) -> ToastId {
         self.push_at(title, body, target_tab, Instant::now())
     }
 
@@ -375,12 +379,12 @@ impl ToastStack {
         body: impl Into<String>,
         target_tab: usize,
         now: Instant,
-    ) -> u64 {
+    ) -> ToastId {
         if self.toasts.len() >= MAX_TOASTS {
             self.toasts.remove(0);
         }
         self.next_id = self.next_id.wrapping_add(1);
-        let id = self.next_id;
+        let id = ToastId(self.next_id);
         self.toasts.push(Toast {
             id,
             title: title.into(),
@@ -394,14 +398,14 @@ impl ToastStack {
     }
 
     /// Removes and returns one toast.
-    pub fn dismiss(&mut self, id: u64) -> Option<Toast> {
+    pub fn dismiss(&mut self, id: ToastId) -> Option<Toast> {
         let index = self.toasts.iter().position(|toast| toast.id == id)?;
         Some(self.toasts.remove(index))
     }
 
     /// Marks exactly `id` (or none) as hovered. Hovering pauses the timer;
     /// leaving resumes it by shifting `created` forward by the hovered span.
-    pub fn set_hover(&mut self, id: Option<u64>, now: Instant) {
+    pub fn set_hover(&mut self, id: Option<ToastId>, now: Instant) {
         for toast in &mut self.toasts {
             let hovered = id == Some(toast.id);
             if hovered && !toast.hovered {
@@ -438,7 +442,11 @@ impl Default for ToastStack {
 ///
 /// `area` is the main window rectangle, which always ends above the composer,
 /// so a toast can never cover it.
-pub fn render_toasts(frame: &mut Frame<'_>, area: Rect, stack: &ToastStack) -> Vec<(Rect, u64)> {
+pub fn render_toasts(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    stack: &ToastStack,
+) -> Vec<(Rect, ToastId)> {
     if stack.is_empty() || area.width < 20 || area.height < 4 {
         return Vec::new();
     }
@@ -604,7 +612,7 @@ impl App {
 /// Screen-space hitboxes for the mission cards and toasts of the last frame.
 pub(crate) fn overlay_hitboxes(
     mission_card_rects: &[Rect],
-    toast_hitboxes: &[(Rect, u64)],
+    toast_hitboxes: &[(Rect, ToastId)],
 ) -> Vec<Hitbox> {
     let mut hitboxes: Vec<Hitbox> = mission_card_rects
         .iter()
@@ -618,7 +626,7 @@ pub(crate) fn overlay_hitboxes(
         .collect();
     hitboxes.extend(toast_hitboxes.iter().map(|(rect, id)| Hitbox {
         rect: *rect,
-        action: HitboxAction::FocusToast(*id as usize),
+        action: HitboxAction::FocusToast(*id),
         priority: PRIORITY_OVERLAY,
         z: 4,
     }));
@@ -675,7 +683,7 @@ mod tests {
     }
 
     fn app() -> App {
-        let mut app = App::new(fixed_deps(), None);
+        let mut app = App::new(fixed_deps());
         // Deterministic identity for snapshots.
         app.trust.session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
         app.trust.session_dir = PathBuf::from("/run/brokk/018f0a2c");
@@ -735,12 +743,26 @@ mod tests {
     #[test]
     fn every_tab_appears_as_a_card_and_values_agree_with_the_rail() {
         let mut app = with_tabs(3);
+        // The main tab's own metrics also make up the current global aggregate
+        // while no other tab has reported usage yet.
+        app.tabs[0].tokens_in = 12_345;
+        app.tabs[0].tokens_out = 678;
+        app.tabs[0].usage_reported = true;
+        app.tabs[0].elapsed = Some(Duration::from_millis(1500));
         app.trust.tokens_in = 12_345;
         app.trust.tokens_out = 678;
         app.trust.turns_used = 4;
         app.trust.turn_cap = 100;
         app.trust.usage_reported = true;
         app.trust.elapsed = Some(Duration::from_millis(1500));
+        app.tabs[1].tokens_in = 2_000;
+        app.tabs[1].tokens_out = 90;
+        app.tabs[1].usage_reported = true;
+        app.tabs[1].elapsed = Some(Duration::from_millis(2500));
+        app.tabs[2].tokens_in = 4_000;
+        app.tabs[2].tokens_out = 180;
+        app.tabs[2].usage_reported = true;
+        app.tabs[2].elapsed = Some(Duration::from_millis(3500));
 
         let cards = app.mission_cards();
         assert_eq!(cards.len(), app.tabs.len());
@@ -749,10 +771,14 @@ mod tests {
             assert_eq!(card.name, app.tabs[index].name);
             assert_eq!(card.role, app.tabs[index].role);
             assert_eq!(card.status, app.tabs[index].status.label());
-            assert_eq!(card.tokens_in, app.trust.tokens_in_line());
-            assert_eq!(card.tokens_out, app.trust.tokens_out_line());
-            assert_eq!(card.elapsed, "1.5s");
+            assert_eq!(card.tokens_in, app.tabs[index].tokens_in_line());
+            assert_eq!(card.tokens_out, app.tabs[index].tokens_out_line());
+            assert_eq!(card.elapsed, app.tabs[index].elapsed_line());
         }
+        assert_eq!(cards[0].tokens_in, app.trust.tokens_in_line());
+        assert_eq!(cards[0].tokens_out, app.trust.tokens_out_line());
+        assert_ne!(cards[1].tokens_in, cards[0].tokens_in);
+        assert_ne!(cards[2].elapsed, cards[0].elapsed);
         assert_eq!(cards[0].turns, "4 / 100");
         assert_eq!(cards[1].turns, "0 / 100");
         assert_eq!(cards[0].activity, "Brokk is ready.");
@@ -880,13 +906,13 @@ mod tests {
         let now = Instant::now();
         stack.push_at("done", "body", 0, now);
 
-        stack.set_hover(Some(1), now + Duration::from_millis(500));
+        stack.set_hover(Some(ToastId(1)), now + Duration::from_millis(500));
         assert_eq!(stack.tick(now + Duration::from_secs(30)), 0);
         assert_eq!(stack.len(), 1);
-        assert!(stack.get(1).unwrap().hovered);
+        assert!(stack.get(ToastId(1)).unwrap().hovered);
 
         stack.set_hover(None, now + Duration::from_secs(30));
-        assert!(!stack.get(1).unwrap().hovered);
+        assert!(!stack.get(ToastId(1)).unwrap().hovered);
         // Remaining 1.5s from the moment the pointer left.
         assert_eq!(stack.tick(now + Duration::from_secs(31)), 0);
         assert_eq!(stack.tick(now + Duration::from_secs(32)), 1);
@@ -977,6 +1003,18 @@ mod tests {
     #[test]
     fn mission_overlay_snapshot() {
         let mut app = with_tabs(3);
+        app.tabs[0].tokens_in = 22_000;
+        app.tabs[0].tokens_out = 1_400;
+        app.tabs[0].usage_reported = true;
+        app.tabs[0].elapsed = Some(Duration::from_millis(3400));
+        app.tabs[1].tokens_in = 2_000;
+        app.tabs[1].tokens_out = 90;
+        app.tabs[1].usage_reported = true;
+        app.tabs[1].elapsed = Some(Duration::from_millis(2500));
+        app.tabs[2].tokens_in = 4_000;
+        app.tabs[2].tokens_out = 180;
+        app.tabs[2].usage_reported = true;
+        app.tabs[2].elapsed = Some(Duration::from_millis(3500));
         app.trust.tokens_in = 22_000;
         app.trust.tokens_out = 1_400;
         app.trust.turns_used = 2;
@@ -1006,10 +1044,13 @@ mod tests {
 
     #[test]
     fn overlay_hitboxes_are_overlay_priority() {
-        let hitboxes = overlay_hitboxes(&[Rect::new(1, 1, 10, 3)], &[(Rect::new(20, 1, 10, 3), 7)]);
+        let hitboxes = overlay_hitboxes(
+            &[Rect::new(1, 1, 10, 3)],
+            &[(Rect::new(20, 1, 10, 3), ToastId(7))],
+        );
         assert_eq!(hitboxes.len(), 2);
         assert!(hitboxes.iter().all(|hit| hit.priority == PRIORITY_OVERLAY));
         assert_eq!(hitboxes[0].action, HitboxAction::MissionCard(0));
-        assert_eq!(hitboxes[1].action, HitboxAction::FocusToast(7));
+        assert_eq!(hitboxes[1].action, HitboxAction::FocusToast(ToastId(7)));
     }
 }

@@ -23,12 +23,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
-use base64::Engine as _;
 use ratatui::layout::Rect;
 
-use super::effects::{Capabilities, CellSize, Effect};
+use super::effects::{
+    Capabilities, CellSize, Effect, GraphicsEffect, GraphicsPlacement, ImageSourceRect,
+};
 use super::theme;
 use super::LayoutAreas;
+use crate::assets;
 
 /// Fallback cell size in pixels when the terminal did not answer the probe.
 pub const DEFAULT_CELL_SIZE: CellSize = CellSize {
@@ -38,9 +40,6 @@ pub const DEFAULT_CELL_SIZE: CellSize = CellSize {
 
 /// Default memory budget for cached PNG assets.
 pub const DEFAULT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
-
-/// Maximum base64 payload per kitty graphics escape code.
-const CHUNK_BYTES: usize = 4096;
 
 /// Stable identity for one graphic surface.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -73,6 +72,8 @@ pub const CHROME_GLOW_MAIN_KEY: &str = "chrome:glow:main";
 pub const CHROME_GLOW_TRUST_KEY: &str = "chrome:glow:trust";
 /// Focus glow around the composer.
 pub const CHROME_GLOW_COMPOSER_KEY: &str = "chrome:glow:composer";
+/// The trust-rail face image, placed on the shared graphics layer.
+pub const CHROME_FACE_KEY: &str = "chrome:face";
 
 /// A kitty image id (always non-zero).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,6 +143,26 @@ impl PlacementMode {
             Self::Placeholder { y, .. } => *y as usize..(*y as usize).saturating_add(1),
         }
     }
+
+    /// Converts to the structured intent the effects seam renders.
+    pub fn to_graphics(self) -> GraphicsPlacement {
+        match self {
+            Self::Absolute { x, y, w, h } => GraphicsPlacement::Absolute { x, y, w, h },
+            Self::Sliced { x, y, w, h, source } => GraphicsPlacement::Sliced {
+                x,
+                y,
+                w,
+                h,
+                source: ImageSourceRect {
+                    x: source.x,
+                    y: source.y,
+                    w: source.w,
+                    h: source.h,
+                },
+            },
+            Self::Placeholder { x, y } => GraphicsPlacement::Placeholder { x, y },
+        }
+    }
 }
 
 /// One live placement.
@@ -157,16 +178,6 @@ pub struct Placement {
     pub mode: PlacementMode,
     /// Content hash used to detect changed assets.
     pub bytes_hash: u64,
-}
-
-/// One queued graphics command, converted into an [`Effect::Graphics`] on
-/// drain. Tests inspect the resulting sequences.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum GraphicCommand {
-    Transmit(ImageId, Vec<u8>),
-    Place(ImageId, i32, PlacementMode),
-    Delete(ImageId),
-    DeletePlacement(ImageId),
 }
 
 #[derive(Debug, Clone)]
@@ -188,7 +199,7 @@ pub struct GraphicsLayer {
     budget_bytes: usize,
     cached_bytes: usize,
     clock: u64,
-    commands: Vec<GraphicCommand>,
+    commands: Vec<Effect>,
 }
 
 impl Default for GraphicsLayer {
@@ -237,7 +248,10 @@ impl GraphicsLayer {
                 let id = self.allocate_id();
                 self.transmitted.insert(id);
                 self.commands
-                    .push(GraphicCommand::Transmit(id, bytes.to_vec()));
+                    .push(Effect::Graphics(GraphicsEffect::Transmit {
+                        id: id.0,
+                        png: bytes.to_vec(),
+                    }));
                 self.cache.insert(
                     key.clone(),
                     CachedAsset {
@@ -265,7 +279,11 @@ impl GraphicsLayer {
         };
         self.placements.insert(key.clone(), placement);
         if needs_place {
-            self.commands.push(GraphicCommand::Place(id, z, mode));
+            self.commands.push(Effect::Graphics(GraphicsEffect::Place {
+                id: id.0,
+                z,
+                mode: mode.to_graphics(),
+            }));
         }
 
         self.touch(&key);
@@ -388,27 +406,7 @@ impl GraphicsLayer {
 
     /// Drains queued commands into graphics effects.
     pub fn take_effects(&mut self) -> Vec<Effect> {
-        let commands = std::mem::take(&mut self.commands);
-        let mut effects = Vec::new();
-        for command in commands {
-            match command {
-                GraphicCommand::Transmit(id, bytes) => {
-                    for sequence in transmit_sequences(id, &bytes) {
-                        effects.push(Effect::Graphics(sequence));
-                    }
-                }
-                GraphicCommand::Place(id, z, mode) => {
-                    effects.push(Effect::Graphics(placement_sequence(id, z, mode)));
-                }
-                GraphicCommand::Delete(id) => {
-                    effects.push(Effect::Graphics(delete_sequence(id)));
-                }
-                GraphicCommand::DeletePlacement(id) => {
-                    effects.push(Effect::Graphics(delete_placement_sequence(id)));
-                }
-            }
-        }
-        effects
+        std::mem::take(&mut self.commands)
     }
 
     fn remove_placement_only(&mut self, key: &GraphicKey) {
@@ -416,7 +414,9 @@ impl GraphicsLayer {
             // Remove only the on-screen placement so the transmitted image
             // stays cached for a later re-placement (scroll culling).
             self.commands
-                .push(GraphicCommand::DeletePlacement(placement.id));
+                .push(Effect::Graphics(GraphicsEffect::DeletePlacement {
+                    id: placement.id.0,
+                }));
         }
     }
 
@@ -424,7 +424,8 @@ impl GraphicsLayer {
         // The id may still have a placement even when the cache entry was
         // already evicted; deleting is harmless and keeps cleanup honest.
         self.transmitted.remove(&id);
-        self.commands.push(GraphicCommand::Delete(id));
+        self.commands
+            .push(Effect::Graphics(GraphicsEffect::Delete { id: id.0 }));
     }
 
     fn allocate_id(&mut self) -> ImageId {
@@ -467,82 +468,6 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
-}
-
-/// Builds the chunked kitty transmission for a PNG asset.
-///
-/// The first chunk carries `a=t,f=100`; every chunk suppresses replies with
-/// `q=2`. Chunks are at most [`CHUNK_BYTES`] base64 characters.
-pub fn transmit_sequences(id: ImageId, png: &[u8]) -> Vec<String> {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(png);
-    let chunks: Vec<&str> = if encoded.is_empty() {
-        vec![""]
-    } else {
-        encoded
-            .as_bytes()
-            .chunks(CHUNK_BYTES)
-            .map(|chunk| std::str::from_utf8(chunk).expect("base64 is ASCII"))
-            .collect()
-    };
-    let last = chunks.len().saturating_sub(1);
-    chunks
-        .into_iter()
-        .enumerate()
-        .map(|(index, chunk)| {
-            let more = if index == last { 0 } else { 1 };
-            if index == 0 {
-                format!("\x1b_Ga=t,f=100,i={},q=2,m={more};{chunk}\x1b\\", id.0)
-            } else {
-                format!("\x1b_Gm={more};{chunk}\x1b\\")
-            }
-        })
-        .collect()
-}
-
-/// Builds a kitty placement sequence.
-///
-/// Absolute placements save the cursor, move to the cell, place the image at
-/// `z` (negative = behind text) with `C=1` so the terminal does not move the
-/// cursor, and restore the cursor. Placeholder placements are virtual (`U=1`).
-pub fn placement_sequence(id: ImageId, z: i32, mode: PlacementMode) -> String {
-    match mode {
-        PlacementMode::Absolute { x, y, w, h } => format!(
-            "\x1b7\x1b[{};{}H\x1b_Ga=p,i={},p=1,z={z},q=2,C=1,c={w},r={h}\x1b\\\x1b8",
-            y.saturating_add(1),
-            x.saturating_add(1),
-            id.0
-        ),
-        PlacementMode::Sliced {
-            x,
-            y,
-            w,
-            h,
-            source,
-        } => format!(
-            "\x1b7\x1b[{};{}H\x1b_Ga=p,i={},p=1,z={z},q=2,C=1,x={},y={},w={},h={},c={w},r={h}\x1b\\\x1b8",
-            y.saturating_add(1),
-            x.saturating_add(1),
-            id.0,
-            source.x,
-            source.y,
-            source.w,
-            source.h,
-        ),
-        PlacementMode::Placeholder { x, y } => format!(
-            "\x1b_Ga=p,i={},p=1,z={z},q=2,U=1,c=1,r=1,x={x},y={y}\x1b\\",
-            id.0
-        ),
-    }
-}
-
-/// Builds a kitty delete sequence for one image id (data and placements).
-pub fn delete_sequence(id: ImageId) -> String {
-    format!("\x1b_Ga=d,d=i,i={},q=2\x1b\\", id.0)
-}
-
-/// Builds a kitty delete sequence for one placement, keeping the image data.
-pub fn delete_placement_sequence(id: ImageId) -> String {
-    format!("\x1b_Ga=d,d=p,i={},p=1,q=2\x1b\\", id.0)
 }
 
 /// An eight-bit RGBA color used by the chrome plan.
@@ -1095,6 +1020,7 @@ pub struct ChromeController {
     pending: Option<ChromeSpec>,
     pending_frames: u8,
     cell: CellSize,
+    face_key: Option<GraphicKey>,
 }
 
 impl Default for ChromeController {
@@ -1112,6 +1038,7 @@ impl ChromeController {
             pending: None,
             pending_frames: 0,
             cell: DEFAULT_CELL_SIZE,
+            face_key: None,
         }
     }
 
@@ -1139,6 +1066,7 @@ impl ChromeController {
             self.pending = None;
             self.pending_frames = 0;
             self.layer.clear();
+            self.face_key = None;
         }
     }
 
@@ -1186,6 +1114,33 @@ impl ChromeController {
         }
     }
 
+    /// Places the trust-rail face through the same graphics layer as chrome.
+    ///
+    /// The embedded PNG bytes are loaded here (never by render code), the
+    /// placement sits at `z = -3` so ordinary cells still own text, and an
+    /// unusable profile removes any previous face so the text placeholder
+    /// remains the fallback.
+    pub fn update_face(&mut self, rect: Option<Rect>, caps: &Capabilities) {
+        let key = GraphicKey::new(CHROME_FACE_KEY);
+        match rect {
+            Some(rect) if caps.is_graphics_usable() && rect.width > 0 && rect.height > 0 => {
+                let mode = PlacementMode::Absolute {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.width,
+                    h: rect.height,
+                };
+                self.layer.place(key, -3, mode, assets::face_png_bytes());
+                self.face_key = Some(GraphicKey::new(CHROME_FACE_KEY));
+            }
+            _ => {
+                if self.face_key.take().is_some() {
+                    self.layer.remove(&key);
+                }
+            }
+        }
+    }
+
     /// Drains queued graphics effects.
     pub fn take_effects(&mut self) -> Vec<Effect> {
         self.layer.take_effects()
@@ -1212,6 +1167,11 @@ impl ChromeController {
             self.layer
                 .place(surface.key.clone(), surface.z, surface.mode(), &png);
         }
+        // The face is placed by `update_face` after the chrome plan, but the
+        // plan application must not cull it or drop its cached transmission.
+        if let Some(face) = &self.face_key {
+            visible.insert(face.clone());
+        }
         self.layer.retain_keys(&visible);
         self.layer.retain_cached(&visible);
         self.applied = Some(spec.clone());
@@ -1224,6 +1184,7 @@ impl ChromeController {
         self.applied = None;
         self.pending = None;
         self.pending_frames = 0;
+        self.face_key = None;
     }
 }
 
@@ -1245,6 +1206,11 @@ mod tests {
             kitty_graphics: true,
             ..Capabilities::default()
         }
+    }
+
+    fn graphics_text(effect: &GraphicsEffect) -> String {
+        crate::tui::effects::sequence_for(&Effect::Graphics(effect.clone()), &graphical_caps())
+            .unwrap_or_default()
     }
 
     fn spec(width: u16, height: u16) -> ChromeSpec {
@@ -1303,7 +1269,7 @@ mod tests {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                Effect::Graphics(sequence) if sequence.contains(&format!(
+                Effect::Graphics(g) if graphics_text(g).contains(&format!(
                     "a=d,d=i,i={}",
                     first.id.0
                 ))
@@ -1313,14 +1279,14 @@ mod tests {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                Effect::Graphics(sequence) if sequence.contains("a=t,f=100")
+                Effect::Graphics(g) if graphics_text(g).contains("a=t,f=100")
             )),
             "new asset is transmitted: {effects:?}"
         );
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                Effect::Graphics(sequence) if sequence.contains(&format!(
+                Effect::Graphics(g) if graphics_text(g).contains(&format!(
                     "a=p,i={}",
                     second.id.0
                 ))
@@ -1359,8 +1325,8 @@ mod tests {
         assert_eq!(effects.len(), 1);
         assert!(matches!(
             &effects[0],
-            Effect::Graphics(sequence)
-                if sequence.contains(&format!("a=d,d=p,i={}", hidden.id.0))
+            Effect::Graphics(g)
+                if graphics_text(g).contains(&format!("a=d,d=p,i={}", hidden.id.0))
         ));
         // The culled asset stays cached for reuse.
         assert_eq!(layer.cached_bytes(), b"visible".len() + b"hidden".len());
@@ -1417,14 +1383,22 @@ mod tests {
         assert_eq!(effects.len(), 1, "only a new placement");
         assert!(matches!(
             &effects[0],
-            Effect::Graphics(sequence)
-                if sequence.contains("a=p") && sequence.contains("\x1b[6;5H")
+            Effect::Graphics(g)
+                if graphics_text(g).contains("a=p") && graphics_text(g).contains("\x1b[6;5H")
         ));
     }
 
     #[test]
     fn transmission_is_chunked_with_quiet_replies() {
-        let sequences = transmit_sequences(ImageId(7), &vec![0u8; 6000]);
+        let effect = Effect::Graphics(GraphicsEffect::Transmit {
+            id: 7,
+            png: vec![0u8; 6000],
+        });
+        let joined = crate::tui::effects::sequence_for(&effect, &graphical_caps()).unwrap();
+        let sequences: Vec<&str> = joined
+            .split_inclusive("\x1b\\")
+            .filter(|part| !part.is_empty())
+            .collect();
         assert!(sequences.len() > 1, "large assets are chunked");
         assert!(sequences[0].contains("a=t,f=100,i=7,q=2,m=1;"));
         assert!(sequences.last().unwrap().contains("m=0;"));
@@ -1435,13 +1409,21 @@ mod tests {
                 .split_once(';')
                 .and_then(|(_, rest)| rest.strip_suffix("\x1b\\"))
                 .unwrap();
-            assert!(payload.len() <= CHUNK_BYTES, "chunk too large");
+            assert!(
+                payload.len() <= crate::tui::effects::GRAPHICS_CHUNK_BYTES,
+                "chunk too large"
+            );
         }
     }
 
     #[test]
     fn placement_sequences_are_behind_text_and_do_not_move_the_cursor() {
-        let sequence = placement_sequence(ImageId(3), -1, absolute(20, 10, 30, 8));
+        let effect = Effect::Graphics(GraphicsEffect::Place {
+            id: 3,
+            z: -1,
+            mode: absolute(20, 10, 30, 8).to_graphics(),
+        });
+        let sequence = crate::tui::effects::sequence_for(&effect, &graphical_caps()).unwrap();
         assert!(
             sequence.contains("\x1b[11;21H"),
             "moves to the cell: {sequence}"
@@ -1465,7 +1447,12 @@ mod tests {
                 h: 60,
             },
         };
-        let sequence = placement_sequence(ImageId(5), 0, mode);
+        let effect = Effect::Graphics(GraphicsEffect::Place {
+            id: 5,
+            z: 0,
+            mode: mode.to_graphics(),
+        });
+        let sequence = crate::tui::effects::sequence_for(&effect, &graphical_caps()).unwrap();
         assert!(
             sequence.contains("\x1b[7;5H"),
             "moves to the cell: {sequence}"
@@ -1479,7 +1466,78 @@ mod tests {
 
     #[test]
     fn delete_and_clear_sequences_are_quiet() {
-        assert_eq!(delete_sequence(ImageId(9)), "\x1b_Ga=d,d=i,i=9,q=2\x1b\\");
+        let delete = Effect::Graphics(GraphicsEffect::Delete { id: 9 });
+        assert_eq!(
+            crate::tui::effects::sequence_for(&delete, &graphical_caps()).as_deref(),
+            Some("\x1b_Ga=d,d=i,i=9,q=2\x1b\\")
+        );
+    }
+
+    #[test]
+    fn face_placement_uses_the_shared_layer_and_falls_back_to_text() {
+        let mut controller = ChromeController::default();
+        let rect = Rect::new(80, 2, 20, 8);
+
+        controller.update_face(Some(rect), &Capabilities::text_only());
+        assert!(
+            controller.take_effects().is_empty(),
+            "text-only terminals never plan a pixel face"
+        );
+        assert!(controller
+            .layer()
+            .placements()
+            .all(|placement| placement.key.0 != CHROME_FACE_KEY));
+
+        controller.update_face(Some(rect), &graphical_caps());
+        let face = controller
+            .layer()
+            .placements()
+            .find(|placement| placement.key.0 == CHROME_FACE_KEY)
+            .cloned()
+            .expect("graphical profile places the face");
+        assert_eq!(
+            face.mode,
+            PlacementMode::Absolute {
+                x: rect.x,
+                y: rect.y,
+                w: rect.width,
+                h: rect.height,
+            }
+        );
+        assert!(face.z < 0, "the face stays behind ordinary text");
+        let effects = controller.take_effects();
+        assert!(
+            effects.iter().any(|effect| match effect {
+                Effect::Graphics(g) => graphics_text(g).contains("a=t,f=100"),
+                _ => false,
+            }),
+            "the face PNG is transmitted through the effects seam: {effects:?}"
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Graphics(GraphicsEffect::Place {
+                z,
+                mode: GraphicsPlacement::Absolute { .. },
+                ..
+            }) if *z == -3
+        )));
+
+        // Re-planning the same rectangle reuses the id and emits nothing.
+        controller.take_effects();
+        controller.update_face(Some(rect), &graphical_caps());
+        assert!(controller.take_effects().is_empty());
+
+        // Losing graphics removes the placement; the text fallback takes over.
+        controller.update_face(None, &graphical_caps());
+        assert!(controller
+            .layer()
+            .placements()
+            .all(|placement| placement.key.0 != CHROME_FACE_KEY));
+        assert!(controller.take_effects().iter().any(|effect| matches!(
+            effect,
+            Effect::Graphics(GraphicsEffect::DeletePlacement { .. })
+                | Effect::Graphics(GraphicsEffect::Delete { .. })
+        )));
     }
 
     #[test]
@@ -1516,7 +1574,7 @@ mod tests {
         let cleared = controller.take_effects();
         assert!(
             cleared.iter().all(
-                |effect| matches!(effect, Effect::Graphics(sequence) if sequence.contains("a=d"))
+                |effect| matches!(effect, Effect::Graphics(g) if graphics_text(g).contains("a=d"))
             ),
             "{cleared:?}"
         );
@@ -1563,8 +1621,8 @@ mod tests {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                Effect::Graphics(sequence)
-                    if sequence.contains(&format!("a=d,d=i,i={}", old_glow.0))
+                Effect::Graphics(g)
+                    if graphics_text(g).contains(&format!("a=d,d=i,i={}", old_glow.0))
             )),
             "the old glow image is released: {effects:?}"
         );
@@ -1705,12 +1763,12 @@ mod tests {
         assert!(
             recorded
                 .iter()
-                .any(|effect| matches!(effect, Effect::Graphics(sequence) if sequence.contains("a=t,f=100"))),
+                .any(|effect| matches!(effect, Effect::Graphics(g) if graphics_text(g).contains("a=t,f=100"))),
             "{recorded:?}"
         );
         assert!(
             recorded.iter().any(
-                |effect| matches!(effect, Effect::Graphics(sequence) if sequence.contains("a=p"))
+                |effect| matches!(effect, Effect::Graphics(g) if graphics_text(g).contains("a=p"))
             ),
             "{recorded:?}"
         );

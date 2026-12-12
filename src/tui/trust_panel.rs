@@ -9,18 +9,14 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ratatui::layout::{Alignment, Rect, Size};
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 use ratatui::Frame;
-use ratatui_image::picker::{Picker, ProtocolType};
-use ratatui_image::protocol::StatefulProtocol;
-use ratatui_image::{Resize, StatefulImage};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::theme;
-use crate::assets;
 use crate::session::Session;
 
 /// The provenance values with a copy affordance.
@@ -372,37 +368,6 @@ pub fn read_git_branch(workspace: &Path) -> String {
     "—".to_string()
 }
 
-/// The loaded face image protocol. `None` means the terminal has no supported
-/// graphics protocol; the panel then draws a styled text placeholder.
-pub struct Face {
-    protocol: StatefulProtocol,
-}
-
-impl Face {
-    /// Loads `face.png` with the detected picker.
-    ///
-    /// Only Kitty, Sixel, and iTerm2 are accepted. Halfblocks are deliberately
-    /// rejected: the accepted visual is real graphics or a text placeholder,
-    /// never a blocky approximation.
-    pub fn load(picker: &Picker) -> Option<Self> {
-        if picker.protocol_type() == ProtocolType::Halfblocks {
-            return None;
-        }
-        let image = image::load_from_memory(assets::face_png_bytes()).ok()?;
-        Some(Self {
-            protocol: picker.new_resize_protocol(image),
-        })
-    }
-}
-
-/// Which graphic protocols Brokk will use for the face.
-pub fn supports_graphics(protocol: ProtocolType) -> bool {
-    matches!(
-        protocol,
-        ProtocolType::Kitty | ProtocolType::Sixel | ProtocolType::Iterm2
-    )
-}
-
 fn card(title: &'static str, color: Color) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
@@ -466,16 +431,22 @@ fn face_height_for(height: u16) -> u16 {
     }
 }
 
-/// Places a fitted image in the middle of its area instead of the top-left.
-fn centered(area: Rect, size: Size) -> Rect {
-    let width = size.width.min(area.width);
-    let height = size.height.min(area.height);
-    Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    )
+/// The rail rectangle reserved for the face, matching [`render`].
+///
+/// The shell turns this into a pixel placement on the shared graphics layer;
+/// the panel itself only blanks or paints the text fallback.
+pub fn face_area(area: Rect) -> Option<Rect> {
+    if area.width < 12 || area.height < 3 {
+        return None;
+    }
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    let height = face_height_for(inner.height);
+    (height > 0).then(|| Rect::new(inner.x, inner.y, inner.width, height))
 }
 
 fn gap(area: &mut Rect) {
@@ -491,8 +462,8 @@ pub fn render(
     frame: &mut Frame<'_>,
     area: Rect,
     info: &TrustInfo,
-    face: &mut Option<Face>,
-    focused_copy: Option<CopyField>,
+    highlighted_copy: Option<CopyField>,
+    face_pixels: bool,
 ) -> Vec<CopyHitbox> {
     if area.width < 12 || area.height < 3 {
         return Vec::new();
@@ -518,7 +489,7 @@ pub fn render(
     let face_height = face_height_for(height);
     if remaining.height > 0 && face_height > 0 {
         let area = take(&mut remaining, face_height);
-        render_face(frame, area, face);
+        render_face(frame, area, face_pixels);
         if size == RailSize::Tall {
             gap(&mut remaining);
         }
@@ -570,7 +541,7 @@ pub fn render(
             gap(&mut remaining);
         }
         let area = take(&mut remaining, provenance_height);
-        copies = render_provenance(frame, area, info, focused_copy, compact_provenance);
+        copies = render_provenance(frame, area, info, highlighted_copy, compact_provenance);
     }
 
     // Skills last: useful, but the first card to drop when the doubled face
@@ -586,42 +557,31 @@ pub fn render(
     copies
 }
 
-fn render_face(frame: &mut Frame<'_>, area: Rect, face: &mut Option<Face>) {
+fn render_face(frame: &mut Frame<'_>, area: Rect, face_pixels: bool) {
     if area.height < 3 || area.width < 8 {
         return;
     }
-    match face {
-        Some(face) if area.width > 2 && area.height > 2 => {
-            let fitted = face
-                .protocol
-                .size_for(Resize::Fit(None), Size::new(area.width, area.height));
-            let image_area = centered(area, fitted);
-            if image_area.width > 0 && image_area.height > 0 {
-                frame.render_stateful_widget(
-                    StatefulImage::new().resize(Resize::Fit(None)),
-                    image_area,
-                    &mut face.protocol,
-                );
-            }
-        }
-        _ => {
-            let mut lines = Vec::new();
-            let padding = area.height.saturating_sub(1) / 2;
-            for _ in 0..padding {
-                lines.push(Line::from(""));
-            }
-            lines.push(Line::from(Span::styled(
-                "◈ BROKK ◈",
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            let placeholder = Paragraph::new(lines)
-                .alignment(Alignment::Center)
-                .style(Style::default().bg(theme::BG));
-            frame.render_widget(placeholder, area);
-        }
+    if face_pixels {
+        // The pixel face is placed by the shared graphics layer. Blank the
+        // reserved cells so no placeholder text draws through it.
+        frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
+        return;
     }
+    let mut lines = Vec::new();
+    let padding = area.height.saturating_sub(1) / 2;
+    for _ in 0..padding {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        "◈ BROKK ◈",
+        Style::default()
+            .fg(theme::ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let placeholder = Paragraph::new(lines)
+        .alignment(Alignment::Center)
+        .style(Style::default().bg(theme::BG));
+    frame.render_widget(placeholder, area);
 }
 
 fn render_posture(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
@@ -1232,9 +1192,8 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| {
-                let mut face = None;
                 let area = super::super::layout(frame.area(), 2).trust;
-                render(frame, area, info, &mut face, None);
+                render(frame, area, info, None, false);
             })
             .unwrap();
         buffer_text(terminal.backend().buffer())
@@ -1368,23 +1327,6 @@ mod tests {
     }
 
     #[test]
-    fn only_real_graphics_protocols_are_supported() {
-        assert!(supports_graphics(ProtocolType::Kitty));
-        assert!(supports_graphics(ProtocolType::Sixel));
-        assert!(supports_graphics(ProtocolType::Iterm2));
-        assert!(!supports_graphics(ProtocolType::Halfblocks));
-    }
-
-    #[test]
-    fn halfblocks_never_loads_a_face() {
-        let mut picker = Picker::halfblocks();
-        assert!(Face::load(&picker).is_none());
-
-        picker.set_protocol_type(ProtocolType::Kitty);
-        assert!(Face::load(&picker).is_some());
-    }
-
-    #[test]
     fn provenance_shows_the_workspace_name_next_to_the_branch() {
         let info = populated();
         assert_eq!(info.workspace_name(), "project");
@@ -1439,9 +1381,8 @@ mod tests {
         let mut hitboxes = Vec::new();
         terminal
             .draw(|frame| {
-                let mut face = None;
                 let area = super::super::layout(frame.area(), 2).trust;
-                hitboxes = render(frame, area, &info, &mut face, None);
+                hitboxes = render(frame, area, &info, None, false);
             })
             .unwrap();
 
@@ -1489,29 +1430,17 @@ mod tests {
     }
 
     #[test]
-    fn fitted_face_is_centered_in_its_area() {
-        let area = Rect::new(10, 5, 30, 8);
-        assert_eq!(centered(area, Size::new(12, 8)), Rect::new(19, 5, 12, 8));
-        assert_eq!(centered(area, Size::new(40, 8)), Rect::new(10, 5, 30, 8));
-        assert_eq!(centered(area, Size::new(12, 2)), Rect::new(19, 8, 12, 2));
-    }
+    fn face_area_matches_the_reserved_rows_and_is_none_when_too_small() {
+        let area = Rect::new(80, 1, 40, 24);
+        let face = face_area(area).expect("rail reserves a face");
+        assert_eq!(face.x, area.x + 1);
+        assert_eq!(face.y, area.y + 1);
+        assert_eq!(face.width, area.width - 2);
+        assert_eq!(face.height, face_height_for(area.height - 2));
+        assert!(face.bottom() < area.bottom());
 
-    #[test]
-    fn graphics_face_renders_at_every_rail_size() {
-        let mut picker = Picker::halfblocks();
-        picker.set_protocol_type(ProtocolType::Kitty);
-        for (width, height) in [(80u16, 24u16), (120, 40), (180, 50)] {
-            let mut face = Face::load(&picker);
-            assert!(face.is_some(), "kitty picker loads the face");
-            let backend = TestBackend::new(width, height);
-            let mut terminal = Terminal::new(backend).unwrap();
-            terminal
-                .draw(|frame| {
-                    let area = super::super::layout(frame.area(), 2).trust;
-                    render(frame, area, &populated(), &mut face, None);
-                })
-                .unwrap();
-        }
+        assert_eq!(face_area(Rect::new(0, 0, 8, 4)), None);
+        assert_eq!(face_area(Rect::new(0, 0, 40, 3)), None);
     }
 
     #[test]

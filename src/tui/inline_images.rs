@@ -71,36 +71,9 @@ impl ZoomImage {
     }
 }
 
-/// Computes the cell size that preserves `pixel_width`/`pixel_height` inside
-/// `max_width` cells.
-pub fn display_cells(
-    pixel_width: u32,
-    pixel_height: u32,
-    max_width: u16,
-    cell: CellSize,
-) -> (u16, u16) {
-    if pixel_width == 0 || pixel_height == 0 || max_width == 0 {
-        return (1, 1);
-    }
-    let cell_width = f64::from(cell.width.max(1));
-    let cell_height = f64::from(cell.height.max(1));
-    let aspect = f64::from(pixel_width) / f64::from(pixel_height);
-    let mut width = f64::from(max_width);
-    let mut height = (width * cell_width / aspect / cell_height).ceil();
-
-    let max_height = f64::from(MAX_INLINE_HEIGHT_CELLS);
-    if height > max_height {
-        height = max_height;
-        width = (height * cell_height * aspect / cell_width).floor();
-    }
-    (
-        (width.round() as u16).max(1),
-        (height.round() as u16).max(1),
-    )
-}
-
 /// Fits an image into `max_width` x `max_height` cells while preserving its
-/// aspect ratio.
+/// aspect ratio. This is the one aspect-fit algorithm used for inline images
+/// and the zoom overlay.
 pub fn fit_cells(
     pixel_width: u32,
     pixel_height: u32,
@@ -134,7 +107,13 @@ pub fn inline_cells(
 ) -> (u16, u16) {
     let available = transcript_width.saturating_sub(2).max(1);
     let max_width = available.min(MAX_INLINE_WIDTH_CELLS as usize) as u16;
-    display_cells(attachment.width, attachment.height, max_width, cell)
+    fit_cells(
+        attachment.width,
+        attachment.height,
+        max_width,
+        MAX_INLINE_HEIGHT_CELLS,
+        cell,
+    )
 }
 
 /// The stable graphic key for an attachment at one size class.
@@ -426,16 +405,7 @@ pub fn display_name(attachment: &Attachment) -> String {
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("{}.{}", attachment.id, extension(attachment)))
-}
-
-fn extension(attachment: &Attachment) -> &'static str {
-    match attachment.mime.as_str() {
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        _ => "png",
-    }
+        .unwrap_or_else(|| format!("{}.{}", attachment.id, attachment.extension()))
 }
 
 /// A readable, deliberately non-pixel path for terminals without graphics.
@@ -606,6 +576,10 @@ mod tests {
         }
     }
 
+    fn graphics_text(effect: &super::super::effects::Effect) -> String {
+        super::super::effects::sequence_for(effect, &graphical()).unwrap_or_default()
+    }
+
     #[test]
     fn aspect_ratio_is_preserved_across_transcript_widths() {
         let landscape = attachment("wide", 800, 400);
@@ -622,6 +596,21 @@ mod tests {
         let (tall_w, tall_h) = inline_cells(&portrait, 100, cell());
         assert!(tall_h <= MAX_INLINE_HEIGHT_CELLS);
         assert!(tall_w < wide_w, "portrait images narrow to keep the height");
+    }
+
+    #[test]
+    fn one_aspect_fit_handles_both_inline_height_and_zoom_bounds() {
+        // A very tall image hits the explicit max height passed by the caller.
+        assert_eq!(fit_cells(100, 1000, 40, 6, cell()), (1, 6));
+        // The inline helper is the same algorithm with the inline max height.
+        let tall = attachment("tall", 100, 1000);
+        let (_, inline_h) = inline_cells(&tall, 100, cell());
+        assert_eq!(inline_h, MAX_INLINE_HEIGHT_CELLS);
+        // Width is preserved for a wide image when height is the limiting edge.
+        let wide = attachment("wide", 1000, 100);
+        let (w, h) = fit_cells(wide.width, wide.height, 20, 4, cell());
+        assert!(w <= 20);
+        assert_eq!(h, 1);
     }
 
     #[test]
@@ -719,8 +708,8 @@ mod tests {
         assert!(
             first_effects.iter().any(|effect| matches!(
                 effect,
-                super::super::effects::Effect::Graphics(sequence)
-                    if sequence.contains("a=t,f=100")
+                super::super::effects::Effect::Graphics(g)
+                    if graphics_text(&super::super::effects::Effect::Graphics(g.clone())).contains("a=t,f=100")
             )),
             "first placement transmits: {first_effects:?}"
         );
@@ -733,8 +722,8 @@ mod tests {
         assert_eq!(controller.placement_count(), 1);
         assert!(effects.iter().any(|effect| matches!(
             effect,
-            super::super::effects::Effect::Graphics(sequence)
-                if sequence.contains("a=d,d=p")
+            super::super::effects::Effect::Graphics(g)
+                if graphics_text(&super::super::effects::Effect::Graphics(g.clone())).contains("a=d,d=p")
         )));
 
         // Scrolling back reuses the cached id and never retransmits the first.
@@ -746,15 +735,15 @@ mod tests {
         assert!(
             !effects.iter().any(|effect| matches!(
                 effect,
-                super::super::effects::Effect::Graphics(sequence)
-                    if sequence.contains("a=t,f=100")
+                super::super::effects::Effect::Graphics(g)
+                    if graphics_text(&super::super::effects::Effect::Graphics(g.clone())).contains("a=t,f=100")
             )),
             "scrollback must not retransmit: {effects:?}"
         );
         assert!(effects.iter().any(|effect| matches!(
             effect,
-            super::super::effects::Effect::Graphics(sequence)
-                if sequence.contains("a=p")
+            super::super::effects::Effect::Graphics(g)
+                if graphics_text(&super::super::effects::Effect::Graphics(g.clone())).contains("a=p")
         )));
     }
 
@@ -785,8 +774,8 @@ mod tests {
         assert_eq!(controller.placement_count(), 1);
         assert!(effects.iter().any(|effect| matches!(
             effect,
-            super::super::effects::Effect::Graphics(sequence)
-                if sequence.contains("a=p") && sequence.contains("z=10")
+            super::super::effects::Effect::Graphics(g)
+                if graphics_text(&super::super::effects::Effect::Graphics(g.clone())).contains("a=p") && graphics_text(&super::super::effects::Effect::Graphics(g.clone())).contains("z=10")
         )));
         assert!(controller.is_visible(&zoom_key(&attachment, 20, 6)));
 
@@ -820,8 +809,8 @@ mod tests {
         assert_eq!(controller.placement_count(), 0);
         assert!(effects.iter().any(|effect| matches!(
             effect,
-            super::super::effects::Effect::Graphics(sequence)
-                if sequence.contains("a=d,d=i")
+            super::super::effects::Effect::Graphics(g)
+                if graphics_text(&super::super::effects::Effect::Graphics(g.clone())).contains("a=d,d=i")
         )));
         controller.clear();
         assert!(controller.take_effects().is_empty(), "idempotent");

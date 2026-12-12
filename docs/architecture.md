@@ -468,12 +468,13 @@ The TUI owns:
   queue preserves both text and attachments. Chips and the sent multimodal
   message keep the arrival order stable, and the count/byte/dimension limits are
   enforced with actionable statuses.
-- clipboard input: a Kitty `OSC 5522` image reply is parsed/reassembled and
-  attached; ordinary bracketed text paste still inserts text. Terminals without
-  clipboard-paste events fall back to the text path. A bracketed paste that is a
-  `file://` URL or an existing local image path is treated as drag-and-drop and
-  goes through the same validation/storage path, with no raw path text leaked
-  into the composer.
+- clipboard input: `Ctrl+V` emits a real Kitty `OSC 5522` read request through
+  the effects seam (`Effect::ReadClipboard`, base64 MIME preference list); the
+  reply is parsed/reassembled and attached. Ordinary bracketed text paste still
+  inserts text, and terminals without clipboard-paste events simply ignore the
+  request. A bracketed paste that is a `file://` URL or an existing local image
+  path is treated as drag-and-drop and goes through the same
+  validation/storage path, with no raw path text leaked into the composer.
 - markdown images: `![alt](path)` in assistant messages with a safe local file
   are stored as `AttachmentOrigin::Markdown` and rendered by the same inline
   image pipeline; remote, unsafe, missing, and unsupported targets keep the alt
@@ -495,10 +496,13 @@ The TUI owns:
   cursor color (OSC 12), and selection fg/bg (OSC 17/19), then sets the fixed
   brand values; child processes and syntax highlighting inherit the palette.
   Every original is restored on clean exit and from the panic hook. Every
-  non-cell escape (default colors, palette, cursor, selection, graphics
-  cleanup, synchronized output, title, progress, notifications, pointer/focus)
-  goes through `tui/effects.rs`; the clean-exit guard and panic hook both call
-  the same idempotent cleanup. `manage_colors = false` skips the query and
+  non-cell escape (default colors, palette, cursor, selection, graphics,
+  clipboard reads, hyperlinks, synchronized output, title, progress,
+  notifications, pointer/focus) goes through `tui/effects.rs`. The clean-exit
+  guard and panic hook share one cleanup effect list
+  (`terminal::cleanup_effects`), so both restore the same colors, clear
+  progress, disable focus reporting, reset an open hyperlink, and delete
+  graphics; cleanup twice is safe. `manage_colors = false` skips the query and
   every ownership sequence.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill; follow-up text messages still work.
@@ -516,6 +520,14 @@ escapes. `Effects` gates each effect on the probed `Capabilities` and on
 `manage_colors`, then hands it to an `EffectSink`. Production uses
 `TerminalSink` (stdout); tests use `RecordingSink` and assert exact sequences
 through the pure `sequence_for(&Effect, &Capabilities)` builder.
+
+Graphics intent is structured (`Effect::Graphics(GraphicsEffect::{Transmit,
+Place, Delete, DeletePlacement})` with `GraphicsPlacement::{Absolute, Sliced,
+Placeholder}`). `tui/graphics.rs` plans identities/geometry only; the effects
+seam builds every `\x1b_G...` escape, including chunked PNG transmission.
+Clipboard reads (`Effect::ReadClipboard`) and hyperlinks
+(`Effect::Hyperlink`/`ResetHyperlink`/`HyperlinkPreview`) use the same seam and
+capability gates.
 
 The capability profile is advisory and session-scoped:
 
@@ -540,10 +552,19 @@ pub struct Capabilities {
 `probe()` runs once after entering the alternate screen, writes its queries,
 and reads replies with a bounded timeout (250 ms, `PROBE_TIMEOUT`); it never
 blocks startup. `Capabilities::from_probe_replies(replies, env)` is the pure
-parser used by tests. Empty, malformed, or timed-out replies degrade to
-`Capabilities::text_only()` (the detected multiplexer is still recorded) and
-are logged through `tracing` without the raw replies, so no secrets leak.
-`is_graphics_usable()` is `kitty_graphics && multiplexer.is_none()`.
+parser used by tests. `kitty_graphics` is queried directly with the Kitty
+graphics protocol (`a=q`, query id 31) and requires an `OK` reply; an error
+reply disables pixels. Cell pixel size is derived from `CSI 14 t` (text area in
+pixels) divided by `CSI 18 t` (text area in cells), with `CSI 16 t` as a direct
+fallback. DECRQM supplies synchronized-output/focus support. Other capabilities
+(unicode placeholders, animation, shared memory, progress, hyperlinks, pointer
+shapes, text sizing, clipboard paste) are advertised by the detected terminal
+family (Kitty/Ghostty) because the protocol has no independent query; they are
+recorded as advisory, not inferred from unrelated replies. Empty, malformed, or
+timed-out replies degrade to `Capabilities::text_only()` (the detected
+multiplexer is still recorded) and are logged through `tracing` without the raw
+replies, so no secrets leak. `is_graphics_usable()` is `kitty_graphics &&
+multiplexer.is_none()`.
 
 The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 `EndSynchronizedOutput` when the profile supports it. The clean-exit guard and
@@ -568,7 +589,9 @@ the sticky failed/done marker, and an interrupt flag set by Esc), and
   explicitly reported the terminal unfocused, only when
   `terminal.notifications` is enabled, and no more than once per
   `CHROME_NOTIFICATION_INTERVAL`, so duplicates from a failed turn's trailing
-  `Done` event are suppressed;
+  `Done` event are suppressed. A finished subagent (`Done`/`Failed`) uses the
+  same focus/settings/rate-limit gates for its desktop notification while still
+  raising the in-app toast;
 - focus reporting: enabled after the probe when the profile supports it,
   `FocusGained`/`FocusLost` update the state, and both clean exit and the panic
   hook switch it back off (along with clearing any active progress).
@@ -680,6 +703,12 @@ Integration rules:
   holds no placements and emits nothing; every surface keeps its existing text
   layout and border. The two gates are independent, so a capable terminal can be
   configured off and re-enabled without a restart.
+- The trust-rail face is placed through this same layer
+  (`ChromeController::update_face`, key `chrome:face`, z=-3) using the embedded
+  `assets/face.png` bytes. `tui/trust_panel.rs` exposes the reserved
+  `face_area` and draws only the text placeholder when graphics are off,
+  unusable, or an overlay hides the shell; there is no second
+  `ratatui_image` placement path.
 - Shell chrome belongs to the shell, not one tab, so switching tabs reuses the
   same image ids with no retransmission. While settings, the command palette,
   the skill picker, or `@` autocomplete is open, the shell plan is replaced by
@@ -715,7 +744,9 @@ size, so streaming text never changes the image's shape or position.
 - The zoom overlay is drawn as a centered text block; when graphics are usable
   the same source is placed at positive z inside the overlay. `Esc` or any left
   click closes it and is consumed by the overlay, so transcript scroll,
-  selection, and the active tab are untouched.
+  selection, and the active tab are untouched. Inline image blocks are part of
+  keyboard focus traversal (`Alt+Left`/`Alt+Right`), and `Enter` on a focused
+  image opens the same zoom as a click.
 - Terminals without graphics (or in a multiplexer) never emit pixel escapes.
   The artifact keeps the readable text placeholder: display filename, MIME
   type, byte size, and pixel dimensions, with a `click to zoom · open · copy`
@@ -770,7 +801,15 @@ plain rows: no escape sequences and no hidden URL metadata.
 
 Activation returns `AppAction::OpenLink(LinkTarget)`; the event loop opens it
 through `xdg-open` spawned directly (no shell) and turns failures into a
-non-fatal footer status. Pointer shapes are requested through
+non-fatal footer status.
+
+Ratatui's cell grid has no per-cell hyperlink attribute, so transcript links
+cannot carry true OSC 8 metadata per cell. The feasible native-link surface is
+implemented through the effects seam: hovering or keyboard-focusing a link
+writes a capability-gated `Effect::HyperlinkPreview` (OSC 8 + label + reset) in
+the footer, so the preview itself is terminal-native. Transcript links remain
+clickable, keyboard-activatable, and safe through their hitboxes on terminals
+that do not support OSC 8. Pointer shapes are requested through
 `Effect::SetPointerShape` only while over a clickable surface and reset to the
 default on leave; `Effects` suppresses them unless
 `Capabilities.pointer_shapes` is set. Hovering a tab also draws a small tooltip
@@ -870,10 +909,12 @@ Cards are derived from the same state the rail and trust panel render:
   `TabStatus::label` and uses the rail's status color);
 - turns come from each tab's own `AgentRuntime::turns_used()`, falling back to
   `TrustInfo::turns_used` for the main tab before its runtime exists;
-- token totals and measured elapsed time come from `TrustInfo`
-  (`tokens_in_line`, `tokens_out_line`, `elapsed`). Token totals are
-  session-global in the trust rail, so every card shows the same shared value
-  rather than inventing a divergent per-tab counter.
+- token totals and measured elapsed time come from each `AgentTab`'s own
+  counters (`tokens_in_line`, `tokens_out_line`, `elapsed_line`), updated in
+  `apply_agent_event` for that tab index. The main tab therefore agrees with
+  the rail when it is the only contributor, while two subagents can show
+  different values; `TrustInfo` remains the session-global aggregate for the
+  rail.
 
 The overlay is a centered elevated card, dimmed through the existing overlay
 chrome plan when graphics are usable, and identical in text-only mode. Card

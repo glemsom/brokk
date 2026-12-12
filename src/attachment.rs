@@ -59,6 +59,98 @@ impl AttachmentOrigin {
     }
 }
 
+/// The image types Brokk accepts. One value type owns every MIME/extension,
+/// label, and support decision so matches cannot drift between call sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mime {
+    /// `image/png`
+    Png,
+    /// `image/jpeg` (also accepts the `image/jpg` alias)
+    Jpeg,
+    /// `image/gif`
+    Gif,
+    /// `image/webp`
+    WebP,
+}
+
+impl Mime {
+    /// Normalizes a MIME hint (parameters, case, and the `jpg` alias).
+    pub fn normalize(value: &str) -> Option<Self> {
+        let lower = value
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match lower.as_str() {
+            "image/png" => Some(Self::Png),
+            "image/jpeg" | "image/jpg" => Some(Self::Jpeg),
+            "image/gif" => Some(Self::Gif),
+            "image/webp" => Some(Self::WebP),
+            _ => None,
+        }
+    }
+
+    /// Maps a decoded image format.
+    pub fn from_format(format: ImageFormat) -> Option<Self> {
+        match format {
+            ImageFormat::Png => Some(Self::Png),
+            ImageFormat::Jpeg => Some(Self::Jpeg),
+            ImageFormat::Gif => Some(Self::Gif),
+            ImageFormat::WebP => Some(Self::WebP),
+            _ => None,
+        }
+    }
+
+    /// Infers the MIME type from a local file extension.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        match extension.as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" => Some(Self::Jpeg),
+            "gif" => Some(Self::Gif),
+            "webp" => Some(Self::WebP),
+            _ => None,
+        }
+    }
+
+    /// The canonical MIME string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Gif => "image/gif",
+            Self::WebP => "image/webp",
+        }
+    }
+
+    /// The stored-file extension.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Gif => "gif",
+            Self::WebP => "webp",
+        }
+    }
+
+    /// The short label used by chips and placeholders.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Gif => "GIF",
+            Self::WebP => "WebP",
+        }
+    }
+
+    /// Whether this value is one of the supported image types.
+    pub fn is_supported(self) -> bool {
+        true
+    }
+}
+
 /// A validated, normalized image stored in the session temp directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
@@ -95,7 +187,19 @@ impl Attachment {
 
     /// Short mime label for a composer chip, e.g. `PNG`.
     pub fn short_mime(&self) -> &'static str {
-        short_mime(&self.mime)
+        Mime::normalize(&self.mime)
+            .map(Mime::label)
+            .unwrap_or("PNG")
+    }
+
+    /// The validated MIME value, if the stored type is supported.
+    pub fn mime_value(&self) -> Option<Mime> {
+        Mime::normalize(&self.mime)
+    }
+
+    /// The stored-file extension for this attachment.
+    pub fn extension(&self) -> &'static str {
+        self.mime_value().map(Mime::extension).unwrap_or("png")
     }
 
     /// Chip text: `PNG · 12.3 KiB`.
@@ -126,7 +230,7 @@ pub fn store(
         ));
     }
     if let Some(hint) = mime_hint {
-        if !is_supported_mime(hint) {
+        if Mime::normalize(hint).is_none() {
             return Err(format!(
                 "unsupported image type: {hint} (use PNG, JPEG, GIF, or WebP)"
             ));
@@ -135,7 +239,7 @@ pub fn store(
 
     let format = image::guess_format(data)
         .map_err(|error| format!("could not recognize the image format: {error}"))?;
-    let source_mime = mime_for_format(format).ok_or_else(|| {
+    let source_mime = Mime::from_format(format).ok_or_else(|| {
         format!("unsupported image type: {format:?} (use PNG, JPEG, GIF, or WebP)")
     })?;
 
@@ -146,7 +250,7 @@ pub fn store(
     }
 
     let needs_downscale = source_width > MAX_DIMENSION || source_height > MAX_DIMENSION;
-    let mut mime = source_mime.to_string();
+    let mut mime = source_mime.as_str().to_string();
     let mut bytes = data.to_vec();
     let mut note = None;
 
@@ -194,7 +298,10 @@ pub fn store(
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
 
     let id = Uuid::now_v7().to_string();
-    let path = dir.join(format!("{id}.{}", extension(&mime)));
+    let path = dir.join(format!(
+        "{id}.{}",
+        Mime::normalize(&mime).map(Mime::extension).unwrap_or("png")
+    ));
     if !path.starts_with(&dir) {
         return Err("refusing to write an attachment outside the session".to_string());
     }
@@ -221,12 +328,7 @@ pub fn attachments_dir(session: &Session) -> PathBuf {
 
 /// Whether `path` has a supported image file extension.
 pub fn is_supported_image_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| extension.to_ascii_lowercase())
-        .is_some_and(|extension| {
-            matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
-        })
+    Mime::from_path(path).is_some()
 }
 
 /// Reads and stores a local image path through the same validation/normalization
@@ -346,18 +448,7 @@ fn unquote_path(path: &str) -> &str {
 }
 
 fn mime_hint_for_path(path: &Path) -> Option<&'static str> {
-    match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| extension.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => Some("image/png"),
-        Some("jpg" | "jpeg") => Some("image/jpeg"),
-        Some("gif") => Some("image/gif"),
-        Some("webp") => Some("image/webp"),
-        _ => None,
-    }
+    Mime::from_path(path).map(Mime::as_str)
 }
 
 /// One chunk of a Kitty clipboard reply.
@@ -581,55 +672,6 @@ fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, String> {
     Ok(cursor.into_inner())
 }
 
-fn mime_for_format(format: ImageFormat) -> Option<&'static str> {
-    match format {
-        ImageFormat::Png => Some("image/png"),
-        ImageFormat::Jpeg => Some("image/jpeg"),
-        ImageFormat::Gif => Some("image/gif"),
-        ImageFormat::WebP => Some("image/webp"),
-        _ => None,
-    }
-}
-
-fn is_supported_mime(mime: &str) -> bool {
-    matches!(
-        normalize_mime(mime).as_str(),
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-    )
-}
-
-fn normalize_mime(mime: &str) -> String {
-    let lower = mime
-        .trim()
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if lower == "image/jpg" {
-        "image/jpeg".to_string()
-    } else {
-        lower
-    }
-}
-
-fn extension(mime: &str) -> &'static str {
-    match mime {
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        _ => "png",
-    }
-}
-
-fn short_mime(mime: &str) -> &'static str {
-    match mime {
-        "image/jpeg" => "JPEG",
-        "image/gif" => "GIF",
-        "image/webp" => "WebP",
-        _ => "PNG",
-    }
-}
-
 /// Formats a byte count with binary units (`1024` bytes -> `1.0 KiB`).
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
@@ -688,6 +730,37 @@ mod tests {
 
     fn b64(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn mime_value_owns_aliases_labels_and_extensions() {
+        assert_eq!(Mime::normalize(" IMAGE/JPG "), Some(Mime::Jpeg));
+        assert_eq!(
+            Mime::normalize("image/png; charset=binary"),
+            Some(Mime::Png)
+        );
+        assert_eq!(Mime::normalize("text/plain"), None);
+        assert_eq!(Mime::from_path(Path::new("a.JPEG")), Some(Mime::Jpeg));
+        assert_eq!(Mime::from_path(Path::new("a.txt")), None);
+        assert_eq!(Mime::from_format(ImageFormat::WebP), Some(Mime::WebP));
+        assert_eq!(Mime::Jpeg.as_str(), "image/jpeg");
+        assert_eq!(Mime::Jpeg.extension(), "jpg");
+        assert_eq!(Mime::Jpeg.label(), "JPEG");
+        assert!(Mime::Gif.is_supported());
+
+        let attachment = Attachment {
+            id: "x".to_string(),
+            mime: "image/jpg".to_string(),
+            bytes: 1,
+            width: 1,
+            height: 1,
+            path: PathBuf::from("/tmp/x.jpg"),
+            origin: AttachmentOrigin::Path,
+            animated: false,
+            note: None,
+        };
+        assert_eq!(attachment.short_mime(), "JPEG");
+        assert_eq!(attachment.extension(), "jpg");
     }
 
     #[test]

@@ -394,33 +394,57 @@ fn teardown_sequences(colors: SavedColors) -> String {
 struct PanicState {
     colors: SavedColors,
     caps: Capabilities,
-    manage_colors: bool,
 }
 
 /// The live terminal state, shared with the panic hook.
 static PANIC_STATE: Mutex<Option<PanicState>> = Mutex::new(None);
 
-/// Sequences the panic hook writes: structural teardown plus effects cleanup.
+/// The one cleanup effect set shared by clean exit and the panic hook.
+///
+/// Colors restore only when they were managed; progress, focus reporting, an
+/// open hyperlink, and graphics cleanup are always requested so an interrupted
+/// process cannot leave terminal state behind. `Effects` gates the unsupported
+/// ones, exactly like the clean-exit path.
+pub(crate) fn cleanup_effects(colors: SavedColors, caps: &Capabilities) -> Vec<Effect> {
+    let mut cleanup = Vec::new();
+    if colors.managed {
+        for (slot, saved) in [
+            (ColorSlot::Foreground, colors.foreground),
+            (ColorSlot::Background, colors.background),
+        ] {
+            cleanup.push(Effect::RestoreDefaultColor { slot, saved });
+        }
+        for (index, saved) in colors.palette.iter().copied().enumerate() {
+            cleanup.push(Effect::RestorePaletteColor {
+                index: index as u8,
+                color: saved,
+            });
+        }
+        cleanup.push(Effect::RestoreCursorColor(colors.cursor));
+        cleanup.push(Effect::RestoreSelectionColors {
+            fg: colors.selection_fg,
+            bg: colors.selection_bg,
+        });
+    }
+    cleanup.push(Effect::SetProgress(ProgressState::Clear));
+    cleanup.push(Effect::SetFocusReporting(false));
+    cleanup.push(Effect::ResetHyperlink);
+    cleanup.push(Effect::CleanupGraphics);
+    cleanup.retain(|effect| effects::sequence_for(effect, caps).is_some());
+    cleanup
+}
+
+/// Sequences the panic hook writes: structural teardown plus the shared
+/// cleanup effect set.
 fn panic_teardown_sequences(state: Option<PanicState>) -> String {
     let Some(state) = state else {
         return structural_teardown_sequences();
     };
     let mut out = structural_teardown_sequences();
-    if state.manage_colors {
-        out.push_str(&color_restore_sequences(state.colors, &state.caps));
-    }
-    // Chrome never outlives the process: clear progress and switch focus
-    // reporting back off before graphics cleanup.
-    if let Some(sequence) =
-        effects::sequence_for(&Effect::SetProgress(ProgressState::Clear), &state.caps)
-    {
-        out.push_str(&sequence);
-    }
-    if let Some(sequence) = effects::sequence_for(&Effect::SetFocusReporting(false), &state.caps) {
-        out.push_str(&sequence);
-    }
-    if let Some(sequence) = effects::sequence_for(&Effect::CleanupGraphics, &state.caps) {
-        out.push_str(&sequence);
+    for effect in cleanup_effects(state.colors, &state.caps) {
+        if let Some(sequence) = effects::sequence_for(&effect, &state.caps) {
+            out.push_str(&sequence);
+        }
     }
     out
 }
@@ -543,7 +567,6 @@ impl TerminalGuard {
             *shared = Some(PanicState {
                 colors: saved,
                 caps: effects.capabilities().clone(),
-                manage_colors,
             });
         }
 
@@ -844,7 +867,6 @@ mod tests {
         let state = PanicState {
             colors,
             caps: Capabilities::text_only(),
-            manage_colors: true,
         };
         let seq = panic_teardown_sequences(Some(state));
         assert!(seq.contains("\x1b[?1049l"));
@@ -861,7 +883,6 @@ mod tests {
                 focus_reporting: true,
                 ..Capabilities::default()
             },
-            manage_colors: false,
         };
         let seq = panic_teardown_sequences(Some(state));
         assert!(seq.contains("\x1b]9;4;0\x07"));
@@ -874,7 +895,6 @@ mod tests {
         let state = PanicState {
             colors: SavedColors::default(),
             caps: Capabilities::text_only(),
-            manage_colors: false,
         };
         let seq = panic_teardown_sequences(Some(state));
         assert!(!seq.contains("\x1b]9;4;"));
@@ -892,6 +912,56 @@ mod tests {
         assert!(seq.contains("\x1b[?2004l"));
         assert!(seq.contains("\x1b]10;rgb:1212/3434/5656"));
         assert!(seq.contains("\x1b]111\x07"));
+    }
+
+    #[test]
+    fn clean_exit_and_panic_emit_the_same_cleanup_set() {
+        let caps = Capabilities {
+            kitty_graphics: true,
+            progress_osc: true,
+            focus_reporting: true,
+            hyperlinks: true,
+            ..Capabilities::default()
+        };
+        let saved = SavedColors {
+            foreground: Some(Rgb::new(1, 2, 3)),
+            background: Some(Rgb::new(4, 5, 6)),
+            palette: std::array::from_fn(|index| Some(Rgb::new(index as u8, 1, 2))),
+            cursor: Some(Rgb::new(7, 8, 9)),
+            selection_fg: Some(Rgb::new(10, 11, 12)),
+            selection_bg: Some(Rgb::new(13, 14, 15)),
+            managed: true,
+        };
+        let mut emitter = Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps.clone(),
+            true,
+        );
+        emitter.set_default_color(
+            ColorSlot::Foreground,
+            Rgb::new(20, 20, 20),
+            saved.foreground,
+        );
+        emitter.set_default_color(
+            ColorSlot::Background,
+            Rgb::new(21, 21, 21),
+            saved.background,
+        );
+        for (index, color) in saved.palette.iter().copied().enumerate() {
+            emitter.set_palette_color(index as u8, Rgb::new(30, 30, 30), color);
+        }
+        emitter.set_cursor_color(Rgb::new(31, 31, 31), saved.cursor);
+        emitter.set_selection_colors(
+            Rgb::new(32, 32, 32),
+            Rgb::new(33, 33, 33),
+            saved.selection_fg,
+            saved.selection_bg,
+        );
+        let before = emitter.recording_effects().unwrap().len();
+        emitter.cleanup();
+        let clean_exit = emitter.recording_effects().unwrap()[before..].to_vec();
+
+        assert_eq!(clean_exit, cleanup_effects(saved, &caps));
     }
 
     #[test]

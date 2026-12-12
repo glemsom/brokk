@@ -76,7 +76,7 @@ use crate::tui::transcript::{
     LinkTarget, RetryCall, ToolCard, TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL,
     PRIORITY_TRANSCRIPT,
 };
-use crate::tui::trust_panel::{Face, TrustInfo};
+use crate::tui::trust_panel::TrustInfo;
 
 pub use crate::tui::transcript::{build_transcript_rows, tool_block_body, wrap_text};
 #[cfg(test)]
@@ -249,6 +249,18 @@ pub struct AgentTab {
     /// render cache uses it to detect real changes instead of re-parsing the
     /// transcript on every frame.
     pub revision: u64,
+    /// Cumulative input tokens reported for this tab's own turns.
+    pub tokens_in: u64,
+    /// Cumulative output tokens reported for this tab's own turns.
+    pub tokens_out: u64,
+    /// Whether this tab's provider has reported usage.
+    pub usage_reported: bool,
+    /// First usage instant for this tab's measured elapsed window.
+    pub run_started: Option<Instant>,
+    /// Measured elapsed time for this tab, once usage arrives.
+    pub elapsed: Option<Duration>,
+    /// First line of the most recent meaningful activity in this tab.
+    pub last_activity: Option<String>,
 }
 
 impl std::fmt::Debug for AgentTab {
@@ -281,6 +293,12 @@ impl AgentTab {
             retry_calls: HashMap::new(),
             queue: VecDeque::new(),
             revision: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            usage_reported: false,
+            run_started: None,
+            elapsed: None,
+            last_activity: None,
         }
     }
 
@@ -311,6 +329,38 @@ impl AgentTab {
     /// Whether a turn is running in this tab.
     pub fn is_busy(&self) -> bool {
         self.cancel.is_some() || self.runtime.as_ref().is_some_and(AgentRuntime::is_busy)
+    }
+
+    /// This tab's cumulative input tokens, or `—` before usage arrives.
+    pub fn tokens_in_line(&self) -> String {
+        if self.usage_reported {
+            trust_panel::format_token_count(self.tokens_in)
+        } else {
+            "—".to_string()
+        }
+    }
+
+    /// This tab's cumulative output tokens, or `—` before usage arrives.
+    pub fn tokens_out_line(&self) -> String {
+        if self.usage_reported {
+            trust_panel::format_token_count(self.tokens_out)
+        } else {
+            "—".to_string()
+        }
+    }
+
+    /// This tab's measured elapsed time, or `—` before usage arrives.
+    pub fn elapsed_line(&self) -> String {
+        self.elapsed
+            .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
+            .unwrap_or_else(|| "—".to_string())
+    }
+
+    /// Records the first non-empty line of a block as this tab's activity.
+    pub fn note_activity(&mut self, body: &str) {
+        if let Some(line) = body.lines().find(|line| !line.trim().is_empty()) {
+            self.last_activity = Some(line.trim().to_string());
+        }
     }
 }
 
@@ -432,6 +482,11 @@ pub enum AppAction {
     },
     /// Open a safe link through the host opener.
     OpenLink(LinkTarget),
+    /// Ask the terminal for clipboard image data through the effects seam.
+    ReadClipboard {
+        /// MIME types to request, in preference order.
+        mime_types: Vec<String>,
+    },
 }
 
 /// Transcript hitboxes that keyboard traversal can reach, ordered visually.
@@ -446,6 +501,7 @@ fn transcript_focus_targets(hitboxes: &[Hitbox]) -> Vec<Hitbox> {
                     | HitboxAction::Expand { .. }
                     | HitboxAction::Collapse { .. }
                     | HitboxAction::Retry { .. }
+                    | HitboxAction::ZoomImage { .. }
             )
         })
         .cloned()
@@ -530,8 +586,8 @@ pub struct App {
     /// Which provenance value has keyboard copy focus (F6 cycles, Ctrl+Y
     /// copies).
     pub trust_copy_focus: Option<trust_panel::CopyField>,
-    /// Face image state; `None` renders the text placeholder.
-    pub face: Option<Face>,
+    /// Rectangle reserved for the pixel face on the last frame.
+    pub face_rect: Option<Rect>,
     /// Drag-selection over the transcript.
     pub selection: Selection,
     /// Transcript scroll offset in rows.
@@ -562,7 +618,7 @@ pub struct App {
     /// Card rectangles drawn by mission control on the last frame.
     pub mission_card_rects: Vec<Rect>,
     /// Toast rectangles and ids drawn on the last frame.
-    pub toast_hitboxes: Vec<(Rect, u64)>,
+    pub toast_hitboxes: Vec<(Rect, mission::ToastId)>,
     /// Last frame's full viewport (used to dim behind overlays).
     pub viewport: Rect,
     /// Which pane currently owns visual focus (drives the chrome glow).
@@ -588,13 +644,16 @@ pub struct App {
     pub terminal_chrome: TerminalChrome,
     /// Set when Esc interrupted the active turn; cleared by the next turn.
     chrome_interrupted: bool,
+    /// Last native hyperlink preview emitted (url, x, y), to avoid rewriting
+    /// the same cell every frame.
+    link_preview: Option<(String, u16, u16)>,
     /// Set by Ctrl+C.
     pub quit: bool,
 }
 
 impl App {
     /// Builds the shell from [`TuiDeps`].
-    pub fn new(deps: TuiDeps, face: Option<Face>) -> Self {
+    pub fn new(deps: TuiDeps) -> Self {
         let (model, context_window, turn_cap, notifications) = {
             let config = deps
                 .config
@@ -657,7 +716,7 @@ impl App {
             pointer_shape: PointerShape::Default,
             pending_hitbox: None,
             trust_copy_focus: None,
-            face,
+            face_rect: None,
             selection: Selection::default(),
             scroll: 0,
             follow_tail: true,
@@ -685,6 +744,7 @@ impl App {
             usage_started: None,
             terminal_chrome: TerminalChrome::new(notifications),
             chrome_interrupted: false,
+            link_preview: None,
             quit: false,
         }
     }
@@ -789,6 +849,12 @@ impl App {
             .unwrap_or(graphics::DEFAULT_CELL_SIZE);
         self.chrome.set_cell_size(cell);
         self.chrome.update(spec, &self.capabilities);
+        let face_rect = if self.graphics_enabled() && !self.overlay_open() {
+            self.face_rect
+        } else {
+            None
+        };
+        self.chrome.update_face(face_rect, &self.capabilities);
     }
 
     /// Emits queued graphics effects through the effects seam.
@@ -1013,12 +1079,14 @@ impl App {
         self.settings = Some(SettingsPane::new(&config));
     }
 
-    /// Runs a palette action exactly as its direct shortcut would.
+    /// Runs one navigation/command action from both the palette and the
+    /// direct keyboard shortcut.
     ///
+    /// This is the single dispatch point, so the two paths cannot diverge.
     /// Navigation and scroll entries mutate app state directly; copy and quit
     /// entries return the same [`AppAction`] variants their shortcuts use so
     /// the event loop performs the side effect.
-    fn dispatch_palette(&mut self, action: PaletteAction) -> AppAction {
+    fn apply_app_action(&mut self, action: PaletteAction) -> AppAction {
         match action {
             PaletteAction::NextTab => {
                 let next = (self.active_tab + 1) % self.tabs.len();
@@ -1053,18 +1121,10 @@ impl App {
                 }
             }
             PaletteAction::CopySessionId => {
-                use trust_panel::CopyField;
-                self.trust_copy_focus = Some(CopyField::SessionGuid);
-                let value = self.trust.copy_value(CopyField::SessionGuid);
-                self.set_status("✔ copied session GUID", Duration::from_millis(1500));
-                AppAction::Copy(value)
+                self.copy_trust_value(trust_panel::CopyField::SessionGuid)
             }
             PaletteAction::CopySessionTemp => {
-                use trust_panel::CopyField;
-                self.trust_copy_focus = Some(CopyField::SessionTemp);
-                let value = self.trust.copy_value(CopyField::SessionTemp);
-                self.set_status("✔ copied session temp path", Duration::from_millis(1500));
-                AppAction::Copy(value)
+                self.copy_trust_value(trust_panel::CopyField::SessionTemp)
             }
             PaletteAction::ScrollTop => {
                 self.scroll = 0;
@@ -1098,6 +1158,20 @@ impl App {
                 AppAction::Quit
             }
         }
+    }
+
+    /// Copies one trust-rail provenance value and focuses it.
+    ///
+    /// Shared by the palette entries and the F6/Ctrl+Y keyboard path so their
+    /// focus and status text cannot diverge.
+    fn copy_trust_value(&mut self, field: trust_panel::CopyField) -> AppAction {
+        self.trust_copy_focus = Some(field);
+        let value = self.trust.copy_value(field);
+        self.set_status(
+            format!("✔ copied {}", field.label()),
+            Duration::from_millis(1500),
+        );
+        AppAction::Copy(value)
     }
 
     /// Switches to a tab by index.
@@ -1152,8 +1226,7 @@ impl App {
         }
 
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.quit = true;
-            return AppAction::Quit;
+            return self.apply_app_action(PaletteAction::Quit);
         }
 
         if self.settings.is_some() {
@@ -1198,7 +1271,7 @@ impl App {
                 }
                 PaletteOutcome::Run(action) => {
                     self.palette.close();
-                    self.dispatch_palette(action)
+                    self.apply_app_action(action)
                 }
             };
         }
@@ -1209,8 +1282,7 @@ impl App {
             return self.handle_mission_key(key);
         }
         if key.code == KeyCode::F(3) {
-            self.open_mission_control();
-            return AppAction::None;
+            return self.apply_app_action(PaletteAction::MissionControl);
         }
 
         // Ordinary keys are composed in the composer, so it owns the focus
@@ -1224,6 +1296,20 @@ impl App {
             self.clear_inline_images();
             self.palette.open();
             return AppAction::None;
+        }
+
+        // Ctrl+V explicitly requests clipboard image data from the terminal.
+        // Bracketed text paste stays on the ordinary paste path.
+        if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.set_status("reading clipboard…", Duration::from_secs(2));
+            return AppAction::ReadClipboard {
+                mime_types: vec![
+                    "image/png".to_string(),
+                    "image/jpeg".to_string(),
+                    "image/gif".to_string(),
+                    "image/webp".to_string(),
+                ],
+            };
         }
 
         // Ctrl+X removes the most recently attached image. It is always
@@ -1275,8 +1361,7 @@ impl App {
         if key.code == KeyCode::F(2)
             || (key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
-            self.open_settings();
-            return AppAction::None;
+            return self.apply_app_action(PaletteAction::Settings);
         }
 
         // Tooltips and transcript keyboard focus are dismissed before any
@@ -1320,27 +1405,19 @@ impl App {
 
         match key.code {
             KeyCode::PageUp => {
-                let step = self.layout.main_inner.height.max(1) as isize;
-                self.scroll_by(-step);
-                return AppAction::None;
+                return self.apply_app_action(PaletteAction::PageUp);
             }
             KeyCode::PageDown => {
-                let step = self.layout.main_inner.height.max(1) as isize;
-                self.scroll_by(step);
-                return AppAction::None;
+                return self.apply_app_action(PaletteAction::PageDown);
             }
             KeyCode::Home => {
-                self.scroll = 0;
-                self.follow_tail = false;
-                return AppAction::None;
+                return self.apply_app_action(PaletteAction::ScrollTop);
             }
             KeyCode::End => {
-                self.scroll_to_end();
-                return AppAction::None;
+                return self.apply_app_action(PaletteAction::ScrollBottom);
             }
             KeyCode::F(1) => {
-                self.activate_tab(0);
-                return AppAction::None;
+                return self.apply_app_action(PaletteAction::MainTab);
             }
             KeyCode::F(6) => {
                 self.cycle_trust_copy_focus();
@@ -1348,28 +1425,15 @@ impl App {
             }
             KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(field) = self.trust_copy_focus {
-                    let value = self.trust.copy_value(field);
-                    self.set_status(
-                        format!("✔ copied {}", field.label()),
-                        Duration::from_millis(1500),
-                    );
-                    return AppAction::Copy(value);
+                    return self.copy_trust_value(field);
                 }
                 return AppAction::None;
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let next = (self.active_tab + 1) % self.tabs.len();
-                self.activate_tab(next);
-                return AppAction::None;
+                return self.apply_app_action(PaletteAction::NextTab);
             }
             KeyCode::BackTab if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let previous = if self.active_tab == 0 {
-                    self.tabs.len() - 1
-                } else {
-                    self.active_tab - 1
-                };
-                self.activate_tab(previous);
-                return AppAction::None;
+                return self.apply_app_action(PaletteAction::PreviousTab);
             }
             KeyCode::Esc => {
                 if self.zoom.take().is_some() {
@@ -1642,17 +1706,8 @@ impl App {
         origin: AttachmentOrigin,
     ) -> Result<Attachment, String> {
         self.check_attachment_capacity()?;
-        match attachment::store(&self.deps.session, bytes, mime, origin) {
-            Ok(attachment) => {
-                self.insert_pending_attachment(attachment);
-                Ok(self.attachments.last().cloned().expect("just inserted"))
-            }
-            Err(error) => {
-                let message = format!("attachment failed: {error}");
-                self.set_status(message.clone(), Duration::from_secs(6));
-                Err(message)
-            }
-        }
+        let stored = attachment::store(&self.deps.session, bytes, mime, origin);
+        self.finish_attachment(stored)
     }
 
     /// Reads and stores a local image path through the same validation and
@@ -1663,10 +1718,19 @@ impl App {
         origin: AttachmentOrigin,
     ) -> Result<Attachment, String> {
         self.check_attachment_capacity()?;
-        match attachment::store_path(&self.deps.session, path, origin) {
+        let stored = attachment::store_path(&self.deps.session, path, origin);
+        self.finish_attachment(stored)
+    }
+
+    /// Shared insert/status/error step for every attachment source.
+    fn finish_attachment(
+        &mut self,
+        stored: Result<Attachment, String>,
+    ) -> Result<Attachment, String> {
+        match stored {
             Ok(attachment) => {
-                self.insert_pending_attachment(attachment);
-                Ok(self.attachments.last().cloned().expect("just inserted"))
+                self.insert_pending_attachment(attachment.clone());
+                Ok(attachment)
             }
             Err(error) => {
                 let message = format!("attachment failed: {error}");
@@ -2028,7 +2092,7 @@ impl App {
                 AppAction::None
             }
             HitboxAction::FocusToast(id) => {
-                if let Some(toast) = self.toasts.dismiss(*id as u64) {
+                if let Some(toast) = self.toasts.dismiss(*id) {
                     self.activate_tab(toast.target_tab);
                 }
                 AppAction::None
@@ -2071,6 +2135,58 @@ impl App {
             None => count - 1,
         };
         self.transcript_focus = Some(next);
+    }
+
+    /// Writes a native OSC 8 preview for the hovered/focused link into the
+    /// footer. Ratatui cells carry no hyperlink attribute, so this is the
+    /// feasible native-link surface; transcript links remain clickable through
+    /// their hitboxes regardless of terminal support.
+    pub fn sync_link_preview(&mut self, effects: &mut effects::Effects) {
+        let focused = self.focused_transcript_hitbox();
+        let target = self
+            .hover_hitbox
+            .as_ref()
+            .or(focused.as_ref())
+            .and_then(|hit| match &hit.action {
+                HitboxAction::OpenLink(target) => Some(target.clone()),
+                _ => None,
+            });
+        let Some(target) = target else {
+            self.link_preview = None;
+            return;
+        };
+        let footer = self.layout.footer;
+        if footer.width == 0 || footer.height == 0 {
+            self.link_preview = None;
+            return;
+        }
+        let url = match &target {
+            LinkTarget::Url(url) => url.clone(),
+            LinkTarget::File(path) => path.display().to_string(),
+        };
+        let mut label = format!("↗ {url}");
+        let width = footer.width as usize;
+        if label.chars().count() > width {
+            label = label
+                .chars()
+                .take(width.saturating_sub(1))
+                .collect::<String>()
+                + "…";
+        }
+        let x = footer
+            .right()
+            .saturating_sub(label.chars().count().min(width) as u16);
+        let key = (url.clone(), x, footer.y);
+        if self.link_preview.as_ref() == Some(&key) {
+            return;
+        }
+        self.link_preview = Some(key);
+        effects.emit(effects::Effect::HyperlinkPreview {
+            url,
+            label,
+            x,
+            y: footer.y,
+        });
     }
 
     /// Emits a pointer-shape change when the pointer enters or leaves a
@@ -2333,6 +2449,7 @@ impl App {
 
         self.tabs[index].cancel = Some(handle.cancel.clone());
         self.tabs[index].status = TabStatus::Running;
+        self.tabs[index].run_started = Some(Instant::now());
         self.chrome_interrupted = false;
         self.trust.turns_used = runtime.turns_used();
         if index == self.active_tab {
@@ -2399,6 +2516,7 @@ impl App {
                             kind: BlockKind::Assistant,
                             body: text.clone(),
                         });
+                        tab.note_activity(&text);
                     }
                 }
                 if let Some(block_index) = block_index {
@@ -2418,6 +2536,7 @@ impl App {
                     body: format!("$ {command}\n  running · timeout {timeout_secs}s"),
                 });
                 tab.tool_blocks.insert(call_id.clone(), block_index);
+                tab.last_activity = Some(command.lines().next().unwrap_or_default().to_string());
                 tab.tool_cards
                     .insert(block_index, ToolCard::new(call_id, command, timeout_secs));
                 scroll = true;
@@ -2446,7 +2565,8 @@ impl App {
                 scroll = true;
             }
             AgentEvent::Usage(usage) => {
-                let started = *self.usage_started.get_or_insert_with(Instant::now);
+                let now = Instant::now();
+                let started = *self.usage_started.get_or_insert(now);
                 self.trust.usage_reported = true;
                 self.trust.elapsed = Some(started.elapsed());
                 self.trust.tokens_in = self.trust.tokens_in.saturating_add(usage.input_tokens);
@@ -2457,6 +2577,15 @@ impl App {
                 }
                 self.trust.context_used =
                     usage.input_tokens.saturating_add(usage.output_tokens) as usize;
+
+                // Per-tab metrics feed mission control and can never be the
+                // session-global aggregate by accident.
+                let tab = &mut self.tabs[index];
+                let tab_started = *tab.run_started.get_or_insert(now);
+                tab.usage_reported = true;
+                tab.elapsed = Some(tab_started.elapsed());
+                tab.tokens_in = tab.tokens_in.saturating_add(usage.input_tokens);
+                tab.tokens_out = tab.tokens_out.saturating_add(usage.output_tokens);
             }
             AgentEvent::Error(message) => {
                 {
@@ -2466,6 +2595,7 @@ impl App {
                         kind: BlockKind::Error,
                         body: message.clone(),
                     });
+                    tab.note_activity(&message);
                 }
                 if is_active {
                     let first = message.lines().next().unwrap_or(&message);
@@ -2481,6 +2611,7 @@ impl App {
                     kind: BlockKind::Notice,
                     body: message.clone(),
                 });
+                self.tabs[index].note_activity(&message);
                 if is_active {
                     self.set_status(message, Duration::from_secs(4));
                 }
@@ -2512,6 +2643,9 @@ impl App {
                             tab.block_attachments
                                 .insert(index, message.attachments.clone());
                         }
+                    }
+                    if let Some(started) = tab.run_started {
+                        tab.elapsed = Some(started.elapsed());
                     }
                     (tab.runtime.as_ref().map(AgentRuntime::turns_used), queued)
                 };
@@ -2563,17 +2697,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
     let capabilities = effects::probe_with_graphics(graphics_allowed);
     guard.set_capabilities(capabilities.clone());
 
-    // Query graphics only after entering the alternate screen; a failure or a
-    // halfblock-only terminal simply yields the styled text placeholder.
-    let face = if graphics_allowed {
-        ratatui_image::picker::Picker::from_query_stdio()
-            .ok()
-            .and_then(|picker| Face::load(&picker))
-    } else {
-        None
-    };
-
-    let mut app = App::new(deps, face);
+    let mut app = App::new(deps);
     app.set_capabilities(capabilities);
     let mut subagent_events = app.deps.subagent_events.take();
     let mut skill_invocations = app.deps.skill_invocations.take();
@@ -2677,6 +2801,9 @@ async fn event_loop(
                                     app.set_status("could not start turn", Duration::from_secs(4));
                                 }
                             }
+                            AppAction::ReadClipboard { mime_types } => {
+                                effects.emit(effects::Effect::ReadClipboard { mime_types });
+                            }
                             AppAction::Quit | AppAction::None => {}
                         }
                     }
@@ -2692,6 +2819,9 @@ async fn event_loop(
                                     app.push_block(BlockKind::Error, error.to_string());
                                     app.set_status("could not start turn", Duration::from_secs(4));
                                 }
+                            }
+                            AppAction::ReadClipboard { mime_types } => {
+                                effects.emit(effects::Effect::ReadClipboard { mime_types });
                             }
                             AppAction::Quit | AppAction::InvokeSkill { .. } | AppAction::None => {}
                         }
@@ -2712,7 +2842,10 @@ async fn event_loop(
             }
             maybe = next_subagent_event(subagent_rx) => {
                 if let Some(event) = maybe {
-                    app.apply_subagent_event(event);
+                    if let Some(finished) = app.apply_subagent_event(event) {
+                        let now = Instant::now();
+                        app.notify_subagent_finished(&finished, effects, now);
+                    }
                     app.dispatch_pending(ui_tx);
                 }
             }
@@ -2728,6 +2861,7 @@ async fn event_loop(
         app.sync_pointer(effects);
         let now = Instant::now();
         app.sync_chrome(effects, now);
+        app.sync_link_preview(effects);
         app.tick_chrome(effects, now);
     }
     Ok(())
@@ -2873,15 +3007,14 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_top_rail(frame, &mut areas, app);
     render_main(frame, &mut areas, app);
     let trust_highlight = app.trust_copy_focus.or_else(|| app.hovered_copy_field());
-    // The face is a pixel surface too: with graphics off the rail keeps its
-    // text fallback instead of drawing through the image protocol.
-    let mut hidden_face = None;
-    let face = if app.graphics_enabled() {
-        &mut app.face
-    } else {
-        &mut hidden_face
-    };
-    let copies = trust_panel::render(frame, areas.trust, &app.trust, face, trust_highlight);
+    // The face is a pixel surface too, but it now goes through the shared
+    // graphics layer. With graphics off (or unusable) the rail keeps its text
+    // fallback instead of drawing through a second image protocol.
+    let face_pixels = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    app.face_rect = face_pixels
+        .then(|| trust_panel::face_area(areas.trust))
+        .flatten();
+    let copies = trust_panel::render(frame, areas.trust, &app.trust, trust_highlight, face_pixels);
     app.trust_copy_hitboxes = copies;
     render_composer(frame, &areas, app);
     render_tab_tooltip(frame, app);
@@ -3618,7 +3751,7 @@ mod tests {
     }
 
     fn sample_app() -> App {
-        let mut app = App::new(fixed_deps(), None);
+        let mut app = App::new(fixed_deps());
         // Keep snapshots deterministic: a real session has a time-ordered id
         // and a temp path, so pin the displayed values.
         app.trust.session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
@@ -3651,22 +3784,19 @@ mod tests {
             SkillLoader::with_roots(root.join("user-skills"), workspace.join(".agents/skills"));
         let provider_factory: ProviderFactory =
             Arc::new(|_, _| Err(anyhow::anyhow!("no provider in TUI tests")));
-        App::new(
-            TuiDeps {
-                config: Arc::new(RwLock::new(config)),
-                session,
-                workspace,
-                sandbox_posture: "bubblewrap".to_string(),
-                provider_factory,
-                sandbox: Arc::new(sandbox),
-                system_prompt: "You are Brokk.".to_string(),
-                subagent_events: None,
-                skill_invocations: None,
-                skills: Arc::new(RwLock::new(loader)),
-                config_path: None,
-            },
-            None,
-        )
+        App::new(TuiDeps {
+            config: Arc::new(RwLock::new(config)),
+            session,
+            workspace,
+            sandbox_posture: "bubblewrap".to_string(),
+            provider_factory,
+            sandbox: Arc::new(sandbox),
+            system_prompt: "You are Brokk.".to_string(),
+            subagent_events: None,
+            skill_invocations: None,
+            skills: Arc::new(RwLock::new(loader)),
+            config_path: None,
+        })
     }
 
     fn app_with_override_skill() -> App {
@@ -3698,22 +3828,19 @@ mod tests {
         let loader = SkillLoader::with_roots(user_skills, workspace.join(".agents/skills"));
         let provider_factory: ProviderFactory =
             Arc::new(|_, _| Err(anyhow::anyhow!("no provider in TUI tests")));
-        App::new(
-            TuiDeps {
-                config: Arc::new(RwLock::new(config)),
-                session,
-                workspace,
-                sandbox_posture: "bubblewrap".to_string(),
-                provider_factory,
-                sandbox: Arc::new(sandbox),
-                system_prompt: "You are Brokk.".to_string(),
-                subagent_events: None,
-                skill_invocations: None,
-                skills: Arc::new(RwLock::new(loader)),
-                config_path: None,
-            },
-            None,
-        )
+        App::new(TuiDeps {
+            config: Arc::new(RwLock::new(config)),
+            session,
+            workspace,
+            sandbox_posture: "bubblewrap".to_string(),
+            provider_factory,
+            sandbox: Arc::new(sandbox),
+            system_prompt: "You are Brokk.".to_string(),
+            subagent_events: None,
+            skill_invocations: None,
+            skills: Arc::new(RwLock::new(loader)),
+            config_path: None,
+        })
     }
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -4142,31 +4269,41 @@ mod tests {
         emitter.recording_effects().unwrap().to_vec()
     }
 
+    fn graphics_text(effect: &effects::Effect) -> String {
+        let caps = effects::Capabilities {
+            kitty_graphics: true,
+            ..effects::Capabilities::default()
+        };
+        effects::sequence_for(effect, &caps).unwrap_or_default()
+    }
+
     #[test]
     fn pixel_chrome_appears_on_kitty_after_the_debounce_and_overlays_replace_it() {
         let mut app = graphical_app();
         // The first frame changes the target and waits for the size to settle.
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 0);
-        assert!(flush_graphics(&mut app).is_empty());
+        // The face is placed immediately through the shared layer; the shell
+        // chrome still waits for the size to settle.
+        assert_eq!(app.chrome().layer().placement_count(), 1);
+        assert!(!flush_graphics(&mut app).is_empty());
 
         // The second stable frame generates the full shell: backdrop + four
-        // cards + the composer focus glow.
+        // cards + the composer focus glow + the face.
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 6);
+        assert_eq!(app.chrome().layer().placement_count(), 7);
         let effects = flush_graphics(&mut app);
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence) if sequence.contains("a=t,f=100")
+                effects::Effect::Graphics(g) if graphics_text(&effects::Effect::Graphics(g.clone())).contains("a=t,f=100")
             )),
             "PNG is transmitted: {effects:?}"
         );
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence)
-                    if sequence.contains("a=p") && sequence.contains("z=-10")
+                effects::Effect::Graphics(g)
+                    if graphics_text(&effects::Effect::Graphics(g.clone())).contains("a=p") && graphics_text(&effects::Effect::Graphics(g.clone())).contains("z=-10")
             )),
             "the backdrop sits behind everything: {effects:?}"
         );
@@ -4202,7 +4339,7 @@ mod tests {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence) if sequence.contains("a=d")
+                effects::Effect::Graphics(g) if graphics_text(&effects::Effect::Graphics(g.clone())).contains("a=d")
             )),
             "shell chrome is deleted: {effects:?}"
         );
@@ -4219,9 +4356,9 @@ mod tests {
         // Closing the overlay restores the shell after the debounce.
         app.palette.close();
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 0);
+        assert_eq!(app.chrome().layer().placement_count(), 1);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 6);
+        assert_eq!(app.chrome().layer().placement_count(), 7);
     }
 
     #[test]
@@ -4229,7 +4366,7 @@ mod tests {
         let mut app = graphical_app();
         draw(&mut app, 120, 40);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 6);
+        assert_eq!(app.chrome().layer().placement_count(), 7);
         let before: Vec<_> = app
             .chrome()
             .layer()
@@ -4241,7 +4378,7 @@ mod tests {
         app.tabs.push(AgentTab::new("sub", "subagent"));
         app.active_tab = 1;
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 6);
+        assert_eq!(app.chrome().layer().placement_count(), 7);
         let after: Vec<_> = app
             .chrome()
             .layer()
@@ -4311,8 +4448,8 @@ mod tests {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence)
-                    if sequence.contains(&format!("a=d,d=i,i={}", old_glow.0))
+                effects::Effect::Graphics(g)
+                    if graphics_text(&effects::Effect::Graphics(g.clone())).contains(&format!("a=d,d=i,i={}", old_glow.0))
             )),
             "the old glow image is released: {effects:?}"
         );
@@ -4520,6 +4657,25 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_focus_reaches_inline_images_and_enter_opens_zoom() {
+        let mut app = sample_app();
+        let attachment = test_attachment(&app, "zoom-keyboard", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+        draw(&mut app, 120, 30);
+        let targets = transcript_focus_targets(&app.transcript_hitboxes);
+        let index = targets
+            .iter()
+            .position(|hitbox| matches!(hitbox.action, HitboxAction::ZoomImage { .. }))
+            .expect("inline image is keyboard reachable");
+        app.transcript_focus = Some(index);
+
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::None);
+        assert!(app.zoom_open(), "Enter on the focused image opens zoom");
+    }
+
+    #[test]
     fn clicking_the_zoom_overlay_closes_it_without_selecting() {
         let mut app = sample_app();
         let attachment = test_attachment(&app, "zoom-click", 80, 40);
@@ -4547,15 +4703,15 @@ mod tests {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence) if sequence.contains("a=t,f=100")
+                effects::Effect::Graphics(g) if graphics_text(&effects::Effect::Graphics(g.clone())).contains("a=t,f=100")
             )),
             "the visible image is transmitted: {effects:?}"
         );
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence)
-                    if sequence.contains("a=p") && sequence.contains("x=0,y=0")
+                effects::Effect::Graphics(g)
+                    if graphics_text(&effects::Effect::Graphics(g.clone())).contains("a=p") && graphics_text(&effects::Effect::Graphics(g.clone())).contains("x=0,y=0")
             )),
             "a sliced placement is emitted: {effects:?}"
         );
@@ -4575,7 +4731,7 @@ mod tests {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence) if sequence.contains("a=d,d=p")
+                effects::Effect::Graphics(g) if graphics_text(&effects::Effect::Graphics(g.clone())).contains("a=d,d=p")
             )),
             "the placement is deleted: {effects:?}"
         );
@@ -4591,7 +4747,7 @@ mod tests {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence) if sequence.contains("a=d,d=i")
+                effects::Effect::Graphics(g) if graphics_text(&effects::Effect::Graphics(g.clone())).contains("a=d,d=i")
             )),
             "tab switch deletes the image: {effects:?}"
         );
@@ -4613,7 +4769,7 @@ mod tests {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence) if sequence.contains("a=d")
+                effects::Effect::Graphics(g) if graphics_text(&effects::Effect::Graphics(g.clone())).contains("a=d")
             )),
             "mission control culls the inline placement: {effects:?}"
         );
@@ -4639,8 +4795,8 @@ mod tests {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence)
-                    if sequence.contains("a=p") && sequence.contains("z=10")
+                effects::Effect::Graphics(g)
+                    if graphics_text(&effects::Effect::Graphics(g.clone())).contains("a=p") && graphics_text(&effects::Effect::Graphics(g.clone())).contains("z=10")
             )),
             "zoom is drawn above text: {effects:?}"
         );
@@ -4652,7 +4808,7 @@ mod tests {
         assert!(
             !effects.iter().any(|effect| matches!(
                 effect,
-                effects::Effect::Graphics(sequence) if sequence.contains("z=10")
+                effects::Effect::Graphics(g) if graphics_text(&effects::Effect::Graphics(g.clone())).contains("z=10")
             )),
             "zoom placement is gone: {effects:?}"
         );
@@ -4912,7 +5068,7 @@ mod tests {
         let mut deps = fixed_deps();
         let (tx, rx) = mpsc::unbounded_channel();
         deps.skill_invocations = Some(rx);
-        let mut app = App::new(deps, None);
+        let mut app = App::new(deps);
         let mut rx = app.deps.skill_invocations.take();
 
         tx.send(("deploy".to_string(), "workspace".to_string()))
@@ -5161,6 +5317,66 @@ mod tests {
         type_text(&mut app, "scroll to bottom");
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.is_following_tail());
+    }
+
+    #[test]
+    fn direct_shortcuts_and_palette_actions_share_one_dispatch_path() {
+        // Tab navigation.
+        let mut direct = sample_app();
+        direct.tabs.push(AgentTab::new("sub", "subagent"));
+        direct.handle_key(key(KeyCode::Tab, KeyModifiers::CONTROL));
+        let mut via_palette = sample_app();
+        via_palette.tabs.push(AgentTab::new("sub", "subagent"));
+        via_palette.apply_app_action(PaletteAction::NextTab);
+        assert_eq!(direct.active_tab, via_palette.active_tab);
+        assert_eq!(direct.active_tab, 1);
+
+        // Scroll top.
+        let mut direct = sample_app();
+        direct.scroll = 5;
+        direct.follow_tail = false;
+        direct.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+        let mut via_palette = sample_app();
+        via_palette.scroll = 5;
+        via_palette.follow_tail = false;
+        via_palette.apply_app_action(PaletteAction::ScrollTop);
+        assert_eq!(direct.scroll, via_palette.scroll);
+        assert_eq!(direct.is_following_tail(), via_palette.is_following_tail());
+
+        // Quit.
+        let mut direct = sample_app();
+        let direct_action = direct.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let mut via_palette = sample_app();
+        let palette_action = via_palette.apply_app_action(PaletteAction::Quit);
+        assert_eq!(direct_action, AppAction::Quit);
+        assert_eq!(direct_action, palette_action);
+        assert!(direct.quit && via_palette.quit);
+
+        // Trust copy (Ctrl+Y vs the palette's session GUID entry).
+        let mut direct = sample_app();
+        direct.trust_copy_focus = Some(trust_panel::CopyField::SessionGuid);
+        let direct_action = direct.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let mut via_palette = sample_app();
+        let palette_action = via_palette.apply_app_action(PaletteAction::CopySessionId);
+        assert_eq!(direct_action, palette_action);
+        assert_eq!(direct.trust_copy_focus, via_palette.trust_copy_focus);
+    }
+
+    #[test]
+    fn ctrl_v_requests_a_kitty_clipboard_read_without_breaking_text_paste() {
+        let mut app = sample_app();
+        let action = app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        let AppAction::ReadClipboard { mime_types } = action else {
+            panic!("Ctrl+V must request clipboard data, got {action:?}");
+        };
+        assert!(
+            mime_types.iter().any(|mime| mime == "image/png"),
+            "{mime_types:?}"
+        );
+
+        // Ordinary bracketed text paste still inserts text.
+        app.handle_paste("hello from the clipboard");
+        assert_eq!(app.composer.text(), "hello from the clipboard");
     }
 
     #[test]
@@ -5861,7 +6077,7 @@ mod tests {
             let provider = provider.clone();
             Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
         };
-        let mut app = App::new(deps, None);
+        let mut app = App::new(deps);
         let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
 
         // A running call has no retry; a finished failed call does while idle.
@@ -5918,7 +6134,7 @@ mod tests {
             let provider = provider.clone();
             Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
         };
-        let mut app = App::new(deps, None);
+        let mut app = App::new(deps);
         let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
         apply_failed_tool_call(&mut app, "call-7", "cargo test --quiet");
         let _ = draw(&mut app, 120, 30);
@@ -5977,7 +6193,7 @@ mod tests {
             let provider = provider.clone();
             Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
         };
-        let mut app = App::new(deps, None);
+        let mut app = App::new(deps);
         let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
 
         app.start_turn_in(0, "first".to_string(), &tx).unwrap();
@@ -6030,7 +6246,7 @@ mod tests {
             let provider = provider.clone();
             Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
         };
-        let mut app = App::new(deps, None);
+        let mut app = App::new(deps);
         let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
         apply_failed_tool_call(&mut app, "call-5", "sleep 1");
         let _ = draw(&mut app, 120, 30);
@@ -7076,7 +7292,7 @@ mod tests {
             let provider = provider.clone();
             Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
         };
-        let mut app = App::new(deps, None);
+        let mut app = App::new(deps);
         let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
 
         app.start_turn_in(0, "first".to_string(), &tx).unwrap();

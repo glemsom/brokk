@@ -307,7 +307,7 @@ pub enum HitboxAction {
     /// Switch to a tab.
     ActivateTab(usize),
     /// Focus a toast.
-    FocusToast(usize),
+    FocusToast(super::mission::ToastId),
     /// Focus a mission-control card.
     MissionCard(usize),
     /// Open the zoom overlay for an inline attachment.
@@ -1319,7 +1319,12 @@ mod tests {
             HitboxAction::Expand { key: "code".into() },
         ));
         registry.push(hit(rect, PRIORITY_CONTROL, 1, HitboxAction::ActivateTab(1)));
-        registry.push(hit(rect, PRIORITY_OVERLAY, 0, HitboxAction::FocusToast(0)));
+        registry.push(hit(
+            rect,
+            PRIORITY_OVERLAY,
+            0,
+            HitboxAction::FocusToast(crate::tui::mission::ToastId(0)),
+        ));
 
         assert_eq!(registry.hit(3, 3).unwrap().priority, PRIORITY_OVERLAY);
 

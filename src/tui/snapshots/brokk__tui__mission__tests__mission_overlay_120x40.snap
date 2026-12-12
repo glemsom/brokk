@@ -21,10 +21,10 @@ expression: text
 │                     │  turns 2 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │ gpt-5              ││
 │                     │  last  Brokk is ready.                                                   │Hit  —              ││
 │                     │  worker1 (subagent)                                                  done│▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│                     │  turns 0 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │ 2 / 250            ││
+│                     │  turns 0 / 250 · tokens in 2.0k out 90 · elapsed 2.5s                    │ 2 / 250            ││
 │                     │  last  worker 1 result line                                              │▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
 │                     │  worker2 (subagent)                                                  done│.0k    OUT  1.4k    ││
-│                     │  turns 0 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │200.0k 0.0%         ││
+│                     │  turns 0 / 250 · tokens in 4.0k out 180 · elapsed 3.5s                   │200.0k 0.0%         ││
 │                     │  last  worker 2 result line                                              │▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
 │                     ╰ ↑↓ select · Enter focus · Esc close ─────────────────────────────────────╯────────────────────╯│
 │                                                                                       │ │                            │

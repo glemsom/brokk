@@ -13,6 +13,15 @@ use super::*;
 use crate::subagent::JobState;
 use crate::tui::settings::SettingsAction;
 
+/// A subagent that reached a terminal state, for out-of-band notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedSubagent {
+    /// The subagent tab's name.
+    pub name: String,
+    /// Whether the job failed.
+    pub failed: bool,
+}
+
 impl App {
     pub(crate) fn apply_settings_action(&mut self, action: Option<SettingsAction>) -> AppAction {
         match action {
@@ -135,45 +144,75 @@ impl App {
     /// so `start_turn_in` and the per-tab queue work unchanged. Job events are
     /// routed through the same [`Self::apply_agent_event`] path as the main
     /// agent, so markdown/tool/error rendering is identical.
-    pub fn apply_subagent_event(&mut self, event: SubagentUiEvent) {
+    pub fn apply_subagent_event(&mut self, event: SubagentUiEvent) -> Option<FinishedSubagent> {
         match event {
-            SubagentUiEvent::Spawned(info) => self.add_subagent_tab(info),
+            SubagentUiEvent::Spawned(info) => {
+                self.add_subagent_tab(info);
+                None
+            }
             SubagentUiEvent::Event { id, event } => {
                 if let Some(index) = self.subagent_tabs.get(&id).copied() {
                     self.apply_agent_event(index, event);
                 }
+                None
             }
             SubagentUiEvent::Finished { id, state } => {
-                if let Some(index) = self.subagent_tabs.get(&id).copied() {
-                    let name = {
-                        let tab = &mut self.tabs[index];
-                        // A queued follow-up may already have started on this
-                        // tab; do not let the old job's finish overwrite it.
-                        if tab.cancel.is_none() {
-                            tab.status = match state {
-                                JobState::Running => TabStatus::Running,
-                                JobState::Done => TabStatus::Done,
-                                JobState::Failed => TabStatus::Failed,
-                            };
-                        }
-                        tab.name.clone()
-                    };
-                    if index == self.active_tab {
-                        self.set_status(
-                            format!("subagent {name} {}", state.as_str()),
-                            Duration::from_secs(3),
-                        );
+                let index = self.subagent_tabs.get(&id).copied()?;
+                let name = {
+                    let tab = &mut self.tabs[index];
+                    // A queued follow-up may already have started on this
+                    // tab; do not let the old job's finish overwrite it.
+                    if tab.cancel.is_none() {
+                        tab.status = match state {
+                            JobState::Running => TabStatus::Running,
+                            JobState::Done => TabStatus::Done,
+                            JobState::Failed => TabStatus::Failed,
+                        };
                     }
-                    // Completion and failure raise a capped, clickable toast.
-                    // Running finishes are not a terminal transition.
-                    match state {
-                        JobState::Done => self.raise_subagent_toast(index, false),
-                        JobState::Failed => self.raise_subagent_toast(index, true),
-                        JobState::Running => {}
+                    tab.name.clone()
+                };
+                if index == self.active_tab {
+                    self.set_status(
+                        format!("subagent {name} {}", state.as_str()),
+                        Duration::from_secs(3),
+                    );
+                }
+                // Completion and failure raise a capped, clickable toast.
+                // Running finishes are not a terminal transition.
+                match state {
+                    JobState::Done => {
+                        self.raise_subagent_toast(index, false);
+                        Some(FinishedSubagent {
+                            name,
+                            failed: false,
+                        })
                     }
+                    JobState::Failed => {
+                        self.raise_subagent_toast(index, true);
+                        Some(FinishedSubagent { name, failed: true })
+                    }
+                    JobState::Running => None,
                 }
             }
         }
+    }
+
+    /// Emits the optional desktop notification for a finished subagent.
+    ///
+    /// The in-app toast is always raised; this only adds the out-of-band
+    /// notification path, gated by focus, settings, and the shared rate limit.
+    pub fn notify_subagent_finished(
+        &mut self,
+        finished: &FinishedSubagent,
+        effects: &mut effects::Effects,
+        now: Instant,
+    ) -> bool {
+        self.terminal_chrome.notify_subagent_finished(
+            finished.name.clone(),
+            finished.failed,
+            effects,
+            now,
+        )
     }
 
     fn add_subagent_tab(&mut self, info: SubagentTabInfo) {

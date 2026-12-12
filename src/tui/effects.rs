@@ -89,10 +89,13 @@ impl Capabilities {
         let family = env.family();
         let sync = decrqm_supported(replies, 2026);
         let focus = decrqm_supported(replies, 1004);
-        let graphics_query = replies.contains("\x1b_G");
-        let graphics_ok = replies.contains("\x1b_Gi=31;OK");
+        // The graphics query is answered by the terminal; a query echo alone
+        // (or an error reply) is not enough to enable pixel graphics.
+        let graphics_reply = parse_kitty_graphics_reply(replies);
+        let graphics_ok = graphics_reply == Some(true);
         let cell_size = parse_cell_size(replies);
-        let recognized = sync.is_some() || focus.is_some() || graphics_query || cell_size.is_some();
+        let recognized =
+            sync.is_some() || focus.is_some() || graphics_reply.is_some() || cell_size.is_some();
 
         if !recognized {
             return caps;
@@ -101,7 +104,11 @@ impl Capabilities {
         let modern = matches!(family, TerminalFamily::Kitty | TerminalFamily::Ghostty);
         caps.synchronized_output = sync.unwrap_or(modern);
         caps.focus_reporting = focus.unwrap_or(modern);
-        caps.kitty_graphics = if graphics_query { graphics_ok } else { modern };
+        caps.kitty_graphics = if graphics_reply.is_some() {
+            graphics_ok
+        } else {
+            modern
+        };
         caps.cell_size = cell_size;
 
         match family {
@@ -215,16 +222,57 @@ fn decrqm_supported(replies: &str, mode: u16) -> Option<bool> {
     }
 }
 
-/// Parses a `CSI 6 ; height ; width t` cell-size report.
-fn parse_cell_size(replies: &str) -> Option<CellSize> {
-    let needle = "\x1b[6;";
+/// Parses the answer to the Kitty graphics query.
+///
+/// Kitty replies with `ESC _ G i=31 ; OK ESC \`; an error reply carries an
+/// error code instead (`EINVAL`, `ENOTSUP`, ...). The query id `31` is ours.
+fn parse_kitty_graphics_reply(replies: &str) -> Option<bool> {
+    let needle = "\x1b_Gi=31;";
     let start = replies.find(needle)?;
+    let after = &replies[start + needle.len()..];
+    let end = after
+        .find("\x1b\\")
+        .or_else(|| after.find('\x07'))
+        .unwrap_or(after.len());
+    let status = after[..end].split(';').next().unwrap_or("").trim();
+    Some(status == "OK")
+}
+
+/// Parses a `CSI 6 ; height ; width t` cell-size report (`CSI 16 t`).
+fn parse_csi_6_cell_size(replies: &str) -> Option<CellSize> {
+    parse_csi_pair(replies, 6).map(|(height, width)| CellSize { width, height })
+}
+
+/// Parses a `CSI <prefix> ; height ; width t` report into `(height, width)`.
+fn parse_csi_pair(replies: &str, prefix: u16) -> Option<(u16, u16)> {
+    let needle = format!("\x1b[{prefix};");
+    let start = replies.find(&needle)?;
     let after = &replies[start + needle.len()..];
     let end = after.find('t')?;
     let mut parts = after[..end].split(';');
     let height = parts.next()?.parse::<u16>().ok()?;
     let width = parts.next()?.parse::<u16>().ok()?;
-    Some(CellSize { width, height })
+    Some((height, width))
+}
+
+/// Derives the cell pixel size from the terminal's text-area reports.
+///
+/// `CSI 14 t` answers `CSI 4 ; height ; width t` (pixels) and `CSI 18 t`
+/// answers `CSI 8 ; height ; width t` (cells); dividing gives pixels per cell.
+/// `CSI 16 t` (`CSI 6 ; height ; width t`) is used as a direct fallback.
+fn parse_cell_size(replies: &str) -> Option<CellSize> {
+    if let (Some((pixel_h, pixel_w)), Some((cell_h, cell_w))) =
+        (parse_csi_pair(replies, 4), parse_csi_pair(replies, 8))
+    {
+        if cell_h > 0 && cell_w > 0 {
+            let width = pixel_w / cell_w;
+            let height = pixel_h / cell_h;
+            if width > 0 && height > 0 {
+                return Some(CellSize { width, height });
+            }
+        }
+    }
+    parse_csi_6_cell_size(replies)
 }
 
 /// How long the one-shot capability probe may wait for replies.
@@ -237,8 +285,9 @@ fn probe_query_sequence(graphics: bool) -> String {
     let mut out = String::new();
     // DECRQM for synchronized output and focus reporting.
     out.push_str("\x1b[?2026$p\x1b[?1004$p");
-    // Cell size in pixels, primary device attributes.
-    out.push_str("\x1b[16t\x1b[c");
+    // Text area in pixels (CSI 14t) and in cells (CSI 18t), plus the direct
+    // cell-size report (CSI 16t) and primary device attributes.
+    out.push_str("\x1b[14t\x1b[18t\x1b[16t\x1b[c");
     if graphics {
         out.push_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     }
@@ -333,6 +382,90 @@ fn stdin_ready(deadline: Instant) -> bool {
         }
     }
 }
+
+/// A source rectangle in image pixels for a sliced kitty placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSourceRect {
+    /// Left edge in source pixels.
+    pub x: u32,
+    /// Top edge in source pixels.
+    pub y: u32,
+    /// Width in source pixels.
+    pub w: u32,
+    /// Height in source pixels.
+    pub h: u32,
+}
+
+/// Where a kitty placement lives, expressed as intent rather than escapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicsPlacement {
+    /// A cell rectangle covering `w` columns by `h` rows.
+    Absolute {
+        /// Left column (zero-based).
+        x: u16,
+        /// Top row (zero-based).
+        y: u16,
+        /// Width in cells.
+        w: u16,
+        /// Height in cells.
+        h: u16,
+    },
+    /// A visible slice cropped from the source image.
+    Sliced {
+        /// Left column (zero-based).
+        x: u16,
+        /// Top row (zero-based).
+        y: u16,
+        /// Width in cells.
+        w: u16,
+        /// Height in cells.
+        h: u16,
+        /// Pixels cropped from the source image.
+        source: ImageSourceRect,
+    },
+    /// A unicode-placeholder placement that scrolls with text.
+    Placeholder {
+        /// Left column (zero-based).
+        x: u16,
+        /// Top row (zero-based).
+        y: u16,
+    },
+}
+
+/// A structured graphics operation. The effects seam, not the graphics
+/// planner, is the only place that turns these into `\x1b_G` escapes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphicsEffect {
+    /// Transmit a PNG asset under `id` (chunked by the effects seam).
+    Transmit {
+        /// Terminal image id.
+        id: u32,
+        /// PNG bytes.
+        png: Vec<u8>,
+    },
+    /// Place a previously transmitted image.
+    Place {
+        /// Terminal image id.
+        id: u32,
+        /// Stacking order; negative draws behind text.
+        z: i32,
+        /// Placement geometry.
+        mode: GraphicsPlacement,
+    },
+    /// Delete an image and all of its placements.
+    Delete {
+        /// Terminal image id.
+        id: u32,
+    },
+    /// Delete one placement but keep the image data cached in the terminal.
+    DeletePlacement {
+        /// Terminal image id.
+        id: u32,
+    },
+}
+
+/// Maximum base64 payload per kitty graphics escape code.
+pub const GRAPHICS_CHUNK_BYTES: usize = 4096;
 
 /// Progress value for `OSC 9;4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -552,6 +685,46 @@ impl TerminalChrome {
         effects.emit(Effect::SetProgress(state));
     }
 
+    /// Emits a desktop notification for a finished subagent when the terminal
+    /// is explicitly unfocused, notifications are enabled, and the shared rate
+    /// limit allows it. This uses the same focus/settings/rate-limit gates as
+    /// active-tab completion notifications.
+    pub fn notify_subagent_finished(
+        &mut self,
+        tab: impl Into<String>,
+        failed: bool,
+        effects: &mut Effects,
+        now: Instant,
+    ) -> bool {
+        if !self.notifications_enabled || self.reported_focus != Some(false) {
+            return false;
+        }
+        if self
+            .last_notification_at
+            .is_some_and(|at| now.saturating_duration_since(at) < CHROME_NOTIFICATION_INTERVAL)
+        {
+            return false;
+        }
+        let tab = tab.into();
+        let state = if failed {
+            ChromeState::Error
+        } else {
+            ChromeState::Done
+        };
+        let body = if failed {
+            "subagent failed"
+        } else {
+            "subagent done"
+        };
+        effects.emit(Effect::Notify {
+            title: format!("brokk · {tab}"),
+            body: body.to_string(),
+        });
+        self.last_notification = Some((state, tab));
+        self.last_notification_at = Some(now);
+        true
+    }
+
     fn maybe_notify(
         &mut self,
         previous: Option<ChromeState>,
@@ -679,10 +852,35 @@ pub enum Effect {
     SetPointerShape(PointerShape),
     /// Enable or disable focus reporting.
     SetFocusReporting(bool),
-    /// An opaque kitty-graphics sequence built by the graphics layer.
-    Graphics(String),
+    /// A structured kitty-graphics operation.
+    Graphics(GraphicsEffect),
     /// Delete all graphics placements.
     CleanupGraphics,
+    /// Request clipboard data from the terminal through `OSC 5522`.
+    ReadClipboard {
+        /// MIME types to request, in preference order.
+        mime_types: Vec<String>,
+    },
+    /// Open an `OSC 8` hyperlink for the text written next.
+    Hyperlink {
+        /// Link target.
+        url: String,
+    },
+    /// Close any open `OSC 8` hyperlink.
+    ResetHyperlink,
+    /// Write a native hyperlink label at one screen cell, restoring the cursor
+    /// afterwards. Ratatui's cell grid has no per-cell hyperlink attribute, so
+    /// this is the feasible native-link surface (hovered/focused link preview).
+    HyperlinkPreview {
+        /// Link target.
+        url: String,
+        /// Visible label.
+        label: String,
+        /// Zero-based column.
+        x: u16,
+        /// Zero-based row.
+        y: u16,
+    },
 }
 
 /// Where effects are written. Tests supply a recording implementation.
@@ -740,6 +938,10 @@ pub fn sequence_for(effect: &Effect, caps: &Capabilities) -> Option<String> {
         Effect::SetPointerShape(_) => caps.pointer_shapes,
         Effect::SetFocusReporting(_) => caps.focus_reporting,
         Effect::Graphics(_) | Effect::CleanupGraphics => caps.is_graphics_usable(),
+        Effect::ReadClipboard { .. } => caps.clipboard_paste,
+        Effect::Hyperlink { .. } | Effect::ResetHyperlink | Effect::HyperlinkPreview { .. } => {
+            caps.hyperlinks
+        }
         _ => true,
     };
     if supported {
@@ -830,9 +1032,97 @@ fn sequence_unchecked(effect: &Effect) -> Option<String> {
                 "\x1b[?1004l".to_string()
             }
         }
-        Effect::Graphics(sequence) => sequence.clone(),
+        Effect::Graphics(effect) => graphics_sequence(effect),
         Effect::CleanupGraphics => "\x1b_Ga=d,d=A\x1b\\".to_string(),
+        Effect::ReadClipboard { mime_types } => {
+            use base64::Engine as _;
+            let payload = if mime_types.is_empty() {
+                ".".to_string()
+            } else {
+                mime_types.join(" ")
+            };
+            let encoded = base64::engine::general_purpose::STANDARD.encode(payload.as_bytes());
+            format!("\x1b]5522;type=read;{encoded}\x1b\\")
+        }
+        Effect::Hyperlink { url } => format!("\x1b]8;;{}\x1b\\", sanitize_text(url)),
+        Effect::ResetHyperlink => "\x1b]8;;\x1b\\".to_string(),
+        Effect::HyperlinkPreview { url, label, x, y } => format!(
+            "\x1b7\x1b[{};{}H\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\\x1b8",
+            y.saturating_add(1),
+            x.saturating_add(1),
+            sanitize_text(url),
+            sanitize_text(label)
+        ),
     })
+}
+
+/// Builds the kitty graphics escapes for a structured graphics effect.
+fn graphics_sequence(effect: &GraphicsEffect) -> String {
+    match effect {
+        GraphicsEffect::Transmit { id, png } => transmit_sequences(*id, png).concat(),
+        GraphicsEffect::Place { id, z, mode } => placement_sequence(*id, *z, *mode),
+        GraphicsEffect::Delete { id } => format!("\x1b_Ga=d,d=i,i={id},q=2\x1b\\"),
+        GraphicsEffect::DeletePlacement { id } => {
+            format!("\x1b_Ga=d,d=p,i={id},p=1,q=2\x1b\\")
+        }
+    }
+}
+
+/// Builds the chunked kitty transmission for a PNG asset.
+pub fn transmit_sequences(id: u32, png: &[u8]) -> Vec<String> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+    let chunks: Vec<&str> = if encoded.is_empty() {
+        vec![""]
+    } else {
+        encoded
+            .as_bytes()
+            .chunks(GRAPHICS_CHUNK_BYTES)
+            .map(|chunk| std::str::from_utf8(chunk).expect("base64 is ASCII"))
+            .collect()
+    };
+    let last = chunks.len().saturating_sub(1);
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            let more = if index == last { 0 } else { 1 };
+            if index == 0 {
+                format!("\x1b_Ga=t,f=100,i={id},q=2,m={more};{chunk}\x1b\\")
+            } else {
+                format!("\x1b_Gm={more};{chunk}\x1b\\")
+            }
+        })
+        .collect()
+}
+
+/// Builds a kitty placement escape from structured geometry.
+pub fn placement_sequence(id: u32, z: i32, mode: GraphicsPlacement) -> String {
+    match mode {
+        GraphicsPlacement::Absolute { x, y, w, h } => format!(
+            "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p=1,z={z},q=2,C=1,c={w},r={h}\x1b\\\x1b8",
+            y.saturating_add(1),
+            x.saturating_add(1),
+        ),
+        GraphicsPlacement::Sliced {
+            x,
+            y,
+            w,
+            h,
+            source,
+        } => format!(
+            "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},p=1,z={z},q=2,C=1,x={},y={},w={},h={},c={w},r={h}\x1b\\\x1b8",
+            y.saturating_add(1),
+            x.saturating_add(1),
+            source.x,
+            source.y,
+            source.w,
+            source.h,
+        ),
+        GraphicsPlacement::Placeholder { x, y } => format!(
+            "\x1b_Ga=p,i={id},p=1,z={z},q=2,U=1,c=1,r=1,x={x},y={y}\x1b\\"
+        ),
+    }
 }
 
 /// Strips escape/control characters from user-visible chrome strings.
@@ -861,6 +1151,10 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::SetFocusReporting(_) => "set_focus_reporting",
         Effect::Graphics(_) => "graphics",
         Effect::CleanupGraphics => "cleanup_graphics",
+        Effect::ReadClipboard { .. } => "read_clipboard",
+        Effect::Hyperlink { .. } => "hyperlink",
+        Effect::ResetHyperlink => "reset_hyperlink",
+        Effect::HyperlinkPreview { .. } => "hyperlink_preview",
     }
 }
 
@@ -1040,15 +1334,12 @@ impl Effects {
         self.restore_colors();
 
         // Terminal chrome is always cleaned up, even when color management is
-        // off: progress must never be left running after quit or panic, and
-        // focus reporting must be switched back off.
-        if self.progress_active {
-            self.emit(Effect::SetProgress(ProgressState::Clear));
-        }
-        if self.focus_reporting {
-            self.emit(Effect::SetFocusReporting(false));
-        }
-
+        // off: clearing progress and switching focus reporting back off is
+        // harmless when neither was active, and it keeps the clean-exit and
+        // panic paths emitting exactly the same cleanup set.
+        self.emit(Effect::SetProgress(ProgressState::Clear));
+        self.emit(Effect::SetFocusReporting(false));
+        self.emit(Effect::ResetHyperlink);
         self.emit(Effect::CleanupGraphics);
     }
 
@@ -1120,6 +1411,10 @@ impl Effects {
             Effect::SetFocusReporting(_) => self.caps.focus_reporting,
             Effect::Graphics(_) | Effect::CleanupGraphics => {
                 self.caps.is_graphics_usable() && self.graphics_enabled
+            }
+            Effect::ReadClipboard { .. } => self.caps.clipboard_paste,
+            Effect::Hyperlink { .. } | Effect::ResetHyperlink | Effect::HyperlinkPreview { .. } => {
+                self.caps.hyperlinks
             }
             _ => true,
         }
@@ -1351,7 +1646,7 @@ mod tests {
         };
         let mut emitter = recording(caps, false);
         emitter.set_graphics_enabled(false);
-        emitter.emit(Effect::Graphics("\x1b_Gi=1;AAAA\x1b\\".to_string()));
+        emitter.emit(Effect::Graphics(GraphicsEffect::Delete { id: 1 }));
         emitter.cleanup();
         assert!(
             effects(&mut emitter).is_empty(),
@@ -1360,10 +1655,10 @@ mod tests {
         );
 
         emitter.set_graphics_enabled(true);
-        emitter.emit(Effect::Graphics("\x1b_Gi=2;BBBB\x1b\\".to_string()));
+        emitter.emit(Effect::Graphics(GraphicsEffect::Delete { id: 2 }));
         assert!(matches!(
             effects(&mut emitter).last(),
-            Some(Effect::Graphics(sequence)) if sequence.contains("Gi=2")
+            Some(Effect::Graphics(GraphicsEffect::Delete { id: 2 }))
         ));
     }
 
@@ -1576,8 +1871,165 @@ mod tests {
         emitter.emit(Effect::SetProgress(ProgressState::Indeterminate));
         emitter.emit(Effect::SetPointerShape(PointerShape::Pointer));
         emitter.emit(Effect::SetFocusReporting(true));
-        emitter.emit(Effect::Graphics("\x1b_Gi=1;AAAA\x1b\\".to_string()));
+        emitter.emit(Effect::Graphics(GraphicsEffect::Delete { id: 1 }));
         assert!(effects(&mut emitter).is_empty());
+    }
+
+    #[test]
+    fn kitty_graphics_reply_ok_and_error_are_distinguished() {
+        assert_eq!(
+            parse_kitty_graphics_reply("\x1b_Gi=31;OK\x1b\\"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_kitty_graphics_reply("\x1b_Gi=31;EINVAL:bad query\x1b\\"),
+            Some(false)
+        );
+        assert_eq!(parse_kitty_graphics_reply("no reply"), None);
+
+        let ok = Capabilities::from_probe_replies("\x1b[?2026;1$y\x1b_Gi=31;OK\x1b\\", kitty_env());
+        assert!(ok.kitty_graphics);
+        let err = Capabilities::from_probe_replies(
+            "\x1b[?2026;1$y\x1b_Gi=31;ENOTSUP:no\x1b\\",
+            kitty_env(),
+        );
+        assert!(!err.kitty_graphics, "an error reply disables pixels");
+    }
+
+    #[test]
+    fn cell_size_is_derived_from_pixel_and_cell_area_replies() {
+        // CSI 14t -> 4;height;width pixels, CSI 18t -> 8;height;width cells.
+        let caps = Capabilities::from_probe_replies(
+            "\x1b[?2026;1$y\x1b_Gi=31;OK\x1b\\\x1b[4;400;800t\x1b[8;40;100t",
+            kitty_env(),
+        );
+        assert_eq!(
+            caps.cell_size,
+            Some(CellSize {
+                width: 8,
+                height: 10
+            })
+        );
+
+        // CSI 16t remains the direct fallback when the area reports are absent.
+        let caps = Capabilities::from_probe_replies("\x1b[6;20;10t", kitty_env());
+        assert_eq!(
+            caps.cell_size,
+            Some(CellSize {
+                width: 10,
+                height: 20
+            })
+        );
+    }
+
+    #[test]
+    fn kitty_clipboard_read_request_encodes_the_mime_list() {
+        use base64::Engine as _;
+        let caps = Capabilities {
+            clipboard_paste: true,
+            ..Capabilities::default()
+        };
+        let effect = Effect::ReadClipboard {
+            mime_types: vec!["image/png".to_string(), "image/jpeg".to_string()],
+        };
+        let sequence = sequence_for(&effect, &caps).expect("clipboard read is supported");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"image/png image/jpeg");
+        assert_eq!(sequence, format!("\x1b]5522;type=read;{encoded}\x1b\\"));
+
+        let listing = Effect::ReadClipboard {
+            mime_types: Vec::new(),
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b".");
+        assert_eq!(
+            sequence_for(&listing, &caps).as_deref(),
+            Some(format!("\x1b]5522;type=read;{encoded}\x1b\\").as_str())
+        );
+        assert_eq!(
+            sequence_for(&effect, &Capabilities::text_only()),
+            None,
+            "text-only terminals never write a clipboard read"
+        );
+    }
+
+    #[test]
+    fn hyperlink_sequences_are_capability_gated_and_reset_cleanly() {
+        let caps = Capabilities {
+            hyperlinks: true,
+            ..Capabilities::default()
+        };
+        assert_eq!(
+            sequence_for(
+                &Effect::Hyperlink {
+                    url: "https://example.com/a".to_string()
+                },
+                &caps,
+            )
+            .as_deref(),
+            Some("\x1b]8;;https://example.com/a\x1b\\")
+        );
+        assert_eq!(
+            sequence_for(&Effect::ResetHyperlink, &caps).as_deref(),
+            Some("\x1b]8;;\x1b\\")
+        );
+        let preview = Effect::HyperlinkPreview {
+            url: "https://example.com/a".to_string(),
+            label: "↗ example".to_string(),
+            x: 2,
+            y: 4,
+        };
+        let sequence = sequence_for(&preview, &caps).unwrap();
+        assert!(sequence.starts_with("\x1b7\x1b[5;3H\x1b]8;;https://example.com/a\x1b\\"));
+        assert!(sequence.ends_with("↗ example\x1b]8;;\x1b\\\x1b8"));
+
+        assert_eq!(sequence_for(&preview, &Capabilities::text_only()), None);
+    }
+
+    #[test]
+    fn subagent_notifications_respect_focus_settings_and_rate_limit() {
+        let caps = Capabilities {
+            progress_osc: true,
+            focus_reporting: true,
+            ..Capabilities::default()
+        };
+        let now = Instant::now();
+
+        let mut emitter = recording(caps.clone(), true);
+        let mut chrome = TerminalChrome::new(true);
+        assert!(
+            !chrome.notify_subagent_finished("worker", false, &mut emitter, now),
+            "unknown focus stays silent"
+        );
+
+        chrome.note_focus(false);
+        assert!(chrome.notify_subagent_finished("worker", false, &mut emitter, now));
+        assert!(
+            !chrome.notify_subagent_finished("worker", true, &mut emitter, now),
+            "the shared rate limit suppresses a burst"
+        );
+        assert!(chrome.notify_subagent_finished(
+            "worker",
+            true,
+            &mut emitter,
+            now + CHROME_NOTIFICATION_INTERVAL
+        ));
+        let notifications: Vec<_> = effects(&mut emitter)
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Notify { title, body } => Some((title.clone(), body.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notifications,
+            vec![
+                ("brokk · worker".to_string(), "subagent done".to_string()),
+                ("brokk · worker".to_string(), "subagent failed".to_string()),
+            ]
+        );
+
+        let mut disabled = TerminalChrome::new(false);
+        disabled.note_focus(false);
+        assert!(!disabled.notify_subagent_finished("worker", false, &mut emitter, now));
     }
 
     fn chrome_caps() -> Capabilities {
