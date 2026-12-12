@@ -1,0 +1,44 @@
+---
+source: src/tui/mod.rs
+expression: text
+---
+  ▸ main  (main orchestrator)                                                              gpt-5  ·  kitty-gfx: active  
+─ /home/brokk/workspace   ────────────────────────────────────────────────────────────────────────────────● LIVE 250ms ─
+╭ main (main orchestrator) ────────────────────────────────────────────────────────╮  ╭ ⌐ TRUST & TELEMETRY ───────────╮
+│✦ brokk                                                                           │  │╭ FACE ────────────────────────╮│
+│Brokk is ready.                                                                   │  ││                              ││
+│                                                                                  │  ││        ◈  B R O K K  ◈       ││
+│This shell already owns the terminal, the brand palette, and the copy pipeline.   │  ││     graphics unavailable     ││
+│The agent loop, streaming, and interrupts arrive with ticket #8 — for now Enter   │  ││                              ││
+│appends a user message to this tab and clears the composer.                       │  ││                              ││
+│                                                                                  │  ││                              ││
+│workspace   /home/brokk/workspace                                                 │  ││                              ││
+│posture     bubblewrap                                                            │  ││                              ││
+│                                                                                  │  ││                              ││
+│Try it: type a message, press Enter. Shift+Enter adds a newline. Drag across      │  │╰──────────────────────────────╯│
+│these rows to copy them with OSC 52.                                              │  │                                │
+│                                                                                  │  │╭ SANDBOX POSTURE ─────────────╮│
+│                                                                                  │  ││🛡 BUBBLEWRAP (isolated)       ││
+│                                                                                  │  ││                              ││
+│                                                                                  │  ││Filesystem: workspace +       ││
+│                                                                                  │  ││session temp writable.        ││
+│                                                                                  │  ││Network: shared / unfiltered. ││
+│                                                                                  │  │╰──────────────────────────────╯│
+│                                                                                  │  │                                │
+│                                                                                  │  │╭ TELEMETRY ───────────────────╮│
+│                                                                                  │  ││Prompt Cache Hit   —          ││
+│                                                                                  │  ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱  ││
+│                                                                                  │  ││Turns / Session Cap   0 / 250 ││
+│                                                                                  │  ││▰▰▰                           ││
+│                                                                                  │  ││                              ││
+│                                                                                  │  ││TOKENS IN  TOKENS OUT         ││
+│                                                                                  │  ││—          —                  ││
+│                                                                                  │  ││                              ││
+│                                                                                  │  │╰──────────────────────────────╯│
+│                                                                                  │  │                                │
+╰ drag to copy · PgUp/PgDn scroll ─────────────────────────────────────────────────╯  ╰────────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter for newline, Enter to execute)          │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter send   Shift+Enter newline   @ files   / skills                        Esc interrupt · Ctrl+C quit · F2 settings

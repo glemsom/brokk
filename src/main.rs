@@ -1,8 +1,9 @@
 //! Brokk command-line entry point.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -11,6 +12,7 @@ use brokk::config::Config;
 use brokk::ctl::{cli, client, CtlArgs, CtlHandler, CtlServer, HostCtl};
 use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
+use brokk::tui::{self, TuiDeps};
 
 /// Brokk: a terminal-native AI assistant for GNU/Linux.
 #[derive(Debug, Parser)]
@@ -107,80 +109,99 @@ fn run(cli: Cli) -> ExitCode {
         Some(path) => Config::load_from(path),
         None => Config::load(),
     };
-
-    match loaded {
-        Ok(config) => match start(&config, cli.yolo_unsafe) {
-            Ok((sandbox, session)) => {
-                // The escape-hatch server lives on the session socket, which
-                // the sandbox already mounts writable; `BROKK_SOCK` tells both
-                // host children and sandboxed bash where it is.
-                let runtime = match tokio::runtime::Runtime::new() {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        eprintln!("brokk: cannot initialize runtime: {error}");
-                        return ExitCode::from(1);
-                    }
-                };
-                let handler: Arc<dyn CtlHandler> = Arc::new(HostCtl::new());
-                let ctl = {
-                    let _guard = runtime.enter();
-                    CtlServer::start(session.socket_path(), handler)
-                };
-                let ctl = match ctl {
-                    Ok(ctl) => ctl,
-                    Err(error) => {
-                        eprintln!("brokk: startup aborted: {error}");
-                        return ExitCode::from(1);
-                    }
-                };
-                std::env::set_var("BROKK_SOCK", ctl.path());
-
-                println!(
-                    "brokk {} — config loaded (provider: {}, model: {}, posture: {}).",
-                    env!("CARGO_PKG_VERSION"),
-                    config.provider.name,
-                    config.provider.model,
-                    sandbox.posture()
-                );
-                println!("{}", sandbox.describe_paths());
-                println!("Escape hatch: BROKK_SOCK={}", ctl.path().display());
-                println!("The TUI lands in ticket #4.");
-
-                if let Err(error) = runtime.block_on(ctl.shutdown()) {
-                    eprintln!("brokk: ctl shutdown failed: {error}");
-                    return ExitCode::from(1);
-                }
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("brokk: startup aborted: {error}");
-                ExitCode::from(1)
-            }
-        },
+    let config = match loaded {
+        Ok(config) => config,
         Err(error) => {
             eprintln!("brokk: {error}");
-            ExitCode::from(1)
+            return ExitCode::from(1);
         }
-    }
-}
+    };
 
-/// Constructs the session-wide sandbox and verifies the host toolchain.
-///
-/// Both failures are fatal: Brokk fails closed rather than running unsandboxed
-/// or with a system prompt that lies about available tools.
-fn start(config: &Config, yolo_unsafe: bool) -> brokk::Result<(Sandbox, Session)> {
-    let workspace = std::env::current_dir()
-        .map_err(|source| brokk::Error::other(format!("cannot determine workspace: {source}")))?;
-    let session = Session::create()?;
+    // Tests and pipelines get a short message instead of an alternate screen,
+    // and always a clean exit.
+    if !std::io::stdout().is_terminal() {
+        println!(
+            "brokk: stdout is not a TTY; the interactive TUI shell (ticket #4) needs a terminal."
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let workspace = match std::env::current_dir() {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            eprintln!("brokk: cannot determine workspace: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let session = match Session::create() {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("brokk: failed to create session: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let socket_path = session.socket_path();
     // Set the socket path before building the sandbox: the sandbox takes its
     // environment snapshot now, and every `bash` call must receive BROKK_SOCK.
-    std::env::set_var("BROKK_SOCK", session.socket_path());
-    let posture = if yolo_unsafe {
+    std::env::set_var("BROKK_SOCK", &socket_path);
+    let posture = if cli.yolo_unsafe {
         Posture::Unsafe
     } else {
         Posture::Bubblewrap
     };
-    let sandbox = Sandbox::with_posture(config, &workspace, session.dir(), posture)?;
-    sandbox.boot_check()?;
-    Ok((sandbox, session))
+    let sandbox = match Sandbox::with_posture(&config, &workspace, session.dir(), posture) {
+        Ok(sandbox) => sandbox,
+        Err(error) => {
+            eprintln!("brokk: startup aborted: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = sandbox.boot_check() {
+        eprintln!("brokk: startup aborted: {error}");
+        return ExitCode::from(1);
+    }
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("brokk: failed to start async runtime: {error}");
+            return ExitCode::from(1);
+        }
+    };
+
+    // The escape-hatch server lives on the session socket, which the sandbox
+    // already mounts writable; `BROKK_SOCK` tells both host children and
+    // sandboxed bash where it is. Start it before the UI owns the terminal.
+    let handler: Arc<dyn CtlHandler> = Arc::new(HostCtl::new());
+    let ctl = {
+        let _guard = runtime.enter();
+        CtlServer::start(socket_path, handler)
+    };
+    let ctl = match ctl {
+        Ok(ctl) => ctl,
+        Err(error) => {
+            eprintln!("brokk: startup aborted: {error}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let deps = TuiDeps {
+        config: Arc::new(RwLock::new(config)),
+        session,
+        workspace,
+        sandbox_posture: sandbox.posture().label().to_string(),
+    };
+
+    let ui_result = runtime.block_on(tui::run(deps));
+    let ctl_result = runtime.block_on(ctl.shutdown());
+
+    if let Err(error) = ui_result {
+        eprintln!("brokk: {error}");
+        return ExitCode::from(1);
+    }
+    if let Err(error) = ctl_result {
+        eprintln!("brokk: ctl shutdown failed: {error}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
 }
