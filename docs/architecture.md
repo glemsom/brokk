@@ -44,6 +44,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
+| `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/assets.rs` | embedded `assets/face.png` |
 | `src/logging.rs` | non-ANSI file logging |
 | `src/error.rs` | shared error type |
@@ -395,6 +396,10 @@ The TUI owns:
   busy queue chip; Enter sends.
 - settings overlay (`Ctrl+S` or `F2`), Esc interrupt, Ctrl+C quit, F6/Ctrl+Y
   copy focus, drag-select copy via OSC 52.
+- `Ctrl+K` command palette (`tui/palette.rs`): fuzzy grouped actions for tab
+  navigation, copy, scrolling, settings, and quit. It owns every key while open
+  (filter text never reaches the composer, picker, or transcript), closes on
+  Esc, and dispatches the same actions as the direct shortcuts.
 - terminal ownership: alt screen, OSC 10/11 set/restore with panic hook,
   mouse capture, kitty keyboard enhancements where supported. Every non-cell
   escape (default colors, graphics cleanup, synchronized output, title,
@@ -450,6 +455,25 @@ The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 panic hook both run the same idempotent cleanup: default fg/bg restore, palette
 / cursor / selection restore, and `CleanupGraphics` (a no-op until graphics
 placements exist). Running cleanup twice is safe.
+
+### Transcript artifact and interaction registry
+
+`tui/transcript.rs` renders one tab into a `TranscriptArtifact`: ordered
+`TranscriptRow`s (`text` is the exact plain copy text, `spans` the styled
+rendering, `links` future rich metadata) plus transcript-relative `Hitbox`es.
+The same module owns welcome/landing rows, text wrapping, markdown row
+assembly, and tool-card body formatting, so there is one source of truth for
+what the transcript says and where it is.
+
+`InteractionRegistry` composes those hitboxes with the frame's tab strips and
+trust-rail copy affordances into screen space, rebuilt every frame. Mouse
+resolution is centralized in `App::handle_mouse`: an open overlay wins, then
+active controls, then transcript hitboxes. A press on the transcript starts a
+drag-selection and defers hitbox activation to release, so drag-select always
+wins; hover never starts a selection. `InteractionRegistry::begin_frame` drops
+hitboxes when the frame size changes, so a resize cannot leave stale controls
+clickable. Copy text is only ever the artifact's plain rows (no escapes or
+decoration).
 
 ### ctl and subagents
 
