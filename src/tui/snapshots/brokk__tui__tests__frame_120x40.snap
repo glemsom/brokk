@@ -3,20 +3,20 @@ source: src/tui/mod.rs
 expression: text
 ---
   ▸ main  (main orchestrator)                                                              gpt-5  ·  kitty-gfx: active  
-─ /home/brokk/workspace   ────────────────────────────────────────────────────────────────────────────────● LIVE 250ms ─
+─ /tmp/brokk-tui-tests/workspace   ───────────────────────────────────────────────────────────────────────● LIVE 250ms ─
 ╭ main (main orchestrator) ────────────────────────────────────────────────────────╮  ╭ ⌐ TRUST & TELEMETRY ───────────╮
 │✦ brokk                                                                           │  │╭ FACE ────────────────────────╮│
 │Brokk is ready.                                                                   │  ││                              ││
 │                                                                                  │  ││        ◈  B R O K K  ◈       ││
-│This shell already owns the terminal, the brand palette, and the copy pipeline.   │  ││     graphics unavailable     ││
-│The agent loop, streaming, and interrupts arrive with ticket #8 — for now Enter   │  ││                              ││
-│appends a user message to this tab and clears the composer.                       │  ││                              ││
+│Type a message and press Enter to start a turn. Brokk streams the answer,         │  ││     graphics unavailable     ││
+│runs bash calls in the workspace, and keeps going until it has a final answer.    │  ││                              ││
+│Esc interrupts a running turn; Ctrl+C quits.                                      │  ││                              ││
 │                                                                                  │  ││                              ││
-│workspace   /home/brokk/workspace                                                 │  ││                              ││
+│workspace   /tmp/brokk-tui-tests/workspace                                        │  ││                              ││
 │posture     bubblewrap                                                            │  ││                              ││
 │                                                                                  │  ││                              ││
-│Try it: type a message, press Enter. Shift+Enter adds a newline. Drag across      │  │╰──────────────────────────────╯│
-│these rows to copy them with OSC 52.                                              │  │                                │
+│Shift+Enter adds a newline. Drag across these rows to copy them with OSC 52.      │  │╰──────────────────────────────╯│
+│                                                                                  │  │                                │
 │                                                                                  │  │╭ SANDBOX POSTURE ─────────────╮│
 │                                                                                  │  ││🛡 BUBBLEWRAP (isolated)       ││
 │                                                                                  │  ││                              ││
@@ -29,10 +29,10 @@ expression: text
 │                                                                                  │  ││Prompt Cache Hit   —          ││
 │                                                                                  │  ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱  ││
 │                                                                                  │  ││Turns / Session Cap   0 / 250 ││
-│                                                                                  │  ││▰▰▰                           ││
+│                                                                                  │  ││                              ││
 │                                                                                  │  ││                              ││
 │                                                                                  │  ││TOKENS IN  TOKENS OUT         ││
-│                                                                                  │  ││—          —                  ││
+│                                                                                  │  ││0          0                  ││
 │                                                                                  │  ││                              ││
 │                                                                                  │  │╰──────────────────────────────╯│
 │                                                                                  │  │                                │

@@ -33,6 +33,14 @@ pub struct TrustInfo {
     pub session_dir: PathBuf,
     /// Provider context window in tokens.
     pub context_window: usize,
+    /// Tokens currently in context (last reported input + output).
+    pub context_used: usize,
+    /// Cumulative input tokens reported by the provider.
+    pub tokens_in: u64,
+    /// Cumulative output tokens reported by the provider.
+    pub tokens_out: u64,
+    /// Cumulative cached tokens, when the provider reports them.
+    pub cached_tokens: Option<u64>,
     /// Turns used this session.
     pub turns_used: u32,
     /// Configured session turn cap.
@@ -69,9 +77,36 @@ impl TrustInfo {
     /// `used / window` for the context row.
     pub fn context_line(&self) -> String {
         format!(
-            "Context Window   0 / {}",
+            "Context Window   {} / {}",
+            format_tokens(self.context_used),
             format_tokens(self.context_window)
         )
+    }
+
+    /// Percentage of the context window currently used.
+    pub fn context_percent(&self) -> f64 {
+        if self.context_window == 0 {
+            return 0.0;
+        }
+        (self.context_used as f64 / self.context_window as f64) * 100.0
+    }
+
+    /// Cache hit percentage (`cached / input`), when reported.
+    pub fn cache_hit_percent(&self) -> Option<f64> {
+        match self.cached_tokens {
+            Some(cached) if self.tokens_in > 0 => {
+                Some((cached as f64 / self.tokens_in as f64) * 100.0)
+            }
+            _ => None,
+        }
+    }
+
+    /// The cache row value: a percentage or `—`.
+    pub fn cache_line(&self) -> String {
+        match self.cache_hit_percent() {
+            Some(percent) => format!("{percent:.1}%"),
+            None => "—".to_string(),
+        }
     }
 
     /// `turns / cap`.
@@ -97,6 +132,11 @@ pub fn format_tokens(tokens: usize) -> String {
     } else {
         tokens.to_string()
     }
+}
+
+/// Formats a cumulative token count (`u64`) compactly.
+pub fn format_token_count(tokens: u64) -> String {
+    format_tokens(tokens.min(usize::MAX as u64) as usize)
 }
 
 /// Reads `.git/HEAD` (walking up from `workspace`) without shelling out.
@@ -280,32 +320,50 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
     frame.render_widget(block, area);
 
     let bar_width = inner.width.saturating_sub(2) as usize;
+    let turn_fraction = if info.turn_cap == 0 {
+        0.0
+    } else {
+        (info.turns_used as f64 / info.turn_cap as f64).clamp(0.0, 1.0)
+    };
+    let turn_filled = ((bar_width.min(28) as f64) * turn_fraction).round() as usize;
+    let context_filled =
+        ((bar_width.min(28) as f64) * (info.context_percent() / 100.0)).round() as usize;
     let text = vec![
         Line::from(vec![
             Span::styled("Prompt Cache Hit   ", theme::muted()),
-            Span::styled("—", theme::text()),
+            Span::styled(info.cache_line(), theme::text()),
         ]),
         Line::from(Span::styled("▱".repeat(bar_width.min(28)), theme::BORDER)),
         Line::from(Span::styled(info.turns_line(), theme::muted())),
-        Line::from(Span::styled(
-            "▰".repeat((bar_width / 8).max(1)),
-            theme::ACCENT,
-        )),
+        Line::from(Span::styled("▰".repeat(turn_filled), theme::ACCENT)),
         Line::from(""),
         Line::from(vec![
             Span::styled("TOKENS IN  ", theme::muted()),
             Span::styled("TOKENS OUT", theme::muted()),
         ]),
         Line::from(vec![
-            Span::styled("—          ", theme::text()),
-            Span::styled("—", theme::text()),
+            Span::styled(
+                format!("{:<11}", format_token_count(info.tokens_in)),
+                theme::text(),
+            ),
+            Span::styled(format_token_count(info.tokens_out), theme::text()),
         ]),
         Line::from(""),
         Line::from(vec![
             Span::styled(info.context_line(), theme::muted()),
-            Span::styled("  · 0.0%", theme::context()),
+            Span::styled(
+                format!("  · {:.1}%", info.context_percent()),
+                theme::context(),
+            ),
         ]),
-        Line::from(Span::styled("▱".repeat(bar_width.min(28)), theme::BORDER)),
+        Line::from(Span::styled(
+            format!(
+                "{}{}",
+                "▰".repeat(context_filled),
+                "▱".repeat(bar_width.min(28).saturating_sub(context_filled))
+            ),
+            theme::CONTEXT,
+        )),
     ];
     frame.render_widget(
         Paragraph::new(text)
@@ -407,6 +465,10 @@ mod tests {
             session_id: "018f0a2c-1234-7abc-9def-0123456789ab".to_string(),
             session_dir: PathBuf::from("/tmp/brokk/018f"),
             context_window: 200_000,
+            context_used: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: None,
             turns_used: 0,
             turn_cap: 250,
             skills: Vec::new(),
@@ -437,6 +499,29 @@ mod tests {
         assert_eq!(info.turns_line(), "Turns / Session Cap   0 / 250");
         assert_eq!(format_tokens(999), "999");
         assert_eq!(format_tokens(1_500_000), "1.5m");
+    }
+
+    #[test]
+    fn live_telemetry_drives_cache_context_and_token_rows() {
+        let mut info = info("bubblewrap");
+        info.context_used = 25_000;
+        info.tokens_in = 1_000;
+        info.tokens_out = 400;
+        info.cached_tokens = Some(250);
+        info.turns_used = 3;
+
+        assert_eq!(info.cache_line(), "25.0%");
+        assert_eq!(info.context_percent(), 12.5);
+        assert!(info.context_line().contains("25.0k / 200.0k"));
+        assert_eq!(info.turns_line(), "Turns / Session Cap   3 / 250");
+        assert_eq!(format_token_count(1_500), "1.5k");
+    }
+
+    #[test]
+    fn missing_usage_renders_dashes_not_zeroes() {
+        let info = info("bubblewrap");
+        assert_eq!(info.cache_line(), "—");
+        assert_eq!(info.cache_hit_percent(), None);
     }
 
     #[test]
