@@ -28,7 +28,7 @@ expression: text
 ╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────╯ ╰────────────────────────────╯
 ▌  ⏳  2 queued  ·  run the tests                                                                    
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ ▸ main  Ask Brokk anything…                                                                      │
+│ Ask Brokk anything…                                                                              │
 │                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter send   Shift+Enter newline   @ files   / skills                      Esc · ^C · Ctrl+S · F6

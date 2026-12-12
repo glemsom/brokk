@@ -1786,21 +1786,8 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let chip_width = 8u16.min(inner.width.saturating_sub(1));
-    if chip_width >= 6 {
-        frame.render_widget(
-            Paragraph::new(Span::styled(" ▸ main ", theme::chip_quiet())),
-            Rect::new(inner.x, inner.y, chip_width, 1),
-        );
-    }
-    let input = Rect::new(
-        inner.x.saturating_add(chip_width),
-        inner.y,
-        inner.width.saturating_sub(chip_width),
-        inner.height,
-    );
-    if input.width > 0 && input.height > 0 {
-        frame.render_widget(app.composer.textarea(), input);
+    if inner.width > 0 && inner.height > 0 {
+        frame.render_widget(app.composer.textarea(), inner);
     }
 
     let footer = areas.footer;
@@ -2669,6 +2656,25 @@ mod tests {
         assert!(areas.trust.width >= 24);
         assert!(areas.main.width >= 40);
         assert_eq!(areas.main.x + areas.main.width + 1, areas.trust.x);
+    }
+
+    #[test]
+    fn composer_has_no_main_chip_and_starts_at_the_left_edge() {
+        let mut app = sample_app();
+        let text = draw(&mut app, 80, 24);
+        let input = app.layout.composer_input;
+        let line = text
+            .lines()
+            .nth(input.y as usize + 1)
+            .expect("composer first row");
+        assert!(!line.contains("▸ main"), "no main chip: {line}");
+        // The cursor cell occupies the innermost column; the prompt text follows
+        // immediately after it on the composer's left edge.
+        assert_eq!(
+            line.chars().nth(input.x as usize + 2),
+            Some('A'),
+            "placeholder starts at the composer's left edge: {line}"
+        );
     }
 
     #[test]
