@@ -834,10 +834,28 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
         .min((canvas_h - inset * 2.0) / 2.0)
         .max(0.0);
 
+    let body_width = canvas - inset * 2.0;
+    let body_height = canvas_h - inset * 2.0;
+
     if let Some(shadow) = surface.shadow {
         let blur = f32::from(shadow.blur).max(0.5);
         for y in 0..height {
             for x in 0..width {
+                // A drop shadow only exists outside its shape. Without this,
+                // a surface with a transparent fill (the focus glow) would
+                // paint its shadow across its whole interior, tinting the
+                // pane behind it.
+                let body_coverage = rounded_rect_coverage(
+                    x as f32,
+                    y as f32,
+                    body_width,
+                    body_height,
+                    radius,
+                    inset,
+                );
+                if body_coverage >= 1.0 {
+                    continue;
+                }
                 let px = x as f32 - shadow.dx as f32;
                 let py = y as f32 - shadow.dy as f32;
                 let distance = rounded_rect_sdf(
@@ -848,7 +866,7 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
                     radius,
                     inset,
                 );
-                let coverage = (1.0 - distance / blur).clamp(0.0, 1.0);
+                let coverage = (1.0 - distance / blur).clamp(0.0, 1.0) * (1.0 - body_coverage);
                 if coverage <= 0.0 {
                     continue;
                 }
@@ -863,8 +881,6 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8> {
         }
     }
 
-    let body_width = canvas - inset * 2.0;
-    let body_height = canvas_h - inset * 2.0;
     for y in 0..height {
         // Vertical gradient from `fill` at the top to `gradient` at the bottom.
         let t = ((y as f32 - inset) / body_height.max(1.0)).clamp(0.0, 1.0);
@@ -1745,6 +1761,37 @@ mod tests {
             decoded.get_pixel(decoded.width() / 2, decoded.height() / 2)[3],
             255,
             "card body is opaque"
+        );
+    }
+
+    #[test]
+    fn focus_glow_does_not_tint_the_whole_pane() {
+        let layout = LayoutAreas {
+            main: Rect::new(0, 0, 80, 20),
+            composer_input: Rect::new(0, 22, 80, 3),
+            ..LayoutAreas::default()
+        };
+        let spec = plan_shell_chrome(&layout, ChromePalette::brand(), Focus::Composer);
+        let glow = spec
+            .surfaces
+            .iter()
+            .find(|surface| surface.key.0 == CHROME_GLOW_COMPOSER_KEY)
+            .expect("composer glow");
+        let cell = CellSize {
+            width: 8,
+            height: 16,
+        };
+        let png = render_chrome_png(glow, cell);
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        let center = decoded.get_pixel(decoded.width() / 2, decoded.height() / 2);
+        assert_eq!(
+            center[3], 0,
+            "focus glow must leave the pane interior untouched, got {center:?}"
+        );
+        let border = decoded.get_pixel(3, decoded.height() / 2);
+        assert!(
+            border[3] > 0,
+            "the focus glow outline must still render, got {border:?}"
         );
     }
 
