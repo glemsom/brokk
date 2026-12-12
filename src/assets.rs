@@ -17,4 +17,40 @@ mod tests {
         assert!(face_png_bytes().starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(face_png_bytes().len() > 1024);
     }
+
+    #[test]
+    fn face_has_no_transparent_blue_matte() {
+        let image = image::load_from_memory(face_png_bytes())
+            .expect("face decodes")
+            .to_rgba8();
+        // The source art carried saturated blue RGB on near-transparent
+        // pixels, which terminals rendered as a blue halo. The asset is
+        // flattened onto the rail background, so every pixel is opaque.
+        for (x, y, pixel) in image.enumerate_pixels() {
+            let [r, g, b, a] = pixel.0;
+            assert_eq!(a, 255, "near-transparent halo pixel at ({x}, {y})");
+            assert!(
+                !(b > 200 && r < 64 && g < 64),
+                "blue matte pixel at ({x}, {y}): {r},{g},{b}"
+            );
+        }
+
+        let ratatui::style::Color::Rgb(r, g, b) = crate::tui::theme::BG else {
+            panic!("rail background must be an RGB color");
+        };
+        let (width, height) = image.dimensions();
+        for (x, y) in [
+            (0, 0),
+            (width - 1, 0),
+            (0, height - 1),
+            (width - 1, height - 1),
+        ] {
+            let pixel = image.get_pixel(x, y).0;
+            assert_eq!(
+                [pixel[0], pixel[1], pixel[2]],
+                [r, g, b],
+                "flattened background at ({x}, {y}) must match the rail"
+            );
+        }
+    }
 }

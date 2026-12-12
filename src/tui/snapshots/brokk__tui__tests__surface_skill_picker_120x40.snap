@@ -6,18 +6,21 @@ expression: text
   ⌂ project                                                                                                             
 ╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
 │                                                                                       │ │                            │
-│                       ██████  ██████   ██████  ██   ██ ██   ██                        │ │          ◈ BROKK ◈         │
+│                       ██████  ██████   ██████  ██   ██ ██   ██                        │ │                            │
 │                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ │                            │
-│                       ██████  ██████  ██    ██ █████   █████                          │ │                            │
+│                       ██████  ██████  ██    ██ █████   █████                          │ │          ◈ BROKK ◈         │
 │                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ │                            │
-│                       ██████  ██   ██  ██████  ██   ██ ██   ██                        │ │╭ SANDBOX POSTURE ─────────╮│
-│                           terminal-native coding assistant                            │ ││🛡 BUBBLEWRAP (isolated)   ││
-│                                                                                       │ ││Writable  workspace + tmp ││
-│                                  Ready when you are.                                  │ │╰──────────────────────────╯│
+│                       ██████  ██   ██  ██████  ██   ██ ██   ██                        │ │                            │
+│                           terminal-native coding assistant                            │ │                            │
 │                                                                                       │ │                            │
-│                  Enter send    @ files    / skills    ⇧Enter newline                  │ │╭ TELEMETRY ───────────────╮│
+│                                  Ready when you are.                                  │ │╭ SANDBOX POSTURE ─────────╮│
+│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                  Enter send    @ files    / skills    ⇧Enter newline                  │ ││Writable  workspace + tmp ││
+│                                                                                       │ │╰──────────────────────────╯│
+│              workspace  /work/project    sandbox  bubblewrap · isolated               │ │                            │
+│                                                                                       │ │╭ TELEMETRY ───────────────╮│
 │                                                                                       │ ││Model  gpt-5              ││
-│              workspace  /work/project    sandbox  bubblewrap · isolated               │ ││Cache Hit  —              ││
+│                                                                                       │ ││Cache Hit  —              ││
 │                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
 │                                                                                       │ ││Turns  0 / 250            ││
 │                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
@@ -29,13 +32,10 @@ expression: text
 │                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
 │                                                                                       │ ││Git Branch  ⑂ main        ││
 │                                                                                       │ ││Session GUID        [copy]││
-│                                                                                       │ ││018f0a2c-1234-7abc-9def-01││
-│                                                                                       │ ││23456789ab                ││
+│                                                                                       │ ││018f0a2c-1234-7abc-9def-0…││
 │                                                                                       │ ││Temp Path           [copy]││
-│                                                                                       │ ││/run/brokk/018f0a2c       ││
-│                                                                                       │ │╰──────────────────────────╯│
-╭ / skills 1 match ─────────────────────────────────────────────────────────────────────╮ │                            │
-│▸ deploy              Deploy the app to staging                                        │ │                            │
+╭ / skills 1 match ─────────────────────────────────────────────────────────────────────╮ ││/run/brokk/018f0a2c       ││
+│▸ deploy              Deploy the app to staging                                        │ │╰──────────────────────────╯│
 ╰ ↑↓ move · Tab/Enter select · Esc close ───────────────────────────────────────────────╯ ╰────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ Ask Brokk anything…                                                                                                  │

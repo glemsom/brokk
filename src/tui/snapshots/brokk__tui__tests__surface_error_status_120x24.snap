@@ -6,20 +6,20 @@ expression: text
   ⌂ workspace                                                                                                           
 ╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
 │◆ provider error                                                                       │ │                            │
-││ provider returned HTTP 500: upstream overloaded                                      │ │          ◈ BROKK ◈         │
+││ provider returned HTTP 500: upstream overloaded                                      │ │                            │
+│                                                                                       │ │          ◈ BROKK ◈         │
+│⇅ network error                                                                        │ │                            │
+││ network connection timed out while contacting the API                                │ │                            │
 │                                                                                       │ │                            │
-│⇅ network error                                                                        │ │╭ SANDBOX POSTURE ─────────╮│
-││ network connection timed out while contacting the API                                │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                       │ │╭ SANDBOX POSTURE ─────────╮│
+│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
 │                                                                                       │ │╰──────────────────────────╯│
 │                                                                                       │ │╭ TELEMETRY ───────────────╮│
 │                                                                                       │ ││Model  gpt-5              ││
 │                                                                                       │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
 │                                                                                       │ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
-│                                                                                       │ ││IN  —    OUT  —           ││
-│                                                                                       │ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
+│                                                                                       │ ││Ctx — · tok —/—           ││
 │                                                                                       │ │╰──────────────────────────╯│
-│                                                                                       │ │                            │
-│                                                                                       │ │                            │
 ╰───────────────────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ Ask Brokk anything…                                                                                                  │

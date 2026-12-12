@@ -6,7 +6,10 @@ expression: "draw(&populated(), 120, 40)"
                                                                                                                         
                                                                                           ╭────────────────────────────╮
                                                                                           │                            │
+                                                                                          │                            │
+                                                                                          │                            │
                                                                                           │          ◈ BROKK ◈         │
+                                                                                          │                            │
                                                                                           │                            │
                                                                                           │                            │
                                                                                           │                            │
@@ -29,11 +32,8 @@ expression: "draw(&populated(), 120, 40)"
                                                                                           │╭ SESSION & VCS PROVENANCE ╮│
                                                                                           ││Git Branch  ⑂ feat/trust-p││
                                                                                           ││Session GUID        [copy]││
-                                                                                          ││0192c1c4-407a-7d91-a3e8-7c││
-                                                                                          ││10f29bd401                ││
+                                                                                          ││0192c1c4-407a-7d91-a3e8-7…││
                                                                                           ││Temp Path           [copy]││
-                                                                                          ││/home/user/.local/state/br││
-                                                                                          ││okk/sessions/0192c1c4-407a││
-                                                                                          ││-7d91-a3e8-7c10f29bd401   ││
+                                                                                          ││/home/user/.local/state/b…││
                                                                                           │╰──────────────────────────╯│
                                                                                           ╰────────────────────────────╯
