@@ -28,6 +28,7 @@ use ratatui::layout::Rect;
 use super::effects::{
     Capabilities, CellSize, Effect, GraphicsEffect, GraphicsPlacement, ImageSourceRect,
 };
+use super::inline_images::fit_cells;
 use super::theme;
 use super::LayoutAreas;
 use crate::assets;
@@ -1116,15 +1117,28 @@ impl ChromeController {
     /// placement sits at `z = -3` so ordinary cells still own text, and an
     /// unusable profile removes any previous face so the text placeholder
     /// remains the fallback.
+    ///
+    /// `rect` is the rail rows reserved for the portrait, not the image size:
+    /// the image is fitted inside it with its aspect ratio intact and centred,
+    /// so a wide rail never stretches the face across the full width.
     pub fn update_face(&mut self, rect: Option<Rect>, caps: &Capabilities) {
         let key = GraphicKey::new(CHROME_FACE_KEY);
         match rect {
             Some(rect) if caps.is_graphics_usable() && rect.width > 0 && rect.height > 0 => {
+                let (w, h) = fit_cells(
+                    assets::FACE_WIDTH,
+                    assets::FACE_HEIGHT,
+                    rect.width,
+                    rect.height,
+                    self.cell,
+                );
+                let w = w.min(rect.width);
+                let h = h.min(rect.height);
                 let mode = PlacementMode::Absolute {
-                    x: rect.x,
-                    y: rect.y,
-                    w: rect.width,
-                    h: rect.height,
+                    x: rect.x.saturating_add(rect.width.saturating_sub(w) / 2),
+                    y: rect.y.saturating_add(rect.height.saturating_sub(h) / 2),
+                    w,
+                    h,
                 };
                 self.layer.place(key, -3, mode, assets::face_png_bytes());
                 self.face_key = Some(GraphicKey::new(CHROME_FACE_KEY));
@@ -1492,13 +1506,20 @@ mod tests {
             .find(|placement| placement.key.0 == CHROME_FACE_KEY)
             .cloned()
             .expect("graphical profile places the face");
+        let (w, h) = fit_cells(
+            crate::assets::FACE_WIDTH,
+            crate::assets::FACE_HEIGHT,
+            rect.width,
+            rect.height,
+            DEFAULT_CELL_SIZE,
+        );
         assert_eq!(
             face.mode,
             PlacementMode::Absolute {
-                x: rect.x,
-                y: rect.y,
-                w: rect.width,
-                h: rect.height,
+                x: rect.x + (rect.width - w) / 2,
+                y: rect.y + (rect.height - h) / 2,
+                w,
+                h,
             }
         );
         assert!(face.z < 0, "the face stays behind ordinary text");
@@ -1535,6 +1556,40 @@ mod tests {
             Effect::Graphics(GraphicsEffect::DeletePlacement { .. })
                 | Effect::Graphics(GraphicsEffect::Delete { .. })
         )));
+    }
+
+    #[test]
+    fn face_placement_fits_the_portrait_without_stretching_it() {
+        let mut controller = ChromeController::default();
+        // A wide, short reservation was the stretched case: the old code
+        // filled it edge to edge, distorting the portrait horizontally.
+        let rect = Rect::new(80, 2, 24, 8);
+        controller.update_face(Some(rect), &graphical_caps());
+        let face = controller
+            .layer()
+            .placements()
+            .find(|placement| placement.key.0 == CHROME_FACE_KEY)
+            .cloned()
+            .expect("graphical profile places the face");
+        let PlacementMode::Absolute { x, y, w, h } = face.mode else {
+            panic!("face uses an absolute placement: {:?}", face.mode);
+        };
+
+        assert!(w < rect.width, "the face must not fill the rail width: {w}");
+        assert_eq!(h, rect.height, "the portrait fills the reserved height");
+
+        let image_aspect =
+            f64::from(crate::assets::FACE_WIDTH) / f64::from(crate::assets::FACE_HEIGHT);
+        let cell = DEFAULT_CELL_SIZE;
+        let displayed_aspect =
+            f64::from(w) * f64::from(cell.width) / (f64::from(h) * f64::from(cell.height));
+        assert!(
+            (displayed_aspect - image_aspect).abs() < 0.1,
+            "cell rectangle keeps the portrait aspect: {displayed_aspect} vs {image_aspect}"
+        );
+
+        assert_eq!(x, rect.x + (rect.width - w) / 2, "centred horizontally");
+        assert_eq!(y, rect.y + (rect.height - h) / 2, "centred vertically");
     }
 
     #[test]

@@ -3,6 +3,12 @@
 /// The face image shown in the TUI trust panel (`assets/face.png`).
 pub const FACE_PNG: &[u8] = include_bytes!("../assets/face.png");
 
+/// Intrinsic pixel width of [`FACE_PNG`], used to preserve its aspect ratio
+/// when placing it on the cell grid.
+pub const FACE_WIDTH: u32 = 795;
+/// Intrinsic pixel height of [`FACE_PNG`].
+pub const FACE_HEIGHT: u32 = 989;
+
 /// Returns the raw PNG bytes of Brokk's face.
 pub fn face_png_bytes() -> &'static [u8] {
     FACE_PNG
@@ -16,6 +22,13 @@ mod tests {
     fn face_is_a_png() {
         assert!(face_png_bytes().starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(face_png_bytes().len() > 1024);
+    }
+
+    #[test]
+    fn face_dimension_constants_match_the_asset() {
+        let image = image::load_from_memory(face_png_bytes()).expect("face decodes");
+        assert_eq!(image.width(), FACE_WIDTH);
+        assert_eq!(image.height(), FACE_HEIGHT);
     }
 
     #[test]
