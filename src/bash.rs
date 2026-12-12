@@ -294,31 +294,12 @@ pub async fn execute(
     })
 }
 
-/// Runs several calls strictly in order, assigning `start_seq + index` to each.
-///
-/// If the token is already cancelled, no further calls are started. This is the
-/// helper the agent loop can use for multiple `bash` tool calls in one turn.
-pub async fn execute_sequential(
-    sandbox: &Sandbox,
-    session: &Session,
-    calls: &[BashCall],
-    start_seq: usize,
-    cancel: CancellationToken,
-) -> Result<Vec<BashOutcome>> {
-    let mut outcomes = Vec::with_capacity(calls.len());
-    for (index, call) in calls.iter().enumerate() {
-        if cancel.is_cancelled() {
-            break;
-        }
-        outcomes.push(execute(sandbox, session, call, start_seq + index, cancel.clone()).await?);
-    }
-    Ok(outcomes)
-}
-
 /// Reads the shared stdout/stderr pipe into the capture file until EOF.
 ///
 /// Writing stops at [`CAPTURE_CAP_BYTES`], but the pipe is drained regardless so
-/// the child never blocks.
+/// the child never blocks. The directory preflight in [`execute`] uses tiny
+/// synchronous `std::fs` calls; they are one-shot per bash call and measured in
+/// microseconds, so an extra blocking-pool hop is not warranted here.
 async fn capture(mut read: tokio::fs::File, path: PathBuf) -> std::io::Result<Capture> {
     let mut out = tokio::fs::File::create(&path).await?;
     let mut buffer = vec![0u8; READ_CHUNK];
@@ -731,36 +712,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sequential_calls_run_in_order_with_distinct_capture_files() {
+    async fn sequential_calls_get_distinct_capture_files() {
         let fixture = Fixture::new(Posture::Unsafe);
-        let calls = vec![
-            BashCall::new("echo one", None),
-            BashCall::new("echo two", None),
-        ];
-
-        let outcomes = execute_sequential(
+        let first = execute(
             &fixture.sandbox,
             &fixture.session,
-            &calls,
+            &BashCall::new("echo one", None),
             0,
             CancellationToken::new(),
         )
         .await
         .unwrap();
+        let second = execute(
+            &fixture.sandbox,
+            &fixture.session,
+            &BashCall::new("echo two", None),
+            1,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
-        assert_eq!(outcomes.len(), 2);
-        assert!(outcomes[0].output.contains("one"));
-        assert!(outcomes[1].output.contains("two"));
+        assert!(first.output.contains("one"));
+        assert!(second.output.contains("two"));
+        assert_eq!(first.path, Some(fixture.session.output_dir().join("0.log")));
         assert_eq!(
-            outcomes[0].path,
-            Some(fixture.session.output_dir().join("0.log"))
-        );
-        assert_eq!(
-            outcomes[1].path,
+            second.path,
             Some(fixture.session.output_dir().join("1.log"))
         );
-        assert!(outcomes[0].path.as_ref().unwrap().is_file());
-        assert!(outcomes[1].path.as_ref().unwrap().is_file());
+        assert!(first.path.as_ref().unwrap().is_file());
+        assert!(second.path.as_ref().unwrap().is_file());
     }
 
     #[tokio::test]
@@ -828,6 +809,10 @@ mod tests {
                 "skipping real bwrap bash test: user namespaces unavailable: {}",
                 outcome.output
             );
+            tracing::warn!(
+                reason = %outcome.output,
+                "skipping real bwrap bash test: user namespaces unavailable"
+            );
             return;
         }
 
@@ -862,6 +847,10 @@ mod tests {
             eprintln!(
                 "skipping real bwrap timeout test: user namespaces unavailable: {}",
                 outcome.output
+            );
+            tracing::warn!(
+                reason = %outcome.output,
+                "skipping real bwrap timeout test: user namespaces unavailable"
             );
             return;
         }

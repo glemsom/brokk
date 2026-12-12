@@ -25,7 +25,7 @@ fn help_lists_the_launch_flags() {
 }
 
 #[test]
-fn default_run_loads_config_and_exits_cleanly() {
+fn non_tty_run_prints_a_terminal_hint_and_exits_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
 

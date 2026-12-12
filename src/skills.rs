@@ -49,14 +49,6 @@ impl SkillSource {
             Self::Workspace => "workspace",
         }
     }
-
-    /// The one-letter marker used by the trust panel (`U`/`W`).
-    pub fn marker(self) -> char {
-        match self {
-            Self::User => 'U',
-            Self::Workspace => 'W',
-        }
-    }
 }
 
 /// One loaded skill.

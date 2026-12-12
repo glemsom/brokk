@@ -97,6 +97,11 @@ impl Session {
     ///
     /// The file is opened with `create` + `append`, so existing lines are never
     /// rewritten, even when several clones record concurrently.
+    ///
+    /// This is intentionally a tiny synchronous write: it appends one line to a
+    /// local file, the agent already runs it off the render path, and converting
+    /// it to `spawn_blocking` would add ordering/lifetime complexity for no real
+    /// latency win.
     pub fn record(&self, event: &TranscriptEvent) -> Result<()> {
         let mut line = serde_json::to_string(event).map_err(|source| {
             Error::other(format!("failed to serialize transcript event: {source}"))

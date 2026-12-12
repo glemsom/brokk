@@ -6,6 +6,7 @@ pub mod bash;
 pub mod config;
 pub mod ctl;
 pub mod error;
+pub mod logging;
 pub mod prompt;
 pub mod provider;
 pub mod sandbox;
