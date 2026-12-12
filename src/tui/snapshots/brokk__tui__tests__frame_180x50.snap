@@ -4,51 +4,51 @@ expression: text
 ---
   ▸ main  (main orchestrator)                                                                                                                          gpt-5  ·  kitty-gfx: active  
 ─ /tmp/brokk-tui-tests/workspace   ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────● LIVE 250ms ─
-╭ main (main orchestrator) ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮  ╭ ⌐ TRUST & TELEMETRY ───────────╮
+╭ main (main orchestrator) ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮  ╭─ TRUST & TELEMETRY ────────────╮
 │✦ brokk                                                                                                                                       │  │╭ FACE ────────────────────────╮│
 │Brokk is ready.                                                                                                                               │  ││                              ││
 │                                                                                                                                              │  ││        ◈  B R O K K  ◈       ││
 │Type a message and press Enter to start a turn. Brokk streams the answer,                                                                     │  ││     graphics unavailable     ││
 │runs bash calls in the workspace, and keeps going until it has a final answer.                                                                │  ││                              ││
 │Esc interrupts a running turn; Ctrl+C quits.                                                                                                  │  ││                              ││
-│                                                                                                                                              │  ││                              ││
-│workspace   /tmp/brokk-tui-tests/workspace                                                                                                    │  ││                              ││
-│posture     bubblewrap                                                                                                                        │  ││                              ││
-│                                                                                                                                              │  ││                              ││
-│Shift+Enter adds a newline. Drag across these rows to copy them with OSC 52.                                                                  │  │╰──────────────────────────────╯│
-│                                                                                                                                              │  │                                │
-│                                                                                                                                              │  │╭ SANDBOX POSTURE ─────────────╮│
+│                                                                                                                                              │  │╰──────────────────────────────╯│
+│workspace   /tmp/brokk-tui-tests/workspace                                                                                                    │  │                                │
+│posture     bubblewrap                                                                                                                        │  │╭ SANDBOX POSTURE ─────────────╮│
 │                                                                                                                                              │  ││🛡 BUBBLEWRAP (isolated)       ││
-│                                                                                                                                              │  ││                              ││
-│                                                                                                                                              │  ││Filesystem: workspace +       ││
-│                                                                                                                                              │  ││session temp writable.        ││
-│                                                                                                                                              │  ││Network: shared / unfiltered. ││
+│Shift+Enter adds a newline. Drag across these rows to copy them with OSC 52.                                                                  │  ││Writable  workspace + tmp     ││
+│                                                                                                                                              │  ││Network: shared / unfiltered  ││
 │                                                                                                                                              │  │╰──────────────────────────────╯│
 │                                                                                                                                              │  │                                │
 │                                                                                                                                              │  │╭ TELEMETRY ───────────────────╮│
-│                                                                                                                                              │  ││Prompt Cache Hit   —          ││
-│                                                                                                                                              │  ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱  ││
+│                                                                                                                                              │  ││Cache Hit  —                  ││
+│                                                                                                                                              │  ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
 │                                                                                                                                              │  ││Turns / Session Cap   0 / 250 ││
+│                                                                                                                                              │  ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                                                                              │  ││IN — · OUT —                  ││
 │                                                                                                                                              │  ││                              ││
-│                                                                                                                                              │  ││                              ││
-│                                                                                                                                              │  ││TOKENS IN  TOKENS OUT         ││
-│                                                                                                                                              │  ││0          0                  ││
-│                                                                                                                                              │  ││                              ││
+│                                                                                                                                              │  ││Context — / 200.0k · —        ││
+│                                                                                                                                              │  ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
 │                                                                                                                                              │  │╰──────────────────────────────╯│
 │                                                                                                                                              │  │                                │
 │                                                                                                                                              │  │╭ SESSION & VCS PROVENANCE ────╮│
-│                                                                                                                                              │  ││Git Branch     main           ││
-│                                                                                                                                              │  ││Session GUID   018f0a2c       ││
-│                                                                                                                                              │  ││[copy]                        ││
-│                                                                                                                                              │  ││Temp Path                     ││
-│                                                                                                                                              │  ││/run/brokk/018f0a2c   [copy]  ││
-│                                                                                                                                              │  ││Workspace                     ││
-│                                                                                                                                              │  ││/tmp/brokk-tui-tests/workspace││
+│                                                                                                                                              │  ││Git Branch  ⑂ main            ││
+│                                                                                                                                              │  ││Session GUID            [copy]││
+│                                                                                                                                              │  ││018f0a2c-1234-7abc-9def-012345││
+│                                                                                                                                              │  ││6789ab                        ││
+│                                                                                                                                              │  ││Temp Path               [copy]││
+│                                                                                                                                              │  ││/run/brokk/018f0a2c           ││
+│                                                                                                                                              │  │╰──────────────────────────────╯│
+│                                                                                                                                              │  │                                │
+│                                                                                                                                              │  │╭ SKILLS INVOKED ──────────────╮│
+│                                                                                                                                              │  ││— none this session           ││
+│                                                                                                                                              │  ││                              ││
 │                                                                                                                                              │  ││                              ││
 │                                                                                                                                              │  │╰──────────────────────────────╯│
+│                                                                                                                                              │  │                                │
+│                                                                                                                                              │  │                                │
 ╰ drag to copy · PgUp/PgDn scroll ─────────────────────────────────────────────────────────────────────────────────────────────────────────────╯  ╰────────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter for newline, Enter to execute)                                                                      │
 │                                                                                                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send   Shift+Enter newline   @ files   / skills                                                                                    Esc interrupt · Ctrl+C quit · F2 settings
+ Enter send   Shift+Enter newline   @ files   / skills                                                                          Esc interrupt · Ctrl+C quit · F2 settings · F6 copy

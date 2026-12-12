@@ -1,0 +1,39 @@
+---
+source: src/tui/trust_panel.rs
+expression: "draw(&info(\"bubblewrap\"), 120, 40)"
+---
+                                                                                                                        
+                                                                                                                        
+                                                                                      ╭─ TRUST & TELEMETRY ────────────╮
+                                                                                      │╭ FACE ────────────────────────╮│
+                                                                                      ││                              ││
+                                                                                      ││        ◈  B R O K K  ◈       ││
+                                                                                      │╰──────────────────────────────╯│
+                                                                                      │                                │
+                                                                                      │╭ SANDBOX POSTURE ─────────────╮│
+                                                                                      ││🛡 BUBBLEWRAP (isolated)       ││
+                                                                                      ││Writable  workspace + tmp     ││
+                                                                                      │╰──────────────────────────────╯│
+                                                                                      │                                │
+                                                                                      │╭ TELEMETRY ───────────────────╮│
+                                                                                      ││Cache Hit  —                  ││
+                                                                                      ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+                                                                                      ││Turns / Session Cap   0 / 250 ││
+                                                                                      ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+                                                                                      ││IN — · OUT —                  ││
+                                                                                      ││Context — / 200.0k · —        ││
+                                                                                      ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+                                                                                      │╰──────────────────────────────╯│
+                                                                                      │                                │
+                                                                                      │╭ SESSION & VCS PROVENANCE ────╮│
+                                                                                      ││Git Branch  ⑂ main            ││
+                                                                                      ││Session GUID            [copy]││
+                                                                                      ││018f0a2c-1234-7abc-9def-012345││
+                                                                                      ││6789ab                        ││
+                                                                                      ││Temp Path               [copy]││
+                                                                                      ││/tmp/brokk/018f0a2c           ││
+                                                                                      │╰──────────────────────────────╯│
+                                                                                      │                                │
+                                                                                      │                                │
+                                                                                      │                                │
+                                                                                      ╰────────────────────────────────╯

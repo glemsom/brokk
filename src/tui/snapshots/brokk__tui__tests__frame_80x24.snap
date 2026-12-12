@@ -4,25 +4,25 @@ expression: text
 ---
   ▸ main  (main orchestrator)                      gpt-5  ·  kitty-gfx: active  
 ─ /tmp/brokk-tui-tests/workspace   ───────────────────────────────● LIVE 250ms ─
-╭ main (main orchestrator) ────────────────────────╮  ╭ ⌐ TRUST & TELEMETRY ───╮
+╭ main (main orchestrator) ────────────────────────╮  ╭─ TRUST & TELEMETRY ────╮
 │✦ brokk                                           │  │╭ FACE ────────────────╮│
 │Brokk is ready.                                   │  ││                      ││
 │                                                  │  ││    ◈  B R O K K  ◈   ││
-│Type a message and press Enter to start a turn.   │  ││ graphics unavailable ││
-│Brokk streams the answer,                         │  ││                      ││
-│runs bash calls in the workspace, and keeps going │  ││                      ││
-│until it has a final answer.                      │  │╰──────────────────────╯│
-│Esc interrupts a running turn; Ctrl+C quits.      │  │                        │
-│                                                  │  │╭ SANDBOX POSTURE ─────╮│
-│workspace   /tmp/brokk-tui-tests/workspace        │  ││🛡 BUBBLEWRAP          ││
-│posture     bubblewrap                            │  ││(isolated)            ││
-│                                                  │  ││                      ││
-│Shift+Enter adds a newline. Drag across these rows│  ││Filesystem: workspace ││
-│to copy them with OSC 52.                         │  ││+ session temp        ││
+│Type a message and press Enter to start a turn.   │  │╰──────────────────────╯│
+│Brokk streams the answer,                         │  │                        │
+│runs bash calls in the workspace, and keeps going │  │╭ SANDBOX POSTURE ─────╮│
+│until it has a final answer.                      │  ││🛡 BUBBLEWRAP          ││
+│Esc interrupts a running turn; Ctrl+C quits.      │  │╰──────────────────────╯│
+│                                                  │  │                        │
+│workspace   /tmp/brokk-tui-tests/workspace        │  │╭ TELEMETRY ───────────╮│
+│posture     bubblewrap                            │  ││Cache — ▱▱▱▱▱▱▱▱▱▱    ││
+│                                                  │  ││Turns 0 / 250 ▱▱▱▱▱▱▱▱││
+│Shift+Enter adds a newline. Drag across these rows│  ││IN — · OUT —          ││
+│to copy them with OSC 52.                         │  ││Context — ▱▱▱▱▱▱▱▱▱▱  ││
 │                                                  │  │╰──────────────────────╯│
 ╰ drag to copy · PgUp/PgDn scroll ─────────────────╯  ╰────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter │
 │                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────╯
- Enter send   Shift+Enter newline   @ files   / skills        Esc · Ctrl+C · F2
+ Enter send   Shift+Enter newline   @ files   / skills   Esc · Ctrl+C · F2 · F6
