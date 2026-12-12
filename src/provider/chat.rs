@@ -30,11 +30,12 @@ pub struct ChatProvider {
     name: String,
     model: String,
     context_window: usize,
+    opencode_session: Option<String>,
 }
 
 impl ChatProvider {
     /// Builds a client, resolving the key from `config.api_key_env`.
-    pub fn new(config: &ProviderConfig) -> anyhow::Result<Self> {
+    pub fn new(config: &ProviderConfig, session_id: &str) -> anyhow::Result<Self> {
         let api_key = auth::resolve_api_key(&config.api_key_env)?;
         let endpoint = chat_endpoint(&config.base_url);
         let client = reqwest::Client::builder()
@@ -51,8 +52,24 @@ impl ChatProvider {
             },
             model: config.model.clone(),
             context_window: config.context_window,
+            opencode_session: is_opencode_go(config).then(|| session_id.to_string()),
         })
     }
+}
+
+/// Returns true when this config targets the OpenCode Go inference endpoint.
+///
+/// OpenCode Go routes requests by session and rejects calls without an
+/// `X-Opencode-Session` header, so the chat adapter sends one for these
+/// endpoints only.
+pub fn is_opencode_go(config: &ProviderConfig) -> bool {
+    if config.name.to_ascii_lowercase().contains("opencode") {
+        return true;
+    }
+    Url::parse(&config.base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
 }
 
 #[async_trait::async_trait]
@@ -78,13 +95,16 @@ impl Provider for ChatProvider {
         };
         let body = build_request_body(model, &request);
 
-        let builder = self
+        let mut builder = self
             .client
             .post(&self.endpoint)
             .header(AUTHORIZATION, format!("Bearer {}", self.api_key))
             .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "text/event-stream")
-            .json(&body);
+            .header(ACCEPT, "text/event-stream");
+        if let Some(session) = &self.opencode_session {
+            builder = builder.header("X-Opencode-Session", session);
+        }
+        let builder = builder.json(&body);
 
         let mut source = builder
             .eventsource()
@@ -434,6 +454,45 @@ mod tests {
             chat_endpoint("https://example.com/api/v1/chat/completions"),
             "https://example.com/api/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn detects_opencode_go_by_name_or_host() {
+        let named = ProviderConfig {
+            name: "opencode-go".to_string(),
+            ..Default::default()
+        };
+        assert!(is_opencode_go(&named));
+
+        let hosted = ProviderConfig {
+            name: "custom".to_string(),
+            base_url: "https://opencode.ai/zen/go/v1".to_string(),
+            ..Default::default()
+        };
+        assert!(is_opencode_go(&hosted));
+
+        let unrelated = ProviderConfig {
+            name: "custom".to_string(),
+            base_url: "https://notopencode.ai/v1".to_string(),
+            ..Default::default()
+        };
+        assert!(!is_opencode_go(&unrelated));
+    }
+
+    #[test]
+    fn opencode_provider_carries_the_session_header_value() {
+        let variable = "BROKK_TEST_OPENCODE_SESSION_KEY";
+        std::env::set_var(variable, "test-key");
+        let config = ProviderConfig {
+            name: "opencode-go".to_string(),
+            api_key_env: variable.to_string(),
+            ..Default::default()
+        };
+
+        let provider = ChatProvider::new(&config, "session-123").unwrap();
+
+        std::env::remove_var(variable);
+        assert_eq!(provider.opencode_session.as_deref(), Some("session-123"));
     }
 
     #[test]

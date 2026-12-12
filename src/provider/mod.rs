@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use crate::config::{ProviderConfig, WireFormat};
+use crate::session::Session;
 
 pub mod auth;
 pub mod chat;
@@ -148,9 +149,15 @@ pub trait Provider: Send + Sync {
 }
 
 /// Builds the provider adapter selected by `config.wire_format`.
-pub fn build(config: &ProviderConfig) -> anyhow::Result<Arc<dyn Provider>> {
+///
+/// The session id is forwarded to adapters that require per-session routing,
+/// such as OpenCode Go's `X-Opencode-Session` header.
+pub fn build(config: &ProviderConfig, session: &Session) -> anyhow::Result<Arc<dyn Provider>> {
     match config.wire_format {
-        WireFormat::Chat => Ok(Arc::new(chat::ChatProvider::new(config)?)),
+        WireFormat::Chat => Ok(Arc::new(chat::ChatProvider::new(
+            config,
+            &session.id().to_string(),
+        )?)),
         WireFormat::Responses => Ok(Arc::new(responses::ResponsesProvider::new(config)?)),
     }
 }
@@ -208,6 +215,11 @@ mod tests {
         }
     }
 
+    fn session() -> Session {
+        let root = tempfile::tempdir().unwrap();
+        Session::create_in(root.path()).unwrap()
+    }
+
     #[test]
     fn build_selects_chat_for_chat_wire_format() {
         let env_name = "BROKK_TEST_BUILD_CHAT_KEY";
@@ -217,7 +229,7 @@ mod tests {
             ..config(WireFormat::Chat)
         };
 
-        let result = build(&config);
+        let result = build(&config, &session());
 
         std::env::remove_var(env_name);
         assert!(result.is_ok(), "expected a chat provider");
@@ -232,7 +244,7 @@ mod tests {
             ..config(WireFormat::Responses)
         };
 
-        let result = build(&config);
+        let result = build(&config, &session());
 
         std::env::remove_var(env_name);
         let provider = result.expect("expected a Responses provider");

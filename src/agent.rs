@@ -32,9 +32,9 @@ use crate::provider::{
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent};
 
-/// Builds a provider from the current configuration.
+/// Builds a provider from the current configuration and session.
 pub type ProviderFactory =
-    Arc<dyn Fn(&ProviderConfig) -> anyhow::Result<Arc<dyn Provider>> + Send + Sync>;
+    Arc<dyn Fn(&ProviderConfig, &Session) -> anyhow::Result<Arc<dyn Provider>> + Send + Sync>;
 
 /// Everything one agent needs. Cheap to clone; the runtime wraps it in an
 /// `Arc`.
@@ -287,7 +287,7 @@ async fn drive_turn(
     }
     record_or_warn(&params.session, TranscriptEvent::user_message(prompt));
 
-    let provider = (params.provider_factory)(&provider_config)
+    let provider = (params.provider_factory)(&provider_config, &params.session)
         .map_err(|error| format!("failed to build provider: {error:#}"))?;
 
     loop {
@@ -780,7 +780,7 @@ mod tests {
 
         fn runtime(&self, provider: Arc<dyn Provider>) -> AgentRuntime {
             AgentRuntime::new(AgentParams {
-                provider_factory: Arc::new(move |_config| Ok(provider.clone())),
+                provider_factory: Arc::new(move |_config, _session| Ok(provider.clone())),
                 sandbox: Arc::new(self.sandbox.clone()),
                 session: self.session.clone(),
                 config: self.config.clone(),

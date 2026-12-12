@@ -2434,7 +2434,7 @@ mod tests {
         )
         .unwrap();
         let provider_factory: ProviderFactory =
-            Arc::new(|_| Err(anyhow::anyhow!("no provider in TUI tests")));
+            Arc::new(|_, _| Err(anyhow::anyhow!("no provider in TUI tests")));
         let skills = Arc::new(RwLock::new(SkillLoader::with_roots(
             root.join("user-skills"),
             workspace.join(".agents/skills"),
@@ -2487,7 +2487,7 @@ mod tests {
         let loader =
             SkillLoader::with_roots(root.join("user-skills"), workspace.join(".agents/skills"));
         let provider_factory: ProviderFactory =
-            Arc::new(|_| Err(anyhow::anyhow!("no provider in TUI tests")));
+            Arc::new(|_, _| Err(anyhow::anyhow!("no provider in TUI tests")));
         App::new(
             TuiDeps {
                 config: Arc::new(RwLock::new(config)),
@@ -2534,7 +2534,7 @@ mod tests {
         .unwrap();
         let loader = SkillLoader::with_roots(user_skills, workspace.join(".agents/skills"));
         let provider_factory: ProviderFactory =
-            Arc::new(|_| Err(anyhow::anyhow!("no provider in TUI tests")));
+            Arc::new(|_, _| Err(anyhow::anyhow!("no provider in TUI tests")));
         App::new(
             TuiDeps {
                 config: Arc::new(RwLock::new(config)),
@@ -3781,7 +3781,7 @@ mod tests {
         let mut deps = fixed_deps();
         deps.provider_factory = {
             let provider = provider.clone();
-            Arc::new(move |_| Ok(provider.clone() as Arc<dyn Provider>))
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
         };
         let mut app = App::new(deps, None);
         let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
@@ -4106,7 +4106,7 @@ mod tests {
             seen: std::sync::Mutex::new(Vec::new()),
         });
         let recorded = factory.clone();
-        app.deps.provider_factory = Arc::new(move |config| {
+        app.deps.provider_factory = Arc::new(move |config, _session| {
             recorded
                 .seen
                 .lock()

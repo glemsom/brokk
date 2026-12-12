@@ -665,7 +665,7 @@ mod tests {
             }));
             let base = MockBase::new();
             let (event_tx, events) = mpsc::unbounded_channel();
-            let factory: ProviderFactory = Arc::new(move |_config| Ok(provider.clone()));
+            let factory: ProviderFactory = Arc::new(move |_config, _session| Ok(provider.clone()));
             let handler_base = base.clone();
             let handler_factory: CtlHandlerFactory = Arc::new(move |_session| handler_base.clone());
             let manager = Arc::new(SubagentManager::new(SubagentManagerParams {
@@ -947,7 +947,8 @@ mod tests {
                 session.clone(),
             ))
         });
-        let provider_factory: ProviderFactory = Arc::new(|_config| Ok(Arc::new(HangingProvider)));
+        let provider_factory: ProviderFactory =
+            Arc::new(|_config, _session| Ok(Arc::new(HangingProvider)));
         let manager = SubagentManager::new(SubagentManagerParams {
             provider_factory,
             config,
@@ -1007,7 +1008,7 @@ mod tests {
         let config = Arc::new(RwLock::new(Config::default()));
         let seen: Arc<Mutex<Vec<crate::config::ProviderConfig>>> = Arc::new(Mutex::new(Vec::new()));
         let recorded = seen.clone();
-        let provider_factory: ProviderFactory = Arc::new(move |config| {
+        let provider_factory: ProviderFactory = Arc::new(move |config, _session| {
             recorded
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())

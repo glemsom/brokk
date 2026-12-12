@@ -232,15 +232,17 @@ pub trait Provider: Send + Sync {
 }
 ```
 
-`provider::build(&ProviderConfig) -> Result<Arc<dyn Provider>>` picks the
-adapter from `wire_format`. GitHub Copilot tokens come from `gh auth token`
-when `api_key_env` is empty/`GH_TOKEN`/`COPILOT`.
+`provider::build(&ProviderConfig, &Session) -> Result<Arc<dyn Provider>>` picks
+the adapter from `wire_format`. GitHub Copilot tokens come from `gh auth token`
+when `api_key_env` is empty/`GH_TOKEN`/`COPILOT`. OpenCode Go endpoints get an
+`X-Opencode-Session` header carrying the Brokk session id, which the service
+requires for routing.
 
 ### agent.rs
 
 ```rust
 pub type ProviderFactory =
-    Arc<dyn Fn(&ProviderConfig) -> anyhow::Result<Arc<dyn Provider>> + Send + Sync>;
+    Arc<dyn Fn(&ProviderConfig, &Session) -> anyhow::Result<Arc<dyn Provider>> + Send + Sync>;
 
 pub struct AgentParams {
     pub provider_factory: ProviderFactory, // called once at the start of every turn
