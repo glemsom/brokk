@@ -9,11 +9,11 @@
 use ratatui::style::{Color, Modifier, Style};
 
 /// Near-black application background.
-pub const BG: Color = Color::Rgb(0x0a, 0x0d, 0x14);
+pub const BG: Color = Color::Rgb(0x05, 0x06, 0x0a);
 /// Slightly lifted panel background (main window, trust rail cards).
-pub const PANEL: Color = Color::Rgb(0x0f, 0x13, 0x1b);
+pub const PANEL: Color = Color::Rgb(0x07, 0x09, 0x0d);
 /// Elevated surface: top rail, composer, selected chips.
-pub const ELEVATED: Color = Color::Rgb(0x15, 0x1a, 0x24);
+pub const ELEVATED: Color = Color::Rgb(0x0a, 0x0d, 0x12);
 /// Default border color: a cool steel blue that reads as intentional chrome
 /// rather than a hairline.
 pub const BORDER: Color = Color::Rgb(0x3d, 0x4d, 0x66);

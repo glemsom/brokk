@@ -563,8 +563,12 @@ fn render_face(frame: &mut Frame<'_>, area: Rect, face_pixels: bool) {
     }
     if face_pixels {
         // The pixel face is placed by the shared graphics layer. Blank the
-        // reserved cells so no placeholder text draws through it.
-        frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
+        // reserved cells with the rail card's surface so the space around the
+        // fitted portrait matches the face matte.
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme::PANEL)),
+            area,
+        );
         return;
     }
     let mut lines = Vec::new();

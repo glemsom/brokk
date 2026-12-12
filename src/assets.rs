@@ -38,7 +38,7 @@ mod tests {
             .to_rgba8();
         // The source art carried saturated blue RGB on near-transparent
         // pixels, which terminals rendered as a blue halo. The asset is
-        // flattened onto the rail background, so every pixel is opaque.
+        // flattened onto the rail card background, so every pixel is opaque.
         for (x, y, pixel) in image.enumerate_pixels() {
             let [r, g, b, a] = pixel.0;
             assert_eq!(a, 255, "near-transparent halo pixel at ({x}, {y})");
@@ -48,7 +48,7 @@ mod tests {
             );
         }
 
-        let ratatui::style::Color::Rgb(r, g, b) = crate::tui::theme::BG else {
+        let ratatui::style::Color::Rgb(r, g, b) = crate::tui::theme::PANEL else {
             panic!("rail background must be an RGB color");
         };
         let (width, height) = image.dimensions();

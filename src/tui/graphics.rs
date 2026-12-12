@@ -533,17 +533,17 @@ impl ChromePalette {
     /// Builds the palette from the fixed brand theme.
     pub fn brand() -> Self {
         Self {
-            fill: Rgba::from_color(theme::PANEL).unwrap_or(Rgba::new(15, 19, 27, 255)),
-            elevated: Rgba::from_color(theme::ELEVATED).unwrap_or(Rgba::new(21, 26, 36, 255)),
+            fill: Rgba::from_color(theme::PANEL).unwrap_or(Rgba::new(7, 9, 13, 255)),
+            elevated: Rgba::from_color(theme::ELEVATED).unwrap_or(Rgba::new(10, 13, 18, 255)),
             border: Rgba::from_color(theme::BORDER_TOP).unwrap_or(Rgba::new(0x5a, 0x74, 0x98, 255)),
             border_bottom: Rgba::from_color(theme::BORDER_BOTTOM)
                 .unwrap_or(Rgba::new(0x2a, 0x35, 0x47, 255)),
             shadow: Rgba::new(0, 0, 0, 150),
             accent: Rgba::from_color(theme::ACCENT).unwrap_or(Rgba::new(46, 230, 246, 255)),
-            backdrop_top: Rgba::from_color(theme::BG).unwrap_or(Rgba::new(10, 13, 20, 255)),
+            backdrop_top: Rgba::from_color(theme::BG).unwrap_or(Rgba::new(5, 6, 10, 255)),
             // A quiet cyan/indigo wash at the bottom keeps the brand visible
             // while staying far darker than any text surface.
-            backdrop_bottom: Rgba::new(0x11, 0x1a, 0x2c, 255),
+            backdrop_bottom: Rgba::new(0x08, 0x0d, 0x16, 255),
             dim: Rgba::new(0, 0, 0, 190),
         }
     }
