@@ -13,7 +13,8 @@
     "xdg-utils@latest",
     "yq@latest",
     "rustfmt@latest",
-    "clippy@latest"
+    "clippy@latest",
+    "lynx@latest"
   ],
   "shell": {
     "init_hook": [
