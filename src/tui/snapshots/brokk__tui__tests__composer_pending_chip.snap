@@ -4,26 +4,26 @@ expression: text
 ---
   ▸ main  (main orchestrator)                                          gpt-5  ·  kitty-gfx: active  
 ─ /tmp/brokk-tui-tests/workspace   ───────────────────────────────────────────────────● LIVE 250ms ─
-╭ main (main orchestrator) ─────────────────────────────────────╮  ╭ ⌐ TRUST & TELEMETRY ──────────╮
+╭ main (main orchestrator) ─────────────────────────────────────╮  ╭─ TRUST & TELEMETRY ───────────╮
 │✦ brokk                                                        │  │╭ FACE ───────────────────────╮│
 │Brokk is ready.                                                │  ││                             ││
 │                                                               │  ││       ◈  B R O K K  ◈       ││
-│Type a message and press Enter to start a turn. Brokk streams  │  ││    graphics unavailable     ││
-│the answer,                                                    │  ││                             ││
-│runs bash calls in the workspace, and keeps going until it has │  ││                             ││
-│a final answer.                                                │  │╰─────────────────────────────╯│
-│Esc interrupts a running turn; Ctrl+C quits; Ctrl+S or F2 opens│  │                               │
-│settings.                                                      │  │╭ SANDBOX POSTURE ────────────╮│
-│                                                               │  ││🛡 BUBBLEWRAP (isolated)      ││
-│workspace   /tmp/brokk-tui-tests/workspace                     │  ││                             ││
-│posture     bubblewrap                                         │  ││Filesystem: workspace +      ││
-│                                                               │  ││session temp writable.       ││
-│Shift+Enter adds a newline. Drag across these rows to copy them│  ││Network: shared / unfiltered.││
-│with OSC 52.                                                   │  │╰─────────────────────────────╯│
+│Type a message and press Enter to start a turn. Brokk streams  │  │╰─────────────────────────────╯│
+│the answer,                                                    │  │                               │
+│runs bash calls in the workspace, and keeps going until it has │  │╭ SANDBOX POSTURE ────────────╮│
+│a final answer.                                                │  ││🛡 BUBBLEWRAP (isolated)      ││
+│Esc interrupts a running turn; Ctrl+C quits; Ctrl+S or F2 opens│  ││Writable  workspace + tmp    ││
+│settings.                                                      │  │╰─────────────────────────────╯│
 │                                                               │  │                               │
-│                                                               │  │╭ TELEMETRY ──────────────────╮│
-│                                                               │  ││Prompt Cache Hit   —         ││
-│                                                               │  ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱  ││
+│workspace   /tmp/brokk-tui-tests/workspace                     │  │╭ TELEMETRY ──────────────────╮│
+│posture     bubblewrap                                         │  ││Cache — ▱▱▱▱▱▱▱▱▱▱           ││
+│                                                               │  ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱     ││
+│Shift+Enter adds a newline. Drag across these rows to copy them│  ││IN — · OUT —                 ││
+│with OSC 52.                                                   │  ││Context — ▱▱▱▱▱▱▱▱▱▱         ││
+│                                                               │  │╰─────────────────────────────╯│
+│                                                               │  │                               │
+│                                                               │  │╭ SKILLS INVOKED ─────────────╮│
+│                                                               │  ││— none this session          ││
 │                                                               │  │╰─────────────────────────────╯│
 ╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────╯  ╰───────────────────────────────╯
  ⏳  2 queued · run the tests                                                                        
@@ -31,4 +31,4 @@ expression: text
 │ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter for newline, Enter t│
 │                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send   ⇧Enter newline   @ files   busy → queued          Esc · Ctrl+C · Ctrl+S / F2 settings
+ Enter send   ⇧Enter newline   @ files   busEsc interrupt · Ctrl+C quit · Ctrl+S settings · F6 copy
