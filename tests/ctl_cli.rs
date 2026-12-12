@@ -1,0 +1,175 @@
+//! CLI-level tests for `brokk ctl`: exit-code mapping and end-to-end framing
+//! through the compiled binary.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use assert_cmd::Command;
+use async_trait::async_trait;
+use brokk::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle};
+use predicates::prelude::*;
+use serde_json::{json, Value};
+use tokio::runtime::Runtime;
+
+struct MockCtl;
+
+#[async_trait]
+impl CtlHandler for MockCtl {
+    async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
+        Ok(json!({ "opened": target }))
+    }
+
+    async fn notify(&self, _title: String, _body: String) -> CtlResult<Value> {
+        Err(CtlError::method("notifications are disabled"))
+    }
+}
+
+struct ServerFixture {
+    _tmp: tempfile::TempDir,
+    socket: PathBuf,
+    runtime: Runtime,
+    handle: Option<CtlServerHandle>,
+}
+
+impl ServerFixture {
+    fn start() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("brokk.sock");
+        // A multi-thread runtime keeps serving while this thread runs the
+        // compiled binary with `assert_cmd`.
+        let runtime = Runtime::new().unwrap();
+        let handle = {
+            let _guard = runtime.enter();
+            CtlServer::start(socket.clone(), Arc::new(MockCtl)).expect("start ctl server")
+        };
+        Self {
+            _tmp: tmp,
+            socket,
+            runtime,
+            handle: Some(handle),
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::cargo_bin("brokk").unwrap();
+        command.env("BROKK_SOCK", &self.socket);
+        command
+    }
+}
+
+impl Drop for ServerFixture {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.runtime.block_on(handle.shutdown());
+        }
+    }
+}
+
+fn bare_command() -> Command {
+    let mut command = Command::cargo_bin("brokk").unwrap();
+    command.env_remove("BROKK_SOCK");
+    command
+}
+
+#[test]
+fn list_documents_methods_and_exit_codes() {
+    bare_command()
+        .args(["ctl", "--list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("open_in_browser"))
+        .stdout(predicate::str::contains("notify"))
+        .stdout(predicate::str::contains("subagent"))
+        .stdout(predicate::str::contains("skill"))
+        .stdout(predicate::str::contains("Exit codes"));
+}
+
+#[test]
+fn help_documents_methods_and_exit_codes() {
+    bare_command()
+        .args(["ctl", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("open_in_browser"))
+        .stdout(predicate::str::contains("subagent"))
+        .stdout(predicate::str::contains("3  harness unreachable"));
+}
+
+#[test]
+fn missing_brokk_sock_exits_3() {
+    bare_command()
+        .args(["ctl", "notify", "--title", "t", "--body", "b"])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("BROKK_SOCK"));
+}
+
+#[test]
+fn nonexistent_socket_exits_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("nope.sock");
+
+    bare_command()
+        .env("BROKK_SOCK", missing)
+        .args(["ctl", "open_in_browser", "https://example.com"])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("cannot connect"));
+}
+
+#[test]
+fn notify_missing_required_flags_is_bad_usage() {
+    bare_command().args(["ctl", "notify"]).assert().code(2);
+}
+
+#[test]
+fn subagent_without_a_mode_is_bad_usage() {
+    bare_command()
+        .args(["ctl", "subagent"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("exactly one"));
+}
+
+#[test]
+fn ctl_without_a_method_is_bad_usage() {
+    bare_command()
+        .arg("ctl")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("method is required"));
+}
+
+#[test]
+fn successful_method_prints_the_result() {
+    let fixture = ServerFixture::start();
+    fixture
+        .command()
+        .args(["ctl", "open_in_browser", "https://example.com"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("opened https://example.com"));
+}
+
+#[test]
+fn method_error_exits_1_and_prints_to_stderr() {
+    let fixture = ServerFixture::start();
+    fixture
+        .command()
+        .args(["ctl", "notify", "--title", "t", "--body", "b"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("notifications are disabled"))
+        .stdout(predicate::str::is_empty());
+}
+
+#[test]
+fn unwired_method_exits_1_until_its_ticket_lands() {
+    let fixture = ServerFixture::start();
+    fixture
+        .command()
+        .args(["ctl", "skill", "deploy"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("not available in this context"));
+}

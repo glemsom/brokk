@@ -53,10 +53,14 @@ fn malformed_config_exits_with_an_error() {
 }
 
 #[test]
-fn ctl_is_a_stub_for_now() {
+fn default_run_starts_the_escape_hatch_and_sets_brokk_sock() {
+    let dir = tempfile::tempdir().unwrap();
+
     Command::cargo_bin("brokk")
         .unwrap()
-        .arg("ctl")
+        .env("BROKK_CONFIG", dir.path().join("config.toml"))
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .assert()
-        .code(3);
+        .success()
+        .stdout(predicate::str::contains("Escape hatch: BROKK_SOCK="));
 }
