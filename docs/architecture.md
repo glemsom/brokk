@@ -1,0 +1,341 @@
+# Brokk architecture (v1)
+
+This document is the shared contract for all implementers. The product spec is
+`capabilities-bullets-brokk.md`; the visual target is `example-mockup.png`.
+Tickets are GitHub issues #2–#17 under spec #1.
+
+## Ground rules
+
+- Single Rust crate `brokk`, library + binary. GNU/Linux only. Rust edition 2021.
+- `devbox run test` must run `cargo test` and pass. `devbox.json` and
+  `rust-toolchain.toml` are committed.
+- Async runtime: tokio (multi-thread). TUI event loop is async.
+- No live network, no live LLM calls in tests. Provider tests use fixture SSE.
+- Errors never panic the TUI. Provider/network/harness failures become an
+  `AgentEvent::Error` plus a status line; the session stays alive.
+- Secrets only come from environment variables named by config. Never write
+  keys to disk.
+- `src/main.rs`, `src/lib.rs`, `Cargo.toml`, and this document are shared
+  integration points: change them as additively as possible.
+- Every module owns its tests. Prefer behavior-level tests and `insta`
+  snapshots. Add `cargo fmt` before committing.
+- Ticket branches merge the current `feat/brokk-integration` tip before they
+  report done.
+
+## Module ownership
+
+| Module | Ticket | Responsibility |
+|---|---|---|
+| `src/config.rs` | #2 | typed `Config`, defaults, load/save |
+| `src/session.rs` | #3 | session dir, JSONL transcript |
+| `src/sandbox.rs` | #5 | bwrap argv, writable-path set, env allowlist, boot check |
+| `src/bash.rs` | #6 | `bash` tool schema, execution, output capture |
+| `src/provider/{mod,chat,auth}.rs` | #7 | provider trait, chat/completions SSE, auth |
+| `src/provider/responses.rs` | #16 | Responses API SSE, Copilot |
+| `src/agent.rs` | #8 | agent loop, turn state, streaming, interrupt |
+| `src/prompt.rs`, `templates/` | #13 | versioned system prompt template |
+| `src/skills.rs` | #11 | skill loader, frontmatter, catalog, header |
+| `src/ctl/` | #10 | `brokk ctl` CLI, UDS server, methods |
+| `src/subagent.rs` | #12 | subagent manager/jobs |
+| `src/tui/` | #4, #9, #14, #15, #17 | TUI shell, trust panel, settings, composer, polish |
+| `src/assets.rs` | #4 | embedded `face.png` |
+| `src/error.rs` | #2 | shared error type |
+
+## Core types (contract)
+
+These are the minimal shared shapes. Add fields additively; update this
+document when you change a shared type. Implementers may add helper methods
+freely.
+
+### config.rs
+
+```rust
+pub struct Config {
+    pub provider: ProviderConfig,
+    pub session_turn_cap: u32,          // default 250
+    pub sandbox: SandboxConfig,
+    pub terminal: TerminalConfig,
+    pub skills: SkillsConfig,
+}
+
+pub struct ProviderConfig {
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub wire_format: WireFormat,        // Chat | Responses
+    pub context_window: usize,          // tokens, e.g. 200_000
+    pub api_key_env: String,
+}
+
+pub struct SandboxConfig {
+    pub extra_writable_paths: Vec<PathBuf>,
+    pub env_allowlist: Vec<String>,     // extra vars; base set fixed
+}
+
+pub struct TerminalConfig { pub manage_colors: bool }  // default true
+pub struct SkillsConfig { pub enabled: bool }          // default true
+```
+
+`Config::load()` reads `~/.config/brokk/config.toml` (respect
+`BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
+and errors on malformed TOML. `Config::save()` writes it back with secrets
+never included.
+
+### session.rs
+
+```rust
+pub struct Session { /* id: Uuid v7, dir: PathBuf */ }
+
+impl Session {
+    pub fn create() -> Result<Self>;                  // ~/.local/state/brokk/sessions/<guid>
+    pub fn create_in(root: &Path) -> Result<Self>;    // tests
+    pub fn id(&self) -> Uuid;
+    pub fn dir(&self) -> &Path;                       // $SESSION_TMP
+    pub fn output_dir(&self) -> PathBuf;              // <dir>/output
+    pub fn transcript_path(&self) -> PathBuf;         // <dir>/transcript.jsonl
+    pub fn socket_path(&self) -> PathBuf;             // <dir>/brokk.sock
+    pub fn record(&self, event: &TranscriptEvent) -> Result<()>; // one JSONL line
+}
+
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TranscriptEvent {
+    UserMessage { ts: String, content: String },
+    AssistantMessage { ts: String, content: String },
+    ToolCall { ts: String, call_id: String, command: String, timeout_secs: u64 },
+    ToolResult { ts: String, call_id: String, exit_code: Option<i32>, output: String,
+                 inline: bool, path: Option<String>, bytes: u64, lines: u64, truncated: bool },
+    SkillInvoked { ts: String, name: String, path: String, source: String, bytes: u64 },
+    Error { ts: String, message: String },
+    Notice { ts: String, message: String },
+}
+```
+
+### sandbox.rs
+
+```rust
+pub enum Posture { Bubblewrap, Unsafe }
+
+pub struct WritablePaths {
+    pub workspace: PathBuf,
+    pub session_tmp: PathBuf,
+    pub extras: Vec<PathBuf>,
+}
+impl WritablePaths {
+    pub fn all(&self) -> Vec<&Path>;
+    pub fn describe(&self) -> String; // one source for model-facing docs
+}
+
+pub struct Sandbox { /* posture, writable paths, share_net=true, brokk exe path, env allowlist */ }
+
+impl Sandbox {
+    pub fn new(config: &Config, workspace: &Path, session_tmp: &Path) -> Result<Self>;
+    pub fn posture(&self) -> Posture;
+    pub fn writable(&self) -> &WritablePaths;
+    pub fn describe_paths(&self) -> String;
+    pub fn command(&self, command: &str) -> tokio::process::Command; // bwrap argv or plain bash
+    pub fn boot_check(&self) -> Result<BootReport>; // verifies host tools
+}
+
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+pub const MAX_TIMEOUT_SECS: u64 = 3600;
+```
+
+The writable-path set is constructed once and feeds both bwrap argv and the
+model-facing description. Posture is session-wide.
+
+### bash.rs
+
+```rust
+pub fn tool_definition() -> serde_json::Value; // { command: string, timeout?: integer }
+
+pub struct BashCall { pub command: String, pub timeout: Option<u64> }
+
+pub struct BashOutcome {
+    pub exit_code: Option<i32>,   // None when killed by signal
+    pub signal: Option<i32>,
+    pub output: String,           // inline text or pointer text shown to model
+    pub inline: bool,
+    pub path: Option<PathBuf>,    // capture file
+    pub bytes: u64,
+    pub lines: u64,
+    pub truncated: bool,          // 64 MiB capture cap hit
+    pub timed_out: bool,          // exit 124
+}
+
+pub async fn execute(
+    sandbox: &Sandbox,
+    session: &Session,
+    call: &BashCall,
+    seq: usize,
+    cancel: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<BashOutcome>;
+
+pub const INLINE_CAP_BYTES: usize = 32 * 1024;
+pub const CAPTURE_CAP_BYTES: u64 = 64 * 1024 * 1024;
+```
+
+Multiple calls in one turn are executed sequentially by `agent.rs`. The
+transcript records the exact `BashOutcome` content returned to the model.
+
+### provider
+
+```rust
+pub enum Role { System, User, Assistant, Tool }
+
+pub struct ToolCall { pub id: String, pub name: String, pub arguments: String }
+
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,       // assistant messages
+    pub tool_call_id: Option<String>,    // tool messages
+}
+
+pub struct ToolDefinition { pub name: String, pub description: String,
+                            pub parameters: serde_json::Value }
+
+pub struct ProviderRequest {
+    pub model: String,
+    pub system: String,
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolDefinition>,
+}
+
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: Option<u64>,
+}
+
+pub enum StreamEvent {
+    TextDelta(String),
+    ToolCall(ToolCall),        // complete call, emitted once
+    Usage(Usage),
+    Done,
+}
+
+#[async_trait::async_trait]
+pub trait Provider: Send + Sync {
+    fn name(&self) -> &str;
+    fn context_window(&self) -> usize;
+    async fn stream(
+        &self,
+        request: ProviderRequest,
+        tx: tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()>;
+}
+```
+
+`provider::build(&ProviderConfig) -> Result<Arc<dyn Provider>>` picks the
+adapter from `wire_format`. GitHub Copilot tokens come from `gh auth token`
+when `api_key_env` is empty/`GH_TOKEN`/`COPILOT`.
+
+### agent.rs
+
+```rust
+pub enum AgentEvent {
+    Status(String),
+    TextDelta(String),
+    AssistantComplete(String),
+    ToolCallStarted { call_id: String, command: String, timeout_secs: u64 },
+    ToolCallFinished { call_id: String, outcome: BashOutcome },
+    Usage(Usage),
+    Error(String),
+    Notice(String),
+    Done,
+}
+
+pub struct AgentHandle {
+    pub events: tokio::sync::mpsc::Receiver<AgentEvent>,
+    pub cancel: tokio_util::sync::CancellationToken,
+    pub join: tokio::task::JoinHandle<()>,
+}
+
+pub struct AgentRuntime { /* provider, sandbox, config, session, skills, workspace, history */ }
+
+impl AgentRuntime {
+    pub fn new(...) -> Self;
+    pub fn spawn(&self, prompt: String) -> AgentHandle;      // one user turn / full loop
+    pub fn spawn_followup(&self, prompt: String, history: Vec<ChatMessage>) -> AgentHandle;
+}
+```
+
+One `AgentRuntime` represents one agent (main or subagent). The loop streams,
+runs bash calls sequentially, appends transcript events, enforces the context
+estimate (~90%) and the session turn cap, and emits `Done` once. Interrupt is
+cooperative through the cancellation token and the bash child process group is
+killed.
+
+### tui
+
+```rust
+pub struct TuiDeps {
+    pub config: Arc<RwLock<Config>>,
+    pub session: Session,
+    pub provider: Arc<dyn Provider>,
+    pub sandbox: Arc<Sandbox>,
+    pub skills: SkillLoader,
+    pub workspace: PathBuf,
+}
+pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
+```
+
+The TUI owns:
+
+- top rail: main agent tab first, subagent tabs after; click switches; each
+  tab shows name + short role/description.
+- main window: markdown transcript per tab, streaming; distinct error blocks.
+- right rail: trust panel (face image, posture, cache %, tokens, context,
+  turns/cap, session GUID/temp, git branch, skills invoked with U/W).
+- composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
+  busy queue chip; Enter sends.
+- settings overlay, Esc interrupt, Ctrl+C quit, drag-select copy via OSC 52.
+- terminal ownership: alt screen, OSC 10/11 set/restore with panic hook,
+  mouse capture, kitty keyboard enhancements where supported.
+
+### ctl and subagents
+
+- Socket `$SESSION_TMP/brokk.sock`, 0600, newline-delimited JSON, envelope
+  `{"v":1,"method":"...","params":{...}}`, reply
+  `{"v":1,"ok":true,"result":...}` or `{"v":1,"ok":false,"error":"..."}`.
+- Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable.
+- `brokk ctl --list` and `--help` self-document.
+- Methods: `open_in_browser`, `notify`, `subagent` (spawn/wait/status),
+  `skill`.
+- Each subagent gets its own `Session` (own temp dir + socket); the server for
+  a subagent's socket rejects `subagent` (depth 1). Max 4 concurrent jobs.
+- `subagent --wait` blocks up to the bash call timeout; Esc kills the wait,
+  not the job.
+
+### prompt and skills
+
+- `templates/system_prompt.md` is versioned and rendered with workspace,
+  branch, date, tool docs, escape-hatch docs, sandbox writable paths, and the
+  skill catalog. Snapshot tests use a fixture catalog and fixed date/paths.
+- Skills: `~/.agents/skills/<name>/SKILL.md` and
+  `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins; malformed
+  skills warn+skip; rescan when `/` opens. Slash invocation injects the body
+  as its own context message and records `skill_invoked`.
+- `brokk ctl skill <name>` prints the fixed header + body stripped of
+  frontmatter, body capped at 32 KiB; unknown name exits 1.
+
+## Visual contract
+
+The palette is a fixed brand set defined in `tui/theme.rs` and used by every
+surface: near-black background, subtle elevated panels, cyan/blue accent,
+violet for context, green for healthy/sandbox, amber for warnings, red for
+errors. The layout mirrors `example-mockup.png`: top rail with tabs and a
+right-aligned model chip, main window with bordered panel, right trust rail
+(~300px), composer with a `main` chip and footer hint line. Emojis and box
+drawing must render cleanly in Ghostty/kitty.
+
+## Testing seams
+
+- `brokk ctl` CLI via `assert_cmd` (exit codes, skill header snapshot).
+- bash execution/output capture (inline boundary, pointer, 64 MiB cap).
+- sandbox argv and real bwrap runs where available.
+- provider adapters against fixture SSE events.
+- prompt renderer snapshots.
+- skill loader (collision, malformed, rescan).
+- TUI frames via `ratatui::backend::TestBackend` + insta.
