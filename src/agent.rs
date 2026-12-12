@@ -391,8 +391,7 @@ async fn drive_turn(
         }
 
         if cancel.is_cancelled() {
-            record_notice(params, "interrupted");
-            let _ = tx.send(AgentEvent::Notice("interrupted".to_string()));
+            finish_interrupted(params, inner, tx, "");
             return Ok(());
         }
     }
