@@ -1,0 +1,275 @@
+//! Brokk command-line entry point.
+
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::{Arc, RwLock};
+
+use clap::{Parser, Subcommand};
+use serde_json::Value;
+
+use brokk::config::Config;
+use brokk::ctl::{cli, client, CtlArgs, CtlHandler, CtlServer, HostCtl, SkillCtl};
+use brokk::sandbox::{Posture, Sandbox};
+use brokk::session::Session;
+use brokk::skills::SkillLoader;
+use brokk::subagent::{CtlHandlerFactory, SubagentCtl, SubagentManager, SubagentManagerParams};
+use brokk::tui::{self, TuiDeps};
+
+/// Brokk: a terminal-native AI assistant for GNU/Linux.
+#[derive(Debug, Parser)]
+#[command(name = "brokk", version, about, long_about = None)]
+struct Cli {
+    /// Opt out of the sandbox for this entire session (runs bash with your
+    /// privileges). Launching with this flag is the acknowledgement.
+    #[arg(long)]
+    yolo_unsafe: bool,
+
+    /// Use an explicit config file instead of `~/.config/brokk/config.toml`.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Escape-hatch client for the running session (ticket #10).
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Talk to the running session's escape-hatch socket.
+    Ctl(CtlArgs),
+}
+
+fn main() -> ExitCode {
+    // The TUI owns stdout, so warnings (malformed skills, failed transcript
+    // writes) go to a file under the state dir. Keep the writer alive for the
+    // whole process.
+    let _log_guard = brokk::logging::init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Some(Command::Ctl(args)) => run_ctl(args),
+        None => run(cli),
+    }
+}
+
+/// `brokk ctl`: a stateless client. It deliberately loads no config and
+/// creates no session/sandbox, so it works inside bwrap with only `BROKK_SOCK`.
+fn run_ctl(args: CtlArgs) -> ExitCode {
+    if args.list {
+        print!("{}", cli::list_text());
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(method) = args.method else {
+        eprintln!("brokk ctl: a method is required (try `brokk ctl --list` or `brokk ctl --help`)");
+        return ExitCode::from(cli::EXIT_BAD_USAGE);
+    };
+
+    let prepared = match method.prepare() {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            eprintln!("brokk ctl: {message}");
+            return ExitCode::from(cli::EXIT_BAD_USAGE);
+        }
+    };
+
+    let Some(socket) = std::env::var_os("BROKK_SOCK") else {
+        eprintln!("brokk ctl: BROKK_SOCK is not set; are you running inside a Brokk session?");
+        return ExitCode::from(cli::EXIT_UNREACHABLE);
+    };
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("brokk ctl: cannot initialize runtime: {error}");
+            return ExitCode::from(cli::EXIT_UNREACHABLE);
+        }
+    };
+
+    match runtime.block_on(client::call(&PathBuf::from(socket), &prepared.request)) {
+        Ok(response) if response.ok => {
+            let result = response.result.unwrap_or(Value::Null);
+            println!("{}", client::render_result(prepared.method, &result));
+            ExitCode::SUCCESS
+        }
+        Ok(response) => {
+            let message = response
+                .error
+                .unwrap_or_else(|| "harness reported an error".to_string());
+            eprintln!("{message}");
+            ExitCode::from(cli::EXIT_METHOD_ERROR)
+        }
+        Err(error) => {
+            eprintln!("brokk ctl: {error}");
+            ExitCode::from(cli::EXIT_UNREACHABLE)
+        }
+    }
+}
+
+fn run(cli: Cli) -> ExitCode {
+    let loaded = match cli.config.as_deref() {
+        Some(path) => Config::load_from(path),
+        None => Config::load(),
+    };
+    let config = match loaded {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("brokk: {error}");
+            return ExitCode::from(1);
+        }
+    };
+
+    // Tests and pipelines get a short message instead of an alternate screen,
+    // and always a clean exit.
+    if !std::io::stdout().is_terminal() {
+        println!(
+            "brokk: stdout is not a TTY; the interactive TUI shell (ticket #4) needs a terminal."
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let workspace = match std::env::current_dir() {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            eprintln!("brokk: cannot determine workspace: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let session = match Session::create() {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("brokk: failed to create session: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let socket_path = session.socket_path();
+    // Set the socket path before building the sandbox: the sandbox takes its
+    // environment snapshot now, and every `bash` call must receive BROKK_SOCK.
+    std::env::set_var("BROKK_SOCK", &socket_path);
+    let posture = if cli.yolo_unsafe {
+        Posture::Unsafe
+    } else {
+        Posture::Bubblewrap
+    };
+    let sandbox = match Sandbox::with_posture(&config, &workspace, session.dir(), posture) {
+        Ok(sandbox) => sandbox,
+        Err(error) => {
+            eprintln!("brokk: startup aborted: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = sandbox.boot_check() {
+        eprintln!("brokk: startup aborted: {error}");
+        return ExitCode::from(1);
+    }
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("brokk: failed to start async runtime: {error}");
+            return ExitCode::from(1);
+        }
+    };
+
+    // Load skills once at startup; the TUI rescans the same loader when the
+    // composer's `/` picker opens. `[skills] enabled = false` keeps the catalog
+    // empty and makes `brokk ctl skill` report unknown names.
+    let mut skill_loader = SkillLoader::new(&workspace);
+    skill_loader.set_enabled(config.skills.enabled);
+    let skills = Arc::new(RwLock::new(skill_loader));
+
+    // Handler composition point (#11/#12):
+    //
+    //   main base = SkillCtl wrapping HostCtl, bound to the main session and
+    //               notifying the TUI's trust panel
+    //   manager   = SubagentManager whose factory builds a fresh SkillCtl per
+    //               subagent session (so its transcript is the subagent's)
+    //   main      = SubagentCtl wrapping the main base
+    //   sub       = DepthLimited wrapping the per-subagent base
+    //
+    // Keeping the base separate from the manager's spawn methods is what
+    // enforces the one-level depth cap and lets skills work underneath both.
+    let (skill_tx, skill_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+    let main_notifier = Arc::new(move |name: &str, source: &str| {
+        let _ = skill_tx.send((name.to_string(), source.to_string()));
+    });
+    let base: Arc<dyn CtlHandler> = Arc::new(
+        SkillCtl::new(HostCtl::new(), skills.clone(), session.clone()).with_notifier(main_notifier),
+    );
+    let sub_skills = skills.clone();
+    let handler_factory: CtlHandlerFactory = Arc::new(move |session| {
+        Arc::new(SkillCtl::new(
+            HostCtl::new(),
+            sub_skills.clone(),
+            session.clone(),
+        ))
+    });
+    let config = Arc::new(RwLock::new(config));
+    let skills_catalog = skills
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .catalog();
+    let system_prompt =
+        brokk::prompt::system_prompt_with_catalog(&workspace, &sandbox, &skills_catalog);
+    let provider_factory: brokk::agent::ProviderFactory = Arc::new(brokk::provider::build);
+    let (subagent_tx, subagent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let manager = Arc::new(SubagentManager::new(SubagentManagerParams {
+        provider_factory: provider_factory.clone(),
+        config: config.clone(),
+        workspace: workspace.clone(),
+        posture: sandbox.posture(),
+        system_prompt: system_prompt.clone(),
+        handler_factory,
+        event_tx: Some(subagent_tx),
+        session_root: None,
+    }));
+    let handler: Arc<dyn CtlHandler> = Arc::new(SubagentCtl::new(base, manager.clone()));
+
+    // The escape-hatch server lives on the session socket, which the sandbox
+    // already mounts writable; `BROKK_SOCK` tells both host children and
+    // sandboxed bash where it is. Start it before the UI owns the terminal.
+    let ctl = {
+        let _guard = runtime.enter();
+        CtlServer::start(socket_path, handler)
+    };
+    let ctl = match ctl {
+        Ok(ctl) => ctl,
+        Err(error) => {
+            eprintln!("brokk: startup aborted: {error}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let deps = TuiDeps {
+        config,
+        session,
+        system_prompt,
+        workspace,
+        sandbox_posture: sandbox.posture().label().to_string(),
+        provider_factory,
+        sandbox: Arc::new(sandbox),
+        subagent_events: Some(subagent_rx),
+        skill_invocations: Some(skill_rx),
+        skills,
+        config_path: cli.config,
+    };
+
+    let ui_result = runtime.block_on(tui::run(deps));
+    manager.cancel_all();
+    let ctl_result = runtime.block_on(ctl.shutdown());
+
+    if let Err(error) = ui_result {
+        eprintln!("brokk: {error}");
+        return ExitCode::from(1);
+    }
+    if let Err(error) = ctl_result {
+        eprintln!("brokk: ctl shutdown failed: {error}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}

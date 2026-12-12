@@ -1,0 +1,1109 @@
+//! Bubblewrap sandbox argv, writable-path set, and boot check (ticket #5).
+//!
+//! Every `bash` call runs in an unprivileged `bubblewrap` with a read-only host
+//! root and a writable set made of the workspace, the session temp dir, and any
+//! configured extras. [`WritablePaths`] is the single source of truth: the same
+//! paths feed both the bwrap argv and [`Sandbox::describe_paths`], so the
+//! model-facing description cannot drift from enforcement.
+//!
+//! Brokk never inherits its environment into the sandbox. The base environment
+//! is fixed (`PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`/`TEMP`/`TMP`,
+//! `BROKK_SOCK`); `config.sandbox.env_allowlist` may add named variables that
+//! exist on the host, but it cannot remove or override the base set. Provider
+//! keys therefore stay out of the sandbox.
+//!
+//! `--yolo-unsafe` selects [`Posture::Unsafe`] for the whole session: commands
+//! run as the user with the user's environment, still with `TMPDIR`/`TEMP`/`TMP`
+//! pointed at the session temp dir. Only the *sandbox* environment is
+//! allowlisted; the unsafe posture intentionally inherits the host environment.
+//!
+//! Timeouts are executed by `bash.rs` (ticket #6): it wraps [`Sandbox::command`]
+//! in `tokio::time::timeout`, kills the process group, and reports exit code
+//! `124`. This module only defines [`DEFAULT_TIMEOUT_SECS`] and
+//! [`MAX_TIMEOUT_SECS`].
+
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+use tokio::process::Command;
+
+use crate::config::Config;
+use crate::error::{Error, Result};
+
+/// Default per-`bash`-call timeout, in seconds.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+/// Hard cap for a model-supplied per-call timeout, in seconds.
+pub const MAX_TIMEOUT_SECS: u64 = 3600;
+
+/// Fixed in-sandbox directory holding Brokk's own executable.
+///
+/// `/run` exists on GNU/Linux hosts and can be replaced by a read-only tmpfs,
+/// giving us a stable directory without having to create a path in the
+/// read-only host root. The directory is prepended to the sandbox `PATH` so
+/// `brokk ctl` resolves by name.
+pub const SANDBOX_BROKK_BIN_DIR: &str = "/run/brokk/bin";
+
+/// Fixed in-sandbox path where Brokk's own executable is bound.
+pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
+
+/// Host tools verified at startup, in the order the system prompt lists them.
+pub const REQUIRED_HOST_TOOLS: &[&str] = &[
+    "bwrap", "bash", "rg", "curl", "lynx", "patch", "python3", "git", "jq", "yq", "xdg-open",
+];
+
+/// Environment variables always exposed to sandboxed commands, when set on the
+/// host. The set is fixed; `env_allowlist` only adds to it.
+const BASE_ENV: &[&str] = &["PATH", "HOME", "USER", "LANG", "BROKK_SOCK"];
+
+/// Session-temp variables redirected into the sandbox.
+const TEMP_ENV: &[&str] = &["TMPDIR", "TEMP", "TMP"];
+
+/// Which execution posture the whole session uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Posture {
+    /// Unprivileged bubblewrap with a read-only host root.
+    Bubblewrap,
+    /// `--yolo-unsafe`: plain bash as the user.
+    Unsafe,
+}
+
+impl Posture {
+    /// Lower-case label used in the trust panel and CLI output.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bubblewrap => "bubblewrap",
+            Self::Unsafe => "unsafe",
+        }
+    }
+}
+
+impl std::fmt::Display for Posture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// The one writable-path set: workspace, session temp dir, and configured
+/// extras. Both bwrap argv and the model-facing description derive from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WritablePaths {
+    /// Folder Brokk was launched from; every `bash` call uses it as cwd.
+    pub workspace: PathBuf,
+    /// Session temp dir (`$SESSION_TMP`): output logs, socket, transcript.
+    pub session_tmp: PathBuf,
+    /// Extra paths the user configured as writable.
+    pub extras: Vec<PathBuf>,
+}
+
+impl WritablePaths {
+    /// All writable paths, workspace and session temp first, then extras.
+    pub fn all(&self) -> Vec<&Path> {
+        let mut paths = vec![self.workspace.as_path(), self.session_tmp.as_path()];
+        paths.extend(self.extras.iter().map(PathBuf::as_path));
+        paths
+    }
+
+    /// Human- and model-readable description of the writable set.
+    ///
+    /// This is the *only* model-facing description; argv construction uses
+    /// [`WritablePaths::all`] so enforcement and prose share one source.
+    pub fn describe(&self) -> String {
+        let mut lines = vec![
+            "Writable paths:".to_string(),
+            format!("- workspace: {}", self.workspace.display()),
+            format!("- session temp: {}", self.session_tmp.display()),
+        ];
+        for extra in &self.extras {
+            lines.push(format!("- extra: {}", extra.display()));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Result of checking the host for tools Brokk's prompt promises.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootReport {
+    /// Tool names found on the host `PATH` (plus `brokk`).
+    pub found: Vec<String>,
+    /// Tool names that are missing.
+    pub missing: Vec<String>,
+}
+
+impl BootReport {
+    /// Whether every required tool was found.
+    pub fn is_ok(&self) -> bool {
+        self.missing.is_empty()
+    }
+}
+
+/// A validated sandbox: posture, writable set, and a prebuilt bwrap argv prefix.
+#[derive(Debug, Clone)]
+pub struct Sandbox {
+    posture: Posture,
+    writable: WritablePaths,
+    share_net: bool,
+    brokk_exe: PathBuf,
+    bash: PathBuf,
+    bwrap: Option<PathBuf>,
+    /// Arguments before the per-call command, excluding the program itself.
+    prefix: Vec<OsString>,
+    /// Host `PATH` snapshot used for the boot check.
+    host_path: Option<OsString>,
+    /// Environment passed into the bubblewrap child (`--setenv` entries).
+    env: Vec<(OsString, OsString)>,
+    /// Per-sandbox `BROKK_SOCK` override, if any.
+    socket_override: Option<PathBuf>,
+}
+
+impl Sandbox {
+    /// Builds a bubblewrap sandbox, failing closed if bwrap or the argv is
+    /// invalid.
+    pub fn new(config: &Config, workspace: &Path, session_tmp: &Path) -> Result<Self> {
+        Self::with_posture(config, workspace, session_tmp, Posture::Bubblewrap)
+    }
+
+    /// Builds a sandbox with an explicit posture.
+    ///
+    /// `Posture::Unsafe` is selected by `--yolo-unsafe`; it does not require
+    /// bwrap, but the startup boot check still verifies the host tools.
+    pub fn with_posture(
+        config: &Config,
+        workspace: &Path,
+        session_tmp: &Path,
+        posture: Posture,
+    ) -> Result<Self> {
+        let brokk_exe = std::env::current_exe()
+            .map_err(|source| Error::other(format!("cannot locate brokk executable: {source}")))?;
+        let host = std::env::vars_os().collect();
+        Self::build(config, workspace, session_tmp, posture, &brokk_exe, &host)
+    }
+
+    /// Builds a sandbox with an injected Brokk executable path.
+    ///
+    /// Exposed so tests (and embedders) can bind a deterministic executable
+    /// instead of `std::env::current_exe()`.
+    pub fn with_brokk_exe(
+        config: &Config,
+        workspace: &Path,
+        session_tmp: &Path,
+        posture: Posture,
+        brokk_exe: &Path,
+    ) -> Result<Self> {
+        let host = std::env::vars_os().collect();
+        Self::build(config, workspace, session_tmp, posture, brokk_exe, &host)
+    }
+
+    fn build(
+        config: &Config,
+        workspace: &Path,
+        session_tmp: &Path,
+        posture: Posture,
+        brokk_exe: &Path,
+        host: &HashMap<OsString, OsString>,
+    ) -> Result<Self> {
+        validate_path(workspace, "workspace")?;
+        validate_path(session_tmp, "session temp directory")?;
+        if !workspace.is_dir() {
+            return Err(Error::other(format!(
+                "workspace is not a directory: {}",
+                workspace.display()
+            )));
+        }
+        std::fs::create_dir_all(session_tmp).map_err(|source| {
+            Error::other(format!(
+                "failed to create session temp directory {}: {source}",
+                session_tmp.display()
+            ))
+        })?;
+
+        let mut extras = Vec::with_capacity(config.sandbox.extra_writable_paths.len());
+        for extra in &config.sandbox.extra_writable_paths {
+            validate_path(extra, "extra writable path")?;
+            std::fs::create_dir_all(extra).map_err(|source| {
+                Error::other(format!(
+                    "failed to create extra writable path {}: {source}",
+                    extra.display()
+                ))
+            })?;
+            extras.push(extra.clone());
+        }
+
+        if !brokk_exe.is_file() {
+            return Err(Error::other(format!(
+                "brokk executable does not exist: {}",
+                brokk_exe.display()
+            )));
+        }
+
+        let host_path = host.get(OsStr::new("PATH")).cloned();
+        let bash = find_in_path("bash", host_path.as_deref())
+            .ok_or_else(|| Error::other("bash was not found on PATH"))?;
+        let bwrap = match posture {
+            Posture::Bubblewrap => {
+                Some(find_in_path("bwrap", host_path.as_deref()).ok_or_else(|| {
+                    Error::other(
+                        "bwrap was not found on PATH; install bubblewrap or launch with \
+                         --yolo-unsafe (Brokk refuses to run unsandboxed by accident)",
+                    )
+                })?)
+            }
+            Posture::Unsafe => None,
+        };
+
+        let writable = WritablePaths {
+            workspace: workspace.to_path_buf(),
+            session_tmp: session_tmp.to_path_buf(),
+            extras,
+        };
+        let env = sandbox_env(&config.sandbox.env_allowlist, &writable, host);
+        let share_net = true;
+
+        let prefix = match posture {
+            Posture::Bubblewrap => bubblewrap_prefix(&writable, &bash, brokk_exe, share_net, &env)?,
+            Posture::Unsafe => vec!["-lc".into()],
+        };
+
+        Ok(Self {
+            posture,
+            writable,
+            share_net,
+            brokk_exe: brokk_exe.to_path_buf(),
+            bash,
+            bwrap,
+            prefix,
+            host_path,
+            env,
+            socket_override: None,
+        })
+    }
+
+    /// Returns a copy of this sandbox whose `bash` calls see `socket` as
+    /// `BROKK_SOCK`.
+    ///
+    /// This is how subagents get their own escape-hatch socket: the main
+    /// process environment may still point at the main session's socket, so the
+    /// override is applied per sandbox rather than by mutating the host env.
+    /// Confinement, writable paths, and posture are unchanged.
+    pub fn with_socket_override(&self, socket: &Path) -> Result<Self> {
+        validate_path(socket, "BROKK_SOCK")?;
+        let mut sandbox = self.clone();
+        sandbox.socket_override = Some(socket.to_path_buf());
+
+        let key = OsStr::new("BROKK_SOCK");
+        sandbox.env.retain(|(name, _)| name != key);
+        sandbox
+            .env
+            .push((key.to_os_string(), socket.as_os_str().to_os_string()));
+
+        if sandbox.posture == Posture::Bubblewrap {
+            sandbox.prefix = bubblewrap_prefix(
+                &sandbox.writable,
+                &sandbox.bash,
+                &sandbox.brokk_exe,
+                sandbox.share_net,
+                &sandbox.env,
+            )?;
+        }
+        Ok(sandbox)
+    }
+
+    /// Session-wide posture.
+    pub fn posture(&self) -> Posture {
+        self.posture
+    }
+
+    /// The single writable-path set.
+    pub fn writable(&self) -> &WritablePaths {
+        &self.writable
+    }
+
+    /// Model-facing description of the writable set.
+    pub fn describe_paths(&self) -> String {
+        self.writable.describe()
+    }
+
+    /// Whether the sandbox shares the host network (currently always true).
+    pub fn share_net(&self) -> bool {
+        self.share_net
+    }
+
+    /// The Brokk executable bound into the sandbox at [`SANDBOX_BROKK_EXE`].
+    pub fn brokk_exe(&self) -> &Path {
+        &self.brokk_exe
+    }
+
+    /// Full argv (including the per-call command) for tests and diagnostics.
+    ///
+    /// For bubblewrap this starts with `bwrap` and its mount/unshare flags; for
+    /// the unsafe posture it is `[bash, "-lc", command]`.
+    pub fn argv(&self, command: &str) -> Vec<String> {
+        let program = match self.posture {
+            Posture::Bubblewrap => self
+                .bwrap
+                .as_ref()
+                .expect("bubblewrap posture always resolves bwrap"),
+            Posture::Unsafe => &self.bash,
+        };
+        let mut argv = vec![program.to_string_lossy().into_owned()];
+        argv.extend(
+            self.prefix
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        );
+        argv.push(command.to_string());
+        argv
+    }
+
+    /// Builds a command ready to spawn for one `bash` call.
+    ///
+    /// The returned command is intentionally not executed here. Ticket #6 owns
+    /// output capture, process-group kills, and mapping a timeout to exit 124.
+    pub fn command(&self, command: &str) -> Command {
+        match self.posture {
+            Posture::Bubblewrap => {
+                let mut cmd = Command::new(
+                    self.bwrap
+                        .as_ref()
+                        .expect("bubblewrap posture always resolves bwrap"),
+                );
+                cmd.args(&self.prefix);
+                cmd.arg(command);
+                // bwrap's child env is set by `--clearenv`/`--setenv`; keep the
+                // bwrap process itself from inheriting Brokk's secrets too.
+                cmd.env_clear();
+                cmd
+            }
+            Posture::Unsafe => {
+                let mut cmd = Command::new(&self.bash);
+                cmd.args(&self.prefix);
+                cmd.arg(command);
+                cmd.current_dir(&self.writable.workspace);
+                for key in TEMP_ENV {
+                    cmd.env(key, &self.writable.session_tmp);
+                }
+                if let Some(socket) = &self.socket_override {
+                    cmd.env("BROKK_SOCK", socket);
+                }
+                cmd
+            }
+        }
+    }
+
+    /// Checks the host for required tools without executing them.
+    ///
+    /// Returns an error listing every missing tool so startup can fail closed
+    /// with a clear message.
+    pub fn boot_check(&self) -> Result<BootReport> {
+        let report = self.boot_report();
+        if report.is_ok() {
+            return Ok(report);
+        }
+        Err(Error::other(format!(
+            "sandbox boot check failed: missing required host tools: {} \
+             (Brokk refuses to start with an incomplete environment)",
+            report.missing.join(", ")
+        )))
+    }
+
+    /// Pure lookup version of [`Sandbox::boot_check`] for diagnostics and tests.
+    pub fn boot_report(&self) -> BootReport {
+        let mut found = Vec::with_capacity(REQUIRED_HOST_TOOLS.len() + 1);
+        let mut missing = Vec::new();
+        for tool in REQUIRED_HOST_TOOLS {
+            if find_in_path(tool, self.host_path.as_deref()).is_some() {
+                found.push((*tool).to_string());
+            } else {
+                missing.push((*tool).to_string());
+            }
+        }
+        if self.brokk_exe.is_file() {
+            found.push("brokk".to_string());
+        } else {
+            missing.push("brokk".to_string());
+        }
+        BootReport { found, missing }
+    }
+}
+
+fn validate_path(path: &Path, what: &str) -> Result<()> {
+    if !path.is_absolute() {
+        return Err(Error::other(format!(
+            "{what} must be an absolute path: {}",
+            path.display()
+        )));
+    }
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(Error::other(format!(
+            "{what} contains a NUL byte: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn sandbox_env(
+    allowlist: &[String],
+    writable: &WritablePaths,
+    host: &HashMap<OsString, OsString>,
+) -> Vec<(OsString, OsString)> {
+    let mut env = Vec::new();
+    let mut seen: Vec<OsString> = Vec::new();
+
+    for name in BASE_ENV {
+        let key = OsStr::new(name);
+        if let Some(value) = host.get(key) {
+            // Make the bound brokk executable resolvable as `brokk ctl`.
+            let value = if *name == "PATH" {
+                let mut path = OsString::from(SANDBOX_BROKK_BIN_DIR);
+                path.push(":");
+                path.push(value);
+                path
+            } else {
+                value.clone()
+            };
+            env.push((key.to_os_string(), value));
+            seen.push(key.to_os_string());
+        }
+    }
+    for name in TEMP_ENV {
+        let key = OsStr::new(name);
+        env.push((
+            key.to_os_string(),
+            writable.session_tmp.as_os_str().to_os_string(),
+        ));
+        seen.push(key.to_os_string());
+    }
+    for name in allowlist {
+        if name.is_empty() || name.contains('\0') {
+            continue;
+        }
+        let key = OsStr::new(name);
+        if seen.iter().any(|existing| existing == key) {
+            continue;
+        }
+        if let Some(value) = host.get(key) {
+            env.push((key.to_os_string(), value.clone()));
+            seen.push(key.to_os_string());
+        }
+    }
+    env
+}
+
+fn bubblewrap_prefix(
+    writable: &WritablePaths,
+    bash: &Path,
+    brokk_exe: &Path,
+    share_net: bool,
+    env: &[(OsString, OsString)],
+) -> Result<Vec<OsString>> {
+    let mut args: Vec<OsString> = Vec::new();
+
+    // Read-only host root first. Writables and the Brokk mount below shadow it.
+    push(&mut args, "--ro-bind");
+    push(&mut args, "/");
+    push(&mut args, "/");
+
+    // Bind Brokk's own executable at a fixed path so `brokk ctl` works for both
+    // installed and dev builds. `/` is read-only, so replace `/run` with a
+    // small tmpfs, create the parent with `--dir`, then remount it read-only so
+    // the tmpfs cannot become an extra writable hole.
+    push(&mut args, "--tmpfs");
+    push(&mut args, "/run");
+    push(&mut args, "--dir");
+    push(&mut args, "/run/brokk");
+    push(&mut args, "--dir");
+    push(&mut args, "/run/brokk/bin");
+    push(&mut args, "--ro-bind");
+    push(&mut args, brokk_exe);
+    push(&mut args, SANDBOX_BROKK_EXE);
+    push(&mut args, "--remount-ro");
+    push(&mut args, "/run");
+
+    for path in writable.all() {
+        push(&mut args, "--bind");
+        push(&mut args, path);
+        push(&mut args, path);
+    }
+
+    push(&mut args, "--unshare-all");
+    if share_net {
+        push(&mut args, "--share-net");
+    }
+    push(&mut args, "--die-with-parent");
+    push(&mut args, "--dev-bind");
+    push(&mut args, "/dev");
+    push(&mut args, "/dev");
+    push(&mut args, "--proc");
+    push(&mut args, "/proc");
+    push(&mut args, "--chdir");
+    push(&mut args, writable.workspace.as_os_str());
+
+    push(&mut args, "--clearenv");
+    for (key, value) in env {
+        if key.as_encoded_bytes().contains(&0) || value.as_encoded_bytes().contains(&0) {
+            return Err(Error::other(
+                "sandbox environment contains a NUL byte".to_string(),
+            ));
+        }
+        push(&mut args, "--setenv");
+        args.push(key.clone());
+        args.push(value.clone());
+    }
+
+    push(&mut args, "--");
+    push(&mut args, bash.as_os_str());
+    push(&mut args, "-lc");
+
+    Ok(args)
+}
+
+fn push(args: &mut Vec<OsString>, value: impl AsRef<OsStr>) {
+    args.push(value.as_ref().to_os_string());
+}
+
+fn find_in_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    let path = path?;
+    std::env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    match path.metadata() {
+        Ok(metadata) => metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SandboxConfig;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        workspace: PathBuf,
+        session_tmp: PathBuf,
+        extras: PathBuf,
+        brokk_exe: PathBuf,
+        bin: PathBuf,
+        config: Config,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let workspace = tmp.path().join("workspace");
+            let session_tmp = tmp.path().join("session");
+            let extras = tmp.path().join("extras");
+            let bin = tmp.path().join("bin");
+            fs::create_dir_all(&workspace).unwrap();
+            fs::create_dir_all(&session_tmp).unwrap();
+            fs::create_dir_all(&bin).unwrap();
+
+            for tool in ["bwrap", "bash"] {
+                fake_executable(&bin.join(tool));
+            }
+            let brokk_exe = tmp.path().join("brokk");
+            fake_executable(&brokk_exe);
+
+            let config = Config {
+                sandbox: SandboxConfig {
+                    extra_writable_paths: vec![extras.clone()],
+                    env_allowlist: vec!["ALLOWED_ENV".to_string(), "ABSENT_ENV".to_string()],
+                },
+                ..Default::default()
+            };
+
+            Self {
+                _tmp: tmp,
+                workspace,
+                session_tmp,
+                extras,
+                brokk_exe,
+                bin,
+                config,
+            }
+        }
+
+        fn host(&self) -> HashMap<OsString, OsString> {
+            [
+                ("PATH", self.bin.as_os_str()),
+                ("HOME", OsStr::new("/home/tester")),
+                ("USER", OsStr::new("tester")),
+                ("LANG", OsStr::new("C.UTF-8")),
+                ("BROKK_SOCK", OsStr::new("/run/brokk.sock")),
+                ("ALLOWED_ENV", OsStr::new("allowed-value")),
+                ("OPENAI_API_KEY", OsStr::new("sk-secret-never-in-sandbox")),
+            ]
+            .into_iter()
+            .map(|(key, value)| (OsString::from(key), value.to_os_string()))
+            .collect()
+        }
+
+        fn sandbox(&self, posture: Posture) -> Sandbox {
+            Sandbox::build(
+                &self.config,
+                &self.workspace,
+                &self.session_tmp,
+                posture,
+                &self.brokk_exe,
+                &self.host(),
+            )
+            .unwrap()
+        }
+    }
+
+    fn fake_executable(path: &Path) {
+        fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    fn window_contains(argv: &[String], window: &[&str]) -> bool {
+        argv.windows(window.len()).any(|candidate| {
+            candidate
+                .iter()
+                .map(String::as_str)
+                .eq(window.iter().copied())
+        })
+    }
+
+    fn env_value<'a>(argv: &'a [String], name: &str) -> Option<&'a str> {
+        argv.windows(3)
+            .find(|window| window[0] == "--setenv" && window[1] == name)
+            .map(|window| window[2].as_str())
+    }
+
+    #[test]
+    fn writable_paths_are_the_single_source_for_argv_and_description() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let description = sandbox.describe_paths();
+        let argv = sandbox.argv("true");
+
+        for path in sandbox.writable().all() {
+            let path = path.to_string_lossy();
+            assert!(
+                description.contains(path.as_ref()),
+                "describe_paths missing {path}: {description}"
+            );
+            assert!(
+                window_contains(&argv, &["--bind", &path, &path]),
+                "argv missing writable mount {path}: {argv:?}"
+            );
+        }
+        assert_eq!(description, sandbox.writable().describe());
+    }
+
+    #[test]
+    fn bubblewrap_argv_has_read_only_root_and_required_isolation_flags() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let argv = sandbox.argv("echo hi");
+
+        assert_eq!(argv[0], fixture.bin.join("bwrap").to_string_lossy());
+        assert!(window_contains(&argv, &["--ro-bind", "/", "/"]));
+        assert!(window_contains(&argv, &["--unshare-all"]));
+        assert!(window_contains(&argv, &["--share-net"]));
+        assert!(window_contains(&argv, &["--die-with-parent"]));
+        assert!(window_contains(&argv, &["--dev-bind", "/dev", "/dev"]));
+        assert!(window_contains(&argv, &["--proc", "/proc"]));
+        assert!(window_contains(
+            &argv,
+            &["--chdir", &fixture.workspace.to_string_lossy()]
+        ));
+        assert!(argv.ends_with(&[
+            fixture.bin.join("bash").to_string_lossy().into_owned(),
+            "-lc".to_string(),
+            "echo hi".to_string(),
+        ]));
+    }
+
+    #[test]
+    fn writable_mounts_include_workspace_session_temp_and_extras() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let argv = sandbox.argv("true");
+
+        for path in [&fixture.workspace, &fixture.session_tmp, &fixture.extras] {
+            let path = path.to_string_lossy().into_owned();
+            assert!(
+                window_contains(&argv, &["--bind", &path, &path]),
+                "missing bind for {path}: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn socket_override_replaces_brokk_sock_without_changing_the_writable_set() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let socket = fixture.session_tmp.join("nested.sock");
+
+        let overridden = sandbox.with_socket_override(&socket).unwrap();
+        let argv = overridden.argv("true");
+        assert_eq!(
+            env_value(&argv, "BROKK_SOCK"),
+            Some(socket.to_string_lossy().as_ref())
+        );
+        assert_eq!(overridden.writable(), sandbox.writable());
+        assert_eq!(overridden.posture(), sandbox.posture());
+    }
+
+    #[test]
+    fn socket_override_requires_an_absolute_path() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Unsafe);
+        assert!(sandbox
+            .with_socket_override(Path::new("relative.sock"))
+            .is_err());
+    }
+
+    #[test]
+    fn brokk_executable_is_bound_at_the_fixed_path() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let argv = sandbox.argv("true");
+
+        assert!(window_contains(&argv, &["--tmpfs", "/run"]));
+        assert!(window_contains(&argv, &["--dir", "/run/brokk"]));
+        assert!(window_contains(&argv, &["--dir", "/run/brokk/bin"]));
+        assert!(window_contains(
+            &argv,
+            &[
+                "--ro-bind",
+                &fixture.brokk_exe.to_string_lossy(),
+                SANDBOX_BROKK_EXE,
+            ]
+        ));
+        assert!(window_contains(&argv, &["--remount-ro", "/run"]));
+    }
+
+    #[test]
+    fn env_is_cleared_and_only_the_allowlist_reaches_the_sandbox() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let argv = sandbox.argv("true");
+
+        let clear_index = argv.iter().position(|arg| arg == "--clearenv").unwrap();
+        let setenv_index = argv.iter().position(|arg| arg == "--setenv").unwrap();
+        assert!(
+            clear_index < setenv_index,
+            "--clearenv must precede --setenv"
+        );
+
+        let expected_path = format!("{SANDBOX_BROKK_BIN_DIR}:{}", fixture.bin.display());
+        assert_eq!(env_value(&argv, "PATH"), Some(expected_path.as_str()));
+        assert_eq!(env_value(&argv, "HOME"), Some("/home/tester"));
+        assert_eq!(env_value(&argv, "USER"), Some("tester"));
+        assert_eq!(env_value(&argv, "LANG"), Some("C.UTF-8"));
+        assert_eq!(env_value(&argv, "BROKK_SOCK"), Some("/run/brokk.sock"));
+        assert_eq!(env_value(&argv, "ALLOWED_ENV"), Some("allowed-value"));
+        assert_eq!(env_value(&argv, "ABSENT_ENV"), None);
+
+        let joined = argv.join("\0");
+        assert!(
+            !joined.contains("sk-secret-never-in-sandbox"),
+            "provider key leaked into sandbox argv: {argv:?}"
+        );
+        assert!(
+            !joined.contains("OPENAI_API_KEY"),
+            "non-allowlisted key name leaked into sandbox argv: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn temp_variables_are_redirected_to_the_session_temp_dir() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let argv = sandbox.argv("true");
+        let session_tmp = fixture.session_tmp.to_string_lossy().into_owned();
+
+        for name in TEMP_ENV {
+            assert_eq!(
+                env_value(&argv, name),
+                Some(session_tmp.as_str()),
+                "{name} must point at the session temp dir"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_allowlist_name_and_missing_host_vars_add_nothing() {
+        let fixture = Fixture::new();
+        let mut config = fixture.config.clone();
+        config.sandbox.env_allowlist = vec!["".to_string(), "ABSENT_ENV".to_string()];
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap();
+        let argv = sandbox.argv("true");
+
+        assert_eq!(env_value(&argv, ""), None);
+        assert_eq!(env_value(&argv, "ABSENT_ENV"), None);
+    }
+
+    #[test]
+    fn unsafe_posture_runs_plain_bash_in_the_workspace_and_redirects_temp() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Unsafe);
+        assert_eq!(sandbox.posture(), Posture::Unsafe);
+        assert_eq!(
+            sandbox.argv("echo hi"),
+            vec![
+                fixture.bin.join("bash").to_string_lossy().into_owned(),
+                "-lc".to_string(),
+                "echo hi".to_string(),
+            ]
+        );
+
+        let command = sandbox.command("echo hi");
+        let std_command = command.as_std();
+        assert_eq!(
+            std_command.get_current_dir(),
+            Some(fixture.workspace.as_path())
+        );
+        let env: HashMap<_, _> = std_command.get_envs().collect();
+        for name in TEMP_ENV {
+            assert_eq!(
+                env.get(OsStr::new(name)).and_then(|value| *value),
+                Some(fixture.session_tmp.as_os_str()),
+                "{name} must point at the session temp dir in unsafe mode"
+            );
+        }
+    }
+
+    #[test]
+    fn fail_closed_when_bwrap_is_missing() {
+        let fixture = Fixture::new();
+        fs::remove_file(fixture.bin.join("bwrap")).unwrap();
+
+        let error = Sandbox::build(
+            &fixture.config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("bwrap"), "{error}");
+    }
+
+    #[test]
+    fn unsafe_posture_does_not_require_bwrap() {
+        let fixture = Fixture::new();
+        fs::remove_file(fixture.bin.join("bwrap")).unwrap();
+
+        let sandbox = Sandbox::build(
+            &fixture.config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Unsafe,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap();
+
+        assert_eq!(sandbox.posture(), Posture::Unsafe);
+    }
+
+    #[test]
+    fn non_absolute_extras_are_rejected() {
+        let fixture = Fixture::new();
+        let mut config = fixture.config.clone();
+        config.sandbox.extra_writable_paths = vec![PathBuf::from("relative/extra")];
+
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("absolute"), "{error}");
+    }
+
+    #[test]
+    fn missing_extras_are_created_so_they_can_be_bound() {
+        let fixture = Fixture::new();
+        let extra = fixture._tmp.path().join("not-yet-there");
+        let mut config = fixture.config.clone();
+        config.sandbox.extra_writable_paths = vec![extra.clone()];
+
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap();
+
+        assert!(extra.is_dir());
+        assert!(sandbox.writable().extras.contains(&extra));
+    }
+
+    #[test]
+    fn boot_check_finds_all_tools_on_a_fake_path() {
+        let fixture = Fixture::new();
+        for tool in REQUIRED_HOST_TOOLS {
+            fake_executable(&fixture.bin.join(tool));
+        }
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+
+        let report = sandbox.boot_check().unwrap();
+
+        for tool in REQUIRED_HOST_TOOLS {
+            assert!(report.found.contains(&tool.to_string()), "missing {tool}");
+        }
+        assert!(report.found.contains(&"brokk".to_string()));
+        assert!(report.missing.is_empty());
+    }
+
+    #[test]
+    fn boot_check_reports_missing_tools() {
+        let fixture = Fixture::new();
+        for tool in REQUIRED_HOST_TOOLS {
+            if *tool != "lynx" && *tool != "yq" {
+                fake_executable(&fixture.bin.join(tool));
+            }
+        }
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+
+        let error = sandbox.boot_check().unwrap_err();
+        let message = error.to_string();
+
+        assert!(message.contains("lynx"), "{message}");
+        assert!(message.contains("yq"), "{message}");
+        assert!(!message.contains("bwrap"), "{message}");
+    }
+
+    #[test]
+    fn boot_check_reports_a_missing_brokk_executable() {
+        let fixture = Fixture::new();
+        for tool in REQUIRED_HOST_TOOLS {
+            fake_executable(&fixture.bin.join(tool));
+        }
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        fs::remove_file(&fixture.brokk_exe).unwrap();
+
+        let error = sandbox.boot_check().unwrap_err();
+
+        assert!(error.to_string().contains("brokk"), "{error}");
+    }
+
+    fn userns_unavailable(stderr: &str) -> bool {
+        let stderr = stderr.to_ascii_lowercase();
+        stderr.contains("namespace")
+            || stderr.contains("permission denied")
+            || stderr.contains("operation not permitted")
+    }
+
+    #[tokio::test]
+    async fn real_bwrap_confines_writes_and_allows_stdout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let session_tmp = tmp.path().join("session");
+        let extras = tmp.path().join("extras");
+        let outside = tmp.path().join("outside.txt");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&session_tmp).unwrap();
+
+        let config = Config {
+            sandbox: SandboxConfig {
+                extra_writable_paths: vec![extras.clone()],
+                env_allowlist: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let brokk_exe = std::env::current_exe().unwrap();
+        let sandbox = Sandbox::with_brokk_exe(
+            &config,
+            &workspace,
+            &session_tmp,
+            Posture::Bubblewrap,
+            &brokk_exe,
+        )
+        .unwrap();
+
+        let outside_quoted = outside.to_string_lossy().replace('\'', "'\\''");
+        let extras_quoted = extras.to_string_lossy().replace('\'', "'\\''");
+        let script = format!(
+            "echo stdout-works\n\
+             test -x '{SANDBOX_BROKK_EXE}' && command -v brokk && echo brokk-reachable\n\
+             echo inside > inside.txt\n\
+             echo extra > '{extras_quoted}/extra.txt'\n\
+             if echo nope > '{outside_quoted}' 2>/dev/null; then\n\
+               echo outside-write-allowed; exit 7;\n\
+             else\n\
+               echo outside-write-denied;\n\
+             fi\n\
+             if echo nope > /run/brokk/evil 2>/dev/null; then\n\
+               echo run-write-allowed; exit 8;\n\
+             else\n\
+               echo run-write-denied;\n\
+             fi"
+        );
+
+        let output = match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            sandbox.command(&script).output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => panic!("failed to spawn bwrap: {error}"),
+            Err(_) => panic!("bwrap smoke test timed out"),
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() && userns_unavailable(&stderr) {
+            eprintln!(
+                "skipping real bwrap smoke test: user namespaces unavailable on this host: {stderr}"
+            );
+            return;
+        }
+
+        assert!(
+            output.status.success(),
+            "bwrap smoke failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+            output.status
+        );
+        assert!(stdout.contains("stdout-works"), "stdout missing: {stdout}");
+        assert!(
+            stdout.contains("brokk-reachable"),
+            "brokk executable not reachable: {stdout}"
+        );
+        assert!(
+            stdout.contains("outside-write-denied"),
+            "outside write was not denied: {stdout}"
+        );
+        assert!(
+            stdout.contains("run-write-denied"),
+            "the /run brokk tmpfs was writable: {stdout}"
+        );
+        assert!(workspace.join("inside.txt").is_file());
+        assert!(extras.join("extra.txt").is_file());
+        assert!(!outside.exists(), "outside path was writable: {outside:?}");
+    }
+}

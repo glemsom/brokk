@@ -1,0 +1,24 @@
+---
+source: src/tui/mod.rs
+expression: text
+---
+  ▸ main (main orchestrator)                                                                                            
+  ⌂ workspace · ● live 250ms                                                                    ◆ gpt-5  ·  kitty-gfx   
+╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭─ TRUST & TELEMETRY ────────╮
+│                                                                                       │ │╭ FACE ────────────────────╮│
+│                                    ◈  B R O K K  ◈                                    │ ││                          ││
+│                           terminal-native coding assistant                            │ │╰──────────────────────────╯│
+│                                                                                       │ │╭ SANDBOX POSTURE ─────────╮│
+│                                  Ready when you are.                                  │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                       │ │╰──────────────────────────╯│
+│                  Enter send    @ files    / skills    ⇧Enter newline                  │ │╭ TELEMETRY ───────────────╮│
+│                                                                                       │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
+│      workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated      │ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
+│                                                                                       │ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
+│                                                                                       │ │╰──────────────────────────╯│
+╰───────────────────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ▸ main  Ask Brokk anything…                                                                                          │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter send   Shift+Enter newline   @ files   / skills                                          Esc · ^C · Ctrl+S · F6

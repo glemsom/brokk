@@ -1,0 +1,1093 @@
+//! Settings overlay for non-secret configuration (ticket #14).
+//!
+//! The pane edits the same typed [`Config`] the rest of Brokk uses. It never
+//! reads or stores an API key: [`Config::provider`] only carries the *name* of
+//! the environment variable that holds the secret, and the pane shows that name
+//! read-only with an explicit note.
+//!
+//! `Enter` edits a text value (or toggles a switch), `Esc` closes without
+//! saving, and `Ctrl+S` — or the Save action row — validates and hands the new
+//! config back to the TUI. The pane itself touches no files: the caller writes
+//! `config.toml`, swaps the shared config, rebuilds the sandbox/system prompt,
+//! and therefore makes provider/model changes visible to the next turn.
+
+use std::path::PathBuf;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use ratatui::Frame;
+
+use crate::config::{Config, WireFormat};
+use crate::tui::theme;
+
+/// What the pane asks the TUI to do after a key or mouse event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsAction {
+    /// Stay open; nothing else to do.
+    None,
+    /// Close without saving (Esc, Cancel).
+    Close,
+    /// Validate, persist, and apply this config.
+    Save(Config),
+}
+
+/// A selectable row in the pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// Provider display name.
+    ProviderName,
+    /// Provider base URL.
+    BaseUrl,
+    /// Model identifier.
+    Model,
+    /// `chat` / `responses` toggle.
+    WireFormat,
+    /// Context window in tokens.
+    ContextWindow,
+    /// Environment variable name that holds the key (read-only).
+    ApiKeyEnv,
+    /// Session turn cap.
+    SessionTurnCap,
+    /// One extra writable sandbox path, by index.
+    Extra(usize),
+    /// Add a new extra writable path.
+    AddExtra,
+    /// Skills enabled toggle.
+    SkillsEnabled,
+    /// Terminal color takeover toggle.
+    ManageColors,
+    /// Save and apply.
+    Save,
+    /// Close without saving.
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextTarget {
+    ProviderName,
+    BaseUrl,
+    Model,
+    ContextWindow,
+    SessionTurnCap,
+    ExtraPath,
+}
+
+#[derive(Debug, Clone)]
+struct Edit {
+    target: TextTarget,
+    buffer: String,
+    /// Cursor position in characters, not bytes.
+    cursor: usize,
+}
+
+/// The live settings overlay state.
+#[derive(Debug, Clone)]
+pub struct SettingsPane {
+    config: Config,
+    /// Index into [`SettingsPane::targets`].
+    selected: usize,
+    edit: Option<Edit>,
+    error: Option<String>,
+    scroll: usize,
+    hitboxes: Vec<(Rect, usize)>,
+}
+
+impl SettingsPane {
+    /// Opens a pane over a copy of `config`.
+    pub fn new(config: &Config) -> Self {
+        Self {
+            config: config.clone(),
+            selected: 0,
+            edit: None,
+            error: None,
+            scroll: 0,
+            hitboxes: Vec::new(),
+        }
+    }
+
+    /// The working copy being edited (not yet saved).
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The current inline error, if any.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Records an error from the save/apply step and keeps the pane open.
+    pub fn set_error(&mut self, message: impl Into<String>) {
+        self.error = Some(message.into());
+    }
+
+    /// Whether a text field is currently being edited.
+    pub fn is_editing(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    /// The currently selected row.
+    pub fn selected_target(&self) -> Target {
+        let targets = self.targets();
+        targets
+            .get(self.selected.min(targets.len().saturating_sub(1)))
+            .cloned()
+            .unwrap_or(Target::Cancel)
+    }
+
+    fn targets(&self) -> Vec<Target> {
+        let mut targets = vec![
+            Target::ProviderName,
+            Target::BaseUrl,
+            Target::Model,
+            Target::WireFormat,
+            Target::ContextWindow,
+            Target::ApiKeyEnv,
+            Target::SessionTurnCap,
+        ];
+        targets.extend((0..self.config.sandbox.extra_writable_paths.len()).map(Target::Extra));
+        targets.extend([
+            Target::AddExtra,
+            Target::SkillsEnabled,
+            Target::ManageColors,
+            Target::Save,
+            Target::Cancel,
+        ]);
+        targets
+    }
+
+    /// Handles one key press inside the pane.
+    pub fn handle_key(&mut self, key: KeyEvent) -> SettingsAction {
+        if key.kind == crossterm::event::KeyEventKind::Release {
+            return SettingsAction::None;
+        }
+        if self.edit.is_some() {
+            return self.handle_edit_key(key);
+        }
+
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return self.save();
+        }
+
+        match key.code {
+            KeyCode::Esc => SettingsAction::Close,
+            KeyCode::Up => {
+                self.move_selection(-1);
+                SettingsAction::None
+            }
+            KeyCode::Down => {
+                self.move_selection(1);
+                SettingsAction::None
+            }
+            KeyCode::Home => {
+                self.selected = 0;
+                SettingsAction::None
+            }
+            KeyCode::End => {
+                self.selected = self.targets().len().saturating_sub(1);
+                SettingsAction::None
+            }
+            KeyCode::Left | KeyCode::Right => {
+                self.toggle_if_toggle();
+                SettingsAction::None
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => self.activate(),
+            KeyCode::Delete | KeyCode::Backspace => {
+                if let Target::Extra(index) = self.selected_target() {
+                    self.remove_extra(index);
+                }
+                SettingsAction::None
+            }
+            _ => SettingsAction::None,
+        }
+    }
+
+    /// Handles one mouse event inside the pane.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> SettingsAction {
+        if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return SettingsAction::None;
+        }
+        let Some((_, index)) = self
+            .hitboxes
+            .iter()
+            .find(|(rect, _)| rect.contains((mouse.column, mouse.row).into()))
+            .copied()
+        else {
+            return SettingsAction::None;
+        };
+        self.selected = index;
+        self.activate()
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let count = self.targets().len();
+        if count == 0 {
+            return;
+        }
+        let next = (self.selected as isize + delta).rem_euclid(count as isize);
+        self.selected = next as usize;
+        self.error = None;
+    }
+
+    fn toggle_if_toggle(&mut self) {
+        match self.selected_target() {
+            Target::WireFormat => {
+                self.config.provider.wire_format = match self.config.provider.wire_format {
+                    WireFormat::Chat => WireFormat::Responses,
+                    WireFormat::Responses => WireFormat::Chat,
+                };
+                self.error = None;
+            }
+            Target::SkillsEnabled => {
+                self.config.skills.enabled = !self.config.skills.enabled;
+                self.error = None;
+            }
+            Target::ManageColors => {
+                self.config.terminal.manage_colors = !self.config.terminal.manage_colors;
+                self.error = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn activate(&mut self) -> SettingsAction {
+        match self.selected_target() {
+            Target::ProviderName => self.begin_edit(TextTarget::ProviderName),
+            Target::BaseUrl => self.begin_edit(TextTarget::BaseUrl),
+            Target::Model => self.begin_edit(TextTarget::Model),
+            Target::ContextWindow => self.begin_edit(TextTarget::ContextWindow),
+            Target::SessionTurnCap => self.begin_edit(TextTarget::SessionTurnCap),
+            Target::AddExtra => self.begin_edit(TextTarget::ExtraPath),
+            Target::WireFormat | Target::SkillsEnabled | Target::ManageColors => {
+                self.toggle_if_toggle();
+            }
+            Target::Save => return self.save(),
+            Target::Cancel => return SettingsAction::Close,
+            // The env var name is deliberately read-only, and an existing extra
+            // path is removed with Delete/Backspace.
+            Target::ApiKeyEnv | Target::Extra(_) => {}
+        }
+        SettingsAction::None
+    }
+
+    fn begin_edit(&mut self, target: TextTarget) {
+        let buffer = match target {
+            TextTarget::ProviderName => self.config.provider.name.clone(),
+            TextTarget::BaseUrl => self.config.provider.base_url.clone(),
+            TextTarget::Model => self.config.provider.model.clone(),
+            TextTarget::ContextWindow => self.config.provider.context_window.to_string(),
+            TextTarget::SessionTurnCap => self.config.session_turn_cap.to_string(),
+            TextTarget::ExtraPath => String::new(),
+        };
+        let cursor = buffer.chars().count();
+        self.edit = Some(Edit {
+            target,
+            buffer,
+            cursor,
+        });
+        self.error = None;
+    }
+
+    fn handle_edit_key(&mut self, key: KeyEvent) -> SettingsAction {
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.commit_edit();
+            if self.edit.is_some() {
+                return SettingsAction::None;
+            }
+            return self.save();
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.edit = None;
+                self.error = None;
+            }
+            KeyCode::Enter => self.commit_edit(),
+            KeyCode::Left => {
+                if let Some(edit) = &mut self.edit {
+                    edit.cursor = edit.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(edit) = &mut self.edit {
+                    let length = edit.buffer.chars().count();
+                    edit.cursor = (edit.cursor + 1).min(length);
+                }
+            }
+            KeyCode::Home => {
+                if let Some(edit) = &mut self.edit {
+                    edit.cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(edit) = &mut self.edit {
+                    edit.cursor = edit.buffer.chars().count();
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(edit) = &mut self.edit {
+                    if edit.cursor > 0 {
+                        let byte = byte_index(&edit.buffer, edit.cursor - 1);
+                        let next = byte_index(&edit.buffer, edit.cursor);
+                        edit.buffer.replace_range(byte..next, "");
+                        edit.cursor -= 1;
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(edit) = &mut self.edit {
+                    let length = edit.buffer.chars().count();
+                    if edit.cursor < length {
+                        let byte = byte_index(&edit.buffer, edit.cursor);
+                        let next = byte_index(&edit.buffer, edit.cursor + 1);
+                        edit.buffer.replace_range(byte..next, "");
+                    }
+                }
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(edit) = &mut self.edit {
+                    let byte = byte_index(&edit.buffer, edit.cursor);
+                    edit.buffer.insert(byte, ch);
+                    edit.cursor += 1;
+                }
+            }
+            _ => {}
+        }
+        SettingsAction::None
+    }
+
+    fn commit_edit(&mut self) {
+        let Some(edit) = self.edit.take() else {
+            return;
+        };
+        match self.apply_edit(&edit) {
+            Ok(()) => self.error = None,
+            Err(message) => {
+                self.error = Some(message);
+                // Keep the field open so the user can correct it.
+                self.edit = Some(edit);
+            }
+        }
+    }
+
+    fn apply_edit(&mut self, edit: &Edit) -> Result<(), String> {
+        let value = edit.buffer.trim().to_string();
+        match edit.target {
+            TextTarget::ProviderName => {
+                if value.is_empty() {
+                    return Err("provider name cannot be empty".to_string());
+                }
+                self.config.provider.name = value;
+            }
+            TextTarget::BaseUrl => {
+                if value.is_empty() {
+                    return Err("base URL cannot be empty".to_string());
+                }
+                if !(value.starts_with("http://") || value.starts_with("https://")) {
+                    return Err("base URL must start with http:// or https://".to_string());
+                }
+                self.config.provider.base_url = value;
+            }
+            TextTarget::Model => {
+                if value.is_empty() {
+                    return Err("model cannot be empty".to_string());
+                }
+                self.config.provider.model = value;
+            }
+            TextTarget::ContextWindow => {
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| "context window must be a positive integer".to_string())?;
+                if parsed == 0 {
+                    return Err("context window must be greater than zero".to_string());
+                }
+                self.config.provider.context_window = parsed;
+            }
+            TextTarget::SessionTurnCap => {
+                let parsed = value
+                    .parse::<u32>()
+                    .map_err(|_| "session turn cap must be a positive integer".to_string())?;
+                if parsed == 0 {
+                    return Err("session turn cap must be greater than zero".to_string());
+                }
+                self.config.session_turn_cap = parsed;
+            }
+            TextTarget::ExtraPath => {
+                let path = PathBuf::from(&value);
+                if value.is_empty() {
+                    return Err("extra path cannot be empty".to_string());
+                }
+                if !path.is_absolute() {
+                    return Err(format!("extra path must be absolute: {value}"));
+                }
+                if self.config.sandbox.extra_writable_paths.contains(&path) {
+                    return Err(format!("extra path is already listed: {value}"));
+                }
+                self.config.sandbox.extra_writable_paths.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_extra(&mut self, index: usize) {
+        if index >= self.config.sandbox.extra_writable_paths.len() {
+            return;
+        }
+        self.config.sandbox.extra_writable_paths.remove(index);
+        let targets = self.targets();
+        self.selected = targets
+            .iter()
+            .position(|target| *target == Target::AddExtra)
+            .unwrap_or(0);
+        self.error = None;
+    }
+
+    fn save(&mut self) -> SettingsAction {
+        match self.validated() {
+            Ok(config) => SettingsAction::Save(config),
+            Err(message) => {
+                self.error = Some(message);
+                SettingsAction::None
+            }
+        }
+    }
+
+    fn validated(&self) -> Result<Config, String> {
+        let provider = &self.config.provider;
+        if provider.name.trim().is_empty() {
+            return Err("provider name cannot be empty".to_string());
+        }
+        if provider.base_url.trim().is_empty() {
+            return Err("base URL cannot be empty".to_string());
+        }
+        if !(provider.base_url.starts_with("http://") || provider.base_url.starts_with("https://"))
+        {
+            return Err("base URL must start with http:// or https://".to_string());
+        }
+        if provider.model.trim().is_empty() {
+            return Err("model cannot be empty".to_string());
+        }
+        if provider.context_window == 0 {
+            return Err("context window must be greater than zero".to_string());
+        }
+        if self.config.session_turn_cap == 0 {
+            return Err("session turn cap must be greater than zero".to_string());
+        }
+        let mut seen = Vec::new();
+        for path in &self.config.sandbox.extra_writable_paths {
+            if !path.is_absolute() {
+                return Err(format!("extra path must be absolute: {}", path.display()));
+            }
+            if seen.contains(path) {
+                return Err(format!("extra path is listed twice: {}", path.display()));
+            }
+            seen.push(path.clone());
+        }
+        Ok(self.config.clone())
+    }
+
+    /// Renders the centered overlay.
+    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        self.hitboxes.clear();
+        if area.width < 20 || area.height < 6 {
+            return;
+        }
+
+        let rows = self.rows();
+        let desired_height = (rows.len() as u16).saturating_add(4);
+        let width = area.width.saturating_sub(4).clamp(16, 88);
+        let height = desired_height
+            .min(area.height.saturating_sub(2))
+            .max(6)
+            .min(area.height);
+        let popup = Rect::new(
+            area.x + area.width.saturating_sub(width) / 2,
+            area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        );
+
+        frame.render_widget(Clear, popup);
+        let title = Line::from(vec![
+            Span::styled(" ⚙ settings ", theme::accent_bold()),
+            Span::styled("non-secret configuration ", theme::muted()),
+        ]);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::accent())
+            .style(Style::default().bg(theme::PANEL))
+            .title(title);
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+
+        let footer_height = 2.min(inner.height);
+        let body = Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(footer_height),
+        );
+        let footer = Rect::new(inner.x, inner.y + body.height, inner.width, footer_height);
+
+        let body_height = body.height as usize;
+        if body_height > 0 {
+            if let Some(selected_row) = rows
+                .iter()
+                .position(|row| row.target == Some(self.selected))
+            {
+                if selected_row < self.scroll {
+                    self.scroll = selected_row;
+                } else if selected_row >= self.scroll + body_height {
+                    self.scroll = selected_row + 1 - body_height;
+                }
+            }
+            self.scroll = self.scroll.min(rows.len().saturating_sub(body_height));
+            for (row_index, row) in rows.iter().enumerate().skip(self.scroll).take(body_height) {
+                let y = body.y + (row_index - self.scroll) as u16;
+                let rect = Rect::new(body.x, y, body.width, 1);
+                self.render_row(frame, rect, row);
+                if let Some(target) = row.target {
+                    self.hitboxes.push((rect, target));
+                }
+            }
+        }
+
+        self.render_footer(frame, footer);
+    }
+
+    fn render_row(&self, frame: &mut Frame<'_>, rect: Rect, row: &Row) {
+        let line = match &row.kind {
+            RowKind::Header(text) => Line::from(vec![
+                Span::styled("── ", theme::border_focused()),
+                Span::styled(text.clone(), theme::accent_bold()),
+                Span::styled(" ──", theme::border_focused()),
+            ]),
+            RowKind::Note(text) => Line::from(Span::styled(format!("  {text}"), theme::muted())),
+            RowKind::Field {
+                label,
+                value,
+                readonly,
+            } => {
+                let selected = row.target == Some(self.selected);
+                let label_width = (rect.width as usize / 2).clamp(10, 26);
+                let marker = if selected { "▸ " } else { "  " };
+                let label_style = if selected {
+                    theme::accent_bold()
+                } else if *readonly {
+                    theme::muted().add_modifier(Modifier::DIM)
+                } else {
+                    theme::muted()
+                };
+                let value_style = if selected {
+                    Style::default()
+                        .fg(theme::TEXT)
+                        .bg(theme::ELEVATED)
+                        .add_modifier(Modifier::BOLD)
+                } else if *readonly {
+                    theme::muted()
+                } else {
+                    theme::text()
+                };
+                Line::from(vec![
+                    Span::styled(marker, theme::accent()),
+                    Span::styled(
+                        format!(
+                            "{:<width$}",
+                            label,
+                            width = label_width.saturating_sub(marker.len())
+                        ),
+                        label_style,
+                    ),
+                    Span::styled(value.clone(), value_style),
+                ])
+            }
+        };
+        let style = if row.target == Some(self.selected) {
+            Style::default().bg(theme::ELEVATED)
+        } else {
+            Style::default().bg(theme::PANEL)
+        };
+        frame.render_widget(Paragraph::new(line).style(style), rect);
+    }
+
+    fn render_footer(&self, frame: &mut Frame<'_>, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let first = if let Some(error) = &self.error {
+            Line::from(vec![
+                Span::styled("✖ ", theme::error().add_modifier(Modifier::BOLD)),
+                Span::styled(error.clone(), theme::error()),
+            ])
+        } else if self.edit.is_some() {
+            Line::from(vec![
+                Span::styled("Enter", theme::accent()),
+                Span::styled(" apply   ", theme::muted()),
+                Span::styled("Esc", theme::accent()),
+                Span::styled(" cancel edit", theme::muted()),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("↑/↓", theme::accent()),
+                Span::styled(" move   ", theme::muted()),
+                Span::styled("Enter", theme::accent()),
+                Span::styled(" edit/toggle   ", theme::muted()),
+                Span::styled("Del", theme::accent()),
+                Span::styled(" remove path   ", theme::muted()),
+                Span::styled("Ctrl+S", theme::accent()),
+                Span::styled(" save   ", theme::muted()),
+                Span::styled("Esc", theme::accent()),
+                Span::styled(" cancel", theme::muted()),
+            ])
+        };
+        frame.render_widget(
+            Paragraph::new(first).style(Style::default().bg(theme::PANEL)),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        if area.height > 1 {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "  🔒 keys stay in env vars — never stored in config.toml",
+                    theme::muted(),
+                ))
+                .style(Style::default().bg(theme::PANEL)),
+                Rect::new(area.x, area.y + 1, area.width, 1),
+            );
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let targets = self.targets();
+        let index = |target: Target| targets.iter().position(|item| *item == target);
+        let field = |target: Target, label: &str, value: String, readonly: bool| Row {
+            kind: RowKind::Field {
+                label: label.to_string(),
+                value,
+                readonly,
+            },
+            target: index(target),
+        };
+        let header = |text: &str| Row {
+            kind: RowKind::Header(text.to_string()),
+            target: None,
+        };
+        let note = |text: String| Row {
+            kind: RowKind::Note(text),
+            target: None,
+        };
+
+        let provider = &self.config.provider;
+        let mut rows = vec![
+            header("Provider"),
+            field(Target::ProviderName, "name", provider.name.clone(), false),
+            field(
+                Target::BaseUrl,
+                "base_url",
+                provider.base_url.clone(),
+                false,
+            ),
+            field(Target::Model, "model", provider.model.clone(), false),
+            field(
+                Target::WireFormat,
+                "wire_format",
+                match provider.wire_format {
+                    WireFormat::Chat => "chat".to_string(),
+                    WireFormat::Responses => "responses".to_string(),
+                },
+                false,
+            ),
+            field(
+                Target::ContextWindow,
+                "context_window",
+                provider.context_window.to_string(),
+                false,
+            ),
+            field(
+                Target::ApiKeyEnv,
+                "api_key_env",
+                if provider.api_key_env.is_empty() {
+                    "(empty — GitHub Copilot via gh auth token)".to_string()
+                } else {
+                    provider.api_key_env.clone()
+                },
+                true,
+            ),
+            note(if provider.api_key_env.is_empty() {
+                "secret source: gh auth token (never stored in config)".to_string()
+            } else {
+                format!(
+                    "secret source: ${} (never stored in config)",
+                    provider.api_key_env
+                )
+            }),
+            header("Session"),
+            field(
+                Target::SessionTurnCap,
+                "session_turn_cap",
+                self.config.session_turn_cap.to_string(),
+                false,
+            ),
+            header("Sandbox · extra writable paths"),
+        ];
+
+        if self.config.sandbox.extra_writable_paths.is_empty() {
+            rows.push(note("none configured".to_string()));
+        } else {
+            for (extra_index, path) in self.config.sandbox.extra_writable_paths.iter().enumerate() {
+                rows.push(field(
+                    Target::Extra(extra_index),
+                    &format!("extra {}", extra_index + 1),
+                    path.display().to_string(),
+                    false,
+                ));
+            }
+        }
+        rows.push(field(
+            Target::AddExtra,
+            "add path",
+            "Enter an absolute path · Del removes".to_string(),
+            false,
+        ));
+        rows.push(header("Features"));
+        rows.push(field(
+            Target::SkillsEnabled,
+            "skills",
+            if self.config.skills.enabled {
+                "enabled".to_string()
+            } else {
+                "disabled".to_string()
+            },
+            false,
+        ));
+        rows.push(field(
+            Target::ManageColors,
+            "terminal colors",
+            if self.config.terminal.manage_colors {
+                "brokk owns OSC 10/11 (next launch)".to_string()
+            } else {
+                "terminal default (next launch)".to_string()
+            },
+            false,
+        ));
+        rows.push(header("Actions"));
+        rows.push(field(
+            Target::Save,
+            "save",
+            "write config.toml & apply".to_string(),
+            false,
+        ));
+        rows.push(field(
+            Target::Cancel,
+            "cancel",
+            "discard changes".to_string(),
+            false,
+        ));
+
+        // Show the in-progress value in place of the target's stored value.
+        if let Some(edit) = &self.edit {
+            let target = match edit.target {
+                TextTarget::ProviderName => Target::ProviderName,
+                TextTarget::BaseUrl => Target::BaseUrl,
+                TextTarget::Model => Target::Model,
+                TextTarget::ContextWindow => Target::ContextWindow,
+                TextTarget::SessionTurnCap => Target::SessionTurnCap,
+                TextTarget::ExtraPath => Target::AddExtra,
+            };
+            for row in &mut rows {
+                if row.target == index(target.clone()) {
+                    if let RowKind::Field { value, .. } = &mut row.kind {
+                        *value = format!("{}▏", edit.buffer);
+                    }
+                }
+            }
+        }
+        rows
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Row {
+    kind: RowKind,
+    target: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+enum RowKind {
+    Header(String),
+    Note(String),
+    Field {
+        label: String,
+        value: String,
+        readonly: bool,
+    },
+}
+
+fn byte_index(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::Terminal;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn plain(code: KeyCode) -> KeyEvent {
+        key(code, KeyModifiers::NONE)
+    }
+
+    fn type_text(pane: &mut SettingsPane, text: &str) {
+        for ch in text.chars() {
+            pane.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+    }
+
+    fn clear_edit(pane: &mut SettingsPane) {
+        pane.handle_key(plain(KeyCode::Home));
+        for _ in 0..200 {
+            pane.handle_key(plain(KeyCode::Delete));
+        }
+    }
+
+    fn navigate_to(pane: &mut SettingsPane, target: Target) {
+        for _ in 0..64 {
+            if pane.selected_target() == target {
+                return;
+            }
+            pane.handle_key(plain(KeyCode::Down));
+        }
+        panic!("target {:?} not reachable", target);
+    }
+
+    fn buffer_text(buffer: &Buffer) -> String {
+        let area = buffer.area;
+        let mut out = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn draw(pane: &mut SettingsPane, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| pane.render(frame, frame.area()))
+            .unwrap();
+        buffer_text(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn navigation_skips_headers_and_wraps() {
+        let mut pane = SettingsPane::new(&Config::default());
+        assert_eq!(pane.selected_target(), Target::ProviderName);
+
+        pane.handle_key(plain(KeyCode::Down));
+        assert_eq!(pane.selected_target(), Target::BaseUrl);
+        pane.handle_key(plain(KeyCode::Up));
+        assert_eq!(pane.selected_target(), Target::ProviderName);
+        pane.handle_key(plain(KeyCode::Up));
+        assert_eq!(pane.selected_target(), Target::Cancel);
+        pane.handle_key(plain(KeyCode::End));
+        assert_eq!(pane.selected_target(), Target::Cancel);
+        pane.handle_key(plain(KeyCode::Home));
+        assert_eq!(pane.selected_target(), Target::ProviderName);
+    }
+
+    #[test]
+    fn editing_a_text_field_updates_the_working_config() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::Model);
+        assert_eq!(pane.handle_key(plain(KeyCode::Enter)), SettingsAction::None);
+        assert!(pane.is_editing());
+
+        clear_edit(&mut pane);
+        type_text(&mut pane, "next-model");
+        pane.handle_key(plain(KeyCode::Enter));
+
+        assert!(!pane.is_editing());
+        assert_eq!(pane.config().provider.model, "next-model");
+        assert!(pane.error().is_none());
+    }
+
+    #[test]
+    fn toggles_flip_wire_format_skills_and_terminal_colors() {
+        let mut pane = SettingsPane::new(&Config::default());
+
+        navigate_to(&mut pane, Target::WireFormat);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert_eq!(pane.config().provider.wire_format, WireFormat::Responses);
+        pane.handle_key(plain(KeyCode::Char(' ')));
+        assert_eq!(pane.config().provider.wire_format, WireFormat::Chat);
+
+        navigate_to(&mut pane, Target::SkillsEnabled);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.config().skills.enabled);
+
+        navigate_to(&mut pane, Target::ManageColors);
+        pane.handle_key(plain(KeyCode::Right));
+        assert!(!pane.config().terminal.manage_colors);
+    }
+
+    #[test]
+    fn invalid_numbers_are_rejected_inline_and_keep_the_field_open() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::ContextWindow);
+        pane.handle_key(plain(KeyCode::Enter));
+        clear_edit(&mut pane);
+        type_text(&mut pane, "0");
+        pane.handle_key(plain(KeyCode::Enter));
+
+        assert!(pane.is_editing());
+        assert!(pane.error().unwrap().contains("context window"));
+        assert_eq!(pane.config().provider.context_window, 200_000);
+    }
+
+    #[test]
+    fn invalid_base_url_is_rejected() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::BaseUrl);
+        pane.handle_key(plain(KeyCode::Enter));
+        clear_edit(&mut pane);
+        type_text(&mut pane, "not-a-url");
+        pane.handle_key(plain(KeyCode::Enter));
+
+        assert!(pane.is_editing());
+        assert!(pane.error().unwrap().contains("http"));
+    }
+
+    #[test]
+    fn extra_paths_require_absolute_paths_and_can_be_removed() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::AddExtra);
+        pane.handle_key(plain(KeyCode::Enter));
+        type_text(&mut pane, "relative/path");
+        pane.handle_key(plain(KeyCode::Enter));
+
+        assert!(pane.is_editing());
+        assert!(pane.error().unwrap().contains("absolute"));
+        assert!(pane.config().sandbox.extra_writable_paths.is_empty());
+        pane.handle_key(plain(KeyCode::Esc));
+
+        pane.handle_key(plain(KeyCode::Enter));
+        type_text(&mut pane, "/tmp/brokk-settings-extra");
+        pane.handle_key(plain(KeyCode::Enter));
+        assert_eq!(
+            pane.config().sandbox.extra_writable_paths,
+            vec![PathBuf::from("/tmp/brokk-settings-extra")]
+        );
+
+        navigate_to(&mut pane, Target::Extra(0));
+        pane.handle_key(plain(KeyCode::Delete));
+        assert!(pane.config().sandbox.extra_writable_paths.is_empty());
+        assert_eq!(pane.selected_target(), Target::AddExtra);
+    }
+
+    #[test]
+    fn the_api_key_env_row_is_read_only() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::ApiKeyEnv);
+        pane.handle_key(plain(KeyCode::Enter));
+
+        assert!(!pane.is_editing());
+        assert_eq!(pane.config().provider.api_key_env, "OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn ctrl_s_while_editing_commits_and_saves() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::Model);
+        pane.handle_key(plain(KeyCode::Enter));
+        clear_edit(&mut pane);
+        type_text(&mut pane, "saved-from-edit");
+
+        let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+        let SettingsAction::Save(config) = action else {
+            panic!("expected save, got {action:?}");
+        };
+        assert_eq!(config.provider.model, "saved-from-edit");
+        assert!(!pane.is_editing());
+    }
+
+    #[test]
+    fn save_returns_a_validated_config_and_esc_cancels() {
+        let mut pane = SettingsPane::new(&Config::default());
+        assert_eq!(
+            pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            SettingsAction::Save(Config::default())
+        );
+
+        navigate_to(&mut pane, Target::Cancel);
+        assert_eq!(
+            pane.handle_key(plain(KeyCode::Enter)),
+            SettingsAction::Close
+        );
+        assert_eq!(pane.handle_key(plain(KeyCode::Esc)), SettingsAction::Close);
+    }
+
+    #[test]
+    fn numeric_fields_render_their_typed_values() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::SessionTurnCap);
+        pane.handle_key(plain(KeyCode::Enter));
+        clear_edit(&mut pane);
+        type_text(&mut pane, "99");
+        pane.handle_key(plain(KeyCode::Enter));
+
+        assert_eq!(pane.config().session_turn_cap, 99);
+    }
+
+    #[test]
+    fn pane_never_renders_secret_values() {
+        std::env::set_var("BROKK_SETTINGS_TEST_SECRET", "sk-live-should-never-render");
+        let config = Config {
+            provider: crate::config::ProviderConfig {
+                api_key_env: "BROKK_SETTINGS_TEST_SECRET".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pane = SettingsPane::new(&config);
+        let text = draw(&mut pane, 100, 30);
+        std::env::remove_var("BROKK_SETTINGS_TEST_SECRET");
+
+        assert!(text.contains("BROKK_SETTINGS_TEST_SECRET"), "{text}");
+        assert!(text.contains("never"), "{text}");
+        assert!(!text.contains("sk-live-should-never-render"), "{text}");
+    }
+
+    #[test]
+    fn pane_snapshot_80x25() {
+        let mut pane = SettingsPane::new(&Config::default());
+        let text = draw(&mut pane, 80, 25);
+        insta::assert_snapshot!("settings_80x25", text);
+    }
+
+    #[test]
+    fn pane_snapshot_120x35() {
+        let mut pane = SettingsPane::new(&Config::default());
+        let text = draw(&mut pane, 120, 35);
+        insta::assert_snapshot!("settings_120x35", text);
+    }
+}

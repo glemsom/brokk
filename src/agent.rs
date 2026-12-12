@@ -1,0 +1,1456 @@
+//! Agent loop, turn state, streaming, and interrupt (ticket #8).
+//!
+//! One [`AgentRuntime`] represents one agent. A turn appends the user message,
+//! streams a provider response, runs any `bash` tool calls sequentially, and
+//! continues until the model produces a final answer with no tool calls. There
+//! is deliberately no per-turn cap on tool calls: the session turn cap and the
+//! context-window estimate are the runaway guards.
+//!
+//! The provider config, turn cap, and context window are snapshotted once at
+//! the start of every turn and the provider is built once, so changing the
+//! model in the settings pane applies to the next turn (never mid-turn). The
+//! same cancellation token reaches the provider stream and every `bash` child;
+//! Esc therefore stops the stream and kills the whole process group, keeping
+//! partial output on screen and in the transcript.
+//!
+//! Errors never panic the runtime: provider, network, and harness failures are
+//! recorded, emitted as [`AgentEvent::Error`], and followed by
+//! [`AgentEvent::Done`]. A new turn can start immediately afterwards.
+
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use anyhow::anyhow;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::bash::{self, BashCall, BashOutcome};
+use crate::config::{Config, ProviderConfig};
+use crate::provider::{
+    ChatMessage, Provider, ProviderRequest, Role, StreamEvent, ToolCall, ToolDefinition, Usage,
+};
+use crate::sandbox::Sandbox;
+use crate::session::{Session, TranscriptEvent};
+
+/// Builds a provider from the current configuration.
+pub type ProviderFactory =
+    Arc<dyn Fn(&ProviderConfig) -> anyhow::Result<Arc<dyn Provider>> + Send + Sync>;
+
+/// Everything one agent needs. Cheap to clone; the runtime wraps it in an
+/// `Arc`.
+#[derive(Clone)]
+pub struct AgentParams {
+    /// Called at the start of every turn from the current config, so a model
+    /// switch applies to the next turn.
+    pub provider_factory: ProviderFactory,
+    /// Sandbox used for every `bash` call.
+    pub sandbox: Arc<Sandbox>,
+    /// Session directory and transcript.
+    pub session: Session,
+    /// Shared configuration: turn cap, provider/model, context window.
+    pub config: Arc<std::sync::RwLock<Config>>,
+    /// Rendered system prompt for this agent.
+    pub system_prompt: String,
+}
+
+/// Events streamed to the UI for one turn.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentEvent {
+    /// A short status update.
+    Status(String),
+    /// A fragment of assistant text.
+    TextDelta(String),
+    /// The complete assistant text for one response.
+    AssistantComplete(String),
+    /// A `bash` call is starting.
+    ToolCallStarted {
+        /// Provider-assigned call id.
+        call_id: String,
+        /// Command about to run.
+        command: String,
+        /// Effective timeout in seconds.
+        timeout_secs: u64,
+    },
+    /// A `bash` call finished.
+    ToolCallFinished {
+        /// Provider-assigned call id.
+        call_id: String,
+        /// Result, including the exact text the model saw.
+        outcome: BashOutcome,
+    },
+    /// Provider-reported token usage.
+    Usage(Usage),
+    /// A non-fatal error.
+    Error(String),
+    /// A non-fatal notice (turn cap, context stop, interrupt).
+    Notice(String),
+    /// The turn is over. Emitted exactly once per turn.
+    Done,
+}
+
+/// A running (or finished) turn.
+pub struct AgentHandle {
+    /// Stream of events for this turn.
+    pub events: mpsc::UnboundedReceiver<AgentEvent>,
+    /// Cancels the provider stream and every `bash` child (Esc).
+    pub cancel: CancellationToken,
+    /// The background turn task.
+    pub join: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Debug)]
+struct AgentState {
+    history: Vec<ChatMessage>,
+    turns_used: u32,
+    busy: bool,
+    next_seq: usize,
+    /// Authoritative token base from the last API usage plus the history
+    /// length it covered.
+    usage_base: Option<(u64, usize)>,
+}
+
+/// One agent's loop state.
+#[derive(Clone)]
+pub struct AgentRuntime {
+    inner: Arc<Mutex<AgentState>>,
+    params: AgentParams,
+    /// Live system prompt, so the skill catalog can be refreshed between turns
+    /// without recreating the runtime.
+    system_prompt: Arc<Mutex<String>>,
+}
+
+impl AgentRuntime {
+    /// Creates a runtime. The agent is idle until [`spawn_turn`](Self::spawn_turn).
+    pub fn new(params: AgentParams) -> Self {
+        let next_seq = next_output_sequence(&params.session);
+        let system_prompt = params.system_prompt.clone();
+        Self {
+            inner: Arc::new(Mutex::new(AgentState {
+                history: Vec::new(),
+                turns_used: 0,
+                busy: false,
+                next_seq,
+                usage_base: None,
+            })),
+            params,
+            system_prompt: Arc::new(Mutex::new(system_prompt)),
+        }
+    }
+
+    /// Replaces the system prompt used by the next provider call.
+    ///
+    /// Used after a skill rescan so the catalog reflects the current roots.
+    pub fn set_system_prompt(&self, prompt: impl Into<String>) {
+        *self
+            .system_prompt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = prompt.into();
+    }
+
+    /// The current system prompt.
+    pub fn system_prompt(&self) -> String {
+        self.system_prompt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Injects an extra leading user message into the conversation history.
+    ///
+    /// Skill bodies use this: they are their own context message, never part of
+    /// the system prompt. Call before [`spawn_turn`](Self::spawn_turn) so the
+    /// message precedes the user's turn in the next provider request.
+    pub fn inject_user_message(&self, content: impl Into<String>) {
+        let mut state = self.lock();
+        state.history.push(ChatMessage::text(Role::User, content));
+    }
+
+    /// Starts one user turn.
+    ///
+    /// Returns an error if a turn is already running; the UI must not start a
+    /// second concurrent turn.
+    pub fn spawn_turn(&self, prompt: String) -> anyhow::Result<AgentHandle> {
+        {
+            let mut state = self.lock();
+            if state.busy {
+                return Err(anyhow!("an agent turn is already running"));
+            }
+            state.busy = true;
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let params = self.params.clone();
+        let inner = self.inner.clone();
+        let system_prompt = self.system_prompt.clone();
+        let turn_cancel = cancel.clone();
+        let join = tokio::spawn(async move {
+            run_turn(params, inner, system_prompt, prompt, turn_cancel, tx).await;
+        });
+
+        Ok(AgentHandle {
+            events: rx,
+            cancel,
+            join,
+        })
+    }
+
+    /// Swaps the sandbox and system prompt used by subsequent turns.
+    ///
+    /// Settings changes that alter the writable-path set or its model-facing
+    /// description call this on every live runtime so the next turn sees the
+    /// new environment without resetting history or the session.
+    pub fn update_session(&mut self, sandbox: Arc<Sandbox>, system_prompt: String) {
+        self.params.sandbox = sandbox;
+        self.params.system_prompt = system_prompt;
+    }
+
+    /// The in-memory conversation history.
+    pub fn history(&self) -> Vec<ChatMessage> {
+        self.lock().history.clone()
+    }
+
+    /// User turns started this session.
+    pub fn turns_used(&self) -> u32 {
+        self.lock().turns_used
+    }
+
+    /// Whether a turn is currently running.
+    pub fn is_busy(&self) -> bool {
+        self.lock().busy
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, AgentState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+async fn run_turn(
+    params: AgentParams,
+    inner: Arc<Mutex<AgentState>>,
+    system_prompt: Arc<Mutex<String>>,
+    prompt: String,
+    cancel: CancellationToken,
+    tx: mpsc::UnboundedSender<AgentEvent>,
+) {
+    let result = drive_turn(&params, &inner, &system_prompt, &prompt, &cancel, &tx).await;
+
+    if let Err(message) = result {
+        record_or_warn(&params.session, TranscriptEvent::error(message.clone()));
+        let _ = tx.send(AgentEvent::Error(message));
+    }
+
+    let _ = tx.send(AgentEvent::Done);
+    let mut state = inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.busy = false;
+}
+
+async fn drive_turn(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    system_prompt: &Arc<Mutex<String>>,
+    prompt: &str,
+    cancel: &CancellationToken,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> Result<(), String> {
+    // Freeze everything a turn depends on. Settings saved while the turn runs
+    // (even between provider calls) must not change this turn's model, context
+    // window, or provider instance.
+    let (turn_cap, provider_config, context_window) = {
+        let config = params
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            config.session_turn_cap,
+            config.provider.clone(),
+            config.provider.context_window,
+        )
+    };
+
+    {
+        let mut state = lock_state(inner);
+        if state.turns_used >= turn_cap {
+            drop(state);
+            let message =
+                format!("session turn cap reached ({turn_cap}/{turn_cap}) — start a new session");
+            record_notice(params, &message);
+            let _ = tx.send(AgentEvent::Notice(message));
+            return Ok(());
+        }
+        state.turns_used += 1;
+        state.history.push(ChatMessage::text(Role::User, prompt));
+    }
+    record_or_warn(&params.session, TranscriptEvent::user_message(prompt));
+
+    let provider = (params.provider_factory)(&provider_config)
+        .map_err(|error| format!("failed to build provider: {error:#}"))?;
+
+    loop {
+        if cancel.is_cancelled() {
+            finish_interrupted(params, inner, tx, "");
+            return Ok(());
+        }
+
+        let model = provider_config.model.clone();
+        let (history, usage_base) = {
+            let state = lock_state(inner);
+            (state.history.clone(), state.usage_base)
+        };
+
+        let system = lock_prompt(system_prompt);
+        let estimate = context_estimate(&history, &system, usage_base);
+        if estimate >= context_threshold(context_window) {
+            let message = format!(
+                "context window nearly full ({} / {} tokens, {}%) — start a new session",
+                estimate,
+                context_window,
+                percent(estimate, context_window)
+            );
+            record_notice(params, &message);
+            let _ = tx.send(AgentEvent::Notice(message));
+            return Ok(());
+        }
+
+        let request = ProviderRequest {
+            model,
+            system: system.clone(),
+            messages: history,
+            tools: vec![bash_tool()],
+        };
+
+        let (stream_tx, mut stream_rx) = mpsc::channel::<anyhow::Result<StreamEvent>>(64);
+        let provider_for_task = provider.clone();
+        let cancel_for_task = cancel.clone();
+        let request_for_task = request.clone();
+        let mut task = tokio::spawn(async move {
+            provider_for_task
+                .stream(request_for_task, stream_tx, cancel_for_task)
+                .await
+        });
+
+        let mut text = String::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut usage: Option<Usage> = None;
+        let mut interrupted = false;
+        let mut stream_error: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    interrupted = true;
+                    break;
+                }
+                item = stream_rx.recv() => {
+                    match item {
+                        None => break,
+                        Some(Ok(StreamEvent::TextDelta(delta))) => {
+                            text.push_str(&delta);
+                            let _ = tx.send(AgentEvent::TextDelta(delta));
+                        }
+                        Some(Ok(StreamEvent::ToolCall(call))) => calls.push(call),
+                        Some(Ok(StreamEvent::Usage(reported))) => {
+                            usage = Some(reported);
+                            let _ = tx.send(AgentEvent::Usage(reported));
+                        }
+                        Some(Ok(StreamEvent::Done)) => {}
+                        Some(Err(error)) => {
+                            stream_error = Some(format!("provider stream error: {error:#}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let task_result = match tokio::time::timeout(Duration::from_secs(5), &mut task).await {
+            Ok(result) => result,
+            Err(_) => {
+                task.abort();
+                return Err("provider stream did not stop after cancellation".to_string());
+            }
+        };
+
+        // The stream may end (its sender drops) in the same tick the token
+        // fires. Treat an already-cancelled turn as interrupted either way.
+        let interrupted = interrupted || cancel.is_cancelled();
+
+        if interrupted {
+            finish_interrupted(params, inner, tx, &text);
+            return Ok(());
+        }
+
+        if let Some(message) = stream_error {
+            if !text.is_empty() {
+                append_assistant_text(params, inner, tx, &text);
+            }
+            return Err(message);
+        }
+
+        match task_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                if !text.is_empty() {
+                    append_assistant_text(params, inner, tx, &text);
+                }
+                return Err(format!("provider error: {error:#}"));
+            }
+            Err(join_error) => {
+                if !text.is_empty() {
+                    append_assistant_text(params, inner, tx, &text);
+                }
+                return Err(format!("provider task failed: {join_error}"));
+            }
+        }
+
+        if calls.is_empty() {
+            append_assistant_text(params, inner, tx, &text);
+            record_usage_base(inner, usage);
+            return Ok(());
+        }
+
+        {
+            let mut state = lock_state(inner);
+            state.history.push(ChatMessage {
+                role: Role::Assistant,
+                content: text.clone(),
+                tool_calls: calls.clone(),
+                tool_call_id: None,
+            });
+        }
+        if !text.is_empty() {
+            record_or_warn(&params.session, TranscriptEvent::assistant_message(&text));
+        }
+        record_usage_base(inner, usage);
+
+        for call in calls {
+            if cancel.is_cancelled() {
+                break;
+            }
+            run_tool_call(params, inner, tx, call, cancel).await?;
+        }
+
+        if cancel.is_cancelled() {
+            finish_interrupted(params, inner, tx, "");
+            return Ok(());
+        }
+    }
+}
+
+async fn run_tool_call(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    call: ToolCall,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let call_id = call.id.clone();
+    let parsed = parse_bash_call(&call.arguments);
+
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            let command = if call.arguments.is_empty() {
+                "<invalid arguments>".to_string()
+            } else {
+                call.arguments.clone()
+            };
+            return invalid_tool_call(params, inner, tx, call_id, command, error);
+        }
+    };
+
+    let timeout_secs = parsed.effective_timeout_secs();
+    let _ = tx.send(AgentEvent::ToolCallStarted {
+        call_id: call_id.clone(),
+        command: parsed.command.clone(),
+        timeout_secs,
+    });
+    record_or_warn(
+        &params.session,
+        TranscriptEvent::tool_call(&call_id, &parsed.command, timeout_secs),
+    );
+
+    let seq = {
+        let mut state = lock_state(inner);
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        seq
+    };
+
+    let outcome = bash::execute(
+        &params.sandbox,
+        &params.session,
+        &parsed,
+        seq,
+        cancel.clone(),
+    )
+    .await
+    .map_err(|error| format!("bash tool failed: {error:#}"))?;
+
+    record_or_warn(&params.session, outcome.transcript_event(&call_id));
+    {
+        let mut state = lock_state(inner);
+        state
+            .history
+            .push(ChatMessage::tool_result(&call_id, &outcome.output));
+    }
+    let _ = tx.send(AgentEvent::ToolCallFinished { call_id, outcome });
+    Ok(())
+}
+
+fn invalid_tool_call(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    call_id: String,
+    command: String,
+    error: String,
+) -> Result<(), String> {
+    let message = format!("error: {error}");
+    let timeout_secs = crate::sandbox::DEFAULT_TIMEOUT_SECS;
+    let _ = tx.send(AgentEvent::ToolCallStarted {
+        call_id: call_id.clone(),
+        command: command.clone(),
+        timeout_secs,
+    });
+    record_or_warn(
+        &params.session,
+        TranscriptEvent::tool_call(&call_id, &command, timeout_secs),
+    );
+
+    let outcome = BashOutcome {
+        exit_code: None,
+        signal: None,
+        output: message.clone(),
+        inline: true,
+        path: None,
+        bytes: 0,
+        lines: 0,
+        truncated: false,
+        timed_out: false,
+        interrupted: false,
+    };
+    record_or_warn(&params.session, outcome.transcript_event(&call_id));
+    {
+        let mut state = lock_state(inner);
+        state
+            .history
+            .push(ChatMessage::tool_result(&call_id, &message));
+    }
+    let _ = tx.send(AgentEvent::ToolCallFinished { call_id, outcome });
+    Ok(())
+}
+
+/// Appends a partial assistant message and tells the UI it was interrupted.
+fn finish_interrupted(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    text: &str,
+) {
+    let content = if text.trim().is_empty() {
+        "[interrupted]".to_string()
+    } else {
+        format!("{text}\n\n[interrupted]")
+    };
+    {
+        let mut state = lock_state(inner);
+        state
+            .history
+            .push(ChatMessage::text(Role::Assistant, content.clone()));
+    }
+    record_or_warn(&params.session, TranscriptEvent::assistant_message(content));
+    if !text.is_empty() {
+        let _ = tx.send(AgentEvent::AssistantComplete(text.to_string()));
+    }
+    let _ = tx.send(AgentEvent::Notice("interrupted".to_string()));
+}
+
+fn append_assistant_text(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    text: &str,
+) {
+    {
+        let mut state = lock_state(inner);
+        state.history.push(ChatMessage::text(Role::Assistant, text));
+    }
+    record_or_warn(&params.session, TranscriptEvent::assistant_message(text));
+    let _ = tx.send(AgentEvent::AssistantComplete(text.to_string()));
+}
+
+fn record_usage_base(inner: &Arc<Mutex<AgentState>>, usage: Option<Usage>) {
+    if let Some(usage) = usage {
+        let mut state = lock_state(inner);
+        let total = usage.input_tokens.saturating_add(usage.output_tokens);
+        state.usage_base = Some((total, state.history.len()));
+    }
+}
+
+fn lock_prompt(system_prompt: &Arc<Mutex<String>>) -> String {
+    system_prompt
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn lock_state(inner: &Arc<Mutex<AgentState>>) -> std::sync::MutexGuard<'_, AgentState> {
+    inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Records one transcript event without aborting the turn on failure.
+///
+/// Harness errors are non-fatal (the product contract), and the transcript is
+/// observability rather than the source of truth: a full disk or a removed
+/// session dir must not turn a working answer into an error block.
+fn record_or_warn(session: &Session, event: TranscriptEvent) {
+    if let Err(error) = session.record(&event) {
+        tracing::warn!(%error, "failed to record transcript event");
+    }
+}
+
+fn record_notice(params: &AgentParams, message: &str) {
+    record_or_warn(&params.session, TranscriptEvent::notice(message));
+}
+
+#[derive(serde::Deserialize)]
+struct BashArguments {
+    command: String,
+    #[serde(default)]
+    timeout: Option<u64>,
+}
+
+fn parse_bash_call(arguments: &str) -> Result<BashCall, String> {
+    let args: BashArguments = serde_json::from_str(arguments)
+        .map_err(|error| format!("invalid bash arguments: {error}"))?;
+    if args.command.trim().is_empty() {
+        return Err("bash command is empty".to_string());
+    }
+    Ok(BashCall::new(args.command, args.timeout))
+}
+
+/// The single `bash` tool, mapped from the shared JSON definition.
+fn bash_tool() -> ToolDefinition {
+    let definition = bash::tool_definition();
+    let function = &definition["function"];
+    ToolDefinition {
+        name: function["name"].as_str().unwrap_or("bash").to_string(),
+        description: function["description"].as_str().unwrap_or("").to_string(),
+        parameters: function["parameters"].clone(),
+    }
+}
+
+fn next_output_sequence(session: &Session) -> usize {
+    let mut next = 0;
+    if let Ok(entries) = std::fs::read_dir(session.output_dir()) {
+        for entry in entries.flatten() {
+            if let Some(stem) = entry.path().file_stem().and_then(|stem| stem.to_str()) {
+                if let Ok(number) = stem.parse::<usize>() {
+                    next = next.max(number + 1);
+                }
+            }
+        }
+    }
+    next
+}
+
+/// Token estimate for one string, using `tiktoken-rs` (o200k).
+///
+/// The tokenizer is built once and cached. If it cannot be built (which should
+/// not happen in practice because the data is embedded), a conservative
+/// bytes/4 estimate is used instead.
+pub fn estimate_text_tokens(text: &str) -> usize {
+    static BPE: OnceLock<Option<tiktoken_rs::CoreBPE>> = OnceLock::new();
+    match BPE.get_or_init(|| tiktoken_rs::o200k_base().ok()) {
+        Some(bpe) => bpe.encode_ordinary(text).len(),
+        None => text.len().div_ceil(4),
+    }
+}
+
+/// Token estimate for a list of chat messages, including per-message overhead.
+pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .map(|message| {
+            let mut tokens = estimate_text_tokens(&message.content) + 4;
+            for call in &message.tool_calls {
+                tokens += estimate_text_tokens(&call.name);
+                tokens += estimate_text_tokens(&call.arguments);
+                tokens += 4;
+            }
+            tokens
+        })
+        .sum()
+}
+
+/// Estimates the context size for the next provider call.
+///
+/// With an API usage base, the reported total (input + output) is authoritative
+/// and only messages added since are estimated. Without one, the system prompt
+/// and the whole history are estimated.
+pub fn context_estimate(
+    history: &[ChatMessage],
+    system: &str,
+    base: Option<(u64, usize)>,
+) -> usize {
+    match base {
+        Some((tokens, index)) if index <= history.len() => {
+            tokens as usize + estimate_messages_tokens(&history[index..])
+        }
+        _ => estimate_text_tokens(system) + estimate_messages_tokens(history),
+    }
+}
+
+/// The context-window stop threshold (~90%).
+pub fn context_threshold(context_window: usize) -> usize {
+    ((context_window as f64) * 0.90) as usize
+}
+
+fn percent(used: usize, window: usize) -> usize {
+    if window == 0 {
+        return 100;
+    }
+    (used.saturating_mul(100) / window).min(100)
+}
+
+/// Convenience for tests and tooling: drains a handle until `Done`.
+#[cfg(test)]
+async fn drain(handle: &mut AgentHandle) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    while let Some(event) = handle.events.recv().await {
+        let done = matches!(event, AgentEvent::Done);
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::RwLock;
+    use std::time::Instant;
+
+    use crate::config::ProviderConfig;
+    use crate::sandbox::Posture;
+
+    struct Harness {
+        _tmp: tempfile::TempDir,
+        workspace: PathBuf,
+        session: Session,
+        sandbox: Sandbox,
+        config: Arc<RwLock<Config>>,
+    }
+
+    impl Harness {
+        fn new(posture: Posture) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let workspace = tmp.path().join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+            let config = Config {
+                provider: ProviderConfig {
+                    context_window: 200_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let exe = std::env::current_exe().unwrap();
+            let sandbox =
+                Sandbox::with_brokk_exe(&config, &workspace, session.dir(), posture, &exe).unwrap();
+            Self {
+                _tmp: tmp,
+                workspace,
+                session,
+                sandbox,
+                config: Arc::new(RwLock::new(config)),
+            }
+        }
+
+        fn runtime(&self, provider: Arc<dyn Provider>) -> AgentRuntime {
+            AgentRuntime::new(AgentParams {
+                provider_factory: Arc::new(move |_config| Ok(provider.clone())),
+                sandbox: Arc::new(self.sandbox.clone()),
+                session: self.session.clone(),
+                config: self.config.clone(),
+                system_prompt: "You are Brokk.".to_string(),
+            })
+        }
+
+        fn transcript_types(&self) -> Vec<String> {
+            let text = std::fs::read_to_string(self.session.transcript_path()).unwrap_or_default();
+            text.lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap()["type"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        }
+    }
+
+    enum Script {
+        Events(Vec<StreamEvent>),
+        Error(String),
+    }
+
+    struct MockProvider {
+        scripts: Mutex<VecDeque<Script>>,
+        requests: Mutex<Vec<ProviderRequest>>,
+    }
+
+    impl MockProvider {
+        fn new(scripts: Vec<Script>) -> Arc<Self> {
+            Arc::new(Self {
+                scripts: Mutex::new(scripts.into()),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<ProviderRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for MockProvider {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+            let script = self
+                .scripts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front();
+            match script {
+                Some(Script::Error(message)) => Err(anyhow!(message)),
+                Some(Script::Events(events)) => {
+                    let mut done = false;
+                    for event in events {
+                        done |= matches!(event, StreamEvent::Done);
+                        if tx.send(Ok(event)).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    if !done {
+                        let _ = tx.send(Ok(StreamEvent::Done)).await;
+                    }
+                    Ok(())
+                }
+                None => {
+                    let _ = tx.send(Ok(StreamEvent::Done)).await;
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Records each request, then mutates the shared config between calls.
+    ///
+    /// Used to prove a turn snapshots its provider config at turn start.
+    struct ConfigMutatingProvider {
+        scripts: Mutex<VecDeque<Script>>,
+        requests: Mutex<Vec<ProviderRequest>>,
+        config: Arc<RwLock<Config>>,
+    }
+
+    impl ConfigMutatingProvider {
+        fn new(scripts: Vec<Script>, config: Arc<RwLock<Config>>) -> Arc<Self> {
+            Arc::new(Self {
+                scripts: Mutex::new(scripts.into()),
+                requests: Mutex::new(Vec::new()),
+                config,
+            })
+        }
+
+        fn requests(&self) -> Vec<ProviderRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ConfigMutatingProvider {
+        fn name(&self) -> &str {
+            "config-mutating"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+            // Simulate a settings save arriving between provider calls.
+            self.config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .provider
+                .model = "changed-mid-turn".to_string();
+            let script = self
+                .scripts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front();
+            match script {
+                Some(Script::Events(events)) => {
+                    let mut done = false;
+                    for event in events {
+                        done |= matches!(event, StreamEvent::Done);
+                        if tx.send(Ok(event)).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    if !done {
+                        let _ = tx.send(Ok(StreamEvent::Done)).await;
+                    }
+                    Ok(())
+                }
+                Some(Script::Error(message)) => Err(anyhow!(message)),
+                None => {
+                    let _ = tx.send(Ok(StreamEvent::Done)).await;
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Sends one delta, then waits for cancellation (mid-stream interrupt test).
+    struct SlowProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for SlowProvider {
+        fn name(&self) -> &str {
+            "slow"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            _request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            let _ = tx
+                .send(Ok(StreamEvent::TextDelta("partial answer".to_string())))
+                .await;
+            cancel.cancelled().await;
+            Ok(())
+        }
+    }
+
+    fn text_delta(text: &str) -> StreamEvent {
+        StreamEvent::TextDelta(text.to_string())
+    }
+
+    fn tool_call(id: &str, command: &str) -> StreamEvent {
+        StreamEvent::ToolCall(ToolCall {
+            id: id.to_string(),
+            name: "bash".to_string(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+        })
+    }
+
+    fn usage(input: u64, output: u64) -> StreamEvent {
+        StreamEvent::Usage(Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn final_text_answer_completes_the_turn_and_records_the_transcript() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("Hello"),
+            text_delta(", world"),
+            usage(10, 5),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("hi".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert!(events.contains(&AgentEvent::TextDelta("Hello".to_string())));
+        assert!(events.contains(&AgentEvent::AssistantComplete("Hello, world".to_string())));
+        assert_eq!(events.last(), Some(&AgentEvent::Done));
+        assert_eq!(runtime.turns_used(), 1);
+        assert_eq!(runtime.history().len(), 2);
+        assert_eq!(runtime.history()[1].role, Role::Assistant);
+        assert_eq!(runtime.history()[1].content, "Hello, world");
+        assert_eq!(
+            harness.transcript_types(),
+            ["user_message", "assistant_message"]
+        );
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn injected_messages_and_a_live_system_prompt_reach_the_next_request() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("done"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+
+        runtime.inject_user_message("skill body");
+        runtime.set_system_prompt("system with catalog");
+        let mut handle = runtime.spawn_turn("user prompt".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let request = &provider.requests()[0];
+        assert_eq!(request.system, "system with catalog");
+        assert_eq!(request.messages[0].role, Role::User);
+        assert_eq!(request.messages[0].content, "skill body");
+        assert_eq!(request.messages[1].content, "user prompt");
+        assert_eq!(runtime.system_prompt(), "system with catalog");
+    }
+
+    #[tokio::test]
+    async fn one_tool_call_feeds_the_result_back_into_the_next_request() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                tool_call("call-1", "echo tool-output"),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("finished"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("run it".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let finished = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolCallFinished { outcome, .. } => Some(outcome.clone()),
+                _ => None,
+            })
+            .expect("tool call finished");
+        assert_eq!(finished.exit_code, Some(0));
+        assert!(
+            finished.output.contains("tool-output"),
+            "{:?}",
+            finished.output
+        );
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let tool_message = requests[1]
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool result in the second request");
+        assert_eq!(tool_message.tool_call_id.as_deref(), Some("call-1"));
+        assert!(tool_message.content.contains("tool-output"));
+        assert!(events.contains(&AgentEvent::AssistantComplete("finished".to_string())));
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "tool_call",
+                "tool_result",
+                "assistant_message"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn two_tool_calls_in_one_response_run_sequentially() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                tool_call("a", "echo one >> order.txt"),
+                tool_call("b", "echo two >> order.txt"),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("done"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider);
+
+        let mut handle = runtime.spawn_turn("go".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let order = std::fs::read_to_string(harness.workspace.join("order.txt")).unwrap();
+        assert_eq!(order, "one\ntwo\n");
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "tool_call",
+                "tool_result",
+                "tool_call",
+                "tool_result",
+                "assistant_message"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_error_is_non_fatal_and_a_second_turn_still_works() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Error("network is down".to_string()),
+            Script::Events(vec![text_delta("recovered"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider);
+
+        let mut first = runtime.spawn_turn("first".to_string()).unwrap();
+        let events = drain(&mut first).await;
+        first.join.await.unwrap();
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(message) if message.contains("network is down"))),
+            "{events:?}"
+        );
+        assert_eq!(events.last(), Some(&AgentEvent::Done));
+        assert!(!runtime.is_busy());
+
+        let mut second = runtime.spawn_turn("second".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+        assert!(events.contains(&AgentEvent::AssistantComplete("recovered".to_string())));
+        assert!(!runtime.is_busy());
+    }
+
+    #[tokio::test]
+    async fn provider_model_is_frozen_for_the_whole_turn() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = ConfigMutatingProvider::new(
+            vec![
+                Script::Events(vec![tool_call("call-1", "echo ok"), StreamEvent::Done]),
+                Script::Events(vec![text_delta("finished"), StreamEvent::Done]),
+            ],
+            harness.config.clone(),
+        );
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("run it".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].model, "gpt-5");
+        assert_eq!(
+            requests[1].model, "gpt-5",
+            "a mid-turn settings change must not reach the current turn"
+        );
+        assert_eq!(
+            harness.config.read().unwrap().provider.model,
+            "changed-mid-turn",
+            "the shared config itself did change"
+        );
+    }
+
+    #[tokio::test]
+    async fn transcript_failure_does_not_abort_the_turn() {
+        let harness = Harness::new(Posture::Unsafe);
+        // A directory at the transcript path makes every record call fail.
+        std::fs::create_dir(harness.session.transcript_path()).unwrap();
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("answer survives"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider);
+
+        let mut handle = runtime.spawn_turn("hi".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert!(
+            events.contains(&AgentEvent::AssistantComplete(
+                "answer survives".to_string()
+            )),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_))),
+            "harness transcript errors are warnings, not turn failures: {events:?}"
+        );
+        assert_eq!(events.last(), Some(&AgentEvent::Done));
+    }
+
+    #[tokio::test]
+    async fn turn_cap_emits_a_notice_without_calling_the_provider() {
+        let harness = Harness::new(Posture::Unsafe);
+        {
+            let mut config = harness.config.write().unwrap();
+            config.session_turn_cap = 1;
+        }
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("only turn"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("first".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        let mut second = runtime.spawn_turn("second".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        assert!(
+            events.iter().any(
+                |event| matches!(event, AgentEvent::Notice(message) if message.contains("turn cap"))
+            ),
+            "{events:?}"
+        );
+        assert_eq!(events.last(), Some(&AgentEvent::Done));
+        assert_eq!(provider.requests().len(), 1);
+        assert_eq!(runtime.turns_used(), 1);
+    }
+
+    #[tokio::test]
+    async fn context_estimate_stops_before_the_provider_call() {
+        let harness = Harness::new(Posture::Unsafe);
+        {
+            let mut config = harness.config.write().unwrap();
+            config.provider.context_window = 10;
+        }
+        let provider = MockProvider::new(Vec::new());
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("hello".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Notice(message) if message.contains("context window"))),
+            "{events:?}"
+        );
+        assert_eq!(events.last(), Some(&AgentEvent::Done));
+        assert!(provider.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancellation_mid_stream_keeps_partial_text_on_screen_and_in_the_transcript() {
+        let harness = Harness::new(Posture::Unsafe);
+        let runtime = harness.runtime(Arc::new(SlowProvider));
+
+        let mut handle = runtime.spawn_turn("answer".to_string()).unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            if matches!(event, AgentEvent::TextDelta(_)) {
+                handle.cancel.cancel();
+            }
+            let done = matches!(event, AgentEvent::Done);
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        handle.join.await.unwrap();
+
+        assert!(events.contains(&AgentEvent::TextDelta("partial answer".to_string())));
+        assert!(events.contains(&AgentEvent::AssistantComplete("partial answer".to_string())));
+        assert!(events.contains(&AgentEvent::Notice("interrupted".to_string())));
+        assert_eq!(events.last(), Some(&AgentEvent::Done));
+
+        let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+        assert!(transcript.contains("partial answer"), "{transcript}");
+        assert!(transcript.contains("interrupted"), "{transcript}");
+        assert!(!runtime.is_busy());
+    }
+
+    #[tokio::test]
+    async fn cancellation_mid_bash_kills_the_process_group_and_keeps_partial_output() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                tool_call(
+                    "slow",
+                    "echo partial; sleep 30 & echo $! > sleeper.pid; wait",
+                ),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("should not happen"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("run slowly".to_string()).unwrap();
+        let mut events = Vec::new();
+        let mut cancelled = false;
+        while let Some(event) = handle.events.recv().await {
+            if matches!(event, AgentEvent::ToolCallStarted { .. }) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                handle.cancel.cancel();
+                cancelled = true;
+            }
+            let done = matches!(event, AgentEvent::Done);
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        handle.join.await.unwrap();
+        assert!(cancelled);
+
+        let outcome = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolCallFinished { outcome, .. } => Some(outcome.clone()),
+                _ => None,
+            })
+            .expect("tool outcome");
+        assert!(outcome.interrupted);
+        assert!(outcome.output.contains("partial"), "{:?}", outcome.output);
+        assert!(events.contains(&AgentEvent::Notice("interrupted".to_string())));
+        assert_eq!(events.last(), Some(&AgentEvent::Done));
+
+        let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+        assert!(transcript.contains("partial"), "{transcript}");
+
+        let pid: i32 = std::fs::read_to_string(harness.workspace.join("sleeper.pid"))
+            .expect("pid file")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wait_until_gone(pid, Duration::from_secs(10)),
+            "backgrounded child {pid} survived the process-group kill"
+        );
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn real_bwrap_turn_runs_a_tool_call() {
+        let harness = Harness::new(Posture::Bubblewrap);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                tool_call("bwrap", "echo bwrap-ok; pwd"),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("all good"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider);
+
+        let mut handle = runtime.spawn_turn("go".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let outcome = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolCallFinished { outcome, .. } => Some(outcome.clone()),
+                _ => None,
+            })
+            .expect("tool outcome");
+        if outcome.exit_code != Some(0) {
+            let lower = outcome.output.to_ascii_lowercase();
+            if lower.contains("namespace")
+                || lower.contains("permission denied")
+                || lower.contains("operation not permitted")
+            {
+                eprintln!("skipping real bwrap agent test: {lower}");
+                tracing::warn!(reason = %lower, "skipping real bwrap agent test");
+                return;
+            }
+        }
+        assert_eq!(outcome.exit_code, Some(0), "{:?}", outcome.output);
+        assert!(outcome.output.contains("bwrap-ok"), "{:?}", outcome.output);
+        assert!(events.contains(&AgentEvent::AssistantComplete("all good".to_string())));
+    }
+
+    #[test]
+    fn token_estimates_are_sane() {
+        assert_eq!(estimate_text_tokens(""), 0);
+        let short = estimate_text_tokens("hello");
+        let long = estimate_text_tokens(&"hello ".repeat(100));
+        assert!(short > 0);
+        assert!(long > short * 10, "long={long} short={short}");
+
+        let message = ChatMessage::text(Role::User, "hello");
+        assert!(estimate_messages_tokens(&[message]) > estimate_text_tokens("hello"));
+
+        let empty: Vec<ChatMessage> = Vec::new();
+        assert_eq!(
+            context_estimate(&empty, "", None),
+            0,
+            "no messages and no system prompt is zero"
+        );
+        assert!(context_estimate(&empty, "You are Brokk.", None) > 0);
+        assert_eq!(
+            context_estimate(&empty, "ignored", Some((1234, 0))),
+            1234,
+            "usage base is authoritative when nothing was added"
+        );
+        assert!(
+            context_estimate(
+                &[ChatMessage::text(Role::User, "hello")],
+                "ignored",
+                Some((1234, 0))
+            ) > 1234
+        );
+    }
+
+    fn wait_until_gone(pid: i32, limit: Duration) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < limit {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+}

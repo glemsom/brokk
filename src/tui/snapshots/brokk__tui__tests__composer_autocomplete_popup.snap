@@ -1,0 +1,34 @@
+---
+source: src/tui/mod.rs
+expression: text
+---
+  ▸ main (main orchestrator)                                                                        
+  ⌂ workspace · ● live 250ms                                                              ◆ gpt-5   
+╭───────────────────────────────────────────────────────────────────╮ ╭─ TRUST & TELEMETRY ────────╮
+│                                                                   │ │╭ FACE ────────────────────╮│
+│             ██████  ██████   ██████  ██   ██ ██   ██              │ ││                          ││
+│             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██               │ ││      ◈  B R O K K  ◈     ││
+│             ██████  ██████  ██    ██ █████   █████                │ │╰──────────────────────────╯│
+│             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██               │ │                            │
+│             ██████  ██   ██  ██████  ██   ██ ██   ██              │ │╭ SANDBOX POSTURE ─────────╮│
+│                 terminal-native coding assistant                  │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                   │ ││Writable  workspace + tmp ││
+│                        Ready when you are.                        │ │╰──────────────────────────╯│
+│                                                                   │ │                            │
+│        Enter send    @ files    / skills    ⇧Enter newline        │ │╭ TELEMETRY ───────────────╮│
+│                                                                   │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
+│             workspace  /tmp/brokk-tui-tests/workspace             │ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
+│                  sandbox  bubblewrap · isolated                   │ ││IN  —    OUT  —           ││
+│                                                                   │ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
+│                                                                   │ │╰──────────────────────────╯│
+│╭ @ files src/ · 3 matches ───────────────────────────────────────╮│ │                            │
+││▸   📁  src/tui/                                                  ││ │╭ SKILLS INVOKED ──────────╮│
+││    📄  src/main.rs                                               ││ ││— none this session       ││
+││    📄  src/tui/mod.rs                                            ││ │╰──────────────────────────╯│
+│╰─────────────────────────────────────────────────────────────────╯│ │                            │
+╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────╯ ╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ▸ main see @src/                                                                                 │
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter send   Shift+Enter newline   @ files   / skills                      Esc · ^C · Ctrl+S · F6

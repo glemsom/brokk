@@ -1,0 +1,245 @@
+//! `brokk ctl skill` handler (ticket #11).
+//!
+//! [`SkillCtl`] wraps another [`CtlHandler`] (normally [`HostCtl`]) and
+//! overrides only `skill`. Every other method delegates unchanged, so the
+//! `open_in_browser`/`notify` pair keeps working and #12 can wrap this handler
+//! again for subagents.
+//!
+//! `skill` resolves the loader's catalog, records a `skill_invoked` transcript
+//! event, and returns the fixed plain-text header plus the raw body. The header
+//! always prints; the body is capped at [`MAX_BODY_BYTES`] with one explicit
+//! truncation line. An unknown name is a method error (CLI exit 1) with no
+//! header.
+
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::ctl::methods::{delegate_ctl, CtlError, CtlHandler, CtlResult};
+use crate::session::{Session, TranscriptEvent};
+use crate::skills::SkillLoader;
+
+/// Notified after a model-initiated `skill` call resolves successfully.
+///
+/// The arguments are the skill name and its source (`user`/`workspace`). The
+/// main TUI uses this to update the trust panel; subagent handlers deliberately
+/// leave it unset.
+pub type SkillNotifier = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// A [`CtlHandler`] that adds skill resolution around an inner handler.
+pub struct SkillCtl<H: CtlHandler> {
+    inner: H,
+    loader: Arc<RwLock<SkillLoader>>,
+    session: Session,
+    notifier: Option<SkillNotifier>,
+}
+
+impl<H: CtlHandler> SkillCtl<H> {
+    /// Composes the skill method around `inner`.
+    pub fn new(inner: H, loader: Arc<RwLock<SkillLoader>>, session: Session) -> Self {
+        Self {
+            inner,
+            loader,
+            session,
+            notifier: None,
+        }
+    }
+
+    /// Installs a callback for successful model-initiated skill use.
+    pub fn with_notifier(mut self, notifier: SkillNotifier) -> Self {
+        self.notifier = Some(notifier);
+        self
+    }
+
+    /// The wrapped handler.
+    pub fn inner(&self) -> &H {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
+    delegate_ctl!(inner;
+        open_in_browser(target: String),
+        notify(title: String, body: String),
+        subagent_spawn(prompt: String),
+        subagent_wait(id: String),
+        subagent_status(id: String),
+    );
+
+    async fn skill(&self, name: String) -> CtlResult<Value> {
+        let skill = {
+            let loader = self
+                .loader
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loader.get(&name).cloned()
+        }
+        .ok_or_else(|| CtlError::method(format!("unknown skill: {name}")))?;
+
+        self.session
+            .record(&TranscriptEvent::skill_invoked(
+                &skill.name,
+                skill.dir.display().to_string(),
+                skill.source.as_str(),
+                skill.bytes,
+            ))
+            .map_err(|error| {
+                CtlError::method(format!(
+                    "failed to record skill invocation in the transcript: {error}"
+                ))
+            })?;
+
+        if let Some(notifier) = &self.notifier {
+            notifier(&skill.name, skill.source.as_str());
+        }
+
+        Ok(json!(skill.render_for_ctl()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::Session;
+    use crate::skills::SKILL_FILE;
+
+    struct Inner;
+
+    #[async_trait]
+    impl CtlHandler for Inner {
+        async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
+            Ok(json!({ "opened": target }))
+        }
+
+        async fn notify(&self, _title: String, _body: String) -> CtlResult<Value> {
+            Ok(json!({ "notified": true }))
+        }
+    }
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        loader: Arc<RwLock<SkillLoader>>,
+        session: Session,
+        dir: std::path::PathBuf,
+    }
+
+    fn fixture(body: &str) -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user");
+        let workspace = tmp.path().join("workspace");
+        let deploy = user.join("deploy");
+        std::fs::create_dir_all(&deploy).unwrap();
+        std::fs::write(
+            deploy.join(SKILL_FILE),
+            format!("---\nname: deploy\ndescription: Deploy the app to staging\n---\n{body}"),
+        )
+        .unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let loader = SkillLoader::with_roots(&user, &workspace);
+        Fixture {
+            _tmp: tmp,
+            loader: Arc::new(RwLock::new(loader)),
+            session,
+            dir: std::fs::canonicalize(deploy).unwrap(),
+        }
+    }
+
+    fn ctl(fixture: &Fixture) -> SkillCtl<Inner> {
+        SkillCtl::new(Inner, fixture.loader.clone(), fixture.session.clone())
+    }
+
+    fn transcript(fixture: &Fixture) -> Vec<Value> {
+        std::fs::read_to_string(fixture.session.transcript_path())
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn skill_prints_the_header_and_body_and_records_the_event() {
+        let fixture = fixture("Deploy it.\n");
+        let result = ctl(&fixture).skill("deploy".to_string()).await.unwrap();
+        let text = result.as_str().unwrap();
+
+        assert!(text.starts_with("[brokk skill]\nname: deploy\n"));
+        assert!(text.contains("description: Deploy the app to staging\n"));
+        assert!(text.contains(&format!("path: {}\n", fixture.dir.display())));
+        assert!(text.ends_with("\n\nDeploy it.\n"));
+
+        let events = transcript(&fixture);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "skill_invoked");
+        assert_eq!(events[0]["name"], "deploy");
+        assert_eq!(events[0]["source"], "user");
+        assert_eq!(events[0]["path"], fixture.dir.display().to_string());
+        assert_eq!(events[0]["bytes"], 11);
+    }
+
+    #[tokio::test]
+    async fn a_notifier_observes_model_initiated_skill_use() {
+        let fixture = fixture("body\n");
+        let seen: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let ctl = ctl(&fixture).with_notifier(Arc::new(move |name, source| {
+            recorded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((name.to_string(), source.to_string()));
+        }));
+
+        ctl.skill("deploy".to_string()).await.unwrap();
+
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![("deploy".to_string(), "user".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_skill_is_a_method_error_without_a_transcript_event() {
+        let fixture = fixture("body\n");
+        let error = ctl(&fixture).skill("nope".to_string()).await.unwrap_err();
+
+        assert!(error.to_string().contains("unknown skill: nope"));
+        assert!(transcript(&fixture).is_empty());
+    }
+
+    #[tokio::test]
+    async fn host_methods_delegate_to_the_inner_handler() {
+        let fixture = fixture("body\n");
+        let ctl = ctl(&fixture);
+
+        assert_eq!(
+            ctl.open_in_browser("https://example.com".to_string())
+                .await
+                .unwrap(),
+            json!({ "opened": "https://example.com" })
+        );
+        assert_eq!(
+            ctl.notify("t".to_string(), "b".to_string()).await.unwrap(),
+            json!({ "notified": true })
+        );
+    }
+
+    #[tokio::test]
+    async fn body_over_the_cap_gets_one_truncation_line() {
+        let body = "x".repeat(crate::skills::MAX_BODY_BYTES + 5);
+        let fixture = fixture(&body);
+        let result = ctl(&fixture).skill("deploy".to_string()).await.unwrap();
+        let text = result.as_str().unwrap();
+
+        assert!(text.starts_with("[brokk skill]\n"));
+        let (body, warning) = text
+            .split_once("\n\n")
+            .and_then(|(_, rest)| rest.split_once("\n\ntruncated — full file at "))
+            .expect("header, body, and truncation line");
+        assert_eq!(body.len(), crate::skills::MAX_BODY_BYTES);
+        assert!(body.chars().all(|ch| ch == 'x'));
+        assert!(warning.contains("deploy/SKILL.md"));
+        assert_eq!(text.matches("truncated — full file at").count(), 1);
+    }
+}

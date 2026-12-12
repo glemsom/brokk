@@ -1,0 +1,312 @@
+//! Typed configuration for Brokk.
+//!
+//! `Config::load()` reads `~/.config/brokk/config.toml`, honoring the
+//! `BROKK_CONFIG` environment variable as an override (used by tests and
+//! development). A missing file yields defaults; malformed TOML is an error.
+//!
+//! Secrets are never stored here. The only key-related setting is
+//! [`ProviderConfig::api_key_env`], the *name* of the environment variable
+//! that holds the key.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+
+/// Top-level Brokk configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Provider connection settings.
+    pub provider: ProviderConfig,
+    /// Maximum user turns per session before Brokk stops (runaway guard).
+    pub session_turn_cap: u32,
+    /// Sandbox writable paths and extra environment variables.
+    pub sandbox: SandboxConfig,
+    /// Terminal color management.
+    pub terminal: TerminalConfig,
+    /// Skills loading.
+    pub skills: SkillsConfig,
+}
+
+/// Provider connection settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderConfig {
+    /// Human-readable provider name.
+    pub name: String,
+    /// API base URL, without a trailing slash.
+    pub base_url: String,
+    /// Model identifier.
+    pub model: String,
+    /// Wire format spoken by the endpoint.
+    pub wire_format: WireFormat,
+    /// Context window in tokens, e.g. `200_000`.
+    pub context_window: usize,
+    /// Name of the environment variable holding the API key.
+    pub api_key_env: String,
+}
+
+/// Supported provider wire formats.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireFormat {
+    /// OpenAI-compatible `chat/completions`.
+    #[default]
+    Chat,
+    /// OpenAI-compatible Responses API.
+    Responses,
+}
+
+/// Sandbox-related settings.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxConfig {
+    /// Additional paths made writable inside the sandbox.
+    pub extra_writable_paths: Vec<PathBuf>,
+    /// Additional environment variable names passed into the sandbox.
+    pub env_allowlist: Vec<String>,
+}
+
+/// Terminal behavior settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalConfig {
+    /// Whether Brokk manages the terminal's default foreground/background.
+    pub manage_colors: bool,
+}
+
+/// Skills behavior settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillsConfig {
+    /// Whether skills are loaded and exposed.
+    pub enabled: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            provider: ProviderConfig::default(),
+            session_turn_cap: 250,
+            sandbox: SandboxConfig::default(),
+            terminal: TerminalConfig::default(),
+            skills: SkillsConfig::default(),
+        }
+    }
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            name: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-5".to_string(),
+            wire_format: WireFormat::default(),
+            context_window: 200_000,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        }
+    }
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            manage_colors: true,
+        }
+    }
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl Config {
+    /// Returns the config path: `BROKK_CONFIG` when set and non-empty,
+    /// otherwise `~/.config/brokk/config.toml`.
+    pub fn path() -> PathBuf {
+        match std::env::var_os("BROKK_CONFIG") {
+            Some(value) if !value.is_empty() => PathBuf::from(value),
+            _ => dirs::config_dir()
+                .unwrap_or_else(|| PathBuf::from(".config"))
+                .join("brokk")
+                .join("config.toml"),
+        }
+    }
+
+    /// Loads the configuration from [`Config::path`].
+    pub fn load() -> Result<Self> {
+        Self::load_from(&Self::path())
+    }
+
+    /// Loads configuration from an explicit path.
+    ///
+    /// A missing file returns defaults; any other read failure or malformed
+    /// TOML is an error.
+    pub fn load_from(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).map_err(|source| Error::ConfigParse {
+                path: path.to_path_buf(),
+                source,
+            }),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(source) => Err(Error::ConfigRead {
+                path: path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+
+    /// Saves the configuration to [`Config::path`], creating parent
+    /// directories as needed.
+    pub fn save(&self) -> Result<()> {
+        self.save_to(&Self::path())
+    }
+
+    /// Saves the configuration to an explicit path.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        let text = toml::to_string_pretty(self)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| Error::ConfigWrite {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+        std::fs::write(path, text).map_err(|source| Error::ConfigWrite {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_the_architecture_contract() {
+        let config = Config::default();
+        assert_eq!(config.session_turn_cap, 250);
+        assert_eq!(config.provider.context_window, 200_000);
+        assert_eq!(config.provider.wire_format, WireFormat::Chat);
+        assert!(config.terminal.manage_colors);
+        assert!(config.skills.enabled);
+        assert!(config.sandbox.extra_writable_paths.is_empty());
+        assert!(config.sandbox.env_allowlist.is_empty());
+        assert!(!config.provider.api_key_env.is_empty());
+    }
+
+    #[test]
+    fn missing_file_loads_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("does-not-exist.toml");
+
+        let loaded = Config::load_from(&path).unwrap();
+
+        assert_eq!(loaded, Config::default());
+    }
+
+    #[test]
+    fn malformed_toml_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.toml");
+        std::fs::write(&path, "provider = [this is not toml").unwrap();
+
+        let error = Config::load_from(&path).unwrap_err();
+
+        assert!(matches!(error, Error::ConfigParse { .. }));
+    }
+
+    #[test]
+    fn partial_config_fills_in_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.toml");
+        std::fs::write(
+            &path,
+            r#"
+[provider]
+model = "custom-model"
+"#,
+        )
+        .unwrap();
+
+        let loaded = Config::load_from(&path).unwrap();
+
+        assert_eq!(loaded.provider.model, "custom-model");
+        assert_eq!(loaded.provider.wire_format, WireFormat::Chat);
+        assert_eq!(loaded.session_turn_cap, 250);
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/config.toml");
+
+        let config = Config {
+            provider: ProviderConfig {
+                name: "copilot".to_string(),
+                wire_format: WireFormat::Responses,
+                ..Default::default()
+            },
+            session_turn_cap: 42,
+            sandbox: SandboxConfig {
+                extra_writable_paths: vec![PathBuf::from("/tmp/extra")],
+                env_allowlist: vec!["CARGO_HOME".to_string()],
+            },
+            terminal: TerminalConfig {
+                manage_colors: false,
+            },
+            skills: SkillsConfig { enabled: false },
+        };
+
+        config.save_to(&path).unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn saved_file_never_contains_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::env::set_var("BROKK_TEST_SECRET", "super-secret-value");
+        let config = Config {
+            provider: ProviderConfig {
+                api_key_env: "BROKK_TEST_SECRET".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        config.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+
+        assert!(text.contains("api_key_env"));
+        assert!(!text.contains("super-secret-value"));
+        std::env::remove_var("BROKK_TEST_SECRET");
+    }
+
+    #[test]
+    fn brokk_config_env_var_overrides_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("override.toml");
+        let config = Config {
+            session_turn_cap: 7,
+            ..Default::default()
+        };
+        config.save_to(&path).unwrap();
+
+        let previous = std::env::var_os("BROKK_CONFIG");
+        std::env::set_var("BROKK_CONFIG", &path);
+        let loaded = Config::load().unwrap();
+        match previous {
+            Some(value) => std::env::set_var("BROKK_CONFIG", value),
+            None => std::env::remove_var("BROKK_CONFIG"),
+        }
+
+        assert_eq!(loaded.session_turn_cap, 7);
+    }
+}

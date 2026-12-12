@@ -1,0 +1,429 @@
+//! Newline-delimited JSON server over the session Unix socket (ticket #10).
+//!
+//! The socket lives in the session temp dir (`$SESSION_TMP/brokk.sock`), which
+//! bwrap already mounts writable, so sandboxed `bash` reaches it with no extra
+//! plumbing. Access control is layered:
+//!
+//! - the socket file is created `0600` (owner-only), and
+//! - every accepted connection is checked with `SO_PEERCRED`: only the
+//!   process's effective uid is served; anything else is closed silently.
+//!
+//! The protocol is stateless: one newline-delimited JSON request and exactly one
+//! reply per connection. See [`super::proto`] for the envelope.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures::{SinkExt, StreamExt};
+use serde_json::Value;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinHandle;
+use tokio_util::codec::{Framed, LinesCodec};
+use tokio_util::sync::CancellationToken;
+
+use crate::ctl::methods::{CtlError, CtlHandler, CtlResult};
+use crate::ctl::proto::{Method, Request, Response, PROTOCOL_VERSION};
+use crate::error::{Error, Result};
+
+/// Maximum accepted line length; JSON payloads stay well below this.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Socket mode: owner read/write only.
+pub const SOCKET_MODE: u32 = 0o600;
+
+/// Owner of a running server: the bound path plus the task's stop handle.
+#[derive(Debug)]
+pub struct CtlServerHandle {
+    path: PathBuf,
+    shutdown: CancellationToken,
+    join: JoinHandle<()>,
+}
+
+impl CtlServerHandle {
+    /// The socket path this server is listening on.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Stops accepting connections, waits for the accept loop, and removes the
+    /// socket file.
+    pub async fn shutdown(self) -> Result<()> {
+        self.shutdown.cancel();
+        self.join
+            .await
+            .map_err(|source| Error::other(format!("ctl server task failed: {source}")))
+    }
+
+    /// Cancels the accept loop without waiting. The socket file may remain
+    /// until the task is scheduled; use [`Self::shutdown`] for a clean stop.
+    pub fn abort(&self) {
+        self.shutdown.cancel();
+        self.join.abort();
+    }
+}
+
+/// The Unix-socket transport.
+///
+/// Must be called inside a tokio runtime (the accept loop is spawned onto it).
+pub struct CtlServer;
+
+impl CtlServer {
+    /// Binds `path`, sets it `0600`, and starts serving `handler`.
+    ///
+    /// A stale socket file at `path` is removed first; a *live* socket is
+    /// reported as an error so two sessions cannot silently share a path.
+    pub fn start(path: PathBuf, handler: Arc<dyn CtlHandler>) -> Result<CtlServerHandle> {
+        prepare_socket_path(&path)?;
+
+        let listener = UnixListener::bind(&path).map_err(|source| {
+            Error::other(format!(
+                "failed to bind ctl socket {}: {source}",
+                path.display()
+            ))
+        })?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(SOCKET_MODE)).map_err(
+            |source| {
+                Error::other(format!(
+                    "failed to set ctl socket mode on {}: {source}",
+                    path.display()
+                ))
+            },
+        )?;
+
+        let shutdown = CancellationToken::new();
+        let token = shutdown.clone();
+        let task_path = path.clone();
+        let join = tokio::spawn(async move {
+            run(listener, handler, token, task_path).await;
+        });
+
+        Ok(CtlServerHandle {
+            path,
+            shutdown,
+            join,
+        })
+    }
+}
+
+/// Removes a stale socket file, refusing to clobber a live one.
+fn prepare_socket_path(path: &Path) -> Result<()> {
+    if path.exists() {
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            return Err(Error::other(format!(
+                "ctl socket is already in use: {}",
+                path.display()
+            )));
+        }
+        std::fs::remove_file(path)?;
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    Ok(())
+}
+
+async fn run(
+    listener: UnixListener,
+    handler: Arc<dyn CtlHandler>,
+    shutdown: CancellationToken,
+    path: PathBuf,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _addr)) => {
+                    let handler = Arc::clone(&handler);
+                    tokio::spawn(async move { serve_connection(stream, handler).await });
+                }
+                Err(source) => {
+                    tracing::warn!(%source, "ctl socket accept failed");
+                    break;
+                }
+            },
+        }
+    }
+    drop(listener);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Serves exactly one request/response pair, after the same-uid check.
+async fn serve_connection(stream: UnixStream, handler: Arc<dyn CtlHandler>) {
+    if !peer_is_current_uid(&stream) {
+        tracing::warn!("rejected ctl connection from a different uid");
+        return;
+    }
+
+    let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(MAX_LINE_BYTES));
+    let response = match framed.next().await {
+        Some(Ok(line)) => dispatch_line(&line, handler.as_ref()).await,
+        Some(Err(source)) => Response::error(format!("invalid request frame: {source}")),
+        None => return,
+    };
+
+    if let Ok(encoded) = serde_json::to_string(&response) {
+        // Dropping the framed stream after the send closes the connection.
+        let _ = framed.send(encoded).await;
+    }
+}
+
+fn peer_is_current_uid(stream: &UnixStream) -> bool {
+    match stream.peer_cred() {
+        Ok(cred) => cred.uid() == current_uid(),
+        Err(_) => false,
+    }
+}
+
+fn current_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    unsafe { libc::geteuid() }
+}
+
+/// Parses one line and turns it into a reply. Malformed JSON, a wrong version,
+/// and an unknown method are all method errors (CLI exit 1), never panics.
+async fn dispatch_line(line: &str, handler: &dyn CtlHandler) -> Response {
+    let request: Request = match serde_json::from_str(line) {
+        Ok(request) => request,
+        Err(source) => return Response::error(format!("malformed request: {source}")),
+    };
+    if request.v != PROTOCOL_VERSION {
+        return Response::error(format!(
+            "unsupported protocol version: {} (expected {PROTOCOL_VERSION})",
+            request.v
+        ));
+    }
+
+    match Method::parse(&request.method) {
+        Some(method) => dispatch(method, &request.params, handler).await,
+        None => Response::error(format!("unknown method: {}", request.method)),
+    }
+}
+
+/// Dispatches one method call to the handler, mapping method errors into the
+/// error envelope. Used by the server and by tests.
+pub async fn dispatch(method: Method, params: &Value, handler: &dyn CtlHandler) -> Response {
+    let result = match method {
+        Method::OpenInBrowser => match string_param(params, "target") {
+            Ok(target) => handler.open_in_browser(target).await,
+            Err(error) => Err(error),
+        },
+        Method::Notify => match (string_param(params, "title"), string_param(params, "body")) {
+            (Ok(title), Ok(body)) => handler.notify(title, body).await,
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        },
+        Method::SubagentSpawn => match string_param(params, "prompt") {
+            Ok(prompt) => handler.subagent_spawn(prompt).await,
+            Err(error) => Err(error),
+        },
+        Method::SubagentWait => match string_param(params, "id") {
+            Ok(id) => handler.subagent_wait(id).await,
+            Err(error) => Err(error),
+        },
+        Method::SubagentStatus => match string_param(params, "id") {
+            Ok(id) => handler.subagent_status(id).await,
+            Err(error) => Err(error),
+        },
+        Method::Skill => match string_param(params, "name") {
+            Ok(name) => handler.skill(name).await,
+            Err(error) => Err(error),
+        },
+    };
+
+    match result {
+        Ok(value) => Response::ok(value),
+        Err(error) => Response::error(error.to_string()),
+    }
+}
+
+fn string_param(params: &Value, key: &str) -> CtlResult<String> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| CtlError::method(format!("missing string parameter: {key}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::os::unix::fs::MetadataExt;
+
+    struct MockCtl;
+
+    #[async_trait]
+    impl CtlHandler for MockCtl {
+        async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
+            Ok(json!({ "opened": target }))
+        }
+
+        async fn notify(&self, title: String, body: String) -> CtlResult<Value> {
+            if title == "forbidden" {
+                return Err(CtlError::method("notifications are disabled"));
+            }
+            Ok(json!({ "notified": true, "title": title, "body": body }))
+        }
+    }
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        path: PathBuf,
+        handle: CtlServerHandle,
+    }
+
+    impl Fixture {
+        fn start() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("brokk.sock");
+            let handle =
+                CtlServer::start(path.clone(), Arc::new(MockCtl)).expect("start ctl server");
+            Self {
+                _tmp: tmp,
+                path,
+                handle,
+            }
+        }
+    }
+
+    async fn round_trip(path: &Path, line: &str) -> Response {
+        let stream = UnixStream::connect(path).await.expect("connect");
+        let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(MAX_LINE_BYTES));
+        framed.send(line.to_string()).await.expect("send");
+        let reply = framed.next().await.expect("reply").expect("frame");
+        serde_json::from_str(&reply).expect("parse response")
+    }
+
+    async fn call(path: &Path, method: &str, params: Value) -> Response {
+        let request = Request::new(method, params);
+        round_trip(path, &serde_json::to_string(&request).unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn successful_method_round_trips() {
+        let fixture = Fixture::start();
+        let response = call(
+            &fixture.path,
+            "open_in_browser",
+            json!({ "target": "https://example.com" }),
+        )
+        .await;
+
+        assert_eq!(response.v, PROTOCOL_VERSION);
+        assert!(response.ok);
+        assert_eq!(
+            response.result,
+            Some(json!({ "opened": "https://example.com" }))
+        );
+        assert_eq!(response.error, None);
+    }
+
+    #[tokio::test]
+    async fn method_error_becomes_an_error_envelope() {
+        let fixture = Fixture::start();
+        let response = call(
+            &fixture.path,
+            "notify",
+            json!({ "title": "forbidden", "body": "nope" }),
+        )
+        .await;
+
+        assert!(!response.ok);
+        assert_eq!(response.result, None);
+        assert_eq!(
+            response.error.as_deref(),
+            Some("notifications are disabled")
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_method_is_a_method_error() {
+        let fixture = Fixture::start();
+        let response = call(&fixture.path, "definitely_not_a_method", json!({})).await;
+
+        assert!(!response.ok);
+        assert!(response.error.unwrap().contains("unknown method"));
+    }
+
+    #[tokio::test]
+    async fn malformed_json_gets_an_error_response() {
+        let fixture = Fixture::start();
+        let response = round_trip(&fixture.path, "{not json").await;
+
+        assert!(!response.ok);
+        assert!(response.error.unwrap().contains("malformed request"));
+    }
+
+    #[tokio::test]
+    async fn wrong_version_is_rejected() {
+        let fixture = Fixture::start();
+        let response = round_trip(
+            &fixture.path,
+            r#"{"v":99,"method":"notify","params":{"title":"t","body":"b"}}"#,
+        )
+        .await;
+
+        assert!(!response.ok);
+        assert!(response
+            .error
+            .unwrap()
+            .contains("unsupported protocol version"));
+    }
+
+    #[tokio::test]
+    async fn missing_parameter_is_a_method_error() {
+        let fixture = Fixture::start();
+        let response = call(&fixture.path, "open_in_browser", json!({})).await;
+
+        assert!(!response.ok);
+        assert!(response.error.unwrap().contains("target"));
+    }
+
+    #[tokio::test]
+    async fn socket_file_is_owner_only() {
+        let fixture = Fixture::start();
+        let mode = std::fs::metadata(&fixture.path).unwrap().mode() & 0o777;
+        assert_eq!(mode, SOCKET_MODE, "socket mode must be 0600");
+    }
+
+    #[tokio::test]
+    async fn same_uid_peer_is_accepted() {
+        // Every test connection is the current uid; a reply proves peer_cred
+        // accepted it rather than closing the connection.
+        let fixture = Fixture::start();
+        let response = call(
+            &fixture.path,
+            "notify",
+            json!({ "title": "t", "body": "b" }),
+        )
+        .await;
+        assert!(response.ok);
+    }
+
+    #[tokio::test]
+    async fn stale_socket_file_is_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("brokk.sock");
+        std::fs::write(&path, b"stale").unwrap();
+
+        let handle =
+            CtlServer::start(path.clone(), Arc::new(MockCtl)).expect("replace stale socket");
+        let response = call(&path, "open_in_browser", json!({ "target": "https://a" })).await;
+        assert!(response.ok);
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_the_server_and_removes_the_socket() {
+        let fixture = Fixture::start();
+        let path = fixture.path.clone();
+        fixture.handle.shutdown().await.unwrap();
+
+        assert!(!path.exists(), "socket file should be removed on shutdown");
+        assert!(UnixStream::connect(&path).await.is_err());
+    }
+}

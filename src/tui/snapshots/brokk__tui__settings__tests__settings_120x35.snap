@@ -1,0 +1,33 @@
+---
+source: src/tui/settings.rs
+expression: text
+---
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                ╭ ⚙ settings non-secret configuration ─────────────────────────────────────────────────╮                
+                │── Provider ──                                                                        │                
+                │▸ name                  openai                                                        │                
+                │  base_url                https://api.openai.com/v1                                   │                
+                │  model                   gpt-5                                                       │                
+                │  wire_format             chat                                                        │                
+                │  context_window          200000                                                      │                
+                │  api_key_env             OPENAI_API_KEY                                              │                
+                │  secret source: $OPENAI_API_KEY (never stored in config)                             │                
+                │── Session ──                                                                         │                
+                │  session_turn_cap        250                                                         │                
+                │── Sandbox · extra writable paths ──                                                  │                
+                │  none configured                                                                     │                
+                │  add path                Enter an absolute path · Del removes                        │                
+                │── Features ──                                                                        │                
+                │  skills                  enabled                                                     │                
+                │  terminal colors         brokk owns OSC 10/11 (next launch)                          │                
+                │── Actions ──                                                                         │                
+                │  save                    write config.toml & apply                                   │                
+                │  cancel                  discard changes                                             │                
+                │↑/↓ move   Enter edit/toggle   Del remove path   Ctrl+S save   Esc cancel             │                
+                │  🔒  keys stay in env vars — never stored in config.toml                              │                
+                ╰──────────────────────────────────────────────────────────────────────────────────────╯
