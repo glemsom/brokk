@@ -1,0 +1,18 @@
+//! Brokk library: a terminal-native AI assistant for GNU/Linux.
+
+pub mod agent;
+pub mod assets;
+pub mod bash;
+pub mod config;
+pub mod ctl;
+pub mod error;
+pub mod prompt;
+pub mod provider;
+pub mod sandbox;
+pub mod session;
+pub mod skills;
+pub mod subagent;
+pub mod tui;
+
+pub use config::Config;
+pub use error::{Error, Result};
