@@ -45,6 +45,29 @@ To use other harness specific tools, brokk offers an unix socket that has an API
 ### Diagnostics and build
 - Must use devbox to build and test (So this can easily be reproduced). Tests should be efficient to run, and not prolong the build/development phase too much
 
+## Suggested stack
+
+### Use
+- **TUI framework**: `ratatui`; layout for top-rail tabs / main window / right rail, mouse events (agent-tab clicks), resize handling
+- **Terminal control**: `crossterm` with `osc52` feature — built-in kitty keyboard protocol (`shift+enter` composer newline), OSC 52 clipboard (drag-select copy), alternate screen, fg/bg color control (brokk owns the terminal)
+- **face.png / Kitty graphics**: `ratatui-image` `image` — kitty/sixel/iTerm2 auto-detect no halfblock fallback
+- **Markdown rendering**: `tui-markdown` with `highlight-code` feature — markdown → ratatui `Text`, syntect code highlighting included (one crate for both)
+- **Composer widget**: `tui-textarea` — de facto multiline widget;
+- **@-autocomplete**: `ignore` (ripgrep's gitignore-aware walker) + `nucleo-matcher` (helix's fuzzy matcher) — same combo helix's file picker uses
+- **ANSI stripping**: `strip-ansi-escapes` for external process output only (inside ratatui, content is already structured spans — copy is span concatenation, no parsing)
+- **LLM client**: DIY thin client — `reqwest` + SSE (`reqwest-eventsource`) + serde structs. There is no official Anthropic Rust SDK yet (crates.io `anthropic` is archived, name reserved); both target APIs are simple JSON+SSE. `tiktoken-rs` optional for pre-flight token estimates; exact usage/cache stats come from API responses
+- **MCP**: `rmcp` 3.13 — official Model Context Protocol Rust SDK (client+server) for the escape hatch
+- **Sandbox / execution**: no bwrap crate exists — build argv by hand, spawn with `tokio::process::Command` (the pattern Google's anneal and others use); `--die-with-parent` so one kill reaps children, `tokio::time::timeout` + `kill_on_drop`, timeout → exit code 124; report signals via `ExitStatusExt`
+- **Escape-hatch socket**: tokio `UnixListener` + newline-delimited JSON (`serde_json`, `tokio-util` codec framing)
+- **Foundations**: `clap` 4 (enable `derive` feature), `serde` / `serde_json` / `toml` (serde guarantees the fixed field order for `--format json`), `uuid` v7 (time-ordered session GUIDs), `anyhow` + `thiserror`, `tracing` + `tracing-subscriber` with a file appender (TUI/JSON owns stdout), `tokio`
+- **Testing (keep it fast)**: `insta` snapshots for the batch JSON contract and ratatui `TestBackend` frame snapshots; `assert_cmd` for CLI + piped-stdin tests. No network, no live LLM calls in tests
+- **devbox**: Nix-based tool (not a crate) — commit `devbox.json` + `rust-toolchain.toml`, `devbox run test` → `cargo test`
+
+### Build in-house (no usable crate)
+- bwrap argv construction + the single writable-path set feeding both enforcement and the model-facing description (~200 lines)
+- The agent / tool-call loop itself (that's the product)
+
+
 ## Notes
  - If sandbox cannot be created, we about exit
  - The user is the non-technical product manager; you are the senior developer
