@@ -46,6 +46,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
+| `src/tui/markdown.rs` | brand markdown styling, code/diff cards, and width-aware tables |
 | `src/assets.rs` | embedded `assets/face.png` |
 | `src/logging.rs` | non-ANSI file logging |
 | `src/error.rs` | shared error type |
@@ -401,11 +402,17 @@ The TUI owns:
   navigation, copy, scrolling, settings, and quit. It owns every key while open
   (filter text never reaches the composer, picker, or transcript), closes on
   Esc, and dispatches the same actions as the direct shortcuts.
-- terminal ownership: alt screen, OSC 10/11 set/restore with panic hook,
-  mouse capture, kitty keyboard enhancements where supported. Every non-cell
-  escape (default colors, graphics cleanup, synchronized output, title,
-  progress, notifications, pointer/focus) goes through `tui/effects.rs`; the
-  clean-exit guard and panic hook both call the same idempotent cleanup.
+- terminal ownership: alt screen, brand colors with panic hook, mouse capture,
+  kitty keyboard enhancements where supported. At startup Brokk queries and
+  saves the default fg/bg (OSC 10/11), all 16 ANSI palette entries (OSC 4),
+  cursor color (OSC 12), and selection fg/bg (OSC 17/19), then sets the fixed
+  brand values; child processes and syntax highlighting inherit the palette.
+  Every original is restored on clean exit and from the panic hook. Every
+  non-cell escape (default colors, palette, cursor, selection, graphics
+  cleanup, synchronized output, title, progress, notifications, pointer/focus)
+  goes through `tui/effects.rs`; the clean-exit guard and panic hook both call
+  the same idempotent cleanup. `manage_colors = false` skips the query and
+  every ownership sequence.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill; follow-up text messages still work.
 - `tui/controller.rs` owns settings application/persistence, subagent bridge
@@ -453,9 +460,20 @@ are logged through `tracing` without the raw replies, so no secrets leak.
 
 The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 `EndSynchronizedOutput` when the profile supports it. The clean-exit guard and
-panic hook both run the same idempotent cleanup: default fg/bg restore, palette
-/ cursor / selection restore, and `CleanupGraphics` (a no-op until graphics
-placements exist). Running cleanup twice is safe.
+panic hook both run the same idempotent cleanup: default fg/bg restore, ANSI
+palette / cursor / selection restore to the exact captured originals (or a
+terminal reset sequence when the query did not answer), and `CleanupGraphics`
+(a no-op until graphics placements exist). Running cleanup twice is safe.
+
+Brand ownership covers more than the default fg/bg. `src/tui/theme.rs` defines
+`ANSI_PALETTE` (16 fixed RGB entries: near-black, red, green, amber, blue,
+violet, cyan, text, then brighter variants), `CURSOR` (= accent), and
+`SELECTION_FG`/`SELECTION_BG` (= background on accent). Startup captures the
+originals with a short-timeout query and applies these values through
+`SetPaletteColor`, `SetCursorColor`, and `SetSelectionColors`. Because ANSI
+0–15 are terminal-owned, child-process output and syntax highlighting read as
+part of the same interface. `manage_colors = false` suppresses the query and
+all of these sequences.
 
 ### Graphics layer and chrome spike
 
@@ -540,6 +558,30 @@ wins; hover never starts a selection. `InteractionRegistry::begin_frame` drops
 hitboxes when the frame size changes, so a resize cannot leave stale controls
 clickable. Copy text is only ever the artifact's plain rows (no escapes or
 decoration).
+
+### Markdown components: code cards, diffs, tables
+
+`tui/markdown.rs` exposes `render_code_aware`, the transcript's markdown entry
+point. It splits fenced code blocks out of the markdown stream and renders each
+as a card while the surrounding text keeps the normal `tui-markdown` pipeline.
+
+- A code card has a header row with language, optional filename (from an info
+  string such as `rust title=src/main.rs` or `rust filename=...`), line count,
+  and a `[copy]` affordance. Its hitbox is `HitboxAction::Copy(exact source)`
+  and is registered in the transcript artifact, so activation flows through the
+  same interaction registry as tabs and trust-rail copy. The copied text never
+  includes the fence, header, gutters, or escape sequences.
+- `diff`/`patch` cards color added (`+`) lines green and removed (`-`) lines
+  red on the brand palette, with hunk and file headers muted/accented. Copying
+  a diff yields the original patch text byte-for-byte.
+- Code rows stay one source line each and are not treated as rich links, so a
+  URL inside code is plain text. Code text remains ordinary cell spans and
+  participates in drag-selection.
+- Tables use `tui-markdown` width-aware cell wrapping and column alignment, and
+  now draw one quiet divider between body rows instead of a flat grid.
+- An unclosed fence (normal while streaming) still renders as a live card. The
+  existing transcript cache and `REPARSE_INTERVAL` throttle still bound how
+  often the whole transcript is re-parsed during deltas.
 
 ### ctl and subagents
 

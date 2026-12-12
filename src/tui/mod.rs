@@ -3664,6 +3664,94 @@ mod tests {
         insta::assert_snapshot!("surface_conversation_120x40", text);
     }
 
+    fn component_app(body: &str) -> App {
+        let mut app = sample_app();
+        app.tabs[0].blocks.clear();
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Assistant,
+            body: body.to_string(),
+        });
+        app
+    }
+
+    fn code_card_body() -> &'static str {
+        "Here is the entry point:\n\n```rust title=src/main.rs\nfn main() {\n    let greeting = \"hello\";\n    println!(\"{greeting}\");\n}\n```\n"
+    }
+
+    fn diff_card_body() -> &'static str {
+        "Change summary:\n\n```diff\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    old_call();\n+    new_call();\n }\n```\n"
+    }
+
+    fn table_body() -> &'static str {
+        "| Component | State | Notes |\n| :--- | :---: | ---: |\n| code cards | ready | long cells wrap inside the available width |\n| diffs | ready | added and removed rows keep a quiet gutter |\n| tables | ready | alignment and row separation stay readable |\n"
+    }
+
+    #[test]
+    fn code_card_snapshots_at_narrow_and_wide_widths() {
+        let mut narrow = component_app(code_card_body());
+        insta::assert_snapshot!("code_card_60x24", draw(&mut narrow, 60, 24));
+        let mut wide = component_app(code_card_body());
+        insta::assert_snapshot!("code_card_120x30", draw(&mut wide, 120, 30));
+    }
+
+    #[test]
+    fn diff_card_snapshots_at_narrow_and_wide_widths() {
+        let mut narrow = component_app(diff_card_body());
+        insta::assert_snapshot!("diff_card_60x24", draw(&mut narrow, 60, 24));
+        let mut wide = component_app(diff_card_body());
+        insta::assert_snapshot!("diff_card_120x30", draw(&mut wide, 120, 30));
+    }
+
+    #[test]
+    fn table_snapshots_at_narrow_and_wide_widths() {
+        let mut narrow = component_app(table_body());
+        insta::assert_snapshot!("table_60x24", draw(&mut narrow, 60, 24));
+        let mut wide = component_app(table_body());
+        insta::assert_snapshot!("table_120x30", draw(&mut wide, 120, 30));
+    }
+
+    #[test]
+    fn code_card_copy_hitbox_copies_exact_code_through_the_registry() {
+        let code = "fn main() {\n    let greeting = \"hello\";\n    println!(\"{greeting}\");\n}";
+        let mut app = component_app(&format!("```rust title=src/main.rs\n{code}\n```\n"));
+        let _ = draw(&mut app, 100, 30);
+
+        let hit = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| matches!(hitbox.action, HitboxAction::Copy(_)))
+            .cloned()
+            .expect("code card copy hitbox");
+        assert_eq!(hit.action, HitboxAction::Copy(code.to_string()));
+        assert_eq!(
+            app.interaction
+                .hit(hit.rect.x, hit.rect.y)
+                .map(|hit| &hit.action),
+            Some(&HitboxAction::Copy(code.to_string()))
+        );
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(action, AppAction::Copy(code.to_string()));
+
+        let rendered = app.rendered_rows.join("\n");
+        assert!(!rendered.contains('\u{1b}'), "escape sequence in rows");
+        assert!(
+            !rendered.contains("```"),
+            "fence leaked into visible transcript"
+        );
+    }
+
     #[test]
     fn error_and_status_surface_snapshot() {
         let mut app = sample_app();

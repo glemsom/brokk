@@ -43,6 +43,41 @@ pub const DEFAULT_FG: Color = TEXT;
 /// The default background applied through OSC 11.
 pub const DEFAULT_BG: Color = BG;
 
+/// Fixed brand ANSI palette (OSC 4 indexes 0–15).
+///
+/// These are deliberately explicit RGB values rather than derived from the
+/// widget palette: child processes (`git`, `rg`, `ls`), syntax highlighting,
+/// and the cursor must all share one designed look. Indexes follow the
+/// conventional ANSI order: black, red, green, yellow, blue, magenta, cyan,
+/// white, then the bright variants.
+pub const ANSI_PALETTE: [Color; 16] = [
+    BG,
+    ERROR,
+    HEALTHY,
+    WARN,
+    Color::Rgb(0x5b, 0x9c, 0xff), // blue
+    CONTEXT,
+    ACCENT,
+    TEXT,
+    MUTED,
+    Color::Rgb(0xff, 0x8a, 0x8a), // bright red
+    Color::Rgb(0x74, 0xf0, 0xa8), // bright green
+    Color::Rgb(0xff, 0xd6, 0x7a), // bright amber
+    Color::Rgb(0x82, 0xb4, 0xff), // bright blue
+    Color::Rgb(0xd0, 0xb8, 0xff), // bright violet
+    Color::Rgb(0x7a, 0xf5, 0xff), // bright cyan
+    Color::Rgb(0xf2, 0xf6, 0xfc), // bright white
+];
+
+/// The brand cursor color (OSC 12).
+pub const CURSOR: Color = ACCENT;
+
+/// Selection foreground (OSC 17): the app background on the accent fill.
+pub const SELECTION_FG: Color = BG;
+
+/// Selection background (OSC 19): the brand accent.
+pub const SELECTION_BG: Color = ACCENT;
+
 /// Base application style.
 pub fn base() -> Style {
     Style::default().fg(TEXT).bg(BG)
@@ -188,6 +223,42 @@ mod tests {
 
         let (r, g, b) = rgb(WARN);
         assert!(r > b && g > b, "warning should read amber");
+    }
+
+    #[test]
+    fn ansi_palette_is_sixteen_brand_colors() {
+        assert_eq!(ANSI_PALETTE.len(), 16);
+        // Conventional ANSI roles: black background, semantic accents, then
+        // brighter variants of the same hues.
+        assert_eq!(ANSI_PALETTE[0], BG);
+        assert_eq!(ANSI_PALETTE[1], ERROR);
+        assert_eq!(ANSI_PALETTE[2], HEALTHY);
+        assert_eq!(ANSI_PALETTE[3], WARN);
+        assert_eq!(ANSI_PALETTE[5], CONTEXT);
+        assert_eq!(ANSI_PALETTE[6], ACCENT);
+        assert_eq!(ANSI_PALETTE[7], TEXT);
+        assert_eq!(ANSI_PALETTE[8], MUTED);
+        for (i, color) in ANSI_PALETTE.iter().enumerate() {
+            assert!(
+                matches!(color, Color::Rgb(..)),
+                "ANSI index {i} must be a fixed RGB color"
+            );
+        }
+        // Bright variants stay recognisably related but distinct.
+        let (r, g, b) = rgb(ANSI_PALETTE[9]);
+        assert!(r > g && r > b, "bright red should read red");
+        let (r, g, b) = rgb(ANSI_PALETTE[10]);
+        assert!(g > r && g > b, "bright green should read green");
+        let (r, g, b) = rgb(ANSI_PALETTE[14]);
+        assert!(b > r && g > r, "bright cyan should read cyan");
+    }
+
+    #[test]
+    fn cursor_and_selection_use_readable_brand_pairs() {
+        assert_eq!(CURSOR, ACCENT);
+        assert_eq!(SELECTION_BG, ACCENT);
+        assert_eq!(SELECTION_FG, BG);
+        assert_ne!(SELECTION_FG, SELECTION_BG);
     }
 
     #[test]
