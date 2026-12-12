@@ -549,13 +549,15 @@ originals with a short-timeout query and applies these values through
 part of the same interface. `manage_colors = false` suppresses the query and
 all of these sequences.
 
-### Graphics layer and chrome spike
+### Graphics layer and layered chrome
 
 `tui/graphics.rs` owns pixel identities, placements, z-order, and the bounded
 PNG cache. It never renders text: all text, selection, and copy behavior stays
-in ordinary ratatui cells. The ticket-32 spike composites one rounded, softly
-shadowed card behind the trust rail; the data model is a list of surfaces so
-the broader chrome work can add more.
+in ordinary ratatui cells. Chrome is planned declaratively from the layout,
+theme, focus, and any open overlay as a list of surfaces: an ambient brand
+backdrop behind the work area, elevated cards behind the top rail, main window,
+trust rail, and composer, one focus glow, and a dimmed backdrop plus elevated
+card while an overlay owns the frame.
 
 ```rust
 pub struct ImageId(pub u32);
@@ -577,11 +579,23 @@ impl GraphicsLayer {
     pub fn placements(&self) -> impl Iterator<Item = &Placement>;
     pub fn take_effects(&mut self) -> Vec<Effect>;
 }
-pub struct ChromeSurface { /* key, rect, z, radius, inset, fill, border, shadow */ }
+pub struct ChromeSurface { /* key, rect, z, radius, inset, fill, gradient, border, shadow */ }
 pub struct ChromeSpec { pub surfaces: Vec<ChromeSurface> }
 pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Focus) -> ChromeSpec;
+pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Focus) -> ChromeSpec;
+pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette) -> ChromeSpec;
 pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8>;
 ```
+
+The shell plan uses z=-10 for the ambient backdrop, z=-5 for the four cards,
+and z=-4 for the focus glow, so every decoration stays behind ordinary text
+cells. The focus enum (`Main`, `Trust`, `Composer`, `None`) selects at most one
+glow key; pointer presses update `App::focus`, and ordinary typing focuses the
+composer. Overlay chrome uses z=-30 for the full-frame dim layer and z=-20 for
+the card. Renderers expose their popup rectangle
+(`SettingsPane::popup_area`, `palette::overlay_area`, the autocomplete
+`popup_area`, and the skill-picker area) so the pixel card and the text card
+always match.
 
 Identifier and cache rules:
 
@@ -607,12 +621,17 @@ Integration rules:
   `Effect::Graphics` *after* `terminal.draw` and before ending synchronized
   output. Render code never writes escapes.
 - With graphics off, unusable, or inside a multiplexer (`is_graphics_usable()`
-  false) the controller holds no placements and emits nothing; the trust rail
-  renders exactly as before.
-- The card is main-tab only and hidden while settings, the palette, or the skill
-  picker is open. Hiding removes placements immediately. Clean exit and panic
-  are covered by the existing effects `CleanupGraphics` path, so no stale
-  placements survive.
+  false) the controller holds no placements and emits nothing; every surface
+  keeps its existing text layout and border.
+- Shell chrome belongs to the shell, not one tab, so switching tabs reuses the
+  same image ids with no retransmission. While settings, the command palette,
+  the skill picker, or `@` autocomplete is open, the shell plan is replaced by
+  the overlay dim/card plan; closing the overlay restores the shell after the
+  same debounce. Clean exit and panic are covered by the existing effects
+  `CleanupGraphics` path, so no stale placements survive.
+- Resize, cell-size, theme/palette, and focus changes invalidate the plan.
+  Unchanged surfaces also keep their image id and cache entry, so an idle or
+  same-size frame neither regenerates nor re-transmits PNGs.
 
 ### Transcript artifact and interaction registry
 
@@ -716,6 +735,29 @@ the prompt, gutters, or escapes. Running timers are derived from `Instant` on
 render and the transcript cache keys on whole elapsed seconds, so they update in
 place without reparsing on every frame. Tests can pin `ToolCard::fixed_elapsed`
 for deterministic snapshots.
+
+### Retry on failed tool calls
+
+A failed `bash` card offers a `↻ retry failed call` control once its turn has
+ended. Failure state is captured on `ToolCallFinished` into a `RetryCall`
+record keyed by the stable provider call id (`AgentTab::retry_calls`), holding
+the exact command and `BashOutcome`; the card itself only exposes
+`HitboxAction::Retry { call_id }` when the tab is idle, so a running turn never
+shows a retry control.
+
+Activating the hitbox goes through the interaction registry and
+`App::handle_mouse`. The UI never executes the command: it records a
+`Notice` in the tab (and in the main session transcript), then starts a normal
+agent turn with a visible user message containing the original command and a
+compact failure summary (exit code, signal, timeout, or interrupt, plus the
+first few output lines). It uses the same `start_turn_in`/`AppAction::Submit`
+path as typed input, so the agent records the `UserMessage`. If the tab became
+busy after the card was drawn, the retry message is pushed onto the existing
+per-tab queue and dispatched on the next `Done`, never as a duplicate
+concurrent turn. Esc cancels a retried turn exactly like any other turn. Retry
+messages carry no attachments, but they use the same `QueuedMessage` queue path
+as attachment-bearing follow-ups, so attachment context preserved on other
+queued messages is unaffected.
 
 ### ctl and subagents
 

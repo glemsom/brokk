@@ -103,6 +103,108 @@ pub fn format_elapsed(elapsed: Duration) -> String {
     format!("{:.1}s", elapsed.as_secs_f64())
 }
 
+/// Whether a completed outcome represents a failed call worth retrying.
+///
+/// `exit_code` is `None` when a signal Brokk did not send killed the process;
+/// timeouts and interrupts both report exit 124, so they count as failures too.
+pub fn tool_call_failed(outcome: &BashOutcome) -> bool {
+    !matches!(outcome.exit_code, Some(0))
+}
+
+/// Stable per-call data needed to retry a failed `bash` call after its turn
+/// ends, keyed by provider call id on the tab.
+///
+/// Retry never re-runs the shell from the UI: it builds a compact message with
+/// the original command and a short failure summary, then starts a normal
+/// agent turn through [`crate::tui::App::start_turn_in`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryCall {
+    /// Provider call id the failed card used.
+    pub call_id: String,
+    /// Exact command the model originally asked to run.
+    pub command: String,
+    /// Completion outcome captured at `ToolCallFinished`.
+    pub outcome: BashOutcome,
+}
+
+impl RetryCall {
+    /// Captures retry data for a failed card.
+    pub fn new(
+        call_id: impl Into<String>,
+        command: impl Into<String>,
+        outcome: BashOutcome,
+    ) -> Self {
+        Self {
+            call_id: call_id.into(),
+            command: command.into(),
+            outcome,
+        }
+    }
+
+    /// A compact one-line failure summary (exit code, signal, timeout, or
+    /// interrupt).
+    pub fn summary(&self) -> String {
+        let outcome = &self.outcome;
+        if outcome.interrupted {
+            "interrupted".to_string()
+        } else if outcome.timed_out {
+            "timed out (exit 124)".to_string()
+        } else if let Some(code) = outcome.exit_code {
+            format!("exit {code}")
+        } else if let Some(signal) = outcome.signal {
+            format!("signal {signal}")
+        } else {
+            "failed".to_string()
+        }
+    }
+
+    /// The first non-empty output lines, capped for a compact retry message.
+    pub fn error_lines(&self) -> Vec<String> {
+        self.outcome
+            .inline
+            .then(|| tool_output_lines(&self.outcome))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|line| !line.trim().is_empty())
+            .take(RETRY_ERROR_LINES)
+            .map(|line| {
+                if line.chars().count() > RETRY_ERROR_LINE_WIDTH {
+                    let mut shortened: String = line.chars().take(RETRY_ERROR_LINE_WIDTH).collect();
+                    shortened.push('…');
+                    shortened
+                } else {
+                    line
+                }
+            })
+            .collect()
+    }
+
+    /// Builds the visible user message a retry starts a turn with.
+    pub fn prompt(&self) -> String {
+        let mut prompt =
+            String::from("Retry this failed bash call. Diagnose the failure and try again.\n\n");
+        prompt.push_str("Command:\n");
+        prompt.push_str(&self.command);
+        prompt.push_str("\n\nFailure: ");
+        prompt.push_str(&self.summary());
+        let lines = self.error_lines();
+        if !lines.is_empty() {
+            prompt.push_str("\nFirst output lines:\n");
+            for line in lines {
+                prompt.push_str(&line);
+                prompt.push('\n');
+            }
+        }
+        prompt.pop();
+        prompt
+    }
+}
+
+/// Leading output lines included in a retry message.
+pub const RETRY_ERROR_LINES: usize = 3;
+/// Maximum characters per output line included in a retry message.
+pub const RETRY_ERROR_LINE_WIDTH: usize = 200;
+
 /// Extracts the plain output lines a completed card should show.
 pub fn tool_output_lines(outcome: &BashOutcome) -> Vec<String> {
     if !outcome.inline {
@@ -672,6 +774,7 @@ fn append_tool_card_rows(
     artifact: &mut TranscriptArtifact,
     card: &ToolCard,
     expanded: bool,
+    can_retry: bool,
     width: usize,
     now: Instant,
 ) {
@@ -747,6 +850,20 @@ fn append_tool_card_rows(
         .rows
         .push(plain_row(format!("  {status_text}"), status_style));
 
+    // Retry is offered only for a failed call whose turn has ended; activating
+    // it starts a normal agent turn with the command and a compact failure
+    // summary. The shell never executes the command itself.
+    if can_retry {
+        push_control_row(
+            artifact,
+            "  ↻ retry failed call".to_string(),
+            HitboxAction::Retry {
+                call_id: card.key().to_string(),
+            },
+            width,
+        );
+    }
+
     // Output: plain selectable rows in both collapsed and expanded states.
     if let Some(outcome) = &card.outcome {
         let lines = tool_output_lines(outcome);
@@ -806,6 +923,7 @@ pub fn build_transcript_rows_at(tab: &AgentTab, width: usize, now: Instant) -> T
                 &mut artifact,
                 card,
                 tab.expanded_calls.contains(card.key()),
+                !tab.is_busy() && tab.retry_calls.contains_key(card.key()),
                 width,
                 now,
             ),
@@ -1392,5 +1510,97 @@ mod tests {
         let visible = build_transcript_rows(&tab, 80).plain_rows().join("\n");
         assert!(visible.contains("✖ failed · exit 101 · 2.5s"), "{visible}");
         assert!(visible.contains("boom"), "{visible}");
+    }
+
+    fn retry_from(card: &ToolCard) -> RetryCall {
+        RetryCall::new(
+            card.call_id.clone(),
+            card.command.clone(),
+            card.outcome.clone().expect("completed card"),
+        )
+    }
+
+    #[test]
+    fn retry_affordance_is_offered_only_for_a_recorded_failed_call() {
+        let mut failed =
+            ToolCard::new("call-1", "cargo test", 30).with_fixed_elapsed(Duration::from_secs(1));
+        failed.finish(outcome_with_lines(&["boom".to_string()], 101));
+        let mut tab = tool_tab(failed.clone());
+
+        let artifact = build_transcript_rows(&tab, 80);
+        assert!(artifact
+            .hitboxes
+            .iter()
+            .all(|hitbox| !matches!(hitbox.action, HitboxAction::Retry { .. })));
+        assert!(!artifact.plain_rows().join("\n").contains("retry"));
+
+        tab.retry_calls.insert("call-1".into(), retry_from(&failed));
+        let artifact = build_transcript_rows(&tab, 80);
+        assert!(artifact
+            .plain_rows()
+            .join("\n")
+            .contains("retry failed call"));
+        assert!(artifact.hitboxes.iter().any(|hitbox| {
+            hitbox.action
+                == HitboxAction::Retry {
+                    call_id: "call-1".into(),
+                }
+        }));
+    }
+
+    #[test]
+    fn retry_affordance_is_hidden_while_the_tab_is_busy() {
+        let mut failed =
+            ToolCard::new("call-1", "cargo test", 30).with_fixed_elapsed(Duration::from_secs(1));
+        failed.finish(outcome_with_lines(&["boom".to_string()], 101));
+        let mut tab = tool_tab(failed.clone());
+        tab.retry_calls.insert("call-1".into(), retry_from(&failed));
+        tab.cancel = Some(tokio_util::sync::CancellationToken::new());
+
+        let artifact = build_transcript_rows(&tab, 80);
+        assert!(artifact
+            .hitboxes
+            .iter()
+            .all(|hitbox| !matches!(hitbox.action, HitboxAction::Retry { .. })));
+    }
+
+    #[test]
+    fn retry_prompt_carries_the_command_and_compact_failure_summary() {
+        let outcome = outcome_with_lines(
+            &[
+                "error: expected `;`".to_string(),
+                "error: aborting due to previous error".to_string(),
+                "third line".to_string(),
+                "fourth line".to_string(),
+            ],
+            101,
+        );
+        let retry = RetryCall::new("call-1", "cargo check", outcome);
+        let prompt = retry.prompt();
+
+        assert!(prompt.contains("Command:\ncargo check"), "{prompt}");
+        assert!(prompt.contains("Failure: exit 101"), "{prompt}");
+        assert!(prompt.contains("error: expected `;`"), "{prompt}");
+        assert!(prompt.contains("third line"), "{prompt}");
+        assert!(!prompt.contains("fourth line"), "{prompt}");
+    }
+
+    #[test]
+    fn failure_summary_covers_signal_timeout_and_interrupt() {
+        let mut outcome = outcome_with_lines(&[], 1);
+        outcome.exit_code = None;
+        outcome.signal = Some(9);
+        assert_eq!(RetryCall::new("c", "x", outcome).summary(), "signal 9");
+
+        let mut outcome = outcome_with_lines(&[], 124);
+        outcome.timed_out = true;
+        assert_eq!(
+            RetryCall::new("c", "x", outcome).summary(),
+            "timed out (exit 124)"
+        );
+
+        let mut outcome = outcome_with_lines(&[], 124);
+        outcome.interrupted = true;
+        assert_eq!(RetryCall::new("c", "x", outcome).summary(), "interrupted");
     }
 }
