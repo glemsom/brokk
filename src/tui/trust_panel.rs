@@ -413,15 +413,31 @@ fn take(area: &mut Rect, height: u16) -> Rect {
     out
 }
 
+/// Rail height classes used to size every section consistently.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RailSize {
+    Compact,
+    Mid,
+    Tall,
+}
+
+fn rail_size(height: u16) -> RailSize {
+    if height < 20 {
+        RailSize::Compact
+    } else if height >= 39 {
+        RailSize::Tall
+    } else {
+        RailSize::Mid
+    }
+}
+
 /// Desired face height for a rail inner height: double the previous 3/4/7
 /// values. Kept separate so the doubling is testable.
 fn desired_face_height(height: u16) -> u16 {
-    if height < 20 {
-        6
-    } else if height >= 39 {
-        14
-    } else {
-        8
+    match rail_size(height) {
+        RailSize::Compact => 6,
+        RailSize::Mid => 8,
+        RailSize::Tall => 14,
     }
 }
 
@@ -483,7 +499,8 @@ pub fn render(
     let height = inner.height;
     let mut remaining = inner;
     let mut copies = Vec::new();
-    let compact = height < 20;
+    let size = rail_size(height);
+    let compact = size == RailSize::Compact;
 
     // Face: the portrait is the rail's identity, so every size class gets
     // double its old height. Posture and telemetry are the rail's core, so on
@@ -493,20 +510,16 @@ pub fn render(
     if remaining.height > 0 && face_height > 0 {
         let area = take(&mut remaining, face_height);
         render_face(frame, area, face);
-        if height >= 39 {
+        if size == RailSize::Tall {
             gap(&mut remaining);
         }
     }
 
     // Posture: badge + writable summary + network wording.
-    let posture_height = if compact {
-        3
-    } else if height >= 39 {
-        5
-    } else if height >= 20 {
-        4
-    } else {
-        3
+    let posture_height = match size {
+        RailSize::Compact => 3,
+        RailSize::Mid => 4,
+        RailSize::Tall => 5,
     };
     if remaining.height >= 3 {
         let area = take(&mut remaining, posture_height);
@@ -517,14 +530,11 @@ pub fn render(
     }
 
     // Telemetry is the live core; keep it even on short terminals.
-    let metrics_height = if compact {
-        6
-    } else if height >= 39 {
-        11
-    } else if height >= 24 {
-        10
-    } else {
-        6
+    let metrics_height = match size {
+        RailSize::Compact => 6,
+        RailSize::Tall => 11,
+        RailSize::Mid if height >= 24 => 10,
+        RailSize::Mid => 6,
     };
     if remaining.height >= 3 {
         let area = take(&mut remaining, metrics_height);
@@ -555,8 +565,8 @@ pub fn render(
     }
 
     // Skills last: useful, but the first card to drop when the doubled face
-    // uses the room on short and mid rails.
-    let skills_height = if height >= 39 { 5 } else { 3 };
+    // uses the room.
+    let skills_height = if size == RailSize::Tall { 5 } else { 3 };
     let needed = skills_height + u16::from(remaining.height > 0);
     if remaining.height >= needed {
         gap(&mut remaining);
@@ -725,20 +735,43 @@ fn context_line_compact(info: &TrustInfo) -> Line<'static> {
 }
 
 /// Fits token in/out and context onto one row for the shortest telemetry
-/// cards, where a separate token row would not fit.
-fn compact_usage_line(info: &TrustInfo) -> Line<'static> {
+/// cards, where a separate token row would not fit. Falls back to the token
+/// pair alone when even the labelled form would clip.
+fn compact_usage_line(info: &TrustInfo, width: u16) -> Line<'static> {
     let percent = info
         .context_usage_percent()
         .map(|percent| format!("{percent:.1}%"))
         .unwrap_or_else(|| "—".to_string());
-    Line::from(vec![
-        Span::styled("Ctx ", theme::muted()),
-        Span::styled(percent, theme::context()),
-        Span::styled(" · tok ", theme::muted()),
-        Span::styled(info.tokens_in_line(), theme::accent_bold()),
-        Span::styled("/", theme::muted()),
-        Span::styled(info.tokens_out_line(), theme::accent_bold()),
-    ])
+    let tokens_in = info.tokens_in_line();
+    let tokens_out = info.tokens_out_line();
+    let pair = format!("{tokens_in}/{tokens_out}");
+    let labelled = format!("Ctx {percent} · {pair}");
+    let with_unit = format!("Ctx {percent} · tok {pair}");
+    if with_unit.width() <= width as usize {
+        Line::from(vec![
+            Span::styled("Ctx ", theme::muted()),
+            Span::styled(percent, theme::context()),
+            Span::styled(" · tok ", theme::muted()),
+            Span::styled(tokens_in, theme::accent_bold()),
+            Span::styled("/", theme::muted()),
+            Span::styled(tokens_out, theme::accent_bold()),
+        ])
+    } else if labelled.width() <= width as usize {
+        Line::from(vec![
+            Span::styled("Ctx ", theme::muted()),
+            Span::styled(percent, theme::context()),
+            Span::styled(" · ", theme::muted()),
+            Span::styled(tokens_in, theme::accent_bold()),
+            Span::styled("/", theme::muted()),
+            Span::styled(tokens_out, theme::accent_bold()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(tokens_in, theme::accent_bold()),
+            Span::styled("/", theme::muted()),
+            Span::styled(tokens_out, theme::accent_bold()),
+        ])
+    }
 }
 
 fn bar_line(fraction: f64, width: u16, color: Color) -> Line<'static> {
@@ -877,7 +910,7 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
                 context_color(context_fraction),
             ));
         } else {
-            lines.push(compact_usage_line(info));
+            lines.push(compact_usage_line(info, width));
         }
         lines
     };
@@ -1403,7 +1436,7 @@ mod tests {
     }
 
     #[test]
-    fn graphics_face_renders_without_clipping_at_every_rail_size() {
+    fn graphics_face_renders_at_every_rail_size() {
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(ProtocolType::Kitty);
         for (width, height) in [(80u16, 24u16), (120, 40), (180, 50)] {
@@ -1466,6 +1499,19 @@ mod tests {
                 .get(title + 2)
                 .is_some_and(|line| line.contains("Cache")),
             "cache stays visible on short rails: {text}"
+        );
+    }
+
+    #[test]
+    fn compact_telemetry_keeps_large_token_values_unclipped() {
+        let mut info = populated();
+        info.context_used = 199_800;
+        info.tokens_in = 250_000;
+        info.tokens_out = 50_000;
+        let text = draw(&info, 80, 24);
+        assert!(
+            text.contains("Ctx 99.9% · 250.0k/50.0k"),
+            "large values fit the compact row: {text}"
         );
     }
 
