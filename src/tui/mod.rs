@@ -28,7 +28,7 @@ pub mod terminal;
 pub mod theme;
 pub mod trust_panel;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -52,6 +52,7 @@ use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
 use crate::sandbox::Sandbox;
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
+use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
@@ -126,6 +127,11 @@ pub struct AgentTab {
     pub cancel: Option<CancellationToken>,
     /// Tool call id -> block index, so a finish can update its start block.
     pub tool_blocks: HashMap<String, usize>,
+    /// Messages submitted while this tab's agent was busy, oldest first.
+    ///
+    /// Queues are per tab: switching tabs switches which chip is visible, and
+    /// each turn completion drains only its own tab's queue.
+    pub queue: VecDeque<String>,
 }
 
 impl std::fmt::Debug for AgentTab {
@@ -151,6 +157,7 @@ impl AgentTab {
             runtime: None,
             cancel: None,
             tool_blocks: HashMap::new(),
+            queue: VecDeque::new(),
         }
     }
 
@@ -206,6 +213,9 @@ pub struct LayoutAreas {
     pub trust: Rect,
     /// Composer panel including its border.
     pub composer_input: Rect,
+    /// One-row pending-message chip above the composer (zero height when the
+    /// queue is empty).
+    pub queue_chip: Rect,
     /// Footer hint line below the composer.
     pub footer: Rect,
 }
@@ -243,6 +253,12 @@ pub struct App {
     pub composer: Composer,
     /// `/` skill picker.
     pub picker: SkillPicker,
+    /// `@` file/folder picker anchored above the composer.
+    pub autocomplete: Autocomplete,
+    /// Queued messages that became due when their tab's turn ended; the event
+    /// loop drains these and calls [`App::start_turn_in`]. This is also the
+    /// seam ticket #12 (subagents) uses for its own tabs.
+    pending_dispatches: Vec<(usize, String)>,
     /// Values shown in the trust rail.
     pub trust: TrustInfo,
     /// Face image state; `None` renders the text placeholder.
@@ -296,12 +312,15 @@ impl App {
             skills: Vec::new(),
         };
         let tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
+        let autocomplete = Autocomplete::new(deps.workspace.clone());
         Self {
             deps,
             tabs: vec![tab],
             active_tab: 0,
             composer: Composer::new(),
             picker: SkillPicker::new(),
+            autocomplete,
+            pending_dispatches: Vec::new(),
             trust,
             face,
             selection: Selection::default(),
@@ -368,8 +387,8 @@ impl App {
             return AppAction::Quit;
         }
 
-        // The picker owns every key while it is open so filter text never leaks
-        // into the composer.
+        // The `/` picker owns every key while it is open so filter text never
+        // leaks into the composer.
         if self.picker.open {
             return match self.picker.handle_key(key) {
                 PickerAction::None => AppAction::None,
@@ -392,6 +411,45 @@ impl App {
                     AppAction::None
                 }
             };
+        }
+
+        // The `@` popup owns navigation/acceptance keys while it is open.
+        if self.autocomplete.is_open() {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            match key.code {
+                KeyCode::Esc => {
+                    self.autocomplete.close();
+                    return AppAction::None;
+                }
+                KeyCode::Up => {
+                    self.autocomplete.move_selection(-1);
+                    return AppAction::None;
+                }
+                KeyCode::Down => {
+                    self.autocomplete.move_selection(1);
+                    return AppAction::None;
+                }
+                KeyCode::Char('p') if ctrl => {
+                    self.autocomplete.move_selection(-1);
+                    return AppAction::None;
+                }
+                KeyCode::Char('n') if ctrl => {
+                    self.autocomplete.move_selection(1);
+                    return AppAction::None;
+                }
+                KeyCode::Tab => {
+                    self.accept_autocomplete();
+                    return AppAction::None;
+                }
+                KeyCode::Enter
+                    if !key.modifiers.contains(KeyModifiers::SHIFT)
+                        && self.autocomplete.selected_match().is_some() =>
+                {
+                    self.accept_autocomplete();
+                    return AppAction::None;
+                }
+                _ => {}
+            }
         }
 
         match key.code {
@@ -454,23 +512,27 @@ impl App {
             return AppAction::None;
         }
 
-        // Do not start a second concurrent turn. Ticket #15 will queue input.
+        // Never start a second concurrent turn: queue the message and let the
+        // tab's `Done` event dispatch it.
         if key.code == KeyCode::Enter
             && !key.modifiers.contains(KeyModifiers::SHIFT)
             && self.active().is_busy()
         {
-            if !self.composer.is_empty() {
-                self.set_status(
-                    "agent is busy — wait for it or press Esc",
-                    Duration::from_secs(2),
-                );
+            let text = self.composer.take_text();
+            self.autocomplete.close();
+            if !text.trim().is_empty() {
+                self.enqueue_message(text);
             }
             return AppAction::None;
         }
 
         match self.composer.handle_key(key) {
-            ComposerAction::Handled => AppAction::None,
+            ComposerAction::Handled => {
+                self.sync_autocomplete();
+                AppAction::None
+            }
             ComposerAction::Submit(text) => {
+                self.autocomplete.close();
                 if let Some((name, args)) = parse_skill_command(&text) {
                     return match self.resolve_skill(name) {
                         Some(skill) => AppAction::InvokeSkill {
@@ -597,9 +659,50 @@ impl App {
         self.start_turn(prompt, ui_tx)
     }
 
+    /// Queues `text` on the active tab without starting a turn.
+    fn enqueue_message(&mut self, text: String) {
+        let index = self.active_tab;
+        let pending = {
+            let tab = &mut self.tabs[index];
+            tab.queue.push_back(text);
+            tab.queue.len()
+        };
+        self.scroll_to_end();
+        self.set_status(
+            format!("queued · {pending} pending"),
+            Duration::from_secs(2),
+        );
+    }
+
+    /// Refreshes the `@` picker from the composer's current line/cursor.
+    fn sync_autocomplete(&mut self) {
+        let line = self.composer.line_before_cursor();
+        self.autocomplete.refresh(&line);
+    }
+
+    /// Replaces the active `@query` with the highlighted path plus a space.
+    fn accept_autocomplete(&mut self) {
+        if let Some((start_col, path)) = self.autocomplete.accept() {
+            let (_, column) = self.composer.cursor();
+            if column >= start_col {
+                self.composer
+                    .replace_before_cursor(column - start_col, &format!("@{path} "));
+            }
+        }
+    }
+
+    /// Takes the prompts whose turns became due, for the event loop to start.
+    ///
+    /// Ticket #12 uses the same seam for subagent tabs: enqueue on the tab,
+    /// then call [`start_turn_in`](Self::start_turn_in) for each drained pair.
+    pub fn drain_pending_dispatches(&mut self) -> Vec<(usize, String)> {
+        std::mem::take(&mut self.pending_dispatches)
+    }
+
     /// Handles a bracketed paste.
     pub fn handle_paste(&mut self, text: &str) {
         self.composer.insert_text(text);
+        self.sync_autocomplete();
     }
 
     /// Handles one mouse event.
@@ -710,6 +813,19 @@ impl App {
         self.refresh_system_prompt(&catalog);
 
         let index = self.active_tab;
+        self.start_turn_in(index, prompt, ui_tx)
+    }
+
+    /// Starts a turn in a specific tab (queued dispatches, subagent tabs).
+    pub fn start_turn_in(
+        &mut self,
+        index: usize,
+        prompt: String,
+        ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+    ) -> anyhow::Result<()> {
+        if index >= self.tabs.len() {
+            anyhow::bail!("unknown tab {index}");
+        }
         self.ensure_runtime(index);
         let runtime = self.tabs[index]
             .runtime
@@ -719,7 +835,9 @@ impl App {
         let handle = runtime.spawn_turn(prompt)?;
         self.tabs[index].cancel = Some(handle.cancel.clone());
         self.trust.turns_used = runtime.turns_used();
-        self.set_status("thinking…", Duration::from_secs(2));
+        if index == self.active_tab {
+            self.set_status("thinking…", Duration::from_secs(2));
+        }
 
         let tx = ui_tx.clone();
         let crate::agent::AgentHandle {
@@ -846,7 +964,7 @@ impl App {
                 scroll = is_active;
             }
             AgentEvent::Done => {
-                let turns_used = {
+                let (turns_used, queued) = {
                     let tab = &mut self.tabs[index];
                     tab.cancel = None;
                     if let Some(text) = tab.streaming.take() {
@@ -857,10 +975,20 @@ impl App {
                             });
                         }
                     }
-                    tab.runtime.as_ref().map(AgentRuntime::turns_used)
+                    let queued = tab.queue.pop_front();
+                    if let Some(prompt) = &queued {
+                        tab.blocks.push(TranscriptBlock {
+                            kind: BlockKind::User,
+                            body: prompt.clone(),
+                        });
+                    }
+                    (tab.runtime.as_ref().map(AgentRuntime::turns_used), queued)
                 };
                 if let Some(turns_used) = turns_used {
                     self.trust.turns_used = turns_used;
+                }
+                if let Some(prompt) = queued {
+                    self.pending_dispatches.push((index, prompt));
                 }
                 scroll = is_active;
             }
@@ -961,6 +1089,14 @@ async fn event_loop(
             maybe = ui_rx.recv() => {
                 if let Some((index, event)) = maybe {
                     app.apply_agent_event(index, event);
+                    for (index, prompt) in app.drain_pending_dispatches() {
+                        if let Err(error) = app.start_turn_in(index, prompt.clone(), ui_tx) {
+                            if let Some(tab) = app.tabs.get_mut(index) {
+                                tab.queue.push_front(prompt);
+                            }
+                            app.apply_agent_event(index, AgentEvent::Error(error.to_string()));
+                        }
+                    }
                 }
             }
             _ = tick.tick() => {}
@@ -978,13 +1114,20 @@ fn write_clipboard(text: &str) -> io::Result<()> {
 
 /// Computes the responsive shell layout.
 pub fn layout(area: Rect, composer_rows: u16) -> LayoutAreas {
+    layout_with_chip(area, composer_rows, 0)
+}
+
+/// Computes the layout with an optional one-row pending chip above the
+/// composer.
+pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> LayoutAreas {
     if area.width == 0 || area.height == 0 {
         return LayoutAreas::default();
     }
 
     let composer_rows = composer_rows.clamp(2, 8);
-    // Composer = top border + text rows + bottom border + footer hint.
-    let composer_height = composer_rows + 3;
+    let chip_rows = chip_rows.min(1);
+    // Composer = pending chip + top border + text rows + bottom border + footer.
+    let composer_height = composer_rows + 3 + chip_rows;
     let top_height = 2.min(area.height);
     let composer_height = composer_height.min(area.height.saturating_sub(top_height));
     let body_height = area.height.saturating_sub(top_height + composer_height);
@@ -1002,16 +1145,19 @@ pub fn layout(area: Rect, composer_rows: u16) -> LayoutAreas {
         area.width,
         composer_height,
     );
-    let footer_height = composer_height.min(1);
+    let queue_chip = Rect::new(composer.x, composer.y, composer.width, chip_rows);
+    let footer_height = composer_height.saturating_sub(chip_rows).min(1);
     let composer_input = Rect::new(
         composer.x,
-        composer.y,
+        composer.y.saturating_add(chip_rows),
         composer.width,
-        composer_height.saturating_sub(footer_height),
+        composer_height
+            .saturating_sub(footer_height)
+            .saturating_sub(chip_rows),
     );
     let footer = Rect::new(
         composer.x,
-        composer.y.saturating_add(composer_input.height),
+        composer.y.saturating_add(chip_rows + composer_input.height),
         composer.width,
         footer_height,
     );
@@ -1041,6 +1187,7 @@ pub fn layout(area: Rect, composer_rows: u16) -> LayoutAreas {
         main_inner: Rect::default(),
         trust,
         composer_input,
+        queue_chip,
         footer,
     }
 }
@@ -1048,7 +1195,8 @@ pub fn layout(area: Rect, composer_rows: u16) -> LayoutAreas {
 /// Renders one frame and records the layout and copyable rows on `app`.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     let rows_wanted = app.composer.rows();
-    let mut areas = layout(frame.area(), rows_wanted);
+    let chip_rows = if app.active().queue.is_empty() { 0 } else { 1 };
+    let mut areas = layout_with_chip(frame.area(), rows_wanted, chip_rows);
     frame.render_widget(
         Block::default().style(Style::default().bg(theme::BG)),
         frame.area(),
@@ -1059,6 +1207,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     trust_panel::render(frame, areas.trust, &app.trust, &mut app.face);
     render_composer(frame, &areas, app);
     render_skill_picker(frame, &areas, app);
+    app.autocomplete.render(frame, areas.composer_input);
     app.layout = areas;
 }
 
@@ -1225,6 +1374,8 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     if area.width < 8 || area.height < 2 {
         return;
     }
+    render_queue_chip(frame, areas.queue_chip, app);
+
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::border_focused())
@@ -1283,16 +1434,30 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         return;
     }
 
-    let hints = Line::from(vec![
-        Span::styled("Enter", theme::accent()),
-        Span::styled(" send   ", theme::muted()),
-        Span::styled("Shift+Enter", theme::accent()),
-        Span::styled(" newline   ", theme::muted()),
-        Span::styled("@", theme::accent()),
-        Span::styled(" files   ", theme::muted()),
-        Span::styled("/", theme::accent()),
-        Span::styled(" skills", theme::muted()),
-    ]);
+    let hints = if footer.width < 120 {
+        Line::from(vec![
+            Span::styled("Enter", theme::accent()),
+            Span::styled(" send   ", theme::muted()),
+            Span::styled("⇧Enter", theme::accent()),
+            Span::styled(" newline   ", theme::muted()),
+            Span::styled("@", theme::accent()),
+            Span::styled(" files   ", theme::muted()),
+            Span::styled("busy → queued", theme::muted()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("Enter", theme::accent()),
+            Span::styled(" send   ", theme::muted()),
+            Span::styled("Shift+Enter", theme::accent()),
+            Span::styled(" newline   ", theme::muted()),
+            Span::styled("@", theme::accent()),
+            Span::styled(" files   ", theme::muted()),
+            Span::styled("/", theme::accent()),
+            Span::styled(" skills   ", theme::muted()),
+            Span::styled("·", theme::muted()),
+            Span::styled("  busy → queued", theme::muted()),
+        ])
+    };
     let right = if footer.width < 100 {
         "Esc · Ctrl+C · F2 "
     } else {
@@ -1360,6 +1525,30 @@ fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
         ));
     }
     frame.render_stateful_widget(list, area, &mut state);
+}
+
+/// Draws the per-tab pending-message chip on the row above the composer.
+fn render_queue_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let tab = app.active();
+    let Some(preview) = tab.queue.front() else {
+        return;
+    };
+    let count = tab.queue.len();
+    let preview = preview.lines().next().unwrap_or_default();
+    let text = format!(" ⏳ {count} queued · {preview} ");
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            text,
+            Style::default()
+                .fg(theme::BG)
+                .bg(theme::ACCENT_DIM)
+                .add_modifier(Modifier::BOLD),
+        )),
+        area,
+    );
 }
 
 #[derive(Debug, Clone)]
@@ -1655,9 +1844,13 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::{Provider, ProviderRequest, StreamEvent};
     use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+    use tokio::sync::Notify;
 
     fn fixed_deps() -> TuiDeps {
         let root = std::env::temp_dir().join("brokk-tui-tests");
@@ -1742,6 +1935,27 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+    }
+
+    fn autocomplete_app(dir: &std::path::Path) -> App {
+        let mut app = sample_app();
+        app.autocomplete = Autocomplete::new(dir);
+        app
+    }
+
+    fn file_tree() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/tui")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/tui/mod.rs"), "").unwrap();
+        std::fs::write(dir.path().join("README.md"), "").unwrap();
+        dir
     }
 
     fn buffer_text(buffer: &Buffer) -> String {
@@ -2150,7 +2364,7 @@ mod tests {
     }
 
     #[test]
-    fn submitting_while_busy_keeps_the_composer_text() {
+    fn submitting_while_busy_queues_and_clears_the_composer() {
         let mut app = sample_app();
         app.tabs[0].cancel = Some(CancellationToken::new());
         for ch in "do not lose me".chars() {
@@ -2160,8 +2374,208 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(action, AppAction::None);
-        assert_eq!(app.composer.text(), "do not lose me");
-        assert!(app.status.as_ref().unwrap().text.contains("busy"));
+        assert!(app.composer.is_empty());
+        assert_eq!(app.tabs[0].queue.len(), 1);
+        assert_eq!(app.tabs[0].queue.front().unwrap(), "do not lose me");
+        assert!(!app.tabs[0]
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::User));
+        assert!(app.status.as_ref().unwrap().text.contains("queued"));
+    }
+
+    #[test]
+    fn done_dispatches_the_next_queued_message_and_clears_the_chip() {
+        let mut app = sample_app();
+        app.tabs[0].queue.push_back("second".to_string());
+        app.tabs[0].queue.push_back("third".to_string());
+        let _ = draw(&mut app, 100, 30);
+        let busy_text = draw(&mut app, 100, 30);
+        assert!(busy_text.contains("2 queued"), "{busy_text}");
+
+        app.apply_agent_event(0, AgentEvent::Done);
+
+        assert_eq!(app.tabs[0].queue.len(), 1);
+        assert_eq!(app.tabs[0].queue.front().unwrap(), "third");
+        let dispatches = app.drain_pending_dispatches();
+        assert_eq!(dispatches, vec![(0, "second".to_string())]);
+        assert!(app.drain_pending_dispatches().is_empty());
+        let user: Vec<&str> = app.tabs[0]
+            .blocks
+            .iter()
+            .filter(|block| block.kind == BlockKind::User)
+            .map(|block| block.body.as_str())
+            .collect();
+        assert_eq!(user, vec!["second"]);
+        let text = draw(&mut app, 100, 30);
+        assert!(text.contains("1 queued"), "{text}");
+        assert!(!text.contains("2 queued"), "{text}");
+    }
+
+    #[test]
+    fn queues_and_chips_are_isolated_per_tab() {
+        let mut app = sample_app();
+        let mut second = AgentTab::new("researcher", "subagent");
+        second.cancel = Some(CancellationToken::new());
+        app.tabs.push(second);
+
+        app.tabs[0].cancel = Some(CancellationToken::new());
+        for ch in "for main".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        app.activate_tab(1);
+        for ch in "for sub".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(app.tabs[0].queue.front().unwrap(), "for main");
+        assert_eq!(app.tabs[1].queue.front().unwrap(), "for sub");
+
+        app.apply_agent_event(0, AgentEvent::Done);
+        assert!(app.tabs[0].queue.is_empty());
+        assert_eq!(app.tabs[1].queue.len(), 1);
+        assert_eq!(
+            app.drain_pending_dispatches(),
+            vec![(0, "for main".to_string())]
+        );
+
+        app.apply_agent_event(1, AgentEvent::Done);
+        assert_eq!(
+            app.drain_pending_dispatches(),
+            vec![(1, "for sub".to_string())]
+        );
+    }
+
+    #[test]
+    fn shift_enter_inserts_a_newline_even_while_busy() {
+        let mut app = sample_app();
+        app.tabs[0].cancel = Some(CancellationToken::new());
+        for ch in "line one".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!(action, AppAction::None);
+        for ch in "line two".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+
+        assert_eq!(app.composer.text(), "line one\nline two");
+        assert!(app.tabs[0].queue.is_empty());
+    }
+
+    #[test]
+    fn at_autocomplete_opens_filters_and_accepts_with_tab() {
+        let dir = file_tree();
+        let mut app = autocomplete_app(dir.path());
+        let _ = draw(&mut app, 120, 40);
+
+        type_text(&mut app, "look at @src/ma");
+        assert!(app.autocomplete.is_open(), "popup should be open");
+        assert_eq!(app.autocomplete.query(), "src/ma");
+        assert!(app
+            .autocomplete
+            .matches_slice()
+            .iter()
+            .any(|m| m.path == "src/main.rs"));
+
+        let action = app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::None);
+        assert!(!app.autocomplete.is_open());
+        assert_eq!(app.composer.text(), "look at @src/main.rs ");
+        assert!(app.composer.text().ends_with(' '));
+    }
+
+    #[test]
+    fn enter_accepts_an_autocomplete_match_instead_of_submitting() {
+        let dir = file_tree();
+        let mut app = autocomplete_app(dir.path());
+        let _ = draw(&mut app, 120, 40);
+        type_text(&mut app, "@src/ma");
+
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::None);
+        assert!(!app.autocomplete.is_open());
+        assert_eq!(app.composer.text(), "@src/main.rs ");
+        assert!(app.tabs[0]
+            .blocks
+            .iter()
+            .all(|block| block.kind != BlockKind::User));
+    }
+
+    #[test]
+    fn autocomplete_navigation_updates_the_highlight_without_touching_text() {
+        let dir = file_tree();
+        let mut app = autocomplete_app(dir.path());
+        let _ = draw(&mut app, 120, 40);
+        type_text(&mut app, "@src");
+        let before = app.composer.text();
+        let first = app.autocomplete.selected_index();
+
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('n'), KeyModifiers::CONTROL));
+
+        assert_ne!(app.autocomplete.selected_index(), first);
+        assert_eq!(app.composer.text(), before);
+
+        app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.autocomplete.selected_index(), 1);
+        app.handle_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(app.autocomplete.selected_index(), 0);
+    }
+
+    #[test]
+    fn escape_and_whitespace_dismiss_the_autocomplete_popup() {
+        let dir = file_tree();
+        let mut app = autocomplete_app(dir.path());
+        let _ = draw(&mut app, 120, 40);
+
+        type_text(&mut app, "@src");
+        assert!(app.autocomplete.is_open());
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.autocomplete.is_open());
+        assert_eq!(app.composer.text(), "@src");
+
+        type_text(&mut app, " ");
+        assert!(!app.autocomplete.is_open());
+        assert_eq!(app.composer.text(), "@src ");
+    }
+
+    #[test]
+    fn mid_word_at_does_not_open_autocomplete() {
+        let dir = file_tree();
+        let mut app = autocomplete_app(dir.path());
+        let _ = draw(&mut app, 120, 40);
+
+        type_text(&mut app, "mail me@src");
+
+        assert!(!app.autocomplete.is_open());
+    }
+
+    #[test]
+    fn composer_popup_snapshot() {
+        let dir = file_tree();
+        let mut app = autocomplete_app(dir.path());
+        app.composer = Composer::with_text("see @src/");
+        let line = app.composer.line_before_cursor();
+        app.autocomplete.refresh(&line);
+
+        let text = draw(&mut app, 100, 30);
+        insta::assert_snapshot!("composer_autocomplete_popup", text);
+    }
+
+    #[test]
+    fn pending_chip_snapshot() {
+        let mut app = sample_app();
+        app.tabs[0].queue.push_back("run the tests".to_string());
+        app.tabs[0].queue.push_back("then commit".to_string());
+
+        let text = draw(&mut app, 100, 30);
+        insta::assert_snapshot!("composer_pending_chip", text);
     }
 
     #[test]
@@ -2214,5 +2628,148 @@ mod tests {
         };
         assert_eq!(app.handle_key(event), AppAction::None);
         assert_eq!(app.composer.text(), "");
+    }
+
+    /// Provider that blocks its first turn until the test releases it, then
+    /// answers every turn with a streamed line.
+    struct ScriptedProvider {
+        requests: Mutex<Vec<ProviderRequest>>,
+        release: Notify,
+    }
+
+    impl ScriptedProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+                release: Notify::new(),
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len()
+        }
+
+        fn user_messages(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .map(|request| {
+                    request
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == crate::provider::Role::User)
+                        .map(|message| message.content.clone())
+                        .unwrap_or_default()
+                })
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ScriptedProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            let turn = {
+                let mut requests = self
+                    .requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                requests.push(request);
+                requests.len()
+            };
+            if turn == 1 {
+                let _ = tx
+                    .send(Ok(StreamEvent::TextDelta("first answer".to_string())))
+                    .await;
+                self.release.notified().await;
+            } else {
+                let _ = tx
+                    .send(Ok(StreamEvent::TextDelta(format!("answer {turn}"))))
+                    .await;
+            }
+            let _ = tx.send(Ok(StreamEvent::Done)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_message_runs_after_done_with_a_scripted_provider() {
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+
+        app.start_turn_in(0, "first".to_string(), &tx).unwrap();
+        for _ in 0..100 {
+            if provider.count() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(provider.count(), 1);
+        assert!(app.tabs[0].is_busy());
+
+        type_text(&mut app, "second");
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::None);
+        assert_eq!(app.tabs[0].queue.len(), 1);
+        assert_eq!(provider.count(), 1, "no second concurrent turn");
+        assert!(app.composer.is_empty());
+
+        provider.release.notify_one();
+        let mut done = false;
+        while !done {
+            let (index, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("first turn timed out")
+                .expect("ui channel closed");
+            done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+        }
+        assert!(app.tabs[0].queue.is_empty());
+
+        let dispatches = app.drain_pending_dispatches();
+        assert_eq!(dispatches, vec![(0, "second".to_string())]);
+        for (index, prompt) in dispatches {
+            app.start_turn_in(index, prompt, &tx).unwrap();
+        }
+        let mut done = false;
+        while !done {
+            let (index, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("queued turn timed out")
+                .expect("ui channel closed");
+            done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+        }
+
+        assert_eq!(provider.count(), 2);
+        assert_eq!(
+            provider.user_messages(),
+            vec!["first".to_string(), "second".to_string()]
+        );
+        assert!(app.drain_pending_dispatches().is_empty());
     }
 }

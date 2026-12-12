@@ -1,0 +1,34 @@
+---
+source: src/tui/mod.rs
+expression: text
+---
+  ▸ main  (main orchestrator)                                          gpt-5  ·  kitty-gfx: active  
+─ /tmp/brokk-tui-tests/workspace   ───────────────────────────────────────────────────● LIVE 250ms ─
+╭ main (main orchestrator) ─────────────────────────────────────╮  ╭ ⌐ TRUST & TELEMETRY ──────────╮
+│✦ brokk                                                        │  │╭ FACE ───────────────────────╮│
+│Brokk is ready.                                                │  ││                             ││
+│                                                               │  ││       ◈  B R O K K  ◈       ││
+│Type a message and press Enter to start a turn. Brokk streams  │  ││    graphics unavailable     ││
+│the answer,                                                    │  ││                             ││
+│runs bash calls in the workspace, and keeps going until it has │  ││                             ││
+│a final answer.                                                │  │╰─────────────────────────────╯│
+│Esc interrupts a running turn; Ctrl+C quits.                   │  │                               │
+│                                                               │  │╭ SANDBOX POSTURE ────────────╮│
+│workspace   /tmp/brokk-tui-tests/workspace                     │  ││🛡 BUBBLEWRAP (isolated)      ││
+│posture     bubblewrap                                         │  ││                             ││
+│                                                               │  ││Filesystem: workspace +      ││
+│Shift+Enter adds a newline. Drag across these rows to copy them│  ││session temp writable.       ││
+│with OSC 52.                                                   │  ││Network: shared / unfiltered.││
+│                                                               │  │╰─────────────────────────────╯│
+│                                                               │  │                               │
+│                                                               │  │╭ TELEMETRY ──────────────────╮│
+│                                                               │  ││Prompt Cache Hit   —         ││
+│                                                               │  ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱  ││
+│                                                               │  │╰─────────────────────────────╯│
+╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────╯  ╰───────────────────────────────╯
+ ⏳  2 queued · run the tests                                                                        
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter for newline, Enter t│
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter send   ⇧Enter newline   @ files   busy → queued    Esc interrupt · Ctrl+C quit · F2 settings
