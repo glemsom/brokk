@@ -65,6 +65,8 @@ pub enum Target {
     Motion,
     /// Desktop notifications toggle.
     Notifications,
+    /// Vision/image-attachment toggle.
+    Vision,
     /// Save and apply.
     Save,
     /// Close without saving.
@@ -161,6 +163,7 @@ impl SettingsPane {
             Target::Graphics,
             Target::Motion,
             Target::Notifications,
+            Target::Vision,
             Target::Save,
             Target::Cancel,
         ]);
@@ -275,6 +278,10 @@ impl SettingsPane {
                 self.config.terminal.notifications = !self.config.terminal.notifications;
                 self.error = None;
             }
+            Target::Vision => {
+                self.config.provider.vision = !self.config.provider.vision;
+                self.error = None;
+            }
             _ => {}
         }
     }
@@ -292,7 +299,8 @@ impl SettingsPane {
             | Target::ManageColors
             | Target::Graphics
             | Target::Motion
-            | Target::Notifications => {
+            | Target::Notifications
+            | Target::Vision => {
                 self.toggle_if_toggle();
             }
             Target::Save => return self.save(),
@@ -844,6 +852,16 @@ impl SettingsPane {
             },
             false,
         ));
+        rows.push(field(
+            Target::Vision,
+            "vision",
+            if self.config.provider.vision {
+                "images enabled · paste attaches a thumbnail chip".to_string()
+            } else {
+                "disabled · image attachments are rejected before a turn".to_string()
+            },
+            false,
+        ));
         rows.push(header("Actions"));
         rows.push(field(
             Target::Save,
@@ -1028,6 +1046,10 @@ mod tests {
         navigate_to(&mut pane, Target::Notifications);
         pane.handle_key(plain(KeyCode::Enter));
         assert!(!pane.config().terminal.notifications);
+
+        navigate_to(&mut pane, Target::Vision);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.config().provider.vision);
     }
 
     #[test]

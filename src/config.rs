@@ -46,6 +46,8 @@ pub struct ProviderConfig {
     pub context_window: usize,
     /// Name of the environment variable holding the API key.
     pub api_key_env: String,
+    /// Whether image attachments may be sent to this provider.
+    pub vision: bool,
 }
 
 /// Supported provider wire formats.
@@ -134,6 +136,7 @@ impl Default for ProviderConfig {
             wire_format: WireFormat::default(),
             context_window: 200_000,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            vision: true,
         }
     }
 }
@@ -228,6 +231,7 @@ mod tests {
         assert_eq!(config.terminal.motion, MotionMode::Full);
         assert!(config.terminal.notifications);
         assert!(config.skills.enabled);
+        assert!(config.provider.vision);
         assert!(config.sandbox.extra_writable_paths.is_empty());
         assert!(config.sandbox.env_allowlist.is_empty());
         assert!(!config.provider.api_key_env.is_empty());

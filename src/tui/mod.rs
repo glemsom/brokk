@@ -31,7 +31,7 @@ pub mod theme;
 pub mod transcript;
 pub mod trust_panel;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -52,20 +52,24 @@ use tokio_util::sync::CancellationToken;
 use unicode_width::UnicodeWidthStr;
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
+use crate::attachment::{
+    self, Attachment, AttachmentOrigin, ClipboardPush, KittyClipboardAssembler,
+};
 use crate::config::Config;
 use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
+use crate::tui::effects::{ChromeSnapshot, ChromeState, TerminalChrome};
 use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
-    Hitbox, HitboxAction, InteractionRegistry, TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL,
-    PRIORITY_TRANSCRIPT,
+    build_transcript_rows_at, Hitbox, HitboxAction, InteractionRegistry, ToolCard,
+    TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL, PRIORITY_TRANSCRIPT,
 };
 use crate::tui::trust_panel::{Face, TrustInfo};
 
@@ -167,6 +171,30 @@ impl TabStatus {
     }
 }
 
+/// One user message waiting for a busy tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedMessage {
+    /// The typed text (may be empty for an image-only message).
+    pub text: String,
+    /// Images attached when the message was queued.
+    pub attachments: Vec<Attachment>,
+}
+
+impl QueuedMessage {
+    /// Constructs a text-only queued message.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// First line of the message, for the pending chip.
+    pub fn preview(&self) -> &str {
+        self.text.lines().next().unwrap_or_default()
+    }
+}
+
 /// One agent tab in the top rail.
 #[derive(Clone)]
 pub struct AgentTab {
@@ -186,11 +214,15 @@ pub struct AgentTab {
     pub cancel: Option<CancellationToken>,
     /// Tool call id -> block index, so a finish can update its start block.
     pub tool_blocks: HashMap<String, usize>,
+    /// Tool block index -> structured status-card state (command, timer, outcome).
+    pub tool_cards: HashMap<usize, ToolCard>,
+    /// Tool-card expansion keys expanded in this tab, keyed by stable call id.
+    pub expanded_calls: HashSet<String>,
     /// Messages submitted while this tab's agent was busy, oldest first.
     ///
     /// Queues are per tab: switching tabs switches which chip is visible, and
     /// each turn completion drains only its own tab's queue.
-    pub queue: VecDeque<String>,
+    pub queue: VecDeque<QueuedMessage>,
     /// Monotonic revision bumped on every transcript/stream mutation. The
     /// render cache uses it to detect real changes instead of re-parsing the
     /// transcript on every frame.
@@ -221,6 +253,8 @@ impl AgentTab {
             runtime: None,
             cancel: None,
             tool_blocks: HashMap::new(),
+            tool_cards: HashMap::new(),
+            expanded_calls: HashSet::new(),
             queue: VecDeque::new(),
             revision: 0,
         }
@@ -269,6 +303,8 @@ struct TranscriptCacheKey {
     revision: u64,
     blocks: usize,
     streaming: usize,
+    /// Whole elapsed seconds for running tool cards, so timers update in place.
+    elapsed_secs: u64,
 }
 
 /// Cached rendered transcript artifact, invalidated by tab/width/revision and
@@ -377,6 +413,10 @@ pub struct App {
     pub active_tab: usize,
     /// Multiline composer.
     pub composer: Composer,
+    /// Images attached to the next (not yet sent) composer message.
+    pub attachments: Vec<Attachment>,
+    /// Reassembles Kitty clipboard chunks across paste events.
+    clipboard: KittyClipboardAssembler,
     /// `/` skill picker.
     pub picker: SkillPicker,
     /// `Ctrl+K` command palette.
@@ -386,7 +426,7 @@ pub struct App {
     /// Queued messages that became due when their tab's turn ended; the event
     /// loop drains these and calls [`App::start_turn_in`]. Subagent tabs use the
     /// same seam.
-    pending_dispatches: Vec<(usize, String)>,
+    pending_dispatches: Vec<(usize, QueuedMessage)>,
     /// Values shown in the trust rail.
     pub trust: TrustInfo,
     /// Copy affordances placed by the trust rail on the last frame.
@@ -440,6 +480,10 @@ pub struct App {
     chrome: graphics::ChromeController,
     /// First reported usage instant, for the measured tok/s window.
     usage_started: Option<Instant>,
+    /// Terminal chrome state machine (title, progress, notifications).
+    pub terminal_chrome: TerminalChrome,
+    /// Set when Esc interrupted the active turn; cleared by the next turn.
+    chrome_interrupted: bool,
     /// Set by Ctrl+C.
     pub quit: bool,
 }
@@ -447,7 +491,7 @@ pub struct App {
 impl App {
     /// Builds the shell from [`TuiDeps`].
     pub fn new(deps: TuiDeps, face: Option<Face>) -> Self {
-        let (model, context_window, turn_cap) = {
+        let (model, context_window, turn_cap, notifications) = {
             let config = deps
                 .config
                 .read()
@@ -456,6 +500,7 @@ impl App {
                 config.provider.model.clone(),
                 config.provider.context_window,
                 config.session_turn_cap,
+                config.terminal.notifications,
             )
         };
         let mut trust = TrustInfo {
@@ -491,6 +536,8 @@ impl App {
             tabs: vec![tab],
             active_tab: 0,
             composer: Composer::new(),
+            attachments: Vec::new(),
+            clipboard: KittyClipboardAssembler::new(),
             picker: SkillPicker::new(),
             palette: CommandPalette::new(),
             autocomplete,
@@ -519,6 +566,8 @@ impl App {
             capabilities: effects::Capabilities::text_only(),
             chrome: graphics::ChromeController::default(),
             usage_started: None,
+            terminal_chrome: TerminalChrome::new(notifications),
+            chrome_interrupted: false,
             quit: false,
         }
     }
@@ -640,6 +689,74 @@ impl App {
                 self.status = None;
             }
         }
+    }
+
+    /// Derives the terminal chrome state from the active tab.
+    ///
+    /// Busy wins over the tab's sticky done/failed marker so a new turn always
+    /// shows progress; an interrupt flag wins over busy so Esc clears progress
+    /// immediately while the runtime winds down.
+    pub fn chrome_state(&self) -> ChromeState {
+        if self.chrome_interrupted {
+            return ChromeState::Interrupted;
+        }
+        let tab = self.active();
+        if tab.is_busy() {
+            if tab.tool_blocks.is_empty() {
+                ChromeState::Thinking
+            } else {
+                ChromeState::BashRunning
+            }
+        } else if tab.status == TabStatus::Failed {
+            ChromeState::Error
+        } else if tab.status == TabStatus::Done {
+            ChromeState::Done
+        } else {
+            ChromeState::Idle
+        }
+    }
+
+    /// Snapshots the inputs the chrome state machine needs.
+    pub fn chrome_snapshot(&self) -> ChromeSnapshot {
+        let notifications_enabled = self
+            .deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminal
+            .notifications;
+        ChromeSnapshot {
+            tab: self.active().name.clone(),
+            state: self.chrome_state(),
+            notifications_enabled,
+        }
+    }
+
+    /// Applies derived chrome state, emitting only changed effects.
+    pub fn sync_chrome(&mut self, effects: &mut effects::Effects, now: Instant) {
+        let snapshot = self.chrome_snapshot();
+        self.terminal_chrome.apply(&snapshot, effects, now);
+    }
+
+    /// Flushes rate-limited chrome updates (called from the event-loop tick).
+    pub fn tick_chrome(&mut self, effects: &mut effects::Effects, now: Instant) {
+        self.terminal_chrome.tick(effects, now);
+    }
+
+    /// Enables focus reporting and publishes the initial title/progress.
+    pub fn start_chrome(&mut self, effects: &mut effects::Effects, now: Instant) {
+        self.terminal_chrome.enable_focus_reporting(effects);
+        self.sync_chrome(effects, now);
+    }
+
+    /// Records a terminal focus gained/lost event.
+    pub fn note_focus(&mut self, focused: bool) {
+        self.terminal_chrome.note_focus(focused);
+    }
+
+    /// Whether the terminal has explicitly reported focus.
+    pub fn chrome_focus(&self) -> Option<bool> {
+        self.terminal_chrome.focus()
     }
 
     fn set_status(&mut self, text: impl Into<String>, duration: Duration) {
@@ -851,6 +968,13 @@ impl App {
             return AppAction::None;
         }
 
+        // Ctrl+X removes the most recently attached image. It is always
+        // consumed so the control key never leaks into the textarea.
+        if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.remove_last_attachment();
+            return AppAction::None;
+        }
+
         // The `@` popup owns navigation/acceptance keys while it is open.
         if self.autocomplete.is_open() {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -953,6 +1077,7 @@ impl App {
             KeyCode::Esc => {
                 if let Some(cancel) = self.tabs[self.active_tab].cancel.clone() {
                     cancel.cancel();
+                    self.chrome_interrupted = true;
                     self.set_status("interrupting…", Duration::from_secs(2));
                 }
                 return AppAction::None;
@@ -978,9 +1103,10 @@ impl App {
             && self.active().is_busy()
         {
             let text = self.composer.take_text();
+            let attachments = std::mem::take(&mut self.attachments);
             self.autocomplete.close();
-            if !text.trim().is_empty() {
-                self.enqueue_message(text);
+            if !text.trim().is_empty() || !attachments.is_empty() {
+                self.enqueue_message(text, attachments);
             }
             return AppAction::None;
         }
@@ -994,7 +1120,7 @@ impl App {
                 self.autocomplete.close();
                 // Slash commands are a main-tab affordance. A subagent tab sends
                 // `/...` literally as follow-up text.
-                if self.active_tab == 0 {
+                if self.active_tab == 0 && self.attachments.is_empty() {
                     if let Some((name, args)) = parse_skill_command(&text) {
                         return match self.resolve_skill(name) {
                             Some(skill) => AppAction::InvokeSkill {
@@ -1012,7 +1138,8 @@ impl App {
                         };
                     }
                 }
-                if !text.trim().is_empty() {
+                if !text.trim().is_empty() || !self.attachments.is_empty() {
+                    let body = user_block_body(&text, &self.attachments);
                     let tab = &mut self.tabs[self.active_tab];
                     if tab
                         .blocks
@@ -1023,7 +1150,7 @@ impl App {
                     }
                     tab.blocks.push(TranscriptBlock {
                         kind: BlockKind::User,
-                        body: text.clone(),
+                        body,
                     });
                     tab.revision = tab.revision.wrapping_add(1);
                     self.scroll_to_end();
@@ -1139,17 +1266,30 @@ impl App {
         self.start_turn(prompt, ui_tx)
     }
 
-    /// Queues `text` on the active tab without starting a turn.
-    fn enqueue_message(&mut self, text: String) {
+    /// Queues `message` on the active tab without starting a turn.
+    fn enqueue_message(&mut self, text: String, attachments: Vec<Attachment>) {
         let index = self.active_tab;
         let pending = {
             let tab = &mut self.tabs[index];
-            tab.queue.push_back(text);
+            tab.queue.push_back(QueuedMessage {
+                text: text.clone(),
+                attachments,
+            });
             tab.queue.len()
         };
         self.scroll_to_end();
+        let images = self.tabs[index]
+            .queue
+            .back()
+            .map(|message| message.attachments.len())
+            .unwrap_or(0);
+        let suffix = if images > 0 {
+            format!(" · {images} image(s)")
+        } else {
+            String::new()
+        };
         self.set_status(
-            format!("queued · {pending} pending"),
+            format!("queued · {pending} pending{suffix}"),
             Duration::from_secs(2),
         );
     }
@@ -1171,13 +1311,99 @@ impl App {
         }
     }
 
+    /// Validates and stores `bytes`, then adds them to the pending composer
+    /// attachments.
+    ///
+    /// Tests and the clipboard path both use this seam, so image handling is
+    /// exercised without a real terminal clipboard.
+    pub fn attach_image_bytes(
+        &mut self,
+        bytes: &[u8],
+        mime: Option<&str>,
+    ) -> Result<Attachment, String> {
+        if self.attachments.len() >= attachment::MAX_ATTACHMENTS {
+            let message = format!(
+                "attachment limit reached ({} images) — remove one before adding another",
+                attachment::MAX_ATTACHMENTS
+            );
+            self.set_status(message.clone(), Duration::from_secs(5));
+            return Err(message);
+        }
+        match attachment::store(&self.deps.session, bytes, mime, AttachmentOrigin::Paste) {
+            Ok(attachment) => {
+                self.attachments.push(attachment.clone());
+                self.set_status(
+                    format!(
+                        "attached {} ({}/{}) · Ctrl+X removes the last image",
+                        attachment.chip_label(),
+                        self.attachments.len(),
+                        attachment::MAX_ATTACHMENTS
+                    ),
+                    Duration::from_secs(4),
+                );
+                Ok(attachment)
+            }
+            Err(error) => {
+                let message = format!("attachment failed: {error}");
+                self.set_status(message.clone(), Duration::from_secs(6));
+                Err(message)
+            }
+        }
+    }
+
+    /// Removes the attachment at `index`, if present.
+    pub fn remove_attachment(&mut self, index: usize) -> Option<Attachment> {
+        if index >= self.attachments.len() {
+            return None;
+        }
+        let removed = self.attachments.remove(index);
+        self.set_status(
+            format!("removed attachment {}", removed.chip_label()),
+            Duration::from_secs(3),
+        );
+        Some(removed)
+    }
+
+    /// Removes the most recently attached image (Ctrl+X).
+    pub fn remove_last_attachment(&mut self) -> Option<Attachment> {
+        self.attachments.pop().inspect(|removed| {
+            self.set_status(
+                format!("removed attachment {}", removed.chip_label()),
+                Duration::from_secs(3),
+            );
+        })
+    }
+
     /// Handles a bracketed paste.
+    ///
+    /// Kitty clipboard replies are chunked `OSC 5522` packets; image chunks are
+    /// stored as attachments, and anything else remains ordinary text paste.
     pub fn handle_paste(&mut self, text: &str) {
         // The palette is modal: pasted text must not land in the composer.
         if self.palette.open {
             return;
         }
         self.focus = graphics::Focus::Composer;
+        match self.clipboard.push(text) {
+            ClipboardPush::Ignored => {}
+            ClipboardPush::Pending => return,
+            ClipboardPush::Complete(clipboard) => {
+                let mime = clipboard.mime.as_deref();
+                if mime.is_some_and(|mime| mime.starts_with("image/")) {
+                    let _ = self.attach_image_bytes(&clipboard.data, mime);
+                } else {
+                    // A text/plain clipboard reply is still a normal paste.
+                    self.composer
+                        .insert_text(&String::from_utf8_lossy(&clipboard.data));
+                    self.sync_autocomplete();
+                }
+                return;
+            }
+            ClipboardPush::Error(error) => {
+                self.set_status(format!("clipboard: {error}"), Duration::from_secs(5));
+                return;
+            }
+        }
         self.composer.insert_text(text);
         self.sync_autocomplete();
     }
@@ -1298,6 +1524,26 @@ impl App {
                 self.activate_tab(*index);
                 AppAction::None
             }
+            HitboxAction::Expand { key } => {
+                let tab = &mut self.tabs[self.active_tab];
+                if tab.expanded_calls.insert(key.clone()) {
+                    tab.revision = tab.revision.wrapping_add(1);
+                }
+                if self.follow_tail {
+                    self.scroll_to_end();
+                }
+                AppAction::None
+            }
+            HitboxAction::Collapse { key } => {
+                let tab = &mut self.tabs[self.active_tab];
+                if tab.expanded_calls.remove(key) {
+                    tab.revision = tab.revision.wrapping_add(1);
+                }
+                if self.follow_tail {
+                    self.scroll_to_end();
+                }
+                AppAction::None
+            }
             _ => AppAction::None,
         }
     }
@@ -1372,8 +1618,9 @@ impl App {
 
     /// Starts a turn in the active tab and forwards its events into `ui_tx`.
     ///
-    /// The caller has already appended the user block. On failure the composer
-    /// text is restored (see [`restore_after_failed_submit`](Self::restore_after_failed_submit)).
+    /// The caller has already appended the user block. Pending composer
+    /// attachments are consumed; if the turn cannot start they are restored so
+    /// nothing is silently dropped.
     pub fn start_turn(
         &mut self,
         prompt: String,
@@ -1390,7 +1637,12 @@ impl App {
         self.refresh_system_prompt(&catalog);
 
         let index = self.active_tab;
-        self.start_turn_in(index, prompt, ui_tx)
+        let attachments = std::mem::take(&mut self.attachments);
+        let result = self.start_turn_in_with_attachments(index, prompt, attachments.clone(), ui_tx);
+        if result.is_err() {
+            self.attachments = attachments;
+        }
+        result
     }
 
     /// Starts a turn in a specific tab (queued dispatches, subagent tabs).
@@ -1400,9 +1652,46 @@ impl App {
         prompt: String,
         ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
     ) -> anyhow::Result<()> {
+        self.start_turn_in_with_attachments(index, prompt, Vec::new(), ui_tx)
+    }
+
+    /// Starts a turn with image attachments in a specific tab.
+    ///
+    /// This is the single gate that rejects attachments when vision is
+    /// disabled; no turn starts and no image is dropped.
+    pub fn start_turn_in_with_attachments(
+        &mut self,
+        index: usize,
+        prompt: String,
+        attachments: Vec<Attachment>,
+        ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+    ) -> anyhow::Result<()> {
         if index >= self.tabs.len() {
             anyhow::bail!("unknown tab {index}");
         }
+
+        if !attachments.is_empty() {
+            let vision = self
+                .deps
+                .config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .provider
+                .vision;
+            if !vision {
+                let message =
+                    "vision is disabled in settings — enable it or remove the attached image(s)"
+                        .to_string();
+                self.set_status(message.clone(), Duration::from_secs(6));
+                anyhow::bail!(message);
+            }
+        }
+
+        let mut parts = Vec::with_capacity(attachments.len());
+        for attachment in &attachments {
+            parts.push(attachment.image_part().map_err(anyhow::Error::msg)?);
+        }
+
         {
             let tab = &mut self.tabs[index];
             if tab
@@ -1420,9 +1709,30 @@ impl App {
             .as_ref()
             .expect("runtime was just ensured")
             .clone();
-        let handle = runtime.spawn_turn(prompt)?;
+        let handle = if parts.is_empty() {
+            runtime.spawn_turn(prompt)?
+        } else {
+            runtime.spawn_turn_with_attachments(prompt, parts)?
+        };
+
+        for attachment in &attachments {
+            let _ = self
+                .deps
+                .session
+                .record(&crate::session::TranscriptEvent::attachment(
+                    &attachment.id,
+                    &attachment.mime,
+                    attachment.bytes as u64,
+                    attachment.width,
+                    attachment.height,
+                    attachment.path.display().to_string(),
+                    attachment.origin.as_str(),
+                ));
+        }
+
         self.tabs[index].cancel = Some(handle.cancel.clone());
         self.tabs[index].status = TabStatus::Running;
+        self.chrome_interrupted = false;
         self.trust.turns_used = runtime.turns_used();
         if index == self.active_tab {
             self.set_status("thinking…", Duration::from_secs(2));
@@ -1499,20 +1809,23 @@ impl App {
                     kind: BlockKind::Tool,
                     body: format!("$ {command}\n  running · timeout {timeout_secs}s"),
                 });
-                tab.tool_blocks.insert(call_id, block_index);
+                tab.tool_blocks.insert(call_id.clone(), block_index);
+                tab.tool_cards
+                    .insert(block_index, ToolCard::new(call_id, command, timeout_secs));
                 scroll = true;
             }
             AgentEvent::ToolCallFinished { call_id, outcome } => {
                 let tab = &mut self.tabs[index];
                 if let Some(block_index) = tab.tool_blocks.remove(&call_id) {
+                    let command = tab
+                        .tool_cards
+                        .get_mut(&block_index)
+                        .map(|card| {
+                            card.finish(outcome.clone());
+                            card.command.clone()
+                        })
+                        .unwrap_or_default();
                     if let Some(block) = tab.blocks.get_mut(block_index) {
-                        let command = block
-                            .body
-                            .lines()
-                            .next()
-                            .unwrap_or_default()
-                            .trim_start_matches("$ ")
-                            .to_string();
                         block.body = tool_block_body(&command, &outcome);
                     }
                 }
@@ -1547,6 +1860,9 @@ impl App {
                 scroll = is_active;
             }
             AgentEvent::Notice(message) => {
+                if message == "interrupted" {
+                    self.chrome_interrupted = true;
+                }
                 self.tabs[index].blocks.push(TranscriptBlock {
                     kind: BlockKind::Notice,
                     body: message.clone(),
@@ -1572,10 +1888,10 @@ impl App {
                         }
                     }
                     let queued = tab.queue.pop_front();
-                    if let Some(prompt) = &queued {
+                    if let Some(message) = &queued {
                         tab.blocks.push(TranscriptBlock {
                             kind: BlockKind::User,
-                            body: prompt.clone(),
+                            body: user_block_body(&message.text, &message.attachments),
                         });
                     }
                     (tab.runtime.as_ref().map(AgentRuntime::turns_used), queued)
@@ -1586,8 +1902,8 @@ impl App {
                 if let Some(started) = self.usage_started {
                     self.trust.elapsed = Some(started.elapsed());
                 }
-                if let Some(prompt) = queued {
-                    self.pending_dispatches.push((index, prompt));
+                if let Some(message) = queued {
+                    self.pending_dispatches.push((index, message));
                 }
                 scroll = is_active;
             }
@@ -1679,6 +1995,8 @@ async fn event_loop(
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    app.start_chrome(effects, Instant::now());
+
     loop {
         // Wrap every draw in synchronized output when the terminal supports
         // it, so streaming updates never tear.
@@ -1725,7 +2043,8 @@ async fn event_loop(
                     }
                     Some(Ok(Event::Paste(text))) => app.handle_paste(&text),
                     Some(Ok(Event::Resize(_, _))) => {}
-                    Some(Ok(_)) => {}
+                    Some(Ok(Event::FocusGained)) => app.note_focus(true),
+                    Some(Ok(Event::FocusLost)) => app.note_focus(false),
                     Some(Err(error)) => return Err(error.into()),
                     None => break,
                 }
@@ -1751,6 +2070,9 @@ async fn event_loop(
             _ = tick.tick() => {}
         }
         app.tick();
+        let now = Instant::now();
+        app.sync_chrome(effects, now);
+        app.tick_chrome(effects, now);
     }
     Ok(())
 }
@@ -1846,7 +2168,9 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.viewport = frame.area();
     let rows_wanted = app.composer.rows();
-    let chip_rows = if app.active().queue.is_empty() { 0 } else { 1 };
+    let attachment_rows = u16::from(!app.attachments.is_empty());
+    let queue_rows = u16::from(!app.active().queue.is_empty());
+    let chip_rows = attachment_rows + queue_rows;
     let mut areas = layout_with_chip(frame.area(), rows_wanted, chip_rows);
     frame.render_widget(
         Block::default().style(Style::default().bg(theme::BG)),
@@ -1976,6 +2300,13 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     let width = inner.width as usize;
     let now = Instant::now();
     let tab_index = app.active_tab.min(app.tabs.len() - 1);
+    let elapsed_secs = app.tabs[tab_index]
+        .tool_cards
+        .values()
+        .filter(|card| card.is_running() && card.fixed_elapsed.is_none())
+        .map(|card| now.saturating_duration_since(card.started).as_secs())
+        .max()
+        .unwrap_or(0);
     let key = TranscriptCacheKey {
         tab: tab_index,
         width,
@@ -1985,6 +2316,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
             .streaming
             .as_ref()
             .map_or(0, String::len),
+        elapsed_secs,
     };
     let welcome = {
         let tab = &app.tabs[tab_index];
@@ -2000,7 +2332,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     } else {
         let tab = &app.tabs[tab_index];
         app.transcript_cache
-            .artifact(key, now, || build_transcript_rows(tab, width))
+            .artifact(key, now, || build_transcript_rows_at(tab, width, now))
     };
     let rows: &[TranscriptRow] = &artifact.rows;
 
@@ -2048,12 +2380,55 @@ fn status_style(text: &str) -> Style {
     }
 }
 
+/// The user-visible body for a text message plus attachment chips.
+///
+/// The transcript never embeds image bytes; the visible block names each
+/// attachment and its stored origin.
+fn user_block_body(text: &str, attachments: &[Attachment]) -> String {
+    let mut body = text.to_string();
+    for attachment in attachments {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&format!(
+            "[attachment: {} · {} · {}x{}]",
+            attachment.mime,
+            attachment::human_bytes(attachment.bytes as u64),
+            attachment.width,
+            attachment.height
+        ));
+    }
+    body
+}
+
 fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     let area = areas.composer_input;
     if area.width < 8 || area.height < 2 {
         return;
     }
-    render_queue_chip(frame, areas.queue_chip, app);
+    let attachment_rows = if app.attachments.is_empty() { 0 } else { 1 };
+    if attachment_rows > 0 {
+        render_attachment_chip(
+            frame,
+            Rect::new(
+                areas.queue_chip.x,
+                areas.queue_chip.y,
+                areas.queue_chip.width,
+                attachment_rows,
+            ),
+            app,
+        );
+    }
+    render_queue_chip(
+        frame,
+        Rect::new(
+            areas.queue_chip.x,
+            areas.queue_chip.y.saturating_add(attachment_rows),
+            areas.queue_chip.width,
+            areas.queue_chip.height.saturating_sub(attachment_rows),
+        ),
+        app,
+    );
 
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -2255,6 +2630,32 @@ fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// Draws one chip per attached image above the composer.
+fn render_attachment_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    if area.width == 0 || area.height == 0 || app.attachments.is_empty() {
+        return;
+    }
+    let mut spans = vec![Span::styled("  📎 ", theme::accent_bold())];
+    for (index, attachment) in app.attachments.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled("  ", theme::muted()));
+        }
+        spans.push(Span::styled(
+            format!(" {} × ", attachment.chip_label()),
+            theme::accent(),
+        ));
+    }
+    spans.push(Span::styled(
+        format!(
+            "  ({}/{}) · Ctrl+X remove",
+            app.attachments.len(),
+            attachment::MAX_ATTACHMENTS
+        ),
+        theme::muted(),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 /// Draws the per-tab pending-message chip on the row above the composer.
 fn render_queue_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
@@ -2265,8 +2666,13 @@ fn render_queue_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     };
     let count = tab.queue.len();
-    let preview = preview.lines().next().unwrap_or_default();
-    let text = format!("  ⏳ {count} queued  ·  {preview} ");
+    let images = preview.attachments.len();
+    let suffix = if images > 0 {
+        format!("  ·  {images} image(s)")
+    } else {
+        String::new()
+    };
+    let text = format!("  ⏳ {count} queued  ·  {}{suffix} ", preview.preview());
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("▌", theme::accent()),
@@ -2500,6 +2906,116 @@ mod tests {
             })
             .unwrap();
         buffer_text(terminal.backend().buffer())
+    }
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        use image::{ImageFormat, Rgba, RgbaImage};
+        let image = RgbaImage::from_pixel(width, height, Rgba([1, 2, 3, 255]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn attaching_an_image_adds_a_chip_and_ctrl_x_removes_it() {
+        let mut app = sample_app();
+        assert!(app.attachments.is_empty());
+
+        app.attach_image_bytes(&png_bytes(10, 8), Some("image/png"))
+            .unwrap();
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(app.attachments[0].mime, "image/png");
+        assert!(app.status.as_ref().unwrap().text.contains("attached"));
+
+        let text = draw(&mut app, 120, 30);
+        assert!(text.contains("PNG"), "{text}");
+        assert!(text.contains("Ctrl+X"), "{text}");
+
+        app.handle_key(key(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.attachments.is_empty());
+    }
+
+    #[test]
+    fn attachment_limit_is_enforced_with_a_clear_status() {
+        let mut app = sample_app();
+        for _ in 0..attachment::MAX_ATTACHMENTS {
+            app.attach_image_bytes(&png_bytes(2, 2), Some("image/png"))
+                .unwrap();
+        }
+
+        let error = app
+            .attach_image_bytes(&png_bytes(2, 2), Some("image/png"))
+            .unwrap_err();
+
+        assert!(error.contains("limit reached"), "{error}");
+        assert_eq!(app.attachments.len(), attachment::MAX_ATTACHMENTS);
+    }
+
+    #[test]
+    fn unsupported_and_oversized_attachments_never_reach_the_composer() {
+        let mut app = sample_app();
+
+        let error = app
+            .attach_image_bytes(b"not an image", Some("image/png"))
+            .unwrap_err();
+        assert!(error.contains("attachment failed"), "{error}");
+        assert!(app.attachments.is_empty());
+
+        let error = app
+            .attach_image_bytes(b"plain text", Some("text/plain"))
+            .unwrap_err();
+        assert!(error.contains("unsupported"), "{error}");
+        assert!(app.attachments.is_empty());
+    }
+
+    #[test]
+    fn kitty_clipboard_paste_attaches_and_text_paste_still_works() {
+        use base64::Engine as _;
+        let mut app = sample_app();
+        let data = png_bytes(5, 5);
+        let encoded_mime = base64::engine::general_purpose::STANDARD.encode("image/png");
+        let encoded_data = base64::engine::general_purpose::STANDARD.encode(&data);
+        let chunk = format!("5522;type=read:status=DATA:mime={encoded_mime};{encoded_data}");
+
+        app.handle_paste(&chunk);
+        assert!(app.attachments.is_empty(), "waiting for DONE");
+        app.handle_paste("5522;type=read:status=DONE");
+        assert_eq!(app.attachments.len(), 1);
+        assert!(app.composer.is_empty());
+
+        app.handle_paste("hello from the clipboard");
+        assert_eq!(app.composer.text(), "hello from the clipboard");
+    }
+
+    #[test]
+    fn vision_disabled_rejects_a_turn_without_dropping_attachments() {
+        let mut app = sample_app();
+        app.deps.config.write().unwrap().provider.vision = false;
+        app.attach_image_bytes(&png_bytes(4, 4), Some("image/png"))
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let error = app
+            .start_turn("what is this?".to_string(), &tx)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("vision is disabled"), "{error}");
+        assert_eq!(app.attachments.len(), 1, "the image is not dropped");
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|status| status.text.contains("vision is disabled")));
+        assert_eq!(
+            app.tabs[0]
+                .runtime
+                .as_ref()
+                .map(AgentRuntime::history)
+                .unwrap_or_default()
+                .len(),
+            0
+        );
     }
 
     fn graphical_app() -> App {
@@ -3492,6 +4008,123 @@ mod tests {
         }
     }
 
+    fn tool_outcome_with_lines(count: usize, exit_code: i32) -> crate::bash::BashOutcome {
+        let lines: Vec<String> = (0..count).map(|i| format!("output line {i}")).collect();
+        crate::bash::BashOutcome {
+            exit_code: Some(exit_code),
+            signal: None,
+            output: format!("exit code: {exit_code}\n\n{}\n", lines.join("\n")),
+            inline: true,
+            path: Some(PathBuf::from("/tmp/session/output/0.log")),
+            bytes: lines.join("\n").len() as u64,
+            lines: count as u64,
+            truncated: false,
+            timed_out: false,
+            interrupted: false,
+        }
+    }
+
+    fn tool_card_app(card: ToolCard) -> App {
+        let mut app = sample_app();
+        let tab = &mut app.tabs[0];
+        tab.blocks.clear();
+        let index = tab.blocks.len();
+        tab.blocks.push(TranscriptBlock {
+            kind: BlockKind::Tool,
+            body: String::new(),
+        });
+        tab.tool_cards.insert(index, card);
+        app
+    }
+
+    fn click(app: &mut App, hit: &Hitbox) -> AppAction {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn tool_card_expansion_survives_streaming_tab_switch_and_resize() {
+        let mut card =
+            ToolCard::new("call-1", "seq 30", 120).with_fixed_elapsed(Duration::from_millis(1200));
+        card.finish(tool_outcome_with_lines(30, 0));
+        let mut app = tool_card_app(card);
+        let _ = draw(&mut app, 120, 40);
+
+        let expand = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| matches!(hitbox.action, HitboxAction::Expand { .. }))
+            .cloned()
+            .expect("expand hitbox");
+        assert_eq!(click(&mut app, &expand), AppAction::None);
+        assert!(app.tabs[0].expanded_calls.contains("call-1"));
+
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("output line 15"), "{text}");
+
+        app.apply_agent_event(0, AgentEvent::TextDelta("more text".to_string()));
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("output line 15"), "streaming reset expansion");
+
+        let _ = draw(&mut app, 80, 24);
+        assert!(
+            app.tabs[0].expanded_calls.contains("call-1"),
+            "resize reset expansion"
+        );
+
+        let mut other = AgentTab::new("other", "role");
+        other.blocks.push(TranscriptBlock {
+            kind: BlockKind::Notice,
+            body: "other tab".to_string(),
+        });
+        app.tabs.push(other);
+        app.activate_tab(1);
+        let _ = draw(&mut app, 100, 30);
+        app.activate_tab(0);
+        let text = draw(&mut app, 100, 30);
+        assert!(
+            text.contains("output line 15"),
+            "tab switch reset expansion"
+        );
+    }
+
+    #[test]
+    fn tool_card_command_copy_through_registry_is_exact() {
+        let command = "git status --short";
+        let card =
+            ToolCard::new("call-copy", command, 120).with_fixed_elapsed(Duration::from_millis(500));
+        let mut app = tool_card_app(card);
+        let _ = draw(&mut app, 100, 30);
+
+        let hit = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| hitbox.action == HitboxAction::Copy(command.to_string()))
+            .cloned()
+            .expect("command copy hitbox");
+        assert_eq!(
+            app.interaction
+                .hit(hit.rect.x, hit.rect.y)
+                .map(|hit| &hit.action),
+            Some(&HitboxAction::Copy(command.to_string()))
+        );
+        assert_eq!(click(&mut app, &hit), AppAction::Copy(command.to_string()));
+
+        let rendered = app.rendered_rows.join("\n");
+        assert!(!rendered.contains('\u{1b}'), "escape sequence in rows");
+        assert!(rendered.contains("$ git status --short"), "{rendered}");
+    }
+
     #[test]
     fn agent_events_update_blocks_and_live_trust_metrics() {
         let mut app = sample_app();
@@ -3611,6 +4244,111 @@ mod tests {
     }
 
     #[test]
+    fn chrome_state_derives_from_the_active_tab() {
+        let mut app = sample_app();
+        assert_eq!(app.chrome_state(), ChromeState::Idle);
+
+        app.tabs[0].cancel = Some(CancellationToken::new());
+        assert_eq!(app.chrome_state(), ChromeState::Thinking);
+
+        let block_index = app.tabs[0].blocks.len();
+        app.tabs[0]
+            .tool_blocks
+            .insert("call-1".to_string(), block_index);
+        assert_eq!(app.chrome_state(), ChromeState::BashRunning);
+
+        app.tabs[0].tool_blocks.clear();
+        app.tabs[0].cancel = None;
+        app.tabs[0].status = TabStatus::Failed;
+        assert_eq!(app.chrome_state(), ChromeState::Error);
+
+        // `Done` after a failure keeps the failure state, so a failed turn
+        // cannot look like a successful completion.
+        app.apply_agent_event(0, AgentEvent::Done);
+        assert_eq!(app.chrome_state(), ChromeState::Error);
+
+        app.tabs[0].status = TabStatus::Done;
+        assert_eq!(app.chrome_state(), ChromeState::Done);
+    }
+
+    #[test]
+    fn chrome_state_tracks_interruption_and_reset() {
+        let mut app = sample_app();
+        let cancel = CancellationToken::new();
+        app.tabs[0].cancel = Some(cancel);
+        app.tabs[0].status = TabStatus::Running;
+
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.chrome_state(), ChromeState::Interrupted);
+
+        // The interruption notice and Done keep the interrupted state visible
+        // until the next turn starts.
+        app.tabs[0].cancel = None;
+        app.apply_agent_event(0, AgentEvent::Notice("interrupted".to_string()));
+        app.apply_agent_event(0, AgentEvent::Done);
+        assert_eq!(app.chrome_state(), ChromeState::Interrupted);
+
+        app.chrome_interrupted = false;
+        assert_eq!(app.chrome_state(), ChromeState::Done);
+    }
+
+    #[test]
+    fn chrome_snapshot_uses_the_active_tab_and_config_notifications() {
+        let mut app = sample_app();
+        app.tabs.push(AgentTab::new("deploy", "release agent"));
+        app.active_tab = 1;
+        assert!(app.chrome_snapshot().notifications_enabled);
+
+        {
+            let mut config = app
+                .deps
+                .config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            config.terminal.notifications = false;
+        }
+
+        let snapshot = app.chrome_snapshot();
+        assert_eq!(snapshot.tab, "deploy");
+        assert!(!snapshot.notifications_enabled);
+    }
+
+    #[test]
+    fn chrome_sync_emits_only_on_state_changes_and_respects_focus() {
+        let mut emitter = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            effects::Capabilities {
+                progress_osc: true,
+                focus_reporting: true,
+                ..effects::Capabilities::default()
+            },
+            true,
+        );
+        let mut app = sample_app();
+        let t0 = Instant::now();
+        app.start_chrome(&mut emitter, t0);
+        let after_start = emitter.recording_effects().unwrap().len();
+
+        // Same idle state on a later frame emits nothing.
+        app.sync_chrome(&mut emitter, t0 + Duration::from_secs(1));
+        assert_eq!(emitter.recording_effects().unwrap().len(), after_start);
+
+        // Unfocused completion notifies exactly once.
+        app.note_focus(false);
+        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.sync_chrome(&mut emitter, t0 + Duration::from_secs(2));
+        app.tabs[0].cancel = None;
+        app.tabs[0].status = TabStatus::Done;
+        app.sync_chrome(&mut emitter, t0 + Duration::from_secs(3));
+
+        let events = emitter.recording_effects().unwrap();
+        assert!(events.contains(&effects::Effect::Notify {
+            title: "brokk · main".to_string(),
+            body: "turn complete".to_string(),
+        }));
+    }
+
+    #[test]
     fn submitting_while_busy_queues_and_clears_the_composer() {
         let mut app = sample_app();
         app.tabs[0].cancel = Some(CancellationToken::new());
@@ -3623,7 +4361,7 @@ mod tests {
         assert_eq!(action, AppAction::None);
         assert!(app.composer.is_empty());
         assert_eq!(app.tabs[0].queue.len(), 1);
-        assert_eq!(app.tabs[0].queue.front().unwrap(), "do not lose me");
+        assert_eq!(app.tabs[0].queue.front().unwrap().text, "do not lose me");
         assert!(!app.tabs[0]
             .blocks
             .iter()
@@ -3634,8 +4372,8 @@ mod tests {
     #[test]
     fn done_dispatches_the_next_queued_message_and_clears_the_chip() {
         let mut app = sample_app();
-        app.tabs[0].queue.push_back("second".to_string());
-        app.tabs[0].queue.push_back("third".to_string());
+        app.tabs[0].queue.push_back(QueuedMessage::text("second"));
+        app.tabs[0].queue.push_back(QueuedMessage::text("third"));
         let _ = draw(&mut app, 100, 30);
         let busy_text = draw(&mut app, 100, 30);
         assert!(busy_text.contains("2 queued"), "{busy_text}");
@@ -3643,9 +4381,9 @@ mod tests {
         app.apply_agent_event(0, AgentEvent::Done);
 
         assert_eq!(app.tabs[0].queue.len(), 1);
-        assert_eq!(app.tabs[0].queue.front().unwrap(), "third");
+        assert_eq!(app.tabs[0].queue.front().unwrap().text, "third");
         let dispatches = app.drain_pending_dispatches();
-        assert_eq!(dispatches, vec![(0, "second".to_string())]);
+        assert_eq!(dispatches, vec![(0, QueuedMessage::text("second"))]);
         assert!(app.drain_pending_dispatches().is_empty());
         let user: Vec<&str> = app.tabs[0]
             .blocks
@@ -3678,21 +4416,21 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert_eq!(app.tabs[0].queue.front().unwrap(), "for main");
-        assert_eq!(app.tabs[1].queue.front().unwrap(), "for sub");
+        assert_eq!(app.tabs[0].queue.front().unwrap().text, "for main");
+        assert_eq!(app.tabs[1].queue.front().unwrap().text, "for sub");
 
         app.apply_agent_event(0, AgentEvent::Done);
         assert!(app.tabs[0].queue.is_empty());
         assert_eq!(app.tabs[1].queue.len(), 1);
         assert_eq!(
             app.drain_pending_dispatches(),
-            vec![(0, "for main".to_string())]
+            vec![(0, QueuedMessage::text("for main"))]
         );
 
         app.apply_agent_event(1, AgentEvent::Done);
         assert_eq!(
             app.drain_pending_dispatches(),
-            vec![(1, "for sub".to_string())]
+            vec![(1, QueuedMessage::text("for sub"))]
         );
     }
 
@@ -3818,8 +4556,12 @@ mod tests {
     #[test]
     fn pending_chip_snapshot() {
         let mut app = sample_app();
-        app.tabs[0].queue.push_back("run the tests".to_string());
-        app.tabs[0].queue.push_back("then commit".to_string());
+        app.tabs[0]
+            .queue
+            .push_back(QueuedMessage::text("run the tests"));
+        app.tabs[0]
+            .queue
+            .push_back(QueuedMessage::text("then commit"));
 
         let text = draw(&mut app, 100, 30);
         insta::assert_snapshot!("composer_pending_chip", text);
@@ -3974,6 +4716,42 @@ mod tests {
     }
 
     #[test]
+    fn tool_card_snapshots_cover_running_success_failure_collapsed_and_expanded() {
+        let mut running = tool_card_app(
+            ToolCard::new("call-running", "cargo test --quiet", 120)
+                .with_fixed_elapsed(Duration::from_millis(1200)),
+        );
+        insta::assert_snapshot!("tool_card_running_120x30", draw(&mut running, 120, 30));
+
+        let mut success_card = ToolCard::new("call-success", "rg --files src", 120)
+            .with_fixed_elapsed(Duration::from_millis(400));
+        success_card.finish(tool_outcome_with_lines(3, 0));
+        let mut success = tool_card_app(success_card);
+        insta::assert_snapshot!("tool_card_success_120x30", draw(&mut success, 120, 30));
+
+        let mut failure_card = ToolCard::new("call-failure", "cargo test", 120)
+            .with_fixed_elapsed(Duration::from_millis(2500));
+        failure_card.finish(tool_outcome_with_lines(2, 101));
+        let mut failure = tool_card_app(failure_card);
+        insta::assert_snapshot!("tool_card_failure_120x30", draw(&mut failure, 120, 30));
+
+        let mut collapsed_card = ToolCard::new("call-collapsed", "seq 30", 120)
+            .with_fixed_elapsed(Duration::from_millis(1200));
+        collapsed_card.finish(tool_outcome_with_lines(30, 0));
+        let mut collapsed = tool_card_app(collapsed_card);
+        insta::assert_snapshot!("tool_card_collapsed_120x40", draw(&mut collapsed, 120, 40));
+
+        let mut expanded_card = ToolCard::new("call-expanded", "seq 30", 120)
+            .with_fixed_elapsed(Duration::from_millis(1200));
+        expanded_card.finish(tool_outcome_with_lines(30, 0));
+        let mut expanded = tool_card_app(expanded_card);
+        expanded.tabs[0]
+            .expanded_calls
+            .insert("call-expanded".to_string());
+        insta::assert_snapshot!("tool_card_expanded_120x40", draw(&mut expanded, 120, 40));
+    }
+
+    #[test]
     fn code_card_copy_hitbox_copies_exact_code_through_the_registry() {
         let code = "fn main() {\n    let greeting = \"hello\";\n    println!(\"{greeting}\");\n}";
         let mut app = component_app(&format!("```rust title=src/main.rs\n{code}\n```\n"));
@@ -4098,6 +4876,7 @@ mod tests {
             revision: 1,
             blocks: 1,
             streaming: 4,
+            elapsed_secs: 0,
         };
         let _ = cache.artifact(key, start, || {
             TranscriptArtifact::from_rows(vec![plain_row("a", theme::text())])
@@ -4350,11 +5129,15 @@ mod tests {
         assert_eq!(provider.count(), 1);
         assert!(app.tabs[0].is_busy());
 
+        let attached = app
+            .attach_image_bytes(&png_bytes(6, 4), Some("image/png"))
+            .unwrap();
         type_text(&mut app, "second");
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(action, AppAction::None);
         assert_eq!(app.tabs[0].queue.len(), 1);
+        assert_eq!(app.tabs[0].queue.front().unwrap().attachments.len(), 1);
         assert_eq!(provider.count(), 1, "no second concurrent turn");
         assert!(app.composer.is_empty());
 
@@ -4371,9 +5154,13 @@ mod tests {
         assert!(app.tabs[0].queue.is_empty());
 
         let dispatches = app.drain_pending_dispatches();
-        assert_eq!(dispatches, vec![(0, "second".to_string())]);
-        for (index, prompt) in dispatches {
-            app.start_turn_in(index, prompt, &tx).unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].0, 0);
+        assert_eq!(dispatches[0].1.text, "second");
+        assert_eq!(dispatches[0].1.attachments, vec![attached]);
+        for (index, message) in dispatches {
+            app.start_turn_in_with_attachments(index, message.text, message.attachments, &tx)
+                .unwrap();
         }
         let mut done = false;
         while !done {
@@ -4389,6 +5176,28 @@ mod tests {
         assert_eq!(
             provider.user_messages(),
             vec!["first".to_string(), "second".to_string()]
+        );
+        let requests = provider
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sent = requests[1]
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == crate::provider::Role::User && message.content == "second"
+            })
+            .unwrap();
+        assert_eq!(sent.attachments.len(), 1);
+        assert_eq!(sent.attachments[0].mime, "image/png");
+        let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
+        assert!(
+            transcript.contains("\"type\":\"attachment\""),
+            "{transcript}"
+        );
+        assert!(
+            !transcript.contains(&sent.attachments[0].data_base64),
+            "no image bytes in transcript"
         );
         assert!(app.drain_pending_dispatches().is_empty());
     }
@@ -4497,7 +5306,7 @@ mod tests {
             event: AgentEvent::Done,
         });
         let dispatches = app.drain_pending_dispatches();
-        assert_eq!(dispatches, vec![(1, "follow up".to_string())]);
+        assert_eq!(dispatches, vec![(1, QueuedMessage::text("follow up"))]);
         assert!(app.drain_pending_dispatches().is_empty());
     }
 
