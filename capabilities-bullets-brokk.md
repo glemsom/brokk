@@ -3,7 +3,7 @@ An AI assistant for GNU/Linux
 
 ## The idea
  - AI coding and assistant for GNU/Linux. **(No need to support Windows or MacOS)**
- - A stunning terminal application, making use of Kitty protocol, emojis and colors to make a stunning TUI feel modern and responsive
+ - **A stunning TUI is a first-class requirement, not a nice-to-have:** modern and responsive via the Kitty protocol, emojis and colors. The design target is the committed `example-mockup.png`; "done" means a human design review against it, not just a functional layout
 - Programming language: Rust
 - bwrap for sandbox
 - **Terminal-native.** Full-screen alternate-screen TUI for humans, assumes a rich terminal like Ghostty. Assumes Kitty protocol for images. Renders answers in `markdown`. Brokk owns the terminal: it sets the default foreground/background colors (OSC 10/11) at startup for a guaranteed look, saves and restores the originals on exit (clean exit *and* panic hook), with a config toggle to disable
@@ -122,6 +122,7 @@ Invoke a skill with: brokk ctl skill <name>  (paths below also point at supporti
 - Right-side rail as a **trust panel**: cache hit percentage, total tokens in/out, current context window size (used / window, %), turns used / session cap, session GUID, session temp path, git branch, skills invoked this session (name + `U`/`W` source marker: user vs workspace override), and sandbox posture (`bubblewrap` versus `unsafe`). Posture text states the network is **shared/unfiltered** (matching `--share-net`), never "filtered". Derived metrics (cost estimate, tok/s) are shown only when the provider reports the underlying usage
     - Right rail also shows the face of brokk (face.png)
     - Theme: a fixed brand palette ships first (brokk owns fg/bg via OSC 10/11); a `[theme]` config section can come later. `face.png` is bundled as an asset (overridable later)
+    - **Visual polish is an acceptance criterion, not an afterthought.** Every surface (top rail, main window, right rail, composer, pickers, error/status lines) is brought to parity with `example-mockup.png` in a dedicated polish pass: palette consistency, spacing/alignment, markdown themed to the palette, emoji rendering, and no jank on stream/resize/tab-switch. "Stunning" is judged by human design review, not by green tests alone
 - Composer 2-8 rows (At the bottom of the screen)
   - Support multiline using shift+enter
   - @ sign to help auto-complete files/folders
