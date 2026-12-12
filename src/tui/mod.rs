@@ -2659,22 +2659,52 @@ mod tests {
     }
 
     #[test]
-    fn composer_has_no_main_chip_and_starts_at_the_left_edge() {
+    fn composer_has_no_main_chip_and_input_starts_at_the_left_edge() {
         let mut app = sample_app();
+        app.composer.insert_text("hello");
         let text = draw(&mut app, 80, 24);
         let input = app.layout.composer_input;
         let line = text
             .lines()
             .nth(input.y as usize + 1)
             .expect("composer first row");
+
         assert!(!line.contains("▸ main"), "no main chip: {line}");
-        // The cursor cell occupies the innermost column; the prompt text follows
-        // immediately after it on the composer's left edge.
         assert_eq!(
-            line.chars().nth(input.x as usize + 2),
-            Some('A'),
-            "placeholder starts at the composer's left edge: {line}"
+            line.chars().nth(input.x as usize + 1),
+            Some('h'),
+            "typed input starts at the composer's left edge: {line}"
         );
+    }
+
+    #[test]
+    fn composer_input_uses_the_full_width_and_cursor_reaches_the_right_edge() {
+        let mut app = sample_app();
+        app.composer.insert_text(&"x".repeat(200));
+        let text = draw(&mut app, 80, 24);
+        let input = app.layout.composer_input;
+        let line = text
+            .lines()
+            .nth(input.y as usize + 1)
+            .expect("composer first row");
+
+        let inner: Vec<char> = line
+            .chars()
+            .skip(input.x as usize + 1)
+            .take(input.width as usize - 2)
+            .collect();
+        let text_cells = &inner[..inner.len() - 1];
+        assert!(
+            text_cells.iter().all(|ch| *ch != ' '),
+            "the input line fills the full composer width: {line}"
+        );
+
+        let cursor = app
+            .composer
+            .textarea()
+            .rendered_cursor_position()
+            .expect("cursor is visible");
+        assert_eq!(cursor.x, input.x + input.width - 2, "cursor at right edge");
     }
 
     #[test]
