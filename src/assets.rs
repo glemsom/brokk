@@ -34,5 +34,23 @@ mod tests {
                 "blue matte pixel at ({x}, {y}): {r},{g},{b}"
             );
         }
+
+        let ratatui::style::Color::Rgb(r, g, b) = crate::tui::theme::BG else {
+            panic!("rail background must be an RGB color");
+        };
+        let (width, height) = image.dimensions();
+        for (x, y) in [
+            (0, 0),
+            (width - 1, 0),
+            (0, height - 1),
+            (width - 1, height - 1),
+        ] {
+            let pixel = image.get_pixel(x, y).0;
+            assert_eq!(
+                [pixel[0], pixel[1], pixel[2]],
+                [r, g, b],
+                "flattened background at ({x}, {y}) must match the rail"
+            );
+        }
     }
 }

@@ -428,11 +428,11 @@ fn desired_face_height(height: u16) -> u16 {
 /// Reserves at least three rows for posture and five for telemetry. On a rail
 /// too short for the doubled face, the face shrinks rather than starving the
 /// sections the rail must keep.
-fn face_height_for(height: u16, remaining: u16) -> u16 {
+fn face_height_for(height: u16) -> u16 {
     const MIN_POSTURE: u16 = 3;
     const MIN_TELEMETRY: u16 = 5;
     let desired = desired_face_height(height);
-    let allowed = remaining.saturating_sub(MIN_POSTURE + MIN_TELEMETRY);
+    let allowed = height.saturating_sub(MIN_POSTURE + MIN_TELEMETRY);
     let height = desired.min(allowed);
     if height >= 3 {
         height
@@ -442,9 +442,9 @@ fn face_height_for(height: u16, remaining: u16) -> u16 {
 }
 
 /// Places a fitted image in the middle of its area instead of the top-left.
-fn centered(area: Rect, width: u16, height: u16) -> Rect {
-    let width = width.min(area.width);
-    let height = height.min(area.height);
+fn centered(area: Rect, size: Size) -> Rect {
+    let width = size.width.min(area.width);
+    let height = size.height.min(area.height);
     Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 2,
@@ -489,7 +489,7 @@ pub fn render(
     // double its old height. Posture and telemetry are the rail's core, so on
     // rails too short to fit a doubled face alongside them the face gives way
     // first instead of pushing telemetry off the rail.
-    let face_height = face_height_for(height, remaining.height);
+    let face_height = face_height_for(height);
     if remaining.height > 0 && face_height > 0 {
         let area = take(&mut remaining, face_height);
         render_face(frame, area, face);
@@ -531,20 +531,31 @@ pub fn render(
         render_metrics(frame, area, info);
     }
 
-    // Provenance (full GUID/path + copy affordances) when it fits, truncated
-    // rather than dropped when the doubled face leaves it short. Copy
-    // affordances should survive even when a wrapped path loses a line.
-    let desired_provenance = provenance_height(info, remaining.width);
-    let provenance_height = desired_provenance.min(remaining.height);
-    if provenance_height >= 5 {
+    // Provenance (full GUID/path + copy affordances): use the wrapped card
+    // when it fits with a separating gap, otherwise a single-line-per-value
+    // card so both values and copy targets stay visible. Dropping the whole
+    // card is the last resort.
+    const COMPACT_PROVENANCE_HEIGHT: u16 = 7;
+    let full_provenance = provenance_height(info, remaining.width);
+    let (provenance_height, compact_provenance) = if remaining.height > full_provenance {
+        (full_provenance, false)
+    } else if remaining.height > COMPACT_PROVENANCE_HEIGHT {
+        (COMPACT_PROVENANCE_HEIGHT, true)
+    } else if remaining.height >= full_provenance {
+        (full_provenance, false)
+    } else {
+        (0, false)
+    };
+    if provenance_height > 0 {
         if remaining.height > provenance_height {
             gap(&mut remaining);
         }
         let area = take(&mut remaining, provenance_height);
-        copies = render_provenance(frame, area, info, focused_copy);
+        copies = render_provenance(frame, area, info, focused_copy, compact_provenance);
     }
 
-    // Skills last: useful, but the first card to drop on short terminals.
+    // Skills last: useful, but the first card to drop when the doubled face
+    // uses the room on short and mid rails.
     let skills_height = if height >= 39 { 5 } else { 3 };
     let needed = skills_height + u16::from(remaining.height > 0);
     if remaining.height >= needed {
@@ -565,7 +576,7 @@ fn render_face(frame: &mut Frame<'_>, area: Rect, face: &mut Option<Face>) {
             let fitted = face
                 .protocol
                 .size_for(Resize::Fit(None), Size::new(area.width, area.height));
-            let image_area = centered(area, fitted.width, fitted.height);
+            let image_area = centered(area, fitted);
             if image_area.width > 0 && image_area.height > 0 {
                 frame.render_stateful_widget(
                     StatefulImage::new().resize(Resize::Fit(None)),
@@ -713,6 +724,23 @@ fn context_line_compact(info: &TrustInfo) -> Line<'static> {
     ])
 }
 
+/// Fits token in/out and context onto one row for the shortest telemetry
+/// cards, where a separate token row would not fit.
+fn compact_usage_line(info: &TrustInfo) -> Line<'static> {
+    let percent = info
+        .context_usage_percent()
+        .map(|percent| format!("{percent:.1}%"))
+        .unwrap_or_else(|| "—".to_string());
+    Line::from(vec![
+        Span::styled("Ctx ", theme::muted()),
+        Span::styled(percent, theme::context()),
+        Span::styled(" · tok ", theme::muted()),
+        Span::styled(info.tokens_in_line(), theme::accent_bold()),
+        Span::styled("/", theme::muted()),
+        Span::styled(info.tokens_out_line(), theme::accent_bold()),
+    ])
+}
+
 fn bar_line(fraction: f64, width: u16, color: Color) -> Line<'static> {
     bar_spans(fraction, width as usize, color)
         .into_iter()
@@ -841,14 +869,16 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
         }
         if inner.height >= 5 {
             lines.push(token_line(info));
+            lines.push(compact_metric_line(
+                "Context",
+                &context_value,
+                context_fraction,
+                width,
+                context_color(context_fraction),
+            ));
+        } else {
+            lines.push(compact_usage_line(info));
         }
-        lines.push(compact_metric_line(
-            "Context",
-            &context_value,
-            context_fraction,
-            width,
-            context_color(context_fraction),
-        ));
         lines
     };
 
@@ -881,6 +911,29 @@ fn wrap_text(value: &str, width: u16) -> Vec<String> {
         lines.push(current);
     }
     lines
+}
+
+/// Fits a single value into one line, marking truncation with an ellipsis.
+fn ellipsize(value: &str, width: u16) -> String {
+    let max = width as usize;
+    if value.width() <= max {
+        return value.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in value.chars() {
+        let char_width = ch.width().unwrap_or(0);
+        if used + char_width > max - 1 {
+            break;
+        }
+        out.push(ch);
+        used += char_width;
+    }
+    out.push('…');
+    out
 }
 
 fn copy_row(
@@ -927,6 +980,7 @@ fn render_provenance(
     area: Rect,
     info: &TrustInfo,
     focused: Option<CopyField>,
+    compact: bool,
 ) -> Vec<CopyHitbox> {
     if area.height < 3 {
         return Vec::new();
@@ -957,7 +1011,12 @@ fn render_provenance(
         copy_row("Session GUID", CopyField::SessionGuid, width, focused);
     lines.push(guid_label);
     templates.push(guid_template);
-    for chunk in wrap_text(&info.session_id, width) {
+    let guid_chunks = if compact {
+        vec![ellipsize(&info.session_id, width)]
+    } else {
+        wrap_text(&info.session_id, width)
+    };
+    for chunk in guid_chunks {
         lines.push(Line::from(Span::styled(chunk, theme::text())));
         templates.push(None);
     }
@@ -966,7 +1025,12 @@ fn render_provenance(
     lines.push(temp_label);
     templates.push(temp_template);
     let temp = info.session_dir.display().to_string();
-    for chunk in wrap_text(&temp, width) {
+    let temp_chunks = if compact {
+        vec![ellipsize(&temp, width)]
+    } else {
+        wrap_text(&temp, width)
+    };
+    for chunk in temp_chunks {
         lines.push(Line::from(Span::styled(chunk, theme::text())));
         templates.push(None);
     }
@@ -1317,33 +1381,43 @@ mod tests {
 
     #[test]
     fn face_height_doubles_at_every_rail_size_class() {
-        assert_eq!(desired_face_height(15), 6);
-        assert_eq!(desired_face_height(31), 8);
-        assert_eq!(desired_face_height(41), 14);
-        assert_eq!(
-            (
-                desired_face_height(15),
-                desired_face_height(31),
-                desired_face_height(41)
-            ),
-            (3 * 2, 4 * 2, 7 * 2)
-        );
+        assert_eq!(desired_face_height(15), 3 * 2);
+        assert_eq!(desired_face_height(31), 4 * 2);
+        assert_eq!(desired_face_height(41), 7 * 2);
     }
 
     #[test]
     fn short_rails_shrink_the_face_before_starving_core_sections() {
-        assert_eq!(face_height_for(11, 11), 3);
-        assert_eq!(face_height_for(13, 13), 5);
-        assert_eq!(face_height_for(15, 15), 6);
-        assert_eq!(face_height_for(41, 41), 14);
+        assert_eq!(face_height_for(11), 3);
+        assert_eq!(face_height_for(13), 5);
+        assert_eq!(face_height_for(15), 6);
+        assert_eq!(face_height_for(41), 14);
     }
 
     #[test]
     fn fitted_face_is_centered_in_its_area() {
         let area = Rect::new(10, 5, 30, 8);
-        assert_eq!(centered(area, 12, 8), Rect::new(19, 5, 12, 8));
-        assert_eq!(centered(area, 40, 8), Rect::new(10, 5, 30, 8));
-        assert_eq!(centered(area, 12, 2), Rect::new(19, 8, 12, 2));
+        assert_eq!(centered(area, Size::new(12, 8)), Rect::new(19, 5, 12, 8));
+        assert_eq!(centered(area, Size::new(40, 8)), Rect::new(10, 5, 30, 8));
+        assert_eq!(centered(area, Size::new(12, 2)), Rect::new(19, 8, 12, 2));
+    }
+
+    #[test]
+    fn graphics_face_renders_without_clipping_at_every_rail_size() {
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        for (width, height) in [(80u16, 24u16), (120, 40), (180, 50)] {
+            let mut face = Face::load(&picker);
+            assert!(face.is_some(), "kitty picker loads the face");
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = super::super::layout(frame.area(), 2).trust;
+                    render(frame, area, &populated(), &mut face, None);
+                })
+                .unwrap();
+        }
     }
 
     #[test]

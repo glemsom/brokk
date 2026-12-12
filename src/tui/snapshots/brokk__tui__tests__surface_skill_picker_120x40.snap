@@ -28,11 +28,11 @@ expression: text
 │                                                                                       │ ││Ctx —/200.0k —            ││
 │                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
 │                                                                                       │ │╰──────────────────────────╯│
+│                                                                                       │ │                            │
 │                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
 │                                                                                       │ ││Git Branch  ⑂ main        ││
 │                                                                                       │ ││Session GUID        [copy]││
-│                                                                                       │ ││018f0a2c-1234-7abc-9def-01││
-│                                                                                       │ ││23456789ab                ││
+│                                                                                       │ ││018f0a2c-1234-7abc-9def-0…││
 │                                                                                       │ ││Temp Path           [copy]││
 ╭ / skills 1 match ─────────────────────────────────────────────────────────────────────╮ ││/run/brokk/018f0a2c       ││
 │▸ deploy              Deploy the app to staging                                        │ │╰──────────────────────────╯│

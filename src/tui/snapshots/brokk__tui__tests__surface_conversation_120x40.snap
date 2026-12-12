@@ -28,11 +28,11 @@ expression: text
 │}                                                                                      │ ││Ctx 55.1k/200.0k 27.6%    ││
 │                                                                                       │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
 │> Everything stays calm under pressure.                                                │ │╰──────────────────────────╯│
-│                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
-│⌘ bash                                                                                 │ ││Git Branch  ⑂ main        ││
-││ $ rg --files                                                                         │ ││Session GUID        [copy]││
-││ ✓ exit 0 · 812 bytes · 24 lines                                                      │ ││018f0a2c-1234-7abc-9def-01││
-││ src/main.rs                                                                          │ ││23456789ab                ││
+│                                                                                       │ │                            │
+│⌘ bash                                                                                 │ │╭ SESSION & VCS PROVENANCE ╮│
+││ $ rg --files                                                                         │ ││Git Branch  ⑂ main        ││
+││ ✓ exit 0 · 812 bytes · 24 lines                                                      │ ││Session GUID        [copy]││
+││ src/main.rs                                                                          │ ││018f0a2c-1234-7abc-9def-0…││
 ││ src/tui/mod.rs                                                                       │ ││Temp Path           [copy]││
 │                                                                                       │ ││/run/brokk/018f0a2c       ││
 │                                                                                       │ │╰──────────────────────────╯│
