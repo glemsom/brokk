@@ -1786,21 +1786,8 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let chip_width = 8u16.min(inner.width.saturating_sub(1));
-    if chip_width >= 6 {
-        frame.render_widget(
-            Paragraph::new(Span::styled(" ▸ main ", theme::chip_quiet())),
-            Rect::new(inner.x, inner.y, chip_width, 1),
-        );
-    }
-    let input = Rect::new(
-        inner.x.saturating_add(chip_width),
-        inner.y,
-        inner.width.saturating_sub(chip_width),
-        inner.height,
-    );
-    if input.width > 0 && input.height > 0 {
-        frame.render_widget(app.composer.textarea(), input);
+    if inner.width > 0 && inner.height > 0 {
+        frame.render_widget(app.composer.textarea(), inner);
     }
 
     let footer = areas.footer;
@@ -2669,6 +2656,55 @@ mod tests {
         assert!(areas.trust.width >= 24);
         assert!(areas.main.width >= 40);
         assert_eq!(areas.main.x + areas.main.width + 1, areas.trust.x);
+    }
+
+    #[test]
+    fn composer_has_no_main_chip_and_input_starts_at_the_left_edge() {
+        let mut app = sample_app();
+        app.composer.insert_text("hello");
+        let text = draw(&mut app, 80, 24);
+        let input = app.layout.composer_input;
+        let line = text
+            .lines()
+            .nth(input.y as usize + 1)
+            .expect("composer first row");
+
+        assert!(!line.contains("▸ main"), "no main chip: {line}");
+        assert_eq!(
+            line.chars().nth(input.x as usize + 1),
+            Some('h'),
+            "typed input starts at the composer's left edge: {line}"
+        );
+    }
+
+    #[test]
+    fn composer_input_uses_the_full_width_and_cursor_reaches_the_right_edge() {
+        let mut app = sample_app();
+        app.composer.insert_text(&"x".repeat(200));
+        let text = draw(&mut app, 80, 24);
+        let input = app.layout.composer_input;
+        let line = text
+            .lines()
+            .nth(input.y as usize + 1)
+            .expect("composer first row");
+
+        let inner: Vec<char> = line
+            .chars()
+            .skip(input.x as usize + 1)
+            .take(input.width as usize - 2)
+            .collect();
+        let text_cells = &inner[..inner.len() - 1];
+        assert!(
+            text_cells.iter().all(|ch| *ch != ' '),
+            "the input line fills the full composer width: {line}"
+        );
+
+        let cursor = app
+            .composer
+            .textarea()
+            .rendered_cursor_position()
+            .expect("cursor is visible");
+        assert_eq!(cursor.x, input.x + input.width - 2, "cursor at right edge");
     }
 
     #[test]
