@@ -1,9 +1,8 @@
-//! `brokk ctl skill` handler (ticket #11).
+//! `brokk ctl skill` handler.
 //!
 //! [`SkillCtl`] wraps another [`CtlHandler`] (normally [`HostCtl`]) and
 //! overrides only `skill`. Every other method delegates unchanged, so the
-//! `open_in_browser`/`notify` pair keeps working and #12 can wrap this handler
-//! again for subagents.
+//! `open_in_browser`/`notify` pair keeps working under subagent wrappers too.
 //!
 //! `skill` resolves the loader's catalog, records a `skill_invoked` transcript
 //! event, and returns the fixed plain-text header plus the raw body. The header

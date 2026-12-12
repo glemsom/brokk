@@ -35,7 +35,7 @@ fn non_tty_run_prints_a_terminal_hint_and_exits_cleanly() {
         .env("XDG_STATE_HOME", dir.path().join("state"))
         .assert()
         .success()
-        .stdout(predicate::str::contains("ticket #4"));
+        .stdout(predicate::str::contains("interactive TUI"));
 }
 
 #[test]

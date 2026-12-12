@@ -1,12 +1,12 @@
-//! Session directory and JSONL transcript (ticket #3).
+//! Session directory and JSONL transcript.
 //!
 //! Each run gets its own directory under the XDG state dir
 //! (`$XDG_STATE_HOME/brokk/sessions/<uuid-v7>/`, defaulting to
 //! `~/.local/state/...`). The directory is the session temp dir exposed to the
 //! rest of the app and mounted writable into the sandbox:
 //!
-//! - `output/<n>.log` — captured command output (ticket #6)
-//! - `brokk.sock` — escape-hatch socket (reserved here, served by ticket #10)
+//! - `output/<n>.log` — captured command output
+//! - `brokk.sock` — escape-hatch socket
 //! - `transcript.jsonl` — append-only, one self-describing JSON line per event
 
 use std::io::Write;
@@ -64,7 +64,7 @@ impl Session {
         self.dir.join("transcript.jsonl")
     }
 
-    /// Path reserved for the escape-hatch socket (served by ticket #10).
+    /// Path reserved for the escape-hatch socket.
     pub fn socket_path(&self) -> PathBuf {
         self.dir.join("brokk.sock")
     }

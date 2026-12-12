@@ -1,5 +1,5 @@
 //! Terminal ownership: alternate screen, OSC 10/11 colors, mouse, bracketed
-//! paste, and the kitty keyboard protocol (ticket #4).
+//! paste, and the kitty keyboard protocol.
 //!
 //! Brokk owns the terminal for the duration of the session:
 //!

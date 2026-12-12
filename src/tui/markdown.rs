@@ -1,4 +1,4 @@
-//! Markdown transcript rendering themed to the brand palette (tickets #15/#17).
+//! Markdown transcript rendering themed to the brand palette.
 //!
 //! `tui-markdown` renders GFM to ratatui [`Text`] and, with the
 //! `highlight-code` feature, highlights fenced code with syntect. There is no

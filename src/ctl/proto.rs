@@ -75,22 +75,21 @@ impl Response {
 /// A method the escape hatch can dispatch.
 ///
 /// The wire names are stable; the CLI maps its ergonomic argument shape onto
-/// them. The admission rule for new methods is in
-/// `capabilities-bullets-brokk.md`: the capability must live host-side and be
-/// something the user would plausibly want.
+/// them. New methods should live host-side and be something the user would
+/// plausibly want from the escape hatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     /// Open a file or URL in the user's browser.
     OpenInBrowser,
     /// Show a desktop notification on the user's session bus.
     Notify,
-    /// Spawn a subagent job (ticket #12).
+    /// Spawn a subagent job.
     SubagentSpawn,
-    /// Block until a subagent job finishes (ticket #12).
+    /// Block until a subagent job finishes.
     SubagentWait,
-    /// Report one subagent job's status (ticket #12).
+    /// Report one subagent job's status.
     SubagentStatus,
-    /// Print a resolved skill (ticket #11).
+    /// Print a resolved skill.
     Skill,
 }
 

@@ -1,4 +1,4 @@
-//! Skill loader, frontmatter, catalog, and header (ticket #11).
+//! Skill loader, frontmatter, catalog, and header.
 //!
 //! Skills are directories containing a `SKILL.md` file with a tiny YAML
 //! frontmatter (`name`, `description`) and a markdown body. Brokk scans two

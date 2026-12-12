@@ -1,8 +1,8 @@
-# Brokk architecture (v1)
+# Brokk architecture
 
-This document is the shared contract for all implementers. The product spec is
-`capabilities-bullets-brokk.md`; the visual target is `example-mockup.png`.
-Tickets are GitHub issues #2–#17 under spec #1.
+This document is the shared contract for all implementers. It describes the
+architecture as implemented; product behavior lives in
+`capabilities-bullets-brokk.md`, and `example-mockup.png` is the visual target.
 
 ## Ground rules
 
@@ -23,27 +23,29 @@ Tickets are GitHub issues #2–#17 under spec #1.
   integration points: change them as additively as possible.
 - Every module owns its tests. Prefer behavior-level tests and `insta`
   snapshots. Add `cargo fmt` before committing.
-- Ticket branches merge the current `feat/brokk-integration` tip before they
-  report done.
+- When a shared type or public seam changes, update this document in the same
+  change.
 
 ## Module ownership
 
-| Module | Ticket | Responsibility |
-|---|---|---|
-| `src/config.rs` | #2 | typed `Config`, defaults, load/save |
-| `src/session.rs` | #3 | session dir, JSONL transcript |
-| `src/sandbox.rs` | #5 | bwrap argv, writable-path set, env allowlist, boot check |
-| `src/bash.rs` | #6 | `bash` tool schema, execution, output capture |
-| `src/provider/{mod,chat,auth}.rs` | #7 | provider trait, chat/completions SSE, auth |
-| `src/provider/responses.rs` | #16 | Responses API SSE, Copilot |
-| `src/agent.rs` | #8 | agent loop, turn state, streaming, interrupt |
-| `src/prompt.rs`, `templates/` | #13 | versioned system prompt template |
-| `src/skills.rs` | #11 | skill loader, frontmatter, catalog, header |
-| `src/ctl/` | #10 | `brokk ctl` CLI, UDS server, methods |
-| `src/subagent.rs` | #12 | subagent manager/jobs |
-| `src/tui/` | #4, #9, #14, #15, #17 | TUI shell, trust panel, settings, composer, polish |
-| `src/assets.rs` | #4 | embedded `face.png` |
-| `src/error.rs` | #2 | shared error type |
+| Module | Responsibility |
+|---|---|
+| `src/config.rs` | typed `Config`, defaults, load/save |
+| `src/session.rs` | session dir, JSONL transcript |
+| `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
+| `src/bash.rs` | `bash` tool schema, execution, output capture |
+| `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
+| `src/provider/responses.rs` | Responses API SSE, Copilot |
+| `src/agent.rs` | agent loop, turn state, streaming, interrupt |
+| `src/prompt.rs`, `templates/` | versioned system prompt template |
+| `src/skills.rs` | skill loader, frontmatter, catalog, header |
+| `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
+| `src/subagent.rs` | subagent manager/jobs |
+| `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
+| `src/assets.rs` | embedded `assets/face.png` |
+| `src/logging.rs` | non-ANSI file logging |
+| `src/error.rs` | shared error type |
+| `tests/` | binary-level CLI and devbox integration tests |
 
 ## Core types (contract)
 
@@ -80,10 +82,11 @@ pub struct TerminalConfig { pub manage_colors: bool }  // default true
 pub struct SkillsConfig { pub enabled: bool }          // default true
 ```
 
-`Config::load()` reads `~/.config/brokk/config.toml` (respect
+`Config::load()` reads `~/.config/brokk/config.toml` (respecting the
 `BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
-and errors on malformed TOML. `Config::save()` writes it back with secrets
-never included.
+and errors on malformed TOML. `Config::load_from(path)` and `save_to(path)` are
+the explicit-path forms used by tests. `Config::save()` writes the live config
+back with secrets never included.
 
 ### session.rs
 
@@ -93,6 +96,7 @@ pub struct Session { /* id: Uuid v7, dir: PathBuf */ }
 impl Session {
     pub fn create() -> Result<Self>;                  // ~/.local/state/brokk/sessions/<guid>
     pub fn create_in(root: &Path) -> Result<Self>;    // tests
+    pub fn open(dir: &Path) -> Result<Self>;          // existing session dir
     pub fn id(&self) -> Uuid;
     pub fn dir(&self) -> &Path;                       // $SESSION_TMP
     pub fn output_dir(&self) -> PathBuf;              // <dir>/output
@@ -129,15 +133,27 @@ impl WritablePaths {
     pub fn describe(&self) -> String; // one source for model-facing docs
 }
 
-pub struct Sandbox { /* posture, writable paths, share_net=true, brokk exe path, env allowlist */ }
+pub struct Sandbox { /* posture, writable set, share_net, exe path, prebuilt argv, env */ }
 
 impl Sandbox {
     pub fn new(config: &Config, workspace: &Path, session_tmp: &Path) -> Result<Self>;
+    pub fn with_posture(
+        config: &Config, workspace: &Path, session_tmp: &Path, posture: Posture,
+    ) -> Result<Self>;
+    pub fn with_brokk_exe(
+        config: &Config, workspace: &Path, session_tmp: &Path, posture: Posture,
+        brokk_exe: &Path,
+    ) -> Result<Self>;
+    pub fn with_socket_override(&self, socket: &Path) -> Result<Self>;
     pub fn posture(&self) -> Posture;
     pub fn writable(&self) -> &WritablePaths;
     pub fn describe_paths(&self) -> String;
+    pub fn share_net(&self) -> bool;                 // currently always true
+    pub fn brokk_exe(&self) -> &Path;
+    pub fn argv(&self, command: &str) -> Vec<String>;
     pub fn command(&self, command: &str) -> tokio::process::Command; // bwrap argv or plain bash
     pub fn boot_check(&self) -> Result<BootReport>; // verifies host tools
+    pub fn boot_report(&self) -> BootReport;        // pure lookup for diagnostics
 }
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -145,7 +161,9 @@ pub const MAX_TIMEOUT_SECS: u64 = 3600;
 ```
 
 The writable-path set is constructed once and feeds both bwrap argv and the
-model-facing description. Posture is session-wide.
+model-facing description. Posture is session-wide. `with_socket_override` gives
+each subagent its own `BROKK_SOCK` while preserving the same confinement and
+writable set.
 
 ### bash.rs
 
@@ -153,6 +171,10 @@ model-facing description. Posture is session-wide.
 pub fn tool_definition() -> serde_json::Value; // { command: string, timeout?: integer }
 
 pub struct BashCall { pub command: String, pub timeout: Option<u64> }
+impl BashCall {
+    pub fn new(command: impl Into<String>, timeout: Option<u64>) -> Self;
+    pub fn effective_timeout_secs(&self) -> u64; // default 120, clamp 1..=3600
+}
 
 pub struct BashOutcome {
     pub exit_code: Option<i32>,   // None when killed by a signal Brokk did not send
@@ -173,10 +195,11 @@ pub async fn execute(
     call: &BashCall,
     seq: usize,
     cancel: tokio_util::sync::CancellationToken,
-) -> anyhow::Result<BashOutcome>;
+) -> crate::error::Result<BashOutcome>;
 
 pub const INLINE_CAP_BYTES: usize = 32 * 1024;
 pub const CAPTURE_CAP_BYTES: u64 = 64 * 1024 * 1024;
+pub const TIMEOUT_EXIT_CODE: i32 = 124;
 ```
 
 Multiple calls in one turn are executed sequentially by `agent.rs`. The
@@ -232,11 +255,17 @@ pub trait Provider: Send + Sync {
 }
 ```
 
-`provider::build(&ProviderConfig, &Session) -> Result<Arc<dyn Provider>>` picks
-the adapter from `wire_format`. GitHub Copilot tokens come from `gh auth token`
-when `api_key_env` is empty/`GH_TOKEN`/`COPILOT`. OpenCode Go endpoints get an
-`X-Opencode-Session` header carrying the Brokk session id, which the service
-requires for routing.
+`provider::build(&ProviderConfig, &Session) -> anyhow::Result<Arc<dyn Provider>>`
+picks the adapter from `wire_format`.
+
+A GitHub Copilot preset is selected when the provider name contains `copilot`
+or `api_key_env` is empty, `GH_TOKEN`, or `GITHUB_TOKEN`. It uses a custom
+secret variable when one is configured, otherwise `GH_TOKEN`, then
+`GITHUB_TOKEN`, and finally `gh auth token`.
+
+The chat adapter sends `X-Opencode-Session` with the Brokk session id for
+OpenCode Go endpoints (matched by provider name or `opencode.ai` host). The
+Responses adapter does not send that header.
 
 ### agent.rs
 
@@ -305,51 +334,38 @@ is kept (marked interrupted) on screen and in the transcript, a
 `AgentHandle::cancel.cancel()` in the TUI.
 
 Token estimates live beside the loop as `estimate_text_tokens`,
-`estimate_messages_tokens`, and `context_estimate` (public so the TUI/tests can
-reason about them).
+`estimate_messages_tokens`, `context_estimate`, and `context_threshold` (public
+so the TUI/tests can reason about them).
 
 ### tui
 
-Ticket #4 ships the shell before the provider/sandbox/skill types are wired
-in, so `TuiDeps` starts with the session, workspace, and posture and grows
-additively:
+`TuiDeps` is the complete dependency set for the shell:
 
 ```rust
 pub struct TuiDeps {
     pub config: Arc<RwLock<Config>>,
     pub session: Session,
     pub workspace: PathBuf,
-    pub sandbox_posture: String,   // "bubblewrap" | "unsafe"
-    pub config_path: Option<PathBuf>, // --config override; None = Config::save
+    pub sandbox_posture: String,           // "bubblewrap" | "unsafe"
+    pub provider_factory: ProviderFactory, // builds a provider at turn start
+    pub sandbox: Arc<Sandbox>,             // used for every bash call
+    pub system_prompt: String,             // rendered prompt for the main agent
+    pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
+    pub skill_invocations: Option<mpsc::UnboundedReceiver<(String, String)>>,
+    pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this
+    pub config_path: Option<PathBuf>,      // --config override; None = Config::save
 }
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
 ```
 
-The target shape once the provider, agent loop, and skills are wired in
-(#7/#8/#11) is:
-
-```rust
-pub struct TuiDeps {
-    pub config: Arc<RwLock<Config>>,
-    pub session: Session,
-    pub provider_factory: ProviderFactory, // #8
-    pub sandbox: Arc<Sandbox>,             // #8
-    pub system_prompt: String,             // #8
-    pub workspace: PathBuf,
-    pub sandbox_posture: String,           // "bubblewrap" | "unsafe"
-    pub config_path: Option<PathBuf>,      // --config override; None = Config::save
-    pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>, // #12
-    pub skill_invocations: Option<mpsc::UnboundedReceiver<(String, String)>>, // #11
-    pub skills: Arc<RwLock<SkillLoader>>,  // #11; picker rescans this
-}
-```
-
 `skill_invocations` carries main-session `brokk ctl skill` events (name,
 source) so the trust panel can show model-initiated use; subagent handlers do
-not report there. The settings pane intentionally edits a little more than the
-original ticket minimum (`base_url`, `wire_format`, `context_window`,
-`session_turn_cap`, skills, colors): the product spec defines it as user-facing
-configuration, so those extra fields are deliberate and supported.
+not report there.
+
+The settings pane edits provider name, base URL, model, wire format, context
+window, session turn cap, extra writable paths, the skills toggle, and terminal
+color takeover. `api_key_env` is shown read-only because it is the *name* of a
+secret variable, never the secret itself.
 
 The TUI owns:
 
@@ -357,26 +373,30 @@ The TUI owns:
   click switches; each tab shows name + short role/description. No model,
   renderer, or workspace chip.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
-- right rail: trust panel (face image, posture, cache %, tokens, context,
-  turns/cap, workspace name + session GUID/temp, git branch, skills invoked
-  with U/W).
+- right rail: trust panel with model, posture, cache hit/saved, tokens in/out,
+  context bar, turns/cap, tok/s and cost when available, workspace name + session
+  GUID/temp with copy affordances, git branch, and skills invoked with U/W.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
   busy queue chip; Enter sends.
-- settings overlay, Esc interrupt, Ctrl+C quit, drag-select copy via OSC 52.
+- settings overlay (`Ctrl+S` or `F2`), Esc interrupt, Ctrl+C quit, F6/Ctrl+Y
+  copy focus, drag-select copy via OSC 52.
 - terminal ownership: alt screen, OSC 10/11 set/restore with panic hook,
   mouse capture, kitty keyboard enhancements where supported.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill; follow-up text messages still work.
 - `tui/controller.rs` owns settings application/persistence, subagent bridge
   routing, and queued-message dispatch to keep `tui/mod.rs` focused on layout,
-  rendering, and input. Known debt: transcript rendering and permissions still
-  live in `tui/mod.rs`; splitting them further is intentionally deferred.
+  rendering, and input. Known debt: transcript rendering, layout, and input
+  mapping still live in `tui/mod.rs`; splitting them further is intentionally
+  deferred.
 
 ### ctl and subagents
 
 - Socket `$SESSION_TMP/brokk.sock`, 0600, newline-delimited JSON, envelope
   `{"v":1,"method":"...","params":{...}}`, reply
   `{"v":1,"ok":true,"result":...}` or `{"v":1,"ok":false,"error":"..."}`.
+  The server accepts one request per connection and rejects connections from a
+  different uid.
 - Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable.
 - `brokk ctl --list` and `--help` self-document.
 - Methods: `open_in_browser`, `notify`, `subagent` (spawn/wait/status),
@@ -397,17 +417,21 @@ The TUI owns:
 ### prompt and skills
 
 - `templates/system_prompt.md` is versioned and rendered with workspace,
-  branch, date, tool docs, escape-hatch docs, sandbox writable paths, and the
-  skill catalog. Snapshot tests use a fixture catalog and fixed date/paths.
-  `prompt::system_prompt(workspace, sandbox)` is the live entry point;
-  `PromptContext` + `render` expose the same renderer to tests. #13 owns the
-  final wording and snapshots.
+  branch, date, tool docs, escape-hatch docs, sandbox writable paths, posture,
+  network description, write scope, and the skill catalog. Snapshot tests use a
+  fixture catalog and fixed date/paths.
+  `prompt::system_prompt_with_catalog(workspace, sandbox, catalog)` renders an
+  explicit catalog and is used at startup; `prompt::system_prompt(workspace,
+  sandbox)` is the no-catalog convenience wrapper. `PromptContext` + `render`
+  expose the same renderer to tests.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to
   the log file) and skip; rescan when `/` opens. Slash invocation injects the
   body as its own context message and records `skill_invoked`; model-initiated
-  `brokk ctl skill` in the main session also notifies the trust panel.
+  `brokk ctl skill` in the main session also notifies the trust panel. The
+  `[skills] enabled` config toggle keeps the catalog empty and makes
+  `brokk ctl skill` report unknown names.
 - `brokk ctl skill <name>` prints the fixed header + body stripped of
   frontmatter, body capped at 32 KiB; unknown name exits 1.
 
@@ -417,15 +441,19 @@ The palette is a fixed brand set defined in `tui/theme.rs` and used by every
 surface: near-black background, subtle elevated panels, cyan/blue accent,
 violet for context, green for healthy/sandbox, amber for warnings, red for
 errors. The layout mirrors `example-mockup.png`: top rail with tabs, main
-window with bordered panel, right trust rail (~300px), composer with a footer
-hint line. Emojis and box drawing must render cleanly in Ghostty/kitty.
+window with bordered panel, right trust rail roughly a quarter of the terminal
+width (clamped to 30–48 columns and hidden below 72 columns), composer with a
+footer hint line. Emojis and box drawing must render cleanly in Ghostty/kitty.
 
 ## Testing seams
 
-- `brokk ctl` CLI via `assert_cmd` (exit codes, skill header snapshot).
+- `brokk` CLI startup/help/non-TTY/malformed-config paths via `assert_cmd`.
+- `brokk ctl` CLI via `assert_cmd` (exit codes, method list, skill header
+  snapshot).
 - bash execution/output capture (inline boundary, pointer, 64 MiB cap).
 - sandbox argv and real bwrap runs where available.
 - provider adapters against fixture SSE events.
 - prompt renderer snapshots.
 - skill loader (collision, malformed, rescan).
 - TUI frames via `ratatui::backend::TestBackend` + insta.
+- devbox configuration and toolchain pinning.

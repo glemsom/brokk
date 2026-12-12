@@ -1,4 +1,4 @@
-//! Composer `/` skill picker (ticket #11).
+//! Composer `/` skill picker.
 //!
 //! Opening the picker rescans the shared [`SkillLoader`] so newly created
 //! skills appear without a restart. Typing filters the catalog through
@@ -6,7 +6,7 @@
 //! skill is completed into the composer as `/<name> ` so trailing text can be
 //! added before Enter.
 //!
-//! The picker deliberately lives in its own module so ticket #15's composer
+//! The picker deliberately lives in its own module so the composer's
 //! autocomplete and queue work can evolve independently.
 
 use std::collections::HashSet;

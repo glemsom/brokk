@@ -1,4 +1,4 @@
-//! Newline-delimited JSON server over the session Unix socket (ticket #10).
+//! Newline-delimited JSON server over the session Unix socket.
 //!
 //! The socket lives in the session temp dir (`$SESSION_TMP/brokk.sock`), which
 //! bwrap already mounts writable, so sandboxed `bash` reaches it with no extra

@@ -1,5 +1,4 @@
-//! OpenAI-compatible Responses API SSE adapter and GitHub Copilot support
-//! (ticket #16).
+//! OpenAI-compatible Responses API SSE adapter and GitHub Copilot support.
 //!
 //! The Responses wire format differs from `chat/completions` in two important
 //! ways: history is a flat list of typed *input items* rather than role

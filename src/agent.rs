@@ -1,4 +1,4 @@
-//! Agent loop, turn state, streaming, and interrupt (ticket #8).
+//! Agent loop, turn state, streaming, and interrupt.
 //!
 //! One [`AgentRuntime`] represents one agent. A turn appends the user message,
 //! streams a provider response, runs any `bash` tool calls sequentially, and

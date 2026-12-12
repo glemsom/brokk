@@ -1,4 +1,4 @@
-//! Settings overlay for non-secret configuration (ticket #14).
+//! Settings overlay for non-secret configuration.
 //!
 //! The pane edits the same typed [`Config`] the rest of Brokk uses. It never
 //! reads or stores an API key: [`Config::provider`] only carries the *name* of

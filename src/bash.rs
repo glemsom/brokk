@@ -1,4 +1,4 @@
-//! `bash` tool schema, execution, and output capture (ticket #6).
+//! `bash` tool schema, execution, and output capture.
 //!
 //! # What the model sees
 //!

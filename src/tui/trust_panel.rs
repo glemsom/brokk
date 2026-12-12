@@ -1,5 +1,5 @@
 //! Right-rail trust panel: live telemetry, sandbox posture, session/VCS
-//! provenance, skills, and the face image (ticket #9).
+//! provenance, skills, and the face image.
 //!
 //! The panel is a pure renderer over [`TrustInfo`]. Values that the provider
 //! has not reported yet render as `—`, never as fabricated zeroes. The rail

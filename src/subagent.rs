@@ -1,5 +1,5 @@
 //! Subagents: parallel agent jobs with their own session, socket, and
-//! transcript (ticket #12).
+//! transcript.
 //!
 //! The [`SubagentManager`] owns the jobs. Spawning creates a fresh [`Session`]
 //! (own temp dir + `BROKK_SOCK`), an [`AgentRuntime`] that shares the main
@@ -23,9 +23,8 @@
 //! whether to answer or return its method error.
 //!
 //! Keeping the base handler separate from [`SubagentCtl`] is what prevents a
-//! cycle: subagent servers never see the spawn methods. Ticket #11 (skills) and
-//! #17 (polish) can wrap [`DepthLimited`]/[`SubagentCtl`] without touching the
-//! manager.
+//! cycle: subagent servers never see the spawn methods. Skills and other
+//! handlers wrap [`DepthLimited`]/[`SubagentCtl`] without touching the manager.
 //!
 //! ## Lifecycle
 //!
@@ -582,8 +581,7 @@ pub struct SubagentCtl<H: CtlHandler + ?Sized> {
 }
 
 impl<H: CtlHandler + ?Sized> SubagentCtl<H> {
-    /// Composes the subagent methods over `inner` (host methods, and skills once
-    /// #11 lands).
+    /// Composes the subagent methods over `inner` (host and skill methods).
     pub fn new(inner: Arc<H>, manager: Arc<SubagentManager>) -> Self {
         Self { inner, manager }
     }

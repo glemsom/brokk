@@ -1,4 +1,4 @@
-//! OpenAI-compatible `chat/completions` SSE adapter (ticket #7).
+//! OpenAI-compatible `chat/completions` SSE adapter.
 //!
 //! A deliberately thin client: [`build_request_body`] turns a
 //! [`ProviderRequest`] into JSON, [`ChatAccumulator`] turns SSE `data:` payloads
@@ -249,8 +249,8 @@ fn tool_json(tool: &crate::provider::ToolDefinition) -> Value {
 
 /// Accumulates SSE `data:` payloads into complete [`StreamEvent`]s.
 ///
-/// This is the extension point for ticket #16: the accumulator is pure, and the
-/// HTTP layer only forwards `message.data` into [`push_data`](Self::push_data).
+/// The accumulator is pure, so the HTTP layer only forwards `message.data`
+/// into [`push_data`](Self::push_data).
 #[derive(Debug, Default)]
 pub struct ChatAccumulator {
     tool_calls: BTreeMap<usize, PartialToolCall>,

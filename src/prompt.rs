@@ -1,14 +1,13 @@
-//! Versioned system prompt template rendering (ticket #13).
+//! Versioned system prompt template rendering.
 //!
 //! The template lives in-repo at `templates/system_prompt.md` and is embedded
 //! with `include_str!`. Rendering is a plain `{{placeholder}}` replacement:
 //! deliberately simple so the prompt can be reviewed, diffed, and snapshot
 //! tested without a templating dependency.
 //!
-//! Ticket #13 owns the final wording and snapshot tests. This module provides a
-//! clean, functional v1 with the sections the agent loop needs: environment,
-//! the one-tool philosophy, `bash` docs, the escape hatch, sandbox posture, and
-//! an (empty for now) skills catalog.
+//! This module renders the sections the agent loop needs: environment, the
+//! one-tool philosophy, `bash` docs, the escape hatch, sandbox posture, and
+//! the skills catalog.
 
 use std::path::Path;
 
@@ -113,12 +112,12 @@ pub fn render(context: &PromptContext) -> String {
     out
 }
 
-/// Builds the v1 system prompt for a live session.
+/// Builds the system prompt for a live session.
 pub fn system_prompt(workspace: &Path, sandbox: &Sandbox) -> String {
     system_prompt_with_catalog(workspace, sandbox, &empty_catalog())
 }
 
-/// Builds the v1 system prompt with an explicit skill catalog.
+/// Builds the system prompt with an explicit skill catalog.
 ///
 /// The catalog is rendered by [`crate::skills::SkillLoader::catalog`] and is
 /// re-rendered whenever the loader rescans.

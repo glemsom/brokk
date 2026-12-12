@@ -29,7 +29,7 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
-    /// Escape-hatch client for the running session (ticket #10).
+    /// Escape-hatch client for the running session.
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -127,9 +127,7 @@ fn run(cli: Cli) -> ExitCode {
     // Tests and pipelines get a short message instead of an alternate screen,
     // and always a clean exit.
     if !std::io::stdout().is_terminal() {
-        println!(
-            "brokk: stdout is not a TTY; the interactive TUI shell (ticket #4) needs a terminal."
-        );
+        println!("brokk: stdout is not a TTY; the interactive TUI needs a terminal.");
         return ExitCode::SUCCESS;
     }
 
@@ -183,7 +181,7 @@ fn run(cli: Cli) -> ExitCode {
     skill_loader.set_enabled(config.skills.enabled);
     let skills = Arc::new(RwLock::new(skill_loader));
 
-    // Handler composition point (#11/#12):
+    // Handler composition point:
     //
     //   main base = SkillCtl wrapping HostCtl, bound to the main session and
     //               notifying the TUI's trust panel

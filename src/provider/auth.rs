@@ -1,5 +1,4 @@
-//! Provider authentication, including GitHub Copilot token reuse (tickets #7
-//! and #16).
+//! Provider authentication, including GitHub Copilot token reuse.
 //!
 //! Keys are read from the environment only. [`resolve_api_key`] names the
 //! missing variable in its error so the user knows what to export.

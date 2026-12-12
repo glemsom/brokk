@@ -203,7 +203,7 @@ fn method_error_exits_1_and_prints_to_stderr() {
 }
 
 #[test]
-fn unwired_method_exits_1_until_its_ticket_lands() {
+fn unwired_method_exits_1() {
     let fixture = ServerFixture::start();
     fixture
         .command()

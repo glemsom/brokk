@@ -1,4 +1,4 @@
-//! Provider trait, wire-format adapters, and auth (tickets #7 and #16).
+//! Provider trait, wire-format adapters, and auth.
 //!
 //! [`build`] selects an adapter from [`ProviderConfig::wire_format`]: the
 //! OpenAI-compatible `chat/completions` adapter or the Responses adapter

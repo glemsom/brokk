@@ -1,4 +1,4 @@
-//! `@` file/folder autocomplete for the composer (ticket #15).
+//! `@` file/folder autocomplete for the composer.
 //!
 //! The picker walks the workspace with [`ignore::WalkBuilder`] — gitignore
 //! aware, hidden files excluded, symlinks not followed — and fuzzy-matches the
@@ -6,7 +6,7 @@
 //! walk happens once when the popup opens; typing afterwards only re-ranks the
 //! cached entry list, so keystrokes never touch the filesystem.
 //!
-//! `/` skill matching (ticket #11) lives in its own module and can reuse
+//! `/` skill matching lives in its own module and can reuse
 //! [`FileIndex`]/[`Autocomplete`] only as a reference — this module owns the
 //! `@` picker.
 

@@ -1,4 +1,4 @@
-//! Bubblewrap sandbox argv, writable-path set, and boot check (ticket #5).
+//! Bubblewrap sandbox argv, writable-path set, and boot check.
 //!
 //! Every `bash` call runs in an unprivileged `bubblewrap` with a read-only host
 //! root and a writable set made of the workspace, the session temp dir, and any
@@ -17,7 +17,7 @@
 //! pointed at the session temp dir. Only the *sandbox* environment is
 //! allowlisted; the unsafe posture intentionally inherits the host environment.
 //!
-//! Timeouts are executed by `bash.rs` (ticket #6): it wraps [`Sandbox::command`]
+//! Timeouts are executed by `bash.rs`: it wraps [`Sandbox::command`]
 //! in `tokio::time::timeout`, kills the process group, and reports exit code
 //! `124`. This module only defines [`DEFAULT_TIMEOUT_SECS`] and
 //! [`MAX_TIMEOUT_SECS`].
@@ -358,7 +358,7 @@ impl Sandbox {
 
     /// Builds a command ready to spawn for one `bash` call.
     ///
-    /// The returned command is intentionally not executed here. Ticket #6 owns
+    /// The returned command is intentionally not executed here. `bash.rs` owns
     /// output capture, process-group kills, and mapping a timeout to exit 124.
     pub fn command(&self, command: &str) -> Command {
         match self.posture {

@@ -1,12 +1,11 @@
-//! Escape-hatch methods: open_in_browser, notify, subagent, skill (ticket #10).
+//! Escape-hatch methods: open_in_browser, notify, subagent, skill.
 //!
 //! [`CtlHandler`] is the seam between the transport ([`super::server`]) and the
-//! product. Ticket #10 ships [`HostCtl`], which serves the two host-side
-//! methods (`open_in_browser`, `notify`). Later tickets extend the same handler
-//! instead of adding a second protocol:
+//! product. [`HostCtl`] serves the host-side methods (`open_in_browser`,
+//! `notify`); the skill and subagent wrappers implement the rest:
 //!
-//! - ticket #11 overrides [`CtlHandler::skill`] with the resolved skill body;
-//! - ticket #12 overrides [`CtlHandler::subagent_spawn`],
+//! - [`crate::ctl::SkillCtl`] resolves [`CtlHandler::skill`] to the skill body;
+//! - [`crate::subagent::SubagentCtl`] implements [`CtlHandler::subagent_spawn`],
 //!   [`CtlHandler::subagent_wait`], and [`CtlHandler::subagent_status`].
 //!
 //! The usual composition is a small wrapper that holds a [`HostCtl`] (or an
@@ -87,8 +86,8 @@ pub(crate) use delegate_ctl;
 ///
 /// All methods are `&self` so the server can share one handler across
 /// connections. Implementations use interior mutability for any state they
-/// need. The default implementations exist so #11/#12 can land incrementally;
-/// they deliberately return a method error rather than a fake success.
+/// need. The default implementations deliberately return a method error rather
+/// than a fake success, so an unwired method is always visible to the model.
 #[async_trait]
 pub trait CtlHandler: Send + Sync {
     /// Opens a local file or an `http`/`https`/`file` URL in the user's
@@ -99,28 +98,28 @@ pub trait CtlHandler: Send + Sync {
     /// `{"notified": true}`.
     async fn notify(&self, title: String, body: String) -> CtlResult<Value>;
 
-    /// Spawns a subagent job and returns its id immediately (ticket #12).
+    /// Spawns a subagent job and returns its id immediately.
     async fn subagent_spawn(&self, _prompt: String) -> CtlResult<Value> {
         Err(CtlError::method(
             "subagent spawning is not available in this context",
         ))
     }
 
-    /// Blocks until a subagent job finishes and returns its answer (ticket #12).
+    /// Blocks until a subagent job finishes and returns its answer.
     async fn subagent_wait(&self, _id: String) -> CtlResult<Value> {
         Err(CtlError::method(
             "subagent waiting is not available in this context",
         ))
     }
 
-    /// Reports one subagent job's status (ticket #12).
+    /// Reports one subagent job's status.
     async fn subagent_status(&self, _id: String) -> CtlResult<Value> {
         Err(CtlError::method(
             "subagent status is not available in this context",
         ))
     }
 
-    /// Returns a resolved skill's metadata header plus body (ticket #11).
+    /// Returns a resolved skill's metadata header plus body.
     async fn skill(&self, _name: String) -> CtlResult<Value> {
         Err(CtlError::method(
             "skill invocation is not available in this context",
@@ -178,8 +177,8 @@ impl Notifier for DesktopNotifier {
 
 /// The default handler: host-side browser and notification methods.
 ///
-/// Subagent and skill methods keep the trait defaults until #11/#12 compose
-/// their own handler around this one.
+/// Subagent and skill methods keep the trait defaults; wrappers compose them
+/// around this handler.
 pub struct HostCtl {
     opener: Arc<dyn Opener>,
     notifier: Arc<dyn Notifier>,
@@ -269,11 +268,11 @@ pub fn method_documentation() -> Vec<(String, String)> {
         ),
         (
             "subagent --prompt <p> | --wait <id> | --status <id>".to_string(),
-            "Spawn, wait for, or inspect a subagent job (ticket #12).".to_string(),
+            "Spawn, wait for, or inspect a subagent job.".to_string(),
         ),
         (
             "skill <name>".to_string(),
-            "Print a resolved skill (ticket #11).".to_string(),
+            "Print a resolved skill.".to_string(),
         ),
     ]
 }

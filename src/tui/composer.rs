@@ -1,5 +1,4 @@
-//! Multiline composer (ticket #4 shell; `@` autocomplete and the skill picker
-//! arrive with ticket #9).
+//! Multiline composer.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::Style;
@@ -122,7 +121,7 @@ impl Composer {
     }
 
     /// Number of terminal rows the textarea wants: one per line, clamped to
-    /// the spec's 2–8 rows.
+    /// two to eight rows.
     pub fn rows(&self) -> u16 {
         (self.textarea.lines().len() as u16).clamp(2, 8)
     }

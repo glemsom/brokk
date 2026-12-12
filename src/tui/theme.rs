@@ -1,7 +1,7 @@
-//! Fixed brand palette shared by every TUI surface (ticket #4).
+//! Fixed brand palette shared by every TUI surface.
 //!
 //! The palette is deliberately a plain set of constants: the brand look is
-//! fixed for v1 and a `[theme]` config section may come later (ticket #14).
+//! fixed, and a `[theme]` config section may come later.
 //! Brokk owns the terminal's default foreground/background through OSC 10/11
 //! (see [`crate::tui::terminal`]); these constants are the single source of
 //! truth for both that takeover and every widget.

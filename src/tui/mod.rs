@@ -1,15 +1,13 @@
-//! Terminal UI shell (ticket #4): top rail, main window, trust rail, composer,
+//! Terminal UI shell: top rail, main window, trust rail, composer,
 //! and terminal ownership.
 //!
-//! The agent loop is wired in here (#8): each tab lazily owns an
+//! The agent loop is wired in here: each tab lazily owns an
 //! [`AgentRuntime`], composer submissions spawn turns, and one UI channel
 //! carries every tab's events into the event loop. Streaming assistant text is
 //! re-rendered as markdown each frame; tool runs, errors, notices, and live
 //! trust metrics all have distinct surfaces.
 //!
-//! Later tickets extend this module with settings (#14), composer
-//! autocomplete/queue (#15), and the final polish (#17). The seams those
-//! tickets need are deliberately small:
+//! The shell keeps its extension seams deliberately small:
 //!
 //! - [`TuiDeps`] is the only constructor input; add fields additively.
 //! - [`App::handle_key`], [`App::handle_mouse`], and [`App::handle_paste`]
@@ -64,10 +62,10 @@ use crate::tui::trust_panel::{Face, TrustInfo};
 
 /// Everything the TUI needs from the rest of the program.
 ///
-/// Additive by design: later tickets add settings and skill state here rather
-/// than introducing a second constructor.
+/// Additive by design: settings and skill state live here rather than in a
+/// second constructor.
 pub struct TuiDeps {
-    /// Shared configuration (settings edits land in ticket #14).
+    /// Shared configuration edited by the settings pane.
     pub config: Arc<RwLock<Config>>,
     /// This run's session (id + temp directory).
     pub session: crate::session::Session,
@@ -359,8 +357,7 @@ pub enum AppAction {
 
 /// The live TUI state.
 pub struct App {
-    /// Shared dependencies; retained for settings/model changes in later
-    /// tickets.
+    /// Shared dependencies, retained for settings/model changes.
     pub deps: TuiDeps,
     /// Open agent tabs; the main agent is always index 0.
     pub tabs: Vec<AgentTab>,
@@ -373,8 +370,8 @@ pub struct App {
     /// `@` file/folder picker anchored above the composer.
     pub autocomplete: Autocomplete,
     /// Queued messages that became due when their tab's turn ended; the event
-    /// loop drains these and calls [`App::start_turn_in`]. This is also the
-    /// seam ticket #12 (subagents) uses for its own tabs.
+    /// loop drains these and calls [`App::start_turn_in`]. Subagent tabs use the
+    /// same seam.
     pending_dispatches: Vec<(usize, String)>,
     /// Values shown in the trust rail.
     pub trust: TrustInfo,
@@ -562,8 +559,8 @@ impl App {
 
     /// Records a skill invocation in the trust rail.
     ///
-    /// Additive seam for #11: slash-command and `brokk ctl skill` paths call
-    /// this with `"user"` or `"workspace"`; the rail renders the U/W marker.
+    /// Slash-command and `brokk ctl skill` paths call this with `"user"` or
+    /// `"workspace"`; the rail renders the U/W marker.
     pub fn note_skill_invoked(&mut self, name: impl Into<String>, source: &str) {
         self.trust.note_skill(name, source);
     }
