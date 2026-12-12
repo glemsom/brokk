@@ -21,6 +21,7 @@ pub mod composer;
 pub mod controller;
 pub mod effects;
 pub mod graphics;
+pub mod inline_images;
 pub mod markdown;
 pub mod mission;
 pub mod palette;
@@ -63,6 +64,7 @@ use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
 use crate::tui::effects::{ChromeSnapshot, ChromeState, PointerShape, TerminalChrome};
+use crate::tui::inline_images::{InlineImage, InlineImageController, ZoomImage};
 use crate::tui::mission::{MissionControl, ToastStack};
 use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
@@ -70,7 +72,7 @@ use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
-    build_transcript_rows_at, tool_call_failed, Hitbox, HitboxAction, InteractionRegistry,
+    build_transcript_rows_with_cell, tool_call_failed, Hitbox, HitboxAction, InteractionRegistry,
     LinkTarget, RetryCall, ToolCard, TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL,
     PRIORITY_TRANSCRIPT,
 };
@@ -229,6 +231,9 @@ pub struct AgentTab {
     pub tool_blocks: HashMap<String, usize>,
     /// Tool block index -> structured status-card state (command, timer, outcome).
     pub tool_cards: HashMap<usize, ToolCard>,
+    /// User block index -> attachments recorded with that message, so the
+    /// transcript can reserve inline image rows after the text.
+    pub block_attachments: HashMap<usize, Vec<Attachment>>,
     /// Tool-card expansion keys expanded in this tab, keyed by stable call id.
     pub expanded_calls: HashSet<String>,
     /// Failed calls available for retry, keyed by provider call id. Populated
@@ -270,6 +275,7 @@ impl AgentTab {
             cancel: None,
             tool_blocks: HashMap::new(),
             tool_cards: HashMap::new(),
+            block_attachments: HashMap::new(),
             expanded_calls: HashSet::new(),
             retry_calls: HashMap::new(),
             queue: VecDeque::new(),
@@ -322,6 +328,9 @@ struct TranscriptCacheKey {
     streaming: usize,
     /// Whole elapsed seconds for running tool cards, so timers update in place.
     elapsed_secs: u64,
+    /// Cell size used for inline image aspect-ratio layout.
+    cell_width: u16,
+    cell_height: u16,
     /// Busy tabs hide the retry affordance, so it invalidates cached artifacts.
     busy: bool,
 }
@@ -564,6 +573,14 @@ pub struct App {
     capabilities: effects::Capabilities,
     /// Pixel chrome state (debounce + graphics layer).
     chrome: graphics::ChromeController,
+    /// Inline transcript images and their cached placements.
+    inline: InlineImageController,
+    /// Image blocks reserved by the last rendered transcript.
+    pub inline_images: Vec<InlineImage>,
+    /// Open zoom overlay, if any.
+    pub zoom: Option<ZoomImage>,
+    /// Screen rectangle of the zoom overlay from the last frame.
+    pub zoom_rect: Option<Rect>,
     /// First reported usage instant, for the measured tok/s window.
     usage_started: Option<Instant>,
     /// Terminal chrome state machine (title, progress, notifications).
@@ -660,6 +677,10 @@ impl App {
             spinner: 0,
             capabilities: effects::Capabilities::text_only(),
             chrome: graphics::ChromeController::default(),
+            inline: InlineImageController::default(),
+            inline_images: Vec::new(),
+            zoom: None,
+            zoom_rect: None,
             usage_started: None,
             terminal_chrome: TerminalChrome::new(notifications),
             chrome_interrupted: false,
@@ -748,6 +769,89 @@ impl App {
         for effect in self.chrome.take_effects() {
             effects.emit(effect);
         }
+        for effect in self.inline.take_effects() {
+            effects.emit(effect);
+        }
+    }
+
+    /// The inline-image controller (diagnostics/tests).
+    pub fn inline_controller(&self) -> &InlineImageController {
+        &self.inline
+    }
+
+    /// Whether inline images may be drawn for the current UI state.
+    fn inline_visible(&self) -> bool {
+        self.settings.is_none() && !self.palette.open && !self.picker.open
+    }
+
+    /// Re-plans inline images after the transcript layout is known.
+    fn update_inline_images(&mut self) {
+        let cell = self
+            .capabilities
+            .cell_size
+            .unwrap_or(graphics::DEFAULT_CELL_SIZE);
+        self.inline.set_cell_size(cell);
+        if !self.inline_visible() {
+            self.inline.hide();
+            return;
+        }
+        if let Some(zoom) = &self.zoom {
+            let rect = self.zoom_rect.unwrap_or_else(|| {
+                inline_images::zoom_rect(&zoom.attachment, self.layout.main, cell)
+            });
+            self.inline.update_zoom(zoom, rect, &self.capabilities);
+            return;
+        }
+        let images = self.inline_images.clone();
+        self.inline.update_inline(
+            &images,
+            self.scroll,
+            self.layout.main_inner,
+            &self.capabilities,
+        );
+    }
+
+    /// Opens the zoom overlay for an attachment id in the active tab.
+    pub fn open_zoom(&mut self, id: &str) -> bool {
+        let attachment = self
+            .active()
+            .block_attachments
+            .values()
+            .flatten()
+            .find(|attachment| attachment.id == id)
+            .cloned();
+        match attachment {
+            Some(attachment) => {
+                self.zoom = Some(ZoomImage::new(attachment));
+                self.zoom_rect = None;
+                true
+            }
+            None => {
+                self.set_status("image is no longer available", Duration::from_secs(3));
+                false
+            }
+        }
+    }
+
+    /// Closes the zoom overlay without touching transcript scroll, selection,
+    /// or tab state.
+    pub fn close_zoom(&mut self) {
+        if self.zoom.take().is_some() {
+            self.zoom_rect = None;
+        }
+    }
+
+    /// Whether the zoom overlay is open.
+    pub fn zoom_open(&self) -> bool {
+        self.zoom.is_some()
+    }
+
+    /// Drops every inline placement immediately (tab switch/overlay/explicit
+    /// cleanup). Cached image bytes are released too.
+    pub fn clear_inline_images(&mut self) {
+        self.inline.clear();
+        self.inline_images.clear();
+        self.close_zoom();
     }
 
     /// The active tab.
@@ -868,6 +972,7 @@ impl App {
 
     /// Opens the settings overlay over a snapshot of the shared config.
     pub fn open_settings(&mut self) {
+        self.clear_inline_images();
         let config = self
             .deps
             .config
@@ -967,6 +1072,9 @@ impl App {
     /// Switches to a tab by index.
     pub fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
+            if index != self.active_tab {
+                self.clear_inline_images();
+            }
             self.active_tab = index;
             self.scroll = 0;
             self.follow_tail = true;
@@ -1082,6 +1190,7 @@ impl App {
         // already returned above, so they keep input ownership.
         if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.autocomplete.close();
+            self.clear_inline_images();
             self.palette.open();
             return AppAction::None;
         }
@@ -1232,6 +1341,10 @@ impl App {
                 return AppAction::None;
             }
             KeyCode::Esc => {
+                if self.zoom.take().is_some() {
+                    self.zoom_rect = None;
+                    return AppAction::None;
+                }
                 if let Some(cancel) = self.tabs[self.active_tab].cancel.clone() {
                     cancel.cancel();
                     self.chrome_interrupted = true;
@@ -1297,6 +1410,7 @@ impl App {
                 }
                 if !text.trim().is_empty() || !self.attachments.is_empty() {
                     let body = user_block_body(&text, &self.attachments);
+                    let recorded = self.attachments.clone();
                     let tab = &mut self.tabs[self.active_tab];
                     if tab
                         .blocks
@@ -1304,11 +1418,16 @@ impl App {
                         .is_some_and(|block| block.kind == BlockKind::Welcome)
                     {
                         tab.blocks.clear();
+                        tab.block_attachments.clear();
                     }
+                    let index = tab.blocks.len();
                     tab.blocks.push(TranscriptBlock {
                         kind: BlockKind::User,
                         body,
                     });
+                    if !recorded.is_empty() {
+                        tab.block_attachments.insert(index, recorded);
+                    }
                     tab.revision = tab.revision.wrapping_add(1);
                     self.scroll_to_end();
                     AppAction::Submit(text)
@@ -1327,6 +1446,7 @@ impl App {
         if self.active_tab != 0 {
             return;
         }
+        self.clear_inline_images();
         let catalog = {
             let mut loader = self
                 .deps
@@ -1396,6 +1516,7 @@ impl App {
                 .is_some_and(|block| block.kind == BlockKind::Welcome)
             {
                 tab.blocks.clear();
+                tab.block_attachments.clear();
             }
             tab.blocks.push(TranscriptBlock {
                 kind: BlockKind::Skill,
@@ -1586,6 +1707,15 @@ impl App {
         if self.mission.open {
             return self.handle_mission_mouse(mouse);
         }
+        // The zoom overlay is modal for pointer input: any left click dismisses
+        // it and is consumed so it cannot start a transcript selection behind
+        // the image.
+        if self.zoom.is_some() {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.close_zoom();
+            }
+            return AppAction::None;
+        }
 
         let layout = self.layout;
         let point = (mouse.column, mouse.row).into();
@@ -1721,6 +1851,10 @@ impl App {
                 if self.follow_tail {
                     self.scroll_to_end();
                 }
+                AppAction::None
+            }
+            HitboxAction::ZoomImage { id } => {
+                self.open_zoom(id);
                 AppAction::None
             }
             HitboxAction::OpenLink(target) => {
@@ -2014,6 +2148,7 @@ impl App {
                 .is_some_and(|block| block.kind == BlockKind::Welcome)
             {
                 tab.blocks.clear();
+                tab.block_attachments.clear();
                 tab.revision = tab.revision.wrapping_add(1);
             }
         }
@@ -2209,10 +2344,15 @@ impl App {
                     }
                     let queued = tab.queue.pop_front();
                     if let Some(message) = &queued {
+                        let index = tab.blocks.len();
                         tab.blocks.push(TranscriptBlock {
                             kind: BlockKind::User,
                             body: user_block_body(&message.text, &message.attachments),
                         });
+                        if !message.attachments.is_empty() {
+                            tab.block_attachments
+                                .insert(index, message.attachments.clone());
+                        }
                     }
                     (tab.runtime.as_ref().map(AgentRuntime::turns_used), queued)
                 };
@@ -2563,6 +2703,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_skill_picker(frame, &areas, app);
     app.autocomplete.render(frame, autocomplete_anchor(&areas));
     app.toast_hitboxes = mission::render_toasts(frame, areas.main, &app.toasts);
+    if app.zoom.is_some() {
+        render_zoom(frame, frame.area(), app);
+    } else {
+        app.zoom_rect = None;
+    }
     let overlay_area = frame.area();
     palette::render(frame, overlay_area, &app.palette);
     if app.settings.is_some() {
@@ -2582,6 +2727,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.compose_interaction(frame.area());
     app.layout = areas;
     app.update_chrome();
+    app.update_inline_images();
 }
 
 fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
@@ -2723,6 +2869,10 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
 
     let width = inner.width as usize;
     let now = Instant::now();
+    let cell = app
+        .capabilities
+        .cell_size
+        .unwrap_or(graphics::DEFAULT_CELL_SIZE);
     let tab_index = app.active_tab.min(app.tabs.len() - 1);
     let elapsed_secs = app.tabs[tab_index]
         .tool_cards
@@ -2741,6 +2891,8 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
             .as_ref()
             .map_or(0, String::len),
         elapsed_secs,
+        cell_width: cell.width,
+        cell_height: cell.height,
         busy: app.tabs[tab_index].is_busy(),
     };
     let welcome = {
@@ -2756,8 +2908,9 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         })
     } else {
         let tab = &app.tabs[tab_index];
-        app.transcript_cache
-            .artifact(key, now, || build_transcript_rows_at(tab, width, now))
+        app.transcript_cache.artifact(key, now, || {
+            build_transcript_rows_with_cell(tab, width, now, cell)
+        })
     };
     let rows: &[TranscriptRow] = &artifact.rows;
 
@@ -2784,7 +2937,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         inner,
         app.scroll,
     );
-    let lines: Vec<Line<'static>> = rows
+    let mut lines: Vec<Line<'static>> = rows
         .iter()
         .enumerate()
         .map(|(index, row)| {
@@ -2793,7 +2946,22 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
             transcript::styled_transcript_row_with_hover(row, index, &app.selection, hover)
         })
         .collect();
+    if app.capabilities.is_graphics_usable() {
+        // The pixel image covers the reserved block; blank the text placeholder
+        // so it never bleeds through transparent parts of the image.
+        for image in &artifact.images {
+            let start = image.top_row.min(lines.len());
+            let end = image
+                .top_row
+                .saturating_add(image.reserved_rows as usize)
+                .min(lines.len());
+            for line in &mut lines[start..end] {
+                *line = Line::from("");
+            }
+        }
+    }
     app.rendered_rows = artifact.plain_rows();
+    app.inline_images = artifact.images.clone();
     app.transcript_hitboxes = artifact.screen_hitboxes(inner, app.scroll);
 
     frame.render_widget(
@@ -2802,6 +2970,61 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
             .scroll((app.scroll.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
+}
+
+/// Draws the centered zoom overlay and records the inner rect for pixel
+/// placement. The overlay owns only this frame; scroll, selection, and tab
+/// state are untouched.
+fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let Some(zoom) = app.zoom.as_ref() else {
+        return;
+    };
+    if area.width < 8 || area.height < 5 {
+        return;
+    }
+    let cell = app
+        .capabilities
+        .cell_size
+        .unwrap_or(graphics::DEFAULT_CELL_SIZE);
+    let outer = inline_images::zoom_rect(&zoom.attachment, area, cell);
+    if outer.width < 4 || outer.height < 3 {
+        return;
+    }
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent_dim())
+        .style(Style::default().bg(theme::PANEL))
+        .title(Span::styled(" image ", theme::accent_bold()))
+        .title_bottom(Line::from(Span::styled(
+            " Esc or click to close ",
+            theme::muted(),
+        )));
+    let inner = block.inner(outer);
+    frame.render_widget(Clear, outer);
+    frame.render_widget(block, outer);
+    if inner.width > 0 && inner.height > 0 {
+        if app.capabilities.is_graphics_usable() {
+            app.zoom_rect = Some(inner);
+        } else {
+            let lines = vec![
+                Line::from(Span::styled(
+                    inline_images::display_name(&zoom.attachment),
+                    theme::text(),
+                )),
+                Line::from(Span::styled(
+                    inline_images::metadata_label(&zoom.attachment),
+                    theme::muted(),
+                )),
+            ];
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .alignment(Alignment::Center)
+                    .style(Style::default().bg(theme::PANEL)),
+                inner,
+            );
+            app.zoom_rect = None;
+        }
+    }
 }
 
 fn status_style(text: &str) -> Style {
@@ -3357,6 +3580,54 @@ mod tests {
         cursor.into_inner()
     }
 
+    fn test_attachment(app: &App, id: &str, width: u32, height: u32) -> Attachment {
+        let dir = attachment::attachments_dir(&app.deps.session);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{id}.png"));
+        let data = png_bytes(width, height);
+        std::fs::write(&path, &data).unwrap();
+        Attachment {
+            id: id.to_string(),
+            mime: "image/png".to_string(),
+            bytes: data.len(),
+            width,
+            height,
+            path,
+            origin: AttachmentOrigin::Paste,
+            animated: false,
+            note: None,
+        }
+    }
+
+    fn push_user_image(app: &mut App, text: &str, attachment: Attachment) {
+        let tab = &mut app.tabs[0];
+        tab.blocks.clear();
+        tab.block_attachments.clear();
+        let index = tab.blocks.len();
+        tab.blocks.push(TranscriptBlock {
+            kind: BlockKind::User,
+            body: user_block_body(text, std::slice::from_ref(&attachment)),
+        });
+        tab.block_attachments.insert(index, vec![attachment]);
+        tab.revision = tab.revision.wrapping_add(1);
+        app.scroll_to_end();
+    }
+
+    fn click_point(app: &mut App, column: u16, row: u16) {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
     #[test]
     fn attaching_an_image_adds_a_chip_and_ctrl_x_removes_it() {
         let mut app = sample_app();
@@ -3735,6 +4006,207 @@ mod tests {
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 0);
         assert!(flush_graphics(&mut app).is_empty());
+    }
+
+    #[test]
+    fn inline_image_placeholder_snapshots_cover_wide_and_narrow_transcripts() {
+        let mut app = sample_app();
+        let attachment = Attachment {
+            id: "diagram".to_string(),
+            mime: "image/png".to_string(),
+            bytes: 2048,
+            width: 800,
+            height: 400,
+            path: PathBuf::from("/tmp/attachments/diagram.png"),
+            origin: AttachmentOrigin::Paste,
+            animated: false,
+            note: None,
+        };
+        push_user_image(&mut app, "what is this?", attachment);
+
+        insta::assert_snapshot!("inline_image_placeholder_120x30", draw(&mut app, 120, 30));
+        insta::assert_snapshot!("inline_image_placeholder_60x24", draw(&mut app, 60, 24));
+    }
+
+    #[test]
+    fn inline_image_click_opens_zoom_and_esc_restores_transcript_state() {
+        let mut app = sample_app();
+        let attachment = test_attachment(&app, "zoom-demo", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+        draw(&mut app, 120, 30);
+        let hitbox = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| matches!(hitbox.action, HitboxAction::ZoomImage { .. }))
+            .cloned()
+            .expect("inline image hitbox");
+        let scroll = app.scroll;
+        let selection_empty = app.selection.is_empty();
+        let tab = app.active_tab;
+
+        click_point(&mut app, hitbox.rect.x + 1, hitbox.rect.y + 1);
+
+        assert!(app.zoom_open());
+        assert_eq!(app.scroll, scroll, "zoom must not move the transcript");
+        assert_eq!(app.selection.is_empty(), selection_empty);
+        assert_eq!(app.active_tab, tab);
+
+        let text = draw(&mut app, 120, 30);
+        assert!(text.contains("Esc or click to close"), "{text}");
+
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.zoom_open(), "Esc closes the zoom");
+        assert_eq!(app.scroll, scroll);
+        assert_eq!(app.active_tab, tab);
+    }
+
+    #[test]
+    fn clicking_the_zoom_overlay_closes_it_without_selecting() {
+        let mut app = sample_app();
+        let attachment = test_attachment(&app, "zoom-click", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+        draw(&mut app, 120, 30);
+        app.open_zoom("zoom-click");
+        draw(&mut app, 120, 30);
+        assert!(app.zoom_open());
+
+        click_point(&mut app, 60, 15);
+
+        assert!(!app.zoom_open());
+        assert!(app.selection.is_empty());
+    }
+
+    #[test]
+    fn graphical_inline_images_place_once_and_clear_on_overlay_and_tab_switch() {
+        let mut app = graphical_app();
+        let attachment = test_attachment(&app, "inline-graphics", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+
+        draw(&mut app, 120, 40);
+        assert_eq!(app.inline_controller().placement_count(), 1);
+        let effects = flush_graphics(&mut app);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("a=t,f=100")
+            )),
+            "the visible image is transmitted: {effects:?}"
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence)
+                    if sequence.contains("a=p") && sequence.contains("x=0,y=0")
+            )),
+            "a sliced placement is emitted: {effects:?}"
+        );
+
+        // An unchanged frame emits nothing for inline images: no retransmission.
+        draw(&mut app, 120, 40);
+        assert!(
+            app.inline.take_effects().is_empty(),
+            "cached image is reused"
+        );
+
+        // Opening an overlay removes inline placements immediately.
+        app.palette.open = true;
+        draw(&mut app, 120, 40);
+        assert_eq!(app.inline_controller().placement_count(), 0);
+        let effects = flush_graphics(&mut app);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("a=d,d=p")
+            )),
+            "the placement is deleted: {effects:?}"
+        );
+
+        // A tab switch clears the controller and its cache.
+        app.palette.open = false;
+        draw(&mut app, 120, 40);
+        assert_eq!(app.inline_controller().placement_count(), 1);
+        app.tabs.push(AgentTab::new("sub", "subagent"));
+        app.activate_tab(1);
+        let effects = flush_graphics(&mut app);
+        assert_eq!(app.inline_controller().placement_count(), 0);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("a=d,d=i")
+            )),
+            "tab switch deletes the image: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn graphical_zoom_removes_inline_placements_and_restores_them_on_close() {
+        let mut app = graphical_app();
+        let attachment = test_attachment(&app, "zoom-graphics", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.inline_controller().placement_count(), 1);
+        flush_graphics(&mut app);
+
+        app.open_zoom("zoom-graphics");
+        draw(&mut app, 120, 40);
+        let effects = flush_graphics(&mut app);
+        assert_eq!(app.inline_controller().placement_count(), 1);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence)
+                    if sequence.contains("a=p") && sequence.contains("z=10")
+            )),
+            "zoom is drawn above text: {effects:?}"
+        );
+
+        app.close_zoom();
+        draw(&mut app, 120, 40);
+        let effects = flush_graphics(&mut app);
+        assert_eq!(app.inline_controller().placement_count(), 1);
+        assert!(
+            !effects.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(sequence) if sequence.contains("z=10")
+            )),
+            "zoom placement is gone: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn text_only_terminals_show_the_placeholder_and_plan_no_inline_pixels() {
+        let mut app = sample_app();
+        let attachment = test_attachment(&app, "text-only-image", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("text-only-image.png"), "{text}");
+        assert!(text.contains("PNG"), "{text}");
+        assert!(text.contains("80×40"), "{text}");
+        assert_eq!(app.inline_controller().placement_count(), 0);
+        assert!(flush_graphics(&mut app).is_empty());
+    }
+
+    #[test]
+    fn effects_cleanup_removes_every_inline_placement_on_exit_or_panic() {
+        let mut app = graphical_app();
+        let attachment = test_attachment(&app, "cleanup-image", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.inline_controller().placement_count(), 1);
+
+        let caps = app.capabilities.clone();
+        let mut emitter =
+            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, false);
+        app.flush_graphics(&mut emitter);
+        emitter.cleanup();
+        let recorded = emitter.recording_effects().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|effect| matches!(effect, effects::Effect::CleanupGraphics)),
+            "terminal cleanup is emitted: {recorded:?}"
+        );
     }
 
     #[test]
@@ -5877,6 +6349,8 @@ mod tests {
             blocks: 1,
             streaming: 4,
             elapsed_secs: 0,
+            cell_width: 8,
+            cell_height: 16,
             busy: false,
         };
         let _ = cache.artifact(key, start, || {

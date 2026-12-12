@@ -508,6 +508,7 @@ impl App {
     /// Opens mission control over the current tabs.
     pub fn open_mission_control(&mut self) {
         self.autocomplete.close();
+        self.clear_inline_images();
         self.toasts.set_hover(None, Instant::now());
         self.mission.open(self.tabs.len(), self.active_tab);
     }

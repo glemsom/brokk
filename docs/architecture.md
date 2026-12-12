@@ -44,6 +44,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
+| `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/tui/markdown.rs` | brand markdown styling, code/diff cards, and width-aware tables |
@@ -572,9 +573,10 @@ pub struct Placement {
     pub key: GraphicKey,
     pub id: ImageId,
     pub z: i32,                 // negative draws behind text
-    pub mode: PlacementMode,    // Absolute { x,y,w,h } | Placeholder { x,y }
+    pub mode: PlacementMode,    // Absolute { x,y,w,h } | Sliced { .. } | Placeholder { x,y }
     pub bytes_hash: u64,
 }
+pub struct SourceRect { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
 pub struct GraphicsLayer { /* next_id, placements, bounded cache, commands */ }
 impl GraphicsLayer {
     pub fn place(&mut self, key, z, mode, bytes: &[u8]) -> &Placement;
@@ -639,12 +641,43 @@ Integration rules:
   Unchanged surfaces also keep their image id and cache entry, so an idle or
   same-size frame neither regenerates nor re-transmits PNGs.
 
+### Inline transcript images and zoom
+
+Attachments recorded by ticket 41 are referenced from the tab by user-block
+index (`AgentTab::block_attachments`). `tui/transcript.rs` reserves a stable
+image block after each user message and records its geometry in
+`TranscriptArtifact::images` plus a `HitboxAction::ZoomImage` hitbox. The block
+height is computed from the image's pixel aspect ratio and the terminal cell
+size, so streaming text never changes the image's shape or position.
+
+`tui/inline_images.rs` owns the pixel side:
+
+- `InlineImageController` plans absolute/sliced placements from the transcript
+  scroll offset and the visible transcript rectangle. Only the visible slice of
+  a partially scrolled image is placed, using the kitty source rectangle
+  (`x`, `y`, `w`, `h` in pixels) with `c`/`r` display cells.
+- Graphic keys include the attachment id and the display size class
+  (`img:<id>@<w>x<h>`). Scrolling changes only the placement, never the key, so
+  an off-screen image loses its placement (`d=p`) while its transmission stays
+  cached; scrolling back re-places it without retransmitting.
+- Placements are cleared on tab switch, settings/palette/picker open, zoom
+  open/close, and controller reset. Clean exit and panic still rely on the
+  shared effects `CleanupGraphics` delete-all sequence.
+- The zoom overlay is drawn as a centered text block; when graphics are usable
+  the same source is placed at positive z inside the overlay. `Esc` or any left
+  click closes it and is consumed by the overlay, so transcript scroll,
+  selection, and the active tab are untouched.
+- Terminals without graphics (or in a multiplexer) never emit pixel escapes.
+  The artifact keeps the readable text placeholder: display filename, MIME
+  type, byte size, and pixel dimensions, with a `click to zoom` hint.
+
 ### Transcript artifact and interaction registry
 
 `tui/transcript.rs` renders one tab into a `TranscriptArtifact`: ordered
 `TranscriptRow`s (`text` is the exact plain copy text, `spans` the styled
 rendering, `links` future rich metadata) plus transcript-relative `Hitbox`es.
-The same module owns welcome/landing rows, text wrapping, markdown row
+`TranscriptArtifact::images` carries the inline image blocks reserved after user
+messages. The same module owns welcome/landing rows, text wrapping, markdown row
 assembly, and tool-card body formatting, so there is one source of truth for
 what the transcript says and where it is.
 

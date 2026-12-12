@@ -21,10 +21,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::inline_images::{self, InlineImage};
 use super::markdown;
 use super::selection::Selection;
 use super::theme;
 use super::{AgentTab, BlockKind};
+use crate::attachment::Attachment;
 use crate::bash::BashOutcome;
 
 /// Output longer than this many logical lines collapses by default.
@@ -306,6 +308,11 @@ pub enum HitboxAction {
     FocusToast(usize),
     /// Focus a mission-control card.
     MissionCard(usize),
+    /// Open the zoom overlay for an inline attachment.
+    ZoomImage {
+        /// Stable attachment id.
+        id: String,
+    },
 }
 
 /// A clickable rectangle in either transcript or screen space.
@@ -328,6 +335,8 @@ pub struct TranscriptArtifact {
     pub rows: Vec<TranscriptRow>,
     /// Hitboxes in transcript row/column space (`rect.y` is the row index).
     pub hitboxes: Vec<Hitbox>,
+    /// Inline image blocks reserved in the rows, in display order.
+    pub images: Vec<InlineImage>,
 }
 
 impl TranscriptArtifact {
@@ -336,6 +345,7 @@ impl TranscriptArtifact {
         Self {
             rows,
             hitboxes: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -353,18 +363,20 @@ impl TranscriptArtifact {
         self.hitboxes
             .iter()
             .filter_map(|hitbox| {
-                let row = hitbox.rect.y as usize;
-                let visible_row = row.checked_sub(scroll)?;
-                if visible_row >= area.height as usize {
+                let top = hitbox.rect.y as isize - scroll as isize;
+                let bottom = top.saturating_add(hitbox.rect.height as isize);
+                let visible_top = top.max(0);
+                let visible_bottom = bottom.min(area.height as isize);
+                if visible_bottom <= visible_top {
                     return None;
                 }
                 let x = area.x.checked_add(hitbox.rect.x)?;
-                let y = area.y.checked_add(visible_row as u16)?;
+                let y = area.y.checked_add(visible_top as u16)?;
                 if x >= area.right() {
                     return None;
                 }
                 let width = hitbox.rect.width.min(area.right() - x);
-                let height = hitbox.rect.height.min(1);
+                let height = (visible_bottom - visible_top) as u16;
                 if width == 0 || height == 0 {
                     return None;
                 }
@@ -614,6 +626,59 @@ pub(crate) fn error_heading(message: &str) -> &'static str {
     } else {
         "✖ error"
     }
+}
+
+/// Appends the text placeholder rows for one attached image and records the
+/// inline image geometry plus its zoom hitbox.
+fn append_attachment_rows(
+    artifact: &mut TranscriptArtifact,
+    attachment: &Attachment,
+    width: usize,
+    cell: super::effects::CellSize,
+) {
+    let (display_width, image_rows) = inline_images::inline_cells(attachment, width, cell);
+    let reserved_rows = image_rows.max(inline_images::MIN_PLACEHOLDER_ROWS);
+    let top_row = artifact.rows.len();
+    let placeholder = inline_images::placeholder_rows(attachment, display_width, reserved_rows);
+    let mut lines = placeholder.lines();
+    let available = reserved_rows as usize;
+    if lines.len() > available {
+        lines.truncate(available);
+    }
+    while lines.len() < available {
+        lines.push(String::new());
+    }
+    for (index, line) in lines.into_iter().enumerate() {
+        let style = if index == 0 {
+            theme::border()
+        } else {
+            theme::muted()
+        };
+        artifact.rows.push(plain_row(line, style));
+    }
+
+    let rect_width = display_width.min(width.max(1).min(u16::MAX as usize) as u16);
+    artifact.hitboxes.push(Hitbox {
+        rect: Rect::new(
+            0,
+            top_row.min(u16::MAX as usize) as u16,
+            rect_width,
+            reserved_rows,
+        ),
+        action: HitboxAction::ZoomImage {
+            id: attachment.id.clone(),
+        },
+        priority: PRIORITY_TRANSCRIPT,
+        z: 1,
+    });
+    artifact.images.push(InlineImage {
+        attachment: attachment.clone(),
+        top_row,
+        rows: image_rows,
+        reserved_rows,
+        display_width,
+    });
+    artifact.rows.push(blank_row());
 }
 
 fn append_block_rows(artifact: &mut TranscriptArtifact, kind: BlockKind, body: &str, width: usize) {
@@ -916,6 +981,17 @@ pub fn build_transcript_rows(tab: &AgentTab, width: usize) -> TranscriptArtifact
 
 /// Builds the structured artifact using `now` for live tool-call timers.
 pub fn build_transcript_rows_at(tab: &AgentTab, width: usize, now: Instant) -> TranscriptArtifact {
+    build_transcript_rows_with_cell(tab, width, now, super::graphics::DEFAULT_CELL_SIZE)
+}
+
+/// Builds the structured artifact with an explicit terminal cell size, so
+/// inline images keep their pixel aspect ratio on the target terminal.
+pub fn build_transcript_rows_with_cell(
+    tab: &AgentTab,
+    width: usize,
+    now: Instant,
+    cell: super::effects::CellSize,
+) -> TranscriptArtifact {
     let mut artifact = TranscriptArtifact::default();
     for (index, block) in tab.blocks.iter().enumerate() {
         match tab.tool_cards.get(&index) {
@@ -927,7 +1003,14 @@ pub fn build_transcript_rows_at(tab: &AgentTab, width: usize, now: Instant) -> T
                 width,
                 now,
             ),
-            None => append_block_rows(&mut artifact, block.kind, &block.body, width),
+            None => {
+                append_block_rows(&mut artifact, block.kind, &block.body, width);
+                if let Some(attachments) = tab.block_attachments.get(&index) {
+                    for attachment in attachments {
+                        append_attachment_rows(&mut artifact, attachment, width, cell);
+                    }
+                }
+            }
         }
     }
     if let Some(streaming) = &tab.streaming {
@@ -1383,6 +1466,29 @@ mod tests {
         assert!(artifact.screen_hitboxes(area, 3).is_empty());
     }
 
+    #[test]
+    fn multi_row_hitboxes_clip_to_the_visible_part_of_a_scrolled_image() {
+        let mut artifact = TranscriptArtifact::default();
+        artifact.hitboxes.push(hit(
+            Rect::new(0, 0, 20, 8),
+            PRIORITY_TRANSCRIPT,
+            0,
+            HitboxAction::ZoomImage { id: "demo".into() },
+        ));
+        let area = Rect::new(0, 10, 40, 6);
+
+        let visible = artifact.screen_hitboxes(area, 0);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].rect, Rect::new(0, 10, 20, 6));
+
+        // Only the last two rows of the image remain visible at scroll 6.
+        let visible = artifact.screen_hitboxes(area, 6);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].rect, Rect::new(0, 10, 20, 2));
+
+        assert!(artifact.screen_hitboxes(area, 8).is_empty());
+    }
+
     fn outcome_with_lines(lines: &[String], exit_code: i32) -> BashOutcome {
         BashOutcome {
             exit_code: Some(exit_code),
@@ -1396,6 +1502,74 @@ mod tests {
             timed_out: false,
             interrupted: false,
         }
+    }
+
+    fn image_attachment(id: &str, width: u32, height: u32) -> Attachment {
+        Attachment {
+            id: id.to_string(),
+            mime: "image/png".to_string(),
+            bytes: 2048,
+            width,
+            height,
+            path: PathBuf::from(format!("/tmp/attachments/{id}.png")),
+            origin: crate::attachment::AttachmentOrigin::Paste,
+            animated: false,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn user_message_attachment_reserves_an_image_block_after_the_text() {
+        let mut tab = AgentTab::new("main", "main");
+        tab.blocks.push(super::super::TranscriptBlock {
+            kind: BlockKind::User,
+            body: "what is this?".to_string(),
+        });
+        tab.block_attachments
+            .insert(0, vec![image_attachment("demo", 800, 400)]);
+
+        let artifact = build_transcript_rows(&tab, 80);
+
+        assert_eq!(artifact.images.len(), 1);
+        let image = &artifact.images[0];
+        assert!(image.top_row > 0, "the image follows the user text");
+        assert_eq!(image.attachment.id, "demo");
+        assert!(image.display_width <= 56);
+        assert!(image.rows >= 1);
+        assert!(image.reserved_rows >= image.rows);
+        assert!(
+            artifact
+                .hitboxes
+                .iter()
+                .any(|hitbox| hitbox.action == HitboxAction::ZoomImage { id: "demo".into() }),
+            "the whole placeholder is a zoom target: {:?}",
+            artifact.hitboxes
+        );
+        let visible = artifact.plain_rows().join("\n");
+        assert!(visible.contains("demo.png"), "{visible}");
+        assert!(visible.contains("PNG"), "{visible}");
+        assert!(visible.contains("800×400"), "{visible}");
+        assert!(!visible.contains('\u{1b}'), "escape sequence in rows");
+    }
+
+    #[test]
+    fn inline_image_rows_stay_stable_while_only_text_streams() {
+        let mut tab = AgentTab::new("main", "main");
+        tab.blocks.push(super::super::TranscriptBlock {
+            kind: BlockKind::User,
+            body: "look".to_string(),
+        });
+        tab.block_attachments
+            .insert(0, vec![image_attachment("stable", 800, 400)]);
+        let first = build_transcript_rows(&tab, 80);
+        let first_top = first.images[0].top_row;
+        let first_rows = first.images[0].reserved_rows;
+
+        tab.streaming = Some("streaming answer text".to_string());
+        let second = build_transcript_rows(&tab, 80);
+
+        assert_eq!(second.images[0].top_row, first_top);
+        assert_eq!(second.images[0].reserved_rows, first_rows);
     }
 
     fn tool_tab(card: ToolCard) -> AgentTab {
