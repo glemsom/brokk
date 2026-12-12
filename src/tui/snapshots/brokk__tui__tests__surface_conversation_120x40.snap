@@ -4,11 +4,11 @@ expression: text
 ---
   ▸ main (main orchestrator)                                                                                            
   ⌂ workspace · ● live 250ms                                                                    ◆ gpt-5  ·  kitty-gfx   
-╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭─ TRUST & TELEMETRY ────────╮
-│▸ you                                                                                  │ │╭ FACE ────────────────────╮│
-││ Summarise the repo and show a table                                                  │ ││                          ││
-│                                                                                       │ ││      ◈  B R O K K  ◈     ││
-│◆ brokk                                                                                │ │╰──────────────────────────╯│
+╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
+│▸ you                                                                                  │ │                            │
+││ Summarise the repo and show a table                                                  │ │          ◈ BROKK ◈         │
+│                                                                                       │ │                            │
+│◆ brokk                                                                                │ │                            │
 │▍ Ship report 🚀                                                                        │ │                            │
 │                                                                                       │ │╭ SANDBOX POSTURE ─────────╮│
 │Brokk streams answers and renders inline code.                                         │ ││🛡 BUBBLEWRAP (isolated)   ││
@@ -16,24 +16,24 @@ expression: text
 │- fast sandboxed bash                                                                  │ │╰──────────────────────────╯│
 │- docs (https://example.com)                                                           │ │                            │
 │                                                                                       │ │╭ TELEMETRY ───────────────╮│
-│┌──────────┬──────────┐                                                                │ ││Cache Hit  86.6%          ││
-││ Surface  │ State    │                                                                │ ││▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱││
-│├──────────┼──────────┤                                                                │ ││Turns  14 / 50            ││
-││ trust    │ ✅  live  │                                                                │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-││ composer │ ✅  ready │                                                                │ ││IN  46.9k    OUT  8.2k    ││
-│└──────────┴──────────┘                                                                │ ││Ctx 55.1k/200.0k 27.6%    ││
-│                                                                                       │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│fn main() {                                                                            │ │╰──────────────────────────╯│
-│    println!("hello");                                                                 │ │                            │
-│}                                                                                      │ │╭ SESSION & VCS PROVENANCE ╮│
-│                                                                                       │ ││Git Branch  ⑂ main        ││
-│> Everything stays calm under pressure.                                                │ ││Session GUID        [copy]││
-│                                                                                       │ ││018f0a2c-1234-7abc-9def-01││
-│⌘ bash                                                                                 │ ││23456789ab                ││
-││ $ rg --files                                                                         │ ││Temp Path           [copy]││
-││ ✓ exit 0 · 812 bytes · 24 lines                                                      │ ││/run/brokk/018f0a2c       ││
-││ src/main.rs                                                                          │ │╰──────────────────────────╯│
-││ src/tui/mod.rs                                                                       │ │                            │
+│┌──────────┬──────────┐                                                                │ ││Model  gpt-5              ││
+││ Surface  │ State    │                                                                │ ││Cache Hit  86.6%          ││
+│├──────────┼──────────┤                                                                │ ││▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱││
+││ trust    │ ✅  live  │                                                                │ ││Turns  14 / 50            ││
+││ composer │ ✅  ready │                                                                │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│└──────────┴──────────┘                                                                │ ││IN  46.9k    OUT  8.2k    ││
+│                                                                                       │ ││Ctx 55.1k/200.0k 27.6%    ││
+│fn main() {                                                                            │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│    println!("hello");                                                                 │ │╰──────────────────────────╯│
+│}                                                                                      │ │                            │
+│                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
+│> Everything stays calm under pressure.                                                │ ││Git Branch  ⑂ main        ││
+│                                                                                       │ ││Session GUID        [copy]││
+│⌘ bash                                                                                 │ ││018f0a2c-1234-7abc-9def-01││
+││ $ rg --files                                                                         │ ││23456789ab                ││
+││ ✓ exit 0 · 812 bytes · 24 lines                                                      │ ││Temp Path           [copy]││
+││ src/main.rs                                                                          │ ││/run/brokk/018f0a2c       ││
+││ src/tui/mod.rs                                                                       │ │╰──────────────────────────╯│
 │                                                                                       │ │                            │
 │                                                                                       │ │                            │
 ╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────────────────────────╯ ╰────────────────────────────╯

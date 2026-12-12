@@ -4,16 +4,16 @@ expression: text
 ---
   ▸ main (main orchestrator)                                                                                            
   ⌂ workspace · ● live 250ms                                                                    ◆ gpt-5  ·  kitty-gfx   
-╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭─ TRUST & TELEMETRY ────────╮
-│                                                                                       │ │╭ FACE ────────────────────╮│
-│                                    ◈  B R O K K  ◈                                    │ ││                          ││
-│                           terminal-native coding assistant                            │ │╰──────────────────────────╯│
+╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
+│                                                                                       │ │                            │
+│                                    ◈  B R O K K  ◈                                    │ │          ◈ BROKK ◈         │
+│                           terminal-native coding assistant                            │ │                            │
 │                                                                                       │ │╭ SANDBOX POSTURE ─────────╮│
 │                                  Ready when you are.                                  │ ││🛡 BUBBLEWRAP (isolated)   ││
 │                                                                                       │ │╰──────────────────────────╯│
 │                  Enter send    @ files    / skills    ⇧Enter newline                  │ │╭ TELEMETRY ───────────────╮│
-│                                                                                       │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
-│      workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated      │ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
+│                                                                                       │ ││Model  gpt-5              ││
+│      workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated      │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
 │                                                                                       │ ││Context — ▱▱▱▱▱▱▱▱▱▱      ││
 │                                                                                       │ │╰──────────────────────────╯│
 ╰───────────────────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────╯
