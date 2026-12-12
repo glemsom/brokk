@@ -113,12 +113,16 @@ struct AgentState {
 pub struct AgentRuntime {
     inner: Arc<Mutex<AgentState>>,
     params: AgentParams,
+    /// Live system prompt, so the skill catalog can be refreshed between turns
+    /// without recreating the runtime.
+    system_prompt: Arc<Mutex<String>>,
 }
 
 impl AgentRuntime {
     /// Creates a runtime. The agent is idle until [`spawn_turn`](Self::spawn_turn).
     pub fn new(params: AgentParams) -> Self {
         let next_seq = next_output_sequence(&params.session);
+        let system_prompt = params.system_prompt.clone();
         Self {
             inner: Arc::new(Mutex::new(AgentState {
                 history: Vec::new(),
@@ -128,7 +132,36 @@ impl AgentRuntime {
                 usage_base: None,
             })),
             params,
+            system_prompt: Arc::new(Mutex::new(system_prompt)),
         }
+    }
+
+    /// Replaces the system prompt used by the next provider call.
+    ///
+    /// Used after a skill rescan so the catalog reflects the current roots.
+    pub fn set_system_prompt(&self, prompt: impl Into<String>) {
+        *self
+            .system_prompt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = prompt.into();
+    }
+
+    /// The current system prompt.
+    pub fn system_prompt(&self) -> String {
+        self.system_prompt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Injects an extra leading user message into the conversation history.
+    ///
+    /// Skill bodies use this: they are their own context message, never part of
+    /// the system prompt. Call before [`spawn_turn`](Self::spawn_turn) so the
+    /// message precedes the user's turn in the next provider request.
+    pub fn inject_user_message(&self, content: impl Into<String>) {
+        let mut state = self.lock();
+        state.history.push(ChatMessage::text(Role::User, content));
     }
 
     /// Starts one user turn.
@@ -148,9 +181,10 @@ impl AgentRuntime {
         let cancel = CancellationToken::new();
         let params = self.params.clone();
         let inner = self.inner.clone();
+        let system_prompt = self.system_prompt.clone();
         let turn_cancel = cancel.clone();
         let join = tokio::spawn(async move {
-            run_turn(params, inner, prompt, turn_cancel, tx).await;
+            run_turn(params, inner, system_prompt, prompt, turn_cancel, tx).await;
         });
 
         Ok(AgentHandle {
@@ -185,11 +219,12 @@ impl AgentRuntime {
 async fn run_turn(
     params: AgentParams,
     inner: Arc<Mutex<AgentState>>,
+    system_prompt: Arc<Mutex<String>>,
     prompt: String,
     cancel: CancellationToken,
     tx: mpsc::UnboundedSender<AgentEvent>,
 ) {
-    let result = drive_turn(&params, &inner, &prompt, &cancel, &tx).await;
+    let result = drive_turn(&params, &inner, &system_prompt, &prompt, &cancel, &tx).await;
 
     if let Err(message) = result {
         let _ = params
@@ -208,6 +243,7 @@ async fn run_turn(
 async fn drive_turn(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
+    system_prompt: &Arc<Mutex<String>>,
     prompt: &str,
     cancel: &CancellationToken,
     tx: &mpsc::UnboundedSender<AgentEvent>,
@@ -259,7 +295,8 @@ async fn drive_turn(
             (state.history.clone(), state.usage_base)
         };
 
-        let estimate = context_estimate(&history, &params.system_prompt, usage_base);
+        let system = lock_prompt(system_prompt);
+        let estimate = context_estimate(&history, &system, usage_base);
         if estimate >= context_threshold(context_window) {
             let message = format!(
                 "context window nearly full ({} / {} tokens, {}%) — start a new session",
@@ -274,7 +311,7 @@ async fn drive_turn(
 
         let request = ProviderRequest {
             model,
-            system: params.system_prompt.clone(),
+            system: system.clone(),
             messages: history,
             tools: vec![bash_tool()],
         };
@@ -550,6 +587,13 @@ fn record_usage_base(inner: &Arc<Mutex<AgentState>>, usage: Option<Usage>) {
         let total = usage.input_tokens.saturating_add(usage.output_tokens);
         state.usage_base = Some((total, state.history.len()));
     }
+}
+
+fn lock_prompt(system_prompt: &Arc<Mutex<String>>) -> String {
+    system_prompt
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 fn lock_state(inner: &Arc<Mutex<AgentState>>) -> std::sync::MutexGuard<'_, AgentState> {
@@ -897,6 +941,29 @@ mod tests {
             ["user_message", "assistant_message"]
         );
         assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn injected_messages_and_a_live_system_prompt_reach_the_next_request() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("done"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+
+        runtime.inject_user_message("skill body");
+        runtime.set_system_prompt("system with catalog");
+        let mut handle = runtime.spawn_turn("user prompt".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let request = &provider.requests()[0];
+        assert_eq!(request.system, "system with catalog");
+        assert_eq!(request.messages[0].role, Role::User);
+        assert_eq!(request.messages[0].content, "skill body");
+        assert_eq!(request.messages[1].content, "user prompt");
+        assert_eq!(runtime.system_prompt(), "system with catalog");
     }
 
     #[tokio::test]

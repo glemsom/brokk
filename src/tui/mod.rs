@@ -23,6 +23,7 @@ pub mod composer;
 pub mod markdown;
 pub mod selection;
 pub mod settings;
+pub mod skill_picker;
 pub mod terminal;
 pub mod theme;
 pub mod trust_panel;
@@ -41,7 +42,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -50,8 +51,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
 use crate::sandbox::Sandbox;
+use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::tui::composer::{Composer, ComposerAction};
 use crate::tui::selection::{selected_text, Position, Selection};
+use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::trust_panel::{Face, TrustInfo};
 
@@ -74,6 +77,8 @@ pub struct TuiDeps {
     pub sandbox: Arc<Sandbox>,
     /// Rendered system prompt for the agent.
     pub system_prompt: String,
+    /// Shared skill loader; the composer picker rescans it on open.
+    pub skills: Arc<RwLock<SkillLoader>>,
 }
 
 /// The type of a transcript block.
@@ -91,6 +96,8 @@ pub enum BlockKind {
     Error,
     /// Notice/status event.
     Notice,
+    /// A skill invocation (slash command or model-initiated).
+    Skill,
 }
 
 /// One transcript block in an agent tab.
@@ -214,6 +221,13 @@ pub enum AppAction {
     Copy(String),
     /// Start a turn with this prompt.
     Submit(String),
+    /// Invoke a slash-command skill, passing the trailing text.
+    InvokeSkill {
+        /// Resolved skill.
+        skill: Skill,
+        /// Text typed after `/<name>`.
+        args: String,
+    },
 }
 
 /// The live TUI state.
@@ -227,6 +241,8 @@ pub struct App {
     pub active_tab: usize,
     /// Multiline composer.
     pub composer: Composer,
+    /// `/` skill picker.
+    pub picker: SkillPicker,
     /// Values shown in the trust rail.
     pub trust: TrustInfo,
     /// Face image state; `None` renders the text placeholder.
@@ -285,6 +301,7 @@ impl App {
             tabs: vec![tab],
             active_tab: 0,
             composer: Composer::new(),
+            picker: SkillPicker::new(),
             trust,
             face,
             selection: Selection::default(),
@@ -351,6 +368,32 @@ impl App {
             return AppAction::Quit;
         }
 
+        // The picker owns every key while it is open so filter text never leaks
+        // into the composer.
+        if self.picker.open {
+            return match self.picker.handle_key(key) {
+                PickerAction::None => AppAction::None,
+                PickerAction::Cancel => {
+                    self.picker.close();
+                    self.composer.set_text("");
+                    AppAction::None
+                }
+                PickerAction::Select(name) => {
+                    self.picker.close();
+                    self.composer.set_text(&format!("/{name} "));
+                    AppAction::None
+                }
+                PickerAction::Unknown(query) => {
+                    self.picker.close();
+                    self.composer.set_text(&format!("/{query}"));
+                    let message = format!("unknown skill: /{query}");
+                    self.push_block(BlockKind::Error, message.clone());
+                    self.set_status(message, Duration::from_secs(5));
+                    AppAction::None
+                }
+            };
+        }
+
         match key.code {
             KeyCode::PageUp => {
                 let step = self.layout.main_inner.height.max(1) as isize;
@@ -405,6 +448,12 @@ impl App {
             _ => {}
         }
 
+        // `/` at the start of an empty composer opens the skill picker.
+        if key.code == KeyCode::Char('/') && key.modifiers.is_empty() && self.composer.is_empty() {
+            self.open_skill_picker();
+            return AppAction::None;
+        }
+
         // Do not start a second concurrent turn. Ticket #15 will queue input.
         if key.code == KeyCode::Enter
             && !key.modifiers.contains(KeyModifiers::SHIFT)
@@ -422,6 +471,22 @@ impl App {
         match self.composer.handle_key(key) {
             ComposerAction::Handled => AppAction::None,
             ComposerAction::Submit(text) => {
+                if let Some((name, args)) = parse_skill_command(&text) {
+                    return match self.resolve_skill(name) {
+                        Some(skill) => AppAction::InvokeSkill {
+                            skill,
+                            args: args.to_string(),
+                        },
+                        None => {
+                            // Unknown skill: keep the typed text, send nothing.
+                            self.composer.set_text(&text);
+                            let message = format!("unknown skill: /{name}");
+                            self.push_block(BlockKind::Error, message.clone());
+                            self.set_status(message, Duration::from_secs(5));
+                            AppAction::None
+                        }
+                    };
+                }
                 if !text.trim().is_empty() {
                     self.tabs[self.active_tab].blocks.push(TranscriptBlock {
                         kind: BlockKind::User,
@@ -434,6 +499,102 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Opens the `/` picker, rescanning the loader first.
+    pub fn open_skill_picker(&mut self) {
+        let catalog = {
+            let mut loader = self
+                .deps
+                .skills
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.picker.open(&mut loader);
+            loader.catalog()
+        };
+        self.refresh_system_prompt(&catalog);
+    }
+
+    /// Looks up a skill by name in the shared loader.
+    pub fn resolve_skill(&self, name: &str) -> Option<Skill> {
+        self.deps
+            .skills
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// Rebuilds the system prompt with `catalog` and pushes it to live runtimes.
+    pub fn refresh_system_prompt(&mut self, catalog: &str) {
+        let mut context =
+            crate::prompt::PromptContext::for_session(&self.deps.workspace, &self.deps.sandbox);
+        context.skills_catalog = catalog.to_string();
+        let prompt = crate::prompt::render(&context);
+        self.deps.system_prompt = prompt.clone();
+        for tab in &mut self.tabs {
+            if let Some(runtime) = &tab.runtime {
+                runtime.set_system_prompt(prompt.clone());
+            }
+        }
+    }
+
+    /// Records a skill invocation in the transcript and trust panel.
+    pub fn note_skill_invoked(&mut self, skill: &Skill) {
+        let marker = skill.source.marker();
+        if let Some(entry) = self
+            .trust
+            .skills
+            .iter_mut()
+            .find(|(name, _)| name == &skill.name)
+        {
+            entry.1 = marker;
+        } else {
+            self.trust.skills.push((skill.name.clone(), marker));
+        }
+        let _ = self
+            .deps
+            .session
+            .record(&crate::session::TranscriptEvent::skill_invoked(
+                &skill.name,
+                skill.dir.display().to_string(),
+                skill.source.as_str(),
+                skill.bytes,
+            ));
+    }
+
+    /// Invokes `skill`: records the event, shows a self-describing block,
+    /// injects the body as its own message, and starts a turn with `args`.
+    pub fn invoke_skill(
+        &mut self,
+        skill: Skill,
+        args: String,
+        ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+    ) -> anyhow::Result<()> {
+        let index = self.active_tab;
+        self.note_skill_invoked(&skill);
+
+        self.tabs[index].blocks.push(TranscriptBlock {
+            kind: BlockKind::Skill,
+            body: skill_block_body(&skill),
+        });
+        self.scroll_to_end();
+
+        let prompt = if args.trim().is_empty() {
+            format!("Use the `{}` skill.", skill.name)
+        } else {
+            args
+        };
+        self.tabs[index].blocks.push(TranscriptBlock {
+            kind: BlockKind::User,
+            body: prompt.clone(),
+        });
+
+        self.ensure_runtime(index);
+        if let Some(runtime) = &self.tabs[index].runtime {
+            runtime.inject_user_message(skill.context_message());
+        }
+        self.start_turn(prompt, ui_tx)
     }
 
     /// Handles a bracketed paste.
@@ -538,6 +699,16 @@ impl App {
         prompt: String,
         ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
     ) -> anyhow::Result<()> {
+        // A new turn uses the catalog as it stands now (including a rescan the
+        // picker just performed).
+        let catalog = self
+            .deps
+            .skills
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .catalog();
+        self.refresh_system_prompt(&catalog);
+
         let index = self.active_tab;
         self.ensure_runtime(index);
         let runtime = self.tabs[index]
@@ -765,6 +936,13 @@ async fn event_loop(
                                     app.set_status("could not start turn", Duration::from_secs(4));
                                 }
                             }
+                            AppAction::InvokeSkill { skill, args } => {
+                                if let Err(error) = app.invoke_skill(skill, args, ui_tx) {
+                                    app.picker.close();
+                                    app.push_block(BlockKind::Error, error.to_string());
+                                    app.set_status("could not start turn", Duration::from_secs(4));
+                                }
+                            }
                             AppAction::Quit | AppAction::None => {}
                         }
                     }
@@ -880,6 +1058,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_main(frame, &mut areas, app);
     trust_panel::render(frame, areas.trust, &app.trust, &mut app.face);
     render_composer(frame, &areas, app);
+    render_skill_picker(frame, &areas, app);
     app.layout = areas;
 }
 
@@ -1132,6 +1311,57 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     );
 }
 
+/// Draws the `/` skill picker over the bottom of the conversation window.
+fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
+    if !app.picker.open || areas.main.width < 8 || areas.main.height < 4 {
+        return;
+    }
+    let visible = app.picker.matches.len().min(8) as u16;
+    let height = (visible + 2).min(areas.main.height);
+    let area = Rect::new(
+        areas.main.x,
+        areas.main.y + areas.main.height.saturating_sub(height),
+        areas.main.width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+
+    let items: Vec<ListItem> = app
+        .picker
+        .matches
+        .iter()
+        .map(|skill| {
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:<18}", skill.name), theme::accent_bold()),
+                Span::styled(skill.description.clone(), theme::muted()),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(theme::border_focused())
+                .style(Style::default().bg(theme::ELEVATED))
+                .title(Span::styled(" / skills ", theme::accent_bold()))
+                .title_bottom(Line::from(Span::styled(
+                    " ↑↓ move · Tab/Enter select · Esc close ",
+                    theme::muted(),
+                ))),
+        )
+        .highlight_style(Style::default().fg(theme::BG).bg(theme::ACCENT))
+        .highlight_symbol("▸ ");
+    let mut state = ListState::default();
+    if !app.picker.matches.is_empty() {
+        state.select(Some(
+            app.picker
+                .selected
+                .min(app.picker.matches.len().saturating_sub(1)),
+        ));
+    }
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 #[derive(Debug, Clone)]
 struct RenderedRow {
     text: String,
@@ -1172,6 +1402,11 @@ fn append_block_rows(rows: &mut Vec<RenderedRow>, kind: BlockKind, body: &str, w
             "• notice",
             theme::warn().add_modifier(Modifier::BOLD),
             theme::warn(),
+        ),
+        BlockKind::Skill => (
+            "✦ skill",
+            theme::context().add_modifier(Modifier::BOLD),
+            theme::context(),
         ),
     };
     rows.push(plain_row(header, header_style));
@@ -1342,6 +1577,38 @@ fn tool_block_body(command: &str, outcome: &crate::bash::BashOutcome) -> String 
     body
 }
 
+/// Parses `/<name> trailing text` into the name and trailing arguments.
+///
+/// Returns `None` for anything that does not start with a non-empty skill name
+/// at the first character; such text is sent as a normal message.
+pub fn parse_skill_command(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix('/')?;
+    let (name, args) = match rest.find(char::is_whitespace) {
+        Some(index) => (&rest[..index], rest[index..].trim_start()),
+        None => (rest, ""),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, args))
+}
+
+/// A self-describing transcript block for a skill invocation.
+fn skill_block_body(skill: &Skill) -> String {
+    let mut body = format!(
+        "{}  [{}]\n{}\n{}\n{} bytes",
+        skill.name,
+        skill.source.as_str(),
+        skill.description,
+        skill.dir.display(),
+        skill.bytes
+    );
+    if skill.bytes > MAX_BODY_BYTES as u64 {
+        body.push_str("\nbody truncated to 32 KiB in context");
+    }
+    body
+}
+
 /// Wraps one logical line to `width` display columns, preserving words where
 /// possible and splitting overlong words.
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
@@ -1408,6 +1675,10 @@ mod tests {
         .unwrap();
         let provider_factory: ProviderFactory =
             Arc::new(|_| Err(anyhow::anyhow!("no provider in TUI tests")));
+        let skills = Arc::new(RwLock::new(SkillLoader::with_roots(
+            root.join("user-skills"),
+            workspace.join(".agents/skills"),
+        )));
         TuiDeps {
             config: Arc::new(RwLock::new(config)),
             session,
@@ -1416,6 +1687,7 @@ mod tests {
             provider_factory,
             sandbox: Arc::new(sandbox),
             system_prompt: "You are Brokk.".to_string(),
+            skills,
         }
     }
 
@@ -1427,6 +1699,45 @@ mod tests {
         app.trust.session_dir = PathBuf::from("/run/brokk/018f0a2c");
         app.trust.git_branch = "main".to_string();
         app
+    }
+
+    fn app_with_fixture_skill() -> App {
+        let root = tempfile::tempdir().unwrap().keep();
+        let workspace = root.join("workspace");
+        let deploy = workspace.join(".agents/skills/deploy");
+        std::fs::create_dir_all(&deploy).unwrap();
+        std::fs::write(
+            deploy.join(crate::skills::SKILL_FILE),
+            "---\nname: deploy\ndescription: Deploy the app to staging\n---\n\nRun scripts/deploy.sh\n",
+        )
+        .unwrap();
+        let session = crate::session::Session::create_in(&root.join("sessions")).unwrap();
+        let config = Config::default();
+        let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
+            &config,
+            &workspace,
+            session.dir(),
+            crate::sandbox::Posture::Unsafe,
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let loader =
+            SkillLoader::with_roots(root.join("user-skills"), workspace.join(".agents/skills"));
+        let provider_factory: ProviderFactory =
+            Arc::new(|_| Err(anyhow::anyhow!("no provider in TUI tests")));
+        App::new(
+            TuiDeps {
+                config: Arc::new(RwLock::new(config)),
+                session,
+                workspace,
+                sandbox_posture: "bubblewrap".to_string(),
+                provider_factory,
+                sandbox: Arc::new(sandbox),
+                system_prompt: "You are Brokk.".to_string(),
+                skills: Arc::new(RwLock::new(loader)),
+            },
+            None,
+        )
     }
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -1494,6 +1805,114 @@ mod tests {
         let last = app.tabs[0].blocks.last().unwrap();
         assert_eq!(last.kind, BlockKind::User);
         assert_eq!(last.body, "list the files");
+    }
+
+    #[test]
+    fn slash_opens_the_picker_and_enter_completes_the_skill_name() {
+        let mut app = app_with_fixture_skill();
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert!(app.picker.open);
+        assert_eq!(app.picker.matches.len(), 1);
+
+        app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(!app.picker.open);
+        assert_eq!(app.composer.text(), "/deploy ");
+    }
+
+    #[test]
+    fn unknown_slash_error_keeps_the_typed_text_and_sends_nothing() {
+        let mut app = app_with_fixture_skill();
+
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "zzz".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::None);
+        assert!(!app.picker.open);
+        assert_eq!(app.composer.text(), "/zzz");
+        assert!(app.tabs[0]
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::Error
+                && block.body.contains("unknown skill: /zzz")));
+        assert!(app.tabs[0]
+            .blocks
+            .iter()
+            .all(|block| block.kind != BlockKind::User));
+    }
+
+    #[test]
+    fn slash_with_trailing_text_builds_an_invocation() {
+        let mut app = app_with_fixture_skill();
+        app.handle_paste("/deploy fix staging");
+
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        let AppAction::InvokeSkill { skill, args } = action else {
+            panic!("expected an invocation, got {action:?}");
+        };
+        assert_eq!(skill.name, "deploy");
+        assert_eq!(args, "fix staging");
+        assert!(app.composer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invocation_records_the_event_injects_the_body_and_starts_a_turn() {
+        let mut app = app_with_fixture_skill();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_paste("/deploy fix staging");
+        let AppAction::InvokeSkill { skill, args } =
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("expected an invocation");
+        };
+
+        app.invoke_skill(skill, args, &tx).unwrap();
+
+        let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
+        assert!(
+            transcript.contains("\"type\":\"skill_invoked\""),
+            "{transcript}"
+        );
+        assert!(transcript.contains("\"name\":\"deploy\""), "{transcript}");
+        assert!(
+            transcript.contains("\"source\":\"workspace\""),
+            "{transcript}"
+        );
+        assert_eq!(app.trust.skills, vec![("deploy".to_string(), 'W')]);
+
+        let blocks = &app.tabs[0].blocks;
+        assert!(blocks.iter().any(|block| block.kind == BlockKind::Skill
+            && block.body.contains("Deploy the app to staging")
+            && block.body.contains("workspace")));
+        assert!(blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::User && block.body == "fix staging"));
+
+        let history = app.tabs[0].runtime.as_ref().unwrap().history();
+        assert_eq!(history[0].role, crate::provider::Role::User);
+        assert!(history[0].content.contains("[skill: deploy]"));
+        assert!(history[0].content.contains("Run scripts/deploy.sh"));
+    }
+
+    #[test]
+    fn parse_skill_command_splits_name_and_trailing_arguments() {
+        assert_eq!(
+            parse_skill_command("/deploy fix staging"),
+            Some(("deploy", "fix staging"))
+        );
+        assert_eq!(parse_skill_command("/deploy"), Some(("deploy", "")));
+        assert_eq!(parse_skill_command("deploy"), None);
+        assert_eq!(parse_skill_command("/"), None);
+        assert_eq!(parse_skill_command("/ deploy"), None);
     }
 
     #[test]

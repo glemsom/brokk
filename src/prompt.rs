@@ -83,7 +83,17 @@ pub fn render(context: &PromptContext) -> String {
 
 /// Builds the v1 system prompt for a live session.
 pub fn system_prompt(workspace: &Path, sandbox: &Sandbox) -> String {
-    render(&PromptContext::for_session(workspace, sandbox))
+    system_prompt_with_catalog(workspace, sandbox, &empty_catalog())
+}
+
+/// Builds the v1 system prompt with an explicit skill catalog.
+///
+/// The catalog is rendered by [`crate::skills::SkillLoader::catalog`] and is
+/// re-rendered whenever the loader rescans.
+pub fn system_prompt_with_catalog(workspace: &Path, sandbox: &Sandbox, catalog: &str) -> String {
+    let mut context = PromptContext::for_session(workspace, sandbox);
+    context.skills_catalog = catalog.to_string();
+    render(&context)
 }
 
 #[cfg(test)]
@@ -136,5 +146,20 @@ mod tests {
     #[test]
     fn empty_catalog_is_explicit() {
         assert_eq!(empty_catalog(), "No skills are loaded for this workspace.");
+    }
+
+    #[test]
+    fn catalog_renders_every_skill_name_and_description_in_the_skills_section() {
+        let mut context = fixture();
+        context.skills_catalog = "- deploy (/skills/deploy/SKILL.md) — Deploy the app to staging\n\
+             - review (/skills/review/SKILL.md) — Review a diff"
+            .to_string();
+
+        let text = render(&context);
+
+        assert!(text.contains("## Skills"), "{text}");
+        assert!(text.contains("deploy (/skills/deploy/SKILL.md) — Deploy the app to staging"));
+        assert!(text.contains("review (/skills/review/SKILL.md) — Review a diff"));
+        assert!(!text.contains("No skills are loaded"), "{text}");
     }
 }
