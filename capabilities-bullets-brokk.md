@@ -3,22 +3,22 @@ An AI assistant for GNU/Linux
 
 ## The idea
  - AI coding and assistant for GNU/Linux. **(No need to support Windows or MacOS)**
- - A stunning terminal application, making use of Kitty protocol, emojies amd colors to make a stunning TUI fell modern and responsive
+ - A stunning terminal application, making use of Kitty protocol, emojis and colors to make a stunning TUI feel modern and responsive
 - Programming language: Rust
 - bwrap for sandbox
 - **Terminal-native.** Full-screen alternate-screen TUI for humans, assumes a rich terminal like Ghostty. Assumes Kitty protocol for images. Renders answers in `markdown`. Brokk owns the terminal (including setting background/foreground colors)
 - **Unix composition over bespoke tools.** File access, search, fetch, patch, HTTP all go through the shell.
 - **Exactly 1 tool.** `bash` registered for the LLM provider
-- **Sandboxed by default, explicit by design.** Every `bash` call runs in an unprivileged `bubblewrap` with a read-only host root and a writable set (workspace, session temp, configured extras). One writable-path set feeds both enforcement and the model-facing description so they cannot drift. 
--  `--yolo-unsafe` opts out of sandbox, and runs with user priviledges
+- **Sandboxed by default, explicit by design.** Every `bash` call runs in an unprivileged `bubblewrap` with a read-only host root and a writable set: the **workspace** (the folder brokk is launched from), the **session temp** dir, and any **configured extras** (extra writable paths the user adds via the TUI settings pane). One writable-path set feeds both enforcement and the model-facing description so they cannot drift. 
+-  `--yolo-unsafe` is a launch flag: it opts out of the sandbox for the entire session and runs `bash` with the user's privileges
 
 ## Where brokk is different from other AI Agents
 Other AI agents will have specific native tools for specific tasks - due to the need to be cross-platform.
 brokk **does not target crossplatform**, hence we do not have the same restrictions.
 brokk has **one main tool**: `bash`
-brokk follows the Unix philosofy of combining the powerfull GNU/Linux tools together, to get a task done. 
+brokk follows the Unix philosophy of combining the powerful GNU/Linux tools together, to get a task done. 
 This can be either through chaining or piping commands together - or by writing a simple script if more advanced logic or state is required.
-brokk enables the LLM to write small scripts, to for example spawn mutible tool calls in one turn - and thereby heavily reducing the total token usage. (The inspiration for this is CodeMode in Pi.dev - https://pi.dev/docs/latest/codemode)
+brokk enables the LLM to write small scripts, to for example spawn multiple tool calls in one turn - and thereby heavily reducing the total token usage. (The inspiration for this is CodeMode in Pi.dev - https://pi.dev/docs/latest/codemode)
 brokk is using `bash` for codemode.
 
 ## Tools and sandbox
@@ -26,7 +26,7 @@ brokk is using `bash` for codemode.
  - Default timeout: 120s
  - Tell LLM about exit codes
 - Sandbox: `--share-net` (so `curl` works — the sandbox bounds the filesystem, not the network), read-only `/`, writable workspace plus session temp plus extras, `TMPDIR/TEMP/TMP` redirected to session temp.
-- Boot verifies `bwrap, bash, rg, curl, lynx, patch, python3, git, jq, yq, xdg-open` — so the system prompt can never lie about the environment.
+- Boot verifies these tools exist **on the host**: `bwrap, bash, rg, curl, lynx, patch, python3, git, jq, yq, xdg-open` — so the system prompt can never lie about the environment. They are inherently visible inside bwrap too (read-only host root), but some may not *function* in-sandbox (e.g. `xdg-open` needs D-Bus/display, which the sandbox lacks).
 
 ## brokk `bash` API
 `bash` is the only tool exposed as a proper `tool` to the LLM provider. But, using `bash` as codemode, the LLM can access `brokk` tools too.
@@ -42,7 +42,7 @@ brokk is using `bash` for codemode.
 **Model-facing surface:** a `brokk ctl` subcommand of the brokk binary — the CLI parses arguments and handles all JSON framing:
  - `brokk ctl open_in_browser <path|url>` — opens a file or webpage in the user's browser
  - `brokk ctl notify --title <t> --body <b>` — desktop notification via the user's session bus (D-Bus), a host-side resource
- - `brokk ctl subagent --prompt <p>` — spawns a subagent (shows up as a tab in the top rail), enabling the model to fan out work from within a single bash script
+ - `brokk ctl subagent --prompt <p>` — spawns a subagent (shows up as a tab in the top rail), enabling the model to fan out work from within a single bash script. Subagents cannot spawn further subagents (depth capped at one level)
  - `brokk ctl --list` / `--help` — self-documenting discovery
 
 Exit codes are the feedback channel to the LLM: `0` ok, `1` method error (message on stderr), `2` bad usage, `3` harness unreachable. Complex payloads (rare): `jq -n '{...}' | brokk ctl call <method> -`.
@@ -69,11 +69,12 @@ Exit codes: 0 ok · 1 method error · 2 bad usage · 3 harness unreachable
 ### Terminal UI
 - Top rail: Showing agent tabs. (We always have the first as the main agent, subagents will follow after that). Support mouse click
 - Main window: This is where the conversation with the LLM provider is shown. Support rendering markdown,
-- Right-side rail as a **trust panel**: cache hit percentage, turns against cap, total tokens in/out, currect context window size, session GUID, session temp path, git branch, and sandbox posture (`bubblewrap` versus `unsafe`).
+- Right-side rail as a **trust panel**: cache hit percentage, total tokens in/out, current context window size, session GUID, session temp path, git branch, and sandbox posture (`bubblewrap` versus `unsafe`).
     - Right rail also shows the face of brokk (face.png)
 - Composer 2-8 rows (At the bottom of the screen)
   - Support multiline using shift+enter
   - @ sign to help auto-complete files/folders
+- Settings pane: user-facing configuration, including the extra writable sandbox paths (extras)
 - Drag-select copies exactly the rendered rows (ANSI stripped) (Could be through clipboard via OSC 52 - other suggestions welcome)
 
 ### Diagnostics and build
@@ -89,7 +90,7 @@ Exit codes: 0 ok · 1 method error · 2 bad usage · 3 harness unreachable
 - **Composer widget**: `tui-textarea` — de facto multiline widget;
 - **@-autocomplete**: `ignore` (ripgrep's gitignore-aware walker) + `nucleo-matcher` (helix's fuzzy matcher) — same combo helix's file picker uses
 - **ANSI stripping**: `strip-ansi-escapes` for external process output only (inside ratatui, content is already structured spans — copy is span concatenation, no parsing)
-- **LLM client**: DIY thin client — `reqwest` + SSE (`reqwest-eventsource`) + serde structs. There is no official Anthropic Rust SDK yet (crates.io `anthropic` is archived, name reserved); both target APIs are simple JSON+SSE. `tiktoken-rs` optional for pre-flight token estimates; exact usage/cache stats come from API responses
+- **LLM client**: DIY thin client — `reqwest` + SSE (`reqwest-eventsource`) + serde structs. Providers are **OpenAI-compatible** chat/completions endpoints (simple JSON+SSE, so no SDK needed); **GitHub Copilot** is also supported as a provider (GitHub auth on top of the OpenAI-compatible wire format). `tiktoken-rs` optional for pre-flight token estimates; exact usage/cache stats come from API responses
 - **Sandbox / execution**: no bwrap crate exists — build argv by hand, spawn with `tokio::process::Command` (the pattern Google's anneal and others use); `--die-with-parent` so one kill reaps children, `tokio::time::timeout` + `kill_on_drop`, timeout → exit code 124; report signals via `ExitStatusExt`
 - **Escape-hatch socket**: tokio `UnixListener` + newline-delimited JSON (`serde_json`, `tokio-util` codec framing); socket at `$SESSION_TMP/brokk.sock` (mode 0600, inside the already sandbox-mounted session temp dir), exposed via `BROKK_SOCK`; fronted by a `brokk ctl` clap subcommand that handles all JSON framing
 - **Foundations**: `clap` 4 (enable `derive` feature), `serde` / `serde_json` / `toml` (serde guarantees the fixed field order for `--format json`), `uuid` v7 (time-ordered session GUIDs), `anyhow` + `thiserror`, `tracing` + `tracing-subscriber` with a file appender (TUI/JSON owns stdout), `tokio`
