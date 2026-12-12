@@ -25,4 +25,4 @@ expression: text
 │ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter │
 │                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────╯
- Enter send   Shift+Enter newline   @ files   / skills   Esc · Ctrl+C · F2 · F6
+ Enter send   ⇧Enter newline   @ files   busy → queued   Esc · Ctrl+C · F2 · F6

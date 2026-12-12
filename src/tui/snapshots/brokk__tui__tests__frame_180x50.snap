@@ -51,4 +51,4 @@ expression: text
 │ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter for newline, Enter to execute)                                                                      │
 │                                                                                                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send   Shift+Enter newline   @ files   / skills                                                                          Esc interrupt · Ctrl+C quit · F2 settings · F6 copy
+ Enter send   Shift+Enter newline   @ files   / skills   ·  busy → queued                                                       Esc interrupt · Ctrl+C quit · F2 settings · F6 copy

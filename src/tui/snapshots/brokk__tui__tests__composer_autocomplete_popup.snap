@@ -1,0 +1,34 @@
+---
+source: src/tui/mod.rs
+expression: text
+---
+  ▸ main  (main orchestrator)                                          gpt-5  ·  kitty-gfx: active  
+─ /tmp/brokk-tui-tests/workspace   ───────────────────────────────────────────────────● LIVE 250ms ─
+╭ main (main orchestrator) ─────────────────────────────────────╮  ╭─ TRUST & TELEMETRY ───────────╮
+│✦ brokk                                                        │  │╭ FACE ───────────────────────╮│
+│Brokk is ready.                                                │  ││                             ││
+│                                                               │  ││       ◈  B R O K K  ◈       ││
+│Type a message and press Enter to start a turn. Brokk streams  │  │╰─────────────────────────────╯│
+│the answer,                                                    │  │                               │
+│runs bash calls in the workspace, and keeps going until it has │  │╭ SANDBOX POSTURE ────────────╮│
+│a final answer.                                                │  ││🛡 BUBBLEWRAP (isolated)      ││
+│Esc interrupts a running turn; Ctrl+C quits.                   │  ││Writable  workspace + tmp    ││
+│                                                               │  │╰─────────────────────────────╯│
+│workspace   /tmp/brokk-tui-tests/workspace                     │  │                               │
+│posture     bubblewrap                                         │  │╭ TELEMETRY ──────────────────╮│
+│                                                               │  ││Cache — ▱▱▱▱▱▱▱▱▱▱           ││
+│Shift+Enter adds a newline. Drag across these rows to copy them│  ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱     ││
+│with OSC 52.                                                   │  ││IN — · OUT —                 ││
+│                                                               │  ││Context — ▱▱▱▱▱▱▱▱▱▱         ││
+│                                                               │  │╰─────────────────────────────╯│
+│                                                               │  │                               │
+╭ @ files src/ · 3 matches ────────────────────────────────────────────╮ILLS INVOKED ─────────────╮│
+│▸   📁  src/tui/                                                       │one this session          ││
+│    📄  src/main.rs                                                    │──────────────────────────╯│
+│    📄  src/tui/mod.rs                                                 │                           │
+╰──────────────────────────────────────────────────────────────────────╯───────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ▸ main see @src/                                                                                 │
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter send   ⇧Enter newline   @ files   busy → Esc interrupt · Ctrl+C quit · F2 settings · F6 copy
