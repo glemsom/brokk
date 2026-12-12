@@ -27,7 +27,7 @@ brokk is using `bash` for codemode.
  - Default timeout: 120s. The model may pass a per-call `timeout` (seconds), capped at 3600s
  - Tell LLM about exit codes
  - If the provider emits multiple `bash` tool calls in one turn, they run **sequentially** (deterministic, no workspace races). Doing several things in one turn is the job of codemode scripts, not parallel calls
- - **Output capture:** stdout+stderr are captured to a file in the session temp dir (`$SESSION_TMP/output/<n>.log`). Under 5 KiB → returned to the model inline (with exit code). 5 KiB or more → the model gets only a pointer + metadata (file path, bytes, lines, exit code) and digs into the file itself (`grep`/`head`/`sed`) — raw output never pollutes the context. Capture is hard-capped (64 MiB); beyond that capture stops and the result says so. The transcript records the same result the model saw
+ - **Output capture:** stdout+stderr are captured to a file in the session temp dir (`$SESSION_TMP/output/<n>.log`). Under 32 KiB → returned to the model inline (with exit code). 32 KiB or more → the model gets only a pointer + metadata (file path, bytes, lines, exit code) and digs into the file itself (`grep`/`head`/`sed`) — digestible output arrives whole, huge output arrives as a pointer, raw bytes never drown the context. **One global inline cap for all bash output (32 KiB ≈ 8k tokens):** escape-hatch output (full `brokk ctl skill` bodies) flows through the same capture, and a per-method cap would mean sniffing command strings — undetectable once the model pipes or scripts the call, since bash is codemode — so one knob governs everything. Sized so full skill bodies and most command output (test runs, file reads) arrive inline without round-trips; the 5–32 KiB band now costs tokens inline instead of a pointer, a tunable tradeoff. Capture is hard-capped (64 MiB); beyond that capture stops and the result says so. The transcript records the same result the model saw
  - **Context window:** no compaction. Each provider/model carries a `context_window` (tokens) in config (e.g. 200k). brokk stops the turn with a clear error when the estimate reaches ~90% of the window or the provider returns a context error; pre-flight estimate uses API-reported usage where available, `tiktoken-rs` as fallback
 - Sandbox: `--share-net` (so `curl` works — the sandbox bounds the filesystem, not the network), read-only `/`, writable workspace plus session temp plus extras, `TMPDIR/TEMP/TMP` redirected to session temp.
  - **Read posture (intentional):** the read-only host root means the model can read anything the user can read — the sandbox bounds *writes*, not reads. Consequence: this is **not** a confidentiality boundary — on-disk secrets (e.g. `~/.config/gh/hosts.yml`) are readable by the model and exfiltratable over `--share-net`; the env allowlist below only keeps host *environment* secrets out
@@ -40,6 +40,17 @@ brokk is using `bash` for codemode.
 - **Session turn cap:** configurable `session_turn_cap` (default **250**). When reached, brokk shows a clear notice and stops the session; the user can continue or start a new one. Together with the context-window stop, this is the runaway guard
 - **Model switching:** the active provider/model can be changed mid-session from the settings pane; the change applies to the **next** turn. Subagents inherit the provider/model the main agent is using at spawn time
 - **Errors are non-fatal:** provider, network, and harness errors render as a distinct error block in the transcript plus a status line; the session stays alive and the TUI never crashes on them
+
+## Skills
+- **Format:** `.agents/skills/<name>/SKILL.md` — YAML frontmatter (`name`, `description`) + markdown body, aligned with the emerging cross-agent Agent Skills spec so skills written for other agents work as-is. Supporting files (scripts, references) may sit next to `SKILL.md`: readable and runnable (`bash script.sh`) from any sandbox via the read-only root — not writable into
+- **Loading:** scan `~/.agents/skills` (user) and `<workspace>/.agents/skills` (project) at startup. On name collision the **workspace wins**; the override is shown in the UI. Malformed skills (missing `name`/`description`, bad frontmatter) warn and skip — never crash. Rescan when the composer `/` picker opens, so new skills don't need a restart
+- **Slash command:** `/<name>` at the start of the composer invokes a skill; text after the name is sent along with the skill body (`/deploy fix staging`). `/` at the start opens a skill picker (fuzzy match via `nucleo-matcher`, same machinery as @-autocomplete) showing name + description
+- **Unknown skill:** a `/xyz` that matches nothing shows a clear error and keeps the typed text in the composer — nothing is sent to the provider
+- **Injection:** the skill body enters context as its own message at invocation (not into the system prompt) and is recorded in the transcript as a self-describing event — for slash-command and model-initiated (`brokk ctl skill`) invocations alike. Size-capped (32 KiB — the same inline cap as output capture) with a truncation warning — same philosophy as output capture: raw content never silently pollutes the context
+- **Catalog in the system prompt:** all loaded skills' name + description are listed (progressive disclosure), so the model can proactively read a full `SKILL.md` via `bash` when relevant. The catalog is a rendered section of the versioned template (see Notes); snapshot tests use a fixture catalog
+- **Subagents:** no slash-command UI (they get a `--prompt` string), but `brokk ctl skill` works for them — the invocation is recorded in their own transcript
+- **Security note:** `<workspace>/.agents/skills` is repo content — a cloned repo's skill files enter context as instructions, the same prompt-injection class as `AGENTS.md`. `~/.agents/skills` is the user's own and trusted. Documented next to the read posture
+- **Config:** `[skills]` section in `config.toml` — `enabled` toggle (default true); extra skill directories can come later
 
 ## brokk `bash` API
 `bash` is the only tool exposed as a proper `tool` to the LLM provider. But, using `bash` as codemode, the LLM can access `brokk` tools too.
@@ -56,6 +67,24 @@ brokk is using `bash` for codemode.
  - `brokk ctl open_in_browser <path|url>` — opens a file or webpage in the user's browser
  - `brokk ctl notify --title <t> --body <b>` — desktop notification via the user's session bus (D-Bus), a host-side resource
  - `brokk ctl subagent --prompt <p>` — spawns a subagent (shows up as a tab in the top rail), returning a job ID immediately; the subagent runs its own agent loop (own `bash` tool, own sandbox, own transcript, same provider/model). Each subagent gets its **own session temp dir and its own `BROKK_SOCK`**, so the harness can enforce the depth cap by which socket a request arrives on (all `bash` runs as the same uid, so `SO_PEERCRED` alone cannot distinguish main agent from subagent). The model retrieves results with `brokk ctl subagent --wait <id>` (blocks until done, prints the final answer) or `--status <id>`. Max 4 concurrent subagents — a 5th spawn is a method error (exit 1). Subagents may use every escape-hatch method *except* `subagent` (depth capped at one level — that is the only thing blocked). `--wait` respects the per-call `bash` timeout; for longer jobs poll `--status` or re-issue `--wait`. Esc kills the waiting `bash` call, not the subagent job — the job survives and its answer stays retrievable
+ - `brokk ctl skill <name>` — prints the resolved skill (workspace overrides user on name clash) as a **fixed plain-text metadata header + raw body**, so the model knows it is looking at a skill and where its files live:
+
+   ```
+   [brokk skill]
+   name: deploy
+   description: Deploy the app to staging
+   path: /home/u/proj/.agents/skills/deploy
+   source: workspace
+
+   <SKILL.md body, frontmatter stripped>
+   ```
+
+   - `path` is the **absolute skill directory** (expanded, not just the SKILL.md file): skill bodies reference sibling files (`bash scripts/deploy.sh`, `see reference.md`), and since the bash cwd is always the workspace, user-scope skills (`~/.agents/...`) cannot be resolved relatively — the absolute directory resolves every reference, for both read and execute
+   - `source: workspace|user` matches the U/W markers in the trust panel and tells the model the instructions' origin (repo content vs user's own — see the security note)
+   - Frontmatter is stripped (the loader already parsed it; the header replaces it — no duplicated name/description in context); the body is printed verbatim
+   - Size-capped like output capture (32 KiB inline — sized against real skills, where the largest common bodies run ~10 KiB): the header is always printed first, the cap applies to the body only; over cap → one `truncated — full file at <path>` line appended, so the model digs into the file itself (`grep`/`sed`)
+   - Records a `skill_invoked` transcript event carrying the same metadata (name, resolved path, source, bytes), so the transcript and the model's view can never disagree. The header format is snapshot-tested (`assert_cmd` + fixture skill)
+   - Unknown name → exit 1 (message on stderr), no header printed
  - `brokk ctl --list` / `--help` — self-documenting discovery
 
 Exit codes are the feedback channel to the LLM: `0` ok, `1` method error (message on stderr), `2` bad usage, `3` harness unreachable.
@@ -64,7 +93,7 @@ Exit codes are the feedback channel to the LLM: `0` ok, `1` method error (messag
 
 **Binary reachability:** brokk bind-mounts its own executable into the sandbox at a fixed path, so `brokk ctl` resolves identically for installed and dev builds; the boot check verifies it — same "the prompt can never lie" philosophy as the other tools.
 
-**Method documentation:** lives in the system prompt (a short "escape hatch" section listing the methods) plus `brokk ctl --help`. The socket is transport, the prompt carries documentation; a skills layer can be added later as plain markdown pointing at `brokk ctl`, if the method catalog ever grows large.
+**Method documentation:** lives in the system prompt (a short "escape hatch" section listing the methods) plus `brokk ctl --help`. The socket is transport, the prompt carries documentation; a skill (see **Skills**) can document `brokk ctl` methods as plain markdown if the method catalog ever grows large.
 
 **CodeMode integration:** bash *is* brokk's codemode, so anything reachable from bash is available to the model — and the socket + CLI is exactly that integration. The Unix-philosophy payoff: the model can loop, pipe, and batch escape-hatch calls (e.g. spawn several subagents) inside a single bash script, getting the same token reduction as everything else.
 
@@ -72,7 +101,7 @@ What the model sees (system prompt sketch):
 
 ```
 ## Command output
-Large command output (over 5 KiB) is saved to a file; the tool result gives you the path and size (bytes, lines, exit code). Inspect it with head/grep/sed/wc — do not cat whole files into context.
+Large command output (over 32 KiB) is saved to a file; the tool result gives you the path and size (bytes, lines, exit code). Inspect it with head/grep/sed/wc — do not cat whole files into context.
 ## Host escape hatch
 For host-side actions, use: brokk ctl <method> [args]  (--list, --help)
 - open_in_browser <path|url>   — opens in the user's browser
@@ -80,18 +109,23 @@ For host-side actions, use: brokk ctl <method> [args]  (--list, --help)
 - subagent --prompt P          — spawns a subagent (new tab, runs in parallel); prints a job ID
 - subagent --wait <id>         — blocks until that subagent finishes, prints its final answer
 - subagent --status <id>       — one-line status check
+- skill <name>                 — prints a skill's full instructions (records use in the transcript)
 Exit codes: 0 ok · 1 method error · 2 bad usage · 3 harness unreachable
+## Skills
+Invoke a skill with: brokk ctl skill <name>  (paths below also point at supporting files)
+- deploy (~/.agents/skills/deploy/SKILL.md) — Deploy the app to staging
 ```
 
 ### Terminal UI
 - Top rail: Showing agent tabs. (We always have the first as the main agent, subagents will follow after that). Support mouse click. Each tab shows the agent's name and a short role/description
 - Main window: This is where the conversation with the LLM provider is shown. Support rendering markdown,
-- Right-side rail as a **trust panel**: cache hit percentage, total tokens in/out, current context window size (used / window, %), turns used / session cap, session GUID, session temp path, git branch, and sandbox posture (`bubblewrap` versus `unsafe`). Posture text states the network is **shared/unfiltered** (matching `--share-net`), never "filtered". Derived metrics (cost estimate, tok/s) are shown only when the provider reports the underlying usage
+- Right-side rail as a **trust panel**: cache hit percentage, total tokens in/out, current context window size (used / window, %), turns used / session cap, session GUID, session temp path, git branch, skills invoked this session (name + `U`/`W` source marker: user vs workspace override), and sandbox posture (`bubblewrap` versus `unsafe`). Posture text states the network is **shared/unfiltered** (matching `--share-net`), never "filtered". Derived metrics (cost estimate, tok/s) are shown only when the provider reports the underlying usage
     - Right rail also shows the face of brokk (face.png)
     - Theme: a fixed brand palette ships first (brokk owns fg/bg via OSC 10/11); a `[theme]` config section can come later. `face.png` is bundled as an asset (overridable later)
 - Composer 2-8 rows (At the bottom of the screen)
   - Support multiline using shift+enter
   - @ sign to help auto-complete files/folders
+  - `/` at the start opens the skill picker; `/<name>` invokes a skill (see **Skills**)
   - Messages typed while the agent is busy are queued, shown as a pending chip above the composer
 - Agent replies stream token-by-token (SSE) and render incrementally
 - Esc interrupts the current turn: kills the running `bash` child (whole process group) and cancels the stream; partial output is kept on screen and recorded in the transcript
@@ -123,9 +157,10 @@ Exit codes: 0 ok · 1 method error · 2 bad usage · 3 harness unreachable
 ### Build in-house (no usable crate)
 - bwrap argv construction + the single writable-path set feeding both enforcement and the model-facing description (~200 lines)
 - The agent / tool-call loop itself (that's the product)
+- Skill loader: directory scan + two-key YAML frontmatter parser (`name`/`description` subset, ~50 lines) — no need for a general YAML crate
 
 
 ## Notes
- - The system prompt is a versioned, in-repo template that brokk renders with injected context (workspace path, git branch, date, tool + escape-hatch docs); it is snapshot-tested. v1 is drafted by the senior developer for PM review
+ - The system prompt is a versioned, in-repo template that brokk renders with injected context (workspace path, git branch, date, tool + escape-hatch docs, skill catalog); it is snapshot-tested (fixture skill catalog for the catalog section). v1 is drafted by the senior developer for PM review
  - If the sandbox cannot be created, brokk aborts and exits (fail closed) — it never silently runs unsandboxed
  - The user is the non-technical product manager; you are the senior developer
