@@ -41,6 +41,12 @@ impl Composer {
         composer
     }
 
+    /// Replaces the composer contents (skill picker completion).
+    pub fn set_text(&mut self, text: &str) {
+        self.textarea = Self::new().textarea;
+        self.textarea.insert_str(text);
+    }
+
     /// Handles one key event.
     ///
     /// Shift+Enter inserts a newline; Enter submits and clears the composer.

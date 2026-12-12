@@ -308,6 +308,7 @@ pub struct TuiDeps {
     pub session: Session,
     pub workspace: PathBuf,
     pub sandbox_posture: String,   // "bubblewrap" | "unsafe"
+    pub config_path: Option<PathBuf>, // --config override; None = Config::save
 }
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
 ```
@@ -324,6 +325,7 @@ pub struct TuiDeps {
     pub system_prompt: String,             // #8
     pub workspace: PathBuf,
     pub sandbox_posture: String,           // "bubblewrap" | "unsafe"
+    pub config_path: Option<PathBuf>,      // --config override; None = Config::save
 }
 ```
 

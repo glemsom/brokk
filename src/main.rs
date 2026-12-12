@@ -9,9 +9,10 @@ use clap::{Parser, Subcommand};
 use serde_json::Value;
 
 use brokk::config::Config;
-use brokk::ctl::{cli, client, CtlArgs, CtlHandler, CtlServer, HostCtl};
+use brokk::ctl::{cli, client, CtlArgs, CtlHandler, CtlServer, HostCtl, SkillCtl};
 use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
+use brokk::skills::SkillLoader;
 use brokk::subagent::{SubagentCtl, SubagentManager, SubagentManagerParams};
 use brokk::tui::{self, TuiDeps};
 
@@ -170,18 +171,34 @@ fn run(cli: Cli) -> ExitCode {
         }
     };
 
+    // Load skills once at startup; the TUI rescans the same loader when the
+    // composer's `/` picker opens. `[skills] enabled = false` keeps the catalog
+    // empty and makes `brokk ctl skill` report unknown names.
+    let mut skill_loader = SkillLoader::new(&workspace);
+    skill_loader.set_enabled(config.skills.enabled);
+    let skills = Arc::new(RwLock::new(skill_loader));
+
     // Handler composition point (#11/#12):
     //
-    //   base    = HostCtl (later: SkillCtl wrapping HostCtl)
+    //   base    = SkillCtl wrapping HostCtl (skills work via `brokk ctl skill`)
     //   manager = SubagentManager using `base` for subagent sockets
     //   main    = SubagentCtl wrapping `base`
     //   sub     = DepthLimited wrapping `base` (inside the manager)
     //
     // Keeping `base` separate from the manager's spawn methods is what enforces
-    // the one-level depth cap and lets #11 compose skills underneath both.
-    let base: Arc<dyn CtlHandler> = Arc::new(HostCtl::new());
+    // the one-level depth cap and lets skills work underneath both.
+    let base: Arc<dyn CtlHandler> = Arc::new(SkillCtl::new(
+        HostCtl::new(),
+        skills.clone(),
+        session.clone(),
+    ));
     let config = Arc::new(RwLock::new(config));
-    let system_prompt = brokk::prompt::system_prompt(&workspace, &sandbox);
+    let skills_catalog = skills
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .catalog();
+    let system_prompt =
+        brokk::prompt::system_prompt_with_catalog(&workspace, &sandbox, &skills_catalog);
     let provider_factory: brokk::agent::ProviderFactory = Arc::new(brokk::provider::build);
     let (subagent_tx, subagent_rx) = tokio::sync::mpsc::unbounded_channel();
     let manager = Arc::new(SubagentManager::new(SubagentManagerParams {
@@ -220,6 +237,8 @@ fn run(cli: Cli) -> ExitCode {
         provider_factory,
         sandbox: Arc::new(sandbox),
         subagent_events: Some(subagent_rx),
+        skills,
+        config_path: cli.config,
     };
 
     let ui_result = runtime.block_on(tui::run(deps));

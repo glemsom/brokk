@@ -4,31 +4,31 @@ expression: text
 ---
   ▸ main  (main orchestrator)                                          gpt-5  ·  kitty-gfx: active  
 ─ /tmp/brokk-tui-tests/workspace   ───────────────────────────────────────────────────● LIVE 250ms ─
-╭ main (main orchestrator) ─────────────────────────────────────╮  ╭ ⌐ TRUST & TELEMETRY ──────────╮
+╭ main (main orchestrator) ─────────────────────────────────────╮  ╭─ TRUST & TELEMETRY ───────────╮
 │✦ brokk                                                        │  │╭ FACE ───────────────────────╮│
 │Brokk is ready.                                                │  ││                             ││
 │                                                               │  ││       ◈  B R O K K  ◈       ││
-│Type a message and press Enter to start a turn. Brokk streams  │  ││    graphics unavailable     ││
-│the answer,                                                    │  ││                             ││
-│runs bash calls in the workspace, and keeps going until it has │  ││                             ││
-│a final answer.                                                │  │╰─────────────────────────────╯│
-│Esc interrupts a running turn; Ctrl+C quits.                   │  │                               │
-│                                                               │  │╭ SANDBOX POSTURE ────────────╮│
-│workspace   /tmp/brokk-tui-tests/workspace                     │  ││🛡 BUBBLEWRAP (isolated)      ││
-│posture     bubblewrap                                         │  ││                             ││
-│                                                               │  ││Filesystem: workspace +      ││
-│Shift+Enter adds a newline. Drag across these rows to copy them│  ││session temp writable.       ││
-│with OSC 52.                                                   │  ││Network: shared / unfiltered.││
+│Type a message and press Enter to start a turn. Brokk streams  │  │╰─────────────────────────────╯│
+│the answer,                                                    │  │                               │
+│runs bash calls in the workspace, and keeps going until it has │  │╭ SANDBOX POSTURE ────────────╮│
+│a final answer.                                                │  ││🛡 BUBBLEWRAP (isolated)      ││
+│Esc interrupts a running turn; Ctrl+C quits; Ctrl+S or F2 opens│  ││Writable  workspace + tmp    ││
+│settings.                                                      │  │╰─────────────────────────────╯│
+│                                                               │  │                               │
+│workspace   /tmp/brokk-tui-tests/workspace                     │  │╭ TELEMETRY ──────────────────╮│
+│posture     bubblewrap                                         │  ││Cache — ▱▱▱▱▱▱▱▱▱▱           ││
+│                                                               │  ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱     ││
+│Shift+Enter adds a newline. Drag across these rows to copy them│  ││IN — · OUT —                 ││
+│with OSC 52.                                                   │  ││Context — ▱▱▱▱▱▱▱▱▱▱         ││
 │                                                               │  │╰─────────────────────────────╯│
 │                                                               │  │                               │
-│                                                               │  │╭ TELEMETRY ──────────────────╮│
-╭ @ files src/ · 3 matches ────────────────────────────────────────────╮mpt Cache Hit   —         ││
-│▸   📁  src/tui/                                                       │▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱  ││
-│    📄  src/main.rs                                                    │ns / Session Cap   0 / 250││
-│    📄  src/tui/mod.rs                                                 │──────────────────────────╯│
+╭ @ files src/ · 3 matches ────────────────────────────────────────────╮ILLS INVOKED ─────────────╮│
+│▸   📁  src/tui/                                                       │one this session          ││
+│    📄  src/main.rs                                                    │──────────────────────────╯│
+│    📄  src/tui/mod.rs                                                 │                           │
 ╰──────────────────────────────────────────────────────────────────────╯───────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ ▸ main see @src/                                                                                 │
 │                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send   ⇧Enter newline   @ files   busy → queued    Esc interrupt · Ctrl+C quit · F2 settings
+ Enter send   ⇧Enter newline   @ files   busEsc interrupt · Ctrl+C quit · Ctrl+S settings · F6 copy

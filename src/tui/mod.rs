@@ -23,6 +23,7 @@ pub mod composer;
 pub mod markdown;
 pub mod selection;
 pub mod settings;
+pub mod skill_picker;
 pub mod terminal;
 pub mod theme;
 pub mod trust_panel;
@@ -41,7 +42,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -49,11 +50,14 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Posture, Sandbox};
+use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::subagent::{JobState, SubagentTabInfo, SubagentUiEvent};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
 use crate::tui::selection::{selected_text, Position, Selection};
+use crate::tui::settings::{SettingsAction, SettingsPane};
+use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::trust_panel::{Face, TrustInfo};
 
@@ -79,6 +83,11 @@ pub struct TuiDeps {
     /// Optional bridge from the subagent manager into this UI. `None` in tests
     /// and when subagents are not wired.
     pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
+    /// Shared skill loader; the composer picker rescans it on open.
+    pub skills: Arc<RwLock<SkillLoader>>,
+    /// Explicit config file written by the settings pane (the `--config`
+    /// override). `None` means [`Config::save`], which honors `BROKK_CONFIG`.
+    pub config_path: Option<PathBuf>,
 }
 
 /// The type of a transcript block.
@@ -96,6 +105,8 @@ pub enum BlockKind {
     Error,
     /// Notice/status event.
     Notice,
+    /// A skill invocation (slash command or model-initiated).
+    Skill,
 }
 
 /// One transcript block in an agent tab.
@@ -202,7 +213,7 @@ impl AgentTab {
              \n\
              Type a message and press Enter to start a turn. Brokk streams the answer,\n\
              runs bash calls in the workspace, and keeps going until it has a final answer.\n\
-             Esc interrupts a running turn; Ctrl+C quits.\n\
+             Esc interrupts a running turn; Ctrl+C quits; Ctrl+S or F2 opens settings.\n\
              \n\
              workspace   {}\n\
              posture     {}\n\
@@ -265,6 +276,13 @@ pub enum AppAction {
     Copy(String),
     /// Start a turn with this prompt.
     Submit(String),
+    /// Invoke a slash-command skill, passing the trailing text.
+    InvokeSkill {
+        /// Resolved skill.
+        skill: Skill,
+        /// Text typed after `/<name>`.
+        args: String,
+    },
 }
 
 /// The live TUI state.
@@ -278,6 +296,8 @@ pub struct App {
     pub active_tab: usize,
     /// Multiline composer.
     pub composer: Composer,
+    /// `/` skill picker.
+    pub picker: SkillPicker,
     /// `@` file/folder picker anchored above the composer.
     pub autocomplete: Autocomplete,
     /// Queued messages that became due when their tab's turn ended; the event
@@ -286,6 +306,11 @@ pub struct App {
     pending_dispatches: Vec<(usize, String)>,
     /// Values shown in the trust rail.
     pub trust: TrustInfo,
+    /// Copy affordances placed by the trust rail on the last frame.
+    pub trust_copy_hitboxes: Vec<trust_panel::CopyHitbox>,
+    /// Which provenance value has keyboard copy focus (F6 cycles, Ctrl+Y
+    /// copies).
+    pub trust_copy_focus: Option<trust_panel::CopyField>,
     /// Face image state; `None` renders the text placeholder.
     pub face: Option<Face>,
     /// Drag-selection over the transcript.
@@ -302,8 +327,12 @@ pub struct App {
     subagent_tabs: HashMap<String, usize>,
     /// Transient footer status.
     pub status: Option<StatusLine>,
+    /// Open settings overlay, if any.
+    pub settings: Option<SettingsPane>,
     /// Frame counter for the busy spinner.
     pub spinner: usize,
+    /// First reported usage instant, for the measured tok/s window.
+    usage_started: Option<Instant>,
     /// Set by Ctrl+C.
     pub quit: bool,
 }
@@ -322,13 +351,13 @@ impl App {
                 config.session_turn_cap,
             )
         };
-        let trust = TrustInfo {
+        let mut trust = TrustInfo {
             model,
             posture: deps.sandbox_posture.clone(),
             workspace: deps.workspace.clone(),
             git_branch: crate::tui::trust_panel::read_git_branch(&deps.workspace),
-            session_id: deps.session.id().to_string(),
-            session_dir: deps.session.dir().to_path_buf(),
+            session_id: String::new(),
+            session_dir: PathBuf::new(),
             context_window,
             context_used: 0,
             tokens_in: 0,
@@ -337,7 +366,17 @@ impl App {
             turns_used: 0,
             turn_cap,
             skills: Vec::new(),
+            writable_paths: deps
+                .sandbox
+                .writable()
+                .all()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            usage_reported: false,
+            elapsed: None,
         };
+        trust.set_session(&deps.session);
         let tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
         let autocomplete = Autocomplete::new(deps.workspace.clone());
         Self {
@@ -345,9 +384,12 @@ impl App {
             tabs: vec![tab],
             active_tab: 0,
             composer: Composer::new(),
+            picker: SkillPicker::new(),
             autocomplete,
             pending_dispatches: Vec::new(),
             trust,
+            trust_copy_hitboxes: Vec::new(),
+            trust_copy_focus: None,
             face,
             selection: Selection::default(),
             scroll: 0,
@@ -356,7 +398,9 @@ impl App {
             tab_hitboxes: Vec::new(),
             subagent_tabs: HashMap::new(),
             status: None,
+            settings: None,
             spinner: 0,
+            usage_started: None,
             quit: false,
         }
     }
@@ -394,6 +438,114 @@ impl App {
         });
     }
 
+    /// Opens the settings overlay over a snapshot of the shared config.
+    pub fn open_settings(&mut self) {
+        let config = self
+            .deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        self.settings = Some(SettingsPane::new(&config));
+    }
+
+    fn apply_settings_action(&mut self, action: Option<SettingsAction>) -> AppAction {
+        match action {
+            Some(SettingsAction::Close) => {
+                self.settings = None;
+                AppAction::None
+            }
+            Some(SettingsAction::Save(config)) => {
+                self.save_settings(config);
+                AppAction::None
+            }
+            Some(SettingsAction::None) | None => AppAction::None,
+        }
+    }
+
+    /// Persists and applies a settings config without resetting the session.
+    ///
+    /// The sandbox is rebuilt only when the writable-path set changed, the
+    /// system prompt is re-rendered, and every live runtime is pointed at the
+    /// new environment for its next turn. Provider/model/context settings are
+    /// already read from the shared config at each turn start, so only the
+    /// shared `Arc<RwLock<Config>>` needs updating for them to take effect.
+    fn save_settings(&mut self, config: Config) {
+        let extras_changed = {
+            let current = self
+                .deps
+                .config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            current.sandbox.extra_writable_paths != config.sandbox.extra_writable_paths
+        };
+
+        let new_sandbox = if extras_changed {
+            let posture = if self.deps.sandbox_posture == Posture::Unsafe.label() {
+                Posture::Unsafe
+            } else {
+                Posture::Bubblewrap
+            };
+            match Sandbox::with_posture(
+                &config,
+                &self.deps.workspace,
+                self.deps.session.dir(),
+                posture,
+            ) {
+                Ok(sandbox) => Some(sandbox),
+                Err(error) => {
+                    let message = format!("cannot apply sandbox extras: {error:#}");
+                    if let Some(settings) = self.settings.as_mut() {
+                        settings.set_error(message.clone());
+                    }
+                    self.set_status(message, Duration::from_secs(6));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let saved = match &self.deps.config_path {
+            Some(path) => config.save_to(path),
+            None => config.save(),
+        };
+        if let Err(error) = saved {
+            let message = format!("could not save config: {error:#}");
+            if let Some(settings) = self.settings.as_mut() {
+                settings.set_error(message.clone());
+            }
+            self.set_status(message, Duration::from_secs(6));
+            return;
+        }
+
+        *self
+            .deps
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
+        if let Some(sandbox) = new_sandbox {
+            self.deps.sandbox = Arc::new(sandbox);
+        }
+        self.deps.system_prompt =
+            crate::prompt::system_prompt(&self.deps.workspace, &self.deps.sandbox);
+
+        for tab in &mut self.tabs {
+            if let Some(runtime) = tab.runtime.as_mut() {
+                runtime.update_session(self.deps.sandbox.clone(), self.deps.system_prompt.clone());
+            }
+        }
+
+        self.trust.model = config.provider.model.clone();
+        self.trust.context_window = config.provider.context_window;
+        self.trust.turn_cap = config.session_turn_cap;
+        self.settings = None;
+        self.set_status(
+            "✔ settings saved — provider/model apply to the next turn",
+            Duration::from_secs(4),
+        );
+    }
+
     /// Switches to a tab by index.
     pub fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
@@ -401,6 +553,29 @@ impl App {
             self.scroll = 0;
             self.selection.clear();
         }
+    }
+
+    /// Records a skill invocation in the trust rail.
+    ///
+    /// Additive seam for #11: slash-command and `brokk ctl skill` paths call
+    /// this with `"user"` or `"workspace"`; the rail renders the U/W marker.
+    pub fn note_skill_invoked(&mut self, name: impl Into<String>, source: &str) {
+        self.trust.note_skill(name, source);
+    }
+
+    /// Cycles keyboard copy focus through the provenance values (F6).
+    fn cycle_trust_copy_focus(&mut self) {
+        use trust_panel::CopyField;
+        self.trust_copy_focus = match self.trust_copy_focus {
+            None => Some(CopyField::SessionGuid),
+            Some(CopyField::SessionGuid) => Some(CopyField::SessionTemp),
+            Some(CopyField::SessionTemp) => None,
+        };
+        let text = match self.trust_copy_focus {
+            Some(field) => format!("trust copy focus: {} — Ctrl+Y copies", field.label()),
+            None => "trust copy focus cleared".to_string(),
+        };
+        self.set_status(text, Duration::from_secs(3));
     }
 
     /// Handles one key press.
@@ -412,6 +587,37 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.quit = true;
             return AppAction::Quit;
+        }
+
+        if self.settings.is_some() {
+            let action = self.settings.as_mut().map(|pane| pane.handle_key(key));
+            return self.apply_settings_action(action);
+        }
+
+        // The `/` picker owns every key while it is open so filter text never
+        // leaks into the composer.
+        if self.picker.open {
+            return match self.picker.handle_key(key) {
+                PickerAction::None => AppAction::None,
+                PickerAction::Cancel => {
+                    self.picker.close();
+                    self.composer.set_text("");
+                    AppAction::None
+                }
+                PickerAction::Select(name) => {
+                    self.picker.close();
+                    self.composer.set_text(&format!("/{name} "));
+                    AppAction::None
+                }
+                PickerAction::Unknown(query) => {
+                    self.picker.close();
+                    self.composer.set_text(&format!("/{query}"));
+                    let message = format!("unknown skill: /{query}");
+                    self.push_block(BlockKind::Error, message.clone());
+                    self.set_status(message, Duration::from_secs(5));
+                    AppAction::None
+                }
+            };
         }
 
         // The `@` popup owns navigation/acceptance keys while it is open.
@@ -453,6 +659,13 @@ impl App {
             }
         }
 
+        if key.code == KeyCode::F(2)
+            || (key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            self.open_settings();
+            return AppAction::None;
+        }
+
         match key.code {
             KeyCode::PageUp => {
                 let step = self.layout.main_inner.height.max(1) as isize;
@@ -476,11 +689,19 @@ impl App {
                 self.activate_tab(0);
                 return AppAction::None;
             }
-            KeyCode::F(2) => {
-                self.set_status(
-                    "Settings pane arrives with ticket #14",
-                    Duration::from_secs(2),
-                );
+            KeyCode::F(6) => {
+                self.cycle_trust_copy_focus();
+                return AppAction::None;
+            }
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(field) = self.trust_copy_focus {
+                    let value = self.trust.copy_value(field);
+                    self.set_status(
+                        format!("✔ copied {}", field.label()),
+                        Duration::from_millis(1500),
+                    );
+                    return AppAction::Copy(value);
+                }
                 return AppAction::None;
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -507,6 +728,12 @@ impl App {
             _ => {}
         }
 
+        // `/` at the start of an empty composer opens the skill picker.
+        if key.code == KeyCode::Char('/') && key.modifiers.is_empty() && self.composer.is_empty() {
+            self.open_skill_picker();
+            return AppAction::None;
+        }
+
         // Never start a second concurrent turn: queue the message and let the
         // tab's `Done` event dispatch it.
         if key.code == KeyCode::Enter
@@ -528,6 +755,22 @@ impl App {
             }
             ComposerAction::Submit(text) => {
                 self.autocomplete.close();
+                if let Some((name, args)) = parse_skill_command(&text) {
+                    return match self.resolve_skill(name) {
+                        Some(skill) => AppAction::InvokeSkill {
+                            skill,
+                            args: args.to_string(),
+                        },
+                        None => {
+                            // Unknown skill: keep the typed text, send nothing.
+                            self.composer.set_text(&text);
+                            let message = format!("unknown skill: /{name}");
+                            self.push_block(BlockKind::Error, message.clone());
+                            self.set_status(message, Duration::from_secs(5));
+                            AppAction::None
+                        }
+                    };
+                }
                 if !text.trim().is_empty() {
                     self.tabs[self.active_tab].blocks.push(TranscriptBlock {
                         kind: BlockKind::User,
@@ -540,6 +783,92 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Opens the `/` picker, rescanning the loader first.
+    pub fn open_skill_picker(&mut self) {
+        let catalog = {
+            let mut loader = self
+                .deps
+                .skills
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.picker.open(&mut loader);
+            loader.catalog()
+        };
+        self.refresh_system_prompt(&catalog);
+    }
+
+    /// Looks up a skill by name in the shared loader.
+    pub fn resolve_skill(&self, name: &str) -> Option<Skill> {
+        self.deps
+            .skills
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    /// Rebuilds the system prompt with `catalog` and pushes it to live runtimes.
+    pub fn refresh_system_prompt(&mut self, catalog: &str) {
+        let mut context =
+            crate::prompt::PromptContext::for_session(&self.deps.workspace, &self.deps.sandbox);
+        context.skills_catalog = catalog.to_string();
+        let prompt = crate::prompt::render(&context);
+        self.deps.system_prompt = prompt.clone();
+        for tab in &mut self.tabs {
+            if let Some(runtime) = &tab.runtime {
+                runtime.set_system_prompt(prompt.clone());
+            }
+        }
+    }
+
+    /// Records a skill invocation in the transcript and trust rail.
+    fn record_skill_invocation(&mut self, skill: &Skill) {
+        self.note_skill_invoked(&skill.name, skill.source.as_str());
+        let _ = self
+            .deps
+            .session
+            .record(&crate::session::TranscriptEvent::skill_invoked(
+                &skill.name,
+                skill.dir.display().to_string(),
+                skill.source.as_str(),
+                skill.bytes,
+            ));
+    }
+
+    /// Invokes `skill`: records the event, shows a self-describing block,
+    /// injects the body as its own message, and starts a turn with `args`.
+    pub fn invoke_skill(
+        &mut self,
+        skill: Skill,
+        args: String,
+        ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+    ) -> anyhow::Result<()> {
+        let index = self.active_tab;
+        self.record_skill_invocation(&skill);
+
+        self.tabs[index].blocks.push(TranscriptBlock {
+            kind: BlockKind::Skill,
+            body: skill_block_body(&skill),
+        });
+        self.scroll_to_end();
+
+        let prompt = if args.trim().is_empty() {
+            format!("Use the `{}` skill.", skill.name)
+        } else {
+            args
+        };
+        self.tabs[index].blocks.push(TranscriptBlock {
+            kind: BlockKind::User,
+            body: prompt.clone(),
+        });
+
+        self.ensure_runtime(index);
+        if let Some(runtime) = &self.tabs[index].runtime {
+            runtime.inject_user_message(skill.context_message());
+        }
+        self.start_turn(prompt, ui_tx)
     }
 
     /// Queues `text` on the active tab without starting a turn.
@@ -590,9 +919,27 @@ impl App {
 
     /// Handles one mouse event.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> AppAction {
+        if self.settings.is_some() {
+            let action = self.settings.as_mut().map(|pane| pane.handle_mouse(mouse));
+            return self.apply_settings_action(action);
+        }
+
         let layout = self.layout;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(hit) = self
+                    .trust_copy_hitboxes
+                    .iter()
+                    .find(|hit| hit.rect.contains((mouse.column, mouse.row).into()))
+                    .cloned()
+                {
+                    self.trust_copy_focus = Some(hit.field);
+                    self.set_status(
+                        format!("✔ copied {}", hit.field.label()),
+                        Duration::from_millis(1500),
+                    );
+                    return AppAction::Copy(hit.value);
+                }
                 if let Some((_, index)) = self
                     .tab_hitboxes
                     .iter()
@@ -685,6 +1032,16 @@ impl App {
         prompt: String,
         ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
     ) -> anyhow::Result<()> {
+        // A new turn uses the catalog as it stands now (including a rescan the
+        // picker just performed).
+        let catalog = self
+            .deps
+            .skills
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .catalog();
+        self.refresh_system_prompt(&catalog);
+
         let index = self.active_tab;
         self.start_turn_in(index, prompt, ui_tx)
     }
@@ -804,6 +1161,9 @@ impl App {
                 scroll = true;
             }
             AgentEvent::Usage(usage) => {
+                let started = *self.usage_started.get_or_insert_with(Instant::now);
+                self.trust.usage_reported = true;
+                self.trust.elapsed = Some(started.elapsed());
                 self.trust.tokens_in = self.trust.tokens_in.saturating_add(usage.input_tokens);
                 self.trust.tokens_out = self.trust.tokens_out.saturating_add(usage.output_tokens);
                 if let Some(cached) = usage.cached_tokens {
@@ -865,6 +1225,9 @@ impl App {
                 if let Some(turns_used) = turns_used {
                     self.trust.turns_used = turns_used;
                 }
+                if let Some(started) = self.usage_started {
+                    self.trust.elapsed = Some(started.elapsed());
+                }
                 if let Some(prompt) = queued {
                     self.pending_dispatches.push((index, prompt));
                 }
@@ -895,11 +1258,15 @@ impl App {
                 if let Some(index) = self.subagent_tabs.get(&id).copied() {
                     let name = {
                         let tab = &mut self.tabs[index];
-                        tab.status = match state {
-                            JobState::Running => TabStatus::Running,
-                            JobState::Done => TabStatus::Done,
-                            JobState::Failed => TabStatus::Failed,
-                        };
+                        // A queued follow-up may already have started on this
+                        // tab; do not let the old job's finish overwrite it.
+                        if tab.cancel.is_none() {
+                            tab.status = match state {
+                                JobState::Running => TabStatus::Running,
+                                JobState::Done => TabStatus::Done,
+                                JobState::Failed => TabStatus::Failed,
+                            };
+                        }
                         tab.name.clone()
                     };
                     if index == self.active_tab {
@@ -1009,6 +1376,13 @@ async fn event_loop(
                             AppAction::Submit(prompt) => {
                                 if let Err(error) = app.start_turn(prompt.clone(), ui_tx) {
                                     app.restore_after_failed_submit(prompt);
+                                    app.push_block(BlockKind::Error, error.to_string());
+                                    app.set_status("could not start turn", Duration::from_secs(4));
+                                }
+                            }
+                            AppAction::InvokeSkill { skill, args } => {
+                                if let Err(error) = app.invoke_skill(skill, args, ui_tx) {
+                                    app.picker.close();
                                     app.push_block(BlockKind::Error, error.to_string());
                                     app.set_status("could not start turn", Duration::from_secs(4));
                                 }
@@ -1159,9 +1533,23 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 
     render_top_rail(frame, &mut areas, app);
     render_main(frame, &mut areas, app);
-    trust_panel::render(frame, areas.trust, &app.trust, &mut app.face);
+    let copies = trust_panel::render(
+        frame,
+        areas.trust,
+        &app.trust,
+        &mut app.face,
+        app.trust_copy_focus,
+    );
+    app.trust_copy_hitboxes = copies;
     render_composer(frame, &areas, app);
+    render_skill_picker(frame, &areas, app);
     app.autocomplete.render(frame, areas.composer_input);
+    if app.settings.is_some() {
+        let area = frame.area();
+        if let Some(settings) = app.settings.as_mut() {
+            settings.render(frame, area);
+        }
+    }
     app.layout = areas;
 }
 
@@ -1418,9 +1806,9 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         ])
     };
     let right = if footer.width < 100 {
-        "Esc · Ctrl+C · F2 "
+        "Esc · Ctrl+C · Ctrl+S · F6 "
     } else {
-        "Esc interrupt · Ctrl+C quit · F2 settings "
+        "Esc interrupt · Ctrl+C quit · Ctrl+S settings · F6 copy "
     };
     let left_area = Rect::new(
         footer.x.saturating_add(1),
@@ -1433,6 +1821,57 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         Paragraph::new(Span::styled(right, theme::muted())).alignment(Alignment::Right),
         footer,
     );
+}
+
+/// Draws the `/` skill picker over the bottom of the conversation window.
+fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
+    if !app.picker.open || areas.main.width < 8 || areas.main.height < 4 {
+        return;
+    }
+    let visible = app.picker.matches.len().min(8) as u16;
+    let height = (visible + 2).min(areas.main.height);
+    let area = Rect::new(
+        areas.main.x,
+        areas.main.y + areas.main.height.saturating_sub(height),
+        areas.main.width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+
+    let items: Vec<ListItem> = app
+        .picker
+        .matches
+        .iter()
+        .map(|skill| {
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:<18}", skill.name), theme::accent_bold()),
+                Span::styled(skill.description.clone(), theme::muted()),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(theme::border_focused())
+                .style(Style::default().bg(theme::ELEVATED))
+                .title(Span::styled(" / skills ", theme::accent_bold()))
+                .title_bottom(Line::from(Span::styled(
+                    " ↑↓ move · Tab/Enter select · Esc close ",
+                    theme::muted(),
+                ))),
+        )
+        .highlight_style(Style::default().fg(theme::BG).bg(theme::ACCENT))
+        .highlight_symbol("▸ ");
+    let mut state = ListState::default();
+    if !app.picker.matches.is_empty() {
+        state.select(Some(
+            app.picker
+                .selected
+                .min(app.picker.matches.len().saturating_sub(1)),
+        ));
+    }
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 /// Draws the per-tab pending-message chip on the row above the composer.
@@ -1499,6 +1938,11 @@ fn append_block_rows(rows: &mut Vec<RenderedRow>, kind: BlockKind, body: &str, w
             "• notice",
             theme::warn().add_modifier(Modifier::BOLD),
             theme::warn(),
+        ),
+        BlockKind::Skill => (
+            "✦ skill",
+            theme::context().add_modifier(Modifier::BOLD),
+            theme::context(),
         ),
     };
     rows.push(plain_row(header, header_style));
@@ -1669,6 +2113,38 @@ fn tool_block_body(command: &str, outcome: &crate::bash::BashOutcome) -> String 
     body
 }
 
+/// Parses `/<name> trailing text` into the name and trailing arguments.
+///
+/// Returns `None` for anything that does not start with a non-empty skill name
+/// at the first character; such text is sent as a normal message.
+pub fn parse_skill_command(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix('/')?;
+    let (name, args) = match rest.find(char::is_whitespace) {
+        Some(index) => (&rest[..index], rest[index..].trim_start()),
+        None => (rest, ""),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, args))
+}
+
+/// A self-describing transcript block for a skill invocation.
+fn skill_block_body(skill: &Skill) -> String {
+    let mut body = format!(
+        "{}  [{}]\n{}\n{}\n{} bytes",
+        skill.name,
+        skill.source.as_str(),
+        skill.description,
+        skill.dir.display(),
+        skill.bytes
+    );
+    if skill.bytes > MAX_BODY_BYTES as u64 {
+        body.push_str("\nbody truncated to 32 KiB in context");
+    }
+    body
+}
+
 /// Wraps one logical line to `width` display columns, preserving words where
 /// possible and splitting overlong words.
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
@@ -1739,6 +2215,10 @@ mod tests {
         .unwrap();
         let provider_factory: ProviderFactory =
             Arc::new(|_| Err(anyhow::anyhow!("no provider in TUI tests")));
+        let skills = Arc::new(RwLock::new(SkillLoader::with_roots(
+            root.join("user-skills"),
+            workspace.join(".agents/skills"),
+        )));
         TuiDeps {
             config: Arc::new(RwLock::new(config)),
             session,
@@ -1748,6 +2228,8 @@ mod tests {
             sandbox: Arc::new(sandbox),
             system_prompt: "You are Brokk.".to_string(),
             subagent_events: None,
+            skills,
+            config_path: None,
         }
     }
 
@@ -1759,6 +2241,47 @@ mod tests {
         app.trust.session_dir = PathBuf::from("/run/brokk/018f0a2c");
         app.trust.git_branch = "main".to_string();
         app
+    }
+
+    fn app_with_fixture_skill() -> App {
+        let root = tempfile::tempdir().unwrap().keep();
+        let workspace = root.join("workspace");
+        let deploy = workspace.join(".agents/skills/deploy");
+        std::fs::create_dir_all(&deploy).unwrap();
+        std::fs::write(
+            deploy.join(crate::skills::SKILL_FILE),
+            "---\nname: deploy\ndescription: Deploy the app to staging\n---\n\nRun scripts/deploy.sh\n",
+        )
+        .unwrap();
+        let session = crate::session::Session::create_in(&root.join("sessions")).unwrap();
+        let config = Config::default();
+        let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
+            &config,
+            &workspace,
+            session.dir(),
+            crate::sandbox::Posture::Unsafe,
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let loader =
+            SkillLoader::with_roots(root.join("user-skills"), workspace.join(".agents/skills"));
+        let provider_factory: ProviderFactory =
+            Arc::new(|_| Err(anyhow::anyhow!("no provider in TUI tests")));
+        App::new(
+            TuiDeps {
+                config: Arc::new(RwLock::new(config)),
+                session,
+                workspace,
+                sandbox_posture: "bubblewrap".to_string(),
+                provider_factory,
+                sandbox: Arc::new(sandbox),
+                system_prompt: "You are Brokk.".to_string(),
+                subagent_events: None,
+                skills: Arc::new(RwLock::new(loader)),
+                config_path: None,
+            },
+            None,
+        )
     }
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -1847,6 +2370,114 @@ mod tests {
         let last = app.tabs[0].blocks.last().unwrap();
         assert_eq!(last.kind, BlockKind::User);
         assert_eq!(last.body, "list the files");
+    }
+
+    #[test]
+    fn slash_opens_the_picker_and_enter_completes_the_skill_name() {
+        let mut app = app_with_fixture_skill();
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert!(app.picker.open);
+        assert_eq!(app.picker.matches.len(), 1);
+
+        app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(!app.picker.open);
+        assert_eq!(app.composer.text(), "/deploy ");
+    }
+
+    #[test]
+    fn unknown_slash_error_keeps_the_typed_text_and_sends_nothing() {
+        let mut app = app_with_fixture_skill();
+
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "zzz".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::None);
+        assert!(!app.picker.open);
+        assert_eq!(app.composer.text(), "/zzz");
+        assert!(app.tabs[0]
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::Error
+                && block.body.contains("unknown skill: /zzz")));
+        assert!(app.tabs[0]
+            .blocks
+            .iter()
+            .all(|block| block.kind != BlockKind::User));
+    }
+
+    #[test]
+    fn slash_with_trailing_text_builds_an_invocation() {
+        let mut app = app_with_fixture_skill();
+        app.handle_paste("/deploy fix staging");
+
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        let AppAction::InvokeSkill { skill, args } = action else {
+            panic!("expected an invocation, got {action:?}");
+        };
+        assert_eq!(skill.name, "deploy");
+        assert_eq!(args, "fix staging");
+        assert!(app.composer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invocation_records_the_event_injects_the_body_and_starts_a_turn() {
+        let mut app = app_with_fixture_skill();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.handle_paste("/deploy fix staging");
+        let AppAction::InvokeSkill { skill, args } =
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("expected an invocation");
+        };
+
+        app.invoke_skill(skill, args, &tx).unwrap();
+
+        let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
+        assert!(
+            transcript.contains("\"type\":\"skill_invoked\""),
+            "{transcript}"
+        );
+        assert!(transcript.contains("\"name\":\"deploy\""), "{transcript}");
+        assert!(
+            transcript.contains("\"source\":\"workspace\""),
+            "{transcript}"
+        );
+        assert_eq!(app.trust.skills, vec![("deploy".to_string(), 'W')]);
+
+        let blocks = &app.tabs[0].blocks;
+        assert!(blocks.iter().any(|block| block.kind == BlockKind::Skill
+            && block.body.contains("Deploy the app to staging")
+            && block.body.contains("workspace")));
+        assert!(blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::User && block.body == "fix staging"));
+
+        let history = app.tabs[0].runtime.as_ref().unwrap().history();
+        assert_eq!(history[0].role, crate::provider::Role::User);
+        assert!(history[0].content.contains("[skill: deploy]"));
+        assert!(history[0].content.contains("Run scripts/deploy.sh"));
+    }
+
+    #[test]
+    fn parse_skill_command_splits_name_and_trailing_arguments() {
+        assert_eq!(
+            parse_skill_command("/deploy fix staging"),
+            Some(("deploy", "fix staging"))
+        );
+        assert_eq!(parse_skill_command("/deploy"), Some(("deploy", "")));
+        assert_eq!(parse_skill_command("deploy"), None);
+        assert_eq!(parse_skill_command("/"), None);
+        assert_eq!(parse_skill_command("/ deploy"), None);
     }
 
     #[test]
@@ -2338,6 +2969,78 @@ mod tests {
     }
 
     #[test]
+    fn trust_copy_hitbox_click_copies_the_full_value() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 180, 50);
+
+        let hit = app
+            .trust_copy_hitboxes
+            .iter()
+            .find(|hit| hit.field == crate::tui::trust_panel::CopyField::SessionGuid)
+            .cloned()
+            .expect("session GUID copy affordance");
+
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.rect.x + 1,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        assert_eq!(action, AppAction::Copy(app.trust.session_id.clone()));
+        assert_eq!(
+            app.trust_copy_focus,
+            Some(crate::tui::trust_panel::CopyField::SessionGuid)
+        );
+        assert!(app.status.as_ref().unwrap().text.contains("copied"));
+    }
+
+    #[test]
+    fn trust_copy_keyboard_focus_cycles_and_copies() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 180, 50);
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert_eq!(
+            app.trust_copy_focus,
+            Some(crate::tui::trust_panel::CopyField::SessionGuid)
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            AppAction::Copy(app.trust.session_id.clone())
+        );
+
+        app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+        assert_eq!(
+            app.trust_copy_focus,
+            Some(crate::tui::trust_panel::CopyField::SessionTemp)
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            AppAction::Copy(app.trust.session_dir.display().to_string())
+        );
+
+        app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
+        assert_eq!(app.trust_copy_focus, None);
+    }
+
+    #[test]
+    fn skill_invocations_are_recorded_for_the_trust_rail() {
+        let mut app = sample_app();
+        app.note_skill_invoked("deploy", "user");
+        app.note_skill_invoked("review", "workspace");
+        app.note_skill_invoked("deploy", "workspace");
+
+        assert_eq!(
+            app.trust.skills,
+            vec![("deploy".to_string(), 'W'), ("review".to_string(), 'W')]
+        );
+    }
+
+    #[test]
     fn key_event_release_is_ignored() {
         let mut app = sample_app();
         let event = KeyEvent {
@@ -2615,5 +3318,186 @@ mod tests {
 
         assert!(subagent_cancel.is_cancelled());
         assert!(!main_cancel.is_cancelled());
+    }
+
+    fn type_into_settings(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+    }
+
+    fn settings_clear_field(app: &mut App) {
+        app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+        for _ in 0..200 {
+            app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE));
+        }
+    }
+
+    fn settings_navigate_to(app: &mut App, target: crate::tui::settings::Target) {
+        for _ in 0..64 {
+            if app
+                .settings
+                .as_ref()
+                .is_some_and(|pane| pane.selected_target() == target)
+            {
+                return;
+            }
+            app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+        }
+        panic!("settings target {target:?} not reachable");
+    }
+
+    #[test]
+    fn ctrl_s_and_f2_open_settings_and_esc_closes_without_saving() {
+        let mut app = sample_app();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        app.deps.config_path = Some(path.clone());
+
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(app.settings.is_some());
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.settings.is_none());
+
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.settings.is_some());
+
+        // Edit the model, then Esc: the working copy is discarded.
+        settings_navigate_to(&mut app, crate::tui::settings::Target::Model);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        settings_clear_field(&mut app);
+        type_into_settings(&mut app, "discarded-model");
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        assert!(app.settings.is_none());
+        assert_eq!(app.deps.config.read().unwrap().provider.model, "gpt-5");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn settings_footer_documents_the_shortcut() {
+        let mut app = sample_app();
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("Ctrl+S"), "{text}");
+    }
+
+    #[test]
+    fn saved_extras_rebuild_the_sandbox_and_system_prompt() {
+        let mut app = sample_app();
+        app.deps.sandbox_posture = "unsafe".to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let extra = dir.path().join("extra-writable");
+        app.deps.config_path = Some(path.clone());
+
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        settings_navigate_to(&mut app, crate::tui::settings::Target::AddExtra);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        type_into_settings(&mut app, &extra.display().to_string());
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+        assert!(app.settings.is_none(), "{:?}", app.settings);
+        assert_eq!(
+            app.deps.sandbox.writable().extras,
+            vec![extra.clone()],
+            "sandbox should be rebuilt with the new extras"
+        );
+        assert!(
+            app.deps
+                .system_prompt
+                .contains(&extra.display().to_string()),
+            "system prompt should describe the new writable path"
+        );
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.sandbox.extra_writable_paths, vec![extra]);
+        assert_eq!(
+            app.deps
+                .config
+                .read()
+                .unwrap()
+                .sandbox
+                .extra_writable_paths
+                .len(),
+            1
+        );
+    }
+
+    struct ModelRecordingFactory {
+        seen: std::sync::Mutex<Vec<crate::config::ProviderConfig>>,
+    }
+
+    struct DoneProvider;
+
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for DoneProvider {
+        fn name(&self) -> &str {
+            "done"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            _request: crate::provider::ProviderRequest,
+            tx: tokio::sync::mpsc::Sender<anyhow::Result<crate::provider::StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            let _ = tx.send(Ok(crate::provider::StreamEvent::Done)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_provider_and_model_apply_to_the_next_turn() {
+        let mut app = sample_app();
+        app.deps.sandbox_posture = "unsafe".to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        app.deps.config_path = Some(path);
+
+        let factory = Arc::new(ModelRecordingFactory {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let recorded = factory.clone();
+        app.deps.provider_factory = Arc::new(move |config| {
+            recorded
+                .seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(config.clone());
+            Ok(Arc::new(DoneProvider))
+        });
+
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        settings_navigate_to(&mut app, crate::tui::settings::Target::Model);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        settings_clear_field(&mut app);
+        type_into_settings(&mut app, "next-model");
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+        assert!(app.settings.is_none());
+        assert_eq!(app.deps.config.read().unwrap().provider.model, "next-model");
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        app.start_turn("hi".to_string(), &tx).unwrap();
+        while let Some((index, event)) = rx.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+
+        let seen = factory
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].model, "next-model");
     }
 }

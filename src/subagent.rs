@@ -976,9 +976,12 @@ mod tests {
         harness.manager.wait(&spawned.id).await.unwrap();
         assert!(!socket.exists(), "finished jobs clean up their socket");
         assert!(
-            spawned.session_dir.join("transcript.jsonl").exists()
-                || !spawned.session_dir.join("transcript.jsonl").exists(),
+            spawned.session_dir.is_dir(),
             "the session directory is kept"
+        );
+        assert!(
+            spawned.session_dir.join("transcript.jsonl").is_file(),
+            "the transcript is kept"
         );
     }
 
