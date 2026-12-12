@@ -26,6 +26,39 @@ impl CtlHandler for MockCtl {
     }
 }
 
+struct SubagentMockCtl;
+
+#[async_trait]
+impl CtlHandler for SubagentMockCtl {
+    async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
+        Ok(json!({ "opened": target }))
+    }
+
+    async fn notify(&self, _title: String, _body: String) -> CtlResult<Value> {
+        Ok(json!({ "notified": true }))
+    }
+
+    async fn subagent_spawn(&self, _prompt: String) -> CtlResult<Value> {
+        Ok(json!({ "id": "job-7", "name": "do the thing", "role": "subagent" }))
+    }
+
+    async fn subagent_wait(&self, id: String) -> CtlResult<Value> {
+        if id == "job-7" {
+            Ok(json!("final answer"))
+        } else {
+            Err(CtlError::method(format!("unknown subagent job: {id}")))
+        }
+    }
+
+    async fn subagent_status(&self, id: String) -> CtlResult<Value> {
+        if id == "job-7" {
+            Ok(json!({ "id": "job-7", "status": "running", "elapsed_secs": 2 }))
+        } else {
+            Err(CtlError::method(format!("unknown subagent job: {id}")))
+        }
+    }
+}
+
 struct ServerFixture {
     _tmp: tempfile::TempDir,
     socket: PathBuf,
@@ -35,6 +68,10 @@ struct ServerFixture {
 
 impl ServerFixture {
     fn start() -> Self {
+        Self::start_with(Arc::new(MockCtl))
+    }
+
+    fn start_with(handler: Arc<dyn CtlHandler>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("brokk.sock");
         // A multi-thread runtime keeps serving while this thread runs the
@@ -42,7 +79,7 @@ impl ServerFixture {
         let runtime = Runtime::new().unwrap();
         let handle = {
             let _guard = runtime.enter();
-            CtlServer::start(socket.clone(), Arc::new(MockCtl)).expect("start ctl server")
+            CtlServer::start(socket.clone(), handler).expect("start ctl server")
         };
         Self {
             _tmp: tmp,
@@ -174,6 +211,39 @@ fn unwired_method_exits_1_until_its_ticket_lands() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains("not available in this context"));
+}
+
+#[test]
+fn subagent_cli_prints_id_status_and_final_answer() {
+    let fixture = ServerFixture::start_with(Arc::new(SubagentMockCtl));
+
+    fixture
+        .command()
+        .args(["ctl", "subagent", "--prompt", "do the thing"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("job-7"));
+
+    fixture
+        .command()
+        .args(["ctl", "subagent", "--status", "job-7"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("job-7 running · 2s"));
+
+    fixture
+        .command()
+        .args(["ctl", "subagent", "--wait", "job-7"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("final answer"));
+
+    fixture
+        .command()
+        .args(["ctl", "subagent", "--wait", "missing"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("unknown subagent job"));
 }
 
 struct SkillFixture {

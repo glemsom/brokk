@@ -52,6 +52,7 @@ use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
 use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
+use crate::subagent::{JobState, SubagentTabInfo, SubagentUiEvent};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
 use crate::tui::selection::{selected_text, Position, Selection};
@@ -79,6 +80,9 @@ pub struct TuiDeps {
     pub sandbox: Arc<Sandbox>,
     /// Rendered system prompt for the agent.
     pub system_prompt: String,
+    /// Optional bridge from the subagent manager into this UI. `None` in tests
+    /// and when subagents are not wired.
+    pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
     /// Shared skill loader; the composer picker rescans it on open.
     pub skills: Arc<RwLock<SkillLoader>>,
     /// Explicit config file written by the settings pane (the `--config`
@@ -114,6 +118,40 @@ pub struct TranscriptBlock {
     pub body: String,
 }
 
+/// Subtle lifecycle marker on an agent tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabStatus {
+    /// Never run / no turn yet.
+    #[default]
+    Idle,
+    /// A turn is running.
+    Running,
+    /// The last turn completed.
+    Done,
+    /// The last turn ended with an error.
+    Failed,
+}
+
+impl TabStatus {
+    fn marker(self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Running => Some("●"),
+            Self::Done => Some("✓"),
+            Self::Failed => Some("✖"),
+        }
+    }
+
+    fn style(self) -> Style {
+        match self {
+            Self::Idle => theme::muted(),
+            Self::Running => theme::accent(),
+            Self::Done => theme::healthy(),
+            Self::Failed => theme::error(),
+        }
+    }
+}
+
 /// One agent tab in the top rail.
 #[derive(Clone)]
 pub struct AgentTab {
@@ -121,6 +159,8 @@ pub struct AgentTab {
     pub name: String,
     /// Short role description shown next to the tab.
     pub role: String,
+    /// Subtle busy/running/done/failed marker.
+    pub status: TabStatus,
     /// Transcript blocks for this agent.
     pub blocks: Vec<TranscriptBlock>,
     /// Accumulated assistant text while a response is streaming.
@@ -156,6 +196,7 @@ impl AgentTab {
         Self {
             name: name.into(),
             role: role.into(),
+            status: TabStatus::Idle,
             blocks: Vec::new(),
             streaming: None,
             runtime: None,
@@ -282,6 +323,8 @@ pub struct App {
     pub layout: LayoutAreas,
     /// Clickable tab rectangles with their tab index.
     pub tab_hitboxes: Vec<(Rect, usize)>,
+    /// Subagent job id -> tab index, so manager events can find their tab.
+    subagent_tabs: HashMap<String, usize>,
     /// Transient footer status.
     pub status: Option<StatusLine>,
     /// Open settings overlay, if any.
@@ -353,6 +396,7 @@ impl App {
             rendered_rows: Vec::new(),
             layout: LayoutAreas::default(),
             tab_hitboxes: Vec::new(),
+            subagent_tabs: HashMap::new(),
             status: None,
             settings: None,
             spinner: 0,
@@ -1020,6 +1064,7 @@ impl App {
             .clone();
         let handle = runtime.spawn_turn(prompt)?;
         self.tabs[index].cancel = Some(handle.cancel.clone());
+        self.tabs[index].status = TabStatus::Running;
         self.trust.turns_used = runtime.turns_used();
         if index == self.active_tab {
             self.set_status("thinking…", Duration::from_secs(2));
@@ -1131,6 +1176,7 @@ impl App {
             AgentEvent::Error(message) => {
                 {
                     let tab = &mut self.tabs[index];
+                    tab.status = TabStatus::Failed;
                     tab.blocks.push(TranscriptBlock {
                         kind: BlockKind::Error,
                         body: message.clone(),
@@ -1156,6 +1202,9 @@ impl App {
                 let (turns_used, queued) = {
                     let tab = &mut self.tabs[index];
                     tab.cancel = None;
+                    if tab.status != TabStatus::Failed {
+                        tab.status = TabStatus::Done;
+                    }
                     if let Some(text) = tab.streaming.take() {
                         if !text.is_empty() {
                             tab.blocks.push(TranscriptBlock {
@@ -1190,6 +1239,64 @@ impl App {
             self.scroll_to_end();
         }
     }
+
+    /// Applies one bridge event from the subagent manager.
+    ///
+    /// A spawned job becomes a tab after `main`; its runtime is the job's own,
+    /// so `start_turn_in` and the per-tab queue work unchanged. Job events are
+    /// routed through the same [`Self::apply_agent_event`] path as the main
+    /// agent, so markdown/tool/error rendering is identical.
+    pub fn apply_subagent_event(&mut self, event: SubagentUiEvent) {
+        match event {
+            SubagentUiEvent::Spawned(info) => self.add_subagent_tab(info),
+            SubagentUiEvent::Event { id, event } => {
+                if let Some(index) = self.subagent_tabs.get(&id).copied() {
+                    self.apply_agent_event(index, event);
+                }
+            }
+            SubagentUiEvent::Finished { id, state } => {
+                if let Some(index) = self.subagent_tabs.get(&id).copied() {
+                    let name = {
+                        let tab = &mut self.tabs[index];
+                        // A queued follow-up may already have started on this
+                        // tab; do not let the old job's finish overwrite it.
+                        if tab.cancel.is_none() {
+                            tab.status = match state {
+                                JobState::Running => TabStatus::Running,
+                                JobState::Done => TabStatus::Done,
+                                JobState::Failed => TabStatus::Failed,
+                            };
+                        }
+                        tab.name.clone()
+                    };
+                    if index == self.active_tab {
+                        self.set_status(
+                            format!("subagent {name} {}", state.as_str()),
+                            Duration::from_secs(3),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_subagent_tab(&mut self, info: SubagentTabInfo) {
+        let mut tab = AgentTab::new(info.name, info.role);
+        tab.status = TabStatus::Running;
+        tab.runtime = Some(info.runtime);
+        tab.cancel = Some(info.cancel);
+        tab.blocks.push(TranscriptBlock {
+            kind: BlockKind::User,
+            body: info.prompt,
+        });
+        let index = self.tabs.len();
+        self.tabs.push(tab);
+        self.subagent_tabs.insert(info.id.clone(), index);
+        self.set_status(
+            format!("subagent {} spawned", info.id),
+            Duration::from_secs(3),
+        );
+    }
 }
 
 /// Runs the TUI until the user quits.
@@ -1217,19 +1324,36 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         .and_then(|picker| Face::load(&picker));
 
     let mut app = App::new(deps, face);
+    let mut subagent_events = app.deps.subagent_events.take();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
-    let result = event_loop(&mut terminal, &mut app, &ui_tx, &mut ui_rx).await;
+    let result = event_loop(
+        &mut terminal,
+        &mut app,
+        &ui_tx,
+        &mut ui_rx,
+        &mut subagent_events,
+    )
+    .await;
     guard.restore();
     result
 }
 
 type UiEvents = mpsc::UnboundedReceiver<(usize, AgentEvent)>;
+type SubagentEvents = mpsc::UnboundedReceiver<SubagentUiEvent>;
+
+async fn next_subagent_event(rx: &mut Option<SubagentEvents>) -> Option<SubagentUiEvent> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
 
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
     ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
     ui_rx: &mut UiEvents,
+    subagent_rx: &mut Option<SubagentEvents>,
 ) -> anyhow::Result<()> {
     let mut terminal_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -1281,6 +1405,19 @@ async fn event_loop(
             maybe = ui_rx.recv() => {
                 if let Some((index, event)) = maybe {
                     app.apply_agent_event(index, event);
+                    for (index, prompt) in app.drain_pending_dispatches() {
+                        if let Err(error) = app.start_turn_in(index, prompt.clone(), ui_tx) {
+                            if let Some(tab) = app.tabs.get_mut(index) {
+                                tab.queue.push_front(prompt);
+                            }
+                            app.apply_agent_event(index, AgentEvent::Error(error.to_string()));
+                        }
+                    }
+                }
+            }
+            maybe = next_subagent_event(subagent_rx) => {
+                if let Some(event) = maybe {
+                    app.apply_subagent_event(event);
                     for (index, prompt) in app.drain_pending_dispatches() {
                         if let Err(error) = app.start_turn_in(index, prompt.clone(), ui_tx) {
                             if let Some(tab) = app.tabs.get_mut(index) {
@@ -1457,7 +1594,19 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         } else {
             format!("   {} ", tab.name)
         };
-        let role = format!(" ({}) ", tab.role);
+        let marker = tab
+            .status
+            .marker()
+            .map(|glyph| format!(" {glyph}"))
+            .unwrap_or_default();
+        let role = format!(" ({}){marker} ", tab.role);
+        let role_style = if tab.status != TabStatus::Idle {
+            tab.status.style()
+        } else if active {
+            theme::accent()
+        } else {
+            theme::muted()
+        };
         let label_width = label.width() as u16;
         let role_width = role.width() as u16;
         let total = label_width + role_width;
@@ -1477,14 +1626,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
             Rect::new(x, row.y, label_width, 1),
         );
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                role,
-                if active {
-                    theme::accent()
-                } else {
-                    theme::muted()
-                },
-            )),
+            Paragraph::new(Span::styled(role, role_style)),
             Rect::new(
                 x + label_width,
                 row.y,
@@ -2085,6 +2227,7 @@ mod tests {
             provider_factory,
             sandbox: Arc::new(sandbox),
             system_prompt: "You are Brokk.".to_string(),
+            subagent_events: None,
             skills,
             config_path: None,
         }
@@ -2133,6 +2276,7 @@ mod tests {
                 provider_factory,
                 sandbox: Arc::new(sandbox),
                 system_prompt: "You are Brokk.".to_string(),
+                subagent_events: None,
                 skills: Arc::new(RwLock::new(loader)),
                 config_path: None,
             },
@@ -3050,6 +3194,130 @@ mod tests {
             vec!["first".to_string(), "second".to_string()]
         );
         assert!(app.drain_pending_dispatches().is_empty());
+    }
+    fn subagent_info(app: &App, id: &str, prompt: &str) -> SubagentTabInfo {
+        let root = app.deps.session.dir().join("subagent-tui-tests");
+        let session = crate::session::Session::create_in(&root).unwrap();
+        let runtime = AgentRuntime::new(AgentParams {
+            provider_factory: app.deps.provider_factory.clone(),
+            sandbox: app.deps.sandbox.clone(),
+            session,
+            config: app.deps.config.clone(),
+            system_prompt: "You are Brokk.".to_string(),
+        });
+        SubagentTabInfo {
+            id: id.to_string(),
+            name: crate::subagent::derive_name(prompt),
+            role: "subagent".to_string(),
+            prompt: prompt.to_string(),
+            runtime,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[test]
+    fn spawning_a_subagent_adds_a_tab_and_streams_its_events_there() {
+        let mut app = sample_app();
+        let info = subagent_info(&app, "job-1", "summarize the repository layout");
+        let name = info.name.clone();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs[0].name, "main");
+        assert_eq!(app.tabs[1].name, name);
+        assert_eq!(app.tabs[1].role, "subagent");
+        assert_eq!(app.tabs[1].status, TabStatus::Running);
+        assert!(app.tabs[1].runtime.is_some());
+        assert!(app.tabs[1].cancel.is_some());
+        assert_eq!(app.tabs[1].blocks[0].kind, BlockKind::User);
+
+        app.apply_subagent_event(SubagentUiEvent::Event {
+            id: "job-1".to_string(),
+            event: AgentEvent::TextDelta("streamed from job".to_string()),
+        });
+        assert_eq!(app.tabs[1].streaming.as_deref(), Some("streamed from job"));
+        assert!(app.tabs[0].streaming.is_none());
+        app.activate_tab(1);
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("streamed from job"), "{text}");
+
+        app.apply_subagent_event(SubagentUiEvent::Event {
+            id: "job-1".to_string(),
+            event: AgentEvent::AssistantComplete("streamed from job".to_string()),
+        });
+        app.apply_subagent_event(SubagentUiEvent::Event {
+            id: "job-1".to_string(),
+            event: AgentEvent::Done,
+        });
+        assert_eq!(app.tabs[1].status, TabStatus::Done);
+        assert!(app.tabs[1].cancel.is_none());
+    }
+
+    #[test]
+    fn subagent_tabs_switch_by_click_and_show_a_status_marker() {
+        let mut app = sample_app();
+        let info = subagent_info(&app, "job-2", "review the failing tests");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        let text = draw(&mut app, 140, 40);
+        assert!(text.contains('●'), "{text}");
+
+        let target = app.tab_hitboxes[1].0;
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: target.x + 1,
+            row: target.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(mouse);
+        assert_eq!(app.active_tab, 1);
+
+        app.apply_subagent_event(SubagentUiEvent::Event {
+            id: "job-2".to_string(),
+            event: AgentEvent::Error("provider failed".to_string()),
+        });
+        let text = draw(&mut app, 140, 40);
+        assert!(text.contains('✖'), "{text}");
+    }
+
+    #[test]
+    fn queued_messages_dispatch_per_subagent_tab() {
+        let mut app = sample_app();
+        let info = subagent_info(&app, "job-3", "follow up later");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        app.activate_tab(1);
+        app.tabs[1].cancel = Some(CancellationToken::new());
+
+        for ch in "follow up".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, AppAction::None);
+        assert_eq!(app.tabs[1].queue.len(), 1);
+        assert!(app.tabs[0].queue.is_empty());
+
+        app.apply_subagent_event(SubagentUiEvent::Event {
+            id: "job-3".to_string(),
+            event: AgentEvent::Done,
+        });
+        let dispatches = app.drain_pending_dispatches();
+        assert_eq!(dispatches, vec![(1, "follow up".to_string())]);
+        assert!(app.drain_pending_dispatches().is_empty());
+    }
+
+    #[test]
+    fn esc_cancels_only_the_active_subagent_tab() {
+        let mut app = sample_app();
+        let info = subagent_info(&app, "job-4", "cancel just me");
+        let subagent_cancel = info.cancel.clone();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        let main_cancel = CancellationToken::new();
+        app.tabs[0].cancel = Some(main_cancel.clone());
+
+        app.activate_tab(1);
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        assert!(subagent_cancel.is_cancelled());
+        assert!(!main_cancel.is_cancelled());
     }
 
     fn type_into_settings(app: &mut App, text: &str) {

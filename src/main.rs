@@ -13,6 +13,7 @@ use brokk::ctl::{cli, client, CtlArgs, CtlHandler, CtlServer, HostCtl, SkillCtl}
 use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
 use brokk::skills::SkillLoader;
+use brokk::subagent::{SubagentCtl, SubagentManager, SubagentManagerParams};
 use brokk::tui::{self, TuiDeps};
 
 /// Brokk: a terminal-native AI assistant for GNU/Linux.
@@ -177,14 +178,44 @@ fn run(cli: Cli) -> ExitCode {
     skill_loader.set_enabled(config.skills.enabled);
     let skills = Arc::new(RwLock::new(skill_loader));
 
-    // The escape-hatch server lives on the session socket, which the sandbox
-    // already mounts writable; `BROKK_SOCK` tells both host children and
-    // sandboxed bash where it is. Start it before the UI owns the terminal.
-    let handler: Arc<dyn CtlHandler> = Arc::new(SkillCtl::new(
+    // Handler composition point (#11/#12):
+    //
+    //   base    = SkillCtl wrapping HostCtl (skills work via `brokk ctl skill`)
+    //   manager = SubagentManager using `base` for subagent sockets
+    //   main    = SubagentCtl wrapping `base`
+    //   sub     = DepthLimited wrapping `base` (inside the manager)
+    //
+    // Keeping `base` separate from the manager's spawn methods is what enforces
+    // the one-level depth cap and lets skills work underneath both.
+    let base: Arc<dyn CtlHandler> = Arc::new(SkillCtl::new(
         HostCtl::new(),
         skills.clone(),
         session.clone(),
     ));
+    let config = Arc::new(RwLock::new(config));
+    let skills_catalog = skills
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .catalog();
+    let system_prompt =
+        brokk::prompt::system_prompt_with_catalog(&workspace, &sandbox, &skills_catalog);
+    let provider_factory: brokk::agent::ProviderFactory = Arc::new(brokk::provider::build);
+    let (subagent_tx, subagent_rx) = tokio::sync::mpsc::unbounded_channel();
+    let manager = Arc::new(SubagentManager::new(SubagentManagerParams {
+        provider_factory: provider_factory.clone(),
+        config: config.clone(),
+        workspace: workspace.clone(),
+        posture: sandbox.posture(),
+        system_prompt: system_prompt.clone(),
+        base_handler: base.clone(),
+        event_tx: Some(subagent_tx),
+        session_root: None,
+    }));
+    let handler: Arc<dyn CtlHandler> = Arc::new(SubagentCtl::new(base, manager.clone()));
+
+    // The escape-hatch server lives on the session socket, which the sandbox
+    // already mounts writable; `BROKK_SOCK` tells both host children and
+    // sandboxed bash where it is. Start it before the UI owns the terminal.
     let ctl = {
         let _guard = runtime.enter();
         CtlServer::start(socket_path, handler)
@@ -197,27 +228,21 @@ fn run(cli: Cli) -> ExitCode {
         }
     };
 
-    let skills_catalog = skills
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .catalog();
     let deps = TuiDeps {
-        config: Arc::new(RwLock::new(config)),
+        config,
         session,
-        system_prompt: brokk::prompt::system_prompt_with_catalog(
-            &workspace,
-            &sandbox,
-            &skills_catalog,
-        ),
+        system_prompt,
         workspace,
         sandbox_posture: sandbox.posture().label().to_string(),
-        provider_factory: Arc::new(brokk::provider::build),
+        provider_factory,
         sandbox: Arc::new(sandbox),
+        subagent_events: Some(subagent_rx),
         skills,
         config_path: cli.config,
     };
 
     let ui_result = runtime.block_on(tui::run(deps));
+    manager.cancel_all();
     let ctl_result = runtime.block_on(ctl.shutdown());
 
     if let Err(error) = ui_result {

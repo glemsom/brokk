@@ -151,6 +151,10 @@ pub struct Sandbox {
     prefix: Vec<OsString>,
     /// Host `PATH` snapshot used for the boot check.
     host_path: Option<OsString>,
+    /// Environment passed into the bubblewrap child (`--setenv` entries).
+    env: Vec<(OsString, OsString)>,
+    /// Per-sandbox `BROKK_SOCK` override, if any.
+    socket_override: Option<PathBuf>,
 }
 
 impl Sandbox {
@@ -270,7 +274,39 @@ impl Sandbox {
             bwrap,
             prefix,
             host_path,
+            env,
+            socket_override: None,
         })
+    }
+
+    /// Returns a copy of this sandbox whose `bash` calls see `socket` as
+    /// `BROKK_SOCK`.
+    ///
+    /// This is how subagents get their own escape-hatch socket: the main
+    /// process environment may still point at the main session's socket, so the
+    /// override is applied per sandbox rather than by mutating the host env.
+    /// Confinement, writable paths, and posture are unchanged.
+    pub fn with_socket_override(&self, socket: &Path) -> Result<Self> {
+        validate_path(socket, "BROKK_SOCK")?;
+        let mut sandbox = self.clone();
+        sandbox.socket_override = Some(socket.to_path_buf());
+
+        let key = OsStr::new("BROKK_SOCK");
+        sandbox.env.retain(|(name, _)| name != key);
+        sandbox
+            .env
+            .push((key.to_os_string(), socket.as_os_str().to_os_string()));
+
+        if sandbox.posture == Posture::Bubblewrap {
+            sandbox.prefix = bubblewrap_prefix(
+                &sandbox.writable,
+                &sandbox.bash,
+                &sandbox.brokk_exe,
+                sandbox.share_net,
+                &sandbox.env,
+            )?;
+        }
+        Ok(sandbox)
     }
 
     /// Session-wide posture.
@@ -346,6 +382,9 @@ impl Sandbox {
                 cmd.current_dir(&self.writable.workspace);
                 for key in TEMP_ENV {
                     cmd.env(key, &self.writable.session_tmp);
+                }
+                if let Some(socket) = &self.socket_override {
+                    cmd.env("BROKK_SOCK", socket);
                 }
                 cmd
             }
@@ -701,6 +740,31 @@ mod tests {
                 "missing bind for {path}: {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn socket_override_replaces_brokk_sock_without_changing_the_writable_set() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let socket = fixture.session_tmp.join("nested.sock");
+
+        let overridden = sandbox.with_socket_override(&socket).unwrap();
+        let argv = overridden.argv("true");
+        assert_eq!(
+            env_value(&argv, "BROKK_SOCK"),
+            Some(socket.to_string_lossy().as_ref())
+        );
+        assert_eq!(overridden.writable(), sandbox.writable());
+        assert_eq!(overridden.posture(), sandbox.posture());
+    }
+
+    #[test]
+    fn socket_override_requires_an_absolute_path() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Unsafe);
+        assert!(sandbox
+            .with_socket_override(Path::new("relative.sock"))
+            .is_err());
     }
 
     #[test]
