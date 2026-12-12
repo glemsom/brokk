@@ -1565,25 +1565,11 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
     frame.render_widget(rail, area);
 
     let row = Rect::new(area.x, area.y, area.width, 1);
-    let model = app.trust.model.clone();
-    let chip_label = if area.width >= 110 {
-        format!(" ◆ {model}  ·  kitty-gfx ")
-    } else {
-        format!(" ◆ {model} ")
-    };
-    let chip_width = (chip_label.width() as u16).min(row.width);
-    let chip_area = Rect::new(
-        row.x
-            .saturating_add(row.width.saturating_sub(chip_width.saturating_add(1))),
-        row.y,
-        chip_width,
-        1,
-    );
 
     let tabs_area = Rect::new(
         row.x.saturating_add(1),
         row.y,
-        row.width.saturating_sub(chip_width.saturating_add(2)),
+        row.width.saturating_sub(2),
         1,
     );
     let mut x = tabs_area.x;
@@ -1639,7 +1625,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
     }
     app.tab_hitboxes = hitboxes;
 
-    // Row two: live workspace on the left, provider/model chip on the right.
+    // Row two: live workspace on the left.
     if area.height > 1 {
         let second = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), 1);
         let workspace = app
@@ -1650,27 +1636,8 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
             .unwrap_or_else(|| app.deps.workspace.display().to_string());
         let left = format!(" ⌂ {workspace} ");
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(left, theme::muted()),
-                Span::styled("·", theme::border_focused()),
-                Span::styled(" ● live 250ms ", theme::healthy()),
-            ])),
-            Rect::new(
-                second.x,
-                second.y,
-                second.width.saturating_sub(chip_width.saturating_add(1)),
-                1,
-            ),
-        );
-        frame.render_widget(
-            Paragraph::new(Span::styled(chip_label, theme::chip_quiet()))
-                .alignment(Alignment::Right),
-            Rect::new(
-                chip_area.x.saturating_sub(1).max(second.x),
-                second.y,
-                chip_width.min(second.width),
-                1,
-            ),
+            Paragraph::new(Line::from(Span::styled(left, theme::muted()))),
+            second,
         );
     }
 }
@@ -2675,6 +2642,26 @@ mod tests {
             Some('h'),
             "typed input starts at the composer's left edge: {line}"
         );
+    }
+
+    #[test]
+    fn top_rail_shows_only_tabs_and_the_workspace_name() {
+        let mut app = sample_app();
+        let text = draw(&mut app, 120, 40);
+        let mut lines = text.lines();
+        let tabs_row = lines.next().expect("tab row");
+        let workspace_row = lines.next().expect("workspace row");
+
+        assert!(!tabs_row.contains("gpt-5"), "no model chip: {tabs_row}");
+        assert!(
+            !tabs_row.contains("kitty-gfx"),
+            "no renderer chip: {tabs_row}"
+        );
+        assert!(
+            !tabs_row.contains("live 250ms"),
+            "no liveness suffix: {tabs_row}"
+        );
+        assert_eq!(workspace_row.trim(), "⌂ workspace");
     }
 
     #[test]
