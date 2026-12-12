@@ -283,7 +283,8 @@ pub struct TuiDeps {
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
 ```
 
-The target shape once #5/#7/#11 have landed is:
+The target shape once the provider, agent loop, and skills are wired in
+(#7/#8/#11) is:
 
 ```rust
 pub struct TuiDeps {
