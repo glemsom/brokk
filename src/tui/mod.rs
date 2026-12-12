@@ -1450,7 +1450,7 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
     let chip_rows = chip_rows.min(1);
     // Composer = pending chip + top border + text rows + bottom border + footer.
     let composer_height = composer_rows + 3 + chip_rows;
-    let top_height = 2.min(area.height);
+    let top_height = 1.min(area.height);
     let composer_height = composer_height.min(area.height.saturating_sub(top_height));
     let body_height = area.height.saturating_sub(top_height + composer_height);
 
@@ -1624,22 +1624,6 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         x += total + 1;
     }
     app.tab_hitboxes = hitboxes;
-
-    // Row two: live workspace on the left.
-    if area.height > 1 {
-        let second = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), 1);
-        let workspace = app
-            .deps
-            .workspace
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| app.deps.workspace.display().to_string());
-        let left = format!(" ⌂ {workspace} ");
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(left, theme::muted()))),
-            second,
-        );
-    }
 }
 
 fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
@@ -2645,12 +2629,12 @@ mod tests {
     }
 
     #[test]
-    fn top_rail_shows_only_tabs_and_the_workspace_name() {
+    fn top_rail_is_a_single_row_of_tabs() {
         let mut app = sample_app();
         let text = draw(&mut app, 120, 40);
         let mut lines = text.lines();
         let tabs_row = lines.next().expect("tab row");
-        let workspace_row = lines.next().expect("workspace row");
+        let next_row = lines.next().expect("row below the tabs");
 
         assert!(
             tabs_row.contains("▸ main (main orchestrator)"),
@@ -2665,7 +2649,16 @@ mod tests {
             !tabs_row.contains("live 250ms"),
             "no liveness suffix: {tabs_row}"
         );
-        assert_eq!(workspace_row.trim(), "⌂ workspace");
+        assert!(
+            !tabs_row.contains('⌂'),
+            "the top rail no longer shows the workspace: {tabs_row}"
+        );
+        assert!(
+            !next_row.contains('⌂'),
+            "no second workspace row: {next_row}"
+        );
+        assert_eq!(app.layout.top_rail.height, 1);
+        assert_eq!(app.layout.main.y, 1, "the body starts right below the tabs");
     }
 
     #[test]
@@ -2725,6 +2718,18 @@ mod tests {
         let areas = layout(Rect::new(0, 0, 50, 20), 2);
         assert_eq!(areas.trust.width, 0);
         assert_eq!(areas.main.width, 50);
+    }
+
+    #[test]
+    fn narrow_terminals_hide_the_workspace_indicator_without_panicking() {
+        let mut app = sample_app();
+        let text = draw(&mut app, 60, 20);
+        assert_eq!(app.layout.trust.width, 0);
+        assert!(
+            !text.contains('⌂'),
+            "no workspace fallback when the rail is hidden: {text}"
+        );
+        assert_eq!(text.lines().count(), 20);
     }
 
     #[test]

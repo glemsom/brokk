@@ -3,7 +3,6 @@ source: src/tui/trust_panel.rs
 expression: "draw(&info(\"bubblewrap\"), 120, 40)"
 ---
                                                                                                                         
-                                                                                                                        
                                                                                           ╭────────────────────────────╮
                                                                                           │                            │
                                                                                           │                            │
@@ -31,6 +30,7 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                           │                            │
                                                                                           │╭ SESSION & VCS PROVENANCE ╮│
                                                                                           ││Git Branch  ⑂ main        ││
+                                                                                          ││Workspace   ⌂ work        ││
                                                                                           ││Session GUID        [copy]││
                                                                                           ││018f0a2c-1234-7abc-9def-0…││
                                                                                           ││Temp Path           [copy]││
