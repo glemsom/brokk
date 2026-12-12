@@ -1,0 +1,28 @@
+---
+source: src/tui/mod.rs
+expression: text
+---
+  ▸ main  (main orchestrator)                      gpt-5  ·  kitty-gfx: active  
+─ /home/brokk/workspace   ────────────────────────────────────────● LIVE 250ms ─
+╭ main (main orchestrator) ────────────────────────╮  ╭ ⌐ TRUST & TELEMETRY ───╮
+│✦ brokk                                           │  │╭ FACE ────────────────╮│
+│Brokk is ready.                                   │  ││                      ││
+│                                                  │  ││    ◈  B R O K K  ◈   ││
+│This shell already owns the terminal, the brand   │  ││ graphics unavailable ││
+│palette, and the copy pipeline.                   │  ││                      ││
+│The agent loop, streaming, and interrupts arrive  │  ││                      ││
+│with ticket #8 — for now Enter                    │  │╰──────────────────────╯│
+│appends a user message to this tab and clears the │  │                        │
+│composer.                                         │  │╭ SANDBOX POSTURE ─────╮│
+│                                                  │  ││🛡 BUBBLEWRAP          ││
+│workspace   /home/brokk/workspace                 │  ││(isolated)            ││
+│posture     bubblewrap                            │  ││                      ││
+│                                                  │  ││Filesystem: workspace ││
+│Try it: type a message, press Enter. Shift+Enter  │  ││+ session temp        ││
+│adds a newline. Drag across                       │  │╰──────────────────────╯│
+╰ drag to copy · PgUp/PgDn scroll ─────────────────╯  ╰────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ▸ main  Ask Brokk anything…  (Type @ to reference files/folders, Shift+Enter │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ Enter send   Shift+Enter newline   @ files   / skills        Esc · Ctrl+C · F2
