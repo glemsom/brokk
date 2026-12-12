@@ -1,13 +1,16 @@
 //! Brokk command-line entry point.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, RwLock};
 
 use clap::{Parser, Subcommand};
 
 use brokk::config::Config;
 use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
+use brokk::tui::{self, TuiDeps};
 
 /// Brokk: a terminal-native AI assistant for GNU/Linux.
 #[derive(Debug, Parser)]
@@ -50,47 +53,74 @@ fn run(cli: Cli) -> ExitCode {
         Some(path) => Config::load_from(path),
         None => Config::load(),
     };
+    let config = match loaded {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("brokk: {error}");
+            return ExitCode::from(1);
+        }
+    };
 
-    match loaded {
-        Ok(config) => match start(&config, cli.yolo_unsafe) {
-            Ok(sandbox) => {
-                println!(
-                    "brokk {} — config loaded (provider: {}, model: {}, posture: {}).",
-                    env!("CARGO_PKG_VERSION"),
-                    config.provider.name,
-                    config.provider.model,
-                    sandbox.posture()
-                );
-                println!("{}", sandbox.describe_paths());
-                println!("The TUI lands in ticket #4.");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("brokk: startup aborted: {error}");
-                ExitCode::from(1)
-            }
-        },
+    // Tests and pipelines get a short message instead of an alternate screen,
+    // and always a clean exit.
+    if !std::io::stdout().is_terminal() {
+        println!(
+            "brokk: stdout is not a TTY; the interactive TUI shell (ticket #4) needs a terminal."
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let workspace = match std::env::current_dir() {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            eprintln!("brokk: cannot determine workspace: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let session = match Session::create() {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("brokk: failed to create session: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let posture = if cli.yolo_unsafe {
+        Posture::Unsafe
+    } else {
+        Posture::Bubblewrap
+    };
+    let sandbox = match Sandbox::with_posture(&config, &workspace, session.dir(), posture) {
+        Ok(sandbox) => sandbox,
+        Err(error) => {
+            eprintln!("brokk: startup aborted: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(error) = sandbox.boot_check() {
+        eprintln!("brokk: startup aborted: {error}");
+        return ExitCode::from(1);
+    }
+
+    let deps = TuiDeps {
+        config: Arc::new(RwLock::new(config)),
+        session,
+        workspace,
+        sandbox_posture: sandbox.posture().label().to_string(),
+    };
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("brokk: failed to start async runtime: {error}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match runtime.block_on(tui::run(deps)) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("brokk: {error}");
             ExitCode::from(1)
         }
     }
-}
-
-/// Constructs the session-wide sandbox and verifies the host toolchain.
-///
-/// Both failures are fatal: Brokk fails closed rather than running unsandboxed
-/// or with a system prompt that lies about available tools.
-fn start(config: &Config, yolo_unsafe: bool) -> brokk::Result<Sandbox> {
-    let workspace = std::env::current_dir()
-        .map_err(|source| brokk::Error::other(format!("cannot determine workspace: {source}")))?;
-    let session = Session::create()?;
-    let posture = if yolo_unsafe {
-        Posture::Unsafe
-    } else {
-        Posture::Bubblewrap
-    };
-    let sandbox = Sandbox::with_posture(config, &workspace, session.dir(), posture)?;
-    sandbox.boot_check()?;
-    Ok(sandbox)
 }

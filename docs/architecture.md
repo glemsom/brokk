@@ -269,6 +269,23 @@ killed.
 
 ### tui
 
+Ticket #4 ships the shell before the provider/sandbox/skill types are wired
+in, so `TuiDeps` starts with the session, workspace, and posture and grows
+additively:
+
+```rust
+pub struct TuiDeps {
+    pub config: Arc<RwLock<Config>>,
+    pub session: Session,
+    pub workspace: PathBuf,
+    pub sandbox_posture: String,   // "bubblewrap" | "unsafe"
+}
+pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
+```
+
+The target shape once the provider, agent loop, and skills are wired in
+(#7/#8/#11) is:
+
 ```rust
 pub struct TuiDeps {
     pub config: Arc<RwLock<Config>>,
@@ -278,7 +295,6 @@ pub struct TuiDeps {
     pub skills: SkillLoader,
     pub workspace: PathBuf,
 }
-pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
 ```
 
 The TUI owns:
