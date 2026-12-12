@@ -16,15 +16,23 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::ctl::methods::{CtlError, CtlHandler, CtlResult};
+use crate::ctl::methods::{delegate_ctl, CtlError, CtlHandler, CtlResult};
 use crate::session::{Session, TranscriptEvent};
 use crate::skills::SkillLoader;
+
+/// Notified after a model-initiated `skill` call resolves successfully.
+///
+/// The arguments are the skill name and its source (`user`/`workspace`). The
+/// main TUI uses this to update the trust panel; subagent handlers deliberately
+/// leave it unset.
+pub type SkillNotifier = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// A [`CtlHandler`] that adds skill resolution around an inner handler.
 pub struct SkillCtl<H: CtlHandler> {
     inner: H,
     loader: Arc<RwLock<SkillLoader>>,
     session: Session,
+    notifier: Option<SkillNotifier>,
 }
 
 impl<H: CtlHandler> SkillCtl<H> {
@@ -34,7 +42,14 @@ impl<H: CtlHandler> SkillCtl<H> {
             inner,
             loader,
             session,
+            notifier: None,
         }
+    }
+
+    /// Installs a callback for successful model-initiated skill use.
+    pub fn with_notifier(mut self, notifier: SkillNotifier) -> Self {
+        self.notifier = Some(notifier);
+        self
     }
 
     /// The wrapped handler.
@@ -45,25 +60,13 @@ impl<H: CtlHandler> SkillCtl<H> {
 
 #[async_trait]
 impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
-    async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
-        self.inner.open_in_browser(target).await
-    }
-
-    async fn notify(&self, title: String, body: String) -> CtlResult<Value> {
-        self.inner.notify(title, body).await
-    }
-
-    async fn subagent_spawn(&self, prompt: String) -> CtlResult<Value> {
-        self.inner.subagent_spawn(prompt).await
-    }
-
-    async fn subagent_wait(&self, id: String) -> CtlResult<Value> {
-        self.inner.subagent_wait(id).await
-    }
-
-    async fn subagent_status(&self, id: String) -> CtlResult<Value> {
-        self.inner.subagent_status(id).await
-    }
+    delegate_ctl!(inner;
+        open_in_browser(target: String),
+        notify(title: String, body: String),
+        subagent_spawn(prompt: String),
+        subagent_wait(id: String),
+        subagent_status(id: String),
+    );
 
     async fn skill(&self, name: String) -> CtlResult<Value> {
         let skill = {
@@ -87,6 +90,10 @@ impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
                     "failed to record skill invocation in the transcript: {error}"
                 ))
             })?;
+
+        if let Some(notifier) = &self.notifier {
+            notifier(&skill.name, skill.source.as_str());
+        }
 
         Ok(json!(skill.render_for_ctl()))
     }
@@ -169,6 +176,27 @@ mod tests {
         assert_eq!(events[0]["source"], "user");
         assert_eq!(events[0]["path"], fixture.dir.display().to_string());
         assert_eq!(events[0]["bytes"], 11);
+    }
+
+    #[tokio::test]
+    async fn a_notifier_observes_model_initiated_skill_use() {
+        let fixture = fixture("body\n");
+        let seen: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let ctl = ctl(&fixture).with_notifier(Arc::new(move |name, source| {
+            recorded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((name.to_string(), source.to_string()));
+        }));
+
+        ctl.skill("deploy".to_string()).await.unwrap();
+
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![("deploy".to_string(), "user".to_string())]
+        );
     }
 
     #[tokio::test]

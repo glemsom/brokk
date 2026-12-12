@@ -13,7 +13,7 @@ use brokk::ctl::{cli, client, CtlArgs, CtlHandler, CtlServer, HostCtl, SkillCtl}
 use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
 use brokk::skills::SkillLoader;
-use brokk::subagent::{SubagentCtl, SubagentManager, SubagentManagerParams};
+use brokk::subagent::{CtlHandlerFactory, SubagentCtl, SubagentManager, SubagentManagerParams};
 use brokk::tui::{self, TuiDeps};
 
 /// Brokk: a terminal-native AI assistant for GNU/Linux.
@@ -41,6 +41,11 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    // The TUI owns stdout, so warnings (malformed skills, failed transcript
+    // writes) go to a file under the state dir. Keep the writer alive for the
+    // whole process.
+    let _log_guard = brokk::logging::init();
+
     let cli = Cli::parse();
 
     match cli.command {
@@ -180,18 +185,30 @@ fn run(cli: Cli) -> ExitCode {
 
     // Handler composition point (#11/#12):
     //
-    //   base    = SkillCtl wrapping HostCtl (skills work via `brokk ctl skill`)
-    //   manager = SubagentManager using `base` for subagent sockets
-    //   main    = SubagentCtl wrapping `base`
-    //   sub     = DepthLimited wrapping `base` (inside the manager)
+    //   main base = SkillCtl wrapping HostCtl, bound to the main session and
+    //               notifying the TUI's trust panel
+    //   manager   = SubagentManager whose factory builds a fresh SkillCtl per
+    //               subagent session (so its transcript is the subagent's)
+    //   main      = SubagentCtl wrapping the main base
+    //   sub       = DepthLimited wrapping the per-subagent base
     //
-    // Keeping `base` separate from the manager's spawn methods is what enforces
-    // the one-level depth cap and lets skills work underneath both.
-    let base: Arc<dyn CtlHandler> = Arc::new(SkillCtl::new(
-        HostCtl::new(),
-        skills.clone(),
-        session.clone(),
-    ));
+    // Keeping the base separate from the manager's spawn methods is what
+    // enforces the one-level depth cap and lets skills work underneath both.
+    let (skill_tx, skill_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+    let main_notifier = Arc::new(move |name: &str, source: &str| {
+        let _ = skill_tx.send((name.to_string(), source.to_string()));
+    });
+    let base: Arc<dyn CtlHandler> = Arc::new(
+        SkillCtl::new(HostCtl::new(), skills.clone(), session.clone()).with_notifier(main_notifier),
+    );
+    let sub_skills = skills.clone();
+    let handler_factory: CtlHandlerFactory = Arc::new(move |session| {
+        Arc::new(SkillCtl::new(
+            HostCtl::new(),
+            sub_skills.clone(),
+            session.clone(),
+        ))
+    });
     let config = Arc::new(RwLock::new(config));
     let skills_catalog = skills
         .read()
@@ -207,7 +224,7 @@ fn run(cli: Cli) -> ExitCode {
         workspace: workspace.clone(),
         posture: sandbox.posture(),
         system_prompt: system_prompt.clone(),
-        base_handler: base.clone(),
+        handler_factory,
         event_tx: Some(subagent_tx),
         session_root: None,
     }));
@@ -237,6 +254,7 @@ fn run(cli: Cli) -> ExitCode {
         provider_factory,
         sandbox: Arc::new(sandbox),
         subagent_events: Some(subagent_rx),
+        skill_invocations: Some(skill_rx),
         skills,
         config_path: cli.config,
     };

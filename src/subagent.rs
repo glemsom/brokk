@@ -47,12 +47,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
+use crate::ctl::methods::delegate_ctl;
 use crate::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle};
 use crate::sandbox::{Posture, Sandbox};
 use crate::session::Session;
 
 /// Maximum number of concurrently running subagent jobs.
 pub const MAX_CONCURRENT_JOBS: usize = 4;
+
+/// Builds the base ctl handler for a subagent's own session.
+pub type CtlHandlerFactory = Arc<dyn Fn(&Session) -> Arc<dyn CtlHandler> + Send + Sync>;
 
 /// Lifecycle state of one subagent job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,9 +167,12 @@ pub struct SubagentManagerParams {
     pub posture: Posture,
     /// System prompt used for subagent turns.
     pub system_prompt: String,
-    /// Base handler for subagent sockets (host methods, plus skills when #11
-    /// lands). It is wrapped in [`DepthLimited`] before serving.
-    pub base_handler: Arc<dyn CtlHandler>,
+    /// Builds the base handler for a subagent socket.
+    ///
+    /// Called with the subagent's own [`Session`] so `brokk ctl skill` records
+    /// into that subagent's transcript, never the main one. The result is
+    /// wrapped in [`DepthLimited`] before serving.
+    pub handler_factory: CtlHandlerFactory,
     /// Optional bridge into the TUI.
     pub event_tx: Option<mpsc::UnboundedSender<SubagentUiEvent>>,
     /// Optional sessions root (tests); defaults to [`Session::create`].
@@ -282,16 +289,19 @@ impl SubagentManager {
         .and_then(|sandbox| sandbox.with_socket_override(&session.socket_path()))
         .map_err(|error| CtlError::method(format!("cannot create subagent sandbox: {error}")))?;
 
-        let depth_limited: Arc<dyn CtlHandler> =
-            Arc::new(DepthLimited::new(self.params.base_handler.clone()));
+        let base_handler = (self.params.handler_factory)(&session);
+        let depth_limited: Arc<dyn CtlHandler> = Arc::new(DepthLimited::new(base_handler));
         let ctl = CtlServer::start(session.socket_path(), depth_limited)
             .map_err(|error| CtlError::method(format!("cannot start subagent ctl: {error}")))?;
 
+        // Snapshot the config at spawn time: a later settings change belongs to
+        // the main agent and must not leak into this job.
+        let frozen_config = Arc::new(std::sync::RwLock::new(config.clone()));
         let runtime = AgentRuntime::new(AgentParams {
             provider_factory: self.params.provider_factory.clone(),
             sandbox: Arc::new(sandbox),
             session: session.clone(),
-            config: self.params.config.clone(),
+            config: frozen_config,
             system_prompt: self.params.system_prompt.clone(),
         });
         let handle = runtime
@@ -358,7 +368,7 @@ impl SubagentManager {
         loop {
             let (state, answer) = job.snapshot();
             if state != JobState::Running {
-                return Ok(answer.unwrap_or_default());
+                return finished_result(&job, id, state, answer);
             }
             if *finished.borrow() {
                 continue;
@@ -372,7 +382,7 @@ impl SubagentManager {
                         "subagent {id} stopped without reporting a result"
                     )));
                 }
-                return Ok(answer.unwrap_or_default());
+                return finished_result(&job, id, state, answer);
             }
         }
     }
@@ -413,6 +423,29 @@ impl SubagentManager {
             .get(id)
             .cloned()
             .ok_or_else(|| CtlError::method(format!("unknown subagent job: {id}")))
+    }
+}
+
+/// Maps a finished job to its method result.
+///
+/// A failed job is a method error (CLI exit 1) carrying the failure message;
+/// never a successful empty answer.
+fn finished_result(
+    job: &Job,
+    id: &str,
+    state: JobState,
+    answer: Option<String>,
+) -> CtlResult<String> {
+    match state {
+        JobState::Done => Ok(answer.unwrap_or_default()),
+        JobState::Failed => {
+            let message = job
+                .status()
+                .error
+                .unwrap_or_else(|| format!("subagent {id} failed"));
+            Err(CtlError::method(message))
+        }
+        JobState::Running => Err(CtlError::method(format!("subagent {id} is still running"))),
     }
 }
 
@@ -519,13 +552,11 @@ impl<H: CtlHandler + ?Sized> DepthLimited<H> {
 
 #[async_trait]
 impl<H: CtlHandler + ?Sized> CtlHandler for DepthLimited<H> {
-    async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
-        self.inner.open_in_browser(target).await
-    }
-
-    async fn notify(&self, title: String, body: String) -> CtlResult<Value> {
-        self.inner.notify(title, body).await
-    }
+    delegate_ctl!(inner;
+        open_in_browser(target: String),
+        notify(title: String, body: String),
+        skill(name: String),
+    );
 
     async fn subagent_spawn(&self, _prompt: String) -> CtlResult<Value> {
         Err(depth_error())
@@ -537,10 +568,6 @@ impl<H: CtlHandler + ?Sized> CtlHandler for DepthLimited<H> {
 
     async fn subagent_status(&self, _id: String) -> CtlResult<Value> {
         Err(depth_error())
-    }
-
-    async fn skill(&self, name: String) -> CtlResult<Value> {
-        self.inner.skill(name).await
     }
 }
 
@@ -564,13 +591,11 @@ impl<H: CtlHandler + ?Sized> SubagentCtl<H> {
 
 #[async_trait]
 impl<H: CtlHandler + ?Sized> CtlHandler for SubagentCtl<H> {
-    async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
-        self.inner.open_in_browser(target).await
-    }
-
-    async fn notify(&self, title: String, body: String) -> CtlResult<Value> {
-        self.inner.notify(title, body).await
-    }
+    delegate_ctl!(inner;
+        open_in_browser(target: String),
+        notify(title: String, body: String),
+        skill(name: String),
+    );
 
     async fn subagent_spawn(&self, prompt: String) -> CtlResult<Value> {
         let spawned = self.manager.spawn(prompt)?;
@@ -594,10 +619,6 @@ impl<H: CtlHandler + ?Sized> CtlHandler for SubagentCtl<H> {
             "elapsed_secs": status.elapsed_secs,
         }))
     }
-
-    async fn skill(&self, name: String) -> CtlResult<Value> {
-        self.inner.skill(name).await
-    }
 }
 
 #[cfg(test)]
@@ -617,7 +638,9 @@ mod tests {
 
     use crate::ctl::client;
     use crate::ctl::proto::Request;
+    use crate::ctl::{HostCtl, SkillCtl};
     use crate::provider::{Provider, ProviderRequest, StreamEvent, ToolCall};
+    use crate::skills::{SkillLoader, SKILL_FILE};
     use std::time::Duration;
 
     struct Harness {
@@ -643,13 +666,15 @@ mod tests {
             let base = MockBase::new();
             let (event_tx, events) = mpsc::unbounded_channel();
             let factory: ProviderFactory = Arc::new(move |_config| Ok(provider.clone()));
+            let handler_base = base.clone();
+            let handler_factory: CtlHandlerFactory = Arc::new(move |_session| handler_base.clone());
             let manager = Arc::new(SubagentManager::new(SubagentManagerParams {
                 provider_factory: factory,
                 config: config.clone(),
                 workspace: workspace.clone(),
                 posture: Posture::Unsafe,
                 system_prompt: "You are Brokk.".to_string(),
-                base_handler: base.clone(),
+                handler_factory,
                 event_tx: Some(event_tx),
                 session_root: Some(tmp.path().join("sessions")),
             }));
@@ -702,6 +727,31 @@ mod tests {
         }
     }
 
+    /// Finishes immediately with a short answer.
+    struct DoneProvider;
+
+    #[async_trait]
+    impl Provider for DoneProvider {
+        fn name(&self) -> &str {
+            "done"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            _request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            let _ = tx.send(Ok(StreamEvent::TextDelta("ok".to_string()))).await;
+            let _ = tx.send(Ok(StreamEvent::Done)).await;
+            Ok(())
+        }
+    }
+
     /// Stays busy until cancelled.
     struct HangingProvider;
 
@@ -728,6 +778,7 @@ mod tests {
 
     enum Script {
         Events(Vec<StreamEvent>),
+        Error(String),
     }
 
     struct ScriptedProvider {
@@ -776,6 +827,7 @@ mod tests {
                         let _ = tx.send(Ok(StreamEvent::Done)).await;
                     }
                 }
+                Some(Script::Error(message)) => return Err(anyhow::anyhow!(message)),
                 None => {
                     let _ = tx.send(Ok(StreamEvent::Done)).await;
                 }
@@ -861,6 +913,164 @@ mod tests {
             harness.manager.wait(&spawned.id).await.unwrap(),
             "final answer",
             "completed results stay retrievable"
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_skill_call_records_in_the_subagent_transcript_not_the_main_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let user_skills = tmp.path().join("user-skills");
+        let deploy = user_skills.join("deploy");
+        std::fs::create_dir_all(&deploy).unwrap();
+        std::fs::write(
+            deploy.join(SKILL_FILE),
+            "---\nname: deploy\ndescription: Deploy staging\n---\nDeploy it.\n",
+        )
+        .unwrap();
+        let loader = Arc::new(RwLock::new(SkillLoader::with_roots(
+            &user_skills,
+            workspace.join(".agents/skills"),
+        )));
+
+        let main_session = Session::create_in(&tmp.path().join("main-sessions")).unwrap();
+        let session_root = tmp.path().join("subagent-sessions");
+        let config = Arc::new(RwLock::new(Config::default()));
+        let handler_loader = loader.clone();
+        let handler_factory: CtlHandlerFactory = Arc::new(move |session| {
+            // The factory receives the subagent session; the handler must
+            // record there, not in any main-session capture.
+            Arc::new(SkillCtl::new(
+                HostCtl::new(),
+                handler_loader.clone(),
+                session.clone(),
+            ))
+        });
+        let provider_factory: ProviderFactory = Arc::new(|_config| Ok(Arc::new(HangingProvider)));
+        let manager = SubagentManager::new(SubagentManagerParams {
+            provider_factory,
+            config,
+            workspace,
+            posture: Posture::Unsafe,
+            system_prompt: "You are Brokk.".to_string(),
+            handler_factory,
+            event_tx: None,
+            session_root: Some(session_root),
+        });
+
+        let spawned = manager.spawn("use a skill".to_string()).unwrap();
+        let socket = spawned.session_dir.join("brokk.sock");
+        let response = client::call(&socket, &Request::new("skill", json!({ "name": "deploy" })))
+            .await
+            .unwrap();
+        assert!(response.ok, "{response:?}");
+
+        let subagent_transcript =
+            std::fs::read_to_string(spawned.session_dir.join("transcript.jsonl")).unwrap();
+        assert!(
+            subagent_transcript.contains("\"type\":\"skill_invoked\""),
+            "{subagent_transcript}"
+        );
+        assert!(
+            subagent_transcript.contains("\"source\":\"user\""),
+            "{subagent_transcript}"
+        );
+        assert!(
+            !main_session.transcript_path().exists(),
+            "the main transcript must not receive the subagent's skill event"
+        );
+
+        manager.cancel_all();
+    }
+
+    #[tokio::test]
+    async fn failed_wait_is_a_method_error_with_the_failure_message() {
+        let provider = ScriptedProvider::new(vec![Script::Error("model exploded".to_string())]);
+        let harness = Harness::new(provider);
+
+        let spawned = harness.manager.spawn("break".to_string()).unwrap();
+        let error = harness.manager.wait(&spawned.id).await.unwrap_err();
+
+        assert!(error.to_string().contains("model exploded"), "{error}");
+        assert_eq!(
+            harness.manager.status(&spawned.id).unwrap().state,
+            JobState::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_config_is_frozen_at_spawn_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = Arc::new(RwLock::new(Config::default()));
+        let seen: Arc<Mutex<Vec<crate::config::ProviderConfig>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let provider_factory: ProviderFactory = Arc::new(move |config| {
+            recorded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(config.clone());
+            Ok(Arc::new(DoneProvider))
+        });
+        let base = MockBase::new();
+        let handler_base = base.clone();
+        let handler_factory: CtlHandlerFactory = Arc::new(move |_session| handler_base.clone());
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let manager = SubagentManager::new(SubagentManagerParams {
+            provider_factory,
+            config: config.clone(),
+            workspace,
+            posture: Posture::Unsafe,
+            system_prompt: "You are Brokk.".to_string(),
+            handler_factory,
+            event_tx: Some(event_tx),
+            session_root: Some(tmp.path().join("sessions")),
+        });
+
+        let spawned = manager.spawn("first".to_string()).unwrap();
+        let tab = loop {
+            match events.recv().await.unwrap() {
+                SubagentUiEvent::Spawned(info) => break info,
+                _ => continue,
+            }
+        };
+        manager.wait(&spawned.id).await.unwrap();
+
+        // A settings save after spawn belongs to the main agent only.
+        config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .provider
+            .model = "changed-after-spawn".to_string();
+
+        let mut handle = tab.runtime.spawn_turn("follow up".to_string()).unwrap();
+        while let Some(event) = handle.events.recv().await {
+            if matches!(event, AgentEvent::Done) {
+                break;
+            }
+        }
+        handle.join.await.unwrap();
+
+        let models: Vec<String> = seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|config| config.model.clone())
+            .collect();
+        assert!(models.len() >= 2, "{models:?}");
+        assert!(
+            models.iter().all(|model| model == "gpt-5"),
+            "the subagent must keep its spawn-time config: {models:?}"
+        );
+        assert_eq!(
+            config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .provider
+                .model,
+            "changed-after-spawn"
         );
     }
 

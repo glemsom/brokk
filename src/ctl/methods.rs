@@ -56,6 +56,33 @@ impl CtlError {
 /// Result alias for escape-hatch methods.
 pub type CtlResult<T> = std::result::Result<T, CtlError>;
 
+/// Generates pass-through `CtlHandler` methods for a wrapper's inner handler.
+///
+/// The three handler wrappers (`SkillCtl`, `DepthLimited`, `SubagentCtl`) each
+/// own a small subset of methods and forward the rest. Listing the forwarded
+/// methods here means a new trait method only has to be added in one place (and
+/// explicitly overridden by the wrappers that own it).
+macro_rules! delegate_ctl {
+    ($inner:ident; $($method:ident($($arg:ident : $ty:ty),*)),* $(,)?) => {
+        $(
+            fn $method<'life0, 'async_trait>(
+                &'life0 self,
+                $($arg: $ty),*
+            ) -> ::core::pin::Pin<Box<dyn ::core::future::Future<
+                Output = $crate::ctl::methods::CtlResult<serde_json::Value>,
+            > + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { self.$inner.$method($($arg),*).await })
+            }
+        )*
+    };
+}
+
+pub(crate) use delegate_ctl;
+
 /// Host-side product surface exposed over the escape-hatch socket.
 ///
 /// All methods are `&self` so the server can share one handler across
