@@ -380,6 +380,10 @@ The TUI owns:
   busy queue chip; Enter sends.
 - settings overlay (`Ctrl+S` or `F2`), Esc interrupt, Ctrl+C quit, F6/Ctrl+Y
   copy focus, drag-select copy via OSC 52.
+- `Ctrl+K` command palette (`tui/palette.rs`): fuzzy grouped actions for tab
+  navigation, copy, scrolling, settings, and quit. It owns every key while open
+  (filter text never reaches the composer, picker, or transcript), closes on
+  Esc, and dispatches the same actions as the direct shortcuts.
 - terminal ownership: alt screen, OSC 10/11 set/restore with panic hook,
   mouse capture, kitty keyboard enhancements where supported.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and

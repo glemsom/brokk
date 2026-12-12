@@ -51,4 +51,4 @@ expression: text
 │ Ask Brokk anything…                                                                                                                                                              │
 │                                                                                                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send   Shift+Enter newline   @ files   / skills   ·  busy → queued                                                  Esc interrupt · Ctrl+C quit · Ctrl+S settings · F6 copy
+ Enter send   Shift+Enter newline   @ files   / skills   ·  busy → queued                                Esc interrupt · Ctrl+C quit · Ctrl+K commands · Ctrl+S settings · F6 copy
