@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn halfblocks_never_loads_a_face() {
-        let mut picker = Picker::from_fontsize((8, 16));
+        let mut picker = Picker::halfblocks();
         assert!(Face::load(&picker).is_none());
 
         picker.set_protocol_type(ProtocolType::Kitty);

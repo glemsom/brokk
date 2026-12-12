@@ -360,7 +360,7 @@ impl TerminalGuard {
                     stdout,
                     PushKeyboardEnhancementFlags(
                         KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                            | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                            | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
                     )
                 )?;
             }
