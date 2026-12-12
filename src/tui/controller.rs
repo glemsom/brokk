@@ -164,6 +164,13 @@ impl App {
                             Duration::from_secs(3),
                         );
                     }
+                    // Completion and failure raise a capped, clickable toast.
+                    // Running finishes are not a terminal transition.
+                    match state {
+                        JobState::Done => self.raise_subagent_toast(index, false),
+                        JobState::Failed => self.raise_subagent_toast(index, true),
+                        JobState::Running => {}
+                    }
                 }
             }
         }

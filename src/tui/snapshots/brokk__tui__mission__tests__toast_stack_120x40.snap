@@ -1,0 +1,44 @@
+---
+source: src/tui/mission.rs
+expression: text
+---
+  ▸ main (main orchestrator)   worker1 (subagent) ✓                                                                     
+╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
+│                                                 ╭ subagent worker1 done ─────────────╮│ │                            │
+│                       ██████  ██████   ██████  █│worker 1 result line                ││ │                            │
+│                       ██   ██ ██   ██ ██    ██ █╰────────────────────────────────────╯│ │                            │
+│                       ██████  ██████  ██    ██ █████   █████                          │ │          ◈ BROKK ◈         │
+│                       ██   ██ ██   ██ ██    ██ █╭ subagent worker2 failed ───────────╮│ │                            │
+│                       ██████  ██   ██  ██████  █│exit code 1: could not build        ││ │                            │
+│                           terminal-native coding╰────────────────────────────────────╯│ │                            │
+│                                                                                       │ │                            │
+│                                  Ready when you are.                                  │ │╭ SANDBOX POSTURE ─────────╮│
+│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                  Enter send    @ files    / skills    ⇧Enter newline                  │ ││Writable  workspace + tmp ││
+│                                                                                       │ │╰──────────────────────────╯│
+│    workspace  /tmp/brokk-mission-tests/workspace    sandbox  bubblewrap · isolated    │ │                            │
+│                                                                                       │ │╭ TELEMETRY ───────────────╮│
+│                                                                                       │ ││Model  gpt-5              ││
+│                                                                                       │ ││Cache Hit  —              ││
+│                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                       │ ││Turns  0 / 250            ││
+│                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                       │ ││IN  —    OUT  —           ││
+│                                                                                       │ ││Ctx —/200.0k —            ││
+│                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                       │ │╰──────────────────────────╯│
+│                                                                                       │ │                            │
+│                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
+│                                                                                       │ ││Git Branch  ⑂ main        ││
+│                                                                                       │ ││Workspace   ⌂ workspace   ││
+│                                                                                       │ ││Session GUID        [copy]││
+│                                                                                       │ ││018f0a2c-1234-7abc-9def-0…││
+│                                                                                       │ ││Temp Path           [copy]││
+│                                                                                       │ ││/run/brokk/018f0a2c       ││
+│                                                                                       │ │╰──────────────────────────╯│
+╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────────────────────────╯ ╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Ask Brokk anything…                                                                                                  │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter send   Shift+Enter newline   @ files   / skills                            Esc · ^C · ^K commands · Ctrl+S · F6

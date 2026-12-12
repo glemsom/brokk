@@ -1,0 +1,44 @@
+---
+source: src/tui/mission.rs
+expression: text
+---
+  ▸ main (main orchestrator)   worker1 (subagent) ✓   worker2 (subagent) ✓                                              
+╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
+│                                                                                       │ │                            │
+│                       ██████  ██████   ██████  ██   ██ ██   ██                        │ │                            │
+│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ │                            │
+│                       ██████  ██████  ██    ██ █████   █████                          │ │          ◈ BROKK ◈         │
+│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ │                            │
+│                       ██████  ██   ██  ██████  ██   ██ ██   ██                        │ │                            │
+│                           terminal-native coding assistant                            │ │                            │
+│                                                                                       │ │                            │
+│                                  Ready when you are.                                  │ │╭ SANDBOX POSTURE ─────────╮│
+│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                  Enter send    @ files    / skills    ⇧Enter newline                  │ ││Writable  workspace + tmp ││
+│                                                                                       │ │╰──────────────────────────╯│
+│    workspace  /tmp/b╭ ⚑ mission control · 3 agents ────────────────────────────────────────────╮                     │
+│                     │▸ main (main orchestrator)                                            idle│ETRY ───────────────╮│
+│                     │  turns 2 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │ gpt-5              ││
+│                     │  last  Brokk is ready.                                                   │Hit  —              ││
+│                     │  worker1 (subagent)                                                  done│▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                     │  turns 0 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │ 2 / 250            ││
+│                     │  last  worker 1 result line                                              │▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                     │  worker2 (subagent)                                                  done│.0k    OUT  1.4k    ││
+│                     │  turns 0 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │200.0k 0.0%         ││
+│                     │  last  worker 2 result line                                              │▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                     ╰ ↑↓ select · Enter focus · Esc close ─────────────────────────────────────╯────────────────────╯│
+│                                                                                       │ │                            │
+│                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
+│                                                                                       │ ││Git Branch  ⑂ main        ││
+│                                                                                       │ ││Workspace   ⌂ workspace   ││
+│                                                                                       │ ││Session GUID        [copy]││
+│                                                                                       │ ││018f0a2c-1234-7abc-9def-0…││
+│                                                                                       │ ││Temp Path           [copy]││
+│                                                                                       │ ││/run/brokk/018f0a2c       ││
+│                                                                                       │ │╰──────────────────────────╯│
+╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────────────────────────╯ ╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Ask Brokk anything…                                                                                                  │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter send   Shift+Enter newline   @ files   / skills                            Esc · ^C · ^K commands · Ctrl+S · F6
