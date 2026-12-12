@@ -1566,27 +1566,24 @@ impl App {
         bytes: &[u8],
         mime: Option<&str>,
     ) -> Result<Attachment, String> {
-        if self.attachments.len() >= attachment::MAX_ATTACHMENTS {
-            let message = format!(
-                "attachment limit reached ({} images) — remove one before adding another",
-                attachment::MAX_ATTACHMENTS
-            );
-            self.set_status(message.clone(), Duration::from_secs(5));
+        self.attach_image_bytes_from(bytes, mime, AttachmentOrigin::Paste)
+    }
+
+    /// Validates and stores `bytes` with an explicit origin, then adds it to the
+    /// pending composer attachments.
+    pub fn attach_image_bytes_from(
+        &mut self,
+        bytes: &[u8],
+        mime: Option<&str>,
+        origin: AttachmentOrigin,
+    ) -> Result<Attachment, String> {
+        if let Err(message) = self.check_attachment_capacity() {
             return Err(message);
         }
-        match attachment::store(&self.deps.session, bytes, mime, AttachmentOrigin::Paste) {
+        match attachment::store(&self.deps.session, bytes, mime, origin) {
             Ok(attachment) => {
-                self.attachments.push(attachment.clone());
-                self.set_status(
-                    format!(
-                        "attached {} ({}/{}) · Ctrl+X removes the last image",
-                        attachment.chip_label(),
-                        self.attachments.len(),
-                        attachment::MAX_ATTACHMENTS
-                    ),
-                    Duration::from_secs(4),
-                );
-                Ok(attachment)
+                self.insert_pending_attachment(attachment);
+                Ok(self.attachments.last().cloned().expect("just inserted"))
             }
             Err(error) => {
                 let message = format!("attachment failed: {error}");
@@ -1594,6 +1591,70 @@ impl App {
                 Err(message)
             }
         }
+    }
+
+    /// Reads and stores a local image path through the same validation and
+    /// storage path as a paste.
+    pub fn attach_image_path(
+        &mut self,
+        path: &std::path::Path,
+        origin: AttachmentOrigin,
+    ) -> Result<Attachment, String> {
+        if let Err(message) = self.check_attachment_capacity() {
+            return Err(message);
+        }
+        match attachment::store_path(&self.deps.session, path, origin) {
+            Ok(attachment) => {
+                self.insert_pending_attachment(attachment);
+                Ok(self.attachments.last().cloned().expect("just inserted"))
+            }
+            Err(error) => {
+                let message = format!("attachment failed: {error}");
+                self.set_status(message.clone(), Duration::from_secs(6));
+                Err(message)
+            }
+        }
+    }
+
+    /// Attaches image paths from a drag/drop or path paste payload in arrival
+    /// order. Returns one result per path.
+    pub fn attach_image_paths(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        origin: AttachmentOrigin,
+    ) -> Vec<Result<Attachment, String>> {
+        paths
+            .iter()
+            .map(|path| self.attach_image_path(path, origin))
+            .collect()
+    }
+
+    fn check_attachment_capacity(&mut self) -> Result<(), String> {
+        if self.attachments.len() >= attachment::MAX_ATTACHMENTS {
+            let message = format!(
+                "attachment limit reached ({} images) — remove one before adding another · {}",
+                attachment::MAX_ATTACHMENTS,
+                attachment::LIMITS_HINT
+            );
+            self.set_status(message.clone(), Duration::from_secs(5));
+            return Err(message);
+        }
+        Ok(())
+    }
+
+    fn insert_pending_attachment(&mut self, attachment: Attachment) {
+        let mut message = format!(
+            "attached {} ({}/{}) · Ctrl+X removes the last image",
+            attachment.chip_label(),
+            self.attachments.len() + 1,
+            attachment::MAX_ATTACHMENTS
+        );
+        if let Some(note) = &attachment.note {
+            message.push_str(" · ");
+            message.push_str(note);
+        }
+        self.attachments.push(attachment);
+        self.set_status(message, Duration::from_secs(5));
     }
 
     /// Removes the attachment at `index`, if present.
@@ -1607,6 +1668,53 @@ impl App {
             Duration::from_secs(3),
         );
         Some(removed)
+    }
+
+    /// Resolves local markdown image references in a completed assistant
+    /// message, stores them through the attachment pipeline, and records them
+    /// against the block so the transcript renders inline images after it.
+    ///
+    /// Remote and unsafe targets are never fetched; their alt text remains the
+    /// visible fallback.
+    fn attach_markdown_images(&mut self, tab_index: usize, block_index: usize, text: &str) {
+        let images = crate::tui::markdown::extract_markdown_images(text);
+        if images.is_empty() {
+            return;
+        }
+        let mut stored = Vec::new();
+        for image in images {
+            if stored.len() >= attachment::MAX_ATTACHMENTS {
+                self.set_status(
+                    format!(
+                        "markdown images capped at {} per message · {}",
+                        attachment::MAX_ATTACHMENTS,
+                        attachment::LIMITS_HINT
+                    ),
+                    Duration::from_secs(5),
+                );
+                break;
+            }
+            let Some(path) =
+                attachment::resolve_local_image_path(&image.target, &self.deps.workspace)
+            else {
+                continue;
+            };
+            match attachment::store_path(&self.deps.session, &path, AttachmentOrigin::Markdown) {
+                Ok(attachment) => stored.push(attachment),
+                Err(error) => {
+                    self.set_status(
+                        format!("markdown image skipped: {error}"),
+                        Duration::from_secs(5),
+                    );
+                }
+            }
+        }
+        if stored.is_empty() {
+            return;
+        }
+        let tab = &mut self.tabs[tab_index];
+        tab.block_attachments.insert(block_index, stored);
+        tab.revision = tab.revision.wrapping_add(1);
     }
 
     /// Removes the most recently attached image (Ctrl+X).
@@ -1629,6 +1737,23 @@ impl App {
             return;
         }
         self.focus = graphics::Focus::Composer;
+        // Terminals that advertise drag-and-drop deliver a path or `file://` URL
+        // as a bracketed paste. Route it through the same validation/storage
+        // path as a clipboard image instead of inserting the raw path as text.
+        if let Some(drop) = attachment::normalize_drop_paths(text) {
+            if drop.paths.is_empty() && drop.explicit {
+                self.set_status(
+                    format!(
+                        "dropped file is not a supported image — use PNG, JPEG, GIF, or WebP · {}",
+                        attachment::LIMITS_HINT
+                    ),
+                    Duration::from_secs(5),
+                );
+                return;
+            }
+            let _ = self.attach_image_paths(&drop.paths, AttachmentOrigin::DragDrop);
+            return;
+        }
         match self.clipboard.push(text) {
             ClipboardPush::Ignored => {}
             ClipboardPush::Pending => return,
@@ -2184,13 +2309,20 @@ impl App {
                 scroll = true;
             }
             AgentEvent::AssistantComplete(text) => {
-                let tab = &mut self.tabs[index];
-                tab.streaming = None;
-                if !text.is_empty() {
-                    tab.blocks.push(TranscriptBlock {
-                        kind: BlockKind::Assistant,
-                        body: text,
-                    });
+                let mut block_index = None;
+                {
+                    let tab = &mut self.tabs[index];
+                    tab.streaming = None;
+                    if !text.is_empty() {
+                        block_index = Some(tab.blocks.len());
+                        tab.blocks.push(TranscriptBlock {
+                            kind: BlockKind::Assistant,
+                            body: text.clone(),
+                        });
+                    }
+                }
+                if let Some(block_index) = block_index {
+                    self.attach_markdown_images(index, block_index, &text);
                 }
                 scroll = true;
             }
@@ -3240,10 +3372,12 @@ fn render_attachment_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
         if index > 0 {
             spans.push(Span::styled("  ", theme::muted()));
         }
-        spans.push(Span::styled(
-            format!(" {} × ", attachment.chip_label()),
-            theme::accent(),
-        ));
+        let label = if attachment.animated {
+            format!(" {} · first frame × ", attachment.chip_label())
+        } else {
+            format!(" {} × ", attachment.chip_label())
+        };
+        spans.push(Span::styled(label, theme::accent()));
     }
     spans.push(Span::styled(
         format!(
@@ -3635,6 +3769,205 @@ mod tests {
 
         app.handle_paste("hello from the clipboard");
         assert_eq!(app.composer.text(), "hello from the clipboard");
+    }
+
+    #[test]
+    fn drag_and_drop_paths_attach_through_the_paste_validation_path() {
+        let mut app = sample_app();
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.png");
+        let second = dir.path().join("second.png");
+        std::fs::write(&first, png_bytes(4, 2)).unwrap();
+        std::fs::write(&second, png_bytes(6, 3)).unwrap();
+
+        app.handle_paste(&first.display().to_string());
+
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(app.attachments[0].origin, AttachmentOrigin::DragDrop);
+        assert!(app.composer.is_empty(), "no raw path text");
+        assert!(app.status.as_ref().unwrap().text.contains("attached"));
+
+        app.handle_paste(&format!("file://{}", second.display()));
+        assert_eq!(app.attachments.len(), 2);
+        assert_eq!(app.attachments[1].origin, AttachmentOrigin::DragDrop);
+        assert!(app.composer.is_empty());
+    }
+
+    #[test]
+    fn unsupported_drop_payloads_never_leak_path_text_and_ordinary_paste_wins() {
+        let mut app = sample_app();
+
+        app.handle_paste("file:///tmp/notes.txt");
+        assert!(app.attachments.is_empty());
+        assert!(app.composer.is_empty(), "the raw file URL must not be text");
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|status| status.text.contains("not a supported image")));
+
+        app.handle_paste("hello /tmp/picture.png");
+        assert_eq!(app.composer.text(), "hello /tmp/picture.png");
+    }
+
+    #[test]
+    fn multiple_images_keep_their_order_in_chips_and_in_the_sent_message() {
+        let mut app = sample_app();
+        let mut expected = Vec::new();
+        for (width, height) in [(2, 2), (4, 3), (8, 5)] {
+            let attachment = app
+                .attach_image_bytes(&png_bytes(width, height), Some("image/png"))
+                .unwrap();
+            expected.push(attachment);
+        }
+        assert_eq!(app.attachments, expected);
+
+        let text = draw(&mut app, 140, 30);
+        let mut last = 0usize;
+        for attachment in &expected {
+            let label = attachment.chip_label();
+            let position = text.find(&label).expect("chip label in composer row");
+            assert!(position >= last, "chips keep arrival order: {label}");
+            last = position;
+        }
+
+        app.composer.insert_text("order");
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, AppAction::Submit("order".to_string()));
+        let body = app.tabs[0].blocks.last().unwrap().body.clone();
+        let mut last = 0usize;
+        for attachment in &expected {
+            let marker = format!("{}x{}", attachment.width, attachment.height);
+            let position = body.find(&marker).expect("attachment in sent body");
+            assert!(position >= last, "sent body keeps arrival order: {body}");
+            last = position;
+        }
+    }
+
+    #[test]
+    fn animated_images_attach_with_a_first_frame_note() {
+        let mut app = sample_app();
+        let gif = {
+            use image::codecs::gif::GifEncoder;
+            use image::{Frame, Rgba, RgbaImage};
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut encoder = GifEncoder::new(&mut cursor);
+                for red in [255u8, 0] {
+                    encoder
+                        .encode_frame(Frame::new(RgbaImage::from_pixel(
+                            8,
+                            8,
+                            Rgba([red, 0, 0, 255]),
+                        )))
+                        .unwrap();
+                }
+            }
+            cursor.into_inner()
+        };
+
+        let attachment = app.attach_image_bytes(&gif, Some("image/gif")).unwrap();
+
+        assert!(attachment.animated);
+        assert_eq!(attachment.mime, "image/png");
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|status| status.text.contains("motion is not preserved")));
+        let text = draw(&mut app, 140, 30);
+        assert!(
+            text.contains("first frame"),
+            "composer chip names it: {text}"
+        );
+    }
+
+    #[test]
+    fn markdown_images_render_inline_only_for_safe_local_files() {
+        let mut app = sample_app();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("diagram.png");
+        std::fs::write(&local, png_bytes(20, 10)).unwrap();
+        let body = format!(
+            "Here is a diagram:\n\n![diagram]({})\n\nAnd a remote one: ![remote](https://example.com/x.png)",
+            local.display()
+        );
+
+        app.apply_agent_event(0, AgentEvent::AssistantComplete(body));
+
+        let artifact = build_transcript_rows(&app.tabs[0], 80);
+        assert_eq!(artifact.images.len(), 1, "only the local image renders");
+        assert_eq!(
+            artifact.images[0].attachment.origin,
+            AttachmentOrigin::Markdown
+        );
+        let visible = artifact.plain_rows().join("\n");
+        assert!(visible.contains("diagram"), "{visible}");
+        assert!(visible.contains("remote"), "alt fallback: {visible}");
+        assert!(
+            !visible.contains("!["),
+            "raw image syntax leaked: {visible}"
+        );
+        assert!(
+            !visible.contains("example.com/x.png"),
+            "remote target is never shown as a link/image: {visible}"
+        );
+    }
+
+    #[test]
+    fn attachment_open_and_copy_hitboxes_do_not_break_drag_selection() {
+        let mut app = sample_app();
+        let attachment = test_attachment(&app, "affordance", 80, 40);
+        let path = attachment.path.clone();
+        push_user_image(&mut app, "look", attachment);
+        draw(&mut app, 120, 30);
+
+        let copy = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| {
+                matches!(&hitbox.action, HitboxAction::Copy(text) if *text == path.display().to_string())
+            })
+            .cloned()
+            .expect("copy attachment hitbox");
+        let open = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| matches!(&hitbox.action, HitboxAction::OpenLink(LinkTarget::File(_))))
+            .cloned()
+            .expect("open attachment hitbox");
+        assert_eq!(
+            click(&mut app, &copy),
+            AppAction::Copy(path.display().to_string())
+        );
+        assert_eq!(
+            click(&mut app, &open),
+            AppAction::OpenLink(LinkTarget::File(path.clone()))
+        );
+
+        // A drag that starts on the copy affordance still selects text and
+        // never copies the attachment path.
+        let inner = app.layout.main_inner;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: copy.rect.x,
+            row: copy.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: inner.x + 8,
+            row: copy.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: inner.x + 8,
+            row: copy.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let AppAction::Copy(text) = action else {
+            panic!("a drag must copy selected text, got {action:?}");
+        };
+        assert_ne!(text, path.display().to_string());
     }
 
     #[test]

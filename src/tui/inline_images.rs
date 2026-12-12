@@ -447,7 +447,9 @@ pub struct PlaceholderRows {
     pub name: String,
     /// Second metadata line.
     pub metadata: String,
-    /// Zoom hint, if the block has room.
+    /// Normalization note (animated first frame, downscale), if any.
+    pub note: Option<String>,
+    /// Zoom/open/copy hint, if the block has room.
     pub hint: Option<String>,
     /// Bottom border line.
     pub bottom: String,
@@ -465,6 +467,9 @@ impl PlaceholderRows {
         if !self.metadata.is_empty() {
             lines.push(self.metadata.clone());
         }
+        if let Some(note) = &self.note {
+            lines.push(note.clone());
+        }
         if let Some(hint) = &self.hint {
             lines.push(hint.clone());
         }
@@ -475,10 +480,20 @@ impl PlaceholderRows {
     }
 }
 
+/// Hint text for a block with room for actions.
+pub const PLACEHOLDER_HINT: &str = "click to zoom · open · copy";
+
 /// Builds the text placeholder for an attachment at `display_width` cells.
 pub fn placeholder_rows(attachment: &Attachment, display_width: u16, rows: u16) -> PlaceholderRows {
     let width = display_width.max(8) as usize;
     let inner = width.saturating_sub(2);
+    // Keep the animated note short enough for the narrowest placeholder and
+    // explicit about what was lost.
+    let note_text = if attachment.animated {
+        Some("motion is not preserved (first frame)".to_string())
+    } else {
+        attachment.note.clone()
+    };
     let simple = rows < MIN_PLACEHOLDER_ROWS || inner < 12;
     if simple {
         let name = format!("image: {}", display_name(attachment));
@@ -486,6 +501,7 @@ pub fn placeholder_rows(attachment: &Attachment, display_width: u16, rows: u16) 
             top: truncate(&name, width),
             name: truncate(&metadata_label(attachment), width),
             metadata: String::new(),
+            note: note_text.map(|note| truncate(&note, width)),
             hint: None,
             bottom: String::new(),
             rows: rows.max(1),
@@ -499,8 +515,10 @@ pub fn placeholder_rows(attachment: &Attachment, display_width: u16, rows: u16) 
     let bottom = format!("└{}┘", "─".repeat(inner));
     let name = boxed_line(&display_name(attachment), inner);
     let metadata = boxed_line(&metadata_label(attachment), inner);
-    let hint = if rows > MIN_PLACEHOLDER_ROWS {
-        Some(boxed_line("click to zoom", inner))
+    let note = note_text.map(|note| boxed_line(&note, inner));
+    // Reserve the hint only when there is room for it plus its border.
+    let hint = if rows > MIN_PLACEHOLDER_ROWS + u16::from(note.is_some()) {
+        Some(boxed_line(PLACEHOLDER_HINT, inner))
     } else {
         None
     };
@@ -508,6 +526,7 @@ pub fn placeholder_rows(attachment: &Attachment, display_width: u16, rows: u16) 
         top,
         name,
         metadata,
+        note,
         hint,
         bottom,
         rows: rows.max(MIN_PLACEHOLDER_ROWS),
@@ -613,6 +632,7 @@ mod tests {
             rows.top.clone(),
             rows.name.clone(),
             rows.metadata.clone(),
+            rows.note.clone().unwrap_or_default(),
             rows.hint.clone().unwrap_or_default(),
             rows.bottom.clone(),
         ]
@@ -621,6 +641,20 @@ mod tests {
         assert!(all.contains("PNG"), "{all}");
         assert!(all.contains("10 B"), "{all}");
         assert!(all.contains("800×400"), "{all}");
+        assert!(all.contains("open"), "{all}");
+        assert!(all.contains("copy"), "{all}");
+    }
+
+    #[test]
+    fn animated_placeholder_states_that_motion_is_not_preserved() {
+        let mut attachment = attachment("motion", 800, 400);
+        attachment.animated = true;
+        attachment.mime = "image/png".to_string();
+        attachment.note = Some("GIF flattened to first frame; motion is not preserved".to_string());
+        let rows = placeholder_rows(&attachment, 60, 8);
+        let all = rows.lines().join("\n");
+        assert!(all.contains("motion is not preserved"), "{all}");
+        assert!(all.contains("open"), "{all}");
     }
 
     #[test]

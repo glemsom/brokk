@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, DynamicImage, ImageFormat};
+use url::Url;
 use uuid::Uuid;
 
 use crate::provider::ImagePart;
@@ -29,6 +30,9 @@ pub const MAX_ATTACHMENTS: usize = 4;
 pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 /// Longest edge an accepted image may have after normalization.
 pub const MAX_DIMENSION: u32 = 2048;
+/// One-line summary of the documented attachment limits, used in composer
+/// status errors so the fix is actionable.
+pub const LIMITS_HINT: &str = "up to 4 images per message, 10.0 MiB each, 2048 px longest edge";
 
 /// Where an attachment came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +165,7 @@ pub fn store(
 
         let mut notes = Vec::new();
         if animated {
-            notes.push("animated GIF flattened to its first frame".to_string());
+            notes.push("GIF flattened to first frame; motion is not preserved".to_string());
         }
         if needs_downscale {
             notes.push(format!(
@@ -213,6 +217,147 @@ pub fn store(
 /// Attachment directory for `session`.
 pub fn attachments_dir(session: &Session) -> PathBuf {
     session.dir().join("attachments")
+}
+
+/// Whether `path` has a supported image file extension.
+pub fn is_supported_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .is_some_and(|extension| {
+            matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+        })
+}
+
+/// Reads and stores a local image path through the same validation/normalization
+/// path as a clipboard paste.
+pub fn store_path(
+    session: &Session,
+    path: &Path,
+    origin: AttachmentOrigin,
+) -> Result<Attachment, String> {
+    if !path.is_file() {
+        return Err(format!("no such image file: {}", path.display()));
+    }
+    let data = std::fs::read(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let mime = mime_hint_for_path(path);
+    store(session, &data, mime, origin)
+}
+
+/// Resolves a markdown image target to a safe local image path.
+///
+/// Only plain local paths (relative to `base`) and `file://` URLs are accepted.
+/// `http(s)` and other schemes return `None`, so markdown can never trigger a
+/// network fetch. Control characters, missing files, directories, and
+/// unsupported extensions also return `None`; callers fall back to alt text.
+pub fn resolve_local_image_path(raw: &str, base: &Path) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let raw = raw
+        .strip_prefix('<')
+        .and_then(|inner| inner.strip_suffix('>'))
+        .unwrap_or(raw)
+        .trim();
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let path = if raw.starts_with("file://") {
+        Url::parse(raw).ok()?.to_file_path().ok()?
+    } else if Url::parse(raw).is_ok() {
+        // Remote URLs are never fetched.
+        return None;
+    } else {
+        PathBuf::from(raw)
+    };
+    let path = if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    };
+    (path.is_file() && is_supported_image_path(&path)).then_some(path)
+}
+
+/// A normalized drag/drop payload extracted from a paste event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropPaths {
+    /// Supported image paths in the order the terminal reported them.
+    pub paths: Vec<PathBuf>,
+    /// Whether the payload used an explicit `file://` URL. Callers use this to
+    /// suppress the raw path text even when the file is not a supported image.
+    pub explicit: bool,
+}
+
+/// Normalizes a bracketed-paste/drag-drop payload into local image paths.
+///
+/// Terminals that advertise drag-and-drop usually deliver a `file://` URL or a
+/// plain path as a bracketed paste. Newline-separated paths keep their order.
+/// Ordinary text and remote URLs return `None`, so they keep the normal text
+/// paste path. A `file://` payload that is not a supported image still returns
+/// `Some` (with no paths) so the caller can report an actionable status without
+/// inserting the raw path.
+pub fn normalize_drop_paths(text: &str) -> Option<DropPaths> {
+    let mut paths = Vec::new();
+    let mut explicit = false;
+    let mut saw_any = false;
+
+    for line in text.lines() {
+        let line = unquote_path(line.trim());
+        if line.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        if line.starts_with("file://") {
+            explicit = true;
+            if let Some(path) = Url::parse(line)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+            {
+                if is_supported_image_path(&path) {
+                    paths.push(path);
+                }
+            }
+        } else if Url::parse(line).is_ok() {
+            // http(s) and other schemes are not local drops.
+            continue;
+        } else {
+            let path = PathBuf::from(line);
+            if path.is_file() && is_supported_image_path(&path) {
+                paths.push(path);
+            }
+        }
+    }
+
+    if !saw_any || (!explicit && paths.is_empty()) {
+        return None;
+    }
+    Some(DropPaths { paths, explicit })
+}
+
+fn unquote_path(path: &str) -> &str {
+    for quote in ['\'', '"'] {
+        if let Some(inner) = path
+            .strip_prefix(quote)
+            .and_then(|inner| inner.strip_suffix(quote))
+        {
+            return inner;
+        }
+    }
+    path
+}
+
+fn mime_hint_for_path(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
 }
 
 /// One chunk of a Kitty clipboard reply.
@@ -760,5 +905,91 @@ mod tests {
         assert_eq!(AttachmentOrigin::DragDrop.as_str(), "drag_drop");
         assert_eq!(AttachmentOrigin::Markdown.as_str(), "markdown");
         assert_eq!(AttachmentOrigin::Path.as_str(), "path");
+    }
+
+    #[test]
+    fn normalizes_plain_paths_file_urls_and_quoted_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first image.png");
+        let second = dir.path().join("second.jpg");
+        std::fs::write(&first, b"png").unwrap();
+        std::fs::write(&second, b"jpg").unwrap();
+
+        let plain = normalize_drop_paths(&format!("\"{}\"", first.display())).unwrap();
+        assert_eq!(plain.paths, vec![first.clone()]);
+        assert!(!plain.explicit);
+
+        let url = format!("file://{}", second.display());
+        let parsed = normalize_drop_paths(&url).unwrap();
+        assert_eq!(parsed.paths, vec![second.clone()]);
+        assert!(parsed.explicit);
+
+        let both = normalize_drop_paths(&format!("{}\n{}\n", first.display(), url)).unwrap();
+        assert_eq!(both.paths, vec![first, second]);
+        assert!(both.explicit);
+    }
+
+    #[test]
+    fn drag_drop_normalization_ignores_text_remote_urls_and_non_images() {
+        assert!(normalize_drop_paths("hello from the clipboard").is_none());
+        assert!(normalize_drop_paths("https://example.com/a.png").is_none());
+        assert!(normalize_drop_paths("/tmp/notes.txt").is_none());
+
+        let explicit = normalize_drop_paths("file:///tmp/notes.txt").unwrap();
+        assert!(explicit.explicit);
+        assert!(explicit.paths.is_empty());
+    }
+
+    #[test]
+    fn resolves_safe_local_markdown_names_and_rejects_remote_or_unsafe_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("diagram.png");
+        std::fs::write(&file, b"png").unwrap();
+
+        assert_eq!(
+            resolve_local_image_path("diagram.png", dir.path()),
+            Some(file.clone())
+        );
+        assert_eq!(
+            resolve_local_image_path(&format!("file://{}", file.display()), dir.path()),
+            Some(file)
+        );
+        assert!(
+            resolve_local_image_path("https://example.com/x.png", dir.path()).is_none(),
+            "remote images are never fetched"
+        );
+        assert!(
+            resolve_local_image_path("javascript:alert(1)", dir.path()).is_none(),
+            "unsafe schemes are rejected"
+        );
+        assert!(resolve_local_image_path("missing.png", dir.path()).is_none());
+        std::fs::write(dir.path().join("notes.txt"), b"text").unwrap();
+        assert!(resolve_local_image_path("notes.txt", dir.path()).is_none());
+    }
+
+    #[test]
+    fn stores_a_local_path_through_the_same_validation_path_with_its_origin() {
+        let (_root, session) = session();
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("dropped.png");
+        std::fs::write(&path, png(12, 6)).unwrap();
+
+        let attachment = store_path(&session, &path, AttachmentOrigin::DragDrop).unwrap();
+
+        assert_eq!(attachment.origin, AttachmentOrigin::DragDrop);
+        assert_eq!((attachment.width, attachment.height), (12, 6));
+        assert!(attachment.path.starts_with(attachments_dir(&session)));
+    }
+
+    #[test]
+    fn animated_note_explicitly_says_motion_is_not_preserved() {
+        let (_root, session) = session();
+        let data = animated_gif();
+
+        let attachment =
+            store(&session, &data, Some("image/gif"), AttachmentOrigin::Paste).unwrap();
+
+        let note = attachment.note.as_deref().unwrap_or_default();
+        assert!(note.contains("motion is not preserved"), "{note}");
     }
 }

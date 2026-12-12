@@ -118,6 +118,107 @@ impl StyleSheet for BrandStyleSheet {
     }
 }
 
+/// One markdown image reference found outside fenced code blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownImageRef {
+    /// Alt text shown when the image cannot be rendered inline.
+    pub alt: String,
+    /// Raw target exactly as it appeared between the parentheses.
+    pub target: String,
+}
+
+/// Extracts `![alt](target)` image references outside fenced code blocks.
+///
+/// The transcript resolves local targets through the attachment pipeline and
+/// falls back to alt text otherwise. Remote URLs are returned too so the caller
+/// can make an explicit no-fetch decision; rendering never fetches anything.
+pub fn extract_markdown_images(markdown: &str) -> Vec<MarkdownImageRef> {
+    let mut images = Vec::new();
+    for segment in split_segments(markdown) {
+        if let Segment::Markdown(text) = segment {
+            images.extend(scan_images(text));
+        }
+    }
+    images
+}
+
+fn scan_images(source: &str) -> Vec<MarkdownImageRef> {
+    let mut images = Vec::new();
+    let mut index = 0usize;
+    while index < source.len() {
+        let ch = source[index..].chars().next().unwrap_or('\0');
+        if ch == '!' {
+            if let Some((image, end)) = parse_image(source, index) {
+                images.push(image);
+                index = end;
+                continue;
+            }
+        }
+        index += ch.len_utf8();
+    }
+    images
+}
+
+/// Parses `![alt](target)` starting at `open`, returning the descriptor and the
+/// byte offset just past the closing paren. Control characters in the target
+/// still consume the image but yield no target.
+fn parse_image(source: &str, open: usize) -> Option<(MarkdownImageRef, usize)> {
+    if !source[open..].starts_with("![") {
+        return None;
+    }
+    let after = &source[open + 2..];
+    let label_end = after.find(']')?;
+    let alt = after[..label_end].to_string();
+    let close_bracket = open + 2 + label_end;
+    if !source[close_bracket + 1..].starts_with('(') {
+        return None;
+    }
+    let target_start = close_bracket + 2;
+    let target_len = source[target_start..].find(')')?;
+    let raw_target = &source[target_start..target_start + target_len];
+    let end = target_start + target_len + 1;
+    let target = if raw_target.trim_start().starts_with('<') {
+        raw_target
+            .split_once('<')
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .map(|(inner, _)| inner)
+            .unwrap_or(raw_target)
+    } else {
+        raw_target.split_whitespace().next().unwrap_or("")
+    };
+    let target = if target.chars().any(char::is_control) {
+        String::new()
+    } else {
+        target.to_string()
+    };
+    Some((MarkdownImageRef { alt, target }, end))
+}
+
+/// Replaces image syntax with its alt text before the markdown renderer runs,
+/// so no renderer ever tries to load or show a remote image. Local images are
+/// rendered inline by the transcript from the same source.
+fn rewrite_images_with_alt(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut index = 0usize;
+    while index < source.len() {
+        let ch = source[index..].chars().next().unwrap_or('\0');
+        if ch == '!' {
+            if let Some((image, end)) = parse_image(source, index) {
+                if image.alt.is_empty() {
+                    out.push_str("[image]");
+                } else {
+                    out.push_str(&image.alt);
+                }
+                index = end;
+                continue;
+            }
+        }
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
 /// Renders markdown at the default width with `base` as the underlying style.
 pub fn render(markdown: &str, base: Style) -> Vec<Line<'static>> {
     render_with_width(markdown, base, DEFAULT_WIDTH)
@@ -671,6 +772,8 @@ pub fn render_code_aware(markdown: &str, base: Style, width: u16) -> Vec<Markdow
     for segment in split_segments(markdown) {
         match segment {
             Segment::Markdown(text) => {
+                let text = rewrite_images_with_alt(text);
+                let text = text.as_str();
                 if text.trim().is_empty() {
                     continue;
                 }
@@ -1049,5 +1152,48 @@ mod tests {
             .find(|span| span.content.contains("quoted"))
             .expect("quote span");
         assert!(quote.style.fg.is_some());
+    }
+
+    #[test]
+    fn extracts_local_and_remote_image_references_outside_code() {
+        let markdown = "Before\n\n![diagram](/tmp/diagram.png)\n\n```text\n![code](/tmp/code.png)\n```\n![remote](https://example.com/x.png)\n";
+        let images = extract_markdown_images(markdown);
+
+        assert_eq!(images.len(), 2, "{images:?}");
+        assert_eq!(images[0].alt, "diagram");
+        assert_eq!(images[0].target, "/tmp/diagram.png");
+        assert_eq!(images[1].target, "https://example.com/x.png");
+    }
+
+    #[test]
+    fn image_syntax_renders_as_alt_text_and_never_as_a_remote_fetch() {
+        let rows = render_code_aware(
+            "See ![diagram](https://example.com/x.png) and ![local](/tmp/x.png).",
+            panel_style(),
+            80,
+        );
+        let text = rendered_text(&rows);
+
+        assert!(text.contains("diagram"), "{text}");
+        assert!(text.contains("local"), "{text}");
+        assert!(!text.contains("!["), "image syntax leaked: {text}");
+        assert!(
+            rows.iter().all(|row| row.links.is_empty()),
+            "image targets must not become links"
+        );
+    }
+
+    #[test]
+    fn unsupported_image_target_falls_back_to_alt_text() {
+        let markdown = "![bad](javascript:alert(1)) and ![](missing.png)";
+        let images = extract_markdown_images(markdown);
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].target, "javascript:alert(1");
+        assert_eq!(images[1].alt, "");
+
+        let rows = render_code_aware(markdown, panel_style(), 80);
+        let text = rendered_text(&rows);
+        assert!(text.contains("bad"), "{text}");
+        assert!(text.contains("[image]"), "empty alt fallback: {text}");
     }
 }

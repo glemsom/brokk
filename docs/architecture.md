@@ -47,7 +47,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
-| `src/tui/markdown.rs` | brand markdown styling, code/diff cards, and width-aware tables |
+| `src/tui/markdown.rs` | brand markdown styling, code/diff cards, width-aware tables, and safe local image references |
 | `src/assets.rs` | embedded `assets/face.png` |
 | `src/attachment.rs` | image attachment validation/normalization/storage and Kitty clipboard packets |
 | `src/logging.rs` | non-ANSI file logging |
@@ -168,6 +168,26 @@ and input over 10 MiB with a clear message. Images with an edge over 2048 px are
 downscaled; animated GIFs are flattened to their first frame and re-encoded as
 PNG. Only the normalized bytes are written, under
 `<session>/attachments/<uuid>.<ext>`.
+
+The same validation/storage path is shared by every image source:
+
+- `store_path` reads a local path and calls `store`; it is used by
+  drag-and-drop, path paste, and markdown image references.
+- `normalize_drop_paths` turns a bracketed paste that is a `file://` URL or an
+  existing local image path (one per line, quotes allowed) into ordered paths.
+  Ordinary text, remote URLs, and unsupported files are not treated as drops;
+  an explicit `file://` payload is consumed with an actionable status instead of
+  inserting the raw path. Terminals without drag-and-drop simply never emit one,
+  and every path degrades to the normal text paste.
+- `resolve_local_image_path` accepts only relative/absolute local paths and
+  `file://` URLs whose extension and file exist. `http(s)` and other schemes
+  return `None`, so markdown can never trigger a network fetch.
+- `LIMITS_HINT` is the single one-line description of the documented limits
+  (`MAX_ATTACHMENTS` = 4 images per message, `MAX_ATTACHMENT_BYTES` = 10 MiB
+  each, `MAX_DIMENSION` = 2048 px longest edge). Count errors and unsupported
+  drops surface it in the composer status. Animated attachments carry a note
+  that motion is not preserved; the composer status repeats it once per attach
+  and the transcript placeholder shows a first-frame line.
 
 ### sandbox.rs
 
@@ -442,10 +462,19 @@ The TUI owns:
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
   busy queue chip; Enter sends. A row of image chips (type, size, remove with
   Ctrl+X) appears above the composer while attachments are pending; the busy
-  queue preserves both text and attachments.
+  queue preserves both text and attachments. Chips and the sent multimodal
+  message keep the arrival order stable, and the count/byte/dimension limits are
+  enforced with actionable statuses.
 - clipboard input: a Kitty `OSC 5522` image reply is parsed/reassembled and
   attached; ordinary bracketed text paste still inserts text. Terminals without
-  clipboard-paste events fall back to the text path.
+  clipboard-paste events fall back to the text path. A bracketed paste that is a
+  `file://` URL or an existing local image path is treated as drag-and-drop and
+  goes through the same validation/storage path, with no raw path text leaked
+  into the composer.
+- markdown images: `![alt](path)` in assistant messages with a safe local file
+  are stored as `AttachmentOrigin::Markdown` and rendered by the same inline
+  image pipeline; remote, unsafe, missing, and unsupported targets keep the alt
+  text and are never fetched.
 - settings overlay (`Ctrl+S` or `F2`), Esc interrupt, Ctrl+C quit, F6/Ctrl+Y
   copy focus, drag-select copy via OSC 52.
 - `Ctrl+K` command palette (`tui/palette.rs`): fuzzy grouped actions for tab
@@ -663,7 +692,17 @@ size, so streaming text never changes the image's shape or position.
   selection, and the active tab are untouched.
 - Terminals without graphics (or in a multiplexer) never emit pixel escapes.
   The artifact keeps the readable text placeholder: display filename, MIME
-  type, byte size, and pixel dimensions, with a `click to zoom` hint.
+  type, byte size, and pixel dimensions, with a `click to zoom · open · copy`
+  hint. Zoom covers the whole block; the `open` and `copy` words carry
+  higher-z transcript hitboxes that call the same safe host opener
+  (`LinkTarget::File`) and plain `AppAction::Copy` path. They are ordinary
+  transcript hitboxes, so drag-selection still wins and copy text never gains
+  image metadata. Animated attachments add one `motion is not preserved (first
+  frame)` row; downscale/animation notes otherwise come from `Attachment.note`.
+- Markdown image references in assistant messages are resolved when the message
+  completes, stored with `AttachmentOrigin::Markdown`, and recorded against the
+  block so they use this exact inline layout. The markdown renderer rewrites
+  image syntax to alt text, so remote images are never fetched or linked.
 
 ### Transcript artifact and interaction registry
 

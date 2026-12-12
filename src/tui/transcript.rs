@@ -637,9 +637,16 @@ fn append_attachment_rows(
     cell: super::effects::CellSize,
 ) {
     let (display_width, image_rows) = inline_images::inline_cells(attachment, width, cell);
-    let reserved_rows = image_rows.max(inline_images::MIN_PLACEHOLDER_ROWS);
+    let note_rows = u16::from(attachment.note.is_some());
+    let reserved_rows = image_rows
+        .max(inline_images::MIN_PLACEHOLDER_ROWS)
+        .saturating_add(note_rows);
     let top_row = artifact.rows.len();
     let placeholder = inline_images::placeholder_rows(attachment, display_width, reserved_rows);
+    let hint = placeholder.hint.clone();
+    let hint_index = hint
+        .as_ref()
+        .and_then(|hint| placeholder.lines().iter().position(|line| line == hint));
     let mut lines = placeholder.lines();
     let available = reserved_rows as usize;
     if lines.len() > available {
@@ -671,6 +678,38 @@ fn append_attachment_rows(
         priority: PRIORITY_TRANSCRIPT,
         z: 1,
     });
+
+    // The hint row carries open/copy affordances on top of the zoom hitbox.
+    // They are ordinary transcript hitboxes, so a drag still selects text and
+    // a press without a drag activates them.
+    if let (Some(index), Some(hint)) = (hint_index, hint.as_deref()) {
+        let hint_row = top_row.saturating_add(index);
+        let copy_text = attachment.path.display().to_string();
+        let actions = [
+            (
+                "open",
+                HitboxAction::OpenLink(LinkTarget::File(attachment.path.clone())),
+            ),
+            ("copy", HitboxAction::Copy(copy_text)),
+        ];
+        for (label, action) in actions {
+            if let Some(byte) = hint.find(label) {
+                let start = hint[..byte].width() as u16;
+                artifact.hitboxes.push(Hitbox {
+                    rect: Rect::new(
+                        start,
+                        hint_row.min(u16::MAX as usize) as u16,
+                        label.width() as u16,
+                        1,
+                    ),
+                    action,
+                    priority: PRIORITY_TRANSCRIPT,
+                    z: 2,
+                });
+            }
+        }
+    }
+
     artifact.images.push(InlineImage {
         attachment: attachment.clone(),
         top_row,
@@ -1545,11 +1584,56 @@ mod tests {
             "the whole placeholder is a zoom target: {:?}",
             artifact.hitboxes
         );
+        let open = artifact
+            .hitboxes
+            .iter()
+            .find(|hitbox| matches!(hitbox.action, HitboxAction::OpenLink(LinkTarget::File(_))))
+            .expect("open attachment hitbox");
+        assert!(
+            matches!(&open.action, HitboxAction::OpenLink(LinkTarget::File(path)) if path.ends_with("demo.png")),
+            "{:?}",
+            open.action
+        );
+        let copy = artifact
+            .hitboxes
+            .iter()
+            .find(|hitbox| matches!(&hitbox.action, HitboxAction::Copy(text) if text.ends_with("demo.png")))
+            .expect("copy attachment hitbox");
+        assert!(
+            open.z > 1 && copy.z > 1,
+            "actions sit above the zoom target"
+        );
         let visible = artifact.plain_rows().join("\n");
         assert!(visible.contains("demo.png"), "{visible}");
         assert!(visible.contains("PNG"), "{visible}");
         assert!(visible.contains("800×400"), "{visible}");
+        assert!(
+            visible.contains("open") && visible.contains("copy"),
+            "{visible}"
+        );
         assert!(!visible.contains('\u{1b}'), "escape sequence in rows");
+    }
+
+    #[test]
+    fn animated_attachment_rows_state_motion_is_not_preserved_once() {
+        let mut tab = AgentTab::new("main", "main");
+        tab.blocks.push(super::super::TranscriptBlock {
+            kind: BlockKind::User,
+            body: "look".to_string(),
+        });
+        let mut attachment = image_attachment("motion", 800, 400);
+        attachment.animated = true;
+        attachment.note = Some("GIF flattened to first frame; motion is not preserved".to_string());
+        tab.block_attachments.insert(0, vec![attachment]);
+
+        let artifact = build_transcript_rows(&tab, 80);
+        let visible = artifact.plain_rows().join("\n");
+
+        assert_eq!(
+            visible.matches("motion is not preserved").count(),
+            1,
+            "the note appears once per attachment: {visible}"
+        );
     }
 
     #[test]
