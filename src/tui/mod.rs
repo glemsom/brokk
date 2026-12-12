@@ -3069,12 +3069,25 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
             .map(|glyph| format!(" {glyph}"))
             .unwrap_or_default();
         let role = format!("({}){marker} ", tab.role);
+        // The rail has pixel chrome behind it. Kitty draws images at negative
+        // z above cell backgrounds and below glyphs, so a filled chip loses
+        // its fill and leaves the near-black foreground on the dark card.
+        // Active state must therefore live in the foreground, not a fill.
+        let label_style = if active {
+            theme::accent_bold()
+        } else if hovered {
+            theme::body()
+        } else {
+            theme::faint()
+        };
         let role_style = if tab.status != TabStatus::Idle {
             tab.status.style()
         } else if hovered {
-            theme::text()
+            // Surface-free: `text()` carries PANEL and would paint a darker
+            // patch inside the elevated rail.
+            theme::body()
         } else {
-            theme::muted()
+            theme::faint()
         };
         let label_width = label.width() as u16;
         let role_width = role.width() as u16;
@@ -3083,14 +3096,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
             break;
         }
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                label,
-                if active || hovered {
-                    theme::chip()
-                } else {
-                    theme::muted()
-                },
-            )),
+            Paragraph::new(Span::styled(label, label_style)),
             Rect::new(x, row.y, label_width, 1),
         );
         if role_width > 0 {
@@ -3896,6 +3902,30 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    fn luminance_channel(value: u8) -> f64 {
+        let c = value as f64 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(color: Color) -> f64 {
+        let Color::Rgb(r, g, b) = color else {
+            panic!("expected an RGB color, got {color:?}");
+        };
+        0.2126 * luminance_channel(r)
+            + 0.7152 * luminance_channel(g)
+            + 0.0722 * luminance_channel(b)
+    }
+
+    fn contrast_ratio(fg: Color, bg: Color) -> f64 {
+        let fg = relative_luminance(fg);
+        let bg = relative_luminance(bg);
+        (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
     }
 
     fn draw(app: &mut App, width: u16, height: u16) -> String {
@@ -4939,6 +4969,55 @@ mod tests {
         );
         assert_eq!(app.layout.top_rail.height, 1);
         assert_eq!(app.layout.main.y, 1, "the body starts right below the tabs");
+    }
+
+    /// Every top-rail glyph must be legible against the rail's own surface.
+    ///
+    /// The rail has a Kitty card behind it, and images at `INT32_MIN/2 < z < 0`
+    /// draw above cell backgrounds but below glyphs. A foreground that only
+    /// works because of a filled chip therefore collapses to dark-on-dark on a
+    /// real terminal, even though `TestBackend` reports the fill. Asserting the
+    /// background is the rail and the foreground contrasts with it catches that
+    /// compositing blind spot.
+    #[test]
+    fn top_rail_text_is_readable_over_pixel_chrome() {
+        let mut app = sample_app();
+        app.tabs.push(AgentTab::new("researcher", "subagent"));
+
+        // Active tab, idle tab, and hovered idle tab all share the rail.
+        for (active, hovered) in [(0, None), (1, Some(0)), (1, None)] {
+            app.active_tab = active;
+            app.hover_tab = hovered;
+            app.hover_tab_rect = hovered.map(|index| {
+                draw_buffer(&mut app, 120, 40);
+                app.tab_hitboxes[index].0
+            });
+            let buffer = draw_buffer(&mut app, 120, 40);
+
+            let row = app.layout.top_rail.y;
+            let mut checked = 0usize;
+            for x in app.layout.top_rail.x..app.layout.top_rail.right() {
+                let cell = &buffer[(x, row)];
+                if cell.symbol().trim().is_empty() {
+                    continue;
+                }
+                checked += 1;
+                assert_eq!(
+                    cell.style().bg,
+                    Some(theme::ELEVATED),
+                    "top-rail glyph {:?} at x={x} relies on a cell fill that pixel chrome hides",
+                    cell.symbol()
+                );
+                let fg = cell.style().fg.expect("top-rail glyph has a foreground");
+                let ratio = contrast_ratio(fg, theme::ELEVATED);
+                assert!(
+                    ratio >= 4.5,
+                    "top-rail glyph {:?} at x={x} has only {ratio:.2}:1 contrast against the rail",
+                    cell.symbol()
+                );
+            }
+            assert!(checked >= 20, "checked only {checked} top-rail glyphs");
+        }
     }
 
     #[test]
@@ -6751,9 +6830,7 @@ mod tests {
     fn draw_buffer(app: &mut App, width: u16, height: u16) -> Buffer {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| render(frame, app))
-            .unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
         terminal.backend().buffer().clone()
     }
 
