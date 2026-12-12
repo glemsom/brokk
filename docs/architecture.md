@@ -235,6 +235,17 @@ when `api_key_env` is empty/`GH_TOKEN`/`COPILOT`.
 ### agent.rs
 
 ```rust
+pub type ProviderFactory =
+    Arc<dyn Fn(&ProviderConfig) -> anyhow::Result<Arc<dyn Provider>> + Send + Sync>;
+
+pub struct AgentParams {
+    pub provider_factory: ProviderFactory, // called at the start of every turn
+    pub sandbox: Arc<Sandbox>,
+    pub session: Session,
+    pub config: Arc<RwLock<Config>>,       // turn cap + provider/model/context_window
+    pub system_prompt: String,
+}
+
 pub enum AgentEvent {
     Status(String),
     TextDelta(String),
@@ -248,25 +259,42 @@ pub enum AgentEvent {
 }
 
 pub struct AgentHandle {
-    pub events: tokio::sync::mpsc::Receiver<AgentEvent>,
+    pub events: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
     pub cancel: tokio_util::sync::CancellationToken,
     pub join: tokio::task::JoinHandle<()>,
 }
 
-pub struct AgentRuntime { /* provider, sandbox, config, session, skills, workspace, history */ }
+pub struct AgentRuntime { /* Arc<Mutex<state>>, params */ }
 
 impl AgentRuntime {
-    pub fn new(...) -> Self;
-    pub fn spawn(&self, prompt: String) -> AgentHandle;      // one user turn / full loop
-    pub fn spawn_followup(&self, prompt: String, history: Vec<ChatMessage>) -> AgentHandle;
+    pub fn new(params: AgentParams) -> Self;
+    pub fn spawn_turn(&self, prompt: String) -> anyhow::Result<AgentHandle>; // Err if busy
+    pub fn history(&self) -> Vec<ChatMessage>;
+    pub fn turns_used(&self) -> u32;
+    pub fn is_busy(&self) -> bool;
 }
 ```
 
-One `AgentRuntime` represents one agent (main or subagent). The loop streams,
-runs bash calls sequentially, appends transcript events, enforces the context
-estimate (~90%) and the session turn cap, and emits `Done` once. Interrupt is
-cooperative through the cancellation token and the bash child process group is
-killed.
+One `AgentRuntime` represents one agent (main or subagent). A turn appends the
+user message, then loops until the model returns text with no tool calls. The
+provider is rebuilt from the current config at the start of every turn (so a
+settings change applies next turn); the request is built from the current
+model/context window each provider call. Multiple `bash` calls in one response
+run sequentially. Each call's `BashOutcome` is recorded and fed back as a
+`Tool` message. The loop enforces the session turn cap (notice, no provider
+call) and the ~90% context estimate (API usage base + tiktoken for messages
+added since, or a full tiktoken estimate). Provider/harness errors are recorded
+and emitted as `Error` followed by `Done`; the runtime stays usable.
+
+Interrupt is cooperative through the same cancellation token passed to the
+provider stream and every `bash::execute`. On cancel the partial assistant text
+is kept (marked interrupted) on screen and in the transcript, a
+`Notice("interrupted")` is emitted, and `Done` ends the turn. `Esc` maps to
+`AgentHandle::cancel.cancel()` in the TUI.
+
+Token estimates live beside the loop as `estimate_text_tokens`,
+`estimate_messages_tokens`, and `context_estimate` (public so the TUI/tests can
+reason about them).
 
 ### tui
 
@@ -291,10 +319,11 @@ The target shape once the provider, agent loop, and skills are wired in
 pub struct TuiDeps {
     pub config: Arc<RwLock<Config>>,
     pub session: Session,
-    pub provider: Arc<dyn Provider>,
-    pub sandbox: Arc<Sandbox>,
-    pub skills: SkillLoader,
+    pub provider_factory: ProviderFactory, // #8
+    pub sandbox: Arc<Sandbox>,             // #8
+    pub system_prompt: String,             // #8
     pub workspace: PathBuf,
+    pub sandbox_posture: String,           // "bubblewrap" | "unsafe"
 }
 ```
 
@@ -330,6 +359,9 @@ The TUI owns:
 - `templates/system_prompt.md` is versioned and rendered with workspace,
   branch, date, tool docs, escape-hatch docs, sandbox writable paths, and the
   skill catalog. Snapshot tests use a fixture catalog and fixed date/paths.
+  `prompt::system_prompt(workspace, sandbox)` is the live entry point;
+  `PromptContext` + `render` expose the same renderer to tests. #13 owns the
+  final wording and snapshots.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins; malformed
   skills warn+skip; rescan when `/` opens. Slash invocation injects the body
