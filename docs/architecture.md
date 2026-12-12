@@ -151,15 +151,16 @@ pub fn tool_definition() -> serde_json::Value; // { command: string, timeout?: i
 pub struct BashCall { pub command: String, pub timeout: Option<u64> }
 
 pub struct BashOutcome {
-    pub exit_code: Option<i32>,   // None when killed by signal
+    pub exit_code: Option<i32>,   // None when killed by a signal Brokk did not send
     pub signal: Option<i32>,
     pub output: String,           // inline text or pointer text shown to model
     pub inline: bool,
-    pub path: Option<PathBuf>,    // capture file
-    pub bytes: u64,
-    pub lines: u64,
+    pub path: Option<PathBuf>,    // capture file (written for every call)
+    pub bytes: u64,               // bytes written to the capture file (<= 64 MiB)
+    pub lines: u64,               // newline count; a trailing partial line is not counted
     pub truncated: bool,          // 64 MiB capture cap hit
-    pub timed_out: bool,          // exit 124
+    pub timed_out: bool,          // killed at its timeout; exit_code is Some(124)
+    pub interrupted: bool,        // killed by Esc; exit_code is Some(124)
 }
 
 pub async fn execute(
