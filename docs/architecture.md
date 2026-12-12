@@ -400,11 +400,17 @@ The TUI owns:
   navigation, copy, scrolling, settings, and quit. It owns every key while open
   (filter text never reaches the composer, picker, or transcript), closes on
   Esc, and dispatches the same actions as the direct shortcuts.
-- terminal ownership: alt screen, OSC 10/11 set/restore with panic hook,
-  mouse capture, kitty keyboard enhancements where supported. Every non-cell
-  escape (default colors, graphics cleanup, synchronized output, title,
-  progress, notifications, pointer/focus) goes through `tui/effects.rs`; the
-  clean-exit guard and panic hook both call the same idempotent cleanup.
+- terminal ownership: alt screen, brand colors with panic hook, mouse capture,
+  kitty keyboard enhancements where supported. At startup Brokk queries and
+  saves the default fg/bg (OSC 10/11), all 16 ANSI palette entries (OSC 4),
+  cursor color (OSC 12), and selection fg/bg (OSC 17/19), then sets the fixed
+  brand values; child processes and syntax highlighting inherit the palette.
+  Every original is restored on clean exit and from the panic hook. Every
+  non-cell escape (default colors, palette, cursor, selection, graphics
+  cleanup, synchronized output, title, progress, notifications, pointer/focus)
+  goes through `tui/effects.rs`; the clean-exit guard and panic hook both call
+  the same idempotent cleanup. `manage_colors = false` skips the query and
+  every ownership sequence.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill; follow-up text messages still work.
 - `tui/controller.rs` owns settings application/persistence, subagent bridge
@@ -452,9 +458,20 @@ are logged through `tracing` without the raw replies, so no secrets leak.
 
 The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 `EndSynchronizedOutput` when the profile supports it. The clean-exit guard and
-panic hook both run the same idempotent cleanup: default fg/bg restore, palette
-/ cursor / selection restore, and `CleanupGraphics` (a no-op until graphics
-placements exist). Running cleanup twice is safe.
+panic hook both run the same idempotent cleanup: default fg/bg restore, ANSI
+palette / cursor / selection restore to the exact captured originals (or a
+terminal reset sequence when the query did not answer), and `CleanupGraphics`
+(a no-op until graphics placements exist). Running cleanup twice is safe.
+
+Brand ownership covers more than the default fg/bg. `src/tui/theme.rs` defines
+`ANSI_PALETTE` (16 fixed RGB entries: near-black, red, green, amber, blue,
+violet, cyan, text, then brighter variants), `CURSOR` (= accent), and
+`SELECTION_FG`/`SELECTION_BG` (= background on accent). Startup captures the
+originals with a short-timeout query and applies these values through
+`SetPaletteColor`, `SetCursorColor`, and `SetSelectionColors`. Because ANSI
+0–15 are terminal-owned, child-process output and syntax highlighting read as
+part of the same interface. `manage_colors = false` suppresses the query and
+all of these sequences.
 
 ### Transcript artifact and interaction registry
 

@@ -603,7 +603,10 @@ pub struct Effects {
     dirty_defaults: [bool; 2],
     saved_palette: BTreeMap<u8, Option<Rgb>>,
     dirty_palette: BTreeSet<u8>,
+    saved_cursor: Option<Rgb>,
     cursor_dirty: bool,
+    saved_selection_fg: Option<Rgb>,
+    saved_selection_bg: Option<Rgb>,
     selection_dirty: bool,
 }
 
@@ -619,7 +622,10 @@ impl Effects {
             dirty_defaults: [false, false],
             saved_palette: BTreeMap::new(),
             dirty_palette: BTreeSet::new(),
+            saved_cursor: None,
             cursor_dirty: false,
+            saved_selection_fg: None,
+            saved_selection_bg: None,
             selection_dirty: false,
         }
     }
@@ -638,6 +644,40 @@ impl Effects {
     pub fn set_default_color(&mut self, slot: ColorSlot, color: Rgb, saved: Option<Rgb>) {
         self.saved_defaults[slot_index(slot)] = saved;
         self.emit(Effect::SetDefaultColor { slot, color });
+    }
+
+    /// Sets one ANSI palette entry and remembers the original for cleanup.
+    pub fn set_palette_color(&mut self, index: u8, color: Rgb, saved: Option<Rgb>) {
+        if !self.manage_colors {
+            return;
+        }
+        self.saved_palette.insert(index, saved);
+        self.emit(Effect::SetPaletteColor { index, color });
+    }
+
+    /// Sets the cursor color and remembers the original for cleanup.
+    pub fn set_cursor_color(&mut self, color: Rgb, saved: Option<Rgb>) {
+        if !self.manage_colors {
+            return;
+        }
+        self.saved_cursor = saved;
+        self.emit(Effect::SetCursorColor(color));
+    }
+
+    /// Sets the selection foreground/background and remembers the originals.
+    pub fn set_selection_colors(
+        &mut self,
+        fg: Rgb,
+        bg: Rgb,
+        saved_fg: Option<Rgb>,
+        saved_bg: Option<Rgb>,
+    ) {
+        if !self.manage_colors {
+            return;
+        }
+        self.saved_selection_fg = saved_fg;
+        self.saved_selection_bg = saved_bg;
+        self.emit(Effect::SetSelectionColors { fg, bg });
     }
 
     /// Emits `effect` when supported; unsupported effects are silently skipped.
@@ -690,10 +730,13 @@ impl Effects {
                 });
             }
             if self.cursor_dirty {
-                self.emit(Effect::RestoreCursorColor(None));
+                self.emit(Effect::RestoreCursorColor(self.saved_cursor));
             }
             if self.selection_dirty {
-                self.emit(Effect::RestoreSelectionColors { fg: None, bg: None });
+                self.emit(Effect::RestoreSelectionColors {
+                    fg: self.saved_selection_fg,
+                    bg: self.saved_selection_bg,
+                });
             }
         }
 
@@ -1023,6 +1066,84 @@ mod tests {
                     | Effect::SetSelectionColors { .. }
                     | Effect::RestoreSelectionColors { .. }
             )),
+            "{:?}",
+            effects(&mut emitter)
+        );
+    }
+
+    #[test]
+    fn palette_set_and_restore_use_the_captured_original() {
+        let mut emitter = recording(Capabilities::text_only(), true);
+        emitter.set_palette_color(0, Rgb::new(1, 2, 3), Some(Rgb::new(9, 9, 9)));
+        emitter.set_palette_color(15, Rgb::new(4, 5, 6), None);
+        emitter.cleanup();
+
+        assert_eq!(
+            effects(&mut emitter),
+            &[
+                Effect::SetPaletteColor {
+                    index: 0,
+                    color: Rgb::new(1, 2, 3),
+                },
+                Effect::SetPaletteColor {
+                    index: 15,
+                    color: Rgb::new(4, 5, 6),
+                },
+                Effect::RestorePaletteColor {
+                    index: 0,
+                    color: Some(Rgb::new(9, 9, 9)),
+                },
+                // No captured original means reset with OSC 104.
+                Effect::RestorePaletteColor {
+                    index: 15,
+                    color: None,
+                },
+                Effect::CleanupGraphics,
+            ]
+        );
+    }
+
+    #[test]
+    fn cursor_and_selection_set_and_restore_exactly() {
+        let mut emitter = recording(Capabilities::text_only(), true);
+        emitter.set_cursor_color(Rgb::new(0x2e, 0xe6, 0xf6), Some(Rgb::new(1, 2, 3)));
+        emitter.set_selection_colors(
+            Rgb::new(0x0a, 0x0d, 0x14),
+            Rgb::new(0x2e, 0xe6, 0xf6),
+            Some(Rgb::new(4, 5, 6)),
+            Some(Rgb::new(7, 8, 9)),
+        );
+        emitter.cleanup();
+
+        assert_eq!(
+            effects(&mut emitter),
+            &[
+                Effect::SetCursorColor(Rgb::new(0x2e, 0xe6, 0xf6)),
+                Effect::SetSelectionColors {
+                    fg: Rgb::new(0x0a, 0x0d, 0x14),
+                    bg: Rgb::new(0x2e, 0xe6, 0xf6),
+                },
+                Effect::RestoreCursorColor(Some(Rgb::new(1, 2, 3))),
+                Effect::RestoreSelectionColors {
+                    fg: Some(Rgb::new(4, 5, 6)),
+                    bg: Some(Rgb::new(7, 8, 9)),
+                },
+                Effect::CleanupGraphics,
+            ]
+        );
+    }
+
+    #[test]
+    fn palette_cursor_and_selection_are_suppressed_when_manage_colors_is_false() {
+        let mut emitter = recording(Capabilities::text_only(), false);
+        emitter.set_palette_color(4, Rgb::new(1, 2, 3), None);
+        emitter.set_cursor_color(Rgb::new(7, 7, 7), None);
+        emitter.set_selection_colors(Rgb::new(1, 1, 1), Rgb::new(2, 2, 2), None, None);
+        emitter.cleanup();
+        assert!(
+            effects(&mut emitter)
+                .iter()
+                .all(|effect| matches!(effect, Effect::CleanupGraphics)),
             "{:?}",
             effects(&mut emitter)
         );
