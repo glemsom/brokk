@@ -3,7 +3,7 @@ source: src/tui/mod.rs
 expression: text
 ---
   ▸ main (main orchestrator)                                                                                            
-  ⌂ workspace · ● live 250ms                                                                    ◆ gpt-5  ·  kitty-gfx   
+  ⌂ workspace                                                                                                           
 ╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
 │▸ you                                                                                  │ │                            │
 ││ Summarise the repo and show a table                                                  │ │          ◈ BROKK ◈         │
