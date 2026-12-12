@@ -438,7 +438,7 @@ pub struct App {
     /// First reported usage instant, for the measured tok/s window.
     usage_started: Option<Instant>,
     /// Terminal chrome state machine (title, progress, notifications).
-    pub chrome: TerminalChrome,
+    pub terminal_chrome: TerminalChrome,
     /// Set when Esc interrupted the active turn; cleared by the next turn.
     chrome_interrupted: bool,
     /// Set by Ctrl+C.
@@ -519,7 +519,7 @@ impl App {
             capabilities: effects::Capabilities::text_only(),
             chrome: graphics::ChromeController::default(),
             usage_started: None,
-            chrome: TerminalChrome::new(notifications),
+            terminal_chrome: TerminalChrome::new(notifications),
             chrome_interrupted: false,
             quit: false,
         }
@@ -654,28 +654,28 @@ impl App {
     /// Applies derived chrome state, emitting only changed effects.
     pub fn sync_chrome(&mut self, effects: &mut effects::Effects, now: Instant) {
         let snapshot = self.chrome_snapshot();
-        self.chrome.apply(&snapshot, effects, now);
+        self.terminal_chrome.apply(&snapshot, effects, now);
     }
 
     /// Flushes rate-limited chrome updates (called from the event-loop tick).
     pub fn tick_chrome(&mut self, effects: &mut effects::Effects, now: Instant) {
-        self.chrome.tick(effects, now);
+        self.terminal_chrome.tick(effects, now);
     }
 
     /// Enables focus reporting and publishes the initial title/progress.
     pub fn start_chrome(&mut self, effects: &mut effects::Effects, now: Instant) {
-        self.chrome.enable_focus_reporting(effects);
+        self.terminal_chrome.enable_focus_reporting(effects);
         self.sync_chrome(effects, now);
     }
 
     /// Records a terminal focus gained/lost event.
     pub fn note_focus(&mut self, focused: bool) {
-        self.chrome.note_focus(focused);
+        self.terminal_chrome.note_focus(focused);
     }
 
     /// Whether the terminal has explicitly reported focus.
     pub fn chrome_focus(&self) -> Option<bool> {
-        self.chrome.focus()
+        self.terminal_chrome.focus()
     }
 
     fn set_status(&mut self, text: impl Into<String>, duration: Duration) {
