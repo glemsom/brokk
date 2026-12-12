@@ -6,11 +6,11 @@ An AI assistant for GNU/Linux
  - A stunning terminal application, making use of Kitty protocol, emojis and colors to make a stunning TUI feel modern and responsive
 - Programming language: Rust
 - bwrap for sandbox
-- **Terminal-native.** Full-screen alternate-screen TUI for humans, assumes a rich terminal like Ghostty. Assumes Kitty protocol for images. Renders answers in `markdown`. Brokk owns the terminal (including setting background/foreground colors)
+- **Terminal-native.** Full-screen alternate-screen TUI for humans, assumes a rich terminal like Ghostty. Assumes Kitty protocol for images. Renders answers in `markdown`. Brokk owns the terminal: it sets the default foreground/background colors (OSC 10/11) at startup for a guaranteed look, saves and restores the originals on exit (clean exit *and* panic hook), with a config toggle to disable
 - **Unix composition over bespoke tools.** File access, search, fetch, patch, HTTP all go through the shell.
 - **Exactly 1 tool.** `bash` registered for the LLM provider
 - **Sandboxed by default, explicit by design.** Every `bash` call runs in an unprivileged `bubblewrap` with a read-only host root and a writable set: the **workspace** (the folder brokk is launched from), the **session temp** dir, and any **configured extras** (extra writable paths the user adds via the TUI settings pane). One writable-path set feeds both enforcement and the model-facing description so they cannot drift. 
--  `--yolo-unsafe` is a launch flag: it opts out of the sandbox for the entire session and runs `bash` with the user's privileges
+-  `--yolo-unsafe` is a launch flag: it opts out of the sandbox for the entire session and runs `bash` with the user's privileges. Launching with the flag is the acknowledgement — no confirmation prompt; the trust panel shows the `unsafe` posture for the whole session
 
 ## Where brokk is different from other AI Agents
 Other AI agents will have specific native tools for specific tasks - due to the need to be cross-platform.
@@ -23,7 +23,7 @@ brokk is using `bash` for codemode.
 
 ## Tools and sandbox
 - `bash` (Always executed in sandbox, unless `--yolo-unsafe`)
- - Default timeout: 120s
+ - Default timeout: 120s. The model may pass a per-call `timeout` (seconds), capped at 3600s
  - Tell LLM about exit codes
 - Sandbox: `--share-net` (so `curl` works — the sandbox bounds the filesystem, not the network), read-only `/`, writable workspace plus session temp plus extras, `TMPDIR/TEMP/TMP` redirected to session temp.
 - Boot verifies these tools exist **on the host**: `bwrap, bash, rg, curl, lynx, patch, python3, git, jq, yq, xdg-open` — so the system prompt can never lie about the environment. They are inherently visible inside bwrap too (read-only host root), but some may not *function* in-sandbox (e.g. `xdg-open` needs D-Bus/display, which the sandbox lacks).
@@ -42,7 +42,7 @@ brokk is using `bash` for codemode.
 **Model-facing surface:** a `brokk ctl` subcommand of the brokk binary — the CLI parses arguments and handles all JSON framing:
  - `brokk ctl open_in_browser <path|url>` — opens a file or webpage in the user's browser
  - `brokk ctl notify --title <t> --body <b>` — desktop notification via the user's session bus (D-Bus), a host-side resource
- - `brokk ctl subagent --prompt <p>` — spawns a subagent (shows up as a tab in the top rail), enabling the model to fan out work from within a single bash script. Subagents cannot spawn further subagents (depth capped at one level)
+ - `brokk ctl subagent --prompt <p>` — spawns a subagent (shows up as a tab in the top rail), returning a job ID immediately; the subagent runs its own agent loop (own `bash` tool, own sandbox, same provider/model). The model retrieves results with `brokk ctl subagent --wait <id>` (blocks until done, prints the final answer) or `--status <id>`. Max 4 concurrent subagents. Subagents cannot spawn further subagents (depth capped at one level)
  - `brokk ctl --list` / `--help` — self-documenting discovery
 
 Exit codes are the feedback channel to the LLM: `0` ok, `1` method error (message on stderr), `2` bad usage, `3` harness unreachable. Complex payloads (rare): `jq -n '{...}' | brokk ctl call <method> -`.
@@ -62,7 +62,9 @@ What the model sees (system prompt sketch):
 For host-side actions, use: brokk ctl <method> [args]  (--list, --help)
 - open_in_browser <path|url>   — opens in the user's browser
 - notify --title T --body B    — desktop notification
-- subagent --prompt P          — spawns a subagent (new tab, runs in parallel)
+- subagent --prompt P          — spawns a subagent (new tab, runs in parallel); prints a job ID
+- subagent --wait <id>         — blocks until that subagent finishes, prints its final answer
+- subagent --status <id>       — one-line status check
 Exit codes: 0 ok · 1 method error · 2 bad usage · 3 harness unreachable
 ```
 
@@ -74,8 +76,11 @@ Exit codes: 0 ok · 1 method error · 2 bad usage · 3 harness unreachable
 - Composer 2-8 rows (At the bottom of the screen)
   - Support multiline using shift+enter
   - @ sign to help auto-complete files/folders
-- Settings pane: user-facing configuration, including the extra writable sandbox paths (extras)
-- Drag-select copies exactly the rendered rows (ANSI stripped) (Could be through clipboard via OSC 52 - other suggestions welcome)
+  - Messages typed while the agent is busy are queued, shown as a pending chip above the composer
+- Agent replies stream token-by-token (SSE) and render incrementally
+- Esc interrupts the current turn: kills the running `bash` child (whole process group) and cancels the stream; partial output is kept on screen and recorded in the transcript
+- Settings pane: user-facing configuration, including provider/model selection and the extra writable sandbox paths (extras)
+- Drag-select copies exactly the rendered rows (ANSI stripped) via the OSC 52 clipboard
 
 ### Diagnostics and build
 - Must use devbox to build and test (So this can easily be reproduced). Tests should be efficient to run, and not prolong the build/development phase too much
@@ -91,10 +96,12 @@ Exit codes: 0 ok · 1 method error · 2 bad usage · 3 harness unreachable
 - **@-autocomplete**: `ignore` (ripgrep's gitignore-aware walker) + `nucleo-matcher` (helix's fuzzy matcher) — same combo helix's file picker uses
 - **ANSI stripping**: `strip-ansi-escapes` for external process output only (inside ratatui, content is already structured spans — copy is span concatenation, no parsing)
 - **LLM client**: DIY thin client — `reqwest` + SSE (`reqwest-eventsource`) + serde structs. Providers are **OpenAI-compatible** chat/completions endpoints (simple JSON+SSE, so no SDK needed); **GitHub Copilot** is also supported as a provider (GitHub auth on top of the OpenAI-compatible wire format). `tiktoken-rs` optional for pre-flight token estimates; exact usage/cache stats come from API responses
+- **Config**: `~/.config/brokk/config.toml` — provider selection (`name`, `base_url`, `model`), `api_key_env` (name of the env var holding the key — keys are never stored in the file), extra writable sandbox paths. GitHub Copilot auth reuses the token from `gh auth token` (no bespoke device flow). The settings pane edits non-secret settings and shows where secrets belong
+- **Sessions**: Append-only JSONL transcript per session at `~/.local/state/brokk/sessions/<guid>/transcript.jsonl` — one self-describing line per event (user message, assistant message, tool call, tool result), so history is greppable and scriptable. No resume capability for now, but the record format keeps the door open
 - **Sandbox / execution**: no bwrap crate exists — build argv by hand, spawn with `tokio::process::Command` (the pattern Google's anneal and others use); `--die-with-parent` so one kill reaps children, `tokio::time::timeout` + `kill_on_drop`, timeout → exit code 124; report signals via `ExitStatusExt`
 - **Escape-hatch socket**: tokio `UnixListener` + newline-delimited JSON (`serde_json`, `tokio-util` codec framing); socket at `$SESSION_TMP/brokk.sock` (mode 0600, inside the already sandbox-mounted session temp dir), exposed via `BROKK_SOCK`; fronted by a `brokk ctl` clap subcommand that handles all JSON framing
-- **Foundations**: `clap` 4 (enable `derive` feature), `serde` / `serde_json` / `toml` (serde guarantees the fixed field order for `--format json`), `uuid` v7 (time-ordered session GUIDs), `anyhow` + `thiserror`, `tracing` + `tracing-subscriber` with a file appender (TUI/JSON owns stdout), `tokio`
-- **Testing (keep it fast)**: `insta` snapshots for the batch JSON contract and ratatui `TestBackend` frame snapshots; `assert_cmd` for CLI + piped-stdin tests. No network, no live LLM calls in tests
+- **Foundations**: `clap` 4 (enable `derive` feature), `serde` / `serde_json` / `toml`, `uuid` v7 (time-ordered session GUIDs), `anyhow` + `thiserror`, `tracing` + `tracing-subscriber` with a file appender (TUI owns stdout), `tokio`
+- **Testing (keep it fast)**: `insta` snapshots for ratatui `TestBackend` frame snapshots; `assert_cmd` for CLI tests. No network, no live LLM calls in tests
 - **devbox**: Nix-based tool (not a crate) — commit `devbox.json` + `rust-toolchain.toml`, `devbox run test` → `cargo test`
 
 ### Build in-house (no usable crate)
@@ -103,5 +110,5 @@ Exit codes: 0 ok · 1 method error · 2 bad usage · 3 harness unreachable
 
 
 ## Notes
- - If sandbox cannot be created, we about exit
+ - If the sandbox cannot be created, brokk aborts and exits (fail closed) — it never silently runs unsandboxed
  - The user is the non-technical product manager; you are the senior developer
