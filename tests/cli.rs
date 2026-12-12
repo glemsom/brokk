@@ -51,12 +51,3 @@ fn malformed_config_exits_with_an_error() {
         .failure()
         .stderr(predicate::str::contains("invalid config"));
 }
-
-#[test]
-fn ctl_is_a_stub_for_now() {
-    Command::cargo_bin("brokk")
-        .unwrap()
-        .arg("ctl")
-        .assert()
-        .code(3);
-}
