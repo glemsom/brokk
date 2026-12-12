@@ -23,9 +23,15 @@ brokk is using `bash` for codemode.
 
 ## Tools and sandbox
 - `bash` (Always executed in sandbox, unless `--yolo-unsafe`)
+ - Tool schema: `{ command: string, timeout?: number }` — cwd for every call is the workspace
  - Default timeout: 120s. The model may pass a per-call `timeout` (seconds), capped at 3600s
  - Tell LLM about exit codes
+ - If the provider emits multiple `bash` tool calls in one turn, they run **sequentially** (deterministic, no workspace races). Doing several things in one turn is the job of codemode scripts, not parallel calls
+ - **Output capture:** stdout+stderr are captured to a file in the session temp dir (`$SESSION_TMP/output/<n>.log`). Under 5 KiB → returned to the model inline (with exit code). 5 KiB or more → the model gets only a pointer + metadata (file path, bytes, lines, exit code) and digs into the file itself (`grep`/`head`/`sed`) — raw output never pollutes the context. Capture is hard-capped (64 MiB); beyond that capture stops and the result says so. The transcript records the same result the model saw
+ - **Context window:** no compaction. When the conversation reaches/exceeds the window, brokk stops the turn with a clear error — pre-flight estimate where possible, and provider context errors handled gracefully
 - Sandbox: `--share-net` (so `curl` works — the sandbox bounds the filesystem, not the network), read-only `/`, writable workspace plus session temp plus extras, `TMPDIR/TEMP/TMP` redirected to session temp.
+ - **Read posture (intentional):** the read-only host root means the model can read anything the user can read — the sandbox bounds *writes*, not reads
+ - **Environment:** brokk never inherits its own environment into the sandbox. Each `bash` call gets a minimal allowlist: `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`/`TEMP`/`TMP` → session temp, `BROKK_SOCK` — so provider keys and the `gh` token can never reach the model (exfiltration via `--share-net` included). The user may add more vars from the config file (`env_allowlist`); the base set is fixed and not configurable
 - Boot verifies these tools exist **on the host**: `bwrap, bash, rg, curl, lynx, patch, python3, git, jq, yq, xdg-open` — so the system prompt can never lie about the environment. They are inherently visible inside bwrap too (read-only host root), but some may not *function* in-sandbox (e.g. `xdg-open` needs D-Bus/display, which the sandbox lacks).
 
 ## brokk `bash` API
@@ -42,7 +48,7 @@ brokk is using `bash` for codemode.
 **Model-facing surface:** a `brokk ctl` subcommand of the brokk binary — the CLI parses arguments and handles all JSON framing:
  - `brokk ctl open_in_browser <path|url>` — opens a file or webpage in the user's browser
  - `brokk ctl notify --title <t> --body <b>` — desktop notification via the user's session bus (D-Bus), a host-side resource
- - `brokk ctl subagent --prompt <p>` — spawns a subagent (shows up as a tab in the top rail), returning a job ID immediately; the subagent runs its own agent loop (own `bash` tool, own sandbox, same provider/model). The model retrieves results with `brokk ctl subagent --wait <id>` (blocks until done, prints the final answer) or `--status <id>`. Max 4 concurrent subagents. Subagents cannot spawn further subagents (depth capped at one level)
+ - `brokk ctl subagent --prompt <p>` — spawns a subagent (shows up as a tab in the top rail), returning a job ID immediately; the subagent runs its own agent loop (own `bash` tool, own sandbox, own transcript, same provider/model). The model retrieves results with `brokk ctl subagent --wait <id>` (blocks until done, prints the final answer) or `--status <id>`. Max 4 concurrent subagents — a 5th spawn is a method error (exit 1). Subagents may use every escape-hatch method *except* `subagent` (depth capped at one level — that is the only thing blocked). `--wait` respects the per-call `bash` timeout; for longer jobs poll `--status` or re-issue `--wait`. Esc kills the waiting `bash` call, not the subagent job — the job survives and its answer stays retrievable
  - `brokk ctl --list` / `--help` — self-documenting discovery
 
 Exit codes are the feedback channel to the LLM: `0` ok, `1` method error (message on stderr), `2` bad usage, `3` harness unreachable. Complex payloads (rare): `jq -n '{...}' | brokk ctl call <method> -`.
@@ -58,6 +64,8 @@ Exit codes are the feedback channel to the LLM: `0` ok, `1` method error (messag
 What the model sees (system prompt sketch):
 
 ```
+## Command output
+Large command output (over 5 KiB) is saved to a file; the tool result gives you the path and size (bytes, lines, exit code). Inspect it with head/grep/sed/wc — do not cat whole files into context.
 ## Host escape hatch
 For host-side actions, use: brokk ctl <method> [args]  (--list, --help)
 - open_in_browser <path|url>   — opens in the user's browser
@@ -95,8 +103,8 @@ Exit codes: 0 ok · 1 method error · 2 bad usage · 3 harness unreachable
 - **Composer widget**: `tui-textarea` — de facto multiline widget;
 - **@-autocomplete**: `ignore` (ripgrep's gitignore-aware walker) + `nucleo-matcher` (helix's fuzzy matcher) — same combo helix's file picker uses
 - **ANSI stripping**: `strip-ansi-escapes` for external process output only (inside ratatui, content is already structured spans — copy is span concatenation, no parsing)
-- **LLM client**: DIY thin client — `reqwest` + SSE (`reqwest-eventsource`) + serde structs. Providers are **OpenAI-compatible** chat/completions endpoints (simple JSON+SSE, so no SDK needed); **GitHub Copilot** is also supported as a provider (GitHub auth on top of the OpenAI-compatible wire format). `tiktoken-rs` optional for pre-flight token estimates; exact usage/cache stats come from API responses
-- **Config**: `~/.config/brokk/config.toml` — provider selection (`name`, `base_url`, `model`), `api_key_env` (name of the env var holding the key — keys are never stored in the file), extra writable sandbox paths. GitHub Copilot auth reuses the token from `gh auth token` (no bespoke device flow). The settings pane edits non-secret settings and shows where secrets belong
+- **LLM client**: DIY thin client — `reqwest` + SSE (`reqwest-eventsource`) + serde structs. Two wire formats: OpenAI **chat/completions** and the OpenAI **Responses API** (`/v1/responses`); per-provider `wire_format` config picks one, and tool-call streaming differs per format, so the client has one adapter each. Providers are OpenAI-compatible endpoints (simple JSON+SSE, so no SDK needed); **GitHub Copilot** is supported via the **Responses format** (most new models are responses-only; GitHub auth via `gh auth token` on top of GitHub's endpoint). `tiktoken-rs` optional for pre-flight token estimates; exact usage/cache stats come from API responses (providers that don't report them show "—")
+- **Config**: `~/.config/brokk/config.toml` — provider selection (`name`, `base_url`, `model`, `wire_format`: `chat` | `responses`), `api_key_env` (name of the env var holding the key — keys are never stored in the file), extra writable sandbox paths, `env_allowlist` (extra env vars passed into the sandbox; the base set is fixed). GitHub Copilot auth reuses the token from `gh auth token` (no bespoke device flow). The settings pane edits non-secret settings and shows where secrets belong
 - **Sessions**: Append-only JSONL transcript per session at `~/.local/state/brokk/sessions/<guid>/transcript.jsonl` — one self-describing line per event (user message, assistant message, tool call, tool result), so history is greppable and scriptable. No resume capability for now, but the record format keeps the door open
 - **Sandbox / execution**: no bwrap crate exists — build argv by hand, spawn with `tokio::process::Command` (the pattern Google's anneal and others use); `--die-with-parent` so one kill reaps children, `tokio::time::timeout` + `kill_on_drop`, timeout → exit code 124; report signals via `ExitStatusExt`
 - **Escape-hatch socket**: tokio `UnixListener` + newline-delimited JSON (`serde_json`, `tokio-util` codec framing); socket at `$SESSION_TMP/brokk.sock` (mode 0600, inside the already sandbox-mounted session temp dir), exposed via `BROKK_SOCK`; fronted by a `brokk ctl` clap subcommand that handles all JSON framing
