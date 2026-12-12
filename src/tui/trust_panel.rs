@@ -122,7 +122,7 @@ impl TrustInfo {
 
     /// The workspace's display name: its final path component, or the full
     /// path when there is none (for example the filesystem root).
-    pub fn workspace_name(&self) -> String {
+    fn workspace_name(&self) -> String {
         self.workspace
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1006,6 +1006,11 @@ fn copy_row(
     (line, template)
 }
 
+/// Workspace row prefix in the provenance card. Kept as named pieces so the
+/// label/icon and the width reserved for the name cannot drift apart.
+const WORKSPACE_LABEL: &str = "Workspace   ";
+const WORKSPACE_ICON: &str = "⌂ ";
+
 fn provenance_height(info: &TrustInfo, width: u16) -> u16 {
     let inner_width = width.saturating_sub(2).max(1);
     let temp = info.session_dir.display().to_string();
@@ -1051,10 +1056,14 @@ fn render_provenance(
     templates.push(None);
 
     lines.push(Line::from(vec![
-        Span::styled("Workspace   ", theme::muted()),
-        Span::styled("⌂ ", theme::accent()),
+        Span::styled(WORKSPACE_LABEL, theme::muted()),
+        Span::styled(WORKSPACE_ICON, theme::accent()),
         Span::styled(
-            ellipsize(&info.workspace_name(), width.saturating_sub(14)),
+            ellipsize(
+                &info.workspace_name(),
+                width
+                    .saturating_sub(WORKSPACE_LABEL.width() as u16 + WORKSPACE_ICON.width() as u16),
+            ),
             theme::text(),
         ),
     ]));
