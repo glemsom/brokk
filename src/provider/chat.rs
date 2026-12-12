@@ -216,6 +216,18 @@ fn message_json(message: &ChatMessage) -> Value {
         }
         let calls: Vec<Value> = message.tool_calls.iter().map(tool_call_json).collect();
         object.insert("tool_calls".to_string(), Value::Array(calls));
+    } else if message.role == Role::User && !message.attachments.is_empty() {
+        let mut parts = Vec::with_capacity(message.attachments.len() + 1);
+        if !message.content.is_empty() {
+            parts.push(json!({ "type": "text", "text": message.content }));
+        }
+        for image in &message.attachments {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": image.data_url() },
+            }));
+        }
+        object.insert("content".to_string(), Value::Array(parts));
     } else {
         object.insert("content".to_string(), json!(message.content));
         if message.role == Role::Tool {
@@ -422,6 +434,7 @@ mod tests {
                         arguments: r#"{"command":"ls"}"#.to_string(),
                     }],
                     tool_call_id: None,
+                    attachments: Vec::new(),
                 },
                 ChatMessage::tool_result("call_1", "file.txt"),
             ],
@@ -523,6 +536,38 @@ mod tests {
         assert_eq!(tool["type"], "function");
         assert_eq!(tool["function"]["name"], "bash");
         assert_eq!(tool["function"]["parameters"]["type"], "object");
+    }
+
+    #[test]
+    fn user_images_serialize_as_content_parts_with_data_urls() {
+        let mut request = request();
+        request.messages = vec![ChatMessage::user_with_images(
+            "what is this?",
+            vec![crate::provider::ImagePart {
+                mime: "image/png".to_string(),
+                data_base64: "aGVsbG8=".to_string(),
+            }],
+        )];
+
+        let body = build_request_body("gpt-test", &request);
+        let message = &body["messages"][1];
+
+        assert_eq!(message["role"], "user");
+        assert_eq!(message["content"][0]["type"], "text");
+        assert_eq!(message["content"][0]["text"], "what is this?");
+        assert_eq!(message["content"][1]["type"], "image_url");
+        assert_eq!(
+            message["content"][1]["image_url"]["url"],
+            "data:image/png;base64,aGVsbG8="
+        );
+        assert!(message["content"].is_array());
+    }
+
+    #[test]
+    fn text_only_messages_keep_string_content() {
+        let body = build_request_body("gpt-test", &request());
+        assert_eq!(body["messages"][1]["content"], "hello");
+        assert!(body["messages"][1]["content"].is_string());
     }
 
     #[test]

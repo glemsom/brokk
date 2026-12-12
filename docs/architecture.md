@@ -46,6 +46,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/assets.rs` | embedded `assets/face.png` |
+| `src/attachment.rs` | image attachment validation/normalization/storage and Kitty clipboard packets |
 | `src/logging.rs` | non-ANSI file logging |
 | `src/error.rs` | shared error type |
 | `tests/` | binary-level CLI and devbox integration tests |
@@ -74,6 +75,7 @@ pub struct ProviderConfig {
     pub wire_format: WireFormat,        // Chat | Responses
     pub context_window: usize,          // tokens, e.g. 200_000
     pub api_key_env: String,
+    pub vision: bool,                   // default true; image attachments allowed
 }
 
 pub struct SandboxConfig {
@@ -128,10 +130,41 @@ pub enum TranscriptEvent {
     ToolResult { ts: String, call_id: String, exit_code: Option<i32>, output: String,
                  inline: bool, path: Option<String>, bytes: u64, lines: u64, truncated: bool },
     SkillInvoked { ts: String, name: String, path: String, source: String, bytes: u64 },
+    Attachment { ts: String, id: String, mime: String, bytes: u64, width: u32,
+                 height: u32, path: String, origin: String },
     Error { ts: String, message: String },
     Notice { ts: String, message: String },
 }
 ```
+
+`Attachment` records metadata and the stored path only; image bytes are never
+embedded in the transcript.
+
+### attachment.rs
+
+```rust
+pub enum AttachmentOrigin { Paste, DragDrop, Markdown, Path }
+pub struct Attachment {
+    pub id: String, pub mime: String, pub bytes: usize,
+    pub width: u32, pub height: u32, pub path: PathBuf,
+    pub origin: AttachmentOrigin, pub animated: bool, pub note: Option<String>,
+}
+pub const MAX_ATTACHMENTS: usize = 4;
+pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_DIMENSION: u32 = 2048;
+
+pub fn store(session: &Session, data: &[u8], mime_hint: Option<&str>,
+             origin: AttachmentOrigin) -> Result<Attachment, String>;
+pub struct KittyClipboard { pub mime: Option<String>, pub data: Vec<u8> }
+pub fn parse_kitty_clipboard_packet(packet: &str) -> Option<KittyClipboard>;
+pub struct KittyClipboardAssembler; // concatenates 4096-byte Kitty chunks until DONE
+```
+
+`store` accepts PNG/JPEG/GIF/WebP, rejects unsupported MIME hints, empty data,
+and input over 10 MiB with a clear message. Images with an edge over 2048 px are
+downscaled; animated GIFs are flattened to their first frame and re-encoded as
+PNG. Only the normalized bytes are written, under
+`<session>/attachments/<uuid>.<ext>`.
 
 ### sandbox.rs
 
@@ -232,7 +265,14 @@ pub struct ChatMessage {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,       // assistant messages
     pub tool_call_id: Option<String>,    // tool messages
+    pub attachments: Vec<ImagePart>,     // user messages
 }
+
+pub struct ImagePart { pub mime: String, pub data_base64: String }
+// ChatMessage::user_with_images(text, parts) builds a multimodal user message.
+// The chat adapter emits content parts (`text` + `image_url` data URL); the
+// Responses adapter emits `input_text` + `input_image`. Text-only payloads keep
+// their existing string/`input_text` shape byte-for-byte.
 
 pub struct ToolDefinition { pub name: String, pub description: String,
                             pub parameters: serde_json::Value }
@@ -319,6 +359,8 @@ pub struct AgentRuntime { /* Arc<Mutex<state>>, params */ }
 impl AgentRuntime {
     pub fn new(params: AgentParams) -> Self;
     pub fn spawn_turn(&self, prompt: String) -> anyhow::Result<AgentHandle>; // Err if busy
+    pub fn spawn_turn_with_attachments(&self, prompt: String,
+        attachments: Vec<ImagePart>) -> anyhow::Result<AgentHandle>;
     pub fn update_session(&mut self, sandbox: Arc<Sandbox>, system_prompt: String);
     pub fn set_system_prompt(&self, prompt: impl Into<String>);
     pub fn system_prompt(&self) -> String;
@@ -378,10 +420,12 @@ source) so the trust panel can show model-initiated use; subagent handlers do
 not report there.
 
 The settings pane edits provider name, base URL, model, wire format, context
-window, session turn cap, extra writable paths, the skills toggle, terminal
-color takeover, graphics (`auto`/`off`), motion (`full`/`reduced`), and
-notifications. `api_key_env` is shown read-only because it is the *name* of a
-secret variable, never the secret itself.
+window, session turn cap, the vision toggle, extra writable paths, the skills
+toggle, terminal color takeover, graphics (`auto`/`off`), motion
+(`full`/`reduced`), and notifications. `api_key_env` is shown read-only because
+it is the *name* of a secret variable, never the secret itself. Disabling vision
+rejects an attachment-bearing turn before it starts, with a composer/status
+message; it never silently drops images.
 
 The TUI owns:
 
@@ -393,7 +437,12 @@ The TUI owns:
   context bar, turns/cap, tok/s and cost when available, workspace name + session
   GUID/temp with copy affordances, git branch, and skills invoked with U/W.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
-  busy queue chip; Enter sends.
+  busy queue chip; Enter sends. A row of image chips (type, size, remove with
+  Ctrl+X) appears above the composer while attachments are pending; the busy
+  queue preserves both text and attachments.
+- clipboard input: a Kitty `OSC 5522` image reply is parsed/reassembled and
+  attached; ordinary bracketed text paste still inserts text. Terminals without
+  clipboard-paste events fall back to the text path.
 - settings overlay (`Ctrl+S` or `F2`), Esc interrupt, Ctrl+C quit, F6/Ctrl+Y
   copy focus, drag-select copy via OSC 52.
 - `Ctrl+K` command palette (`tui/palette.rs`): fuzzy grouped actions for tab
