@@ -26,7 +26,7 @@ use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::style::Color;
 
-use super::effects::{self, Capabilities, Effect, Effects, TerminalSink};
+use super::effects::{self, Capabilities, Effect, Effects, ProgressState, TerminalSink};
 use super::theme;
 
 /// Which of the terminal's default colors a sequence refers to.
@@ -408,6 +408,16 @@ fn panic_teardown_sequences(state: Option<PanicState>) -> String {
     let mut out = structural_teardown_sequences();
     if state.manage_colors {
         out.push_str(&color_restore_sequences(state.colors, &state.caps));
+    }
+    // Chrome never outlives the process: clear progress and switch focus
+    // reporting back off before graphics cleanup.
+    if let Some(sequence) =
+        effects::sequence_for(&Effect::SetProgress(ProgressState::Clear), &state.caps)
+    {
+        out.push_str(&sequence);
+    }
+    if let Some(sequence) = effects::sequence_for(&Effect::SetFocusReporting(false), &state.caps) {
+        out.push_str(&sequence);
     }
     if let Some(sequence) = effects::sequence_for(&Effect::CleanupGraphics, &state.caps) {
         out.push_str(&sequence);
@@ -842,6 +852,35 @@ mod tests {
         assert!(seq.contains("\x1b[?1049l"));
         assert!(seq.contains("\x1b]4;2;rgb:aaaa/bbbb/cccc"));
         assert!(seq.contains("\x1b]12;rgb:1111/2222/3333"));
+    }
+
+    #[test]
+    fn panic_teardown_clears_progress_and_focus_reporting() {
+        let state = PanicState {
+            colors: SavedColors::default(),
+            caps: Capabilities {
+                progress_osc: true,
+                focus_reporting: true,
+                ..Capabilities::default()
+            },
+            manage_colors: false,
+        };
+        let seq = panic_teardown_sequences(Some(state));
+        assert!(seq.contains("\x1b]9;4;0\x07"));
+        assert!(seq.contains("\x1b[?1004l"));
+    }
+
+    #[test]
+    fn teardown_ctrl_and_quit_do_not_touch_chrome_on_text_only() {
+        // Text-only terminals simply get no chrome sequences.
+        let state = PanicState {
+            colors: SavedColors::default(),
+            caps: Capabilities::text_only(),
+            manage_colors: false,
+        };
+        let seq = panic_teardown_sequences(Some(state));
+        assert!(!seq.contains("\x1b]9;4;"));
+        assert!(!seq.contains("\x1b[?1004l"));
     }
 
     #[test]

@@ -43,6 +43,7 @@ architecture as implemented; product behavior lives in
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
+| `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/tui/markdown.rs` | brand markdown styling, code/diff cards, and width-aware tables |
@@ -464,6 +465,31 @@ palette / cursor / selection restore to the exact captured originals (or a
 terminal reset sequence when the query did not answer), and `CleanupGraphics`
 (a no-op until graphics placements exist). Running cleanup twice is safe.
 
+Terminal chrome is a small state machine in `tui/effects.rs` rather than render
+code. `App::chrome_state()` derives one of `Idle`, `Thinking`, `BashRunning`,
+`Interrupted`, `Error`, or `Done` from the active tab (busy + running tool calls,
+the sticky failed/done marker, and an interrupt flag set by Esc), and
+`TerminalChrome::apply` turns that snapshot into effects:
+
+- title: `brokk · <tab>` when idle, `brokk · <tab> · thinking|running|done|error|
+  interrupted` otherwise, emitted only when the state or active tab changes, so
+  streamed tokens never flicker the title;
+- progress (`OSC 9;4`): indeterminate while thinking or a bash call runs, error
+  on failure, cleared on completion, interruption, error dismissal, and quit;
+  updates are de-duplicated and rate-limited (`CHROME_PROGRESS_INTERVAL`);
+- notifications: only for completion/failure, only when focus reporting has
+  explicitly reported the terminal unfocused, only when
+  `terminal.notifications` is enabled, and no more than once per
+  `CHROME_NOTIFICATION_INTERVAL`, so duplicates from a failed turn's trailing
+  `Done` event are suppressed;
+- focus reporting: enabled after the probe when the profile supports it,
+  `FocusGained`/`FocusLost` update the state, and both clean exit and the panic
+  hook switch it back off (along with clearing any active progress).
+
+Unsupported terminals degrade silently: `Effects` gates progress and focus
+effects on `Capabilities`, while title/notification sequences are best-effort
+informational escapes that text-only terminals ignore.
+
 Brand ownership covers more than the default fg/bg. `src/tui/theme.rs` defines
 `ANSI_PALETTE` (16 fixed RGB entries: near-black, red, green, amber, blue,
 violet, cyan, text, then brighter variants), `CURSOR` (= accent), and
@@ -473,6 +499,71 @@ originals with a short-timeout query and applies these values through
 0–15 are terminal-owned, child-process output and syntax highlighting read as
 part of the same interface. `manage_colors = false` suppresses the query and
 all of these sequences.
+
+### Graphics layer and chrome spike
+
+`tui/graphics.rs` owns pixel identities, placements, z-order, and the bounded
+PNG cache. It never renders text: all text, selection, and copy behavior stays
+in ordinary ratatui cells. The ticket-32 spike composites one rounded, softly
+shadowed card behind the trust rail; the data model is a list of surfaces so
+the broader chrome work can add more.
+
+```rust
+pub struct ImageId(pub u32);
+pub struct GraphicKey(pub String);
+pub struct Placement {
+    pub key: GraphicKey,
+    pub id: ImageId,
+    pub z: i32,                 // negative draws behind text
+    pub mode: PlacementMode,    // Absolute { x,y,w,h } | Placeholder { x,y }
+    pub bytes_hash: u64,
+}
+pub struct GraphicsLayer { /* next_id, placements, bounded cache, commands */ }
+impl GraphicsLayer {
+    pub fn place(&mut self, key, z, mode, bytes: &[u8]) -> &Placement;
+    pub fn remove(&mut self, key: &GraphicKey);
+    pub fn clear(&mut self);
+    pub fn retain_visible(&mut self, rows: std::ops::Range<usize>);
+    pub fn retain_keys(&mut self, keys: &BTreeSet<GraphicKey>);
+    pub fn placements(&self) -> impl Iterator<Item = &Placement>;
+    pub fn take_effects(&mut self) -> Vec<Effect>;
+}
+pub struct ChromeSurface { /* key, rect, z, radius, inset, fill, border, shadow */ }
+pub struct ChromeSpec { pub surfaces: Vec<ChromeSurface> }
+pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette, focus: Focus) -> ChromeSpec;
+pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8>;
+```
+
+Identifier and cache rules:
+
+- `place` reuses the existing `ImageId` when the content hash is unchanged, so
+  an idle frame emits no transmission and no new placement. Changed bytes
+  allocate a new id: the old image is deleted, the new PNG is retransmitted, and
+  a fresh placement is emitted.
+- Transmissions are `a=t,f=100` PNG chunks of at most 4096 base64 characters,
+  each with `q=2` so the terminal never sends replies. Re-placement uses
+  `a=p,i=<id>,p=1,z=<z>,q=2,C=1` after saving/moving/restoring the cursor, so
+  the frame's own cursor state is untouched. Deletes use `a=d` and are quiet.
+- The cache is bounded (`DEFAULT_BUDGET_BYTES`, 8 MiB) and evicts the
+  least-recently-used asset. Culling an off-screen placement deletes only the
+  placement (`d=p`) so the image data stays cached for scrollback.
+- `ChromeController` debounces regeneration: a changed layout/theme immediately
+  removes the old card (never stretched or stale), then regenerates after
+  `DEBOUNCE_FRAMES` stable frames. Cell-size changes invalidate the cache.
+
+Integration rules:
+
+- `App` holds the controller plus the probed `Capabilities`. `render` re-plans
+  chrome after layout; the event loop drains `take_effects()` and emits each as
+  `Effect::Graphics` *after* `terminal.draw` and before ending synchronized
+  output. Render code never writes escapes.
+- With graphics off, unusable, or inside a multiplexer (`is_graphics_usable()`
+  false) the controller holds no placements and emits nothing; the trust rail
+  renders exactly as before.
+- The card is main-tab only and hidden while settings, the palette, or the skill
+  picker is open. Hiding removes placements immediately. Clean exit and panic
+  are covered by the existing effects `CleanupGraphics` path, so no stale
+  placements survive.
 
 ### Transcript artifact and interaction registry
 
