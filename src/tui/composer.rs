@@ -3,7 +3,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::Style;
-use tui_textarea::{Input, TextArea};
+use tui_textarea::{CursorMove, Input, TextArea};
 
 use super::theme;
 
@@ -63,6 +63,40 @@ impl Composer {
 
     /// Inserts pasted text (bracketed paste).
     pub fn insert_text(&mut self, text: &str) {
+        self.textarea.insert_str(text);
+    }
+
+    /// The cursor as `(row, column)`, both zero-based and character-wise.
+    pub fn cursor(&self) -> (usize, usize) {
+        self.textarea.cursor()
+    }
+
+    /// The current line's text from its start up to the cursor.
+    ///
+    /// This is what `@` autocomplete inspects: only the current line can open a
+    /// query, and only text before the cursor is considered.
+    pub fn line_before_cursor(&self) -> String {
+        let (row, column) = self.textarea.cursor();
+        let line = self
+            .textarea
+            .lines()
+            .get(row)
+            .map(String::as_str)
+            .unwrap_or_default();
+        line.chars().take(column).collect()
+    }
+
+    /// Replaces the `chars` characters before the cursor with `text`.
+    ///
+    /// Used when accepting an autocomplete entry: `@query` is replaced with
+    /// `@path ` while the cursor stays at the end of the inserted text.
+    pub fn replace_before_cursor(&mut self, chars: usize, text: &str) {
+        for _ in 0..chars {
+            self.textarea.move_cursor(CursorMove::Back);
+        }
+        if chars > 0 {
+            self.textarea.delete_str(chars);
+        }
         self.textarea.insert_str(text);
     }
 
@@ -170,5 +204,23 @@ mod tests {
         let mut composer = Composer::new();
         composer.insert_text("multi\nline");
         assert_eq!(composer.text(), "multi\nline");
+    }
+
+    #[test]
+    fn line_before_cursor_only_includes_the_current_line() {
+        let mut composer = Composer::with_text("first\nsecond");
+        assert_eq!(composer.line_before_cursor(), "second");
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        composer.handle_key(key(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(composer.line_before_cursor(), "first");
+    }
+
+    #[test]
+    fn replace_before_cursor_swaps_the_query_for_a_path() {
+        let mut composer = Composer::with_text("see @src/ma");
+        composer.replace_before_cursor("@src/ma".chars().count(), "@src/main.rs ");
+        assert_eq!(composer.text(), "see @src/main.rs ");
+        assert_eq!(composer.line_before_cursor(), "see @src/main.rs ");
     }
 }
