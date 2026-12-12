@@ -31,4 +31,4 @@ expression: text
 │ Ask Brokk anything…                                                                              │
 │                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter send   Shift+Enter newline   @ files   / skills                      Esc · ^C · Ctrl+S · F6
+ Enter send   Shift+Enter newline   @ files   / skills        Esc · ^C · ^K commands · Ctrl+S · F6

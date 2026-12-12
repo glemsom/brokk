@@ -25,4 +25,4 @@ expression: text
 │ Ask Brokk anything…                                                          │
 │                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────╯
- Enter send  ⇧Enter newline  @ files                                  Esc · ^C
+ Enter send  ⇧Enter newline  @ files                             Esc · ^C · ^K

@@ -20,6 +20,7 @@ pub mod autocomplete;
 pub mod composer;
 pub mod controller;
 pub mod markdown;
+pub mod palette;
 pub mod selection;
 pub mod settings;
 pub mod skill_picker;
@@ -55,6 +56,7 @@ use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::{Composer, ComposerAction};
+use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
@@ -375,6 +377,8 @@ pub struct App {
     pub composer: Composer,
     /// `/` skill picker.
     pub picker: SkillPicker,
+    /// `Ctrl+K` command palette.
+    pub palette: CommandPalette,
     /// `@` file/folder picker anchored above the composer.
     pub autocomplete: Autocomplete,
     /// Queued messages that became due when their tab's turn ended; the event
@@ -477,6 +481,7 @@ impl App {
             active_tab: 0,
             composer: Composer::new(),
             picker: SkillPicker::new(),
+            palette: CommandPalette::new(),
             autocomplete,
             pending_dispatches: Vec::new(),
             trust,
@@ -561,6 +566,89 @@ impl App {
         self.settings = Some(SettingsPane::new(&config));
     }
 
+    /// Runs a palette action exactly as its direct shortcut would.
+    ///
+    /// Navigation and scroll entries mutate app state directly; copy and quit
+    /// entries return the same [`AppAction`] variants their shortcuts use so
+    /// the event loop performs the side effect.
+    fn dispatch_palette(&mut self, action: PaletteAction) -> AppAction {
+        match action {
+            PaletteAction::NextTab => {
+                let next = (self.active_tab + 1) % self.tabs.len();
+                self.activate_tab(next);
+                AppAction::None
+            }
+            PaletteAction::PreviousTab => {
+                let previous = if self.active_tab == 0 {
+                    self.tabs.len() - 1
+                } else {
+                    self.active_tab - 1
+                };
+                self.activate_tab(previous);
+                AppAction::None
+            }
+            PaletteAction::MainTab => {
+                self.activate_tab(0);
+                AppAction::None
+            }
+            PaletteAction::CopyTranscript => {
+                let text = self.rendered_rows.join("\n");
+                if text.is_empty() {
+                    self.set_status("nothing to copy yet", Duration::from_secs(2));
+                    AppAction::None
+                } else {
+                    let rows = self.rendered_rows.len();
+                    self.set_status(
+                        format!("✔ copied {rows} transcript rows"),
+                        Duration::from_millis(1500),
+                    );
+                    AppAction::Copy(text)
+                }
+            }
+            PaletteAction::CopySessionId => {
+                use trust_panel::CopyField;
+                self.trust_copy_focus = Some(CopyField::SessionGuid);
+                let value = self.trust.copy_value(CopyField::SessionGuid);
+                self.set_status("✔ copied session GUID", Duration::from_millis(1500));
+                AppAction::Copy(value)
+            }
+            PaletteAction::CopySessionTemp => {
+                use trust_panel::CopyField;
+                self.trust_copy_focus = Some(CopyField::SessionTemp);
+                let value = self.trust.copy_value(CopyField::SessionTemp);
+                self.set_status("✔ copied session temp path", Duration::from_millis(1500));
+                AppAction::Copy(value)
+            }
+            PaletteAction::ScrollTop => {
+                self.scroll = 0;
+                self.follow_tail = false;
+                AppAction::None
+            }
+            PaletteAction::ScrollBottom => {
+                self.scroll_to_end();
+                AppAction::None
+            }
+            PaletteAction::PageUp => {
+                let step = self.layout.main_inner.height.max(1) as isize;
+                self.scroll_by(-step);
+                AppAction::None
+            }
+            PaletteAction::PageDown => {
+                let step = self.layout.main_inner.height.max(1) as isize;
+                self.scroll_by(step);
+                AppAction::None
+            }
+            PaletteAction::Settings => {
+                self.open_settings();
+                AppAction::None
+            }
+            PaletteAction::Quit => {
+                self.quit = true;
+                AppAction::Quit
+            }
+        }
+    }
+
     /// Switches to a tab by index.
     pub fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
@@ -639,6 +727,30 @@ impl App {
                     AppAction::None
                 }
             };
+        }
+
+        // The command palette owns every key while it is open so filter text
+        // never reaches the composer, picker, or transcript.
+        if self.palette.open {
+            return match self.palette.handle_key(key) {
+                PaletteOutcome::None => AppAction::None,
+                PaletteOutcome::Close => {
+                    self.palette.close();
+                    AppAction::None
+                }
+                PaletteOutcome::Run(action) => {
+                    self.palette.close();
+                    self.dispatch_palette(action)
+                }
+            };
+        }
+
+        // Ctrl+K opens from any non-modal state; settings and the `/` picker
+        // already returned above, so they keep input ownership.
+        if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.autocomplete.close();
+            self.palette.open();
+            return AppAction::None;
         }
 
         // The `@` popup owns navigation/acceptance keys while it is open.
@@ -963,6 +1075,10 @@ impl App {
 
     /// Handles a bracketed paste.
     pub fn handle_paste(&mut self, text: &str) {
+        // The palette is modal: pasted text must not land in the composer.
+        if self.palette.open {
+            return;
+        }
         self.composer.insert_text(text);
         self.sync_autocomplete();
     }
@@ -975,6 +1091,11 @@ impl App {
     /// press, never on hover, and a drag always copies instead of activating a
     /// transcript hitbox under the pointer.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> AppAction {
+        // The palette is modal for the keyboard; ignore pointer input so a
+        // click never starts a transcript selection behind it.
+        if self.palette.open {
+            return AppAction::None;
+        }
         if self.settings.is_some() {
             let action = self.settings.as_mut().map(|pane| pane.handle_mouse(mouse));
             return self.apply_settings_action(action);
@@ -1630,6 +1751,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         1,
     );
     app.autocomplete.render(frame, autocomplete_anchor);
+    let overlay_area = frame.area();
+    palette::render(frame, overlay_area, &app.palette);
     if app.settings.is_some() {
         let area = frame.area();
         if let Some(settings) = app.settings.as_mut() {
@@ -1884,11 +2007,11 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     };
 
     let right = if footer.width >= 140 {
-        "Esc interrupt · Ctrl+C quit · Ctrl+S settings · F6 copy "
+        "Esc interrupt · Ctrl+C quit · Ctrl+K commands · Ctrl+S settings · F6 copy "
     } else if footer.width >= 90 {
-        "Esc · ^C · Ctrl+S · F6 "
+        "Esc · ^C · ^K commands · Ctrl+S · F6 "
     } else {
-        "Esc · ^C "
+        "Esc · ^C · ^K "
     };
     let right_width = right.width() as u16;
     if footer.width > right_width + 8 {
@@ -2567,6 +2690,181 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert_eq!(action, AppAction::Quit);
         assert!(app.quit);
+    }
+
+    #[test]
+    fn ctrl_k_opens_the_palette_and_esc_dismisses_it() {
+        let mut app = sample_app();
+
+        let action = app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(action, AppAction::None);
+        assert!(app.palette.open);
+        assert_eq!(app.palette.matches.len(), 12);
+        assert!(app.composer.is_empty());
+
+        let action = app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(action, AppAction::None);
+        assert!(!app.palette.open);
+    }
+
+    #[test]
+    fn palette_keeps_every_key_away_from_the_composer_and_pickers() {
+        let mut app = sample_app();
+        app.composer.insert_text("draft stays put");
+
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut app, "/next tab settings zzz");
+        app.handle_paste("pasted text");
+        assert_eq!(app.composer.text(), "draft stays put");
+        assert!(!app.picker.open, "the `/` picker must not open");
+        assert!(!app.autocomplete.is_open());
+        assert!(app.palette.open);
+
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.composer.text(), "draft stays put");
+    }
+
+    #[test]
+    fn ctrl_k_does_not_open_over_settings_or_the_skill_picker() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(app.settings.is_some());
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(!app.palette.open, "settings keeps input ownership");
+        assert!(app.settings.is_some());
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        let mut app = app_with_fixture_skill();
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.picker.open);
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(!app.palette.open, "the picker keeps input ownership");
+        assert!(app.picker.open);
+    }
+
+    #[test]
+    fn palette_enter_switches_tabs_like_the_shortcut() {
+        let mut app = sample_app();
+        app.tabs.push(AgentTab::new("researcher", "subagent"));
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut app, "next tab");
+
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::None);
+        assert!(!app.palette.open);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active().name, "researcher");
+    }
+
+    #[test]
+    fn palette_copy_session_id_runs_the_same_copy_as_the_shortcut() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut app, "copy session id");
+
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::Copy(app.trust.session_id.clone()));
+        assert_eq!(
+            app.trust_copy_focus,
+            Some(crate::tui::trust_panel::CopyField::SessionGuid)
+        );
+    }
+
+    #[test]
+    fn palette_copy_transcript_returns_the_visible_plain_rows() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 120, 40);
+        let expected = app.rendered_rows.join("\n");
+        assert!(!expected.is_empty());
+
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut app, "copy transcript");
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::Copy(expected));
+        assert!(!app.palette.open);
+    }
+
+    #[test]
+    fn palette_quit_and_settings_dispatch() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut app, "quit");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            AppAction::Quit
+        );
+        assert!(app.quit);
+
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut app, "settings");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert!(app.settings.is_some());
+        assert!(!app.palette.open);
+    }
+
+    #[test]
+    fn palette_scroll_actions_match_the_page_keys() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 100, 24);
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Tool,
+            body: (0..60)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+        let _ = draw(&mut app, 100, 24);
+
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut app, "scroll to top");
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.scroll, 0);
+        assert!(!app.is_following_tail());
+
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut app, "scroll to bottom");
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.is_following_tail());
+    }
+
+    #[test]
+    fn footer_advertises_the_command_palette_at_every_width_band() {
+        for (width, height, hint) in [
+            (180, 50, "Ctrl+K commands"),
+            (120, 40, "^K commands"),
+            (80, 24, "^K"),
+            (60, 20, "^K"),
+        ] {
+            let mut app = sample_app();
+            let text = draw(&mut app, width, height);
+            let footer = app.layout.footer;
+            let row = text
+                .lines()
+                .nth(footer.y as usize)
+                .unwrap_or_else(|| panic!("footer row at {width}x{height}"));
+            assert!(row.contains(hint), "{width}x{height}: {row}");
+        }
+    }
+
+    #[test]
+    fn palette_overlay_renders_with_chrome_disabled() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut app, "copy");
+
+        let text = draw(&mut app, 80, 24);
+
+        assert!(text.contains("commands"), "{text}");
+        assert!(text.contains("Copy transcript"), "{text}");
+        assert!(text.contains("Session"), "{text}");
+        assert!(!text.contains("Next tab"), "filtered: {text}");
     }
 
     #[test]
