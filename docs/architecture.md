@@ -517,6 +517,33 @@ as a card while the surrounding text keeps the normal `tui-markdown` pipeline.
   existing transcript cache and `REPARSE_INTERVAL` throttle still bound how
   often the whole transcript is re-parsed during deltas.
 
+### Tool-call cards and collapsible output
+
+`bash` calls are first-class status cards in `tui/transcript.rs`. Each card
+keeps a `ToolCard` (stable call id, exact command, timeout, start `Instant`, and
+optional completion outcome) in its own tab, so a `ToolCallFinished` event updates
+the same block without losing the running timer. The card renders:
+
+- a `⌘ bash` header and the exact command with a `$ ` prompt;
+- a running line with a live elapsed timer and timeout, or a success/failure
+  badge with exit code (interrupted/timed-out/signal states included). Success
+  uses the healthy palette, failures the error palette;
+- the captured output as ordinary selectable rows.
+
+Output longer than `COLLAPSE_THRESHOLD_ROWS` (12 logical lines) collapses by
+default to a head/tail preview plus an exact `N lines hidden · expand` control.
+Expanding shows the full output and a `N lines · collapse` control. The hidden
+count is the number of logical output lines not in the preview. Both controls
+are `HitboxAction::Expand`/`Collapse` with the call id as key, so activation
+flows through the existing interaction registry. Expansion state lives in the
+tab's `expanded_calls` set, keyed by call id rather than row position, so
+scrolling, streaming deltas, tab switches, and resizes preserve it. The command
+row registers a `HitboxAction::Copy(exact command)`; copied text never includes
+the prompt, gutters, or escapes. Running timers are derived from `Instant` on
+render and the transcript cache keys on whole elapsed seconds, so they update in
+place without reparsing on every frame. Tests can pin `ToolCard::fixed_elapsed`
+for deterministic snapshots.
+
 ### ctl and subagents
 
 - Socket `$SESSION_TMP/brokk.sock`, 0600, newline-delimited JSON, envelope

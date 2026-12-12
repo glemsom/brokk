@@ -14,6 +14,7 @@
 //! clicking whatever lives under the pointer.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -24,6 +25,103 @@ use super::markdown;
 use super::selection::Selection;
 use super::theme;
 use super::{AgentTab, BlockKind};
+use crate::bash::BashOutcome;
+
+/// Output longer than this many logical lines collapses by default.
+pub const COLLAPSE_THRESHOLD_ROWS: usize = 12;
+/// Number of leading output lines shown in a collapsed card.
+pub const PREVIEW_HEAD_ROWS: usize = 6;
+/// Number of trailing output lines shown in a collapsed card.
+pub const PREVIEW_TAIL_ROWS: usize = 3;
+
+/// Structured state for one `bash` tool call rendered as a status card.
+///
+/// The card keeps its own start instant so a finish event can update the same
+/// block without losing the running timer. `fixed_elapsed` lets snapshots and
+/// deterministic tests pin the elapsed text instead of reading the wall clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCard {
+    /// Stable provider call id; also the expansion key.
+    pub call_id: String,
+    /// The exact command, copied without the `$ ` prompt or card chrome.
+    pub command: String,
+    /// Effective timeout advertised when the call started.
+    pub timeout_secs: u64,
+    /// When the call started, recorded from [`ToolCallStarted`].
+    ///
+    /// [`ToolCallStarted`]: crate::agent::AgentEvent::ToolCallStarted
+    pub started: Instant,
+    /// Optional fixed elapsed time for deterministic rendering.
+    pub fixed_elapsed: Option<Duration>,
+    /// Completion outcome, or `None` while running.
+    pub outcome: Option<BashOutcome>,
+}
+
+impl ToolCard {
+    /// Creates a running card, capturing the current instant.
+    pub fn new(call_id: impl Into<String>, command: impl Into<String>, timeout_secs: u64) -> Self {
+        Self {
+            call_id: call_id.into(),
+            command: command.into(),
+            timeout_secs,
+            started: Instant::now(),
+            fixed_elapsed: None,
+            outcome: None,
+        }
+    }
+
+    /// Pins the elapsed time for deterministic rendering/snapshots.
+    pub fn with_fixed_elapsed(mut self, elapsed: Duration) -> Self {
+        self.fixed_elapsed = Some(elapsed);
+        self
+    }
+
+    /// Marks the call complete.
+    pub fn finish(&mut self, outcome: BashOutcome) {
+        self.outcome = Some(outcome);
+    }
+
+    /// The elapsed time shown on the card.
+    pub fn elapsed(&self, now: Instant) -> Duration {
+        self.fixed_elapsed
+            .unwrap_or_else(|| now.saturating_duration_since(self.started))
+    }
+
+    /// Whether the call is still running.
+    pub fn is_running(&self) -> bool {
+        self.outcome.is_none()
+    }
+
+    /// The stable expansion key for this call.
+    pub fn key(&self) -> &str {
+        &self.call_id
+    }
+}
+
+/// Formats an elapsed duration as a compact card timer.
+pub fn format_elapsed(elapsed: Duration) -> String {
+    format!("{:.1}s", elapsed.as_secs_f64())
+}
+
+/// Extracts the plain output lines a completed card should show.
+pub fn tool_output_lines(outcome: &BashOutcome) -> Vec<String> {
+    if !outcome.inline {
+        return outcome
+            .path
+            .as_ref()
+            .map(|path| vec![format!("→ {}", path.display())])
+            .unwrap_or_default();
+    }
+    let content = outcome
+        .output
+        .split_once("\n\n")
+        .map(|(_, content)| content)
+        .unwrap_or(outcome.output.as_str());
+    content
+        .lines()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+}
 
 /// Priority of a transcript hitbox (links, expand controls, code copy).
 pub const PRIORITY_TRANSCRIPT: u8 = 1;
@@ -505,11 +603,183 @@ fn append_block_rows(artifact: &mut TranscriptArtifact, kind: BlockKind, body: &
     artifact.rows.push(blank_row());
 }
 
+fn push_wrapped_output(
+    artifact: &mut TranscriptArtifact,
+    line: &str,
+    width: usize,
+    style: Style,
+    gutter_style: Style,
+) {
+    for wrapped in wrap_text(line, width.saturating_sub(2)) {
+        artifact.rows.push(spans_row(vec![
+            Span::styled("│ ", gutter_style),
+            Span::styled(wrapped, style),
+        ]));
+    }
+}
+
+fn push_control_row(
+    artifact: &mut TranscriptArtifact,
+    text: String,
+    action: HitboxAction,
+    width: usize,
+) {
+    let row_index = artifact.rows.len();
+    let style = theme::accent_dim();
+    let row = plain_row(text, style);
+    let rect_width = row.text.width().min(width).min(u16::MAX as usize) as u16;
+    artifact.hitboxes.push(Hitbox {
+        rect: Rect::new(0, row_index.min(u16::MAX as usize) as u16, rect_width, 1),
+        action,
+        priority: PRIORITY_TRANSCRIPT,
+        z: 1,
+    });
+    artifact.rows.push(row);
+}
+
+fn append_tool_card_rows(
+    artifact: &mut TranscriptArtifact,
+    card: &ToolCard,
+    expanded: bool,
+    width: usize,
+    now: Instant,
+) {
+    // Header: the card identity. The status line below carries the live state.
+    artifact
+        .rows
+        .push(plain_row("⌘ bash", theme::accent_bold()));
+
+    // Command: exact copy text via a hitbox on the command rows. The `$ ` is
+    // only chrome; copy returns the raw command byte-for-byte.
+    let command_lines: Vec<&str> = if card.command.is_empty() {
+        vec![""]
+    } else {
+        card.command.lines().collect()
+    };
+    for (index, line) in command_lines.iter().enumerate() {
+        let row_index = artifact.rows.len();
+        let prefix = if index == 0 { "$ " } else { "  " };
+        let spans = vec![
+            Span::styled(prefix, theme::accent_dim()),
+            Span::styled((*line).to_string(), theme::text()),
+        ];
+        let row = spans_row(spans);
+        let rect_width = row.text.width().min(width).min(u16::MAX as usize) as u16;
+        if rect_width > 0 {
+            artifact.hitboxes.push(Hitbox {
+                rect: Rect::new(0, row_index.min(u16::MAX as usize) as u16, rect_width, 1),
+                action: HitboxAction::Copy(card.command.clone()),
+                priority: PRIORITY_TRANSCRIPT,
+                z: 1,
+            });
+        }
+        artifact.rows.push(row);
+    }
+
+    // Status: running timer or success/failure badge with exit code.
+    let elapsed = format_elapsed(card.elapsed(now));
+    let (status_text, status_style) = match &card.outcome {
+        None => (
+            format!("● running · {elapsed} · timeout {}s", card.timeout_secs),
+            theme::accent(),
+        ),
+        Some(outcome) if outcome.interrupted => (
+            format!("✖ interrupted · {elapsed}"),
+            theme::error().add_modifier(Modifier::BOLD),
+        ),
+        Some(outcome) if outcome.timed_out => (
+            format!("✖ timed out · exit 124 · {elapsed}"),
+            theme::error().add_modifier(Modifier::BOLD),
+        ),
+        Some(outcome) => match outcome.exit_code {
+            Some(0) => (
+                format!("✓ success · exit 0 · {elapsed}"),
+                theme::healthy().add_modifier(Modifier::BOLD),
+            ),
+            Some(code) => (
+                format!("✖ failed · exit {code} · {elapsed}"),
+                theme::error().add_modifier(Modifier::BOLD),
+            ),
+            None => match outcome.signal {
+                Some(signal) => (
+                    format!("✖ failed · signal {signal} · {elapsed}"),
+                    theme::error().add_modifier(Modifier::BOLD),
+                ),
+                None => (
+                    format!("✖ failed · {elapsed}"),
+                    theme::error().add_modifier(Modifier::BOLD),
+                ),
+            },
+        },
+    };
+    artifact
+        .rows
+        .push(plain_row(format!("  {status_text}"), status_style));
+
+    // Output: plain selectable rows in both collapsed and expanded states.
+    if let Some(outcome) = &card.outcome {
+        let lines = tool_output_lines(outcome);
+        let collapsible = lines.len() > COLLAPSE_THRESHOLD_ROWS;
+        if collapsible && !expanded {
+            let head = PREVIEW_HEAD_ROWS.min(lines.len());
+            let tail = PREVIEW_TAIL_ROWS.min(lines.len().saturating_sub(head));
+            for line in &lines[..head] {
+                push_wrapped_output(artifact, line, width, theme::faint(), theme::border());
+            }
+            let hidden = lines.len().saturating_sub(head + tail);
+            push_control_row(
+                artifact,
+                format!("  … {hidden} lines hidden · expand"),
+                HitboxAction::Expand {
+                    key: card.key().to_string(),
+                },
+                width,
+            );
+            for line in &lines[lines.len() - tail..] {
+                push_wrapped_output(artifact, line, width, theme::faint(), theme::border());
+            }
+        } else {
+            for line in &lines {
+                push_wrapped_output(artifact, line, width, theme::faint(), theme::border());
+            }
+            if collapsible {
+                push_control_row(
+                    artifact,
+                    format!("  … {} lines · collapse", lines.len()),
+                    HitboxAction::Collapse {
+                        key: card.key().to_string(),
+                    },
+                    width,
+                );
+            }
+        }
+    }
+
+    artifact.rows.push(blank_row());
+}
+
 /// Builds the structured artifact for one agent tab at `width` columns.
+///
+/// Uses the current instant for running tool timers; see
+/// [`build_transcript_rows_at`] for deterministic rendering.
 pub fn build_transcript_rows(tab: &AgentTab, width: usize) -> TranscriptArtifact {
+    build_transcript_rows_at(tab, width, Instant::now())
+}
+
+/// Builds the structured artifact using `now` for live tool-call timers.
+pub fn build_transcript_rows_at(tab: &AgentTab, width: usize, now: Instant) -> TranscriptArtifact {
     let mut artifact = TranscriptArtifact::default();
-    for block in &tab.blocks {
-        append_block_rows(&mut artifact, block.kind, &block.body, width);
+    for (index, block) in tab.blocks.iter().enumerate() {
+        match tab.tool_cards.get(&index) {
+            Some(card) => append_tool_card_rows(
+                &mut artifact,
+                card,
+                tab.expanded_calls.contains(card.key()),
+                width,
+                now,
+            ),
+            None => append_block_rows(&mut artifact, block.kind, &block.body, width),
+        }
     }
     if let Some(streaming) = &tab.streaming {
         append_block_rows(&mut artifact, BlockKind::Assistant, streaming, width);
@@ -884,5 +1154,134 @@ mod tests {
         assert_eq!(at_top[0].rect, Rect::new(13, 7, 4, 1));
 
         assert!(artifact.screen_hitboxes(area, 3).is_empty());
+    }
+
+    fn outcome_with_lines(lines: &[String], exit_code: i32) -> BashOutcome {
+        BashOutcome {
+            exit_code: Some(exit_code),
+            signal: None,
+            output: format!("exit code: {exit_code}\n\n{}\n", lines.join("\n")),
+            inline: true,
+            path: Some(PathBuf::from("/tmp/session/output/0.log")),
+            bytes: lines.join("\n").len() as u64,
+            lines: lines.len() as u64,
+            truncated: false,
+            timed_out: false,
+            interrupted: false,
+        }
+    }
+
+    fn tool_tab(card: ToolCard) -> AgentTab {
+        let mut tab = AgentTab::new("main", "main");
+        let index = tab.blocks.len();
+        tab.blocks.push(super::super::TranscriptBlock {
+            kind: BlockKind::Tool,
+            body: String::new(),
+        });
+        tab.tool_cards.insert(index, card);
+        tab
+    }
+
+    fn numbered_lines(count: usize) -> Vec<String> {
+        (0..count).map(|i| format!("line {i}")).collect()
+    }
+
+    #[test]
+    fn collapsed_tool_card_reports_exact_hidden_count_and_head_tail_preview() {
+        let lines = numbered_lines(30);
+        let card =
+            ToolCard::new("call-1", "seq 30", 120).with_fixed_elapsed(Duration::from_millis(1200));
+        let mut card = card;
+        card.finish(outcome_with_lines(&lines, 0));
+        let tab = tool_tab(card);
+
+        let artifact = build_transcript_rows(&tab, 80);
+        let visible = artifact.plain_rows().join("\n");
+        let hidden = 30 - PREVIEW_HEAD_ROWS - PREVIEW_TAIL_ROWS;
+
+        assert!(
+            visible.contains(&format!("{hidden} lines hidden · expand")),
+            "{visible}"
+        );
+        assert!(visible.contains("line 0"), "{visible}");
+        assert!(visible.contains("line 29"), "{visible}");
+        assert!(!visible.contains("line 15"), "{visible}");
+        assert!(artifact.hitboxes.iter().any(|hitbox| {
+            hitbox.action
+                == HitboxAction::Expand {
+                    key: "call-1".into(),
+                }
+        }));
+    }
+
+    #[test]
+    fn expanded_tool_card_shows_every_output_line_and_a_collapse_control() {
+        let lines = numbered_lines(30);
+        let mut card =
+            ToolCard::new("call-1", "seq 30", 120).with_fixed_elapsed(Duration::from_millis(1200));
+        card.finish(outcome_with_lines(&lines, 0));
+        let mut tab = tool_tab(card);
+        tab.expanded_calls.insert("call-1".to_string());
+
+        let artifact = build_transcript_rows(&tab, 80);
+        let visible = artifact.plain_rows().join("\n");
+
+        assert!(visible.contains("line 15"), "{visible}");
+        assert!(!visible.contains("lines hidden"), "{visible}");
+        assert!(visible.contains("30 lines · collapse"), "{visible}");
+        assert!(artifact.hitboxes.iter().any(|hitbox| {
+            hitbox.action
+                == HitboxAction::Collapse {
+                    key: "call-1".into(),
+                }
+        }));
+    }
+
+    #[test]
+    fn tool_card_copies_the_command_exactly_without_prompt_or_chrome() {
+        let command = "cargo test -- --nocapture";
+        let card =
+            ToolCard::new("call-9", command, 120).with_fixed_elapsed(Duration::from_millis(500));
+        let tab = tool_tab(card);
+
+        let artifact = build_transcript_rows(&tab, 80);
+        let copied = artifact
+            .hitboxes
+            .iter()
+            .find_map(|hitbox| match &hitbox.action {
+                HitboxAction::Copy(text) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("command copy hitbox");
+        assert_eq!(copied, command);
+        assert!(!copied.contains("$ "));
+        let visible = artifact.plain_rows().join("\n");
+        assert!(visible.contains("$ cargo test"), "{visible}");
+        assert!(!visible.contains('\u{1b}'), "escape sequence in rows");
+    }
+
+    #[test]
+    fn running_tool_card_shows_live_elapsed_indicator_and_timeout() {
+        let card =
+            ToolCard::new("call-2", "sleep 2", 30).with_fixed_elapsed(Duration::from_millis(1200));
+        let tab = tool_tab(card);
+
+        let visible = build_transcript_rows(&tab, 80).plain_rows().join("\n");
+        assert!(
+            visible.contains("● running · 1.2s · timeout 30s"),
+            "{visible}"
+        );
+    }
+
+    #[test]
+    fn failed_tool_card_uses_error_badge_and_exit_code() {
+        let mut card =
+            ToolCard::new("call-3", "false", 30).with_fixed_elapsed(Duration::from_millis(2500));
+        card.finish(outcome_with_lines(&["boom".to_string()], 101));
+        let tab = tool_tab(card);
+
+        let visible = build_transcript_rows(&tab, 80).plain_rows().join("\n");
+        assert!(visible.contains("✖ failed · exit 101 · 2.5s"), "{visible}");
+        assert!(visible.contains("boom"), "{visible}");
     }
 }

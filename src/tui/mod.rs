@@ -30,7 +30,7 @@ pub mod theme;
 pub mod transcript;
 pub mod trust_panel;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -63,8 +63,8 @@ use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
-    Hitbox, HitboxAction, InteractionRegistry, TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL,
-    PRIORITY_TRANSCRIPT,
+    build_transcript_rows_at, Hitbox, HitboxAction, InteractionRegistry, ToolCard,
+    TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL, PRIORITY_TRANSCRIPT,
 };
 use crate::tui::trust_panel::{Face, TrustInfo};
 
@@ -185,6 +185,10 @@ pub struct AgentTab {
     pub cancel: Option<CancellationToken>,
     /// Tool call id -> block index, so a finish can update its start block.
     pub tool_blocks: HashMap<String, usize>,
+    /// Tool block index -> structured status-card state (command, timer, outcome).
+    pub tool_cards: HashMap<usize, ToolCard>,
+    /// Tool-card expansion keys expanded in this tab, keyed by stable call id.
+    pub expanded_calls: HashSet<String>,
     /// Messages submitted while this tab's agent was busy, oldest first.
     ///
     /// Queues are per tab: switching tabs switches which chip is visible, and
@@ -220,6 +224,8 @@ impl AgentTab {
             runtime: None,
             cancel: None,
             tool_blocks: HashMap::new(),
+            tool_cards: HashMap::new(),
+            expanded_calls: HashSet::new(),
             queue: VecDeque::new(),
             revision: 0,
         }
@@ -268,6 +274,8 @@ struct TranscriptCacheKey {
     revision: u64,
     blocks: usize,
     streaming: usize,
+    /// Whole elapsed seconds for running tool cards, so timers update in place.
+    elapsed_secs: u64,
 }
 
 /// Cached rendered transcript artifact, invalidated by tab/width/revision and
@@ -1191,6 +1199,26 @@ impl App {
                 self.activate_tab(*index);
                 AppAction::None
             }
+            HitboxAction::Expand { key } => {
+                let tab = &mut self.tabs[self.active_tab];
+                if tab.expanded_calls.insert(key.clone()) {
+                    tab.revision = tab.revision.wrapping_add(1);
+                }
+                if self.follow_tail {
+                    self.scroll_to_end();
+                }
+                AppAction::None
+            }
+            HitboxAction::Collapse { key } => {
+                let tab = &mut self.tabs[self.active_tab];
+                if tab.expanded_calls.remove(key) {
+                    tab.revision = tab.revision.wrapping_add(1);
+                }
+                if self.follow_tail {
+                    self.scroll_to_end();
+                }
+                AppAction::None
+            }
             _ => AppAction::None,
         }
     }
@@ -1392,20 +1420,23 @@ impl App {
                     kind: BlockKind::Tool,
                     body: format!("$ {command}\n  running · timeout {timeout_secs}s"),
                 });
-                tab.tool_blocks.insert(call_id, block_index);
+                tab.tool_blocks.insert(call_id.clone(), block_index);
+                tab.tool_cards
+                    .insert(block_index, ToolCard::new(call_id, command, timeout_secs));
                 scroll = true;
             }
             AgentEvent::ToolCallFinished { call_id, outcome } => {
                 let tab = &mut self.tabs[index];
                 if let Some(block_index) = tab.tool_blocks.remove(&call_id) {
+                    let command = tab
+                        .tool_cards
+                        .get_mut(&block_index)
+                        .map(|card| {
+                            card.finish(outcome.clone());
+                            card.command.clone()
+                        })
+                        .unwrap_or_default();
                     if let Some(block) = tab.blocks.get_mut(block_index) {
-                        let command = block
-                            .body
-                            .lines()
-                            .next()
-                            .unwrap_or_default()
-                            .trim_start_matches("$ ")
-                            .to_string();
                         block.body = tool_block_body(&command, &outcome);
                     }
                 }
@@ -1872,6 +1903,13 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     let width = inner.width as usize;
     let now = Instant::now();
     let tab_index = app.active_tab.min(app.tabs.len() - 1);
+    let elapsed_secs = app.tabs[tab_index]
+        .tool_cards
+        .values()
+        .filter(|card| card.is_running() && card.fixed_elapsed.is_none())
+        .map(|card| now.saturating_duration_since(card.started).as_secs())
+        .max()
+        .unwrap_or(0);
     let key = TranscriptCacheKey {
         tab: tab_index,
         width,
@@ -1881,6 +1919,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
             .streaming
             .as_ref()
             .map_or(0, String::len),
+        elapsed_secs,
     };
     let welcome = {
         let tab = &app.tabs[tab_index];
@@ -1896,7 +1935,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     } else {
         let tab = &app.tabs[tab_index];
         app.transcript_cache
-            .artifact(key, now, || build_transcript_rows(tab, width))
+            .artifact(key, now, || build_transcript_rows_at(tab, width, now))
     };
     let rows: &[TranscriptRow] = &artifact.rows;
 
@@ -3088,6 +3127,123 @@ mod tests {
         }
     }
 
+    fn tool_outcome_with_lines(count: usize, exit_code: i32) -> crate::bash::BashOutcome {
+        let lines: Vec<String> = (0..count).map(|i| format!("output line {i}")).collect();
+        crate::bash::BashOutcome {
+            exit_code: Some(exit_code),
+            signal: None,
+            output: format!("exit code: {exit_code}\n\n{}\n", lines.join("\n")),
+            inline: true,
+            path: Some(PathBuf::from("/tmp/session/output/0.log")),
+            bytes: lines.join("\n").len() as u64,
+            lines: count as u64,
+            truncated: false,
+            timed_out: false,
+            interrupted: false,
+        }
+    }
+
+    fn tool_card_app(card: ToolCard) -> App {
+        let mut app = sample_app();
+        let tab = &mut app.tabs[0];
+        tab.blocks.clear();
+        let index = tab.blocks.len();
+        tab.blocks.push(TranscriptBlock {
+            kind: BlockKind::Tool,
+            body: String::new(),
+        });
+        tab.tool_cards.insert(index, card);
+        app
+    }
+
+    fn click(app: &mut App, hit: &Hitbox) -> AppAction {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn tool_card_expansion_survives_streaming_tab_switch_and_resize() {
+        let mut card =
+            ToolCard::new("call-1", "seq 30", 120).with_fixed_elapsed(Duration::from_millis(1200));
+        card.finish(tool_outcome_with_lines(30, 0));
+        let mut app = tool_card_app(card);
+        let _ = draw(&mut app, 120, 40);
+
+        let expand = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| matches!(hitbox.action, HitboxAction::Expand { .. }))
+            .cloned()
+            .expect("expand hitbox");
+        assert_eq!(click(&mut app, &expand), AppAction::None);
+        assert!(app.tabs[0].expanded_calls.contains("call-1"));
+
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("output line 15"), "{text}");
+
+        app.apply_agent_event(0, AgentEvent::TextDelta("more text".to_string()));
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("output line 15"), "streaming reset expansion");
+
+        let _ = draw(&mut app, 80, 24);
+        assert!(
+            app.tabs[0].expanded_calls.contains("call-1"),
+            "resize reset expansion"
+        );
+
+        let mut other = AgentTab::new("other", "role");
+        other.blocks.push(TranscriptBlock {
+            kind: BlockKind::Notice,
+            body: "other tab".to_string(),
+        });
+        app.tabs.push(other);
+        app.activate_tab(1);
+        let _ = draw(&mut app, 100, 30);
+        app.activate_tab(0);
+        let text = draw(&mut app, 100, 30);
+        assert!(
+            text.contains("output line 15"),
+            "tab switch reset expansion"
+        );
+    }
+
+    #[test]
+    fn tool_card_command_copy_through_registry_is_exact() {
+        let command = "git status --short";
+        let card =
+            ToolCard::new("call-copy", command, 120).with_fixed_elapsed(Duration::from_millis(500));
+        let mut app = tool_card_app(card);
+        let _ = draw(&mut app, 100, 30);
+
+        let hit = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| hitbox.action == HitboxAction::Copy(command.to_string()))
+            .cloned()
+            .expect("command copy hitbox");
+        assert_eq!(
+            app.interaction
+                .hit(hit.rect.x, hit.rect.y)
+                .map(|hit| &hit.action),
+            Some(&HitboxAction::Copy(command.to_string()))
+        );
+        assert_eq!(click(&mut app, &hit), AppAction::Copy(command.to_string()));
+
+        let rendered = app.rendered_rows.join("\n");
+        assert!(!rendered.contains('\u{1b}'), "escape sequence in rows");
+        assert!(rendered.contains("$ git status --short"), "{rendered}");
+    }
+
     #[test]
     fn agent_events_update_blocks_and_live_trust_metrics() {
         let mut app = sample_app();
@@ -3570,6 +3726,42 @@ mod tests {
     }
 
     #[test]
+    fn tool_card_snapshots_cover_running_success_failure_collapsed_and_expanded() {
+        let mut running = tool_card_app(
+            ToolCard::new("call-running", "cargo test --quiet", 120)
+                .with_fixed_elapsed(Duration::from_millis(1200)),
+        );
+        insta::assert_snapshot!("tool_card_running_120x30", draw(&mut running, 120, 30));
+
+        let mut success_card = ToolCard::new("call-success", "rg --files src", 120)
+            .with_fixed_elapsed(Duration::from_millis(400));
+        success_card.finish(tool_outcome_with_lines(3, 0));
+        let mut success = tool_card_app(success_card);
+        insta::assert_snapshot!("tool_card_success_120x30", draw(&mut success, 120, 30));
+
+        let mut failure_card = ToolCard::new("call-failure", "cargo test", 120)
+            .with_fixed_elapsed(Duration::from_millis(2500));
+        failure_card.finish(tool_outcome_with_lines(2, 101));
+        let mut failure = tool_card_app(failure_card);
+        insta::assert_snapshot!("tool_card_failure_120x30", draw(&mut failure, 120, 30));
+
+        let mut collapsed_card = ToolCard::new("call-collapsed", "seq 30", 120)
+            .with_fixed_elapsed(Duration::from_millis(1200));
+        collapsed_card.finish(tool_outcome_with_lines(30, 0));
+        let mut collapsed = tool_card_app(collapsed_card);
+        insta::assert_snapshot!("tool_card_collapsed_120x40", draw(&mut collapsed, 120, 40));
+
+        let mut expanded_card = ToolCard::new("call-expanded", "seq 30", 120)
+            .with_fixed_elapsed(Duration::from_millis(1200));
+        expanded_card.finish(tool_outcome_with_lines(30, 0));
+        let mut expanded = tool_card_app(expanded_card);
+        expanded.tabs[0]
+            .expanded_calls
+            .insert("call-expanded".to_string());
+        insta::assert_snapshot!("tool_card_expanded_120x40", draw(&mut expanded, 120, 40));
+    }
+
+    #[test]
     fn code_card_copy_hitbox_copies_exact_code_through_the_registry() {
         let code = "fn main() {\n    let greeting = \"hello\";\n    println!(\"{greeting}\");\n}";
         let mut app = component_app(&format!("```rust title=src/main.rs\n{code}\n```\n"));
@@ -3694,6 +3886,7 @@ mod tests {
             revision: 1,
             blocks: 1,
             streaming: 4,
+            elapsed_secs: 0,
         };
         let _ = cache.artifact(key, start, || {
             TranscriptArtifact::from_rows(vec![plain_row("a", theme::text())])
