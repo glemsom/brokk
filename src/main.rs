@@ -9,9 +9,10 @@ use clap::{Parser, Subcommand};
 use serde_json::Value;
 
 use brokk::config::Config;
-use brokk::ctl::{cli, client, CtlArgs, CtlHandler, CtlServer, HostCtl};
+use brokk::ctl::{cli, client, CtlArgs, CtlHandler, CtlServer, HostCtl, SkillCtl};
 use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
+use brokk::skills::SkillLoader;
 use brokk::tui::{self, TuiDeps};
 
 /// Brokk: a terminal-native AI assistant for GNU/Linux.
@@ -169,10 +170,21 @@ fn run(cli: Cli) -> ExitCode {
         }
     };
 
+    // Load skills once at startup; the TUI rescans the same loader when the
+    // composer's `/` picker opens. `[skills] enabled = false` keeps the catalog
+    // empty and makes `brokk ctl skill` report unknown names.
+    let mut skill_loader = SkillLoader::new(&workspace);
+    skill_loader.set_enabled(config.skills.enabled);
+    let skills = Arc::new(RwLock::new(skill_loader));
+
     // The escape-hatch server lives on the session socket, which the sandbox
     // already mounts writable; `BROKK_SOCK` tells both host children and
     // sandboxed bash where it is. Start it before the UI owns the terminal.
-    let handler: Arc<dyn CtlHandler> = Arc::new(HostCtl::new());
+    let handler: Arc<dyn CtlHandler> = Arc::new(SkillCtl::new(
+        HostCtl::new(),
+        skills.clone(),
+        session.clone(),
+    ));
     let ctl = {
         let _guard = runtime.enter();
         CtlServer::start(socket_path, handler)
@@ -185,14 +197,23 @@ fn run(cli: Cli) -> ExitCode {
         }
     };
 
+    let skills_catalog = skills
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .catalog();
     let deps = TuiDeps {
         config: Arc::new(RwLock::new(config)),
         session,
-        system_prompt: brokk::prompt::system_prompt(&workspace, &sandbox),
+        system_prompt: brokk::prompt::system_prompt_with_catalog(
+            &workspace,
+            &sandbox,
+            &skills_catalog,
+        ),
         workspace,
         sandbox_posture: sandbox.posture().label().to_string(),
         provider_factory: Arc::new(brokk::provider::build),
         sandbox: Arc::new(sandbox),
+        skills,
         config_path: cli.config,
     };
 

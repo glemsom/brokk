@@ -2,11 +2,13 @@
 //! through the compiled binary.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use assert_cmd::Command;
 use async_trait::async_trait;
-use brokk::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle};
+use brokk::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle, SkillCtl};
+use brokk::session::Session;
+use brokk::skills::{SkillLoader, SKILL_FILE};
 use predicates::prelude::*;
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
@@ -172,4 +174,111 @@ fn unwired_method_exits_1_until_its_ticket_lands() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains("not available in this context"));
+}
+
+struct SkillFixture {
+    _tmp: tempfile::TempDir,
+    socket: PathBuf,
+    skill_dir: PathBuf,
+    runtime: Runtime,
+    handle: Option<CtlServerHandle>,
+}
+
+impl SkillFixture {
+    fn start() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let skill_dir = workspace.join(".agents/skills/deploy");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join(SKILL_FILE),
+            "---\nname: deploy\ndescription: Deploy the app to staging\n---\n\nRun `scripts/deploy.sh`.\n",
+        )
+        .unwrap();
+        let loader =
+            SkillLoader::with_roots(tmp.path().join("user"), workspace.join(".agents/skills"));
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let handler: Arc<dyn CtlHandler> = Arc::new(SkillCtl::new(
+            MockCtl,
+            Arc::new(RwLock::new(loader)),
+            session,
+        ));
+        let socket = tmp.path().join("brokk.sock");
+        let runtime = Runtime::new().unwrap();
+        let handle = {
+            let _guard = runtime.enter();
+            CtlServer::start(socket.clone(), handler).expect("start skill ctl server")
+        };
+        Self {
+            _tmp: tmp,
+            socket,
+            skill_dir: std::fs::canonicalize(skill_dir).unwrap(),
+            runtime,
+            handle: Some(handle),
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::cargo_bin("brokk").unwrap();
+        command.env("BROKK_SOCK", &self.socket);
+        command
+    }
+}
+
+impl Drop for SkillFixture {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.runtime.block_on(handle.shutdown());
+        }
+    }
+}
+
+#[test]
+fn skill_prints_the_fixed_header_and_body_snapshot() {
+    let fixture = SkillFixture::start();
+    let output = fixture
+        .command()
+        .args(["ctl", "skill", "deploy"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stdout = stdout.replace(
+        &fixture.skill_dir.display().to_string(),
+        "/abs/skills/deploy",
+    );
+    insta::assert_snapshot!(stdout, @r###"
+    [brokk skill]
+    name: deploy
+    description: Deploy the app to staging
+    path: /abs/skills/deploy
+    source: workspace
+
+    Run `scripts/deploy.sh`.
+
+    "###);
+}
+
+#[test]
+fn unknown_skill_exits_1_with_stderr_and_no_header() {
+    let fixture = SkillFixture::start();
+    fixture
+        .command()
+        .args(["ctl", "skill", "nope"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("unknown skill: nope"));
+}
+
+#[test]
+fn skill_ctl_keeps_host_methods_working() {
+    let fixture = SkillFixture::start();
+    fixture
+        .command()
+        .args(["ctl", "open_in_browser", "https://example.com"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("opened https://example.com"));
 }

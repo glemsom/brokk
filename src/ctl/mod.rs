@@ -28,9 +28,11 @@ pub mod client;
 pub mod methods;
 pub mod proto;
 pub mod server;
+pub mod skill;
 
 pub use cli::{CtlArgs, CtlMethod};
 pub use client::{call, render_result, ClientError};
 pub use methods::{CtlError, CtlHandler, CtlResult, HostCtl};
 pub use proto::{Method, Request, Response, PROTOCOL_VERSION};
 pub use server::{CtlServer, CtlServerHandle};
+pub use skill::SkillCtl;
