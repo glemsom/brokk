@@ -339,10 +339,8 @@ impl Autocomplete {
 
     /// Draws the popup above the composer, if open.
     ///
-    /// `highlight` is chosen by the caller because the popup can sit over pixel
-    /// chrome. Kitty draws a negative-z card above cell backgrounds but below
-    /// glyphs, so a selected-row fill is invisible there; the caller passes a
-    /// foreground-only style in that case so the highlighted file stays legible.
+    /// `highlight` is the caller's shared overlay row style; see
+    /// [`crate::tui::theme::selection`].
     pub fn render(&self, frame: &mut Frame<'_>, anchor: Rect, highlight: Style) {
         if !self.open {
             return;
