@@ -119,7 +119,7 @@ pub trait CtlHandler: Send + Sync {
         ))
     }
 
-    /// Returns a resolved skill's metadata header plus body.
+    /// Returns a resolved skill's canonical activation payload.
     async fn skill(&self, _name: String) -> CtlResult<Value> {
         Err(CtlError::method(
             "skill invocation is not available in this context",

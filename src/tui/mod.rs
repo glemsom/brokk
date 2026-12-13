@@ -1806,7 +1806,7 @@ impl App {
     }
 
     /// Records a skill invocation in the transcript and trust rail.
-    fn record_skill_invocation(&mut self, skill: &Skill) {
+    fn record_skill_invocation(&mut self, skill: &Skill, delivered_bytes: u64) {
         self.note_skill_invoked(&skill.name, skill.source.as_str());
         let _ = self
             .deps
@@ -1815,7 +1815,7 @@ impl App {
                 &skill.name,
                 skill.dir.display().to_string(),
                 skill.source.as_str(),
-                skill.bytes,
+                delivered_bytes,
             ));
     }
 
@@ -1828,7 +1828,8 @@ impl App {
         ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
         let index = self.active_tab;
-        self.record_skill_invocation(&skill);
+        let payload = skill.activation_payload();
+        self.record_skill_invocation(&skill, payload.len() as u64);
 
         {
             let tab = &mut self.tabs[index];
@@ -1861,7 +1862,7 @@ impl App {
 
         self.ensure_runtime(index);
         if let Some(runtime) = &self.tabs[index].runtime {
-            runtime.inject_user_message(skill.context_message());
+            runtime.inject_user_message(payload);
         }
         self.start_turn(prompt, ui_tx)
     }
@@ -5548,8 +5549,18 @@ mod tests {
 
         let history = app.tabs[0].runtime.as_ref().unwrap().history();
         assert_eq!(history[0].role, crate::provider::Role::User);
-        assert!(history[0].content.contains("[skill: deploy]"));
+        assert_eq!(
+            history[0].content,
+            app.resolve_skill("deploy").unwrap().activation_payload()
+        );
+        assert!(history[0]
+            .content
+            .starts_with("<brokk-skill>\nname: deploy\n"));
         assert!(history[0].content.contains("Run scripts/deploy.sh"));
+
+        let event: serde_json::Value =
+            serde_json::from_str(transcript.lines().next().unwrap()).unwrap();
+        assert_eq!(event["bytes"], history[0].content.len() as u64);
     }
 
     #[test]

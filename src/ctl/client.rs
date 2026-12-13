@@ -134,8 +134,8 @@ mod tests {
     #[test]
     fn renders_skill_text_verbatim() {
         assert_eq!(
-            render_result("skill", &json!("[brokk skill]\nname: deploy")),
-            "[brokk skill]\nname: deploy"
+            render_result("skill", &json!("<brokk-skill>\nname: deploy")),
+            "<brokk-skill>\nname: deploy"
         );
     }
 

@@ -99,9 +99,9 @@ files on disk are not a confidentiality boundary.
 ## Skills
 
 Skills are reusable instruction bundles. Invoke one with
-`brokk ctl skill <name>`; the full body enters the conversation and the path in
-its header points at any supporting files. Read a `SKILL.md` directly with
-`bash` when a catalog entry looks relevant.
+`brokk ctl skill <name>`; the full body enters the conversation inside a
+`<brokk-skill>` block whose `directory` points at any supporting files. Read a
+`SKILL.md` directly with `bash` when a catalog entry looks relevant.
 
 {{skills_catalog}}
 

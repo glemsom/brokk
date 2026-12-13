@@ -1,6 +1,6 @@
 //! Brokk command-line entry point.
 
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
@@ -94,7 +94,15 @@ fn run_ctl(args: CtlArgs) -> ExitCode {
     match runtime.block_on(client::call(&PathBuf::from(socket), &prepared.request)) {
         Ok(response) if response.ok => {
             let result = response.result.unwrap_or(Value::Null);
-            println!("{}", client::render_result(prepared.method, &result));
+            let rendered = client::render_result(prepared.method, &result);
+            // The skill payload is exact model-facing text: print it verbatim
+            // so the bash-visible bytes match the slash-injected bytes.
+            if prepared.method == "skill" {
+                print!("{rendered}");
+                let _ = io::stdout().flush();
+            } else {
+                println!("{rendered}");
+            }
             ExitCode::SUCCESS
         }
         Ok(response) => {
