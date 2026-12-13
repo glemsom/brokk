@@ -552,13 +552,7 @@ fn truncate_pieces(pieces: Vec<CardPiece>, max_width: usize) -> Vec<CardPiece> {
             continue;
         }
         if remaining > 0 {
-            let text = if remaining > 1 {
-                let mut text = truncate_to_width(&piece.text, remaining - 1);
-                text.push('…');
-                text
-            } else {
-                "…".to_string()
-            };
+            let text = clip_to_width(&piece.text, remaining);
             out.push(CardPiece {
                 text,
                 style: piece.style,
@@ -622,7 +616,11 @@ fn card_border_line(
     let available_left = card_width.saturating_sub(prefix_width + gap_width + right_width + 1);
     let left = truncate_pieces(left, available_left);
     let left_width = pieces_width(&left);
-    let fill = card_width.saturating_sub(prefix_width + left_width + gap_width + right_width + 1);
+    // With no right slot the closing run is just `─╯`; with one it starts with
+    // an extra space and ends in ` ─╯`, so the fill differs by one column.
+    let closing_width = if right.is_empty() { 2 } else { 1 };
+    let fill = card_width
+        .saturating_sub(prefix_width + left_width + gap_width + right_width + closing_width);
 
     push_card_span(&mut spans, Span::styled(prefix, card_border()), &mut col);
     for piece in left {
@@ -724,17 +722,27 @@ pub(crate) fn card_body_line(content: Vec<CardPiece>, width: usize) -> CardLine 
     CardLine { spans, slots }
 }
 
-fn truncate_to_width(text: &str, width: usize) -> String {
+/// Clips text to `width` display columns, ending in an ellipsis when shortened.
+///
+/// The ellipsis itself takes one column, so `width == 1` yields just `…`.
+pub(crate) fn clip_to_width(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text.width() <= width {
+        return text.to_string();
+    }
     let mut out = String::new();
     let mut used = 0usize;
     for ch in text.chars() {
         let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + ch_width > width {
+        if used + ch_width > width - 1 {
             break;
         }
         out.push(ch);
         used += ch_width;
     }
+    out.push('…');
     out
 }
 
@@ -1253,6 +1261,18 @@ mod tests {
         assert_eq!(copy.width, 6);
         assert_eq!(card_column_text(&line, copy), "[copy]");
         assert_eq!(card_left_width(40, &[]), 31);
+    }
+
+    #[test]
+    fn card_bottom_border_with_a_left_label_only_keeps_the_frame_width() {
+        let line = card_bottom_border(
+            vec![CardPiece::new("collapse", theme::accent_dim())],
+            vec![],
+            40,
+        );
+        let text = card_text(&line);
+        assert_eq!(text.width(), 40, "{text:?}");
+        assert!(text.ends_with("─╯  "), "{text:?}");
     }
 
     #[test]

@@ -918,33 +918,54 @@ as a card while the surrounding text keeps the normal `tui-markdown` pipeline.
   existing transcript cache and `REPARSE_INTERVAL` throttle still bound how
   often the whole transcript is re-parsed during deltas.
 
-### Tool-call cards and collapsible output
+### Tool-call cards, quiet rows, and collapsible output
 
-`bash` calls are first-class status cards in `tui/transcript.rs`. Each card
+`bash` calls are first-class transcript entries in `tui/transcript.rs`. Each call
 keeps a `ToolCard` (stable call id, exact command, timeout, start `Instant`, and
 optional completion outcome) in its own tab, so a `ToolCallFinished` event updates
-the same block without losing the running timer. Every card is one framed
-object on the elevated surface, using the same `markdown.rs` card-frame helper
-(top border, body row, bottom border) as fenced code cards, with a symmetric
-two-cell inset on both sides. The card renders:
+the same block without losing the running timer. A finished call freezes its
+elapsed time, so the displayed duration stops at completion.
 
-- one header row carrying `⌘ bash`, the live status badge, elapsed time, and
-  (when there is room) the timeout: `● running 1.2s`, `✓ exit 0 · 1.2s`,
-  `✖ exit 1 · 2.5s`, or the interrupted/timed-out/signal variants. Only the
-  badge is semantically coloured — success uses the healthy palette, nonzero
-  exits the error palette, and interrupted/timed-out/signal states the muted
-  palette — while the frame stays neutral;
-- the exact command as the first body row with a `$ ` prompt;
-- the captured output as ordinary selectable rows, wrapped inside the card's
-  inner width so the right border never breaks.
+One presentation rule decides the shape: `ToolCard::presentation(expanded)`
+returns `ToolCallPresentation::CompactRow` only for a quietly successful call
+(exit 0, not timed out, not interrupted) that is not expanded; every other
+state returns `ToolCallPresentation::Card`. Follow-on transcript work extends
+this rule rather than re-deriving it.
 
-Actions live on the card edges. `[copy cmd]` sits on the header's right edge;
-`[↻ retry]` joins it only for a failed call whose turn has ended. The header
-degrades on narrow terminals by dropping the timeout and right-edge actions
-and, before the status badge itself, the `⌘ bash` identity prefix; clipped
-runs end in an ellipsis. The status badge is the last thing to go. The command
-rows keep their exact-copy hitbox, so clicking the command still copies the raw
-command byte-for-byte without the prompt, gutters, borders, or escapes.
+- A quiet success renders as one dim, unframed row in the conversation flow:
+  `⌘ rg --files · ✓ 0.3s · 24 lines`. The command is clipped to one line; the
+  trailing hint is the capture's line count (bytes when the output has no
+  newline) or the `→ path` pointer for non-inline output, and is omitted when
+  there is no output. The result hint is kept whenever it fits and the command
+  is clipped to make room; only the status badge survives at the narrowest
+  widths. The row adds no border, body rows, or trailing blank row. Its whole
+  width is one `HitboxAction::Expand` hitbox, and drag-selection still wins
+  because the shell resolves selection before hitboxes.
+- Running, failed, timed-out, and interrupted calls keep the framed card.
+  Every card is one framed object on the elevated surface, using the same
+  `markdown.rs` card-frame helper (top border, body row, bottom border) as
+  fenced code cards, with a symmetric two-cell inset on both sides. The card
+  renders:
+  - one header row carrying `⌘ bash`, the live status badge, elapsed time, and
+    (when there is room) the timeout: `● running 1.2s`, `✓ exit 0 · 1.2s`,
+    `✖ exit 1 · 2.5s`, or the interrupted/timed-out/signal variants. Only the
+    badge is semantically coloured — success uses the healthy palette, nonzero
+    exits the error palette, and interrupted/timed-out/signal states the muted
+    palette — while the frame stays neutral;
+  - the exact command as the first body row with a `$ ` prompt;
+  - the captured output as ordinary selectable rows, wrapped inside the card's
+    inner width so the right border never breaks.
+
+Expanding a quiet row shows the framed card for that call; a quiet-success card
+always carries a `collapse` control, even when its output is too short to be
+collapsible, so the row can be restored. Actions live on the card edges.
+`[copy cmd]` sits on the header's right edge; `[↻ retry]` joins it only for a
+failed call whose turn has ended. The header degrades on narrow terminals by
+dropping the timeout and right-edge actions and, before the status badge itself,
+the `⌘ bash` identity prefix; clipped runs end in an ellipsis. The status badge
+is the last thing to go. The command rows keep their exact-copy hitbox, so
+clicking the command still copies the raw command byte-for-byte without the
+prompt, gutters, borders, or escapes.
 
 Output longer than `COLLAPSE_THRESHOLD_ROWS` (12 logical lines) collapses by
 default to a head preview plus an exact `… N lines hidden · expand` control on
