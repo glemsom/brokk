@@ -149,6 +149,26 @@ impl AutoCloseMode {
             Self::All => "all",
         }
     }
+
+    /// One-line behavior description used by the settings pane.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Off => "keep finished subagent tabs",
+            Self::Successful => "close successful, keep failed/cancelled",
+            Self::All => "close every settled subagent tab",
+        }
+    }
+
+    /// Whether a settled tab should close under this policy.
+    ///
+    /// `successful` is false for failed and user-cancelled turns.
+    pub fn should_close(self, successful: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Successful => successful,
+            Self::All => true,
+        }
+    }
 }
 
 impl Default for Config {

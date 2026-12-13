@@ -20,7 +20,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::config::{AutoCloseMode, Config, GraphicsMode, MotionMode, WireFormat};
+use crate::config::{Config, GraphicsMode, MotionMode, WireFormat};
 use crate::tui::theme;
 
 /// What the pane asks the TUI to do after a key or mouse event.
@@ -863,13 +863,11 @@ impl SettingsPane {
         rows.push(field(
             Target::AutoClose,
             "auto-close tabs",
-            match self.config.subagent_auto_close {
-                AutoCloseMode::Off => "off · keep finished subagent tabs".to_string(),
-                AutoCloseMode::Successful => {
-                    "successful · close successful, keep failed/cancelled".to_string()
-                }
-                AutoCloseMode::All => "all · close every settled subagent tab".to_string(),
-            },
+            format!(
+                "{} · {}",
+                self.config.subagent_auto_close.label(),
+                self.config.subagent_auto_close.description()
+            ),
             false,
         ));
         rows.push(field(
@@ -945,6 +943,7 @@ fn byte_index(text: &str, char_index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AutoCloseMode;
     use crossterm::event::{KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;

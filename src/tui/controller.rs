@@ -292,12 +292,7 @@ impl App {
             return;
         }
         let successful = tab.status == TabStatus::Done && !tab.interrupted;
-        let close = match mode {
-            AutoCloseMode::Off => false,
-            AutoCloseMode::Successful => successful,
-            AutoCloseMode::All => true,
-        };
-        if !close {
+        if !mode.should_close(successful) {
             self.pending_auto_close.remove(&id);
             return;
         }
@@ -327,7 +322,7 @@ impl App {
             return;
         }
         let name = tab.name.clone();
-        if self.remove_tab_with(id, false).is_some() {
+        if self.remove_tab_with(id, Dismiss::Keep).is_some() {
             self.set_status(
                 format!("auto-closed {name} · result stays available to main"),
                 Duration::from_secs(3),
@@ -336,12 +331,12 @@ impl App {
     }
 
     /// Closes deferred tabs once the user has activated another tab.
-    pub(crate) fn close_deferred_auto_closes(&mut self, keep: TabId) {
+    pub(crate) fn close_deferred_auto_closes(&mut self, newly_active: TabId) {
         let deferred: Vec<TabId> = self
             .pending_auto_close
             .iter()
             .copied()
-            .filter(|id| *id != keep)
+            .filter(|id| *id != newly_active)
             .collect();
         for id in deferred {
             // Re-check the live policy: turning auto-close off cancels pending

@@ -231,6 +231,15 @@ impl TabId {
     }
 }
 
+/// How a tab removal treats toasts that target the removed tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dismiss {
+    /// Drop the tab's completion toasts (manual close).
+    Toasts,
+    /// Keep them alive; a click falls back to main (auto-close).
+    Keep,
+}
+
 /// Role string that identifies the permanent main orchestrator tab.
 const MAIN_ROLE: &str = "main orchestrator";
 
@@ -1368,7 +1377,7 @@ impl App {
     /// Routing tables drop the removed identity, so later events or clicks for
     /// it are ignored. The main tab is never removed here.
     pub(crate) fn remove_tab(&mut self, id: TabId) -> Option<AgentTab> {
-        self.remove_tab_with(id, true)
+        self.remove_tab_with(id, Dismiss::Toasts)
     }
 
     /// Removes a tab, optionally keeping toasts that target it.
@@ -1376,7 +1385,7 @@ impl App {
     /// Auto-close keeps the completion toast alive so the user can still see
     /// what finished; clicking it then falls back to the main tab. Manual
     /// closes discard the tab's toasts as before.
-    pub(crate) fn remove_tab_with(&mut self, id: TabId, dismiss_toasts: bool) -> Option<AgentTab> {
+    pub(crate) fn remove_tab_with(&mut self, id: TabId, dismiss: Dismiss) -> Option<AgentTab> {
         let index = self.tab_index(id)?;
         if self.tabs[index].is_main() || self.tabs.len() <= 1 {
             return None;
@@ -1386,10 +1395,9 @@ impl App {
         self.subagent_tabs.retain(|_, tab_id| *tab_id != id);
         self.closing_tabs.remove(&id);
         self.pending_auto_close.remove(&id);
-        if dismiss_toasts {
-            self.discard_tab_targets(id);
-        } else {
-            self.pending_dispatches.retain(|(target, _)| *target != id);
+        match dismiss {
+            Dismiss::Toasts => self.discard_tab_targets(id),
+            Dismiss::Keep => self.pending_dispatches.retain(|(target, _)| *target != id),
         }
         self.mission_card_rects.retain(|(_, tab_id)| *tab_id != id);
         self.mission_close_rects.retain(|(_, tab_id)| *tab_id != id);
@@ -1660,6 +1668,7 @@ impl App {
                 }
                 if let Some(cancel) = self.tabs[self.active_tab].cancel.clone() {
                     cancel.cancel();
+                    self.tabs[self.active_tab].interrupted = true;
                     self.chrome_interrupted = true;
                     self.set_status("interrupting…", Duration::from_secs(2));
                 }
@@ -2610,10 +2619,6 @@ impl App {
             anyhow::bail!("unknown tab {id:?}");
         };
         let tab_id = id;
-        // A new turn means this tab is not finished: cancel a deferred
-        // auto-close before the runtime is touched.
-        self.pending_auto_close.remove(&id);
-        self.tabs[index].interrupted = false;
 
         if !attachments.is_empty() {
             let vision = self
@@ -2660,6 +2665,12 @@ impl App {
         } else {
             runtime.spawn_turn_with_attachments(prompt, parts)?
         };
+
+        // Only an accepted turn means the tab is not finished. A rejected
+        // follow-up (bad image/vision off) leaves any deferred auto-close and
+        // cancelled marker intact.
+        self.pending_auto_close.remove(&id);
+        self.tabs[index].interrupted = false;
 
         for attachment in &attachments {
             let _ = self
@@ -2844,7 +2855,6 @@ impl App {
                 if message == "interrupted" {
                     self.chrome_interrupted = true;
                 }
-                self.tabs[index].interrupted |= message == "interrupted";
                 self.tabs[index].blocks.push(TranscriptBlock {
                     kind: BlockKind::Notice,
                     body: message.clone(),
@@ -8354,6 +8364,22 @@ mod tests {
         id
     }
 
+    /// Spawns, cancels via Esc, and reports a settled (successful-state) job.
+    fn spawn_cancelled_worker(app: &mut App, job: &str, prompt: &str) -> TabId {
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(app, job, prompt)));
+        let id = app.tabs.last().unwrap().id;
+        app.activate_tab(1);
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        app.activate_tab(0);
+        app.apply_agent_event(id, AgentEvent::Notice("interrupted".to_string()));
+        app.apply_agent_event(id, AgentEvent::Done);
+        app.apply_subagent_event(SubagentUiEvent::Finished {
+            id: job.to_string(),
+            state: crate::subagent::JobState::Done,
+        });
+        id
+    }
+
     #[test]
     fn auto_close_off_keeps_finished_subagent_tabs() {
         let mut app = sample_app();
@@ -8482,9 +8508,15 @@ mod tests {
         assert!(app.tab_index(id).is_some());
     }
 
-    #[test]
-    fn queued_follow_up_prevents_auto_close_and_is_dispatched() {
-        let mut app = sample_app();
+    #[tokio::test]
+    async fn queued_follow_up_prevents_auto_close_and_starts_its_turn() {
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps);
         set_auto_close(&mut app, AutoCloseMode::Successful);
         app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
             &app,
@@ -8503,28 +8535,29 @@ mod tests {
         });
 
         assert!(app.tab_index(id).is_some(), "queued work keeps the tab");
-        let pending = app.drain_pending_dispatches();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].0, id);
-        assert_eq!(pending[0].1.text, "queued follow-up");
+        assert_eq!(app.pending_dispatches.len(), 1);
+        assert_eq!(app.pending_dispatches[0].0, id);
+        assert_eq!(app.pending_dispatches[0].1.text, "queued follow-up");
+
+        let (tx, _rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+        app.dispatch_pending(&tx);
+        for _ in 0..100 {
+            if provider.count() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(provider.count(), 1, "the queued turn actually started");
+        assert!(app.tabs[1].is_running());
+        assert!(app.pending_dispatches.is_empty());
+        provider.release.notify_one();
     }
 
     #[test]
     fn cancelled_turns_stay_under_successful_and_close_under_all() {
         let mut successful = sample_app();
         set_auto_close(&mut successful, AutoCloseMode::Successful);
-        successful.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
-            &successful,
-            "job-cancelled",
-            "cancelled worker",
-        )));
-        let id = successful.tabs[1].id;
-        successful.apply_agent_event(id, AgentEvent::Notice("interrupted".to_string()));
-        successful.apply_agent_event(id, AgentEvent::Done);
-        successful.apply_subagent_event(SubagentUiEvent::Finished {
-            id: "job-cancelled".to_string(),
-            state: crate::subagent::JobState::Done,
-        });
+        let id = spawn_cancelled_worker(&mut successful, "job-cancelled", "cancelled worker");
         assert!(
             successful.tab_index(id).is_some(),
             "cancelled is not successful"
@@ -8532,19 +8565,101 @@ mod tests {
 
         let mut all = sample_app();
         set_auto_close(&mut all, AutoCloseMode::All);
-        all.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
-            &all,
-            "job-cancelled",
+        let id = spawn_cancelled_worker(&mut all, "job-cancelled", "cancelled worker");
+        assert_eq!(all.tab_index(id), None);
+    }
+
+    #[test]
+    fn rejected_follow_up_keeps_the_deferral_and_cancelled_marker() {
+        let mut app = sample_app();
+        set_auto_close(&mut app, AutoCloseMode::All);
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-rejected",
             "cancelled worker",
         )));
-        let id = all.tabs[1].id;
-        all.apply_agent_event(id, AgentEvent::Notice("interrupted".to_string()));
-        all.apply_agent_event(id, AgentEvent::Done);
-        all.apply_subagent_event(SubagentUiEvent::Finished {
-            id: "job-cancelled".to_string(),
+        let id = app.tabs[1].id;
+        app.activate_tab(1);
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        app.apply_agent_event(id, AgentEvent::Notice("interrupted".to_string()));
+        app.apply_agent_event(id, AgentEvent::Done);
+        app.apply_subagent_event(SubagentUiEvent::Finished {
+            id: "job-rejected".to_string(),
             state: crate::subagent::JobState::Done,
         });
-        assert_eq!(all.tab_index(id), None);
+        assert!(app.pending_auto_close.contains(&id));
+        assert!(app.tabs[1].interrupted);
+
+        {
+            let mut config = app
+                .deps
+                .config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            config.provider.vision = false;
+        }
+        let attachment = test_attachment(&app, "rejected-follow-up", 4, 4);
+        let (tx, _rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+        let error = app
+            .start_turn_in_with_attachments(id, "rejected".to_string(), vec![attachment], &tx)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("vision"));
+        assert!(
+            app.pending_auto_close.contains(&id),
+            "a rejected follow-up must not cancel the deferred close"
+        );
+        assert!(
+            app.tabs[1].interrupted,
+            "a rejected follow-up must not clear the cancelled marker"
+        );
+        assert!(app.tabs[1].cancel.is_none());
+    }
+
+    #[test]
+    fn auto_close_still_emits_the_subagent_desktop_notification() {
+        let mut app = sample_app();
+        set_auto_close(&mut app, AutoCloseMode::Successful);
+        app.note_focus(false);
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-notify",
+            "notify worker",
+        )));
+        let id = app.tabs[1].id;
+        app.apply_agent_event(id, AgentEvent::Done);
+        let finished = app
+            .apply_subagent_event(SubagentUiEvent::Finished {
+                id: "job-notify".to_string(),
+                state: crate::subagent::JobState::Done,
+            })
+            .expect("completion still surfaces after auto-close");
+        assert_eq!(app.tab_index(id), None);
+
+        let mut emitter = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            effects::Capabilities {
+                progress_osc: true,
+                focus_reporting: true,
+                ..effects::Capabilities::default()
+            },
+            true,
+        );
+        assert!(app.notify_subagent_finished(&finished, &mut emitter, Instant::now()));
+
+        let notifications: Vec<_> = emitter
+            .recording_effects()
+            .unwrap()
+            .iter()
+            .filter_map(|effect| match effect {
+                effects::Effect::Notify { title, body } => Some((title.as_str(), body.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notifications,
+            vec![("brokk · notify worker", "subagent done")]
+        );
     }
 
     #[test]
