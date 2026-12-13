@@ -3264,6 +3264,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // graphics layer. With graphics off (or unusable) the rail keeps its text
     // fallback instead of drawing through a second image protocol.
     let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    // A selected-row fill is invisible when pixel chrome draws a card behind the
+    // overlay on Kitty: the image sits above cell backgrounds and below glyphs.
+    // Carry overlay selections in the foreground there so the row stays
+    // readable; text-only terminals keep the filled accent bar.
+    let overlay_selection = theme::selection(pixel_chrome);
     app.face_rect = pixel_chrome
         .then(|| trust_panel::face_area(areas.trust))
         .flatten();
@@ -3277,17 +3282,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.trust_copy_hitboxes = copies;
     render_composer(frame, &areas, app);
     render_tab_tooltip(frame, app);
-    render_skill_picker(frame, &areas, app);
-    // A selected-row fill is invisible when pixel chrome draws a card behind the
-    // popup on Kitty: the image sits above cell backgrounds and below glyphs.
-    // Carry the selection in the foreground there so the file stays readable.
-    let autocomplete_highlight = if pixel_chrome {
-        theme::accent_bold()
-    } else {
-        theme::selected()
-    };
+    render_skill_picker(frame, &areas, app, overlay_selection);
     app.autocomplete
-        .render(frame, autocomplete_anchor(&areas), autocomplete_highlight);
+        .render(frame, autocomplete_anchor(&areas), overlay_selection);
     app.toast_hitboxes = mission::render_toasts(frame, areas.main, &app.toasts);
     if app.zoom.is_some() {
         render_zoom(frame, frame.area(), app);
@@ -3295,16 +3292,16 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         app.zoom_rect = None;
     }
     let overlay_area = frame.area();
-    palette::render(frame, overlay_area, &app.palette);
+    palette::render(frame, overlay_area, &app.palette, overlay_selection);
     if app.settings.is_some() {
         let area = frame.area();
         if let Some(settings) = app.settings.as_mut() {
-            settings.render(frame, area);
+            settings.render(frame, area, pixel_chrome);
         }
     }
     if app.mission.open {
         let cards = app.mission_cards();
-        let rects = mission::render(frame, overlay_area, &app.mission, &cards);
+        let rects = mission::render(frame, overlay_area, &app.mission, &cards, overlay_selection);
         app.mission_card_rects = rects.cards;
         app.mission_close_rects = rects.close_rects;
     } else {
@@ -3863,7 +3860,7 @@ fn skill_picker_area(areas: &LayoutAreas, picker: &SkillPicker) -> Option<Rect> 
 }
 
 /// Draws the `/` skill picker over the bottom of the conversation window.
-fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
+fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App, highlight: Style) {
     let Some(area) = skill_picker_area(areas, &app.picker) else {
         return;
     };
@@ -3919,7 +3916,7 @@ fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App) {
                 ))),
         )
         .style(theme::elevated())
-        .highlight_style(theme::selected())
+        .highlight_style(highlight)
         .highlight_symbol("▸ ");
     let mut state = ListState::default();
     if !app.picker.matches.is_empty() {
@@ -7293,6 +7290,218 @@ mod tests {
             foreign, 0,
             "palette painted {foreign} cells with a foreign surface, e.g. {sample:?}"
         );
+    }
+
+    /// Asserts one selected overlay row carries its emphasis in the foreground.
+    ///
+    /// Kitty draws a negative-z card above cell backgrounds but below glyphs, so
+    /// any selection fill is invisible on a graphical terminal. Every glyph must
+    /// therefore sit on the card surface and contrast with it.
+    fn assert_foreground_selection(
+        buffer: &Buffer,
+        columns: std::ops::Range<u16>,
+        row: u16,
+        surface: Color,
+        what: &str,
+    ) {
+        let mut checked = 0usize;
+        for x in columns {
+            let cell = &buffer[(x, row)];
+            if cell.symbol().trim().is_empty() {
+                continue;
+            }
+            checked += 1;
+            assert_eq!(
+                cell.style().bg,
+                Some(surface),
+                "{what}: glyph {:?} at x={x} paints a fill that pixel chrome hides",
+                cell.symbol()
+            );
+            let fg = cell.style().fg.unwrap_or_else(|| {
+                panic!(
+                    "{what}: glyph {:?} at x={x} has no foreground",
+                    cell.symbol()
+                )
+            });
+            let ratio = contrast_ratio(fg, theme::ELEVATED);
+            assert!(
+                ratio >= 4.5,
+                "{what}: glyph {:?} at x={x} has only {ratio:.2}:1 contrast against the card",
+                cell.symbol()
+            );
+        }
+        assert!(
+            checked >= 8,
+            "{what}: checked only {checked} selected glyphs"
+        );
+    }
+
+    /// Regression: the `Ctrl+K` selected row used `theme::selected()`, so the
+    /// pixel card hid its accent fill and left the near-black foreground on a
+    /// dark card. The row must paint the card surface instead and carry the
+    /// highlight in the foreground.
+    #[test]
+    fn command_palette_selection_is_legible_over_pixel_chrome() {
+        let mut app = graphical_app();
+        app.palette.open();
+        type_text(&mut app, "copy");
+        let buffer = draw_buffer(&mut app, 100, 30);
+
+        let overlay = palette::overlay_area(buffer.area, &app.palette).expect("overlay open");
+        // The first inner row is the group heading; the selected match follows.
+        let row = overlay.y + 2;
+        assert_foreground_selection(
+            &buffer,
+            (overlay.x + 1)..(overlay.x + overlay.width - 1),
+            row,
+            theme::ELEVATED,
+            "command palette",
+        );
+    }
+
+    /// Fuzzy matches are underlined on the selected row in both modes; only the
+    /// row's emphasis moves from a fill to the foreground under pixel chrome.
+    #[test]
+    fn palette_fuzzy_match_fragments_stay_visible_in_both_modes() {
+        for pixel_chrome in [false, true] {
+            let mut app = if pixel_chrome {
+                graphical_app()
+            } else {
+                sample_app()
+            };
+            app.palette.open();
+            type_text(&mut app, "copy");
+            let buffer = draw_buffer(&mut app, 100, 30);
+
+            let overlay = palette::overlay_area(buffer.area, &app.palette).expect("overlay open");
+            let row = overlay.y + 2;
+            let selected = app.palette.selected_match().expect("selected match");
+            let label_start = overlay.x + 1 + 2;
+            let label_len = selected.entry.label.chars().count() as u16;
+
+            for index in &selected.label_indices {
+                let cell = &buffer[(label_start + *index as u16, row)];
+                assert!(
+                    cell.modifier.contains(Modifier::UNDERLINED),
+                    "pixel_chrome={pixel_chrome}: matched {:?} at {index} lost its underline",
+                    cell.symbol()
+                );
+            }
+            let unmatched = (0..label_len)
+                .find(|index| !selected.label_indices.contains(&(*index as usize)))
+                .expect("label has an unmatched character");
+            let cell = &buffer[(label_start + unmatched, row)];
+            assert!(
+                !cell.modifier.contains(Modifier::UNDERLINED),
+                "pixel_chrome={pixel_chrome}: unmatched {:?} is styled like a match",
+                cell.symbol()
+            );
+        }
+    }
+
+    #[test]
+    fn mission_selection_is_legible_over_pixel_chrome() {
+        let mut app = graphical_app();
+        let mut worker = AgentTab::new("worker", "subagent");
+        worker.status = TabStatus::Done;
+        worker.blocks.push(TranscriptBlock {
+            kind: BlockKind::Assistant,
+            body: "worker result".to_string(),
+        });
+        app.tabs.push(worker);
+        app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
+        let buffer = draw_buffer(&mut app, 120, 40);
+
+        let rect = app.mission_card_rects[0].0;
+        assert_foreground_selection(
+            &buffer,
+            rect.x..rect.right(),
+            rect.y,
+            theme::PANEL,
+            "mission control",
+        );
+    }
+
+    #[test]
+    fn skill_picker_selection_is_legible_over_pixel_chrome() {
+        let mut app = app_with_fixture_skill();
+        app.set_capabilities(effects::Capabilities {
+            kitty_graphics: true,
+            cell_size: Some(effects::CellSize {
+                width: 8,
+                height: 16,
+            }),
+            ..effects::Capabilities::default()
+        });
+        app.open_skill_picker();
+        let buffer = draw_buffer(&mut app, 120, 40);
+
+        let area = skill_picker_area(&app.layout, &app.picker).expect("picker open");
+        let row = area.y + 1;
+        assert_foreground_selection(
+            &buffer,
+            (area.x + 1)..(area.x + area.width - 1),
+            row,
+            theme::ELEVATED,
+            "skill picker",
+        );
+    }
+
+    #[test]
+    fn settings_selection_carries_foreground_emphasis_over_pixel_chrome() {
+        let mut app = graphical_app();
+        app.open_settings();
+        let buffer = draw_buffer(&mut app, 120, 40);
+
+        let popup = app
+            .settings
+            .as_ref()
+            .expect("settings open")
+            .popup_area(buffer.area)
+            .expect("popup");
+        // The first inner row is the "Provider" heading; the selected
+        // `provider.name` field follows.
+        let row = popup.y + 2;
+        assert_foreground_selection(
+            &buffer,
+            (popup.x + 1)..(popup.x + popup.width - 1),
+            row,
+            theme::ELEVATED,
+            "settings",
+        );
+        for x in (popup.x + 1)..(popup.x + popup.width - 1) {
+            let cell = &buffer[(x, row)];
+            if cell.symbol().trim().is_empty() {
+                continue;
+            }
+            assert_eq!(
+                cell.style().fg,
+                Some(theme::ACCENT),
+                "settings: selected glyph {:?} at x={x} keeps its fill-only emphasis",
+                cell.symbol()
+            );
+        }
+    }
+
+    /// With pixel chrome off the filled accent bar is still the selection style.
+    #[test]
+    fn overlays_keep_the_accent_bar_without_pixel_chrome() {
+        let mut mission_app = sample_app();
+        mission_app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
+        let mission_buffer = draw_buffer(&mut mission_app, 120, 40);
+        let card = mission_app.mission_card_rects[0].0;
+        let marker = &mission_buffer[(card.x, card.y)];
+        assert_eq!(marker.style().bg, Some(theme::ACCENT), "mission marker");
+        assert_eq!(marker.style().fg, Some(theme::BG), "mission marker");
+
+        let mut picker_app = app_with_fixture_skill();
+        picker_app.open_skill_picker();
+        let picker_buffer = draw_buffer(&mut picker_app, 120, 40);
+        let picker =
+            skill_picker_area(&picker_app.layout, &picker_app.picker).expect("picker open");
+        let marker = &picker_buffer[(picker.x + 1, picker.y + 1)];
+        assert_eq!(marker.style().bg, Some(theme::ACCENT), "picker marker");
+        assert_eq!(marker.style().fg, Some(theme::BG), "picker marker");
     }
 
     #[test]

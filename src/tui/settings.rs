@@ -560,7 +560,11 @@ impl SettingsPane {
     }
 
     /// Renders the centered overlay.
-    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    ///
+    /// `pixel_chrome` moves the selected row's emphasis from its fill into the
+    /// foreground: Kitty draws the overlay card above cell backgrounds, so a
+    /// filled row loses its only visible selection cue there.
+    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, pixel_chrome: bool) {
         self.hitboxes.clear();
         let Some(popup) = self.popup_area(area) else {
             return;
@@ -608,7 +612,7 @@ impl SettingsPane {
             for (row_index, row) in rows.iter().enumerate().skip(self.scroll).take(body_height) {
                 let y = body.y + (row_index - self.scroll) as u16;
                 let rect = Rect::new(body.x, y, body.width, 1);
-                self.render_row(frame, rect, row);
+                self.render_row(frame, rect, row, pixel_chrome);
                 if let Some(target) = row.target {
                     self.hitboxes.push((rect, target));
                 }
@@ -618,7 +622,7 @@ impl SettingsPane {
         self.render_footer(frame, footer);
     }
 
-    fn render_row(&self, frame: &mut Frame<'_>, rect: Rect, row: &Row) {
+    fn render_row(&self, frame: &mut Frame<'_>, rect: Rect, row: &Row, pixel_chrome: bool) {
         let line = match &row.kind {
             RowKind::Header(text) => Line::from(vec![
                 Span::styled("── ", theme::border()),
@@ -642,10 +646,14 @@ impl SettingsPane {
                     theme::muted()
                 };
                 let value_style = if selected {
-                    Style::default()
-                        .fg(theme::TEXT)
-                        .bg(theme::ELEVATED)
-                        .add_modifier(Modifier::BOLD)
+                    if pixel_chrome {
+                        theme::accent_bold()
+                    } else {
+                        Style::default()
+                            .fg(theme::TEXT)
+                            .bg(theme::ELEVATED)
+                            .add_modifier(Modifier::BOLD)
+                    }
                 } else if *readonly {
                     theme::muted()
                 } else {
@@ -996,7 +1004,7 @@ mod tests {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| pane.render(frame, frame.area()))
+            .draw(|frame| pane.render(frame, frame.area(), false))
             .unwrap();
         buffer_text(terminal.backend().buffer())
     }

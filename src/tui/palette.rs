@@ -14,7 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
@@ -350,7 +350,12 @@ pub fn overlay_area(area: Rect, palette: &CommandPalette) -> Option<Rect> {
 }
 
 /// Draws the palette as a centered elevated overlay over `area`.
-pub fn render(frame: &mut Frame<'_>, area: Rect, palette: &CommandPalette) {
+///
+/// `selection` is chosen by the caller because the palette can sit over pixel
+/// chrome. Kitty draws a negative-z card above cell backgrounds but below
+/// glyphs, so a filled selected row loses its bar there; the caller passes a
+/// foreground-only style in that case.
+pub fn render(frame: &mut Frame<'_>, area: Rect, palette: &CommandPalette, selection: Style) {
     let Some(overlay) = overlay_area(area, palette) else {
         return;
     };
@@ -385,6 +390,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, palette: &CommandPalette) {
                     &palette.matches[*index],
                     *index == palette.selected,
                     inner_width,
+                    selection,
                 ),
             })
             .collect()
@@ -429,28 +435,20 @@ fn display_rows(palette: &CommandPalette) -> Vec<DisplayRow> {
     rows
 }
 
-fn match_line(hit: &PaletteMatch, selected: bool, width: usize) -> Line<'static> {
+fn match_line(hit: &PaletteMatch, selected: bool, width: usize, selection: Style) -> Line<'static> {
     // The card already paints `theme::elevated()`, so row text must not carry a
     // surface of its own: a span background overrides the card's, and the
     // selected row would show the surface behind the overlay instead of the
     // accent bar.
-    let base = if selected {
-        theme::selected()
-    } else {
-        theme::body()
-    };
+    let base = if selected { selection } else { theme::body() };
     // On the selected row the card is the accent bar, so the shortcut stays
     // readable with the bar's own colours rather than `theme::selected()`.
-    let shortcut = if selected {
-        theme::selected()
-    } else {
-        theme::muted()
-    };
+    let shortcut = if selected { selection } else { theme::muted() };
     let mut spans = vec![Span::styled(
         if selected { "▸ " } else { "  " },
         theme::accent_bold(),
     )];
-    spans.extend(label_spans(hit, selected));
+    spans.extend(label_spans(hit, selected, selection));
     let used = 2 + hit.entry.label.width() + hit.entry.shortcut.width();
     let padding = width.saturating_sub(used);
     if padding > 0 {
@@ -460,14 +458,10 @@ fn match_line(hit: &PaletteMatch, selected: bool, width: usize) -> Line<'static>
     Line::from(spans)
 }
 
-fn label_spans(hit: &PaletteMatch, selected: bool) -> Vec<Span<'static>> {
-    let base = if selected {
-        theme::selected()
-    } else {
-        theme::body()
-    };
+fn label_spans(hit: &PaletteMatch, selected: bool, selection: Style) -> Vec<Span<'static>> {
+    let base = if selected { selection } else { theme::body() };
     let highlight = if selected {
-        theme::selected().add_modifier(Modifier::UNDERLINED)
+        selection.add_modifier(Modifier::UNDERLINED)
     } else {
         theme::accent_bold()
     };
@@ -622,7 +616,7 @@ mod tests {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| render(frame, frame.area(), &palette))
+            .draw(|frame| render(frame, frame.area(), &palette, theme::selected()))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let mut text = String::new();

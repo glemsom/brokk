@@ -724,6 +724,14 @@ for the card. Renderers expose their popup rectangle
 `popup_area`, and the skill-picker area) so the pixel card and the text card
 always match.
 
+Overlay selections follow the visible-surface rule. `theme::selection(pixel_chrome)`
+is the single source of the selected-row style: with pixel chrome off it is the
+filled accent bar; with pixel chrome on it is a foreground-only bold accent, so
+the command palette, mission control, the skill picker, the `@` autocomplete,
+and settings keep their selection visible when the card image hides cell
+backgrounds. Fuzzy-match fragments stay underlined on the selected palette row
+in both modes.
+
 Identifier and cache rules:
 
 - `place` reuses the existing `ImageId` when the content hash is unchanged, so

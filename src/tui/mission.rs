@@ -197,6 +197,7 @@ pub fn render(
     area: Rect,
     mission: &MissionControl,
     cards: &[MissionCard],
+    selection: Style,
 ) -> MissionRects {
     let Some(overlay) = overlay_area(area, cards.len()) else {
         return MissionRects::default();
@@ -240,6 +241,7 @@ pub fn render(
                 card,
                 selected,
                 width.saturating_sub(close_width as usize),
+                selection,
             ))
             .style(theme::panel()),
             rect,
@@ -252,11 +254,7 @@ pub fn render(
                 close_width,
                 1,
             );
-            let style = if selected {
-                theme::selected()
-            } else {
-                theme::faint()
-            };
+            let style = if selected { selection } else { theme::faint() };
             frame.render_widget(Paragraph::new(Span::styled(" ×", style)), close);
             rects.close_rects.push((close, card.tab_id));
         }
@@ -265,7 +263,12 @@ pub fn render(
     rects
 }
 
-fn card_lines(card: &MissionCard, selected: bool, width: usize) -> Vec<Line<'static>> {
+fn card_lines(
+    card: &MissionCard,
+    selected: bool,
+    width: usize,
+    selection: Style,
+) -> Vec<Line<'static>> {
     let marker = if selected { "▸ " } else { "  " };
     let role = format!(" ({})", card.role);
     let status = card.status.as_str();
@@ -282,13 +285,7 @@ fn card_lines(card: &MissionCard, selected: bool, width: usize) -> Vec<Line<'sta
     let pad = width.saturating_sub(left_width + status_width).max(1);
 
     let (marker_style, name_style, role_style, status_style, base) = if selected {
-        (
-            theme::selected(),
-            theme::selected(),
-            theme::selected(),
-            theme::selected(),
-            theme::selected(),
-        )
+        (selection, selection, selection, selection, selection)
     } else {
         (
             theme::accent_bold(),
@@ -315,19 +312,11 @@ fn card_lines(card: &MissionCard, selected: bool, width: usize) -> Vec<Line<'sta
             ),
             width,
         ),
-        if selected {
-            theme::selected()
-        } else {
-            theme::muted()
-        },
+        if selected { selection } else { theme::muted() },
     ));
     let third = Line::from(Span::styled(
         fit(&format!("  last  {}", card.activity), width),
-        if selected {
-            theme::selected()
-        } else {
-            theme::faint()
-        },
+        if selected { selection } else { theme::faint() },
     ));
 
     vec![first, second, third]

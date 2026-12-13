@@ -166,6 +166,21 @@ pub fn selected() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// Selected row in an overlay.
+///
+/// With pixel chrome off this is the filled accent bar. Kitty draws a negative-z
+/// card above cell backgrounds but below glyphs, so on a graphical terminal the
+/// fill disappears and only [`selected`]'s near-black foreground survives.
+/// When `pixel_chrome` is true the selection moves entirely into the foreground
+/// and the row paints no fill of its own.
+pub fn selection(pixel_chrome: bool) -> Style {
+    if pixel_chrome {
+        accent_bold()
+    } else {
+        selected()
+    }
+}
+
 /// Hover highlight for clickable transcript controls. Reads as interactive
 /// without competing with the bright selection colour.
 pub fn hover() -> Style {
@@ -293,6 +308,18 @@ mod tests {
         assert_eq!(SELECTION_BG, ACCENT);
         assert_eq!(SELECTION_FG, BG);
         assert_ne!(SELECTION_FG, SELECTION_BG);
+    }
+
+    #[test]
+    fn overlay_selection_moves_from_fill_to_foreground_under_pixel_chrome() {
+        let bar = selection(false);
+        assert_eq!(bar.fg, Some(BG));
+        assert_eq!(bar.bg, Some(ACCENT));
+
+        let foreground = selection(true);
+        assert_eq!(foreground.fg, Some(ACCENT));
+        assert_eq!(foreground.bg, None, "pixel chrome hides a row's own fill");
+        assert!(foreground.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
