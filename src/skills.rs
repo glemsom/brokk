@@ -224,22 +224,17 @@ impl SkillLoader {
 
     /// The catalog rendered into the system prompt.
     ///
-    /// Lists each skill's name, absolute `SKILL.md` path, and description. With
-    /// loading disabled or no skills, this is [`empty_catalog`].
+    /// Lists each skill's name and description only, so discovery carries no
+    /// filesystem paths or provenance; the activation payload supplies the
+    /// skill directory. With loading disabled or no skills, this is
+    /// [`empty_catalog`].
     pub fn catalog(&self) -> String {
         if !self.enabled || self.skills.is_empty() {
             return empty_catalog();
         }
         self.skills
             .iter()
-            .map(|skill| {
-                format!(
-                    "- {} ({}) — {}",
-                    skill.name,
-                    skill.path().display(),
-                    skill.description
-                )
-            })
+            .map(|skill| format!("- {} — {}", skill.name, skill.description))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -1004,16 +999,46 @@ mod tests {
     }
 
     #[test]
-    fn catalog_lists_names_descriptions_and_absolute_paths() {
+    fn catalog_lists_only_names_and_descriptions() {
         let (_tmp, user, workspace) = fixture();
         write_skill(&user, "deploy", deploy());
         let loader = SkillLoader::with_roots(&user, &workspace);
-        let catalog = loader
-            .catalog()
-            .replace(&user.display().to_string(), "/skills");
+
+        let catalog = loader.catalog();
 
         insta::assert_snapshot!(catalog, @r###"
-        - deploy (/skills/deploy/SKILL.md) — Deploy the app to staging
+        - deploy — Deploy the app to staging
+        "###);
+        assert!(!catalog.contains("SKILL.md"), "{catalog}");
+        assert!(!catalog.contains(&user.display().to_string()), "{catalog}");
+        assert!(!catalog.contains('('), "{catalog}");
+    }
+
+    #[test]
+    fn catalog_keeps_workspace_precedence_and_alphabetical_order() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "zebra",
+            "---\nname: zebra\ndescription: User zebra\n---\nbody\n",
+        );
+        write_skill(&user, "deploy", deploy());
+        write_skill(
+            &workspace,
+            "deploy",
+            "---\nname: deploy\ndescription: Workspace deploy\n---\nbody\n",
+        );
+        write_skill(
+            &workspace,
+            "alpha",
+            "---\nname: alpha\ndescription: Workspace alpha\n---\nbody\n",
+        );
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        insta::assert_snapshot!(loader.catalog(), @r###"
+        - alpha — Workspace alpha
+        - deploy — Workspace deploy
+        - zebra — User zebra
         "###);
     }
 
