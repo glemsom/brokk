@@ -1,0 +1,53 @@
+---
+source: src/tui/mod.rs
+expression: text
+---
+                                                                                                                                                                                    
+   ▸ main (main orchestrator)                                                                                                                                                       
+                                                                                                                                                                                    
+                                                                                                                                                                                    
+                                               ██████  ██████   ██████  ██   ██ ██   ██                                                                                             
+                                               ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                                                                                              
+                                               ██████  ██████  ██    ██ █████   █████                                                                                               
+                                               ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                                                                                              
+                                               ██████  ██   ██  ██████  ██   ██ ██   ██                                                                                             
+                                                   terminal-native coding assistant                                                                                                 
+                                                                                                                                                                                    
+                                                         Ready when you are.                                                                                                        
+                                                                                                                                                                                    
+                                         Enter send    @ files    / skills    ⇧Enter newline                                                                                        
+                                                                                                                                                                                    
+                             workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated                                                                            
+                                                                                                                                                                                    
+                                                                                                                                                                                    
+                                                                                                                                        ╭ SANDBOX POSTURE ───────────────────────╮  
+                                                                                                                                        │🛡 BUBBLEWRAP (isolated)                 │  
+                                                                                                                                        │Writable  workspace + tmp               │  
+                                                                                                                                        │Network: shared / unfiltered            │  
+                                                                                                                                        ╰────────────────────────────────────────╯  
+                                                                                                                                                                                    
+                                                                                                                                        ╭ TELEMETRY ─────────────────────────────╮  
+                                                                                                                                        │Model  gpt-5                            │  
+                                                                                                                                        │CONTEXT             TURNS               │  
+                                                                                                                                        │— / 200.0k          0 / 250             │  
+                                                                                                                                        │▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱ ▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱│  
+                                                                                                                                        │—                   250 left            │  
+                                                                                                                                        │                                        │  
+                                                                                                                                        │in — · out —                            │  
+                                                                                                                                        │                                        │  
+                                                                                                                                        │                                        │  
+                                                                                                                                        ╰────────────────────────────────────────╯  
+                                                                                                                                                                                    
+                                                                                                                                        ╭ SKILLS INVOKED ────────────────────────╮  
+                                                                                                                                        │— none this session                     │  
+                                                                                                                                        │                                        │  
+                                                                                                                                        │                                        │  
+                                                                                                                                        ╰────────────────────────────────────────╯  
+                                                                                                                                                                                    
+   drag to copy · PgUp/PgDn scroll                                                                                                                                                  
+                                                                                                                                                                                    
+                                                                                                                                                                                    
+   Ask Brokk anything…                                                                                                                                                              
+                                                                                                                                                                                    
+                                                                                                                                                                                    
+  Enter send   Shift+Enter newline   @ files   / skills   ·  busy → queued                              Esc interrupt · Ctrl+C quit · Ctrl+K commands · Ctrl+S settings · F6 copy
