@@ -117,23 +117,26 @@ impl App {
     }
 
     /// Takes the prompts whose turns became due, for the event loop to start.
-    pub fn drain_pending_dispatches(&mut self) -> Vec<(usize, QueuedMessage)> {
+    pub fn drain_pending_dispatches(&mut self) -> Vec<(TabId, QueuedMessage)> {
         std::mem::take(&mut self.pending_dispatches)
     }
 
     /// Starts every due queued turn, restoring the queue entry on failure.
-    pub(crate) fn dispatch_pending(&mut self, ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>) {
-        for (index, message) in self.drain_pending_dispatches() {
+    ///
+    /// Targets are resolved by stable identity at dispatch time. A queued
+    /// message for a tab removed in the meantime is dropped safely.
+    pub(crate) fn dispatch_pending(&mut self, ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>) {
+        for (id, message) in self.drain_pending_dispatches() {
             if let Err(error) = self.start_turn_in_with_attachments(
-                index,
+                id,
                 message.text.clone(),
                 message.attachments.clone(),
                 ui_tx,
             ) {
-                if let Some(tab) = self.tabs.get_mut(index) {
+                if let Some(tab) = self.tab_mut(id) {
                     tab.queue.push_front(message);
                 }
-                self.apply_agent_event(index, AgentEvent::Error(error.to_string()));
+                self.apply_agent_event(id, AgentEvent::Error(error.to_string()));
             }
         }
     }
@@ -151,13 +154,14 @@ impl App {
                 None
             }
             SubagentUiEvent::Event { id, event } => {
-                if let Some(index) = self.subagent_tabs.get(&id).copied() {
-                    self.apply_agent_event(index, event);
+                if let Some(tab_id) = self.subagent_tabs.get(&id).copied() {
+                    self.apply_agent_event(tab_id, event);
                 }
                 None
             }
             SubagentUiEvent::Finished { id, state } => {
-                let index = self.subagent_tabs.get(&id).copied()?;
+                let tab_id = self.subagent_tabs.get(&id).copied()?;
+                let index = self.tab_index(tab_id)?;
                 let name = {
                     let tab = &mut self.tabs[index];
                     // A queued follow-up may already have started on this
@@ -181,14 +185,14 @@ impl App {
                 // Running finishes are not a terminal transition.
                 match state {
                     JobState::Done => {
-                        self.raise_subagent_toast(index, false);
+                        self.raise_subagent_toast(tab_id, false);
                         Some(FinishedSubagent {
                             name,
                             failed: false,
                         })
                     }
                     JobState::Failed => {
-                        self.raise_subagent_toast(index, true);
+                        self.raise_subagent_toast(tab_id, true);
                         Some(FinishedSubagent { name, failed: true })
                     }
                     JobState::Running => None,
@@ -224,9 +228,9 @@ impl App {
             kind: BlockKind::User,
             body: info.prompt,
         });
-        let index = self.tabs.len();
+        let tab_id = tab.id;
         self.tabs.push(tab);
-        self.subagent_tabs.insert(info.id.clone(), index);
+        self.subagent_tabs.insert(info.id.clone(), tab_id);
         self.set_status(
             format!("subagent {} spawned", info.id),
             Duration::from_secs(3),

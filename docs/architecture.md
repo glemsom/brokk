@@ -457,7 +457,15 @@ The TUI owns:
 
 - top rail: a single row of tabs: main agent tab first, subagent tabs after;
   click switches; each tab shows name + short role/description. No model,
-  renderer, or workspace chip.
+  renderer, or workspace chip. Every tab carries a process-unique `TabId`
+  (`src/tui/mod.rs`) that is independent of its rail position: subagent
+  spawn/event/finish routing, queued dispatches, completion-toast targets, tab
+  hitboxes, and mission-control cards all target that identity in production,
+  and only rendering/ordinal navigation resolves it back to a position.
+  `App::remove_tab` is currently a crate-private seam exercised by tests (with
+  tab-closing UI deferred to a later ticket); because routing is identity-based,
+  late events or clicks for a removed tab are already ignored and can never
+  focus or update a different tab.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
 - right rail: trust panel with model, posture, cache hit, tokens in/out,
   context bar, turns/cap, tok/s and cost when available, workspace name + session
@@ -944,10 +952,10 @@ Cards are derived from the same state the rail and trust panel render:
 The overlay is a centered elevated card, dimmed through the existing overlay
 chrome plan when graphics are usable, and identical in text-only mode. Card
 rows are ordinary cells; the renderer returns one screen-space rectangle per
-card, which `App::compose_interaction` registers as
-`HitboxAction::MissionCard(index)` with `PRIORITY_OVERLAY`. Up/Down move the
-selection, Enter and a click both activate it, and Esc (or a second `F3`)
-closes. A single-tab session behaves the same way.
+card paired with that card's stable `TabId`, which `App::compose_interaction`
+registers as `HitboxAction::MissionCard(TabId)` with `PRIORITY_OVERLAY`.
+Up/Down move the selection, Enter and a click both activate it, and Esc (or a
+second `F3`) closes. A single-tab session behaves the same way.
 
 Subagent completion and failure raise toasts from the `Finished` bridge event.
 `ToastStack` keeps insertion order, caps at `MAX_TOASTS = 3` (oldest dropped
@@ -957,7 +965,7 @@ tests. Hovering a toast pauses its timer and leaving resumes it by shifting
 `created` forward by the hovered span; hover is resolved from the previous
 frame's toast rectangles and never starts a selection. A click is
 `HitboxAction::FocusToast(id)` with overlay priority: it dismisses that toast
-and activates its `target_tab`. Toasts render only inside the main/transcript
+and activates its `TabId` target. Toasts render only inside the main/transcript
 area, which the layout always ends above the composer, so they cannot cover
 it.
 

@@ -211,9 +211,31 @@ impl QueuedMessage {
     }
 }
 
+/// Stable identity for one agent tab.
+///
+/// The id is independent of the tab's position in the rail. All event,
+/// dispatch, toast, and click routing uses the id; only rendering and ordinal
+/// navigation look up the current index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabId(u64);
+
+impl TabId {
+    /// Allocates a fresh process-wide identity.
+    ///
+    /// Identity only needs to be unique within one live TUI; a global counter
+    /// keeps every tab constructor (including test fixtures) from ever
+    /// reusing an id.
+    fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// One agent tab in the top rail.
 #[derive(Clone)]
 pub struct AgentTab {
+    /// Stable identity, independent of the rail position.
+    pub id: TabId,
     /// Agent name (`main` for the orchestrator).
     pub name: String,
     /// Short role description shown next to the tab.
@@ -266,6 +288,7 @@ pub struct AgentTab {
 impl std::fmt::Debug for AgentTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentTab")
+            .field("id", &self.id)
             .field("name", &self.name)
             .field("role", &self.role)
             .field("blocks", &self.blocks.len())
@@ -279,6 +302,7 @@ impl AgentTab {
     /// Creates an empty agent tab.
     pub fn new(name: impl Into<String>, role: impl Into<String>) -> Self {
         Self {
+            id: TabId::next(),
             name: name.into(),
             role: role.into(),
             status: TabStatus::Idle,
@@ -559,8 +583,8 @@ pub struct App {
     pub autocomplete: Autocomplete,
     /// Queued messages that became due when their tab's turn ended; the event
     /// loop drains these and calls [`App::start_turn_in`]. Subagent tabs use the
-    /// same seam.
-    pending_dispatches: Vec<(usize, QueuedMessage)>,
+    /// same seam. Targets are stable tab identities, never rail positions.
+    pending_dispatches: Vec<(TabId, QueuedMessage)>,
     /// Values shown in the trust rail.
     pub trust: TrustInfo,
     /// Copy affordances placed by the trust rail on the last frame.
@@ -572,8 +596,9 @@ pub struct App {
     pub interaction: InteractionRegistry,
     /// The hitbox under the pointer (visual only; never starts a selection).
     pub hover_hitbox: Option<Hitbox>,
-    /// Tab index under the pointer, for hover styling and the tooltip.
-    pub hover_tab: Option<usize>,
+    /// Rail position under the pointer, for hover styling and the tooltip.
+    /// This is a position, not a stable tab identity.
+    pub hover_tab_index: Option<usize>,
     /// Last hovered tab rectangle, used to anchor the tooltip.
     pub hover_tab_rect: Option<Rect>,
     /// Keyboard focus index into the transcript's interactive hitboxes.
@@ -603,10 +628,11 @@ pub struct App {
     pub rendered_rows: Vec<String>,
     /// Last frame's layout.
     pub layout: LayoutAreas,
-    /// Clickable tab rectangles with their tab index.
-    pub tab_hitboxes: Vec<(Rect, usize)>,
-    /// Subagent job id -> tab index, so manager events can find their tab.
-    subagent_tabs: HashMap<String, usize>,
+    /// Clickable tab rectangles with their stable tab identity.
+    pub tab_hitboxes: Vec<(Rect, TabId)>,
+    /// Subagent job id -> tab identity, so manager events can find their tab
+    /// even after other tabs are removed.
+    subagent_tabs: HashMap<String, TabId>,
     /// Transient footer status.
     pub status: Option<StatusLine>,
     /// Open settings overlay, if any.
@@ -615,8 +641,9 @@ pub struct App {
     pub mission: MissionControl,
     /// Capped subagent completion/failure toasts.
     pub toasts: ToastStack,
-    /// Card rectangles drawn by mission control on the last frame.
-    pub mission_card_rects: Vec<Rect>,
+    /// Card rectangles drawn by mission control on the last frame, with the
+    /// stable tab identity each card activates.
+    pub mission_card_rects: Vec<(Rect, TabId)>,
     /// Toast rectangles and ids drawn on the last frame.
     pub toast_hitboxes: Vec<(Rect, mission::ToastId)>,
     /// Last frame's full viewport (used to dim behind overlays).
@@ -708,7 +735,7 @@ impl App {
             transcript_hitboxes: Vec::new(),
             interaction: InteractionRegistry::new(),
             hover_hitbox: None,
-            hover_tab: None,
+            hover_tab_index: None,
             hover_tab_rect: None,
             transcript_focus: None,
             pointer_shape: PointerShape::Default,
@@ -944,6 +971,21 @@ impl App {
         &self.tabs[self.active_tab.min(self.tabs.len() - 1)]
     }
 
+    /// The current rail position of a stable tab identity.
+    pub fn tab_index(&self, id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    /// The stable identity at a rail position.
+    pub fn tab_id_at(&self, index: usize) -> Option<TabId> {
+        self.tabs.get(index).map(|tab| tab.id)
+    }
+
+    /// The mutable tab for a stable identity.
+    pub(crate) fn tab_mut(&mut self, id: TabId) -> Option<&mut AgentTab> {
+        self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
+
     /// Scrolls by `delta` rows (positive scrolls down).
     pub fn scroll_by(&mut self, delta: isize) {
         let limit = self.max_scroll as isize;
@@ -1162,26 +1204,73 @@ impl App {
         AppAction::Copy(value)
     }
 
+    /// Resets the per-view state after the active tab or its position changes.
+    /// Shared by tab activation and removal so the two paths cannot diverge.
+    fn reset_tab_view(&mut self, clear_images: bool, close_picker: bool) {
+        if clear_images {
+            self.clear_inline_images();
+        }
+        self.scroll = 0;
+        self.follow_tail = true;
+        self.selection.clear();
+        self.transcript_focus = None;
+        self.hover_hitbox = None;
+        self.hover_tab_index = None;
+        self.hover_tab_rect = None;
+        if close_picker {
+            self.picker.close();
+        }
+    }
+
     /// Switches to a tab by index.
     pub fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
-            if index != self.active_tab {
-                self.clear_inline_images();
-            }
+            let switched = index != self.active_tab;
             self.active_tab = index;
-            self.scroll = 0;
-            self.follow_tail = true;
-            self.selection.clear();
-            self.transcript_focus = None;
-            self.hover_hitbox = None;
-            self.hover_tab = None;
-            self.hover_tab_rect = None;
             // Subagent tabs have no slash-command UI; leaving main closes any
             // picker that was already open.
-            if index != 0 {
-                self.picker.close();
+            self.reset_tab_view(switched, index != 0);
+        }
+    }
+
+    /// Switches to a tab by stable identity. Missing ids are ignored so a late
+    /// click for a removed tab never focuses a different one.
+    pub fn activate_tab_id(&mut self, id: TabId) {
+        if let Some(index) = self.tab_index(id) {
+            self.activate_tab(index);
+        }
+    }
+
+    /// Removes a non-main agent tab by identity and keeps the active position on
+    /// a surviving tab.
+    ///
+    /// Routing tables drop the removed identity, so later events or clicks for
+    /// it are ignored. The main tab is never removed here. This is a crate seam
+    /// for tests and the upcoming tab-removal UI, not a user-facing action yet.
+    // Used by tests now; becomes a production path with tab closing (#48).
+    #[allow(dead_code)]
+    pub(crate) fn remove_tab(&mut self, id: TabId) -> Option<AgentTab> {
+        let index = self.tab_index(id)?;
+        if index == 0 || self.tabs.len() <= 1 {
+            return None;
+        }
+        let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
+        let removed = self.tabs.remove(index);
+        self.subagent_tabs.retain(|_, tab_id| *tab_id != id);
+
+        match active_id {
+            Some(active) if active != id => {
+                if let Some(active_index) = self.tab_index(active) {
+                    self.active_tab = active_index;
+                }
+            }
+            _ => {
+                self.active_tab = index.min(self.tabs.len().saturating_sub(1));
+                let close_picker = self.active_tab != 0;
+                self.reset_tab_view(true, close_picker);
             }
         }
+        Some(removed)
     }
 
     /// Records a skill invocation in the trust rail.
@@ -1351,8 +1440,8 @@ impl App {
         // global shortcut runs, so Esc never interrupts a turn just to close
         // a hover affordance.
         if key.code == KeyCode::Esc {
-            if self.hover_tab.is_some() || self.hover_tab_rect.is_some() {
-                self.hover_tab = None;
+            if self.hover_tab_index.is_some() || self.hover_tab_rect.is_some() {
+                self.hover_tab_index = None;
                 self.hover_tab_rect = None;
                 return AppAction::None;
             }
@@ -1581,7 +1670,7 @@ impl App {
         &mut self,
         skill: Skill,
         args: String,
-        ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+        ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
         let index = self.active_tab;
         self.record_skill_invocation(&skill);
@@ -1924,14 +2013,14 @@ impl App {
                 self.hover_toast_at(mouse.column, mouse.row, Instant::now());
                 let hit = self.interaction.hit(mouse.column, mouse.row).cloned();
                 self.hover_hitbox = hit.clone();
-                if let Some((index, rect)) = hit.as_ref().and_then(|hit| match &hit.action {
-                    HitboxAction::ActivateTab(index) => Some((*index, hit.rect)),
+                if let Some((id, rect)) = hit.as_ref().and_then(|hit| match &hit.action {
+                    HitboxAction::ActivateTab(id) => Some((*id, hit.rect)),
                     _ => None,
                 }) {
-                    self.hover_tab = Some(index);
+                    self.hover_tab_index = self.tab_index(id);
                     self.hover_tab_rect = Some(rect);
                 } else {
-                    self.hover_tab = None;
+                    self.hover_tab_index = None;
                     self.hover_tab_rect = None;
                 }
                 return AppAction::None;
@@ -2018,8 +2107,8 @@ impl App {
                 }
                 AppAction::Copy(value.clone())
             }
-            HitboxAction::ActivateTab(index) => {
-                self.activate_tab(*index);
+            HitboxAction::ActivateTab(id) => {
+                self.activate_tab_id(*id);
                 AppAction::None
             }
             HitboxAction::Expand { key } => {
@@ -2058,15 +2147,14 @@ impl App {
                 AppAction::OpenLink(target.clone())
             }
             HitboxAction::Retry { call_id } => self.retry_failed_call(call_id),
-            HitboxAction::MissionCard(index) => {
-                let index = *index;
+            HitboxAction::MissionCard(id) => {
                 self.mission.close();
-                self.activate_tab(index);
+                self.activate_tab_id(*id);
                 AppAction::None
             }
             HitboxAction::FocusToast(id) => {
                 if let Some(toast) = self.toasts.dismiss(*id) {
-                    self.activate_tab(toast.target_tab);
+                    self.activate_tab_id(toast.target_tab);
                 }
                 AppAction::None
             }
@@ -2240,9 +2328,9 @@ impl App {
         self.interaction.clear();
 
         let mut hitboxes = self.transcript_hitboxes.clone();
-        hitboxes.extend(self.tab_hitboxes.iter().map(|(rect, index)| Hitbox {
+        hitboxes.extend(self.tab_hitboxes.iter().map(|(rect, id)| Hitbox {
             rect: *rect,
-            action: HitboxAction::ActivateTab(*index),
+            action: HitboxAction::ActivateTab(*id),
             priority: PRIORITY_CONTROL,
             z: 1,
         }));
@@ -2313,7 +2401,7 @@ impl App {
     pub fn start_turn(
         &mut self,
         prompt: String,
-        ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+        ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
         // A new turn uses the catalog as it stands now (including a rescan the
         // picker just performed).
@@ -2325,23 +2413,24 @@ impl App {
             .catalog();
         self.refresh_system_prompt(&catalog);
 
-        let index = self.active_tab;
+        let id = self.active().id;
         let attachments = std::mem::take(&mut self.attachments);
-        let result = self.start_turn_in_with_attachments(index, prompt, attachments.clone(), ui_tx);
+        let result = self.start_turn_in_with_attachments(id, prompt, attachments.clone(), ui_tx);
         if result.is_err() {
             self.attachments = attachments;
         }
         result
     }
 
-    /// Starts a turn in a specific tab (queued dispatches, subagent tabs).
+    /// Starts a turn in a specific tab identified by stable identity (queued
+    /// dispatches, subagent tabs).
     pub fn start_turn_in(
         &mut self,
-        index: usize,
+        id: TabId,
         prompt: String,
-        ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+        ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
-        self.start_turn_in_with_attachments(index, prompt, Vec::new(), ui_tx)
+        self.start_turn_in_with_attachments(id, prompt, Vec::new(), ui_tx)
     }
 
     /// Starts a turn with image attachments in a specific tab.
@@ -2350,14 +2439,15 @@ impl App {
     /// disabled; no turn starts and no image is dropped.
     pub fn start_turn_in_with_attachments(
         &mut self,
-        index: usize,
+        id: TabId,
         prompt: String,
         attachments: Vec<Attachment>,
-        ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+        ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
-        if index >= self.tabs.len() {
-            anyhow::bail!("unknown tab {index}");
-        }
+        let Some(index) = self.tab_index(id) else {
+            anyhow::bail!("unknown tab {id:?}");
+        };
+        let tab_id = id;
 
         if !attachments.is_empty() {
             let vision = self
@@ -2435,7 +2525,7 @@ impl App {
         } = handle;
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
-                if tx.send((index, event)).is_err() {
+                if tx.send((tab_id, event)).is_err() {
                     break;
                 }
             }
@@ -2457,11 +2547,12 @@ impl App {
         self.scroll_to_end();
     }
 
-    /// Applies one agent event for `index` to the UI state.
-    pub fn apply_agent_event(&mut self, index: usize, event: AgentEvent) {
-        if index >= self.tabs.len() {
+    /// Applies one agent event for the tab with stable identity `id` to the UI
+    /// state. Late events for a removed tab are ignored.
+    pub fn apply_agent_event(&mut self, id: TabId, event: AgentEvent) {
+        let Some(index) = self.tab_index(id) else {
             return;
-        }
+        };
         let is_active = index == self.active_tab;
         let mut scroll = false;
 
@@ -2629,7 +2720,7 @@ impl App {
                     self.trust.elapsed = Some(started.elapsed());
                 }
                 if let Some(message) = queued {
-                    self.pending_dispatches.push((index, message));
+                    self.pending_dispatches.push((id, message));
                 }
                 scroll = is_active;
             }
@@ -2674,7 +2765,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
     app.set_capabilities(capabilities);
     let mut subagent_events = app.deps.subagent_events.take();
     let mut skill_invocations = app.deps.skill_invocations.take();
-    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
     let result = event_loop(
         &mut terminal,
         &mut app,
@@ -2689,7 +2780,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
     result
 }
 
-type UiEvents = mpsc::UnboundedReceiver<(usize, AgentEvent)>;
+type UiEvents = mpsc::UnboundedReceiver<(TabId, AgentEvent)>;
 type SubagentEvents = mpsc::UnboundedReceiver<SubagentUiEvent>;
 type SkillInvocations = mpsc::UnboundedReceiver<(String, String)>;
 
@@ -2710,7 +2801,7 @@ async fn next_skill_invocation(rx: &mut Option<SkillInvocations>) -> Option<(Str
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
-    ui_tx: &mpsc::UnboundedSender<(usize, AgentEvent)>,
+    ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ui_rx: &mut UiEvents,
     subagent_rx: &mut Option<SubagentEvents>,
     skill_rx: &mut Option<SkillInvocations>,
@@ -3066,7 +3157,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
     let mut hitboxes = Vec::new();
     for (index, tab) in app.tabs.iter().enumerate() {
         let active = index == app.active_tab;
-        let hovered = app.hover_tab == Some(index);
+        let hovered = app.hover_tab_index == Some(index);
         let label = if active {
             format!(" ▸ {} ", tab.name)
         } else {
@@ -3119,7 +3210,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
                 ),
             );
         }
-        hitboxes.push((Rect::new(x, row.y, total, 1), index));
+        hitboxes.push((Rect::new(x, row.y, total, 1), tab.id));
         x += total + 1;
     }
     app.tab_hitboxes = hitboxes;
@@ -3129,7 +3220,7 @@ fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
     if app.settings.is_some() || app.palette.open || app.picker.open || app.autocomplete.is_open() {
         return;
     }
-    let Some(index) = app.hover_tab else {
+    let Some(index) = app.hover_tab_index else {
         return;
     };
     let Some(tab) = app.tabs.get(index) else {
@@ -4197,7 +4288,7 @@ mod tests {
             local.display()
         );
 
-        app.apply_agent_event(0, AgentEvent::AssistantComplete(body));
+        app.apply_agent_event(app.tabs[0].id, AgentEvent::AssistantComplete(body));
 
         let artifact = build_transcript_rows(&app.tabs[0], 80);
         assert_eq!(artifact.images.len(), 1, "only the local image renders");
@@ -4996,7 +5087,7 @@ mod tests {
         // Active tab, idle tab, and hovered idle tab all share the rail.
         for (active, hovered) in [(0, None), (1, Some(0)), (1, None)] {
             app.active_tab = active;
-            app.hover_tab = hovered;
+            app.hover_tab_index = hovered;
             app.hover_tab_rect = hovered.map(|index| {
                 draw_buffer(&mut app, 120, 40);
                 app.tab_hitboxes[index].0
@@ -5600,9 +5691,10 @@ mod tests {
         let _ = draw(&mut app, 120, 40);
         let inner = app.layout.main_inner;
         let target_row = inner.y + 1;
+        let second = app.tabs[1].id;
         app.interaction.push(Hitbox {
             rect: Rect::new(inner.x, target_row, 20, 1),
-            action: HitboxAction::ActivateTab(1),
+            action: HitboxAction::ActivateTab(second),
             priority: PRIORITY_TRANSCRIPT,
             z: 0,
         });
@@ -5679,7 +5771,7 @@ mod tests {
         });
 
         assert_eq!(action, AppAction::None);
-        assert_eq!(app.hover_tab, Some(1));
+        assert_eq!(app.hover_tab_index, Some(1));
         assert_eq!(app.selection, Selection::default());
         assert_eq!(app.tabs[0].revision, revision, "hover must not mutate rows");
 
@@ -5692,7 +5784,7 @@ mod tests {
             row: 0,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(app.hover_tab, None);
+        assert_eq!(app.hover_tab_index, None);
         let text = draw(&mut app, 120, 40);
         assert!(!text.contains("researcher · subagent · running"), "{text}");
 
@@ -5707,7 +5799,7 @@ mod tests {
             app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
             AppAction::None
         );
-        assert_eq!(app.hover_tab, None);
+        assert_eq!(app.hover_tab_index, None);
     }
 
     fn link_app(markdown: &str) -> App {
@@ -6090,7 +6182,10 @@ mod tests {
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("output line 15"), "{text}");
 
-        app.apply_agent_event(0, AgentEvent::TextDelta("more text".to_string()));
+        app.apply_agent_event(
+            app.tabs[0].id,
+            AgentEvent::TextDelta("more text".to_string()),
+        );
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("output line 15"), "streaming reset expansion");
 
@@ -6145,7 +6240,7 @@ mod tests {
 
     fn apply_failed_tool_call(app: &mut App, call_id: &str, command: &str) {
         app.apply_agent_event(
-            0,
+            app.tabs[0].id,
             AgentEvent::ToolCallStarted {
                 call_id: call_id.to_string(),
                 command: command.to_string(),
@@ -6153,7 +6248,7 @@ mod tests {
             },
         );
         app.apply_agent_event(
-            0,
+            app.tabs[0].id,
             AgentEvent::ToolCallFinished {
                 call_id: call_id.to_string(),
                 outcome: tool_outcome_with_lines(2, 101),
@@ -6170,7 +6265,7 @@ mod tests {
 
     async fn drain_turn(
         app: &mut App,
-        rx: &mut mpsc::UnboundedReceiver<(usize, AgentEvent)>,
+        rx: &mut mpsc::UnboundedReceiver<(TabId, AgentEvent)>,
     ) -> Vec<AgentEvent> {
         let mut events = Vec::new();
         loop {
@@ -6197,12 +6292,12 @@ mod tests {
             Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
         };
         let mut app = App::new(deps);
-        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
 
         // A running call has no retry; a finished failed call does while idle.
         app.tabs[0].blocks.clear();
         app.apply_agent_event(
-            0,
+            app.tabs[0].id,
             AgentEvent::ToolCallStarted {
                 call_id: "call-1".to_string(),
                 command: "cargo test".to_string(),
@@ -6213,7 +6308,7 @@ mod tests {
         assert!(retry_hitbox(&app).is_none(), "running call offered retry");
 
         app.apply_agent_event(
-            0,
+            app.tabs[0].id,
             AgentEvent::ToolCallFinished {
                 call_id: "call-1".to_string(),
                 outcome: tool_outcome_with_lines(2, 101),
@@ -6227,7 +6322,8 @@ mod tests {
 
         // Start the next turn: the failed card is now historical, and retry
         // must disappear while the tab is busy.
-        app.start_turn_in(0, "keep going".to_string(), &tx).unwrap();
+        app.start_turn_in(app.tabs[0].id, "keep going".to_string(), &tx)
+            .unwrap();
         let _ = draw(&mut app, 120, 30);
         assert!(app.tabs[0].is_busy());
         assert!(
@@ -6254,7 +6350,7 @@ mod tests {
             Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
         };
         let mut app = App::new(deps);
-        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         apply_failed_tool_call(&mut app, "call-7", "cargo test --quiet");
         let _ = draw(&mut app, 120, 30);
 
@@ -6313,9 +6409,10 @@ mod tests {
             Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
         };
         let mut app = App::new(deps);
-        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
 
-        app.start_turn_in(0, "first".to_string(), &tx).unwrap();
+        app.start_turn_in(app.tabs[0].id, "first".to_string(), &tx)
+            .unwrap();
         for _ in 0..100 {
             if provider.count() >= 1 {
                 break;
@@ -6366,7 +6463,7 @@ mod tests {
             Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
         };
         let mut app = App::new(deps);
-        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         apply_failed_tool_call(&mut app, "call-5", "sleep 1");
         let _ = draw(&mut app, 120, 30);
         let hit = retry_hitbox(&app).expect("retry hitbox");
@@ -6412,18 +6509,21 @@ mod tests {
         let _ = draw(&mut app, 120, 40);
 
         app.apply_agent_event(
-            0,
+            app.tabs[0].id,
             AgentEvent::Usage(crate::provider::Usage {
                 input_tokens: 1_000,
                 output_tokens: 200,
                 cached_tokens: Some(250),
             }),
         );
-        app.apply_agent_event(0, AgentEvent::TextDelta("# Heading\n\nbody".to_string()));
+        app.apply_agent_event(
+            app.tabs[0].id,
+            AgentEvent::TextDelta("# Heading\n\nbody".to_string()),
+        );
         assert_eq!(app.tabs[0].streaming.as_deref(), Some("# Heading\n\nbody"));
 
         app.apply_agent_event(
-            0,
+            app.tabs[0].id,
             AgentEvent::AssistantComplete("# Heading\n\nbody".to_string()),
         );
         assert!(app.tabs[0].streaming.is_none());
@@ -6433,7 +6533,7 @@ mod tests {
         );
 
         app.apply_agent_event(
-            0,
+            app.tabs[0].id,
             AgentEvent::ToolCallStarted {
                 call_id: "c1".to_string(),
                 command: "echo hello".to_string(),
@@ -6441,7 +6541,7 @@ mod tests {
             },
         );
         app.apply_agent_event(
-            0,
+            app.tabs[0].id,
             AgentEvent::ToolCallFinished {
                 call_id: "c1".to_string(),
                 outcome: tool_outcome(),
@@ -6456,9 +6556,15 @@ mod tests {
         assert!(tool.body.contains('✓'), "{}", tool.body);
         assert!(tool.body.contains("hello"), "{}", tool.body);
 
-        app.apply_agent_event(0, AgentEvent::Error("network down".to_string()));
-        app.apply_agent_event(0, AgentEvent::Notice("interrupted".to_string()));
-        app.apply_agent_event(0, AgentEvent::Done);
+        app.apply_agent_event(
+            app.tabs[0].id,
+            AgentEvent::Error("network down".to_string()),
+        );
+        app.apply_agent_event(
+            app.tabs[0].id,
+            AgentEvent::Notice("interrupted".to_string()),
+        );
+        app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
         assert_eq!(app.trust.tokens_in, 1_000);
         assert_eq!(app.trust.tokens_out, 200);
@@ -6481,7 +6587,7 @@ mod tests {
         let mut app = sample_app();
         let _ = draw(&mut app, 120, 40);
         app.apply_agent_event(
-            0,
+            app.tabs[0].id,
             AgentEvent::TextDelta("```rust\nfn main() {}\n```\n".to_string()),
         );
 
@@ -6494,7 +6600,10 @@ mod tests {
     fn errors_render_as_a_distinct_red_block_and_status() {
         let mut app = sample_app();
         let _ = draw(&mut app, 120, 40);
-        app.apply_agent_event(0, AgentEvent::Error("provider exploded".to_string()));
+        app.apply_agent_event(
+            app.tabs[0].id,
+            AgentEvent::Error("provider exploded".to_string()),
+        );
 
         let text = draw(&mut app, 120, 40);
 
@@ -6545,7 +6654,7 @@ mod tests {
 
         // `Done` after a failure keeps the failure state, so a failed turn
         // cannot look like a successful completion.
-        app.apply_agent_event(0, AgentEvent::Done);
+        app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
         assert_eq!(app.chrome_state(), ChromeState::Error);
 
         app.tabs[0].status = TabStatus::Done;
@@ -6565,8 +6674,11 @@ mod tests {
         // The interruption notice and Done keep the interrupted state visible
         // until the next turn starts.
         app.tabs[0].cancel = None;
-        app.apply_agent_event(0, AgentEvent::Notice("interrupted".to_string()));
-        app.apply_agent_event(0, AgentEvent::Done);
+        app.apply_agent_event(
+            app.tabs[0].id,
+            AgentEvent::Notice("interrupted".to_string()),
+        );
+        app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
         assert_eq!(app.chrome_state(), ChromeState::Interrupted);
 
         app.chrome_interrupted = false;
@@ -6659,12 +6771,15 @@ mod tests {
         let busy_text = draw(&mut app, 100, 30);
         assert!(busy_text.contains("2 queued"), "{busy_text}");
 
-        app.apply_agent_event(0, AgentEvent::Done);
+        app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
         assert_eq!(app.tabs[0].queue.len(), 1);
         assert_eq!(app.tabs[0].queue.front().unwrap().text, "third");
         let dispatches = app.drain_pending_dispatches();
-        assert_eq!(dispatches, vec![(0, QueuedMessage::text("second"))]);
+        assert_eq!(
+            dispatches,
+            vec![(app.tabs[0].id, QueuedMessage::text("second"))]
+        );
         assert!(app.drain_pending_dispatches().is_empty());
         let user: Vec<&str> = app.tabs[0]
             .blocks
@@ -6700,18 +6815,18 @@ mod tests {
         assert_eq!(app.tabs[0].queue.front().unwrap().text, "for main");
         assert_eq!(app.tabs[1].queue.front().unwrap().text, "for sub");
 
-        app.apply_agent_event(0, AgentEvent::Done);
+        app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
         assert!(app.tabs[0].queue.is_empty());
         assert_eq!(app.tabs[1].queue.len(), 1);
         assert_eq!(
             app.drain_pending_dispatches(),
-            vec![(0, QueuedMessage::text("for main"))]
+            vec![(app.tabs[0].id, QueuedMessage::text("for main"))]
         );
 
-        app.apply_agent_event(1, AgentEvent::Done);
+        app.apply_agent_event(app.tabs[1].id, AgentEvent::Done);
         assert_eq!(
             app.drain_pending_dispatches(),
-            vec![(1, QueuedMessage::text("for sub"))]
+            vec![(app.tabs[1].id, QueuedMessage::text("for sub"))]
         );
     }
 
@@ -7384,7 +7499,10 @@ mod tests {
         let reading_at = app.scroll;
         assert!(!app.is_following_tail());
 
-        app.apply_agent_event(0, AgentEvent::TextDelta("new token ".to_string()));
+        app.apply_agent_event(
+            app.tabs[0].id,
+            AgentEvent::TextDelta("new token ".to_string()),
+        );
         let _ = draw(&mut app, 100, 24);
 
         assert_eq!(
@@ -7566,9 +7684,10 @@ mod tests {
             Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
         };
         let mut app = App::new(deps);
-        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
 
-        app.start_turn_in(0, "first".to_string(), &tx).unwrap();
+        app.start_turn_in(app.tabs[0].id, "first".to_string(), &tx)
+            .unwrap();
         for _ in 0..100 {
             if provider.count() >= 1 {
                 break;
@@ -7604,7 +7723,7 @@ mod tests {
 
         let dispatches = app.drain_pending_dispatches();
         assert_eq!(dispatches.len(), 1);
-        assert_eq!(dispatches[0].0, 0);
+        assert_eq!(dispatches[0].0, app.tabs[0].id);
         assert_eq!(dispatches[0].1.text, "second");
         assert_eq!(dispatches[0].1.attachments, vec![attached]);
         for (index, message) in dispatches {
@@ -7755,8 +7874,261 @@ mod tests {
             event: AgentEvent::Done,
         });
         let dispatches = app.drain_pending_dispatches();
-        assert_eq!(dispatches, vec![(1, QueuedMessage::text("follow up"))]);
+        assert_eq!(
+            dispatches,
+            vec![(app.tabs[1].id, QueuedMessage::text("follow up"))]
+        );
         assert!(app.drain_pending_dispatches().is_empty());
+    }
+
+    #[test]
+    fn tab_identity_survives_removing_an_earlier_tab() {
+        let mut app = sample_app();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-a",
+            "first worker",
+        )));
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-b",
+            "second worker",
+        )));
+        let first = app.tabs[1].id;
+        let second = app.tabs[2].id;
+        assert_ne!(first, second);
+
+        app.remove_tab(first).unwrap();
+
+        assert_eq!(app.tab_index(first), None);
+        assert_eq!(app.tab_index(second), Some(1));
+        app.activate_tab_id(second);
+        assert_eq!(app.active_tab, 1);
+
+        app.apply_subagent_event(SubagentUiEvent::Event {
+            id: "job-b".to_string(),
+            event: AgentEvent::TextDelta("still routed".to_string()),
+        });
+        assert_eq!(app.tabs[1].streaming.as_deref(), Some("still routed"));
+    }
+
+    #[test]
+    fn late_rail_click_for_a_removed_tab_is_ignored() {
+        let mut app = sample_app();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-a",
+            "first worker",
+        )));
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-b",
+            "second worker",
+        )));
+        let removed = app.tabs[1].id;
+        let survivor = app.tabs[2].id;
+
+        app.activate_tab_id(survivor);
+        assert_eq!(app.active_tab, 2);
+        app.remove_tab(removed).unwrap();
+        assert_eq!(app.tab_index(survivor), Some(1));
+        assert_eq!(app.active_tab, 1);
+
+        let stale = Hitbox {
+            rect: Rect::new(0, 0, 10, 1),
+            action: HitboxAction::ActivateTab(removed),
+            priority: PRIORITY_CONTROL,
+            z: 1,
+        };
+        assert_eq!(app.activate_hitbox(&stale), AppAction::None);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.tabs[app.active_tab].id, survivor);
+        assert_eq!(app.tab_index(removed), None);
+    }
+
+    #[test]
+    fn subagent_events_and_finish_for_a_removed_tab_are_ignored() {
+        let mut app = sample_app();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-a",
+            "first worker",
+        )));
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-b",
+            "second worker",
+        )));
+        let removed = app.tabs[1].id;
+        let survivor = app.tabs[2].id;
+        app.remove_tab(removed).unwrap();
+
+        app.apply_subagent_event(SubagentUiEvent::Event {
+            id: "job-a".to_string(),
+            event: AgentEvent::TextDelta("ghost event".to_string()),
+        });
+        let finished = app.apply_subagent_event(SubagentUiEvent::Finished {
+            id: "job-a".to_string(),
+            state: crate::subagent::JobState::Done,
+        });
+
+        assert!(finished.is_none());
+        assert!(app.tabs.iter().all(|tab| tab.id != removed));
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.tab_index(survivor), Some(1));
+
+        app.apply_subagent_event(SubagentUiEvent::Event {
+            id: "job-b".to_string(),
+            event: AgentEvent::TextDelta("still alive".to_string()),
+        });
+        assert_eq!(app.tabs[1].streaming.as_deref(), Some("still alive"));
+    }
+
+    #[tokio::test]
+    async fn queued_dispatch_uses_stable_identity_after_an_earlier_tab_is_removed() {
+        let mut app = sample_app();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-a",
+            "first worker",
+        )));
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-b",
+            "second worker",
+        )));
+        let first = app.tabs[1].id;
+        let second = app.tabs[2].id;
+
+        app.activate_tab_id(second);
+        app.tabs[2].cancel = Some(CancellationToken::new());
+        for ch in "follow b".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.tabs[2].queue.len(), 1);
+
+        app.apply_agent_event(second, AgentEvent::Done);
+        app.remove_tab(first).unwrap();
+        assert_eq!(app.tab_index(second), Some(1));
+
+        let (tx, _rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+        app.dispatch_pending(&tx);
+
+        let tab = app
+            .tabs
+            .iter()
+            .find(|tab| tab.id == second)
+            .expect("surviving tab");
+        assert!(tab.queue.is_empty());
+        assert!(tab
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::User && block.body.contains("follow b")));
+    }
+
+    #[tokio::test]
+    async fn pending_dispatch_for_a_removed_tab_is_dropped() {
+        let mut app = sample_app();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-removed",
+            "doomed worker",
+        )));
+        let removed = app.tabs[1].id;
+        app.remove_tab(removed).unwrap();
+        app.pending_dispatches
+            .push((removed, QueuedMessage::text("ghost dispatch")));
+
+        let (tx, _rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+        app.dispatch_pending(&tx);
+
+        assert!(app.pending_dispatches.is_empty());
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.tabs[0]
+            .blocks
+            .iter()
+            .all(|block| block.body != "ghost dispatch"));
+    }
+
+    #[test]
+    fn toast_target_uses_tab_identity_after_reindex_and_ignores_removed_tabs() {
+        let mut app = sample_app();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-a",
+            "first worker",
+        )));
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-b",
+            "second worker",
+        )));
+        let first = app.tabs[1].id;
+        let second = app.tabs[2].id;
+        app.remove_tab(first).unwrap();
+
+        app.raise_subagent_toast(second, false);
+        let toast = app.toasts.iter().next().unwrap();
+        assert_eq!(toast.target_tab, second);
+
+        let _ = draw(&mut app, 120, 40);
+        let rect = app.toast_hitboxes[0].0;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 2,
+            row: rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.active_tab, 1);
+        assert!(app.toasts.is_empty());
+
+        let removed = app.tabs[1].id;
+        app.remove_tab(removed).unwrap();
+        app.toasts.push("stale toast", "click me", removed);
+        let _ = draw(&mut app, 120, 40);
+        let rect = app.toast_hitboxes[0].0;
+        let active = app.active_tab;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 2,
+            row: rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.active_tab, active);
+        assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn mission_card_target_uses_tab_identity_after_reindex() {
+        let mut app = sample_app();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-a",
+            "first worker",
+        )));
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-b",
+            "second worker",
+        )));
+        let first = app.tabs[1].id;
+        let second = app.tabs[2].id;
+        app.remove_tab(first).unwrap();
+        assert_eq!(app.tab_index(second), Some(1));
+
+        app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
+        let _ = draw(&mut app, 120, 40);
+        let rect = app.mission_card_rects[1].0;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 2,
+            row: rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.tabs[app.active_tab].id, second);
     }
 
     #[test]
@@ -7938,7 +8310,7 @@ mod tests {
         assert!(app.settings.is_none());
         assert_eq!(app.deps.config.read().unwrap().provider.model, "next-model");
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<(usize, AgentEvent)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         app.start_turn("hi".to_string(), &tx).unwrap();
         while let Some((index, event)) = rx.recv().await {
             let done = matches!(event, AgentEvent::Done);
