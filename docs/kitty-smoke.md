@@ -59,6 +59,13 @@ note against `example-mockup.png` when performing this checklist.
       gives way before core telemetry at short heights.
 - [ ] Resize while idle and while streaming. No stale image, stretched card,
       duplicated tab, or clipped composer remains after the debounce settles.
+      The shell cards return without new PNG transmissions when the plan's
+      geometry survives the clear, and inline images re-slice to the new
+      transcript rectangle.
+- [ ] Trigger a full-screen clear without changing the layout (for example a
+      terminal-specific clear keybinding). The shell chrome and inline images
+      reappear without flicker once the frame finishes; a second clear does not
+      accumulate duplicate placements.
 - [ ] The terminal title and progress indicator change only on turn state
       changes, not on every streamed token. Title returns to `brokk · main` when
       idle and progress clears on completion/interruption.
