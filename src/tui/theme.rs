@@ -8,15 +8,15 @@
 
 use ratatui::style::{Color, Modifier, Style};
 
-/// Near-black application background.
-pub const BG: Color = Color::Rgb(0x05, 0x06, 0x0a);
-/// Slightly lifted panel background (main window, trust rail cards).
-pub const PANEL: Color = Color::Rgb(0x07, 0x09, 0x0d);
+/// Near-black desk the shell floats on.
+pub const BG: Color = Color::Rgb(0x05, 0x07, 0x0b);
+/// Lifted panel background (main window, trust rail cards).
+pub const PANEL: Color = Color::Rgb(0x0c, 0x10, 0x18);
 /// Elevated surface: top rail, composer, selected chips.
-pub const ELEVATED: Color = Color::Rgb(0x0a, 0x0d, 0x12);
+pub const ELEVATED: Color = Color::Rgb(0x12, 0x18, 0x23);
 /// Cursor-line tint: barely lifted from [`ELEVATED`], so the line being edited
 /// reads as focused without drawing a border or underline.
-pub const CURSOR_LINE: Color = Color::Rgb(0x0e, 0x13, 0x1a);
+pub const CURSOR_LINE: Color = Color::Rgb(0x16, 0x1e, 0x2a);
 /// Text-mode active-tab pill: a deep cyan-tinted surface that keeps the accent
 /// foreground readable and reads as a rounded-ish selection on terminals
 /// without pixel chrome.
@@ -284,19 +284,45 @@ mod tests {
     #[test]
     fn background_is_near_black_and_panels_are_lifted() {
         let (r, g, b) = rgb(BG);
-        assert!(r.max(g).max(b) < 0x20, "background should be near-black");
+        assert!(r.max(g).max(b) < 0x10, "background should be near-black");
 
-        let bg_sum = r as u32 + g as u32 + b as u32;
-        let panel_sum = {
-            let (r, g, b) = rgb(PANEL);
-            r as u32 + g as u32 + b as u32
+        // The elevation ladder is a design contract, not just an ordering: the
+        // desk, panel, and elevated fills must be far enough apart to read as
+        // separate surfaces on a real terminal.
+        assert_eq!(rgb(BG), (0x05, 0x07, 0x0b));
+        assert_eq!(rgb(PANEL), (0x0c, 0x10, 0x18));
+        assert_eq!(rgb(ELEVATED), (0x12, 0x18, 0x23));
+
+        let sum = |color: Color| {
+            let (r, g, b) = rgb(color);
+            u32::from(r) + u32::from(g) + u32::from(b)
         };
-        let elevated_sum = {
-            let (r, g, b) = rgb(ELEVATED);
-            r as u32 + g as u32 + b as u32
+        assert!(
+            sum(PANEL) - sum(BG) >= 20,
+            "the panel must step clearly off the desk"
+        );
+        assert!(
+            sum(ELEVATED) - sum(PANEL) >= 20,
+            "the elevated surface must step clearly off the panel"
+        );
+        for (lower, upper) in [(BG, PANEL), (PANEL, ELEVATED)] {
+            let (lr, lg, lb) = rgb(lower);
+            let (ur, ug, ub) = rgb(upper);
+            assert!(
+                ur > lr + 3 && ug > lg + 3 && ub > lb + 4,
+                "every channel of {upper:?} must clear {lower:?} by a visible step"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_line_stays_above_the_elevated_surface() {
+        let sum = |color: Color| {
+            let (r, g, b) = rgb(color);
+            u32::from(r) + u32::from(g) + u32::from(b)
         };
-        assert!(panel_sum > bg_sum);
-        assert!(elevated_sum > panel_sum);
+        assert!(sum(CURSOR_LINE) > sum(ELEVATED));
+        assert_ne!(CURSOR_LINE, TAB_ACTIVE);
     }
 
     #[test]
