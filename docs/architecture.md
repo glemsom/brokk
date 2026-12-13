@@ -705,6 +705,32 @@ outline. The text-only path keeps `Block::bordered(Rounded)` as its fallback.
 This is why the same inner rectangles drive transcript, composer, and rail
 geometry in both modes.
 
+The trust rail uses the same rule one level down. `tui/trust_panel.rs` returns a
+`RailRender` — the provenance copy hitboxes plus one `RailCard` per section —
+and the shell passes the cards to the plan through `ShellChromeHints`. Each card
+becomes a rounded `ChromeSurface` at `z = -4` (above the trust card, below the
+face and text) with the elevated fill one step above the trust card, a
+`fill` gradient, a low-alpha border gradient in the section's semantic accent, a
+small contact shadow, one-cell bleed, one-cell inset, and `clip = Some(trust)` so
+the micro-card light never leaves the rail. Keys are stable
+(`rail:posture`, `rail:telemetry`, `rail:provenance`, `rail:skills`). The
+bordered block still computes the section's inner rectangle, so in pixel mode
+only the top border row is replaced by a typographic header (accent dot +
+muted label); every value and gauge keeps the exact text-mode row and column.
+Text-only terminals keep the boxed cards and their snapshots unchanged.
+
+```rust
+pub struct RailCard {
+    pub key: &'static str,   // stable chrome key, e.g. "rail:posture"
+    pub rect: Rect,          // the section block that was drawn
+    pub accent: Rgba,        // semantic hairline/header accent
+}
+pub struct RailRender {
+    pub copies: Vec<CopyHitbox>,
+    pub cards: Vec<RailCard>,
+}
+```
+
 ```rust
 pub struct ImageId(pub u32);
 pub struct ImageIdAllocator { /* Arc<AtomicU32>, starts at 1 */ }
@@ -743,8 +769,9 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8>;
 pub fn render_chrome_png_in(surface: &ChromeSurface, canvas: Rect, cell: CellSize) -> Vec<u8>;
 ```
 
-The shell plan uses z=-10 for the ambient backdrop and z=-6/-5 for the cards,
-so every decoration stays behind ordinary text cells. The backdrop rectangle is
+The shell plan uses z=-10 for the ambient backdrop, z=-6/-5 for the cards, and
+z=-4 for trust micro-cards and the active tab pill, so every decoration stays
+behind ordinary text cells. The backdrop rectangle is
 `LayoutAreas::viewport`, not the union of the cards: it includes the one-cell
 desk margin, so the desk is visible around the shell and the backdrop never
 shrinks to a strip. `ChromeSpec::viewport` is the same rectangle and is what
@@ -1266,6 +1293,9 @@ With Kitty graphics usable, the shell is planned by
 
 - `active_tab` adds a translucent accent pill behind the selected rail tab,
   with its own rim and soft glow, at `z = -4` above the rail card;
+- `rail_cards` adds one clipped micro-card per trust-rail section at `z = -4`,
+  with the elevated fill, a semantic accent hairline, and a small contact
+  shadow; the pixelless header row carries the accent dot and muted label;
 - `composer_focused`/`composer_busy` drive the composer rim and an emitted
   accent glow (stronger and wider while a turn runs);
 - `hero` adds a quiet accent halo and rim to the main card only while the

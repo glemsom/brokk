@@ -20,29 +20,29 @@ expression: text
                              workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated                                                                            
                                                                                                                                                                                     
                                                                                                                                                                                     
-                                                                                                                                        ╭ SANDBOX POSTURE ───────────────────────╮  
-                                                                                                                                        │🛡 BUBBLEWRAP (isolated)                 │  
-                                                                                                                                        │Writable  workspace + tmp               │  
-                                                                                                                                        │Network: shared / unfiltered            │  
-                                                                                                                                        ╰────────────────────────────────────────╯  
+                                                                                                                                         ● SANDBOX POSTURE                          
+                                                                                                                                         🛡 BUBBLEWRAP (isolated)                    
+                                                                                                                                         Writable  workspace + tmp                  
+                                                                                                                                         Network: shared / unfiltered               
                                                                                                                                                                                     
-                                                                                                                                        ╭ TELEMETRY ─────────────────────────────╮  
-                                                                                                                                        │Model  gpt-5                            │  
-                                                                                                                                        │CONTEXT             TURNS               │  
-                                                                                                                                        │— / 200.0k          0 / 250             │  
-                                                                                                                                        │▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱ ▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱│  
-                                                                                                                                        │—                   250 left            │  
-                                                                                                                                        │                                        │  
-                                                                                                                                        │in — · out —                            │  
-                                                                                                                                        │                                        │  
-                                                                                                                                        │                                        │  
-                                                                                                                                        ╰────────────────────────────────────────╯  
                                                                                                                                                                                     
-                                                                                                                                        ╭ SKILLS INVOKED ────────────────────────╮  
-                                                                                                                                        │— none this session                     │  
-                                                                                                                                        │                                        │  
-                                                                                                                                        │                                        │  
-                                                                                                                                        ╰────────────────────────────────────────╯  
+                                                                                                                                         ● TELEMETRY                                
+                                                                                                                                         Model  gpt-5                               
+                                                                                                                                         CONTEXT             TURNS                  
+                                                                                                                                         — / 200.0k          0 / 250                
+                                                                                                                                         ▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱ ▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱   
+                                                                                                                                         —                   250 left               
+                                                                                                                                                                                    
+                                                                                                                                         in — · out —                               
+                                                                                                                                                                                    
+                                                                                                                                                                                    
+                                                                                                                                                                                    
+                                                                                                                                                                                    
+                                                                                                                                         ● SKILLS INVOKED                           
+                                                                                                                                         — none this session                        
+                                                                                                                                                                                    
+                                                                                                                                                                                    
+                                                                                                                                                                                    
                                                                                                                                                                                     
    drag to copy · PgUp/PgDn scroll                                                                                                                                                  
                                                                                                                                                                                     
