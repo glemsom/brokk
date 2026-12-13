@@ -80,7 +80,7 @@ pub enum CtlMethod {
         status: Option<String>,
     },
 
-    /// Print a resolved skill's header and body.
+    /// Print a resolved skill's canonical activation payload.
     Skill {
         /// Skill name.
         name: String,

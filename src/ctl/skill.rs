@@ -5,10 +5,10 @@
 //! `open_in_browser`/`notify` pair keeps working under subagent wrappers too.
 //!
 //! `skill` resolves the loader's catalog, records a `skill_invoked` transcript
-//! event, and returns the fixed plain-text header plus the raw body. The header
-//! always prints; the body is capped at [`MAX_BODY_BYTES`] with one explicit
-//! truncation line. An unknown name is a method error (CLI exit 1) with no
-//! header.
+//! event, and returns the canonical activation payload (see
+//! [`crate::skills::Skill::activation_payload`]). The body is capped at
+//! [`MAX_BODY_BYTES`] with one explicit truncation line. An unknown name is a
+//! method error (CLI exit 1) with no payload.
 
 use std::sync::{Arc, RwLock};
 
@@ -94,7 +94,7 @@ impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
             notifier(&skill.name, skill.source.as_str());
         }
 
-        Ok(json!(skill.render_for_ctl()))
+        Ok(json!(skill.activation_payload()))
     }
 }
 
@@ -158,15 +158,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skill_prints_the_header_and_body_and_records_the_event() {
+    async fn skill_returns_the_canonical_activation_payload_and_records_the_event() {
         let fixture = fixture("Deploy it.\n");
+        let expected = fixture
+            .loader
+            .read()
+            .unwrap()
+            .get("deploy")
+            .unwrap()
+            .activation_payload();
         let result = ctl(&fixture).skill("deploy".to_string()).await.unwrap();
         let text = result.as_str().unwrap();
 
-        assert!(text.starts_with("[brokk skill]\nname: deploy\n"));
+        assert_eq!(text, expected);
+        assert!(text.starts_with("<brokk-skill>\nname: deploy\nsource: user\n"));
+        assert!(text.contains(&format!("directory: {}\n", fixture.dir.display())));
         assert!(text.contains("description: Deploy the app to staging\n"));
-        assert!(text.contains(&format!("path: {}\n", fixture.dir.display())));
-        assert!(text.ends_with("\n\nDeploy it.\n"));
+        assert!(text.contains("\n\nDeploy it.\n</brokk-skill>\n"));
 
         let events = transcript(&fixture);
         assert_eq!(events.len(), 1);
@@ -231,7 +239,7 @@ mod tests {
         let result = ctl(&fixture).skill("deploy".to_string()).await.unwrap();
         let text = result.as_str().unwrap();
 
-        assert!(text.starts_with("[brokk skill]\n"));
+        assert!(text.starts_with("<brokk-skill>\n"));
         let (body, warning) = text
             .split_once("\n\n")
             .and_then(|(_, rest)| rest.split_once("\n\ntruncated — full file at "))

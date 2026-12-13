@@ -38,7 +38,7 @@ architecture as implemented; product behavior lives in
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/agent.rs` | agent loop, turn state, streaming, interrupt |
 | `src/prompt.rs`, `templates/` | versioned system prompt template |
-| `src/skills.rs` | skill loader, frontmatter, catalog, header |
+| `src/skills.rs` | skill loader, frontmatter, catalog, activation payload |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
@@ -1056,13 +1056,15 @@ cannot cover it.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to
-  the log file) and skip; rescan when `/` opens. Slash invocation injects the
-  body as its own context message and records `skill_invoked`; model-initiated
-  `brokk ctl skill` in the main session also notifies the trust panel. The
-  `[skills] enabled` config toggle keeps the catalog empty and makes
+  the log file) and skip; rescan when `/` opens. Slash invocation and
+  model-initiated `brokk ctl skill` share one canonical activation payload from
+  `Skill::activation_payload`: a stable `<brokk-skill>` wrapper carrying name,
+  source, directory, description, and the capped body. Both record
+  `skill_invoked`; the ctl path in the main session also notifies the trust
+  panel. The `[skills] enabled` config toggle keeps the catalog empty and makes
   `brokk ctl skill` report unknown names.
-- `brokk ctl skill <name>` prints the fixed header + body stripped of
-  frontmatter, body capped at 32 KiB; unknown name exits 1.
+- `brokk ctl skill <name>` prints the canonical activation payload, body capped
+  at 32 KiB with one truncation line; unknown name exits 1.
 
 ### Degradation matrix
 
@@ -1098,8 +1100,8 @@ Emojis and box drawing must render cleanly in Ghostty/kitty.
 ## Testing seams
 
 - `brokk` CLI startup/help/non-TTY/malformed-config paths via `assert_cmd`.
-- `brokk ctl` CLI via `assert_cmd` (exit codes, method list, skill header
-  snapshot).
+- `brokk ctl` CLI via `assert_cmd` (exit codes, method list, skill activation
+  payload snapshot).
 - bash execution/output capture (inline boundary, pointer, 64 MiB cap).
 - sandbox argv and real bwrap runs where available.
 - provider adapters against fixture SSE events.

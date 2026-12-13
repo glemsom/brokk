@@ -1861,7 +1861,7 @@ impl App {
 
         self.ensure_runtime(index);
         if let Some(runtime) = &self.tabs[index].runtime {
-            runtime.inject_user_message(skill.context_message());
+            runtime.inject_user_message(skill.activation_payload());
         }
         self.start_turn(prompt, ui_tx)
     }
@@ -5548,7 +5548,13 @@ mod tests {
 
         let history = app.tabs[0].runtime.as_ref().unwrap().history();
         assert_eq!(history[0].role, crate::provider::Role::User);
-        assert!(history[0].content.contains("[skill: deploy]"));
+        assert_eq!(
+            history[0].content,
+            app.resolve_skill("deploy").unwrap().activation_payload()
+        );
+        assert!(history[0]
+            .content
+            .starts_with("<brokk-skill>\nname: deploy\n"));
         assert!(history[0].content.contains("Run scripts/deploy.sh"));
     }
 

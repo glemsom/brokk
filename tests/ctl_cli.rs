@@ -304,7 +304,7 @@ impl Drop for SkillFixture {
 }
 
 #[test]
-fn skill_prints_the_fixed_header_and_body_snapshot() {
+fn skill_prints_the_canonical_activation_payload_snapshot() {
     let fixture = SkillFixture::start();
     let output = fixture
         .command()
@@ -319,19 +319,20 @@ fn skill_prints_the_fixed_header_and_body_snapshot() {
         "/abs/skills/deploy",
     );
     insta::assert_snapshot!(stdout, @r###"
-    [brokk skill]
+    <brokk-skill>
     name: deploy
-    description: Deploy the app to staging
-    path: /abs/skills/deploy
     source: workspace
+    directory: /abs/skills/deploy
+    description: Deploy the app to staging
 
     Run `scripts/deploy.sh`.
+    </brokk-skill>
 
     "###);
 }
 
 #[test]
-fn unknown_skill_exits_1_with_stderr_and_no_header() {
+fn unknown_skill_exits_1_with_stderr_and_no_payload() {
     let fixture = SkillFixture::start();
     fixture
         .command()
