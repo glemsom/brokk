@@ -4,15 +4,15 @@ expression: "draw(&mut mixed, 120, 40)"
 ---
   ▸ main (main orchestrator)                                                                                            
 ╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
-│⌘ 2 calls · 5.0s                                                                       │ │                            │
-│  ⌘ cargo check · ✓ 2.5s · 2 lines                                                     │ │                            │
-│  ⌘ cargo clippy · ✓ 2.5s · 2 lines                                                    │ │                            │
-│◆ brokk                                                                                │ │          ◈ BROKK ◈         │
-│Narration between the runs.                                                            │ │                            │
+│⌘ cargo check · ✓ 2.5s · 2 lines                                                       │ │                            │
+│⌘ cargo clippy · ✓ 2.5s · 2 lines                                                      │ │                            │
+│◆ brokk                                                                                │ │                            │
+│Narration between the runs.                                                            │ │          ◈ BROKK ◈         │
 │                                                                                       │ │                            │
-│⌘ 2 calls · 5.0s                                                                       │ │                            │
-│  ⌘ rg --files · ✓ 2.5s · 24 lines                                                     │ │                            │
-│  ⌘ git status · ✓ 2.5s · 2 lines                                                      │ │╭ SANDBOX POSTURE ─────────╮│
+│⌘ rg --files · ✓ 2.5s · 24 lines                                                       │ │                            │
+│⌘ git status · ✓ 2.5s · 2 lines                                                        │ │                            │
+│                                                                                       │ │                            │
+│                                                                                       │ │╭ SANDBOX POSTURE ─────────╮│
 │                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
 │                                                                                       │ ││Writable  workspace + tmp ││
 │                                                                                       │ │╰──────────────────────────╯│

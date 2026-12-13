@@ -4,37 +4,37 @@ expression: text
 ---
   ▸ main (main orchestrator)                                                                                            
 ╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
+│▸ you                                                                                  │ │                            │
 ││ Summarise the repo and show a table                                                  │ │                            │
 │                                                                                       │ │                            │
-│◆ brokk                                                                                │ │                            │
-│▍ Ship report 🚀                                                                        │ │          ◈ BROKK ◈         │
+│◆ brokk                                                                                │ │          ◈ BROKK ◈         │
+│▍ Ship report 🚀                                                                        │ │                            │
 │                                                                                       │ │                            │
 │Brokk streams answers and renders inline code.                                         │ │                            │
 │                                                                                       │ │                            │
-│- fast sandboxed bash                                                                  │ │                            │
-│- docs (https://example.com)                                                           │ │╭ SANDBOX POSTURE ─────────╮│
-│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
-│┌──────────┬──────────┐                                                                │ ││Writable  workspace + tmp ││
-││ Surface  │ State    │                                                                │ │╰──────────────────────────╯│
-│├──────────┼──────────┤                                                                │ │                            │
-││ trust    │ ✅  live  │                                                                │ │╭ TELEMETRY ───────────────╮│
-│├──────────┼──────────┤                                                                │ ││Model  gpt-5              ││
-││ composer │ ✅  ready │                                                                │ ││Cache Hit  86.6%          ││
-│└──────────┴──────────┘                                                                │ ││▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱││
-│                                                                                       │ ││Turns  14 / 50            ││
-│  ╭─ rust · 3 lines ─────────────────────────────────────────────────────── [copy] ─╮  │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│  │ fn main() {                                                                     │  │ ││IN  46.9k    OUT  8.2k    ││
-│  │     println!("hello");                                                          │  │ ││Ctx 55.1k/200.0k 27.6%    ││
-│  │ }                                                                               │  │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│  ╰─────────────────────────────────────────────────────────────────────────────────╯  │ │╰──────────────────────────╯│
-│                                                                                       │ │                            │
-│> Everything stays calm under pressure.                                                │ │╭ SESSION & VCS PROVENANCE ╮│
-│                                                                                       │ ││Git Branch  ⑂ main        ││
-│⌘ bash                                                                                 │ ││Workspace   ⌂ workspace   ││
-││ $ rg --files                                                                         │ ││Session GUID        [copy]││
-││ ✓ exit 0 · 812 bytes · 24 lines                                                      │ ││018f0a2c-1234-7abc-9def-0…││
-││ src/main.rs                                                                          │ ││Temp Path           [copy]││
-││ src/tui/mod.rs                                                                       │ ││/run/brokk/018f0a2c       ││
+│- fast sandboxed bash                                                                  │ │╭ SANDBOX POSTURE ─────────╮│
+│- docs (https://example.com)                                                           │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                       │ ││Writable  workspace + tmp ││
+│┌──────────┬──────────┐                                                                │ │╰──────────────────────────╯│
+││ Surface  │ State    │                                                                │ │                            │
+│├──────────┼──────────┤                                                                │ │╭ TELEMETRY ───────────────╮│
+││ trust    │ ✅  live  │                                                                │ ││Model  gpt-5              ││
+│├──────────┼──────────┤                                                                │ ││Cache Hit  86.6%          ││
+││ composer │ ✅  ready │                                                                │ ││▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱││
+│└──────────┴──────────┘                                                                │ ││Turns  14 / 50            ││
+│                                                                                       │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│  ╭─ rust · 3 lines ─────────────────────────────────────────────────────── [copy] ─╮  │ ││IN  46.9k    OUT  8.2k    ││
+│  │ fn main() {                                                                     │  │ ││Ctx 55.1k/200.0k 27.6%    ││
+│  │     println!("hello");                                                          │  │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│  │ }                                                                               │  │ │╰──────────────────────────╯│
+│  ╰─────────────────────────────────────────────────────────────────────────────────╯  │ │                            │
+│                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
+│> Everything stays calm under pressure.                                                │ ││Git Branch  ⑂ main        ││
+│                                                                                       │ ││Workspace   ⌂ workspace   ││
+│⌘ rg --files · ✓ exit 0 · 812 bytes · 24 lines                                         │ ││Session GUID        [copy]││
+│                                                                                       │ ││018f0a2c-1234-7abc-9def-0…││
+│                                                                                       │ ││Temp Path           [copy]││
+│                                                                                       │ ││/run/brokk/018f0a2c       ││
 │                                                                                       │ │╰──────────────────────────╯│
 ╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────────────────────────╯ ╰────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮

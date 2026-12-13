@@ -928,27 +928,28 @@ elapsed time, so the displayed duration stops at completion.
 
 One presentation rule decides the shape of a standalone call:
 `ToolCard::presentation(expanded)` returns
-`ToolCallPresentation::CompactRow` only for a quietly successful call
-(exit 0, not timed out, not interrupted) that is not expanded; every other
-state returns `ToolCallPresentation::Card`. A multi-call run is the one
-deliberate extension: while folded it shows every call as a row (see "Tool
-runs"), and while expanded it shows every call as a card, so per-call
-presentation never overrides the run's shape.
+`ToolCallPresentation::Card` only when the call is expanded; every unexpanded
+call in every state is `ToolCallPresentation::CompactRow`.
 
-- A quiet success renders as one dim, unframed row in the conversation flow:
-  `⌘ rg --files · ✓ 0.3s · 24 lines`. The command is clipped to one line; the
-  trailing hint is the capture's line count (bytes when the output has no
-  newline) or the `→ path` pointer for non-inline output, and is omitted when
-  there is no output. The result hint is kept whenever it fits and the command
-  is clipped to make room; only the status badge survives at the narrowest
-  widths. The row adds no border, body rows, or trailing blank row. Its whole
-  width is one `HitboxAction::Expand` hitbox, and drag-selection still wins
-  because the shell resolves selection before hitboxes.
-- Running, failed, timed-out, and interrupted calls keep the framed card.
-  Every card is one framed object on the elevated surface, using the same
-  `markdown.rs` card-frame helper (top border, body row, bottom border) as
-  fenced code cards, with a symmetric two-cell inset on both sides. The card
-  renders:
+- A call renders as one dim, unframed row while collapsed:
+  `⌘ rg --files · ✓ 0.3s · 24 lines`,
+  `⌘ cargo test · ● running 1.2s`, or
+  `⌘ cargo build · ✖ exit 101 · 2.5s`. The status badge comes from
+  `compact_status_text`: a wordless `✓` for success, `● running` while live,
+  and failures that name the reason (`✖ exit N`, `✖ signal N`,
+  `✖ timed out`, `✖ interrupted`). Only a quiet success carries a result hint
+  (the capture's line count, bytes when the output has no newline, or the
+  `→ path` pointer for non-inline output); failures omit it because the exit
+  code is the result. The command is clipped to one line and the hint survives
+  until the width forces it away; only the status badge survives at the
+  narrowest widths. The row adds no border, body rows, or trailing blank row.
+  Its whole width is one `HitboxAction::Expand` hitbox keyed by call id, and
+  drag-selection still wins because the shell resolves selection before
+  hitboxes.
+- Expanding a call restores the framed card. Every card is one framed object on
+  the elevated surface, using the same `markdown.rs` card-frame helper (top
+  border, body row, bottom border) as fenced code cards, with a symmetric
+  two-cell inset on both sides. The card renders:
   - one header row carrying `⌘ bash`, the live status badge, elapsed time, and
     (when there is room) the timeout: `● running 1.2s`, `✓ exit 0 · 1.2s`,
     `✖ exit 1 · 2.5s`, or the interrupted/timed-out/signal variants. Only the
@@ -956,85 +957,42 @@ presentation never overrides the run's shape.
     exits the error palette, and interrupted/timed-out/signal states the muted
     palette — while the frame stays neutral;
   - the exact command as the first body row with a `$ ` prompt;
-  - an outcome-shaped output preview as ordinary selectable rows, wrapped inside
-    the card's inner width so the right border never breaks. A failure, timeout,
-    or interrupt shows the tail so the line explaining the failure survives; a
-    quiet success shows nothing because its compact row carries the size hint;
-    non-inline output shows only its `→ path` pointer; empty output adds no body
-    rows at all.
+  - the outcome-shaped output as ordinary selectable rows, wrapped inside
+    the card's inner width so the right border never breaks. Inline output shows
+    every line; non-inline output shows only its `→ path` pointer; empty output
+    adds no body rows at all.
 
-Expanding a quiet row shows the framed card for that call, with the full output
-and a size-labelled `… N lines · collapse` control; a quiet-success card always
-carries a collapse control, even when its output is too short to be collapsible
-or empty, so the row can be restored. Actions live on the card edges.
-`[copy cmd]` sits on the header's right edge; `[↻ retry]` joins it only for a
-failed call whose turn has ended. The header degrades on narrow terminals by
-dropping the timeout and right-edge actions and, before the status badge itself,
-the `⌘ bash` identity prefix; clipped runs end in an ellipsis. The status badge
-is the last thing to go. The command rows keep their exact-copy hitbox, so
-clicking the command still copies the raw command byte-for-byte without the
-prompt, gutters, borders, or escapes.
+Expanding a call shows the framed card for that call, with the full output and a
+size-labelled `… N lines · collapse` control, or just `collapse` when there is
+no output. Every expanded card carries the control, including a running call
+with no outcome yet, so the row can always be restored. Actions live on the card
+edges. `[copy cmd]` sits on the header's right edge; `[↻ retry]` joins it only
+for a failed call whose turn has ended. The header degrades on narrow terminals
+by dropping the timeout and right-edge actions and, before the status badge
+itself, the `⌘ bash` identity prefix; clipped runs end in an ellipsis. The
+status badge is the last thing to go. The command rows keep their exact-copy
+hitbox, so clicking the command still copies the raw command byte-for-byte
+without the prompt, gutters, borders, or escapes.
 
-#### Tool runs
+#### Replayed tool blocks
 
-Adjacent tool blocks group into one inline **run** in the transcript. A run is
-the maximal consecutive sequence of `BlockKind::Tool` blocks; any assistant
-text, user message, notice, or error block ends it. Call order is never changed
-and runs are not hoisted or moved to a side pane. A run of one keeps the normal
-single-call presentation with no group header.
+A transcript reloaded from disk has no live `ToolCard` state. Each
+`BlockKind::Tool` block is parsed back into the same compact row: the first body
+line (with the `$ ` prompt stripped) is the command and the next non-empty line
+is the status. The row is keyed `block:<index>` and expands to reveal the
+persisted block body. This keeps live and replayed transcripts visually
+identical while preserving on-demand access to the captured output.
 
-A multi-call run renders a full-width header row followed by its calls:
-`⌘ 3 calls · 7.5s · 1 failed`. The elapsed segment is the sum of every live
-call's elapsed time; a replayed transcript has no timing, so it shows `—`
-rather than claiming `0.0s`. The failure segment appears only when non-zero and
-counts genuine failures (nonzero exits and timeouts), not an explicit user
-interrupt. The header is one `HitboxAction::SetRunExpanded { key, expanded }`
-hitbox with `PRIORITY_TRANSCRIPT`, keyed by the run's stable identity:
-`run:<first call id>` when the first call has a live card, otherwise
-`run:block:<first block index>`.
-
-A folded run shows one indented compact row per call
-(`  ⌘ cargo test · ✖ exit 101 · 2.5s`) with no card chrome and no blank rows
-between calls. Each live-call row is a whole-row `HitboxAction::Expand` keyed by
-the call id, so clicking it opens just that call's card inside the folded run;
-that card keeps its normal per-call toggle. Replayed calls without a card parse
-their first body line (`$ ` prompt stripped) as the command and the next
-non-empty line as the status, and carry no per-call hitbox. An expanded run
-renders the header plus every call's framed card in original order, each card
-already expanded and without its own bottom-border toggle because the header is
-the single run toggle. Replayed calls without a card render their existing
-block body in an expanded run.
-
-Run expansion follows the turn lifecycle. An explicit manual toggle in
-`AgentTab::run_expansion` always wins. Otherwise a run containing a failure stays
-expanded so the error remains visible; a settled success run folds to its
-header; and the newest run (the last run in the transcript, even when narration
-follows it) stays expanded while the tab is busy. The manual override is keyed
-by the stable run identity
-and bumps the tab revision, so scrolling, streaming, resizes, and tab switches
-preserve it. Drag-selection still wins over both the run header and its call
-rows because the shell resolves selection before hitboxes. Because a folded run
-is one header plus one row per call, a five-call burst occupies materially fewer
-rows than five full cards.
+#### Preview and expansion
 
 Preview selection is one pure policy, `tool_output_preview`, so tests pin it
-directly instead of only through a full render. The policy is ordered: non-inline
-output yields its pointer, empty output yields nothing, an expanded card yields
-all lines, and an unexpanded quiet success yields nothing. A failure, timeout,
-or interrupt that is not expanded shows the last `PREVIEW_TAIL_ROWS` (6) lines
-when the output is longer than that but still within
-`COLLAPSE_THRESHOLD_ROWS` (12), prefixed by a faint exact `… N lines hidden`
-marker; shorter failures fit whole with no marker. Larger output shows the first
-and last `PREVIEW_EDGE_ROWS` (2) lines around a faint `⋮ N lines elided` marker,
-never a wall of leading lines.
+directly instead of only through a full render. The policy is ordered:
+non-inline output yields its pointer, empty output yields nothing, and inline
+output yields every line. Because only expanded calls render a card body, no
+card ever hides output behind an in-card preview marker.
 
-Cards whose unexpanded preview hides any lines (`> PREVIEW_TAIL_ROWS`, 6) keep
-an `… N lines hidden · expand` control on the bottom border; expanding shows the
-full output and a `… N lines · collapse` control. Both controls are
-`HitboxAction::Expand`/`Collapse` with the call id as key, so activation flows
-through the existing interaction registry; the in-body preview markers are
-informative and carry no hitbox. Expansion state lives in the tab's
-`expanded_calls` set, keyed by call id rather than row position, so scrolling,
+Expansion state lives in the tab's `expanded_calls` set, keyed by call id (or
+`block:<index>` for a replayed call) rather than row position, so scrolling,
 streaming deltas, tab switches, and resizes preserve it. Running timers are
 derived from `Instant` on render and the transcript cache keys on whole elapsed
 seconds, so they update in place without reparsing on every frame. Tests can pin
@@ -1042,12 +1000,12 @@ seconds, so they update in place without reparsing on every frame. Tests can pin
 
 ### Retry on failed tool calls
 
-A failed `bash` card offers a `[↻ retry]` control on its header once its turn
-has ended. Failure state is captured on `ToolCallFinished` into a `RetryCall`
-record keyed by the stable provider call id (`AgentTab::retry_calls`), holding
-the exact command and `BashOutcome`; the card itself only exposes
-`HitboxAction::Retry { call_id }` when the tab is idle, so a running turn never
-shows a retry control.
+A failed `bash` call offers a `[↻ retry]` control on its header once its turn
+has ended and the call is expanded. Failure state is captured on
+`ToolCallFinished` into a `RetryCall` record keyed by the stable provider call
+id (`AgentTab::retry_calls`), holding the exact command and `BashOutcome`; the
+card itself only exposes `HitboxAction::Retry { call_id }` when the tab is idle,
+so a running turn never shows a retry control.
 
 Activating the hitbox goes through the interaction registry and
 `App::handle_mouse`. The UI never executes the command: it records a

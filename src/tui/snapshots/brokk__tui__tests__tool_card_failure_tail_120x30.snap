@@ -4,17 +4,17 @@ expression: "draw(&mut failure_tail, 120, 30)"
 ---
   ▸ main (main orchestrator)                                                                                            
 ╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
-│  ╭─ ⌘ bash · ✖ exit 101 · 2.5s ─────────────────────────────────────── [copy cmd] ─╮  │ │                            │
-│  │ $ seq 10                                                                        │  │ │                            │
-│  │                                                                                 │  │ │                            │
-│  │ … 4 lines hidden                                                                │  │ │          ◈ BROKK ◈         │
-│  │ output line 4                                                                   │  │ │                            │
-│  │ output line 5                                                                   │  │ │                            │
-│  │ output line 6                                                                   │  │ │                            │
-│  │ output line 7                                                                   │  │ │                            │
-│  │ output line 8                                                                   │  │ │╭ SANDBOX POSTURE ─────────╮│
-│  │ output line 9                                                                   │  │ ││🛡 BUBBLEWRAP (isolated)   ││
-│  ╰─ … 4 lines hidden · expand ─────────────────────────────────────────────────────╯  │ ││Writable  workspace + tmp ││
+│⌘ seq 10 · ✖ exit 101 · 2.5s                                                           │ │                            │
+│                                                                                       │ │                            │
+│                                                                                       │ │                            │
+│                                                                                       │ │          ◈ BROKK ◈         │
+│                                                                                       │ │                            │
+│                                                                                       │ │                            │
+│                                                                                       │ │                            │
+│                                                                                       │ │                            │
+│                                                                                       │ │╭ SANDBOX POSTURE ─────────╮│
+│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                       │ ││Writable  workspace + tmp ││
 │                                                                                       │ │╰──────────────────────────╯│
 │                                                                                       │ │                            │
 │                                                                                       │ │╭ TELEMETRY ───────────────╮│

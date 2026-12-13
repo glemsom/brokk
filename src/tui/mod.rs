@@ -4,7 +4,7 @@
 //! The agent loop is wired in here: each tab lazily owns an
 //! [`AgentRuntime`], composer submissions spawn turns, and one UI channel
 //! carries every tab's events into the event loop. Streaming assistant text is
-//! re-rendered as markdown each frame; tool runs, errors, notices, and live
+//! re-rendered as markdown each frame; tool calls, errors, notices, and live
 //! trust metrics all have distinct surfaces.
 //!
 //! The shell keeps its extension seams deliberately small:
@@ -269,10 +269,9 @@ pub struct AgentTab {
     /// User block index -> attachments recorded with that message, so the
     /// transcript can reserve inline image rows after the text.
     pub block_attachments: HashMap<usize, Vec<Attachment>>,
-    /// Tool-card expansion keys expanded in this tab, keyed by stable call id.
+    /// Tool-card expansion keys expanded in this tab, keyed by stable call id
+    /// (or `block:<index>` for replayed calls).
     pub expanded_calls: HashSet<String>,
-    /// Manual expansion overrides for multi-call tool runs, keyed by run key.
-    pub run_expansion: HashMap<String, bool>,
     /// Failed calls available for retry, keyed by provider call id. Populated
     /// on `ToolCallFinished`; the card only offers retry when this tab is idle.
     pub retry_calls: HashMap<String, RetryCall>,
@@ -335,7 +334,6 @@ impl AgentTab {
             tool_cards: HashMap::new(),
             block_attachments: HashMap::new(),
             expanded_calls: HashSet::new(),
-            run_expansion: HashMap::new(),
             retry_calls: HashMap::new(),
             queue: VecDeque::new(),
             job_finished: false,
@@ -562,7 +560,6 @@ fn transcript_focus_targets(hitboxes: &[Hitbox]) -> Vec<Hitbox> {
                     | HitboxAction::Copy(_)
                     | HitboxAction::Expand { .. }
                     | HitboxAction::Collapse { .. }
-                    | HitboxAction::SetRunExpanded { .. }
                     | HitboxAction::Retry { .. }
                     | HitboxAction::ZoomImage { .. }
             )
@@ -2283,17 +2280,6 @@ impl App {
             HitboxAction::Collapse { key } => {
                 let tab = &mut self.tabs[self.active_tab];
                 if tab.expanded_calls.remove(key) {
-                    tab.revision = tab.revision.wrapping_add(1);
-                }
-                if self.follow_tail {
-                    self.scroll_to_end();
-                }
-                AppAction::None
-            }
-            HitboxAction::SetRunExpanded { key, expanded } => {
-                let tab = &mut self.tabs[self.active_tab];
-                let previous = tab.run_expansion.insert(key.clone(), *expanded);
-                if previous != Some(*expanded) {
                     tab.revision = tab.revision.wrapping_add(1);
                 }
                 if self.follow_tail {
@@ -6612,6 +6598,7 @@ mod tests {
         let card =
             ToolCard::new("call-copy", command, 120).with_fixed_elapsed(Duration::from_millis(500));
         let mut app = tool_card_app(card);
+        app.tabs[0].expanded_calls.insert("call-copy".to_string());
         let _ = draw(&mut app, 100, 30);
 
         let hit = app
@@ -6709,6 +6696,7 @@ mod tests {
                 outcome: tool_outcome_with_lines(2, 101),
             },
         );
+        app.tabs[0].expanded_calls.insert("call-1".to_string());
         let _ = draw(&mut app, 120, 30);
         assert!(
             retry_hitbox(&app).is_some(),
@@ -6747,6 +6735,7 @@ mod tests {
         let mut app = App::new(deps);
         let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         apply_failed_tool_call(&mut app, "call-7", "cargo test --quiet");
+        app.tabs[0].expanded_calls.insert("call-7".to_string());
         let _ = draw(&mut app, 120, 30);
 
         let hit = retry_hitbox(&app).expect("retry hitbox");
@@ -6860,6 +6849,7 @@ mod tests {
         let mut app = App::new(deps);
         let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         apply_failed_tool_call(&mut app, "call-5", "sleep 1");
+        app.tabs[0].expanded_calls.insert("call-5".to_string());
         let _ = draw(&mut app, 120, 30);
         let hit = retry_hitbox(&app).expect("retry hitbox");
         let AppAction::Submit(prompt) = click(&mut app, &hit) else {
@@ -7910,83 +7900,30 @@ mod tests {
         app
     }
 
-    fn run_header_hitbox(app: &App, key: &str) -> Hitbox {
+    fn tool_row_hitbox(app: &App, key: &str) -> Hitbox {
         app.transcript_hitboxes
             .iter()
             .find(|hitbox| {
-                matches!(&hitbox.action, HitboxAction::SetRunExpanded { key: k, .. } if k == key)
+                matches!(&hitbox.action, HitboxAction::Expand { key: k } if k == key)
+                    || matches!(&hitbox.action, HitboxAction::Collapse { key: k } if k == key)
             })
             .cloned()
-            .expect("run header hitbox")
+            .expect("tool row hitbox")
     }
 
     #[test]
-    fn clicking_the_run_header_folds_and_unfolds_the_whole_run() {
-        let mut app = tool_run_app(vec![
-            completed_tool_card("call-a", "cargo test", 2, 0),
-            completed_tool_card("call-b", "rg --files", 24, 0),
-            completed_tool_card("call-c", "git status", 2, 0),
-        ]);
-        app.follow_tail = false;
-        app.scroll = 0;
-
-        let text = draw(&mut app, 120, 40);
-        assert!(text.contains("⌘ 3 calls"), "{text}");
-        assert!(!text.contains("$ cargo test"), "{text}");
-
-        let header = run_header_hitbox(&app, "run:call-a");
-        assert_eq!(header.rect.height, 1);
-        assert_eq!(
-            click(&mut app, &header),
-            AppAction::None,
-            "a click is not a copy"
-        );
-        assert_eq!(app.tabs[0].run_expansion.get("run:call-a"), Some(&true));
-
-        let text = draw(&mut app, 120, 40);
-        assert!(text.contains("$ git status"), "{text}");
-        let expanded = build_transcript_rows(&app.tabs[0], 120);
-        let expanded_text = expanded.plain_rows().join("\n");
-        assert!(expanded_text.contains("$ cargo test"), "{expanded_text}");
-        assert!(expanded_text.contains("$ rg --files"), "{expanded_text}");
-        assert!(expanded_text.contains("$ git status"), "{expanded_text}");
-
-        app.scroll_by(-100);
-        let _ = draw(&mut app, 120, 40);
-        let header = run_header_hitbox(&app, "run:call-a");
-        assert!(matches!(
-            header.action,
-            HitboxAction::SetRunExpanded {
-                expanded: false,
-                ..
-            }
-        ));
-        assert_eq!(click(&mut app, &header), AppAction::None);
-        assert_eq!(app.tabs[0].run_expansion.get("run:call-a"), Some(&false));
-
-        let folded = build_transcript_rows(&app.tabs[0], 120);
-        assert!(!folded.plain_rows().join("\n").contains("$ cargo test"));
-    }
-
-    #[test]
-    fn clicking_a_row_inside_a_folded_run_expands_only_that_call() {
+    fn clicking_a_tool_row_expands_only_that_call() {
         let mut app = tool_run_app(vec![
             completed_tool_card("call-a", "cargo test", 2, 0),
             completed_tool_card("call-b", "rg --files", 24, 0),
         ]);
         draw(&mut app, 120, 40);
 
-        let row = app
-            .transcript_hitboxes
-            .iter()
-            .find(|hitbox| {
-                hitbox.action
-                    == HitboxAction::Expand {
-                        key: "call-b".into(),
-                    }
-            })
-            .cloned()
-            .expect("folded row expand hitbox");
+        let text = app.rendered_rows.join("\n");
+        assert!(!text.contains("$ cargo test"), "{text}");
+        assert!(!text.contains("$ rg --files"), "{text}");
+
+        let row = tool_row_hitbox(&app, "call-b");
         assert_eq!(click(&mut app, &row), AppAction::None);
         assert!(app.tabs[0].expanded_calls.contains("call-b"));
         assert!(!app.tabs[0].expanded_calls.contains("call-a"));
@@ -7997,7 +7934,7 @@ mod tests {
     }
 
     #[test]
-    fn toggling_a_run_leaves_neighbouring_narration_untouched() {
+    fn toggling_a_tool_row_leaves_neighbouring_narration_untouched() {
         let mut app = tool_run_app(vec![
             completed_tool_card("call-a", "cargo test", 2, 0),
             completed_tool_card("call-b", "rg --files", 24, 0),
@@ -8020,8 +7957,8 @@ mod tests {
         });
 
         draw(&mut app, 120, 40);
-        let header = run_header_hitbox(&app, "run:call-a");
-        let _ = click(&mut app, &header);
+        let row = tool_row_hitbox(&app, "call-a");
+        let _ = click(&mut app, &row);
         let artifact = build_transcript_rows(&app.tabs[0], 120);
         let text = artifact.plain_rows().join("\n");
 
@@ -8031,30 +7968,30 @@ mod tests {
     }
 
     #[test]
-    fn dragging_across_a_run_row_copies_instead_of_toggling() {
+    fn dragging_across_a_tool_row_copies_instead_of_expanding() {
         let mut app = tool_run_app(vec![
             completed_tool_card("call-a", "cargo test", 2, 0),
             completed_tool_card("call-b", "rg --files", 24, 0),
         ]);
         draw(&mut app, 120, 40);
-        let header = run_header_hitbox(&app, "run:call-a");
+        let row = tool_row_hitbox(&app, "call-a");
 
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: header.rect.x,
-            row: header.rect.y,
+            column: row.rect.x,
+            row: row.rect.y,
             modifiers: KeyModifiers::NONE,
         });
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Drag(MouseButton::Left),
-            column: header.rect.right().saturating_sub(1),
-            row: header.rect.y,
+            column: row.rect.right().saturating_sub(1),
+            row: row.rect.y,
             modifiers: KeyModifiers::NONE,
         });
         let action = app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Up(MouseButton::Left),
-            column: header.rect.right().saturating_sub(1),
-            row: header.rect.y,
+            column: row.rect.right().saturating_sub(1),
+            row: row.rect.y,
             modifiers: KeyModifiers::NONE,
         });
 
@@ -8063,13 +8000,13 @@ mod tests {
             "a drag must copy, got {action:?}"
         );
         assert!(
-            app.tabs[0].run_expansion.is_empty(),
-            "drag-selection must win over the run header toggle"
+            app.tabs[0].expanded_calls.is_empty(),
+            "drag-selection must win over the row's expand hitbox"
         );
     }
 
     #[test]
-    fn keyboard_traversal_reaches_the_run_toggle() {
+    fn keyboard_traversal_reaches_tool_row_toggles() {
         let mut app = tool_run_app(vec![
             completed_tool_card("call-a", "cargo test", 2, 0),
             completed_tool_card("call-b", "rg --files", 24, 0),
@@ -8080,8 +8017,8 @@ mod tests {
         assert!(
             targets
                 .iter()
-                .any(|hitbox| matches!(hitbox.action, HitboxAction::SetRunExpanded { .. })),
-            "the run header must be keyboard reachable: {targets:#?}"
+                .any(|hitbox| matches!(hitbox.action, HitboxAction::Expand { .. })),
+            "tool rows must be keyboard reachable: {targets:#?}"
         );
     }
 
@@ -8193,9 +8130,7 @@ mod tests {
         insta::assert_snapshot!("tool_run_collapsed_120x40", draw(&mut collapsed, 120, 40));
 
         let mut expanded = run_app(3);
-        expanded.tabs[0]
-            .run_expansion
-            .insert("run:call-0".to_string(), true);
+        expanded.tabs[0].expanded_calls.insert("call-1".to_string());
         insta::assert_snapshot!("tool_run_expanded_120x40", draw(&mut expanded, 120, 40));
 
         let mut mixed = sample_app();
@@ -8426,7 +8361,7 @@ mod tests {
         let mut app = sample_app();
         app.tabs[0].blocks.clear();
         app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
+            kind: BlockKind::User,
             body: (0..80)
                 .map(|i| format!("line {i}"))
                 .collect::<Vec<_>>()
