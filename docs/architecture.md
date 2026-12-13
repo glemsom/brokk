@@ -462,13 +462,15 @@ The TUI owns:
   spawn/event/finish routing, queued dispatches, completion-toast targets, tab
   hitboxes, and mission-control cards all target that identity in production,
   and only rendering/ordinal navigation resolves it back to a position.
-  `App::remove_tab` is the single removal seam. Closing a finished subagent
-  removes it immediately; closing a running one marks it closing, cancels its
+  `App::remove_tab` is the single removal seam. Closing a settled subagent
+  removes it immediately; closing a live one marks it closing, cancels its
   current turn, and removes the tab (and its routing entry) when that turn
-  settles. The main tab is never closable. Because routing is identity-based,
-  late events, clicks, toasts, or queued dispatches for a removed tab are
-  discarded safely and can never focus or update a different tab. When the
-  active tab closes, the nearest surviving tab is activated, preferring the left
+  settles. The cancel token, not the runtime's transient busy flag, decides
+  whether a turn is live, so a close in the post-`Done` window cannot ghost the
+  tab. The main tab is never closable. Because routing is identity-based, late
+  events, clicks, toasts, or queued dispatches for a removed tab are discarded
+  safely and can never focus or update a different tab. When the active tab
+  closes, the nearest surviving tab is activated, preferring the left
   neighbour.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
 - right rail: trust panel with model, posture, cache hit, tokens in/out,
@@ -960,20 +962,23 @@ Cards are derived from the same state the rail and trust panel render:
 
 The overlay is a centered elevated card, dimmed through the existing overlay
 chrome plan when graphics are usable, and identical in text-only mode. Card
-rows are ordinary cells; the renderer returns one screen-space rectangle per
-card paired with that card's stable `TabId`, which `App::compose_interaction`
-registers as `HitboxAction::MissionCard(TabId)` with `PRIORITY_OVERLAY`.
-Up/Down move the selection, Enter and a click both activate it, and Esc (or a
-second `F3`) closes. A single-tab session behaves the same way.
+rows are ordinary cells; the renderer returns `MissionRects { cards, close_rects }`,
+each paired with a stable `TabId`. `App::compose_interaction` registers card
+rectangles as `HitboxAction::MissionCard(TabId)` and non-main close affordances
+as `HitboxAction::CloseTab(TabId)`, both with `PRIORITY_OVERLAY` (the close
+hitbox has the higher z so it wins over the card it overlaps). Up/Down move the
+selection, Enter and a click both activate a card, and Esc (or a second `F3`)
+closes. A single-tab session behaves the same way.
 
 Closing is a UI-only action: the manager keeps every job and its final answer,
-so the main agent can still retrieve a closed job's result. A finished tab is
-removed immediately. Closing a running tab cancels its current turn and removes
+so the main agent can still retrieve a closed job's result. A settled tab is
+removed immediately. Closing a live tab cancels its current turn and removes
 the tab only after that turn emits `Done`, so no headless work or ghost tab is
-left behind. Removal also drops the tab's queued follow-ups, pending
-dispatches, inline-image state, selection/zoom/focus, and any toast targeting
-it. The main card has no close affordance and `x`/`Delete` on it is a no-op with
-a status hint.
+left behind. Removal always drops the tab's queued follow-ups, pending
+dispatches, and toasts targeting it; when the removed tab was active it also
+resets inline-image/zoom/selection/focus state before activating the nearest
+survivor. The main card has no close affordance and `x`/`Delete` on it is a
+no-op with a status hint.
 
 Subagent completion and failure raise toasts from the `Finished` bridge event.
 `ToastStack` keeps insertion order, caps at `MAX_TOASTS = 3` (oldest dropped

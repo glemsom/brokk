@@ -26,7 +26,7 @@ expression: text
 │                     │  worker2 (subagent)                                                done ×│.0k    OUT  1.4k    ││
 │                     │  turns 0 / 250 · tokens in 4.0k out 180 · elapsed 3.5s                   │200.0k 0.0%         ││
 │                     │  last  worker 2 result line                                              │▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│                     ╰ ↑↓ select · Enter focus · x close · X close finished · Esc close ────────╯────────────────────╯│
+│                     ╰ ↑↓ select · Enter focus · x/Delete/× close · X close finished · Esc ─────╯────────────────────╯│
 │                                                                                       │ │                            │
 │                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
 │                                                                                       │ ││Git Branch  ⑂ main        ││

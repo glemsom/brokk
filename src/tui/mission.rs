@@ -24,7 +24,7 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -126,13 +126,12 @@ pub struct MissionCard {
 /// Builds one card per agent tab from the shared rail/trust state.
 pub fn cards(tabs: &[AgentTab], trust: &TrustInfo) -> Vec<MissionCard> {
     tabs.iter()
-        .enumerate()
-        .map(|(index, tab)| {
+        .map(|tab| {
             let turns = tab
                 .runtime
                 .as_ref()
                 .map(|runtime| runtime.turns_used())
-                .unwrap_or(if index == 0 { trust.turns_used } else { 0 });
+                .unwrap_or(if tab.is_main() { trust.turns_used } else { 0 });
             MissionCard {
                 tab_id: tab.id,
                 name: tab.name.clone(),
@@ -144,7 +143,7 @@ pub fn cards(tabs: &[AgentTab], trust: &TrustInfo) -> Vec<MissionCard> {
                 tokens_out: tab.tokens_out_line(),
                 elapsed: tab.elapsed_line(),
                 activity: last_activity(tab),
-                closable: index != 0,
+                closable: !tab.is_main(),
             }
         })
         .collect()
@@ -188,7 +187,7 @@ pub struct MissionRects {
     /// One card rectangle per visible card, paired with its stable tab id.
     pub cards: Vec<(Rect, super::TabId)>,
     /// One close-affordance rectangle per closable card.
-    pub closes: Vec<(Rect, super::TabId)>,
+    pub close_rects: Vec<(Rect, super::TabId)>,
 }
 
 /// Draws mission control and returns the card and close-affordance rectangles,
@@ -212,7 +211,7 @@ pub fn render(
             Span::styled(format!("· {} agents ", cards.len()), theme::muted()),
         ]))
         .title_bottom(Line::from(Span::styled(
-            " ↑↓ select · Enter focus · x close · X close finished · Esc close ",
+            " ↑↓ select · Enter focus · x/Delete/× close · X close finished · Esc ",
             theme::muted(),
         )));
     let inner = block.inner(overlay);
@@ -259,7 +258,7 @@ pub fn render(
                 theme::faint()
             };
             frame.render_widget(Paragraph::new(Span::styled(" ×", style)), close);
-            rects.closes.push((close, card.tab_id));
+            rects.close_rects.push((close, card.tab_id));
         }
         y = y.saturating_add(CARD_HEIGHT);
     }
@@ -597,9 +596,6 @@ impl App {
             KeyCode::Char('X') => {
                 self.close_finished_tabs();
             }
-            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.close_finished_tabs();
-            }
             KeyCode::Char('x') | KeyCode::Delete => {
                 if let Some(index) = self.mission.selected_tab(self.tabs.len()) {
                     if let Some(id) = self.tab_id_at(index) {
@@ -925,6 +921,8 @@ mod tests {
         app.handle_key(key(KeyCode::F(3)));
         let text = draw(&mut app, 120, 40);
         assert!(text.contains('×'), "{text}");
+        assert!(text.contains("x/Delete/× close"), "{text}");
+        assert!(text.contains("X close finished"), "{text}");
 
         assert_eq!(app.mission_close_rects.len(), 1);
         assert_eq!(app.mission_close_rects[0].1, app.tabs[1].id);
