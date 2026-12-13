@@ -926,11 +926,14 @@ optional completion outcome) in its own tab, so a `ToolCallFinished` event updat
 the same block without losing the running timer. A finished call freezes its
 elapsed time, so the displayed duration stops at completion.
 
-One presentation rule decides the shape: `ToolCard::presentation(expanded)`
-returns `ToolCallPresentation::CompactRow` only for a quietly successful call
+One presentation rule decides the shape of a standalone call:
+`ToolCard::presentation(expanded)` returns
+`ToolCallPresentation::CompactRow` only for a quietly successful call
 (exit 0, not timed out, not interrupted) that is not expanded; every other
-state returns `ToolCallPresentation::Card`. Follow-on transcript work extends
-this rule rather than re-deriving it.
+state returns `ToolCallPresentation::Card`. A multi-call run is the one
+deliberate extension: while folded it shows every call as a row (see "Tool
+runs"), and while expanded it shows every call as a card, so per-call
+presentation never overrides the run's shape.
 
 - A quiet success renders as one dim, unframed row in the conversation flow:
   `⌘ rg --files · ✓ 0.3s · 24 lines`. The command is clipped to one line; the
@@ -982,11 +985,13 @@ single-call presentation with no group header.
 
 A multi-call run renders a full-width header row followed by its calls:
 `⌘ 3 calls · 7.5s · 1 failed`. The elapsed segment is the sum of every live
-call's elapsed time and is omitted when any call has no card (a replayed
-transcript), rather than claiming `0.0s`; the failure segment appears only when
-non-zero. The header is one `HitboxAction::ExpandRun` / `CollapseRun` hitbox with
-`PRIORITY_TRANSCRIPT`, keyed by the run's stable identity: `run:<first call id>`
-when the first call has a live card, otherwise `run:block:<first block index>`.
+call's elapsed time; a replayed transcript has no timing, so it shows `—`
+rather than claiming `0.0s`. The failure segment appears only when non-zero and
+counts genuine failures (nonzero exits and timeouts), not an explicit user
+interrupt. The header is one `HitboxAction::SetRunExpanded { key, expanded }`
+hitbox with `PRIORITY_TRANSCRIPT`, keyed by the run's stable identity:
+`run:<first call id>` when the first call has a live card, otherwise
+`run:block:<first block index>`.
 
 A folded run shows one indented compact row per call
 (`  ⌘ cargo test · ✖ exit 101 · 2.5s`) with no card chrome and no blank rows
@@ -1001,10 +1006,11 @@ the single run toggle. Replayed calls without a card render their existing
 block body in an expanded run.
 
 Run expansion follows the turn lifecycle. An explicit manual toggle in
-`AgentTab::run_states` always wins. Otherwise a run containing a failure stays
+`AgentTab::run_expansion` always wins. Otherwise a run containing a failure stays
 expanded so the error remains visible; a settled success run folds to its
-header; and the newest run (the run ending at the final block) stays expanded
-while the tab is busy. The manual override is keyed by the stable run identity
+header; and the newest run (the last run in the transcript, even when narration
+follows it) stays expanded while the tab is busy. The manual override is keyed
+by the stable run identity
 and bumps the tab revision, so scrolling, streaming, resizes, and tab switches
 preserve it. Drag-selection still wins over both the run header and its call
 rows because the shell resolves selection before hitboxes. Because a folded run

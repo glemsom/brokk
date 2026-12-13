@@ -397,62 +397,106 @@ fn compact_tool_hint(outcome: &BashOutcome) -> Option<String> {
 }
 
 /// Appends a successful call's single quiet row and its whole-row expand hitbox.
-fn append_compact_tool_row(
+struct CompactCallRow<'a> {
+    indent: &'a str,
+    command: &'a str,
+    status: &'a str,
+    status_style: Style,
+    hint: Option<&'a str>,
+    action: Option<HitboxAction>,
+}
+
+/// Appends one compact call row: optional indent, command, status, and hint.
+///
+/// Shared by standalone quiet-success rows, folded-run rows, and replayed rows.
+/// The hint is kept whenever it fits and the command is clipped to make room;
+/// at the narrowest widths only the status badge survives.
+fn append_compact_call_row(
     artifact: &mut TranscriptArtifact,
-    card: &ToolCard,
     width: usize,
-    now: Instant,
+    row: CompactCallRow<'_>,
 ) {
+    let CompactCallRow {
+        indent,
+        command,
+        status,
+        status_style,
+        hint,
+        action,
+    } = row;
     let row_index = artifact.rows.len();
     let width = width.max(1);
-    let status = format!("✓ {}", format_elapsed(card.elapsed(now)));
     let prefix = "⌘ ";
     let separator = " · ";
-    let base = prefix.width() + separator.width() + status.width();
-    let command = card.command.lines().next().unwrap_or("");
-    let hint = card.outcome.as_ref().and_then(compact_tool_hint);
+    let base = indent.width() + prefix.width() + separator.width() + status.width();
 
     let mut spans = Vec::new();
     if width < base {
         // No room for the command; the status is the last thing to survive.
         spans.push(Span::styled(
-            markdown::clip_to_width(&status, width),
-            theme::healthy(),
+            markdown::clip_to_width(status, width),
+            status_style,
         ));
     } else {
-        // The hint is part of the row's shape: keep it whenever it fits and
-        // clip the command to make room, rather than dropping the outcome.
         let hint = hint.filter(|hint| base + separator.width() + hint.width() <= width);
         let hint_width = hint
             .as_ref()
             .map_or(0, |hint| separator.width() + hint.width());
         let command_width = width.saturating_sub(base + hint_width);
+        if !indent.is_empty() {
+            spans.push(Span::styled(indent.to_string(), theme::border()));
+        }
         spans.push(Span::styled(prefix, theme::accent_dim()));
         spans.push(Span::styled(
             markdown::clip_to_width(command, command_width),
             theme::faint(),
         ));
         spans.push(Span::styled(separator, theme::border()));
-        spans.push(Span::styled(status, theme::healthy()));
+        spans.push(Span::styled(status.to_string(), status_style));
         if let Some(hint) = hint {
             spans.push(Span::styled(separator, theme::border()));
-            spans.push(Span::styled(hint, theme::muted()));
+            spans.push(Span::styled(hint.to_string(), theme::muted()));
         }
     }
     artifact.rows.push(spans_row(spans));
-    artifact.hitboxes.push(Hitbox {
-        rect: Rect::new(
-            0,
-            row_index.min(u16::MAX as usize) as u16,
-            width.min(u16::MAX as usize) as u16,
-            1,
-        ),
-        action: HitboxAction::Expand {
-            key: card.key().to_string(),
+    if let Some(action) = action {
+        artifact.hitboxes.push(Hitbox {
+            rect: Rect::new(
+                0,
+                row_index.min(u16::MAX as usize) as u16,
+                width.min(u16::MAX as usize) as u16,
+                1,
+            ),
+            action,
+            priority: PRIORITY_TRANSCRIPT,
+            z: 1,
+        });
+    }
+}
+
+fn append_compact_tool_row(
+    artifact: &mut TranscriptArtifact,
+    card: &ToolCard,
+    width: usize,
+    now: Instant,
+) {
+    let status = format!("✓ {}", format_elapsed(card.elapsed(now)));
+    let command = card.command.lines().next().unwrap_or("");
+    let hint = card.outcome.as_ref().and_then(compact_tool_hint);
+    append_compact_call_row(
+        artifact,
+        width,
+        CompactCallRow {
+            indent: "",
+            command,
+            status: &status,
+            status_style: theme::healthy(),
+            hint: hint.as_deref(),
+            action: Some(HitboxAction::Expand {
+                key: card.key().to_string(),
+            }),
         },
-        priority: PRIORITY_TRANSCRIPT,
-        z: 1,
-    });
+    );
 }
 
 /// Priority of a transcript hitbox (links, expand controls, code copy).
@@ -530,15 +574,12 @@ pub enum HitboxAction {
         /// Stable provider tool-call id.
         call_id: String,
     },
-    /// Expand a multi-call tool run keyed by stable run identity.
-    ExpandRun {
+    /// Set a multi-call tool run's expansion, keyed by stable run identity.
+    SetRunExpanded {
         /// Stable run key.
         key: String,
-    },
-    /// Collapse a multi-call tool run keyed by stable run identity.
-    CollapseRun {
-        /// Stable run key.
-        key: String,
+        /// Whether the run should be expanded.
+        expanded: bool,
     },
     /// Switch to a tab with this stable identity.
     ActivateTab(super::TabId),
@@ -1156,6 +1197,72 @@ struct ToolCardRender {
     trailing_blank: bool,
 }
 
+/// The semantic state behind a tool call's status badge.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolStatusKind {
+    Running,
+    Interrupted,
+    TimedOut,
+    Success,
+    Exit(i32),
+    Signal(i32),
+    Failed,
+}
+
+fn tool_status_kind(card: &ToolCard) -> ToolStatusKind {
+    match &card.outcome {
+        None => ToolStatusKind::Running,
+        Some(outcome) if outcome.interrupted => ToolStatusKind::Interrupted,
+        Some(outcome) if outcome.timed_out => ToolStatusKind::TimedOut,
+        Some(outcome) => match outcome.exit_code {
+            Some(0) => ToolStatusKind::Success,
+            Some(code) => ToolStatusKind::Exit(code),
+            None => match outcome.signal {
+                Some(signal) => ToolStatusKind::Signal(signal),
+                None => ToolStatusKind::Failed,
+            },
+        },
+    }
+}
+
+fn tool_status_style(kind: ToolStatusKind) -> Style {
+    match kind {
+        ToolStatusKind::Running => theme::accent(),
+        ToolStatusKind::Success => theme::healthy(),
+        ToolStatusKind::Exit(_) => theme::error(),
+        ToolStatusKind::Interrupted
+        | ToolStatusKind::TimedOut
+        | ToolStatusKind::Signal(_)
+        | ToolStatusKind::Failed => theme::muted(),
+    }
+}
+
+/// The status text used by a framed card's header.
+fn card_status_text(kind: ToolStatusKind, elapsed: &str) -> String {
+    match kind {
+        ToolStatusKind::Running => format!("● running {elapsed}"),
+        ToolStatusKind::Interrupted => format!("✖ interrupted · {elapsed}"),
+        ToolStatusKind::TimedOut => format!("✖ timed out · exit 124 · {elapsed}"),
+        ToolStatusKind::Success => format!("✓ exit 0 · {elapsed}"),
+        ToolStatusKind::Exit(code) => format!("✖ exit {code} · {elapsed}"),
+        ToolStatusKind::Signal(signal) => format!("✖ failed · signal {signal} · {elapsed}"),
+        ToolStatusKind::Failed => format!("✖ failed · {elapsed}"),
+    }
+}
+
+/// The shorter status text used by a folded run row.
+fn run_status_text(kind: ToolStatusKind, elapsed: &str) -> String {
+    match kind {
+        ToolStatusKind::Running => format!("● running {elapsed}"),
+        ToolStatusKind::Interrupted => format!("✖ interrupted · {elapsed}"),
+        ToolStatusKind::TimedOut => format!("✖ timed out · {elapsed}"),
+        ToolStatusKind::Success => format!("✓ {elapsed}"),
+        ToolStatusKind::Exit(code) => format!("✖ exit {code} · {elapsed}"),
+        ToolStatusKind::Signal(signal) => format!("✖ signal {signal} · {elapsed}"),
+        ToolStatusKind::Failed => format!("✖ failed · {elapsed}"),
+    }
+}
+
 fn append_tool_card_rows(
     artifact: &mut TranscriptArtifact,
     card: &ToolCard,
@@ -1176,35 +1283,13 @@ fn append_tool_card_rows(
 
     let inner = markdown::card_body_width(width);
     let elapsed = format_elapsed(card.elapsed(now));
-
-    // One header line carries the tool identity, the live status badge, and
-    // (when there is room) the timeout. The status is never dropped.
-    let (status_text, status_style) = match &card.outcome {
-        None => (format!("● running {elapsed}"), theme::accent()),
-        Some(outcome) if outcome.interrupted => {
-            (format!("✖ interrupted · {elapsed}"), theme::muted())
+    let status_kind = tool_status_kind(card);
+    let status_text = card_status_text(status_kind, &elapsed);
+    let status_style = match status_kind {
+        ToolStatusKind::Success | ToolStatusKind::Exit(_) => {
+            tool_status_style(status_kind).add_modifier(Modifier::BOLD)
         }
-        Some(outcome) if outcome.timed_out => (
-            format!("✖ timed out · exit 124 · {elapsed}"),
-            theme::muted(),
-        ),
-        Some(outcome) => match outcome.exit_code {
-            Some(0) => (
-                format!("✓ exit 0 · {elapsed}"),
-                theme::healthy().add_modifier(Modifier::BOLD),
-            ),
-            Some(code) => (
-                format!("✖ exit {code} · {elapsed}"),
-                theme::error().add_modifier(Modifier::BOLD),
-            ),
-            None => match outcome.signal {
-                Some(signal) => (
-                    format!("✖ failed · signal {signal} · {elapsed}"),
-                    theme::muted(),
-                ),
-                None => (format!("✖ failed · {elapsed}"), theme::muted()),
-            },
-        },
+        _ => tool_status_style(status_kind),
     };
 
     // Actions sit on the header's right edge. Narrow terminals drop the copy
@@ -1423,7 +1508,9 @@ impl ToolRun {
     }
 
     fn is_newest(&self, tab: &AgentTab) -> bool {
-        self.end == tab.blocks.len()
+        tab.blocks[self.end..]
+            .iter()
+            .all(|block| block.kind != BlockKind::Tool)
     }
 }
 
@@ -1453,7 +1540,11 @@ fn replay_tool_call(body: &str) -> ReplayToolCall {
 fn run_failure_count(tab: &AgentTab, run: &ToolRun) -> usize {
     (run.start..run.end)
         .filter(|index| match tab.tool_cards.get(index) {
-            Some(card) => card.outcome.as_ref().is_some_and(tool_call_failed),
+            // An explicit user interrupt is not a failure; timeouts are.
+            Some(card) => card
+                .outcome
+                .as_ref()
+                .is_some_and(|outcome| tool_call_failed(outcome) && !outcome.interrupted),
             None => replay_tool_call(&tab.blocks[*index].body).failed,
         })
         .count()
@@ -1468,7 +1559,7 @@ fn run_total_elapsed(tab: &AgentTab, run: &ToolRun, now: Instant) -> Option<Dura
 }
 
 fn run_expanded(tab: &AgentTab, run: &ToolRun, key: &str, failed: usize) -> bool {
-    if let Some(state) = tab.run_states.get(key) {
+    if let Some(state) = tab.run_expansion.get(key) {
         return *state;
     }
     if failed > 0 {
@@ -1495,20 +1586,19 @@ fn append_run_header(
     if let Some(elapsed) = elapsed {
         spans.push(Span::styled(" · ", theme::border()));
         spans.push(Span::styled(format_elapsed(elapsed), theme::muted()));
+    } else {
+        // A replayed run has no timing; show an explicit placeholder instead of
+        // claiming zero or dropping the elapsed segment from the header.
+        spans.push(Span::styled(" · —", theme::muted()));
     }
     if failed > 0 {
         spans.push(Span::styled(" · ", theme::border()));
         spans.push(Span::styled(format!("{failed} failed"), theme::error()));
     }
     artifact.rows.push(clipped_spans_row(spans, width));
-    let action = if expanded {
-        HitboxAction::CollapseRun {
-            key: key.to_string(),
-        }
-    } else {
-        HitboxAction::ExpandRun {
-            key: key.to_string(),
-        }
+    let action = HitboxAction::SetRunExpanded {
+        key: key.to_string(),
+        expanded: !expanded,
     };
     artifact.hitboxes.push(Hitbox {
         rect: Rect::new(
@@ -1524,22 +1614,11 @@ fn append_run_header(
 }
 
 fn run_status_badge(card: &ToolCard, now: Instant) -> (String, Style) {
-    let elapsed = format_elapsed(card.elapsed(now));
-    match &card.outcome {
-        None => (format!("● running {elapsed}"), theme::accent()),
-        Some(outcome) if outcome.interrupted => {
-            (format!("✖ interrupted · {elapsed}"), theme::muted())
-        }
-        Some(outcome) if outcome.timed_out => (format!("✖ timed out · {elapsed}"), theme::muted()),
-        Some(outcome) => match outcome.exit_code {
-            Some(0) => (format!("✓ {elapsed}"), theme::healthy()),
-            Some(code) => (format!("✖ exit {code} · {elapsed}"), theme::error()),
-            None => match outcome.signal {
-                Some(signal) => (format!("✖ signal {signal} · {elapsed}"), theme::muted()),
-                None => (format!("✖ failed · {elapsed}"), theme::muted()),
-            },
-        },
-    }
+    let kind = tool_status_kind(card);
+    (
+        run_status_text(kind, &format_elapsed(card.elapsed(now))),
+        tool_status_style(kind),
+    )
 }
 
 /// Appends one folded-run call row: indent, command, status badge, and hint.
@@ -1549,92 +1628,49 @@ fn append_run_call_row(
     width: usize,
     now: Instant,
 ) {
-    let row_index = artifact.rows.len();
-    let width = width.max(1);
-    let indent = "  ";
-    let prefix = "⌘ ";
-    let separator = " · ";
     let (status, status_style) = run_status_badge(card, now);
-    let base = indent.width() + prefix.width() + separator.width() + status.width();
     let command = card.command.lines().next().unwrap_or("");
     let hint = card
         .outcome
         .as_ref()
         .filter(|_| card.is_quiet_success())
         .and_then(compact_tool_hint);
-
-    let mut spans = Vec::new();
-    if width < base {
-        spans.push(Span::styled(
-            markdown::clip_to_width(&status, width),
+    append_compact_call_row(
+        artifact,
+        width,
+        CompactCallRow {
+            indent: "  ",
+            command,
+            status: &status,
             status_style,
-        ));
-    } else {
-        let hint = hint.filter(|hint| base + separator.width() + hint.width() <= width);
-        let hint_width = hint
-            .as_ref()
-            .map_or(0, |hint| separator.width() + hint.width());
-        let command_width = width.saturating_sub(base + hint_width);
-        spans.push(Span::styled(indent, theme::border()));
-        spans.push(Span::styled(prefix, theme::accent_dim()));
-        spans.push(Span::styled(
-            markdown::clip_to_width(command, command_width),
-            theme::faint(),
-        ));
-        spans.push(Span::styled(separator, theme::border()));
-        spans.push(Span::styled(status, status_style));
-        if let Some(hint) = hint {
-            spans.push(Span::styled(separator, theme::border()));
-            spans.push(Span::styled(hint, theme::muted()));
-        }
-    }
-    artifact.rows.push(clipped_spans_row(spans, width));
-    artifact.hitboxes.push(Hitbox {
-        rect: Rect::new(
-            0,
-            row_index.min(u16::MAX as usize) as u16,
-            width.min(u16::MAX as usize) as u16,
-            1,
-        ),
-        action: HitboxAction::Expand {
-            key: card.key().to_string(),
+            hint: hint.as_deref(),
+            action: Some(HitboxAction::Expand {
+                key: card.key().to_string(),
+            }),
         },
-        priority: PRIORITY_TRANSCRIPT,
-        z: 1,
-    });
+    );
 }
 
 /// Appends one replay call row inside a folded run; replay rows have no
 /// per-call state, so they carry no hitbox.
 fn append_replay_run_row(artifact: &mut TranscriptArtifact, call: &ReplayToolCall, width: usize) {
-    let width = width.max(1);
-    let indent = "  ";
-    let prefix = "⌘ ";
-    let separator = " · ";
-    let base = indent.width() + prefix.width() + separator.width() + call.status.width();
     let style = if call.failed {
         theme::error()
     } else {
         theme::muted()
     };
-    let mut spans = Vec::new();
-    if width < base {
-        spans.push(Span::styled(
-            markdown::clip_to_width(&call.status, width),
-            style,
-        ));
-    } else {
-        let command_width = width.saturating_sub(base);
-        spans.push(Span::styled(indent, theme::border()));
-        spans.push(Span::styled(prefix, theme::accent_dim()));
-        spans.push(Span::styled(
-            markdown::clip_to_width(&call.command, command_width),
-            theme::faint(),
-        ));
-        spans.push(Span::styled(separator, theme::border()));
-        spans.push(Span::styled(call.status.clone(), style));
-    }
-    artifact.rows.push(clipped_spans_row(spans, width));
+    append_compact_call_row(
+        artifact,
+        width,
+        CompactCallRow {
+            indent: "  ",
+            command: &call.command,
+            status: &call.status,
+            status_style: style,
+            hint: None,
+            action: None,
+        },
+    );
 }
 
 fn append_expanded_run(
@@ -2602,6 +2638,50 @@ mod tests {
     }
 
     #[test]
+    fn newest_run_stays_expanded_while_busy_even_after_narration() {
+        let mut tab = run_tab(vec![
+            quiet_card("call-a", "cargo test", 2, 300),
+            quiet_card("call-b", "rg --files", 24, 400),
+        ]);
+        tab.blocks.push(super::super::TranscriptBlock {
+            kind: BlockKind::Assistant,
+            body: "narration after the newest run".to_string(),
+        });
+        tab.cancel = Some(tokio_util::sync::CancellationToken::new());
+
+        let rows = build_transcript_rows(&tab, 100).plain_rows();
+        assert!(
+            rows.iter().any(|row| row.contains("$ cargo test")),
+            "the newest run stays expanded while the turn is live: {rows:#?}"
+        );
+        assert!(rows.join("\n").contains("narration after the newest run"));
+    }
+
+    #[test]
+    fn interrupted_run_is_not_counted_as_a_failure() {
+        let mut interrupted = quiet_card("call-a", "sleep 30", 0, 700);
+        let mut outcome = outcome_with_lines(&numbered_lines(2), 124);
+        outcome.interrupted = true;
+        interrupted.finish(outcome);
+        let mut tab = run_tab(vec![
+            interrupted,
+            quiet_card("call-b", "rg --files", 2, 400),
+        ]);
+        tab.blocks.push(super::super::TranscriptBlock {
+            kind: BlockKind::Assistant,
+            body: "settled".to_string(),
+        });
+
+        let artifact = build_transcript_rows(&tab, 100);
+        let rows = artifact.plain_rows();
+        assert!(!rows.join("\n").contains("failed"), "{rows:#?}");
+        assert!(
+            !rows.iter().any(|row| row.contains("$ sleep 30")),
+            "a settled interrupted run folds like a success: {rows:#?}"
+        );
+    }
+
+    #[test]
     fn settled_failing_run_stays_expanded_and_manual_state_overrides_it() {
         let mut tab = run_tab(vec![
             quiet_card("call-a", "cargo test", 2, 300),
@@ -2621,10 +2701,10 @@ mod tests {
         );
         assert!(artifact.hitboxes.iter().any(|hitbox| matches!(
             &hitbox.action,
-            HitboxAction::CollapseRun { key } if key == "run:call-a"
+            HitboxAction::SetRunExpanded { key, expanded: false } if key == "run:call-a"
         )));
 
-        tab.run_states.insert("run:call-a".to_string(), false);
+        tab.run_expansion.insert("run:call-a".to_string(), false);
         let folded = build_transcript_rows(&tab, 100);
         let folded_rows = folded.plain_rows();
         assert!(
@@ -2633,10 +2713,10 @@ mod tests {
         );
         assert!(folded.hitboxes.iter().any(|hitbox| matches!(
             &hitbox.action,
-            HitboxAction::ExpandRun { key } if key == "run:call-a"
+            HitboxAction::SetRunExpanded { key, expanded: true } if key == "run:call-a"
         )));
 
-        tab.run_states.insert("run:call-a".to_string(), true);
+        tab.run_expansion.insert("run:call-a".to_string(), true);
         let reopened = build_transcript_rows(&tab, 100);
         assert!(
             reopened
@@ -2653,7 +2733,7 @@ mod tests {
             quiet_card("call-a", "first command", 2, 300),
             quiet_card("call-b", "second command", 2, 400),
         ]);
-        tab.run_states.insert("run:call-a".to_string(), true);
+        tab.run_expansion.insert("run:call-a".to_string(), true);
 
         let artifact = build_transcript_rows(&tab, 100);
         let rows = artifact.plain_rows();
@@ -2670,7 +2750,7 @@ mod tests {
         );
         assert!(artifact.hitboxes.iter().any(|hitbox| matches!(
             &hitbox.action,
-            HitboxAction::CollapseRun { key } if key == "run:call-a"
+            HitboxAction::SetRunExpanded { key, expanded: false } if key == "run:call-a"
         )));
     }
 
@@ -2686,15 +2766,15 @@ mod tests {
                 body: body.to_string(),
             });
         }
-        tab.run_states.insert("run:block:0".to_string(), false);
+        tab.run_expansion.insert("run:block:0".to_string(), false);
 
         let artifact = build_transcript_rows(&tab, 100);
         let rows = artifact.plain_rows();
         let joined = rows.join("\n");
-        assert!(joined.contains("⌘ 2 calls · 1 failed"), "{rows:#?}");
+        assert!(joined.contains("⌘ 2 calls · — · 1 failed"), "{rows:#?}");
         assert!(
             !joined.contains("0.0s"),
-            "replayed calls without live state omit elapsed rather than claiming zero: {rows:#?}"
+            "replayed calls without live state show — rather than claiming zero: {rows:#?}"
         );
         assert!(
             rows.iter()
@@ -2737,7 +2817,7 @@ mod tests {
             folded.plain_rows()
         );
 
-        tab.run_states.insert("run:call-0".to_string(), true);
+        tab.run_expansion.insert("run:call-0".to_string(), true);
         let expanded = build_transcript_rows(&tab, 100);
         assert!(
             expanded.rows.len() > folded.rows.len() * 2,
@@ -2804,7 +2884,7 @@ mod tests {
             folded.plain_rows()
         );
 
-        tab.run_states.insert("run:call-0".to_string(), true);
+        tab.run_expansion.insert("run:call-0".to_string(), true);
         let expanded = build_transcript_rows(&tab, width);
         assert!(
             expanded.rows.iter().all(|row| row.text.width() <= width),

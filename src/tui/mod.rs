@@ -272,7 +272,7 @@ pub struct AgentTab {
     /// Tool-card expansion keys expanded in this tab, keyed by stable call id.
     pub expanded_calls: HashSet<String>,
     /// Manual expansion overrides for multi-call tool runs, keyed by run key.
-    pub run_states: HashMap<String, bool>,
+    pub run_expansion: HashMap<String, bool>,
     /// Failed calls available for retry, keyed by provider call id. Populated
     /// on `ToolCallFinished`; the card only offers retry when this tab is idle.
     pub retry_calls: HashMap<String, RetryCall>,
@@ -335,7 +335,7 @@ impl AgentTab {
             tool_cards: HashMap::new(),
             block_attachments: HashMap::new(),
             expanded_calls: HashSet::new(),
-            run_states: HashMap::new(),
+            run_expansion: HashMap::new(),
             retry_calls: HashMap::new(),
             queue: VecDeque::new(),
             job_finished: false,
@@ -562,8 +562,7 @@ fn transcript_focus_targets(hitboxes: &[Hitbox]) -> Vec<Hitbox> {
                     | HitboxAction::Copy(_)
                     | HitboxAction::Expand { .. }
                     | HitboxAction::Collapse { .. }
-                    | HitboxAction::ExpandRun { .. }
-                    | HitboxAction::CollapseRun { .. }
+                    | HitboxAction::SetRunExpanded { .. }
                     | HitboxAction::Retry { .. }
                     | HitboxAction::ZoomImage { .. }
             )
@@ -2291,11 +2290,10 @@ impl App {
                 }
                 AppAction::None
             }
-            HitboxAction::ExpandRun { key } | HitboxAction::CollapseRun { key } => {
-                let expanded = matches!(hit.action, HitboxAction::ExpandRun { .. });
+            HitboxAction::SetRunExpanded { key, expanded } => {
                 let tab = &mut self.tabs[self.active_tab];
-                let previous = tab.run_states.insert(key.clone(), expanded);
-                if previous != Some(expanded) {
+                let previous = tab.run_expansion.insert(key.clone(), *expanded);
+                if previous != Some(*expanded) {
                     tab.revision = tab.revision.wrapping_add(1);
                 }
                 if self.follow_tail {
@@ -7916,7 +7914,7 @@ mod tests {
         app.transcript_hitboxes
             .iter()
             .find(|hitbox| {
-                matches!(&hitbox.action, HitboxAction::ExpandRun { key: k } | HitboxAction::CollapseRun { key: k } if k == key)
+                matches!(&hitbox.action, HitboxAction::SetRunExpanded { key: k, .. } if k == key)
             })
             .cloned()
             .expect("run header hitbox")
@@ -7943,7 +7941,7 @@ mod tests {
             AppAction::None,
             "a click is not a copy"
         );
-        assert_eq!(app.tabs[0].run_states.get("run:call-a"), Some(&true));
+        assert_eq!(app.tabs[0].run_expansion.get("run:call-a"), Some(&true));
 
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("$ git status"), "{text}");
@@ -7956,9 +7954,15 @@ mod tests {
         app.scroll_by(-100);
         let _ = draw(&mut app, 120, 40);
         let header = run_header_hitbox(&app, "run:call-a");
-        assert!(matches!(header.action, HitboxAction::CollapseRun { .. }));
+        assert!(matches!(
+            header.action,
+            HitboxAction::SetRunExpanded {
+                expanded: false,
+                ..
+            }
+        ));
         assert_eq!(click(&mut app, &header), AppAction::None);
-        assert_eq!(app.tabs[0].run_states.get("run:call-a"), Some(&false));
+        assert_eq!(app.tabs[0].run_expansion.get("run:call-a"), Some(&false));
 
         let folded = build_transcript_rows(&app.tabs[0], 120);
         assert!(!folded.plain_rows().join("\n").contains("$ cargo test"));
@@ -8059,7 +8063,7 @@ mod tests {
             "a drag must copy, got {action:?}"
         );
         assert!(
-            app.tabs[0].run_states.is_empty(),
+            app.tabs[0].run_expansion.is_empty(),
             "drag-selection must win over the run header toggle"
         );
     }
@@ -8076,7 +8080,7 @@ mod tests {
         assert!(
             targets
                 .iter()
-                .any(|hitbox| matches!(hitbox.action, HitboxAction::ExpandRun { .. })),
+                .any(|hitbox| matches!(hitbox.action, HitboxAction::SetRunExpanded { .. })),
             "the run header must be keyboard reachable: {targets:#?}"
         );
     }
@@ -8190,7 +8194,7 @@ mod tests {
 
         let mut expanded = run_app(3);
         expanded.tabs[0]
-            .run_states
+            .run_expansion
             .insert("run:call-0".to_string(), true);
         insta::assert_snapshot!("tool_run_expanded_120x40", draw(&mut expanded, 120, 40));
 
