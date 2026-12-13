@@ -1057,7 +1057,10 @@ cannot cover it.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to
-  the log file) and skip; rescan when `/` opens. Slash invocation and
+  the log file) and skip; rescan when `/` opens. Frontmatter parsing is
+  dependency-free and accepts plain, quoted, and `|`/`>` block-scalar values
+  (with `-`/`+` chomping); malformed input still warns and skips. Slash
+  invocation and
   model-initiated `brokk ctl skill` share one canonical activation payload from
   `Skill::activation_payload`: a stable `<brokk-skill>` wrapper carrying name,
   source, directory, description, and the capped body. Literal
