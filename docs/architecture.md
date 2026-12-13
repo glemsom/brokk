@@ -926,11 +926,14 @@ optional completion outcome) in its own tab, so a `ToolCallFinished` event updat
 the same block without losing the running timer. A finished call freezes its
 elapsed time, so the displayed duration stops at completion.
 
-One presentation rule decides the shape: `ToolCard::presentation(expanded)`
-returns `ToolCallPresentation::CompactRow` only for a quietly successful call
+One presentation rule decides the shape of a standalone call:
+`ToolCard::presentation(expanded)` returns
+`ToolCallPresentation::CompactRow` only for a quietly successful call
 (exit 0, not timed out, not interrupted) that is not expanded; every other
-state returns `ToolCallPresentation::Card`. Follow-on transcript work extends
-this rule rather than re-deriving it.
+state returns `ToolCallPresentation::Card`. A multi-call run is the one
+deliberate extension: while folded it shows every call as a row (see "Tool
+runs"), and while expanded it shows every call as a card, so per-call
+presentation never overrides the run's shape.
 
 - A quiet success renders as one dim, unframed row in the conversation flow:
   `⌘ rg --files · ✓ 0.3s · 24 lines`. The command is clipped to one line; the
@@ -971,6 +974,48 @@ the `⌘ bash` identity prefix; clipped runs end in an ellipsis. The status badg
 is the last thing to go. The command rows keep their exact-copy hitbox, so
 clicking the command still copies the raw command byte-for-byte without the
 prompt, gutters, borders, or escapes.
+
+#### Tool runs
+
+Adjacent tool blocks group into one inline **run** in the transcript. A run is
+the maximal consecutive sequence of `BlockKind::Tool` blocks; any assistant
+text, user message, notice, or error block ends it. Call order is never changed
+and runs are not hoisted or moved to a side pane. A run of one keeps the normal
+single-call presentation with no group header.
+
+A multi-call run renders a full-width header row followed by its calls:
+`⌘ 3 calls · 7.5s · 1 failed`. The elapsed segment is the sum of every live
+call's elapsed time; a replayed transcript has no timing, so it shows `—`
+rather than claiming `0.0s`. The failure segment appears only when non-zero and
+counts genuine failures (nonzero exits and timeouts), not an explicit user
+interrupt. The header is one `HitboxAction::SetRunExpanded { key, expanded }`
+hitbox with `PRIORITY_TRANSCRIPT`, keyed by the run's stable identity:
+`run:<first call id>` when the first call has a live card, otherwise
+`run:block:<first block index>`.
+
+A folded run shows one indented compact row per call
+(`  ⌘ cargo test · ✖ exit 101 · 2.5s`) with no card chrome and no blank rows
+between calls. Each live-call row is a whole-row `HitboxAction::Expand` keyed by
+the call id, so clicking it opens just that call's card inside the folded run;
+that card keeps its normal per-call toggle. Replayed calls without a card parse
+their first body line (`$ ` prompt stripped) as the command and the next
+non-empty line as the status, and carry no per-call hitbox. An expanded run
+renders the header plus every call's framed card in original order, each card
+already expanded and without its own bottom-border toggle because the header is
+the single run toggle. Replayed calls without a card render their existing
+block body in an expanded run.
+
+Run expansion follows the turn lifecycle. An explicit manual toggle in
+`AgentTab::run_expansion` always wins. Otherwise a run containing a failure stays
+expanded so the error remains visible; a settled success run folds to its
+header; and the newest run (the last run in the transcript, even when narration
+follows it) stays expanded while the tab is busy. The manual override is keyed
+by the stable run identity
+and bumps the tab revision, so scrolling, streaming, resizes, and tab switches
+preserve it. Drag-selection still wins over both the run header and its call
+rows because the shell resolves selection before hitboxes. Because a folded run
+is one header plus one row per call, a five-call burst occupies materially fewer
+rows than five full cards.
 
 Preview selection is one pure policy, `tool_output_preview`, so tests pin it
 directly instead of only through a full render. The policy is ordered: non-inline

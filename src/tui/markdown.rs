@@ -613,12 +613,13 @@ fn card_border_line(
         pieces_width(&right) + right.len() + 2
     };
     let gap_width = 1;
-    let available_left = card_width.saturating_sub(prefix_width + gap_width + right_width + 1);
-    let left = truncate_pieces(left, available_left);
-    let left_width = pieces_width(&left);
     // With no right slot the closing run is just `─╯`; with one it starts with
     // an extra space and ends in ` ─╯`, so the fill differs by one column.
     let closing_width = if right.is_empty() { 2 } else { 1 };
+    let available_left =
+        card_width.saturating_sub(prefix_width + gap_width + right_width + closing_width);
+    let left = truncate_pieces(left, available_left);
+    let left_width = pieces_width(&left);
     let fill = card_width
         .saturating_sub(prefix_width + left_width + gap_width + right_width + closing_width);
 
