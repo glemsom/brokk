@@ -351,10 +351,8 @@ pub fn overlay_area(area: Rect, palette: &CommandPalette) -> Option<Rect> {
 
 /// Draws the palette as a centered elevated overlay over `area`.
 ///
-/// `selection` is chosen by the caller because the palette can sit over pixel
-/// chrome. Kitty draws a negative-z card above cell backgrounds but below
-/// glyphs, so a filled selected row loses its bar there; the caller passes a
-/// foreground-only style in that case.
+/// `selection` is the caller's shared overlay row style; see
+/// [`theme::selection`] for why it depends on pixel chrome.
 pub fn render(frame: &mut Frame<'_>, area: Rect, palette: &CommandPalette, selection: Style) {
     let Some(overlay) = overlay_area(area, palette) else {
         return;
@@ -440,7 +438,7 @@ fn match_line(hit: &PaletteMatch, selected: bool, width: usize, selection: Style
     // surface of its own: a span background overrides the card's, and the
     // selected row would show the surface behind the overlay instead of the
     // accent bar.
-    let base = if selected { selection } else { theme::body() };
+    let base = row_style(selected, selection);
     // On the selected row the card is the accent bar, so the shortcut stays
     // readable with the bar's own colours rather than `theme::selected()`.
     let shortcut = if selected { selection } else { theme::muted() };
@@ -458,8 +456,18 @@ fn match_line(hit: &PaletteMatch, selected: bool, width: usize, selection: Style
     Line::from(spans)
 }
 
+/// The row's base style: the shared overlay selection when selected, otherwise
+/// surface-free body text so the card's own surface shows through.
+fn row_style(selected: bool, selection: Style) -> Style {
+    if selected {
+        selection
+    } else {
+        theme::body()
+    }
+}
+
 fn label_spans(hit: &PaletteMatch, selected: bool, selection: Style) -> Vec<Span<'static>> {
-    let base = if selected { selection } else { theme::body() };
+    let base = row_style(selected, selection);
     let highlight = if selected {
         selection.add_modifier(Modifier::UNDERLINED)
     } else {

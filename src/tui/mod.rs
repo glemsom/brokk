@@ -3264,10 +3264,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // graphics layer. With graphics off (or unusable) the rail keeps its text
     // fallback instead of drawing through a second image protocol.
     let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
-    // A selected-row fill is invisible when pixel chrome draws a card behind the
-    // overlay on Kitty: the image sits above cell backgrounds and below glyphs.
-    // Carry overlay selections in the foreground there so the row stays
-    // readable; text-only terminals keep the filled accent bar.
+    // One overlay selection style: filled accent bar with chrome off, foreground
+    // emphasis with it on (see `theme::selection`).
     let overlay_selection = theme::selection(pixel_chrome);
     app.face_rect = pixel_chrome
         .then(|| trust_panel::face_area(areas.trust))
@@ -3296,7 +3294,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     if app.settings.is_some() {
         let area = frame.area();
         if let Some(settings) = app.settings.as_mut() {
-            settings.render(frame, area, pixel_chrome);
+            settings.render(frame, area, overlay_selection);
         }
     }
     if app.mission.open {
@@ -3358,10 +3356,8 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
             .map(|glyph| format!(" {glyph}"))
             .unwrap_or_default();
         let role = format!("({}){marker} ", tab.role);
-        // The rail has pixel chrome behind it. Kitty draws images at negative
-        // z above cell backgrounds and below glyphs, so a filled chip loses
-        // its fill and leaves the near-black foreground on the dark card.
-        // Active state must therefore live in the foreground, not a fill.
+        // The rail has pixel chrome behind it, so active state lives in the
+        // foreground rather than a fill (see `theme::selection`).
         let label_style = if active {
             theme::accent_bold()
         } else if hovered {
@@ -7247,12 +7243,15 @@ mod tests {
             let fg = cell.style().fg.expect("selected glyph has a foreground");
             let ratio = contrast_ratio(fg, theme::ELEVATED);
             assert!(
-                ratio >= 4.5,
+                ratio >= MIN_SELECTION_CONTRAST,
                 "selected glyph {:?} at x={x} has only {ratio:.2}:1 contrast against the card",
                 cell.symbol()
             );
         }
-        assert!(checked >= 8, "checked only {checked} selected-row glyphs");
+        assert!(
+            checked >= MIN_SELECTION_GLYPHS,
+            "checked only {checked} selected-row glyphs"
+        );
     }
 
     /// The same guarantee for the `⌘` command palette, whose rows are painted
@@ -7292,11 +7291,16 @@ mod tests {
         );
     }
 
+    /// Minimum WCAG contrast for selected overlay text against its surface.
+    const MIN_SELECTION_CONTRAST: f64 = 4.5;
+    /// Guards against a test passing after rendering only a stray glyph.
+    const MIN_SELECTION_GLYPHS: usize = 8;
+
     /// Asserts one selected overlay row carries its emphasis in the foreground.
     ///
     /// Kitty draws a negative-z card above cell backgrounds but below glyphs, so
     /// any selection fill is invisible on a graphical terminal. Every glyph must
-    /// therefore sit on the card surface and contrast with it.
+    /// therefore sit on the card `surface` and contrast with it.
     fn assert_foreground_selection(
         buffer: &Buffer,
         columns: std::ops::Range<u16>,
@@ -7323,15 +7327,15 @@ mod tests {
                     cell.symbol()
                 )
             });
-            let ratio = contrast_ratio(fg, theme::ELEVATED);
+            let ratio = contrast_ratio(fg, surface);
             assert!(
-                ratio >= 4.5,
-                "{what}: glyph {:?} at x={x} has only {ratio:.2}:1 contrast against the card",
+                ratio >= MIN_SELECTION_CONTRAST,
+                "{what}: glyph {:?} at x={x} has only {ratio:.2}:1 contrast against {surface:?}",
                 cell.symbol()
             );
         }
         assert!(
-            checked >= 8,
+            checked >= MIN_SELECTION_GLYPHS,
             "{what}: checked only {checked} selected glyphs"
         );
     }
@@ -7377,25 +7381,16 @@ mod tests {
             let row = overlay.y + 2;
             let selected = app.palette.selected_match().expect("selected match");
             let label_start = overlay.x + 1 + 2;
-            let label_len = selected.entry.label.chars().count() as u16;
 
-            for index in &selected.label_indices {
-                let cell = &buffer[(label_start + *index as u16, row)];
-                assert!(
+            for (index, ch) in selected.entry.label.chars().enumerate() {
+                let cell = &buffer[(label_start + index as u16, row)];
+                let matched = selected.label_indices.contains(&index);
+                assert_eq!(
                     cell.modifier.contains(Modifier::UNDERLINED),
-                    "pixel_chrome={pixel_chrome}: matched {:?} at {index} lost its underline",
-                    cell.symbol()
+                    matched,
+                    "pixel_chrome={pixel_chrome}: {ch:?} at {index} has the wrong match emphasis"
                 );
             }
-            let unmatched = (0..label_len)
-                .find(|index| !selected.label_indices.contains(&(*index as usize)))
-                .expect("label has an unmatched character");
-            let cell = &buffer[(label_start + unmatched, row)];
-            assert!(
-                !cell.modifier.contains(Modifier::UNDERLINED),
-                "pixel_chrome={pixel_chrome}: unmatched {:?} is styled like a match",
-                cell.symbol()
-            );
         }
     }
 
@@ -7462,11 +7457,13 @@ mod tests {
         // The first inner row is the "Provider" heading; the selected
         // `provider.name` field follows.
         let row = popup.y + 2;
+        // The selected row inherits the popup's PANEL surface: no accent fill of
+        // its own, with all emphasis carried by the foreground.
         assert_foreground_selection(
             &buffer,
             (popup.x + 1)..(popup.x + popup.width - 1),
             row,
-            theme::ELEVATED,
+            theme::PANEL,
             "settings",
         );
         for x in (popup.x + 1)..(popup.x + popup.width - 1) {
@@ -7486,6 +7483,28 @@ mod tests {
     /// With pixel chrome off the filled accent bar is still the selection style.
     #[test]
     fn overlays_keep_the_accent_bar_without_pixel_chrome() {
+        let mut palette_app = sample_app();
+        palette_app.palette.open();
+        let palette_buffer = draw_buffer(&mut palette_app, 100, 30);
+        let overlay =
+            palette::overlay_area(palette_buffer.area, &palette_app.palette).expect("palette");
+        let label = &palette_buffer[(overlay.x + 1 + 2, overlay.y + 2)];
+        assert_eq!(label.style().bg, Some(theme::ACCENT), "palette label");
+        assert_eq!(label.style().fg, Some(theme::BG), "palette label");
+
+        let mut settings_app = sample_app();
+        settings_app.open_settings();
+        let settings_buffer = draw_buffer(&mut settings_app, 120, 40);
+        let popup = settings_app
+            .settings
+            .as_ref()
+            .expect("settings open")
+            .popup_area(settings_buffer.area)
+            .expect("popup");
+        let marker = &settings_buffer[(popup.x + 1, popup.y + 2)];
+        assert_eq!(marker.style().bg, Some(theme::ACCENT), "settings marker");
+        assert_eq!(marker.style().fg, Some(theme::BG), "settings marker");
+
         let mut mission_app = sample_app();
         mission_app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
         let mission_buffer = draw_buffer(&mut mission_app, 120, 40);

@@ -284,17 +284,12 @@ fn card_lines(
     let left_width = marker_width + UnicodeWidthStr::width(name.as_str()) + role_width;
     let pad = width.saturating_sub(left_width + status_width).max(1);
 
-    let (marker_style, name_style, role_style, status_style, base) = if selected {
-        (selection, selection, selection, selection, selection)
-    } else {
-        (
-            theme::accent_bold(),
-            theme::text().add_modifier(ratatui::style::Modifier::BOLD),
-            theme::muted(),
-            card.status_style,
-            theme::text(),
-        )
-    };
+    let pick = |unselected: Style| if selected { selection } else { unselected };
+    let marker_style = pick(theme::accent_bold());
+    let name_style = pick(theme::text().add_modifier(ratatui::style::Modifier::BOLD));
+    let role_style = pick(theme::muted());
+    let status_style = pick(card.status_style);
+    let base = pick(theme::text());
 
     let first = Line::from(vec![
         Span::styled(marker.to_string(), marker_style),
@@ -312,11 +307,11 @@ fn card_lines(
             ),
             width,
         ),
-        if selected { selection } else { theme::muted() },
+        pick(theme::muted()),
     ));
     let third = Line::from(Span::styled(
         fit(&format!("  last  {}", card.activity), width),
-        if selected { selection } else { theme::faint() },
+        pick(theme::faint()),
     ));
 
     vec![first, second, third]

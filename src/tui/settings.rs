@@ -561,10 +561,10 @@ impl SettingsPane {
 
     /// Renders the centered overlay.
     ///
-    /// `pixel_chrome` moves the selected row's emphasis from its fill into the
-    /// foreground: Kitty draws the overlay card above cell backgrounds, so a
-    /// filled row loses its only visible selection cue there.
-    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, pixel_chrome: bool) {
+    /// `selection` is the shared overlay row style from [`theme::selection`];
+    /// under pixel chrome it carries the emphasis in the foreground so the
+    /// selected row paints no fill of its own.
+    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, selection: Style) {
         self.hitboxes.clear();
         let Some(popup) = self.popup_area(area) else {
             return;
@@ -612,7 +612,7 @@ impl SettingsPane {
             for (row_index, row) in rows.iter().enumerate().skip(self.scroll).take(body_height) {
                 let y = body.y + (row_index - self.scroll) as u16;
                 let rect = Rect::new(body.x, y, body.width, 1);
-                self.render_row(frame, rect, row, pixel_chrome);
+                self.render_row(frame, rect, row, selection);
                 if let Some(target) = row.target {
                     self.hitboxes.push((rect, target));
                 }
@@ -622,7 +622,7 @@ impl SettingsPane {
         self.render_footer(frame, footer);
     }
 
-    fn render_row(&self, frame: &mut Frame<'_>, rect: Rect, row: &Row, pixel_chrome: bool) {
+    fn render_row(&self, frame: &mut Frame<'_>, rect: Rect, row: &Row, selection: Style) {
         let line = match &row.kind {
             RowKind::Header(text) => Line::from(vec![
                 Span::styled("── ", theme::border()),
@@ -638,29 +638,23 @@ impl SettingsPane {
                 let selected = row.target == Some(self.selected);
                 let label_width = (rect.width as usize / 2).clamp(10, 26);
                 let marker = if selected { "▸ " } else { "  " };
+                let marker_style = if selected { selection } else { theme::accent() };
                 let label_style = if selected {
-                    theme::accent_bold()
+                    selection
                 } else if *readonly {
                     theme::muted().add_modifier(Modifier::DIM)
                 } else {
                     theme::muted()
                 };
                 let value_style = if selected {
-                    if pixel_chrome {
-                        theme::accent_bold()
-                    } else {
-                        Style::default()
-                            .fg(theme::TEXT)
-                            .bg(theme::ELEVATED)
-                            .add_modifier(Modifier::BOLD)
-                    }
+                    selection
                 } else if *readonly {
                     theme::muted()
                 } else {
                     theme::text()
                 };
                 Line::from(vec![
-                    Span::styled(marker, theme::accent()),
+                    Span::styled(marker, marker_style),
                     Span::styled(
                         format!(
                             "{:<width$}",
@@ -674,9 +668,9 @@ impl SettingsPane {
             }
         };
         let style = if row.target == Some(self.selected) {
-            Style::default().bg(theme::ELEVATED)
+            selection
         } else {
-            Style::default().bg(theme::PANEL)
+            theme::panel()
         };
         frame.render_widget(Paragraph::new(line).style(style), rect);
     }
@@ -1004,7 +998,7 @@ mod tests {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| pane.render(frame, frame.area(), false))
+            .draw(|frame| pane.render(frame, frame.area(), theme::selection(false)))
             .unwrap();
         buffer_text(terminal.backend().buffer())
     }
