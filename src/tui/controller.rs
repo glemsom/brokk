@@ -127,9 +127,6 @@ impl App {
     /// message for a tab removed in the meantime is dropped safely.
     pub(crate) fn dispatch_pending(&mut self, ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>) {
         for (id, message) in self.drain_pending_dispatches() {
-            if self.tab_index(id).is_none() {
-                continue;
-            }
             if let Err(error) = self.start_turn_in_with_attachments(
                 id,
                 message.text.clone(),

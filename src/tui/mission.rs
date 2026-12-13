@@ -692,6 +692,11 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    /// Real identity from a real tab, for stack-only tests.
+    fn any_tab_id() -> crate::tui::TabId {
+        AgentTab::new("tab", "role").id
+    }
+
     fn buffer_text(buffer: &Buffer) -> String {
         let area = buffer.area;
         let mut out = String::new();
@@ -873,11 +878,12 @@ mod tests {
     fn toast_stack_is_capped_and_ordered_oldest_first() {
         let mut stack = ToastStack::with_ttl(TOAST_TTL);
         let now = Instant::now();
+        let target = any_tab_id();
         for index in 0..5 {
             stack.push_at(
                 format!("toast {index}"),
                 format!("body {index}"),
-                crate::tui::TabId(index as u64),
+                target,
                 now,
             );
         }
@@ -890,7 +896,7 @@ mod tests {
     fn toasts_auto_dismiss_after_the_ttl() {
         let mut stack = ToastStack::with_ttl(Duration::from_secs(2));
         let now = Instant::now();
-        stack.push_at("done", "body", crate::tui::TabId(0), now);
+        stack.push_at("done", "body", any_tab_id(), now);
         assert_eq!(stack.tick(now + Duration::from_millis(1999)), 0);
         assert_eq!(stack.len(), 1);
         assert_eq!(stack.tick(now + Duration::from_secs(2)), 1);
@@ -901,7 +907,7 @@ mod tests {
     fn hover_pauses_auto_dismiss_and_leave_resumes_it() {
         let mut stack = ToastStack::with_ttl(Duration::from_secs(2));
         let now = Instant::now();
-        stack.push_at("done", "body", crate::tui::TabId(0), now);
+        stack.push_at("done", "body", any_tab_id(), now);
 
         stack.set_hover(Some(ToastId(1)), now + Duration::from_millis(500));
         assert_eq!(stack.tick(now + Duration::from_secs(30)), 0);
@@ -961,12 +967,8 @@ mod tests {
         let now = Instant::now();
         app.toasts = ToastStack::with_ttl(TOAST_TTL);
         for index in 0..3 {
-            app.toasts.push_at(
-                format!("toast {index}"),
-                "body",
-                crate::tui::TabId(index as u64),
-                now,
-            );
+            app.toasts
+                .push_at(format!("toast {index}"), "body", app.tabs[index].id, now);
         }
         let _ = draw(&mut app, 120, 40);
 
@@ -1042,7 +1044,7 @@ mod tests {
         app.toasts.push_at(
             "subagent worker2 failed",
             "exit code 1: could not build",
-            crate::tui::TabId(2),
+            app.tabs[1].id,
             now,
         );
         let text = draw(&mut app, 120, 40);
@@ -1051,16 +1053,14 @@ mod tests {
 
     #[test]
     fn overlay_hitboxes_are_overlay_priority() {
+        let tab = any_tab_id();
         let hitboxes = overlay_hitboxes(
-            &[(Rect::new(1, 1, 10, 3), crate::tui::TabId(9))],
+            &[(Rect::new(1, 1, 10, 3), tab)],
             &[(Rect::new(20, 1, 10, 3), ToastId(7))],
         );
         assert_eq!(hitboxes.len(), 2);
         assert!(hitboxes.iter().all(|hit| hit.priority == PRIORITY_OVERLAY));
-        assert_eq!(
-            hitboxes[0].action,
-            HitboxAction::MissionCard(crate::tui::TabId(9))
-        );
+        assert_eq!(hitboxes[0].action, HitboxAction::MissionCard(tab));
         assert_eq!(hitboxes[1].action, HitboxAction::FocusToast(ToastId(7)));
     }
 }

@@ -1327,6 +1327,11 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Real identity from a real tab, for registry tests that need an opaque id.
+    fn tab_id() -> crate::tui::TabId {
+        AgentTab::new("tab", "role").id
+    }
+
     fn hit(rect: Rect, priority: u8, z: u8, action: HitboxAction) -> Hitbox {
         Hitbox {
             rect,
@@ -1367,6 +1372,7 @@ mod tests {
         let area = Rect::new(0, 0, 40, 20);
         let rect = Rect::new(2, 3, 5, 1);
         let mut registry = InteractionRegistry::new();
+        let tab = tab_id();
         registry.begin_frame(area);
         registry.push(hit(
             rect,
@@ -1378,7 +1384,7 @@ mod tests {
             rect,
             PRIORITY_CONTROL,
             1,
-            HitboxAction::ActivateTab(crate::tui::TabId(1)),
+            HitboxAction::ActivateTab(tab),
         ));
         registry.push(hit(
             rect,
@@ -1392,7 +1398,7 @@ mod tests {
         registry.hitboxes.retain(|h| h.priority != PRIORITY_OVERLAY);
         assert_eq!(
             registry.hit(3, 3).unwrap().action,
-            HitboxAction::ActivateTab(crate::tui::TabId(1))
+            HitboxAction::ActivateTab(tab)
         );
 
         registry.hitboxes.retain(|h| h.priority != PRIORITY_CONTROL);
@@ -1409,40 +1415,44 @@ mod tests {
         let area = Rect::new(0, 0, 20, 10);
         let rect = Rect::new(1, 1, 3, 1);
         let mut registry = InteractionRegistry::new();
+        let first = tab_id();
+        let second = tab_id();
+        let third = tab_id();
         registry.begin_frame(area);
         registry.push(hit(
             rect,
             PRIORITY_CONTROL,
             1,
-            HitboxAction::ActivateTab(crate::tui::TabId(0)),
+            HitboxAction::ActivateTab(first),
         ));
         registry.push(hit(
             rect,
             PRIORITY_CONTROL,
             2,
-            HitboxAction::ActivateTab(crate::tui::TabId(1)),
+            HitboxAction::ActivateTab(second),
         ));
         registry.push(hit(
             rect,
             PRIORITY_CONTROL,
             2,
-            HitboxAction::ActivateTab(crate::tui::TabId(2)),
+            HitboxAction::ActivateTab(third),
         ));
         assert_eq!(
             registry.hit(2, 1).unwrap().action,
-            HitboxAction::ActivateTab(crate::tui::TabId(2))
+            HitboxAction::ActivateTab(third)
         );
     }
 
     #[test]
     fn stale_hitboxes_are_dropped_when_the_frame_resizes() {
         let mut registry = InteractionRegistry::new();
+        let tab = tab_id();
         registry.begin_frame(Rect::new(0, 0, 40, 20));
         registry.push(hit(
             Rect::new(0, 0, 40, 20),
             PRIORITY_CONTROL,
             0,
-            HitboxAction::ActivateTab(crate::tui::TabId(1)),
+            HitboxAction::ActivateTab(tab),
         ));
         assert!(registry.hit(5, 5).is_some());
 
@@ -1457,7 +1467,7 @@ mod tests {
             Rect::new(0, 0, 80, 40),
             PRIORITY_CONTROL,
             0,
-            HitboxAction::ActivateTab(crate::tui::TabId(1)),
+            HitboxAction::ActivateTab(tab),
         ));
         assert!(registry.hit(20, 10).is_none());
     }

@@ -216,8 +216,8 @@ impl QueuedMessage {
 /// The id is independent of the tab's position in the rail. All event,
 /// dispatch, toast, and click routing uses the id; only rendering and ordinal
 /// navigation look up the current index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TabId(pub u64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabId(u64);
 
 impl TabId {
     /// Allocates a fresh process-wide identity.
@@ -596,8 +596,9 @@ pub struct App {
     pub interaction: InteractionRegistry,
     /// The hitbox under the pointer (visual only; never starts a selection).
     pub hover_hitbox: Option<Hitbox>,
-    /// Tab index under the pointer, for hover styling and the tooltip.
-    pub hover_tab: Option<usize>,
+    /// Rail position under the pointer, for hover styling and the tooltip.
+    /// This is a position, not a stable tab identity.
+    pub hover_tab_index: Option<usize>,
     /// Last hovered tab rectangle, used to anchor the tooltip.
     pub hover_tab_rect: Option<Rect>,
     /// Keyboard focus index into the transcript's interactive hitboxes.
@@ -734,7 +735,7 @@ impl App {
             transcript_hitboxes: Vec::new(),
             interaction: InteractionRegistry::new(),
             hover_hitbox: None,
-            hover_tab: None,
+            hover_tab_index: None,
             hover_tab_rect: None,
             transcript_focus: None,
             pointer_shape: PointerShape::Default,
@@ -1203,37 +1204,40 @@ impl App {
         AppAction::Copy(value)
     }
 
+    /// Resets the per-view state after the active tab or its position changes.
+    /// Shared by tab activation and removal so the two paths cannot diverge.
+    fn reset_tab_view(&mut self, clear_images: bool, close_picker: bool) {
+        if clear_images {
+            self.clear_inline_images();
+        }
+        self.scroll = 0;
+        self.follow_tail = true;
+        self.selection.clear();
+        self.transcript_focus = None;
+        self.hover_hitbox = None;
+        self.hover_tab_index = None;
+        self.hover_tab_rect = None;
+        if close_picker {
+            self.picker.close();
+        }
+    }
+
     /// Switches to a tab by index.
     pub fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
-            if index != self.active_tab {
-                self.clear_inline_images();
-            }
+            let switched = index != self.active_tab;
             self.active_tab = index;
-            self.scroll = 0;
-            self.follow_tail = true;
-            self.selection.clear();
-            self.transcript_focus = None;
-            self.hover_hitbox = None;
-            self.hover_tab = None;
-            self.hover_tab_rect = None;
             // Subagent tabs have no slash-command UI; leaving main closes any
             // picker that was already open.
-            if index != 0 {
-                self.picker.close();
-            }
+            self.reset_tab_view(switched, index != 0);
         }
     }
 
     /// Switches to a tab by stable identity. Missing ids are ignored so a late
     /// click for a removed tab never focuses a different one.
-    pub fn activate_tab_id(&mut self, id: TabId) -> bool {
-        match self.tab_index(id) {
-            Some(index) => {
-                self.activate_tab(index);
-                true
-            }
-            None => false,
+    pub fn activate_tab_id(&mut self, id: TabId) {
+        if let Some(index) = self.tab_index(id) {
+            self.activate_tab(index);
         }
     }
 
@@ -1241,8 +1245,11 @@ impl App {
     /// a surviving tab.
     ///
     /// Routing tables drop the removed identity, so later events or clicks for
-    /// it are ignored. The main tab is never removed here.
-    pub fn remove_tab(&mut self, id: TabId) -> Option<AgentTab> {
+    /// it are ignored. The main tab is never removed here. This is a crate seam
+    /// for tests and the upcoming tab-removal UI, not a user-facing action yet.
+    // Used by tests now; becomes a production path with tab closing (#48).
+    #[allow(dead_code)]
+    pub(crate) fn remove_tab(&mut self, id: TabId) -> Option<AgentTab> {
         let index = self.tab_index(id)?;
         if index == 0 || self.tabs.len() <= 1 {
             return None;
@@ -1259,14 +1266,8 @@ impl App {
             }
             _ => {
                 self.active_tab = index.min(self.tabs.len().saturating_sub(1));
-                self.clear_inline_images();
-                self.scroll = 0;
-                self.follow_tail = true;
-                self.selection.clear();
-                self.transcript_focus = None;
-                self.hover_hitbox = None;
-                self.hover_tab = None;
-                self.hover_tab_rect = None;
+                let close_picker = self.active_tab != 0;
+                self.reset_tab_view(true, close_picker);
             }
         }
         Some(removed)
@@ -1439,8 +1440,8 @@ impl App {
         // global shortcut runs, so Esc never interrupts a turn just to close
         // a hover affordance.
         if key.code == KeyCode::Esc {
-            if self.hover_tab.is_some() || self.hover_tab_rect.is_some() {
-                self.hover_tab = None;
+            if self.hover_tab_index.is_some() || self.hover_tab_rect.is_some() {
+                self.hover_tab_index = None;
                 self.hover_tab_rect = None;
                 return AppAction::None;
             }
@@ -2016,10 +2017,10 @@ impl App {
                     HitboxAction::ActivateTab(id) => Some((*id, hit.rect)),
                     _ => None,
                 }) {
-                    self.hover_tab = self.tab_index(id);
+                    self.hover_tab_index = self.tab_index(id);
                     self.hover_tab_rect = Some(rect);
                 } else {
-                    self.hover_tab = None;
+                    self.hover_tab_index = None;
                     self.hover_tab_rect = None;
                 }
                 return AppAction::None;
@@ -3156,7 +3157,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
     let mut hitboxes = Vec::new();
     for (index, tab) in app.tabs.iter().enumerate() {
         let active = index == app.active_tab;
-        let hovered = app.hover_tab == Some(index);
+        let hovered = app.hover_tab_index == Some(index);
         let label = if active {
             format!(" ▸ {} ", tab.name)
         } else {
@@ -3219,7 +3220,7 @@ fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
     if app.settings.is_some() || app.palette.open || app.picker.open || app.autocomplete.is_open() {
         return;
     }
-    let Some(index) = app.hover_tab else {
+    let Some(index) = app.hover_tab_index else {
         return;
     };
     let Some(tab) = app.tabs.get(index) else {
@@ -5086,7 +5087,7 @@ mod tests {
         // Active tab, idle tab, and hovered idle tab all share the rail.
         for (active, hovered) in [(0, None), (1, Some(0)), (1, None)] {
             app.active_tab = active;
-            app.hover_tab = hovered;
+            app.hover_tab_index = hovered;
             app.hover_tab_rect = hovered.map(|index| {
                 draw_buffer(&mut app, 120, 40);
                 app.tab_hitboxes[index].0
@@ -5770,7 +5771,7 @@ mod tests {
         });
 
         assert_eq!(action, AppAction::None);
-        assert_eq!(app.hover_tab, Some(1));
+        assert_eq!(app.hover_tab_index, Some(1));
         assert_eq!(app.selection, Selection::default());
         assert_eq!(app.tabs[0].revision, revision, "hover must not mutate rows");
 
@@ -5783,7 +5784,7 @@ mod tests {
             row: 0,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(app.hover_tab, None);
+        assert_eq!(app.hover_tab_index, None);
         let text = draw(&mut app, 120, 40);
         assert!(!text.contains("researcher · subagent · running"), "{text}");
 
@@ -5798,7 +5799,7 @@ mod tests {
             app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
             AppAction::None
         );
-        assert_eq!(app.hover_tab, None);
+        assert_eq!(app.hover_tab_index, None);
     }
 
     fn link_app(markdown: &str) -> App {
@@ -7901,7 +7902,7 @@ mod tests {
 
         assert_eq!(app.tab_index(first), None);
         assert_eq!(app.tab_index(second), Some(1));
-        assert!(app.activate_tab_id(second));
+        app.activate_tab_id(second);
         assert_eq!(app.active_tab, 1);
 
         app.apply_subagent_event(SubagentUiEvent::Event {
@@ -7909,6 +7910,40 @@ mod tests {
             event: AgentEvent::TextDelta("still routed".to_string()),
         });
         assert_eq!(app.tabs[1].streaming.as_deref(), Some("still routed"));
+    }
+
+    #[test]
+    fn late_rail_click_for_a_removed_tab_is_ignored() {
+        let mut app = sample_app();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-a",
+            "first worker",
+        )));
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-b",
+            "second worker",
+        )));
+        let removed = app.tabs[1].id;
+        let survivor = app.tabs[2].id;
+
+        app.activate_tab_id(survivor);
+        assert_eq!(app.active_tab, 2);
+        app.remove_tab(removed).unwrap();
+        assert_eq!(app.tab_index(survivor), Some(1));
+        assert_eq!(app.active_tab, 1);
+
+        let stale = Hitbox {
+            rect: Rect::new(0, 0, 10, 1),
+            action: HitboxAction::ActivateTab(removed),
+            priority: PRIORITY_CONTROL,
+            z: 1,
+        };
+        assert_eq!(app.activate_hitbox(&stale), AppAction::None);
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.tabs[app.active_tab].id, survivor);
+        assert_eq!(app.tab_index(removed), None);
     }
 
     #[test]

@@ -460,10 +460,12 @@ The TUI owns:
   renderer, or workspace chip. Every tab carries a process-unique `TabId`
   (`src/tui/mod.rs`) that is independent of its rail position: subagent
   spawn/event/finish routing, queued dispatches, completion-toast targets, tab
-  hitboxes, and mission-control cards all target that identity, and only
-  rendering/ordinal navigation resolves it back to a position. Late events or
-  clicks for a removed tab are ignored, so they can never focus or update a
-  different tab.
+  hitboxes, and mission-control cards all target that identity in production,
+  and only rendering/ordinal navigation resolves it back to a position.
+  `App::remove_tab` is currently a crate-private seam exercised by tests (with
+  tab-closing UI deferred to a later ticket); because routing is identity-based,
+  late events or clicks for a removed tab are already ignored and can never
+  focus or update a different tab.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
 - right rail: trust panel with model, posture, cache hit, tokens in/out,
   context bar, turns/cap, tok/s and cost when available, workspace name + session
