@@ -3243,12 +3243,16 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
     // The trust rail mirrors the mockup at roughly a quarter of the width and
     // needs room to be useful; below 72 columns the main window takes the full
     // width instead of squeezing into an unreadable strip.
+    // The main window leaves one quiet row above the composer so its drop
+    // shadow has somewhere to fall. The trust rail keeps the full body height,
+    // so no telemetry is pushed out by the breathing room.
+    let main_height = body.height.saturating_sub(1);
     let (main, trust) = if body.width >= 72 {
         let trust_width = (body.width / 4).clamp(30, 48).min(body.width / 2);
         let gap = 1u16;
         let main_width = body.width.saturating_sub(trust_width + gap);
         (
-            Rect::new(body.x, body.y, main_width, body.height),
+            Rect::new(body.x, body.y, main_width, main_height),
             Rect::new(
                 body.x.saturating_add(main_width + gap),
                 body.y,
@@ -3257,7 +3261,10 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
             ),
         )
     } else {
-        (body, Rect::new(body.x, body.y, 0, 0))
+        (
+            Rect::new(body.x, body.y, body.width, main_height),
+            Rect::new(body.x, body.y, 0, 0),
+        )
     };
 
     LayoutAreas {
@@ -5265,6 +5272,17 @@ mod tests {
         assert!(areas.trust.width >= 24);
         assert!(areas.main.width >= 40);
         assert_eq!(areas.main.x + areas.main.width + 1, areas.trust.x);
+        assert_eq!(
+            areas.composer_input.y,
+            areas.main.bottom() + 1,
+            "one reserved gap row gives the main card's shadow room to breathe"
+        );
+        assert_eq!(
+            areas.trust.bottom(),
+            areas.composer_input.y,
+            "the rail keeps the full body height and ends at the composer"
+        );
+        assert_eq!(areas.trust.height, areas.main.height + 1);
     }
 
     #[test]

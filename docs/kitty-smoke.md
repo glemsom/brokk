@@ -45,9 +45,10 @@ note against `example-mockup.png` when performing this checklist.
 - [ ] The composer's top rim is bright accent while focused, stronger while a
       turn runs, and neutral steel while an overlay owns input. Its outer glow
       fades evenly into the shadow.
-- [ ] The main window's drop shadow stays inside its own card bleed: no shadow
-      streaks into the composer's top border or padding, both on the landing
-      page and after the first prompt when the composer turns busy.
+- [ ] The main window's drop shadow falls into its reserved gap row and stays
+      out of the composer, both on the landing page and after the first prompt
+      when the composer turns busy. The shadow never disappears behind the
+      composer.
 - [ ] The active-tab glow is a quiet half-strength accent rather than a bright
       bloom.
 - [ ] Gauge fills brighten toward their leading edge and every card keeps its

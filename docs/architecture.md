@@ -1187,7 +1187,9 @@ errors. The layout mirrors `example-mockup.png`: top rail with tabs, main
 window as a quiet floating card, right trust rail roughly a quarter of the
 terminal width (clamped to 30–48 columns and hidden below 72 columns), composer
 as the slightly stronger card with a subtle accent rim, and a footer hint line.
-Emojis and box drawing must render cleanly in Ghostty/kitty.
+The main window reserves one quiet row above the composer for its drop shadow;
+the trust rail keeps the full body height so the breathing room never pushes
+telemetry out. Emojis and box drawing must render cleanly in Ghostty/kitty.
 
 Every brand gradient goes through `theme::lerp_color` / `theme::ramp`, so the
 wordmark, gauge fills, and pixel chrome share one ramp primitive. The wide
@@ -1217,12 +1219,12 @@ a `fill` → `fill_deep` vertical gradient, overlay cards carry an accent rim an
 glow, and the active-tab pill is treated as content by the debounce: moving it
 on a tab switch never invalidates the rest of the chrome cache. The main card
 paints below the rail, trust rail, and composer (`z = -6`) so its shadow bleed
-is covered by adjacent opaque cards instead of streaking into the composer's
-top edge. `ChromeSurface::clip` also trims the main card's vertical bleed and
-the composer's upward bleed, so neither the main shadow nor the focus/busy
-composer glow can paint into the other card — including after the first prompt,
-when the landing-page hero halo disappears and the composer switches to its
-stronger busy glow.
+is covered by adjacent opaque cards. `ChromeSurface::clip` lets the main card
+use its reserved gap row for the drop shadow while staying out of the composer;
+the composer clips its upward glow to its own rectangle. Neither the main
+shadow nor the focus/busy composer glow can paint over the other card —
+including after the first prompt, when the landing-page hero halo disappears
+and the composer switches to its stronger busy glow.
 
 ## Testing seams
 
