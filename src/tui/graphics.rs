@@ -688,8 +688,12 @@ fn pill_style(
     }
 }
 
-/// Builds one tab pill surface at `z = -4`, clipped to the rail.
-fn rail_pill(key: &'static str, rect: Rect, rail: Rect, style: PillStyle) -> ChromeSurface {
+/// Builds one tab pill surface at `z = -4`, clipped to the rail's light box.
+///
+/// The light box is the bar plus its quiet gutter, so a one-row pill can
+/// still cast a soft glow into the space below it without reaching the main
+/// card.
+fn rail_pill(key: &'static str, rect: Rect, light_clip: Rect, style: PillStyle) -> ChromeSurface {
     ChromeSurface {
         key: GraphicKey::new(key),
         rect,
@@ -705,7 +709,7 @@ fn rail_pill(key: &'static str, rect: Rect, rail: Rect, style: PillStyle) -> Chr
         shadow: None,
         ambient_shadow: None,
         glow: style.glow,
-        clip: Some(rail),
+        clip: Some(light_clip),
         glow_clip: None,
         rim: Some(style.rim),
     }
@@ -927,6 +931,16 @@ pub fn plan_shell_chrome_with(
         color: Rgba::new(0, 0, 0, 65),
     };
     if layout.top_rail.width > 0 && layout.top_rail.height > 0 {
+        // The rail's light box: the bar, the desk above it, and the quiet
+        // gutter below it, stopping at the main card's top edge. A one-row
+        // bar has no room to fade its own shadow, so the gutter gives the
+        // light somewhere to fall without streaking down the transcript.
+        let rail_light = Rect::new(
+            area.x,
+            area.y,
+            area.width,
+            layout.main.y.saturating_sub(area.y),
+        );
         surfaces.push(ChromeSurface {
             key: GraphicKey::new(CHROME_TOP_KEY),
             rect: layout.top_rail,
@@ -952,13 +966,13 @@ pub fn plan_shell_chrome_with(
                 color: Rgba::new(0, 0, 0, 40),
             }),
             glow: None,
-            clip: None,
+            clip: Some(rail_light),
             glow_clip: None,
             rim: Some(palette.rim),
         });
-        // The active and hovered pills use the full tab hitbox and are
-        // clipped to the rail: their glow and shadow may light the rail
-        // itself, but can never paint into the main card below.
+        // The active and hovered pills use the full tab hitbox and share the
+        // rail's light box: their glow and shadow may light the bar and fade
+        // into the gutter, but can never paint into the main card below.
         let pill_rect = |tab: Rect| -> Option<Rect> {
             let left = tab.x.saturating_sub(1).max(layout.top_rail.x);
             let right = tab.right().saturating_add(1).min(layout.top_rail.right());
@@ -975,7 +989,7 @@ pub fn plan_shell_chrome_with(
             surfaces.push(rail_pill(
                 CHROME_ACTIVE_TAB_KEY,
                 rect,
-                layout.top_rail,
+                rail_light,
                 pill_style(
                     tint(palette.elevated, palette.accent, 0.18),
                     tint(palette.elevated, palette.fill_deep, 0.45),
@@ -994,7 +1008,7 @@ pub fn plan_shell_chrome_with(
                 surfaces.push(rail_pill(
                     CHROME_HOVER_TAB_KEY,
                     rect,
-                    layout.top_rail,
+                    rail_light,
                     pill_style(
                         hover_fill,
                         tint(hover_fill, palette.fill_deep, 0.35),
@@ -2785,7 +2799,7 @@ mod tests {
     }
 
     #[test]
-    fn active_and_hover_pills_are_clipped_to_the_rail() {
+    fn rail_light_is_clipped_to_the_quiet_gutter() {
         let layout = desk_layout(120, 40);
         let palette = ChromePalette::brand();
         let active = Rect::new(
@@ -2813,18 +2827,32 @@ mod tests {
         let rail = surface(&spec, CHROME_TOP_KEY);
         let active_pill = surface(&spec, CHROME_ACTIVE_TAB_KEY);
         let hover_pill = surface(&spec, CHROME_HOVER_TAB_KEY);
+        let light_box = Rect::new(
+            spec.viewport.x,
+            spec.viewport.y,
+            spec.viewport.width,
+            layout.main.y.saturating_sub(spec.viewport.y),
+        );
+        assert_eq!(
+            rail.clip,
+            Some(light_box),
+            "the rail card fades into the desk and the quiet gutter, never the transcript"
+        );
         for pill in [active_pill, hover_pill] {
             assert_eq!(
                 pill.clip,
-                Some(layout.top_rail),
-                "pill glow/shadow is clipped to the top rail"
+                Some(light_box),
+                "pill glow/shadow shares the rail's light box"
             );
             let canvas = pill.canvas_rect(spec.viewport);
-            assert!(canvas.y >= layout.top_rail.y);
-            assert!(canvas.bottom() <= layout.top_rail.bottom());
-            assert!(canvas.x >= layout.top_rail.x);
-            assert!(canvas.right() <= layout.top_rail.right());
-            assert!(canvas.bottom() <= layout.main.y);
+            assert!(canvas.y >= spec.viewport.y);
+            assert!(
+                canvas.bottom() <= layout.main.y,
+                "pill light never reaches the main card: {canvas:?} vs main {:?}",
+                layout.main
+            );
+            assert!(canvas.x >= spec.viewport.x);
+            assert!(canvas.right() <= spec.viewport.right());
         }
         assert!(active_pill.glow.is_some(), "the active pill emits light");
         assert!(
@@ -3105,6 +3133,16 @@ mod tests {
             assert!(
                 rail_canvas.height > 0 && main_canvas.height > 0,
                 "clipping never collapses a card"
+            );
+            assert!(
+                rail_canvas.bottom() <= main.rect.y,
+                "rail shadow/glow fades into the gutter but stops at the transcript's top edge: {:?} vs {:?}",
+                rail_canvas,
+                main.rect
+            );
+            assert!(
+                rail_canvas.bottom() > rail.rect.bottom(),
+                "the rail's one-row bar still casts light into the quiet gutter"
             );
         }
     }

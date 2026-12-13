@@ -1350,11 +1350,12 @@ rather than over its label. Tabs are laid out left to right; a tab that would
 overrun the rail is clipped at the rail edge and its hitbox is clipped to match,
 so no hitbox ever extends outside the rail. Before laying out the tabs, the
 renderer reserves the right-aligned workspace/branch chip only when every tab
-still fits beside it. The pill's `ChromeSurface::clip` is the rail rectangle, so
-its glow and shadow can light the rail but cannot paint into the main card
-below. Both the active and hover keys are treated as content by the debounce,
-so moving the selection or the pointer never invalidates the rest of the chrome
-cache.
+still fits beside it. The rail card and its pills share one light box: the bar
+plus the desk above it and the one-row gutter below it, stopping at the main
+card's top edge. Their glow and shadow can therefore light the bar and fade
+into the quiet gutter, but never streak into the transcript's top padding. Both
+the active and hover keys are treated as content by the debounce, so moving the
+selection or the pointer never invalidates the rest of the chrome cache.
 
 `ChromeSurface` supports two declarative light effects: `shadow`/
 `ambient_shadow` for cast darkness and `glow` (a new `Glow { color, blur }`)
@@ -1371,7 +1372,8 @@ main card paints below the rail, trust rail, and composer (`z = -6`) so its
 shadow bleed is covered by adjacent opaque cards. `ChromeSurface::clip` keeps a
 card's light out of the *body* of an adjacent opaque card, but lets it fade into
 the desk margin and the one-row gutter: the composer's upward shadow reaches the
-main card's bottom edge, and every card's canvas may expand on all four sides
+main card's bottom edge, the rail's downward shadow fades into the gutter above
+it, and every card's canvas may expand on all four sides
 inside `viewport`. `ChromeSurface::glow_clip` is a glow-only clip applied on top
 of that canvas: the composer uses it to keep its accent halo inside its own top
 edge while its black shadow still fades into the gutter. The main shadow

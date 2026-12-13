@@ -35,7 +35,9 @@ note against `example-mockup.png` when performing this checklist.
 - [ ] Launch Brokk at 120x40 and at 80x24. The top rail is a one-row bar of
       tab pills (name plus lifecycle status; the role is in the hover tooltip).
       Each tab pill is filled, rimmed, and softly glowing; a one-row gap
-      separates the bar from the cards below. The main window is bordered, the trust rail is
+      separates the bar from the cards below. The active pill's glow may fade
+      into that gap but stops at the main window's top edge, so the transcript's
+      padding never picks up a cyan wash. The main window is bordered, the trust rail is
       on the right at wide widths and hidden below 72 columns, and the composer
       sits at the bottom with its footer hint. At 80x24 and larger the whole
       shell is inset by one cell on every side; at 60x20 or 120x20 it is flush.
