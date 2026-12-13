@@ -462,10 +462,16 @@ The TUI owns:
   spawn/event/finish routing, queued dispatches, completion-toast targets, tab
   hitboxes, and mission-control cards all target that identity in production,
   and only rendering/ordinal navigation resolves it back to a position.
-  `App::remove_tab` is currently a crate-private seam exercised by tests (with
-  tab-closing UI deferred to a later ticket); because routing is identity-based,
-  late events or clicks for a removed tab are already ignored and can never
-  focus or update a different tab.
+  `App::remove_tab` is the single removal seam. Closing a settled subagent
+  removes it immediately; closing a live one marks it closing, cancels its
+  current turn, and removes the tab (and its routing entry) when that turn
+  settles. The cancel token, not the runtime's transient busy flag, decides
+  whether a turn is live, so a close in the post-`Done` window cannot ghost the
+  tab. The main tab is never closable. Because routing is identity-based, late
+  events, clicks, toasts, or queued dispatches for a removed tab are discarded
+  safely and can never focus or update a different tab. When the active tab
+  closes, the nearest surviving tab is activated, preferring the left
+  neighbour.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
 - right rail: trust panel with model, posture, cache hit, tokens in/out,
   context bar, turns/cap, tok/s and cost when available, workspace name + session
@@ -490,14 +496,19 @@ The TUI owns:
 - settings overlay (`Ctrl+S` or `F2`), Esc interrupt, Ctrl+C quit, F6/Ctrl+Y
   copy focus, drag-select copy via OSC 52.
 - `Ctrl+K` command palette (`tui/palette.rs`): fuzzy grouped actions for tab
-  navigation, copy, scrolling, settings, and quit. It owns every key while open
-  (filter text never reaches the composer, picker, or transcript), closes on
-  Esc, and dispatches the same actions as the direct shortcuts.
+  navigation, closing a tab, copy, scrolling, settings, and quit. It owns every
+  key while open (filter text never reaches the composer, picker, or transcript),
+  closes on Esc, and dispatches the same actions as the direct shortcuts. The
+  "Close tab" entry mirrors `Ctrl+W`.
+- `Ctrl+W` closes the active subagent tab. The main orchestrator tab is never
+  closable from any surface.
 - `F3` mission control (`tui/mission.rs`): a centered overlay listing every
   agent tab as a card, plus capped completion/failure toasts for subagents.
   Selecting a card (click or Up/Down + Enter) focuses that tab and closes the
-  overlay; Esc closes it. The palette's "Mission control" entry opens the same
-  overlay.
+  overlay; Esc closes it. Every non-main card carries a clickable `×` close
+  affordance, `x`/`Delete` closes the selected subagent, and `X` closes every
+  finished subagent tab at once while leaving main and running tabs alone. The
+  palette's "Mission control" entry opens the same overlay.
 - terminal ownership: alt screen, brand colors with panic hook, mouse capture,
   kitty keyboard enhancements where supported. At startup Brokk queries and
   saves the default fg/bg (OSC 10/11), all 16 ANSI palette entries (OSC 4),
@@ -951,11 +962,23 @@ Cards are derived from the same state the rail and trust panel render:
 
 The overlay is a centered elevated card, dimmed through the existing overlay
 chrome plan when graphics are usable, and identical in text-only mode. Card
-rows are ordinary cells; the renderer returns one screen-space rectangle per
-card paired with that card's stable `TabId`, which `App::compose_interaction`
-registers as `HitboxAction::MissionCard(TabId)` with `PRIORITY_OVERLAY`.
-Up/Down move the selection, Enter and a click both activate it, and Esc (or a
-second `F3`) closes. A single-tab session behaves the same way.
+rows are ordinary cells; the renderer returns `MissionRects { cards, close_rects }`,
+each paired with a stable `TabId`. `App::compose_interaction` registers card
+rectangles as `HitboxAction::MissionCard(TabId)` and non-main close affordances
+as `HitboxAction::CloseTab(TabId)`, both with `PRIORITY_OVERLAY` (the close
+hitbox has the higher z so it wins over the card it overlaps). Up/Down move the
+selection, Enter and a click both activate a card, and Esc (or a second `F3`)
+closes. A single-tab session behaves the same way.
+
+Closing is a UI-only action: the manager keeps every job and its final answer,
+so the main agent can still retrieve a closed job's result. A settled tab is
+removed immediately. Closing a live tab cancels its current turn and removes
+the tab only after that turn emits `Done`, so no headless work or ghost tab is
+left behind. Removal always drops the tab's queued follow-ups, pending
+dispatches, and toasts targeting it; when the removed tab was active it also
+resets inline-image/zoom/selection/focus state before activating the nearest
+survivor. The main card has no close affordance and `x`/`Delete` on it is a
+no-op with a status hint.
 
 Subagent completion and failure raise toasts from the `Finished` bridge event.
 `ToastStack` keeps insertion order, caps at `MAX_TOASTS = 3` (oldest dropped
@@ -1056,6 +1079,9 @@ Emojis and box drawing must render cleanly in Ghostty/kitty.
 - prompt renderer snapshots.
 - skill loader (collision, malformed, rescan).
 - TUI frames via `ratatui::backend::TestBackend` + insta.
+- Tab closing through every surface: `Ctrl+W`, the palette, mission-control
+  `x`/`Delete`, card close affordances, and close-all-finished; running-tab
+  settle/cancel lifecycle, left-neighbour activation, and main-tab protection.
 - Degradation regressions: graphics off on a capable profile, runtime
   graphics re-enable, reduced motion spinner, live color-management toggles,
   notification gating/rate limiting, image culling/cache reuse, overlay chrome

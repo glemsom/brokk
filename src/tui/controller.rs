@@ -161,6 +161,12 @@ impl App {
             }
             SubagentUiEvent::Finished { id, state } => {
                 let tab_id = self.subagent_tabs.get(&id).copied()?;
+                if self.closing_tabs.remove(&tab_id) {
+                    // A close requested while this job was running wins over
+                    // its finish marker and toast.
+                    self.remove_tab(tab_id);
+                    return None;
+                }
                 let index = self.tab_index(tab_id)?;
                 let name = {
                     let tab = &mut self.tabs[index];

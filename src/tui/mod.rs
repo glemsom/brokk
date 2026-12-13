@@ -216,7 +216,7 @@ impl QueuedMessage {
 /// The id is independent of the tab's position in the rail. All event,
 /// dispatch, toast, and click routing uses the id; only rendering and ordinal
 /// navigation look up the current index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TabId(u64);
 
 impl TabId {
@@ -230,6 +230,9 @@ impl TabId {
         Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 }
+
+/// Role string that identifies the permanent main orchestrator tab.
+const MAIN_ROLE: &str = "main orchestrator";
 
 /// One agent tab in the top rail.
 #[derive(Clone)]
@@ -342,12 +345,26 @@ impl AgentTab {
             workspace.display(),
             posture
         );
-        let mut tab = Self::new("main", "main orchestrator");
+        let mut tab = Self::new("main", MAIN_ROLE);
         tab.blocks.push(TranscriptBlock {
             kind: BlockKind::Welcome,
             body,
         });
         tab
+    }
+
+    /// Whether this is the permanent main orchestrator tab.
+    pub fn is_main(&self) -> bool {
+        self.role == MAIN_ROLE
+    }
+
+    /// Whether a turn is live and cancellable.
+    ///
+    /// The cancel token is authoritative, not the sticky status or the
+    /// runtime's transient busy flag: `run_turn` emits `Done` before clearing
+    /// `busy`, so a close in that window must be treated as already settled.
+    pub fn is_running(&self) -> bool {
+        self.cancel.is_some()
     }
 
     /// Whether a turn is running in this tab.
@@ -633,6 +650,9 @@ pub struct App {
     /// Subagent job id -> tab identity, so manager events can find their tab
     /// even after other tabs are removed.
     subagent_tabs: HashMap<String, TabId>,
+    /// Tabs asked to close while their turn was still running. They are removed
+    /// when that turn settles; main is never added here.
+    closing_tabs: HashSet<TabId>,
     /// Transient footer status.
     pub status: Option<StatusLine>,
     /// Open settings overlay, if any.
@@ -644,6 +664,9 @@ pub struct App {
     /// Card rectangles drawn by mission control on the last frame, with the
     /// stable tab identity each card activates.
     pub mission_card_rects: Vec<(Rect, TabId)>,
+    /// Close-affordance rectangles drawn by mission control, each targeting a
+    /// stable tab identity.
+    pub mission_close_rects: Vec<(Rect, TabId)>,
     /// Toast rectangles and ids drawn on the last frame.
     pub toast_hitboxes: Vec<(Rect, mission::ToastId)>,
     /// Last frame's full viewport (used to dim behind overlays).
@@ -751,11 +774,13 @@ impl App {
             layout: LayoutAreas::default(),
             tab_hitboxes: Vec::new(),
             subagent_tabs: HashMap::new(),
+            closing_tabs: HashSet::new(),
             status: None,
             settings: None,
             mission: MissionControl::new(),
             toasts: ToastStack::new(),
             mission_card_rects: Vec::new(),
+            mission_close_rects: Vec::new(),
             toast_hitboxes: Vec::new(),
             viewport: Rect::default(),
             spinner: 0,
@@ -1183,6 +1208,11 @@ impl App {
                 self.open_mission_control();
                 AppAction::None
             }
+            PaletteAction::CloseTab => {
+                let id = self.active().id;
+                self.close_tab(id);
+                AppAction::None
+            }
             PaletteAction::Quit => {
                 self.quit = true;
                 AppAction::Quit
@@ -1241,22 +1271,97 @@ impl App {
         }
     }
 
+    /// Closes one tab by stable identity.
+    ///
+    /// Settled tabs are removed immediately. A running tab is marked closing,
+    /// its turn is cancelled, and it is removed by [`Self::apply_agent_event`]
+    /// when the turn settles. The main tab is never closable.
+    pub fn close_tab(&mut self, id: TabId) {
+        let Some(index) = self.tab_index(id) else {
+            return;
+        };
+        if self.tabs[index].is_main() {
+            self.set_status("main tab cannot be closed", Duration::from_secs(3));
+            return;
+        }
+        if self.closing_tabs.contains(&id) {
+            return;
+        }
+
+        let (name, cancel) = {
+            let tab = &self.tabs[index];
+            (tab.name.clone(), tab.cancel.clone())
+        };
+        if let Some(cancel) = cancel {
+            self.closing_tabs.insert(id);
+            cancel.cancel();
+            self.tabs[index].queue.clear();
+            self.discard_tab_targets(id);
+            if index == self.active_tab {
+                self.reset_tab_view(true, true);
+            }
+            self.set_status(
+                format!("closing {name} when its turn ends…"),
+                Duration::from_secs(4),
+            );
+            return;
+        }
+
+        // Settled, including a tab in the post-`Done` window whose runtime is
+        // still clearing its busy flag: there is no later `Done` to wait for,
+        // so remove it now.
+        self.remove_tab(id);
+    }
+
+    /// Closes every settled subagent tab, leaving main and running tabs alone.
+    /// Returns how many tabs were removed.
+    pub fn close_finished_tabs(&mut self) -> usize {
+        let ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|tab| !tab.is_main() && !tab.is_running())
+            .map(|tab| tab.id)
+            .collect();
+        let before = self.tabs.len();
+        for id in ids {
+            // Same close policy as Ctrl+W/mission control; a tab that becomes
+            // running between the snapshot and this call is cancelled instead
+            // of being removed underneath live work.
+            self.close_tab(id);
+        }
+        let closed = before.saturating_sub(self.tabs.len());
+        if closed > 0 {
+            self.set_status(
+                format!("closed {closed} finished subagent tab(s)"),
+                Duration::from_secs(3),
+            );
+        }
+        closed
+    }
+
+    /// Drops routing state owned by a tab that is closing or gone.
+    fn discard_tab_targets(&mut self, id: TabId) {
+        self.pending_dispatches.retain(|(target, _)| *target != id);
+        self.toasts.dismiss_for_tab(id);
+    }
+
     /// Removes a non-main agent tab by identity and keeps the active position on
-    /// a surviving tab.
+    /// a surviving tab, preferring the left neighbour.
     ///
     /// Routing tables drop the removed identity, so later events or clicks for
-    /// it are ignored. The main tab is never removed here. This is a crate seam
-    /// for tests and the upcoming tab-removal UI, not a user-facing action yet.
-    // Used by tests now; becomes a production path with tab closing (#48).
-    #[allow(dead_code)]
+    /// it are ignored. The main tab is never removed here.
     pub(crate) fn remove_tab(&mut self, id: TabId) -> Option<AgentTab> {
         let index = self.tab_index(id)?;
-        if index == 0 || self.tabs.len() <= 1 {
+        if self.tabs[index].is_main() || self.tabs.len() <= 1 {
             return None;
         }
         let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
         let removed = self.tabs.remove(index);
         self.subagent_tabs.retain(|_, tab_id| *tab_id != id);
+        self.closing_tabs.remove(&id);
+        self.discard_tab_targets(id);
+        self.mission_card_rects.retain(|(_, tab_id)| *tab_id != id);
+        self.mission_close_rects.retain(|(_, tab_id)| *tab_id != id);
 
         match active_id {
             Some(active) if active != id => {
@@ -1265,10 +1370,17 @@ impl App {
                 }
             }
             _ => {
-                self.active_tab = index.min(self.tabs.len().saturating_sub(1));
+                // Prefer the tab that was immediately to the left. The main
+                // tab is always index 0, so this always lands on a survivor.
+                self.active_tab = index
+                    .saturating_sub(1)
+                    .min(self.tabs.len().saturating_sub(1));
                 let close_picker = self.active_tab != 0;
                 self.reset_tab_view(true, close_picker);
             }
+        }
+        if self.mission.open {
+            self.mission.selected = self.mission.selected.min(self.tabs.len().saturating_sub(1));
         }
         Some(removed)
     }
@@ -1500,6 +1612,9 @@ impl App {
                     return self.copy_trust_value(field);
                 }
                 return AppAction::None;
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return self.apply_app_action(PaletteAction::CloseTab);
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return self.apply_app_action(PaletteAction::NextTab);
@@ -2152,6 +2267,10 @@ impl App {
                 self.activate_tab_id(*id);
                 AppAction::None
             }
+            HitboxAction::CloseTab(id) => {
+                self.close_tab(*id);
+                AppAction::None
+            }
             HitboxAction::FocusToast(id) => {
                 if let Some(toast) = self.toasts.dismiss(*id) {
                     self.activate_tab_id(toast.target_tab);
@@ -2342,6 +2461,7 @@ impl App {
         }));
         hitboxes.extend(mission::overlay_hitboxes(
             &self.mission_card_rects,
+            &self.mission_close_rects,
             &self.toast_hitboxes,
         ));
         self.interaction.extend(hitboxes);
@@ -2550,6 +2670,12 @@ impl App {
     /// Applies one agent event for the tab with stable identity `id` to the UI
     /// state. Late events for a removed tab are ignored.
     pub fn apply_agent_event(&mut self, id: TabId, event: AgentEvent) {
+        if matches!(event, AgentEvent::Done) && self.closing_tabs.contains(&id) {
+            // The cancelled turn settled: remove the tab now and skip the
+            // normal Done path so no queued follow-up can be dispatched.
+            self.remove_tab(id);
+            return;
+        }
         let Some(index) = self.tab_index(id) else {
             return;
         };
@@ -3115,9 +3241,12 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     }
     if app.mission.open {
         let cards = app.mission_cards();
-        app.mission_card_rects = mission::render(frame, overlay_area, &app.mission, &cards);
+        let rects = mission::render(frame, overlay_area, &app.mission, &cards);
+        app.mission_card_rects = rects.cards;
+        app.mission_close_rects = rects.close_rects;
     } else {
         app.mission_card_rects.clear();
+        app.mission_close_rects.clear();
     }
     // The composer owns the terminal cursor while it is the active input.
     // Overlays that consume keystrokes suppress it; the autocomplete popup does
@@ -5394,7 +5523,7 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
         assert_eq!(action, AppAction::None);
         assert!(app.palette.open);
-        assert_eq!(app.palette.matches.len(), 13);
+        assert_eq!(app.palette.matches.len(), 14);
         assert!(app.composer.is_empty());
 
         let action = app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
@@ -8129,6 +8258,349 @@ mod tests {
 
         assert_eq!(app.active_tab, 1);
         assert_eq!(app.tabs[app.active_tab].id, second);
+    }
+
+    fn spawn_finished_worker(app: &mut App, job: &str, prompt: &str) -> TabId {
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(app, job, prompt)));
+        let id = app.tabs.last().unwrap().id;
+        app.apply_agent_event(id, AgentEvent::Done);
+        id
+    }
+
+    #[test]
+    fn ctrl_w_closes_active_finished_subagent_and_prefers_the_left_neighbour() {
+        let mut app = sample_app();
+        let left = spawn_finished_worker(&mut app, "job-a", "first worker");
+        let removed = spawn_finished_worker(&mut app, "job-b", "second worker");
+        assert_eq!(app.tabs.len(), 3);
+
+        app.activate_tab(2);
+        app.selection.start(Position::new(0, 0));
+        app.transcript_focus = Some(0);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            AppAction::None
+        );
+
+        assert_eq!(app.tab_index(removed), None);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs[app.active_tab].id, left);
+        assert!(app.selection.is_empty());
+        assert_eq!(app.transcript_focus, None);
+    }
+
+    #[test]
+    fn ctrl_w_never_closes_main() {
+        let mut app = sample_app();
+        let main = app.tabs[0].id;
+
+        app.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].id, main);
+        assert!(
+            app.status.as_ref().unwrap().text.contains("main"),
+            "{:?}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn palette_close_tab_action_closes_the_active_subagent() {
+        let mut app = sample_app();
+        let removed = spawn_finished_worker(&mut app, "job-palette", "palette worker");
+        app.activate_tab(1);
+
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut app, "close tab");
+        assert_eq!(
+            app.palette.selected_match().map(|hit| hit.entry.label),
+            Some("Close tab")
+        );
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(app.tab_index(removed), None);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_tab, 0);
+    }
+
+    #[test]
+    fn closing_a_running_subagent_waits_for_done_and_discards_its_state() {
+        let mut app = sample_app();
+        let info = subagent_info(&app, "job-running", "long worker");
+        let cancel = info.cancel.clone();
+        let id = info.id.clone();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        let tab_id = app.tabs[1].id;
+        app.activate_tab(1);
+        app.tabs[1]
+            .queue
+            .push_back(QueuedMessage::text("discard me"));
+        app.pending_dispatches
+            .push((tab_id, QueuedMessage::text("discard pending")));
+        app.toasts.push("stale toast", "body", tab_id);
+        let attachment = app
+            .attach_image_bytes(&png_bytes(6, 4), Some("image/png"))
+            .unwrap();
+        app.inline_images
+            .push(crate::tui::inline_images::InlineImage {
+                attachment: attachment.clone(),
+                top_row: 0,
+                rows: 1,
+                reserved_rows: 1,
+                display_width: 1,
+            });
+        app.zoom = Some(crate::tui::inline_images::ZoomImage::new(attachment));
+
+        app.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+
+        assert!(cancel.is_cancelled(), "the running job must be cancelled");
+        assert_eq!(app.tab_index(tab_id), Some(1), "tab stays until settle");
+        assert!(
+            app.tabs[1].queue.is_empty(),
+            "queued follow-ups are discarded"
+        );
+        assert!(app.pending_dispatches.is_empty());
+        assert!(app.toasts.is_empty());
+        assert!(
+            app.inline_images.is_empty(),
+            "inline image state is cleared"
+        );
+        assert!(app.zoom.is_none(), "zoom overlay is cleared");
+
+        app.apply_agent_event(tab_id, AgentEvent::Done);
+
+        assert_eq!(app.tab_index(tab_id), None);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_tab, 0);
+
+        // Late events for the settled tab are ignored safely.
+        app.apply_agent_event(tab_id, AgentEvent::TextDelta("late".to_string()));
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.tabs[0].streaming.is_none());
+        assert_eq!(
+            app.apply_subagent_event(SubagentUiEvent::Finished {
+                id,
+                state: crate::subagent::JobState::Done,
+            }),
+            None
+        );
+        assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn mission_x_and_delete_close_selected_finished_subagents_and_protect_main() {
+        let mut app = sample_app();
+        let first = spawn_finished_worker(&mut app, "job-a", "first worker");
+        let second = spawn_finished_worker(&mut app, "job-b", "second worker");
+
+        app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.mission.selected, 1);
+        app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.tab_index(first), None);
+        assert!(app.tab_index(second).is_some());
+        assert!(app.mission.open);
+
+        app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE));
+        assert!(app.tab_index(second).is_some(), "main cannot be closed");
+
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.tab_index(second), None);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].name, "main");
+    }
+
+    #[test]
+    fn mission_close_all_finished_leaves_main_and_running_tabs_alone() {
+        let mut app = sample_app();
+        let finished_a = spawn_finished_worker(&mut app, "job-a", "first finished");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(subagent_info(
+            &app,
+            "job-running",
+            "still running",
+        )));
+        let running = app.tabs.last().unwrap().id;
+        let finished_b = spawn_finished_worker(&mut app, "job-b", "second finished");
+
+        app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('X'), KeyModifiers::SHIFT));
+
+        assert_eq!(app.tab_index(finished_a), None);
+        assert_eq!(app.tab_index(finished_b), None);
+        assert!(app.tab_index(running).is_some());
+        assert_eq!(app.tabs[0].name, "main");
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.status.as_ref().unwrap().text.contains("closed 2"));
+    }
+
+    #[test]
+    fn clicking_a_mission_close_affordance_closes_without_focusing_the_card() {
+        let mut app = sample_app();
+        let removed = spawn_finished_worker(&mut app, "job-click", "click worker");
+        let survivor = spawn_finished_worker(&mut app, "job-survivor", "survivor worker");
+        app.activate_tab_id(survivor);
+        assert_eq!(app.tabs[app.active_tab].id, survivor);
+
+        app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
+        let _ = draw(&mut app, 120, 40);
+        let rect = app
+            .mission_close_rects
+            .iter()
+            .find(|(_, id)| *id == removed)
+            .expect("close affordance for the doomed card")
+            .0;
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        assert_eq!(app.tab_index(removed), None);
+        assert_eq!(app.tabs[app.active_tab].id, survivor);
+        assert!(app.mission.open, "closing a card must not activate it");
+    }
+
+    #[test]
+    fn mission_close_affordance_wins_over_the_card_it_overlaps() {
+        let mut app = sample_app();
+        let survivor = spawn_finished_worker(&mut app, "job-survivor", "survivor worker");
+        app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
+        let _ = draw(&mut app, 120, 40);
+        let rect = app
+            .mission_close_rects
+            .iter()
+            .find(|(_, id)| *id == survivor)
+            .expect("close affordance for the surviving card")
+            .0;
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        assert_eq!(app.tab_index(survivor), None);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active_tab, 0);
+    }
+
+    /// Builds a subagent tab whose follow-up turn has delivered `Done` but whose
+    /// runtime is still busy (the window between `run_turn` sending `Done` and
+    /// clearing its busy flag). The one-shot manager `Finished` event for a
+    /// follow-up is already gone, so the TUI must remove rather than wait.
+    async fn app_in_the_followup_done_window() -> (App, TabId, Arc<ScriptedProvider>) {
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps);
+        let info = subagent_info(&app, "job-window", "window worker");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        app.activate_tab(1);
+        let tab_id = app.tabs[1].id;
+        let (tx, _rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+        app.start_turn_in(tab_id, "follow up".to_string(), &tx)
+            .unwrap();
+
+        for _ in 0..100 {
+            if provider.count() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(provider.count(), 1);
+        assert!(app.tabs[1].runtime.as_ref().unwrap().is_busy());
+
+        app.apply_agent_event(tab_id, AgentEvent::Done);
+        assert!(app.tabs[1].cancel.is_none());
+        assert!(
+            app.tabs[1].runtime.as_ref().unwrap().is_busy(),
+            "the runtime is still in its post-Done busy window"
+        );
+        (app, tab_id, provider)
+    }
+
+    #[tokio::test]
+    async fn ctrl_w_removes_instead_of_ghosting_a_tab_closed_in_the_done_window() {
+        let (mut app, tab_id, provider) = app_in_the_followup_done_window().await;
+
+        app.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+
+        assert_eq!(app.tab_index(tab_id), None);
+        assert!(app.closing_tabs.is_empty());
+        provider.release.notify_one();
+    }
+
+    #[tokio::test]
+    async fn close_finished_removes_a_tab_in_the_done_window() {
+        let (mut app, tab_id, provider) = app_in_the_followup_done_window().await;
+
+        assert_eq!(app.close_finished_tabs(), 1);
+
+        assert_eq!(app.tab_index(tab_id), None);
+        assert!(app.closing_tabs.is_empty());
+        provider.release.notify_one();
+    }
+
+    #[tokio::test]
+    async fn closing_a_settled_subagent_tab_keeps_the_manager_result_retrievable() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let provider = ScriptedProvider::new();
+        let provider_factory: ProviderFactory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let handler_factory: crate::subagent::CtlHandlerFactory =
+            Arc::new(|_| Arc::new(crate::ctl::HostCtl::new()));
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let manager = Arc::new(crate::subagent::SubagentManager::new(
+            crate::subagent::SubagentManagerParams {
+                provider_factory,
+                config: Arc::new(RwLock::new(Config::default())),
+                workspace,
+                posture: crate::sandbox::Posture::Unsafe,
+                system_prompt: "You are Brokk.".to_string(),
+                handler_factory,
+                event_tx: Some(event_tx),
+                session_root: Some(root.path().join("sessions")),
+            },
+        ));
+
+        let spawned = manager.spawn("keep this result".to_string()).unwrap();
+        let info = loop {
+            match events.recv().await.unwrap() {
+                SubagentUiEvent::Spawned(info) => break info,
+                _ => continue,
+            }
+        };
+        let mut app = sample_app();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        let tab_id = app.tabs[1].id;
+
+        provider.release.notify_one();
+        let answer = manager.wait(&spawned.id).await.unwrap();
+        assert_eq!(answer, "first answer");
+
+        app.apply_agent_event(tab_id, AgentEvent::Done);
+        app.activate_tab(1);
+        app.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.tab_index(tab_id), None);
+
+        assert_eq!(
+            manager.wait(&spawned.id).await.unwrap(),
+            answer,
+            "closing the UI tab must not discard the manager's result"
+        );
     }
 
     #[test]

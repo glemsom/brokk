@@ -314,6 +314,8 @@ pub enum HitboxAction {
     FocusToast(super::mission::ToastId),
     /// Focus a mission-control card with this stable tab identity.
     MissionCard(super::TabId),
+    /// Close the tab with this stable identity from mission control.
+    CloseTab(super::TabId),
     /// Open the zoom overlay for an inline attachment.
     ZoomImage {
         /// Stable attachment id.

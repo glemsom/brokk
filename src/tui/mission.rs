@@ -12,6 +12,10 @@
 //! each tab's own [`AgentRuntime`](crate::agent::AgentRuntime); the main tab
 //! falls back to [`TrustInfo::turns_used`] before its runtime exists.
 //!
+//! Every non-main card carries a clickable close affordance. `x`/`Delete`
+//! closes the selected subagent, `X` closes every finished subagent, and the
+//! main tab is always protected.
+//!
 //! Subagent completion/failure raises a toast. The stack is capped at
 //! [`MAX_TOASTS`], auto-dismisses after [`TOAST_TTL`], pauses while hovered,
 //! and a click focuses the toast's tab and dismisses that toast. Toasts are
@@ -115,18 +119,19 @@ pub struct MissionCard {
     pub elapsed: String,
     /// First line of the tab's most recent transcript block.
     pub activity: String,
+    /// Whether this card offers a close affordance (the main tab never does).
+    pub closable: bool,
 }
 
 /// Builds one card per agent tab from the shared rail/trust state.
 pub fn cards(tabs: &[AgentTab], trust: &TrustInfo) -> Vec<MissionCard> {
     tabs.iter()
-        .enumerate()
-        .map(|(index, tab)| {
+        .map(|tab| {
             let turns = tab
                 .runtime
                 .as_ref()
                 .map(|runtime| runtime.turns_used())
-                .unwrap_or(if index == 0 { trust.turns_used } else { 0 });
+                .unwrap_or(if tab.is_main() { trust.turns_used } else { 0 });
             MissionCard {
                 tab_id: tab.id,
                 name: tab.name.clone(),
@@ -138,6 +143,7 @@ pub fn cards(tabs: &[AgentTab], trust: &TrustInfo) -> Vec<MissionCard> {
                 tokens_out: tab.tokens_out_line(),
                 elapsed: tab.elapsed_line(),
                 activity: last_activity(tab),
+                closable: !tab.is_main(),
             }
         })
         .collect()
@@ -175,16 +181,25 @@ pub fn overlay_area(area: Rect, tab_count: usize) -> Option<Rect> {
     Some(Rect::new(x, y, width, height))
 }
 
-/// Draws mission control and returns one hitbox rectangle per visible card,
-/// paired with the stable tab identity it activates.
+/// Screen-space rectangles drawn by mission control for the current frame.
+#[derive(Debug, Default)]
+pub struct MissionRects {
+    /// One card rectangle per visible card, paired with its stable tab id.
+    pub cards: Vec<(Rect, super::TabId)>,
+    /// One close-affordance rectangle per closable card.
+    pub close_rects: Vec<(Rect, super::TabId)>,
+}
+
+/// Draws mission control and returns the card and close-affordance rectangles,
+/// each paired with the stable tab identity it targets.
 pub fn render(
     frame: &mut Frame<'_>,
     area: Rect,
     mission: &MissionControl,
     cards: &[MissionCard],
-) -> Vec<(Rect, super::TabId)> {
+) -> MissionRects {
     let Some(overlay) = overlay_area(area, cards.len()) else {
-        return Vec::new();
+        return MissionRects::default();
     };
     frame.render_widget(Clear, overlay);
     let block = Block::bordered()
@@ -196,18 +211,18 @@ pub fn render(
             Span::styled(format!("· {} agents ", cards.len()), theme::muted()),
         ]))
         .title_bottom(Line::from(Span::styled(
-            " ↑↓ select · Enter focus · Esc close ",
+            " ↑↓ select · Enter focus · x/Delete/× close · X close finished · Esc ",
             theme::muted(),
         )));
     let inner = block.inner(overlay);
     frame.render_widget(block, overlay);
 
     if inner.width == 0 || inner.height == 0 {
-        return Vec::new();
+        return MissionRects::default();
     }
 
     let width = inner.width as usize;
-    let mut rects = Vec::new();
+    let mut rects = MissionRects::default();
     let mut y = inner.y;
     for (index, card) in cards.iter().enumerate() {
         if y.saturating_add(CARD_HEIGHT) > inner.bottom() {
@@ -215,11 +230,36 @@ pub fn render(
         }
         let rect = Rect::new(inner.x, y, inner.width, CARD_HEIGHT);
         let selected = index == mission.selected;
+        let close_width = if card.closable && inner.width >= 4 {
+            2u16
+        } else {
+            0
+        };
         frame.render_widget(
-            Paragraph::new(card_lines(card, selected, width)).style(theme::panel()),
+            Paragraph::new(card_lines(
+                card,
+                selected,
+                width.saturating_sub(close_width as usize),
+            ))
+            .style(theme::panel()),
             rect,
         );
-        rects.push((rect, card.tab_id));
+        rects.cards.push((rect, card.tab_id));
+        if close_width > 0 {
+            let close = Rect::new(
+                rect.right().saturating_sub(close_width),
+                rect.y,
+                close_width,
+                1,
+            );
+            let style = if selected {
+                theme::selected()
+            } else {
+                theme::faint()
+            };
+            frame.render_widget(Paragraph::new(Span::styled(" ×", style)), close);
+            rects.close_rects.push((close, card.tab_id));
+        }
         y = y.saturating_add(CARD_HEIGHT);
     }
     rects
@@ -404,6 +444,14 @@ impl ToastStack {
         Some(self.toasts.remove(index))
     }
 
+    /// Drops every toast that targets a closed tab. Returns how many were
+    /// removed.
+    pub fn dismiss_for_tab(&mut self, tab: super::TabId) -> usize {
+        let before = self.toasts.len();
+        self.toasts.retain(|toast| toast.target_tab != tab);
+        before - self.toasts.len()
+    }
+
     /// Marks exactly `id` (or none) as hovered. Hovering pauses the timer;
     /// leaving resumes it by shifting `created` forward by the hovered span.
     pub fn set_hover(&mut self, id: Option<ToastId>, now: Instant) {
@@ -545,6 +593,16 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('X') => {
+                self.close_finished_tabs();
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if let Some(index) = self.mission.selected_tab(self.tabs.len()) {
+                    if let Some(id) = self.tab_id_at(index) {
+                        self.close_tab(id);
+                    }
+                }
+            }
             _ => {}
         }
         AppAction::None
@@ -560,7 +618,12 @@ impl App {
         let hit = self
             .interaction
             .hit(mouse.column, mouse.row)
-            .filter(|hit| matches!(hit.action, HitboxAction::MissionCard(_)))
+            .filter(|hit| {
+                matches!(
+                    hit.action,
+                    HitboxAction::MissionCard(_) | HitboxAction::CloseTab(_)
+                )
+            })
             .cloned();
         match hit {
             Some(hit) => self.activate_hitbox(&hit),
@@ -607,9 +670,11 @@ impl App {
     }
 }
 
-/// Screen-space hitboxes for the mission cards and toasts of the last frame.
+/// Screen-space hitboxes for the mission cards, close affordances, and toasts
+/// of the last frame.
 pub(crate) fn overlay_hitboxes(
     mission_card_rects: &[(Rect, super::TabId)],
+    mission_close_rects: &[(Rect, super::TabId)],
     toast_hitboxes: &[(Rect, ToastId)],
 ) -> Vec<Hitbox> {
     let mut hitboxes: Vec<Hitbox> = mission_card_rects
@@ -621,6 +686,12 @@ pub(crate) fn overlay_hitboxes(
             z: 3,
         })
         .collect();
+    hitboxes.extend(mission_close_rects.iter().map(|(rect, id)| Hitbox {
+        rect: *rect,
+        action: HitboxAction::CloseTab(*id),
+        priority: PRIORITY_OVERLAY,
+        z: 5,
+    }));
     hitboxes.extend(toast_hitboxes.iter().map(|(rect, id)| Hitbox {
         rect: *rect,
         action: HitboxAction::FocusToast(*id),
@@ -845,6 +916,20 @@ mod tests {
     }
 
     #[test]
+    fn only_subagent_cards_render_a_close_affordance() {
+        let mut app = with_tabs(2);
+        app.handle_key(key(KeyCode::F(3)));
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains('×'), "{text}");
+        assert!(text.contains("x/Delete/× close"), "{text}");
+        assert!(text.contains("X close finished"), "{text}");
+
+        assert_eq!(app.mission_close_rects.len(), 1);
+        assert_eq!(app.mission_close_rects[0].1, app.tabs[1].id);
+        assert_ne!(app.mission_close_rects[0].1, app.tabs[0].id);
+    }
+
+    #[test]
     fn palette_mission_entry_opens_the_overlay() {
         let mut app = app();
         app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
@@ -1056,11 +1141,13 @@ mod tests {
         let tab = any_tab_id();
         let hitboxes = overlay_hitboxes(
             &[(Rect::new(1, 1, 10, 3), tab)],
+            &[(Rect::new(9, 1, 2, 1), tab)],
             &[(Rect::new(20, 1, 10, 3), ToastId(7))],
         );
-        assert_eq!(hitboxes.len(), 2);
+        assert_eq!(hitboxes.len(), 3);
         assert!(hitboxes.iter().all(|hit| hit.priority == PRIORITY_OVERLAY));
         assert_eq!(hitboxes[0].action, HitboxAction::MissionCard(tab));
-        assert_eq!(hitboxes[1].action, HitboxAction::FocusToast(ToastId(7)));
+        assert_eq!(hitboxes[1].action, HitboxAction::CloseTab(tab));
+        assert_eq!(hitboxes[2].action, HitboxAction::FocusToast(ToastId(7)));
     }
 }
