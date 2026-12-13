@@ -1,0 +1,44 @@
+---
+source: src/tui/mod.rs
+expression: "draw(&mut mixed, 120, 40)"
+---
+  ▸ main (main orchestrator)                                                                                            
+╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
+│⌘ 2 calls · 5.0s                                                                       │ │                            │
+│  ⌘ cargo check · ✓ 2.5s · 2 lines                                                     │ │                            │
+│  ⌘ cargo clippy · ✓ 2.5s · 2 lines                                                    │ │                            │
+│◆ brokk                                                                                │ │          ◈ BROKK ◈         │
+│Narration between the runs.                                                            │ │                            │
+│                                                                                       │ │                            │
+│⌘ 2 calls · 5.0s                                                                       │ │                            │
+│  ⌘ rg --files · ✓ 2.5s · 24 lines                                                     │ │                            │
+│  ⌘ git status · ✓ 2.5s · 2 lines                                                      │ │╭ SANDBOX POSTURE ─────────╮│
+│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                       │ ││Writable  workspace + tmp ││
+│                                                                                       │ │╰──────────────────────────╯│
+│                                                                                       │ │                            │
+│                                                                                       │ │╭ TELEMETRY ───────────────╮│
+│                                                                                       │ ││Model  gpt-5              ││
+│                                                                                       │ ││Cache Hit  —              ││
+│                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                       │ ││Turns  0 / 250            ││
+│                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                       │ ││IN  —    OUT  —           ││
+│                                                                                       │ ││Ctx —/200.0k —            ││
+│                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                       │ │╰──────────────────────────╯│
+│                                                                                       │ │                            │
+│                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
+│                                                                                       │ ││Git Branch  ⑂ main        ││
+│                                                                                       │ ││Workspace   ⌂ workspace   ││
+│                                                                                       │ ││Session GUID        [copy]││
+│                                                                                       │ ││018f0a2c-1234-7abc-9def-0…││
+│                                                                                       │ ││Temp Path           [copy]││
+│                                                                                       │ ││/run/brokk/018f0a2c       ││
+│                                                                                       │ │╰──────────────────────────╯│
+╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────────────────────────╯ ╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Ask Brokk anything…                                                                                                  │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter send   Shift+Enter newline   @ files   / skills                            Esc · ^C · ^K commands · Ctrl+S · F6

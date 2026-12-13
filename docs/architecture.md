@@ -972,6 +972,45 @@ is the last thing to go. The command rows keep their exact-copy hitbox, so
 clicking the command still copies the raw command byte-for-byte without the
 prompt, gutters, borders, or escapes.
 
+#### Tool runs
+
+Adjacent tool blocks group into one inline **run** in the transcript. A run is
+the maximal consecutive sequence of `BlockKind::Tool` blocks; any assistant
+text, user message, notice, or error block ends it. Call order is never changed
+and runs are not hoisted or moved to a side pane. A run of one keeps the normal
+single-call presentation with no group header.
+
+A multi-call run renders a full-width header row followed by its calls:
+`⌘ 3 calls · 7.5s · 1 failed`. The elapsed segment is the sum of every live
+call's elapsed time and is omitted when any call has no card (a replayed
+transcript), rather than claiming `0.0s`; the failure segment appears only when
+non-zero. The header is one `HitboxAction::ExpandRun` / `CollapseRun` hitbox with
+`PRIORITY_TRANSCRIPT`, keyed by the run's stable identity: `run:<first call id>`
+when the first call has a live card, otherwise `run:block:<first block index>`.
+
+A folded run shows one indented compact row per call
+(`  ⌘ cargo test · ✖ exit 101 · 2.5s`) with no card chrome and no blank rows
+between calls. Each live-call row is a whole-row `HitboxAction::Expand` keyed by
+the call id, so clicking it opens just that call's card inside the folded run;
+that card keeps its normal per-call toggle. Replayed calls without a card parse
+their first body line (`$ ` prompt stripped) as the command and the next
+non-empty line as the status, and carry no per-call hitbox. An expanded run
+renders the header plus every call's framed card in original order, each card
+already expanded and without its own bottom-border toggle because the header is
+the single run toggle. Replayed calls without a card render their existing
+block body in an expanded run.
+
+Run expansion follows the turn lifecycle. An explicit manual toggle in
+`AgentTab::run_states` always wins. Otherwise a run containing a failure stays
+expanded so the error remains visible; a settled success run folds to its
+header; and the newest run (the run ending at the final block) stays expanded
+while the tab is busy. The manual override is keyed by the stable run identity
+and bumps the tab revision, so scrolling, streaming, resizes, and tab switches
+preserve it. Drag-selection still wins over both the run header and its call
+rows because the shell resolves selection before hitboxes. Because a folded run
+is one header plus one row per call, a five-call burst occupies materially fewer
+rows than five full cards.
+
 Preview selection is one pure policy, `tool_output_preview`, so tests pin it
 directly instead of only through a full render. The policy is ordered: non-inline
 output yields its pointer, empty output yields nothing, an expanded card yields

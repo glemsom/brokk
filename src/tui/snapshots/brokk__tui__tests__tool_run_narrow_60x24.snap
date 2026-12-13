@@ -1,0 +1,28 @@
+---
+source: src/tui/mod.rs
+expression: "draw(&mut narrow, 60, 24)"
+---
+  ▸ main (main orchestrator)                                
+╭──────────────────────────────────────────────────────────╮
+│⌘ 3 calls · 7.5s                                          │
+│  ⌘ rg --files --hidden --glob '!targ… · ✓ 2.5s · 24 lines│
+│  ⌘ rg --files --hidden --glob '!targ… · ✓ 2.5s · 24 lines│
+│  ⌘ rg --files --hidden --glob '!targ… · ✓ 2.5s · 24 lines│
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+│                                                          │
+╰──────────────────────────────────────────────────────────╯
+╭──────────────────────────────────────────────────────────╮
+│ Ask Brokk anything…                                      │
+│                                                          │
+╰──────────────────────────────────────────────────────────╯
+ Enter send  ⇧Enter newline  @ files         Esc · ^C · ^K

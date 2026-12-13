@@ -271,6 +271,8 @@ pub struct AgentTab {
     pub block_attachments: HashMap<usize, Vec<Attachment>>,
     /// Tool-card expansion keys expanded in this tab, keyed by stable call id.
     pub expanded_calls: HashSet<String>,
+    /// Manual expansion overrides for multi-call tool runs, keyed by run key.
+    pub run_states: HashMap<String, bool>,
     /// Failed calls available for retry, keyed by provider call id. Populated
     /// on `ToolCallFinished`; the card only offers retry when this tab is idle.
     pub retry_calls: HashMap<String, RetryCall>,
@@ -333,6 +335,7 @@ impl AgentTab {
             tool_cards: HashMap::new(),
             block_attachments: HashMap::new(),
             expanded_calls: HashSet::new(),
+            run_states: HashMap::new(),
             retry_calls: HashMap::new(),
             queue: VecDeque::new(),
             job_finished: false,
@@ -559,6 +562,8 @@ fn transcript_focus_targets(hitboxes: &[Hitbox]) -> Vec<Hitbox> {
                     | HitboxAction::Copy(_)
                     | HitboxAction::Expand { .. }
                     | HitboxAction::Collapse { .. }
+                    | HitboxAction::ExpandRun { .. }
+                    | HitboxAction::CollapseRun { .. }
                     | HitboxAction::Retry { .. }
                     | HitboxAction::ZoomImage { .. }
             )
@@ -2279,6 +2284,18 @@ impl App {
             HitboxAction::Collapse { key } => {
                 let tab = &mut self.tabs[self.active_tab];
                 if tab.expanded_calls.remove(key) {
+                    tab.revision = tab.revision.wrapping_add(1);
+                }
+                if self.follow_tail {
+                    self.scroll_to_end();
+                }
+                AppAction::None
+            }
+            HitboxAction::ExpandRun { key } | HitboxAction::CollapseRun { key } => {
+                let expanded = matches!(hit.action, HitboxAction::ExpandRun { .. });
+                let tab = &mut self.tabs[self.active_tab];
+                let previous = tab.run_states.insert(key.clone(), expanded);
+                if previous != Some(expanded) {
                     tab.revision = tab.revision.wrapping_add(1);
                 }
                 if self.follow_tail {
@@ -7880,6 +7897,190 @@ mod tests {
         insta::assert_snapshot!("table_120x30", draw(&mut wide, 120, 30));
     }
 
+    fn tool_run_app(cards: Vec<ToolCard>) -> App {
+        let mut app = sample_app();
+        let tab = &mut app.tabs[0];
+        tab.blocks.clear();
+        for card in cards {
+            let index = tab.blocks.len();
+            tab.blocks.push(TranscriptBlock {
+                kind: BlockKind::Tool,
+                body: String::new(),
+            });
+            tab.tool_cards.insert(index, card);
+        }
+        app
+    }
+
+    fn run_header_hitbox(app: &App, key: &str) -> Hitbox {
+        app.transcript_hitboxes
+            .iter()
+            .find(|hitbox| {
+                matches!(&hitbox.action, HitboxAction::ExpandRun { key: k } | HitboxAction::CollapseRun { key: k } if k == key)
+            })
+            .cloned()
+            .expect("run header hitbox")
+    }
+
+    #[test]
+    fn clicking_the_run_header_folds_and_unfolds_the_whole_run() {
+        let mut app = tool_run_app(vec![
+            completed_tool_card("call-a", "cargo test", 2, 0),
+            completed_tool_card("call-b", "rg --files", 24, 0),
+            completed_tool_card("call-c", "git status", 2, 0),
+        ]);
+        app.follow_tail = false;
+        app.scroll = 0;
+
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("⌘ 3 calls"), "{text}");
+        assert!(!text.contains("$ cargo test"), "{text}");
+
+        let header = run_header_hitbox(&app, "run:call-a");
+        assert_eq!(header.rect.height, 1);
+        assert_eq!(
+            click(&mut app, &header),
+            AppAction::None,
+            "a click is not a copy"
+        );
+        assert_eq!(app.tabs[0].run_states.get("run:call-a"), Some(&true));
+
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("$ git status"), "{text}");
+        let expanded = build_transcript_rows(&app.tabs[0], 120);
+        let expanded_text = expanded.plain_rows().join("\n");
+        assert!(expanded_text.contains("$ cargo test"), "{expanded_text}");
+        assert!(expanded_text.contains("$ rg --files"), "{expanded_text}");
+        assert!(expanded_text.contains("$ git status"), "{expanded_text}");
+
+        app.scroll_by(-100);
+        let _ = draw(&mut app, 120, 40);
+        let header = run_header_hitbox(&app, "run:call-a");
+        assert!(matches!(header.action, HitboxAction::CollapseRun { .. }));
+        assert_eq!(click(&mut app, &header), AppAction::None);
+        assert_eq!(app.tabs[0].run_states.get("run:call-a"), Some(&false));
+
+        let folded = build_transcript_rows(&app.tabs[0], 120);
+        assert!(!folded.plain_rows().join("\n").contains("$ cargo test"));
+    }
+
+    #[test]
+    fn clicking_a_row_inside_a_folded_run_expands_only_that_call() {
+        let mut app = tool_run_app(vec![
+            completed_tool_card("call-a", "cargo test", 2, 0),
+            completed_tool_card("call-b", "rg --files", 24, 0),
+        ]);
+        draw(&mut app, 120, 40);
+
+        let row = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| {
+                hitbox.action
+                    == HitboxAction::Expand {
+                        key: "call-b".into(),
+                    }
+            })
+            .cloned()
+            .expect("folded row expand hitbox");
+        assert_eq!(click(&mut app, &row), AppAction::None);
+        assert!(app.tabs[0].expanded_calls.contains("call-b"));
+        assert!(!app.tabs[0].expanded_calls.contains("call-a"));
+
+        let text = draw(&mut app, 120, 40);
+        assert!(text.contains("$ rg --files"), "{text}");
+        assert!(!text.contains("$ cargo test"), "{text}");
+    }
+
+    #[test]
+    fn toggling_a_run_leaves_neighbouring_narration_untouched() {
+        let mut app = tool_run_app(vec![
+            completed_tool_card("call-a", "cargo test", 2, 0),
+            completed_tool_card("call-b", "rg --files", 24, 0),
+        ]);
+        app.tabs[0].blocks.insert(
+            0,
+            TranscriptBlock {
+                kind: BlockKind::Assistant,
+                body: "before narration".to_string(),
+            },
+        );
+        let cards = std::mem::take(&mut app.tabs[0].tool_cards);
+        app.tabs[0].tool_cards = cards
+            .into_iter()
+            .map(|(index, card)| (index + 1, card))
+            .collect();
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Notice,
+            body: "after narration".to_string(),
+        });
+
+        draw(&mut app, 120, 40);
+        let header = run_header_hitbox(&app, "run:call-a");
+        let _ = click(&mut app, &header);
+        let artifact = build_transcript_rows(&app.tabs[0], 120);
+        let text = artifact.plain_rows().join("\n");
+
+        assert!(text.contains("before narration"), "{text}");
+        assert!(text.contains("after narration"), "{text}");
+        assert!(text.contains("$ cargo test"), "{text}");
+    }
+
+    #[test]
+    fn dragging_across_a_run_row_copies_instead_of_toggling() {
+        let mut app = tool_run_app(vec![
+            completed_tool_card("call-a", "cargo test", 2, 0),
+            completed_tool_card("call-b", "rg --files", 24, 0),
+        ]);
+        draw(&mut app, 120, 40);
+        let header = run_header_hitbox(&app, "run:call-a");
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: header.rect.x,
+            row: header.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: header.rect.right().saturating_sub(1),
+            row: header.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: header.rect.right().saturating_sub(1),
+            row: header.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        assert!(
+            matches!(action, AppAction::Copy(_)),
+            "a drag must copy, got {action:?}"
+        );
+        assert!(
+            app.tabs[0].run_states.is_empty(),
+            "drag-selection must win over the run header toggle"
+        );
+    }
+
+    #[test]
+    fn keyboard_traversal_reaches_the_run_toggle() {
+        let mut app = tool_run_app(vec![
+            completed_tool_card("call-a", "cargo test", 2, 0),
+            completed_tool_card("call-b", "rg --files", 24, 0),
+        ]);
+        draw(&mut app, 120, 40);
+
+        let targets = app.transcript_focus_targets();
+        assert!(
+            targets
+                .iter()
+                .any(|hitbox| matches!(hitbox.action, HitboxAction::ExpandRun { .. })),
+            "the run header must be keyboard reachable: {targets:#?}"
+        );
+    }
+
     #[test]
     fn tool_card_snapshots_cover_running_success_failure_collapsed_and_expanded() {
         let mut running = tool_card_app(
@@ -7966,6 +8167,84 @@ mod tests {
             "tool_card_quiet_success_narrow_60x24",
             draw(&mut narrow, 60, 24)
         );
+    }
+
+    #[test]
+    fn tool_run_snapshots_cover_collapsed_expanded_mixed_failure_single_and_narrow() {
+        let run_app = |count: usize| {
+            let cards = (0..count)
+                .map(|index| {
+                    completed_tool_card(
+                        &format!("call-{index}"),
+                        &format!("command {index} --flag"),
+                        2,
+                        0,
+                    )
+                })
+                .collect();
+            tool_run_app(cards)
+        };
+
+        let mut collapsed = run_app(3);
+        insta::assert_snapshot!("tool_run_collapsed_120x40", draw(&mut collapsed, 120, 40));
+
+        let mut expanded = run_app(3);
+        expanded.tabs[0]
+            .run_states
+            .insert("run:call-0".to_string(), true);
+        insta::assert_snapshot!("tool_run_expanded_120x40", draw(&mut expanded, 120, 40));
+
+        let mut mixed = sample_app();
+        mixed.tabs[0].blocks.clear();
+        for card in [
+            completed_tool_card("first-a", "cargo check", 2, 0),
+            completed_tool_card("first-b", "cargo clippy", 2, 0),
+        ] {
+            let index = mixed.tabs[0].blocks.len();
+            mixed.tabs[0].blocks.push(TranscriptBlock {
+                kind: BlockKind::Tool,
+                body: String::new(),
+            });
+            mixed.tabs[0].tool_cards.insert(index, card);
+        }
+        mixed.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Assistant,
+            body: "Narration between the runs.".to_string(),
+        });
+        for card in [
+            completed_tool_card("second-a", "rg --files", 24, 0),
+            completed_tool_card("second-b", "git status", 2, 0),
+        ] {
+            let index = mixed.tabs[0].blocks.len();
+            mixed.tabs[0].blocks.push(TranscriptBlock {
+                kind: BlockKind::Tool,
+                body: String::new(),
+            });
+            mixed.tabs[0].tool_cards.insert(index, card);
+        }
+        insta::assert_snapshot!("tool_run_mixed_narration_120x40", draw(&mut mixed, 120, 40));
+
+        let mut failure = run_app(3);
+        failure.tabs[0]
+            .tool_cards
+            .insert(1, completed_tool_card("call-1", "cargo test", 2, 101));
+        insta::assert_snapshot!("tool_run_failure_120x40", draw(&mut failure, 120, 40));
+
+        let mut single = run_app(1);
+        insta::assert_snapshot!("tool_run_single_120x30", draw(&mut single, 120, 30));
+
+        let narrow_cards = (0..3)
+            .map(|index| {
+                completed_tool_card(
+                    &format!("narrow-{index}"),
+                    "rg --files --hidden --glob '!target' --glob '!node_modules' src tests",
+                    24,
+                    0,
+                )
+            })
+            .collect();
+        let mut narrow = tool_run_app(narrow_cards);
+        insta::assert_snapshot!("tool_run_narrow_60x24", draw(&mut narrow, 60, 24));
     }
 
     #[test]
