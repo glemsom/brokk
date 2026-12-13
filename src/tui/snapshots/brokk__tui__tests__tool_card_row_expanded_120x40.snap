@@ -10,7 +10,7 @@ expression: "draw(&mut expanded, 120, 40)"
 │  │ output line 0                                                                   │  │ │          ◈ BROKK ◈         │
 │  │ output line 1                                                                   │  │ │                            │
 │  │ output line 2                                                                   │  │ │                            │
-│  ╰─ collapse ──────────────────────────────────────────────────────────────────────╯  │ │                            │
+│  ╰─ … 3 lines · collapse ──────────────────────────────────────────────────────────╯  │ │                            │
 │                                                                                       │ │                            │
 │                                                                                       │ │╭ SANDBOX POSTURE ─────────╮│
 │                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││

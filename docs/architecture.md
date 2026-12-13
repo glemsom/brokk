@@ -953,12 +953,17 @@ this rule rather than re-deriving it.
     exits the error palette, and interrupted/timed-out/signal states the muted
     palette — while the frame stays neutral;
   - the exact command as the first body row with a `$ ` prompt;
-  - the captured output as ordinary selectable rows, wrapped inside the card's
-    inner width so the right border never breaks.
+  - an outcome-shaped output preview as ordinary selectable rows, wrapped inside
+    the card's inner width so the right border never breaks. A failure, timeout,
+    or interrupt shows the tail so the line explaining the failure survives; a
+    quiet success shows nothing because its compact row carries the size hint;
+    non-inline output shows only its `→ path` pointer; empty output adds no body
+    rows at all.
 
-Expanding a quiet row shows the framed card for that call; a quiet-success card
-always carries a `collapse` control, even when its output is too short to be
-collapsible, so the row can be restored. Actions live on the card edges.
+Expanding a quiet row shows the framed card for that call, with the full output
+and a size-labelled `… N lines · collapse` control; a quiet-success card always
+carries a collapse control, even when its output is too short to be collapsible
+or empty, so the row can be restored. Actions live on the card edges.
 `[copy cmd]` sits on the header's right edge; `[↻ retry]` joins it only for a
 failed call whose turn has ended. The header degrades on narrow terminals by
 dropping the timeout and right-edge actions and, before the status badge itself,
@@ -967,17 +972,28 @@ is the last thing to go. The command rows keep their exact-copy hitbox, so
 clicking the command still copies the raw command byte-for-byte without the
 prompt, gutters, borders, or escapes.
 
-Output longer than `COLLAPSE_THRESHOLD_ROWS` (12 logical lines) collapses by
-default to a head preview plus an exact `… N lines hidden · expand` control on
-the bottom border. Expanding shows the full output and a `… N lines · collapse`
-control. The hidden count is the number of logical output lines not in the
-preview. Both controls are `HitboxAction::Expand`/`Collapse` with the call id as
-key, so activation flows through the existing interaction registry. Expansion
-state lives in the tab's `expanded_calls` set, keyed by call id rather than row
-position, so scrolling, streaming deltas, tab switches, and resizes preserve it. Running timers are derived from `Instant` on
-render and the transcript cache keys on whole elapsed seconds, so they update in
-place without reparsing on every frame. Tests can pin `ToolCard::fixed_elapsed`
-for deterministic snapshots.
+Preview selection is one pure policy, `tool_output_preview`, so tests pin it
+directly instead of only through a full render. The policy is ordered: non-inline
+output yields its pointer, empty output yields nothing, an expanded card yields
+all lines, and an unexpanded quiet success yields nothing. A failure, timeout,
+or interrupt that is not expanded shows the last `PREVIEW_TAIL_ROWS` (6) lines
+when the output is longer than that but still within
+`COLLAPSE_THRESHOLD_ROWS` (12), prefixed by a faint exact `… N lines hidden`
+marker; shorter failures fit whole with no marker. Larger output shows the first
+and last `PREVIEW_EDGE_ROWS` (2) lines around a faint `⋮ N lines elided` marker,
+never a wall of leading lines.
+
+Cards whose unexpanded preview hides any lines (`> PREVIEW_TAIL_ROWS`, 6) keep
+an `… N lines hidden · expand` control on the bottom border; expanding shows the
+full output and a `… N lines · collapse` control. Both controls are
+`HitboxAction::Expand`/`Collapse` with the call id as key, so activation flows
+through the existing interaction registry; the in-body preview markers are
+informative and carry no hitbox. Expansion state lives in the tab's
+`expanded_calls` set, keyed by call id rather than row position, so scrolling,
+streaming deltas, tab switches, and resizes preserve it. Running timers are
+derived from `Instant` on render and the transcript cache keys on whole elapsed
+seconds, so they update in place without reparsing on every frame. Tests can pin
+`ToolCard::fixed_elapsed` for deterministic snapshots.
 
 ### Retry on failed tool calls
 

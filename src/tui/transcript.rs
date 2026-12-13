@@ -29,10 +29,13 @@ use super::{AgentTab, BlockKind};
 use crate::attachment::Attachment;
 use crate::bash::BashOutcome;
 
-/// Output longer than this many logical lines collapses by default.
+/// Output longer than this many logical lines switches a failure preview from
+/// a tail to a head-plus-tail view.
 pub const COLLAPSE_THRESHOLD_ROWS: usize = 12;
-/// Number of leading output lines shown in a collapsed card.
-pub const PREVIEW_HEAD_ROWS: usize = 6;
+/// Number of trailing output lines shown for a moderate failure preview.
+pub const PREVIEW_TAIL_ROWS: usize = 6;
+/// Number of leading and trailing output lines shown for very large output.
+pub const PREVIEW_EDGE_ROWS: usize = 2;
 /// Minimum card width that keeps the header's right-edge copy action.
 const HEADER_ACTIONS_MIN_WIDTH: usize = 60;
 /// Minimum card width that keeps the retry action on a failed call.
@@ -51,6 +54,56 @@ pub(crate) enum ToolCallPresentation {
     /// Every other state (running, failed, timed out, interrupted, expanded)
     /// keeps the full framed card.
     Card,
+}
+
+/// The output preview a card body renders for one outcome and expansion state.
+///
+/// This is the single preview-selection policy; the renderer consumes it rather
+/// than slicing output lines itself. It exists so the outcome-shaped rules are
+/// testable without going through a full transcript render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToolOutputPreview {
+    /// Nothing to show: empty output, or a quiet success whose row carries the
+    /// result hint.
+    None,
+    /// Non-inline output is represented by its capture-file pointer only.
+    Pointer(PathBuf),
+    /// Expanded output shows every line.
+    All(Vec<String>),
+    /// A moderate failure shows its tail with an exact hidden-line count.
+    Tail { hidden: usize, lines: Vec<String> },
+    /// Very large output shows both edges with an exact elided-line count.
+    HeadTail {
+        head: Vec<String>,
+        elided: usize,
+        tail: Vec<String>,
+    },
+}
+
+impl ToolOutputPreview {
+    /// Total logical lines behind this preview, for size hints and controls.
+    fn total_lines(&self) -> usize {
+        match self {
+            Self::None | Self::Pointer(_) => 0,
+            Self::All(lines) => lines.len(),
+            Self::Tail { hidden, lines } => hidden + lines.len(),
+            Self::HeadTail { head, elided, tail } => head.len() + elided + tail.len(),
+        }
+    }
+
+    /// Lines omitted from a hidden preview, or zero when everything is shown.
+    fn hidden_count(&self) -> usize {
+        match self {
+            Self::Tail { hidden, .. } => *hidden,
+            Self::HeadTail { elided, .. } => *elided,
+            _ => 0,
+        }
+    }
+
+    /// Whether this preview omits any output lines.
+    fn hides_output(&self) -> bool {
+        matches!(self, Self::Tail { .. } | Self::HeadTail { .. })
+    }
 }
 
 /// Structured state for one `bash` tool call rendered as a status card.
@@ -127,12 +180,7 @@ impl ToolCard {
     /// Timeouts and interrupts report exit 124, so [`tool_call_failed`] covers
     /// them; the explicit flags keep the predicate honest if that changes.
     pub(crate) fn is_quiet_success(&self) -> bool {
-        match &self.outcome {
-            Some(outcome) => {
-                !tool_call_failed(outcome) && !outcome.interrupted && !outcome.timed_out
-            }
-            None => false,
-        }
+        self.outcome.as_ref().is_some_and(is_quiet_success_outcome)
     }
 
     /// Chooses the one presentation for this call's state and expansion.
@@ -159,6 +207,11 @@ pub fn format_elapsed(elapsed: Duration) -> String {
 /// timeouts and interrupts both report exit 124, so they count as failures too.
 pub fn tool_call_failed(outcome: &BashOutcome) -> bool {
     !matches!(outcome.exit_code, Some(0))
+}
+
+/// Whether an outcome finished cleanly enough to collapse to a quiet row.
+fn is_quiet_success_outcome(outcome: &BashOutcome) -> bool {
+    !tool_call_failed(outcome) && !outcome.interrupted && !outcome.timed_out
 }
 
 /// Stable per-call data needed to retry a failed `bash` call after its turn
@@ -275,6 +328,50 @@ pub fn tool_output_lines(outcome: &BashOutcome) -> Vec<String> {
         .lines()
         .map(|line| line.to_string())
         .collect::<Vec<_>>()
+}
+
+/// Chooses the output preview a card body should render.
+///
+/// The outcome decides the shape, not the expansion alone:
+/// - non-inline output always points at its capture file;
+/// - empty output shows nothing;
+/// - expanded output shows everything;
+/// - a quiet success shows nothing (its compact row carries the size hint);
+/// - a failure, timeout, or interrupt shows the tail, or both edges when the
+///   output is very large, so the line explaining the failure survives.
+pub(crate) fn tool_output_preview(outcome: &BashOutcome, expanded: bool) -> ToolOutputPreview {
+    if !outcome.inline {
+        return match &outcome.path {
+            Some(path) => ToolOutputPreview::Pointer(path.clone()),
+            None => ToolOutputPreview::None,
+        };
+    }
+    let lines = tool_output_lines(outcome);
+    if lines.iter().all(|line| line.trim().is_empty()) {
+        return ToolOutputPreview::None;
+    }
+    if expanded {
+        return ToolOutputPreview::All(lines);
+    }
+    if is_quiet_success_outcome(outcome) {
+        return ToolOutputPreview::None;
+    }
+    if lines.len() <= PREVIEW_TAIL_ROWS {
+        ToolOutputPreview::All(lines)
+    } else if lines.len() <= COLLAPSE_THRESHOLD_ROWS {
+        let split = lines.len() - PREVIEW_TAIL_ROWS;
+        ToolOutputPreview::Tail {
+            hidden: split,
+            lines: lines[split..].to_vec(),
+        }
+    } else {
+        let tail_start = lines.len() - PREVIEW_EDGE_ROWS;
+        ToolOutputPreview::HeadTail {
+            head: lines[..PREVIEW_EDGE_ROWS].to_vec(),
+            elided: tail_start - PREVIEW_EDGE_ROWS,
+            tail: lines[tail_start..].to_vec(),
+        }
+    }
 }
 
 /// The short result hint shown at the end of a quiet tool row.
@@ -984,6 +1081,21 @@ fn append_card_body(
     row_index
 }
 
+fn append_card_output_line(
+    artifact: &mut TranscriptArtifact,
+    line: &str,
+    inner: usize,
+    width: usize,
+) {
+    for wrapped in wrap_text(line, inner) {
+        append_card_body(
+            artifact,
+            vec![markdown::CardPiece::new(wrapped, theme::faint())],
+            width,
+        );
+    }
+}
+
 fn card_rect(start: usize, row: usize, width: usize) -> Rect {
     Rect::new(
         start.min(u16::MAX as usize) as u16,
@@ -1138,38 +1250,65 @@ fn append_tool_card_rows(
         }
     }
 
-    // Output is wrapped inside the card's inner width. A quiet body row
-    // separates it from the command, matching the card's visual rhythm.
+    // The preview shape follows the outcome, not just the expansion. A quiet
+    // body row separates it from the command when anything is shown, matching
+    // the card's visual rhythm; empty output renders no blank row.
     let mut bottom_left = Vec::new();
     if let Some(outcome) = &card.outcome {
-        let lines = tool_output_lines(outcome);
-        if !lines.is_empty() {
+        let preview = tool_output_preview(outcome, expanded);
+        if !matches!(preview, ToolOutputPreview::None) {
             append_card_body(artifact, Vec::new(), width);
         }
-        let collapsible = lines.len() > COLLAPSE_THRESHOLD_ROWS;
-        let head = PREVIEW_HEAD_ROWS.min(lines.len());
-        let shown = if collapsible && !expanded {
-            &lines[..head]
-        } else {
-            &lines[..]
-        };
-        for line in shown {
-            for wrapped in wrap_text(line, inner) {
-                append_card_body(
+        match &preview {
+            ToolOutputPreview::None => {}
+            ToolOutputPreview::Pointer(path) => {
+                let pointer = format!("→ {}", path.display());
+                append_card_output_line(artifact, &pointer, inner, width);
+            }
+            ToolOutputPreview::All(lines) => {
+                for line in lines {
+                    append_card_output_line(artifact, line, inner, width);
+                }
+            }
+            ToolOutputPreview::Tail {
+                hidden,
+                lines: tail,
+            } => {
+                append_card_output_line(
                     artifact,
-                    vec![markdown::CardPiece::new(wrapped, theme::faint())],
+                    &format!("… {hidden} lines hidden"),
+                    inner,
                     width,
                 );
+                for line in tail {
+                    append_card_output_line(artifact, line, inner, width);
+                }
+            }
+            ToolOutputPreview::HeadTail { head, elided, tail } => {
+                for line in head {
+                    append_card_output_line(artifact, line, inner, width);
+                }
+                append_card_output_line(
+                    artifact,
+                    &format!("⋮ {elided} lines elided"),
+                    inner,
+                    width,
+                );
+                for line in tail {
+                    append_card_output_line(artifact, line, inner, width);
+                }
             }
         }
+        // Any preview that hides lines needs an expand control; an expanded
+        // card whose collapsed form hid lines needs the matching collapse
+        // control. Non-inline pointers never expand into inline output.
+        let total = preview.total_lines();
+        let collapsible = preview.hides_output() || (expanded && total > PREVIEW_TAIL_ROWS);
         if collapsible {
             let label = if expanded {
-                format!("… {} lines · collapse", lines.len())
+                format!("… {total} lines · collapse")
             } else {
-                format!(
-                    "… {} lines hidden · expand",
-                    lines.len().saturating_sub(head)
-                )
+                format!("… {} lines hidden · expand", preview.hidden_count())
             };
             bottom_left.push(markdown::CardPiece::tagged(
                 label,
@@ -1178,9 +1317,15 @@ fn append_tool_card_rows(
             ));
         } else if expanded && card.is_quiet_success() {
             // A quietly successful call has no collapsible output, but it can
-            // still return to its quiet row, so the card keeps a collapse control.
+            // still return to its quiet row, so the card keeps a collapse
+            // control and its size hint.
+            let label = if total > 0 {
+                format!("… {total} lines · collapse")
+            } else {
+                "collapse".to_string()
+            };
             bottom_left.push(markdown::CardPiece::tagged(
-                "collapse",
+                label,
                 theme::accent_dim(),
                 "toggle",
             ));
@@ -1973,6 +2118,136 @@ mod tests {
     }
 
     #[test]
+    fn tool_output_preview_points_at_non_inline_output_and_hides_empty_output() {
+        let mut pointer = outcome_with_lines(&numbered_lines(2), 0);
+        pointer.inline = false;
+        pointer.path = Some(PathBuf::from("/tmp/session/output/42.log"));
+        assert_eq!(
+            tool_output_preview(&pointer, false),
+            ToolOutputPreview::Pointer(PathBuf::from("/tmp/session/output/42.log"))
+        );
+        assert_eq!(
+            tool_output_preview(&pointer, true),
+            ToolOutputPreview::Pointer(PathBuf::from("/tmp/session/output/42.log")),
+            "the card never inlines non-inline output, even expanded"
+        );
+
+        let empty = outcome_with_lines(&[], 0);
+        assert_eq!(tool_output_preview(&empty, false), ToolOutputPreview::None);
+        assert_eq!(tool_output_preview(&empty, true), ToolOutputPreview::None);
+    }
+
+    #[test]
+    fn tool_output_preview_shows_all_only_for_expanded_or_short_failures() {
+        let success = outcome_with_lines(&numbered_lines(8), 0);
+        assert_eq!(
+            tool_output_preview(&success, false),
+            ToolOutputPreview::None,
+            "a quiet success carries its hint on the row, not a preview"
+        );
+        assert_eq!(
+            tool_output_preview(&success, true),
+            ToolOutputPreview::All(numbered_lines(8))
+        );
+
+        let short_failure = outcome_with_lines(&numbered_lines(6), 101);
+        assert_eq!(
+            tool_output_preview(&short_failure, false),
+            ToolOutputPreview::All(numbered_lines(6)),
+            "a short failure fits without a marker"
+        );
+    }
+
+    #[test]
+    fn tool_output_preview_shows_a_failure_tail_with_an_exact_hidden_count() {
+        let moderate = numbered_lines(10);
+        let outcome = outcome_with_lines(&moderate, 101);
+        assert_eq!(
+            tool_output_preview(&outcome, false),
+            ToolOutputPreview::Tail {
+                hidden: 4,
+                lines: moderate[4..].to_vec(),
+            }
+        );
+
+        // The policy boundaries: the tail threshold still fits whole, one more
+        // line starts hiding, and the collapse threshold switches to head/tail.
+        let at_tail = outcome_with_lines(&numbered_lines(PREVIEW_TAIL_ROWS), 101);
+        assert_eq!(
+            tool_output_preview(&at_tail, false),
+            ToolOutputPreview::All(numbered_lines(PREVIEW_TAIL_ROWS))
+        );
+        let just_over = outcome_with_lines(&numbered_lines(PREVIEW_TAIL_ROWS + 1), 101);
+        assert_eq!(
+            tool_output_preview(&just_over, false),
+            ToolOutputPreview::Tail {
+                hidden: 1,
+                lines: numbered_lines(PREVIEW_TAIL_ROWS + 1)[1..].to_vec(),
+            }
+        );
+        let at_collapse = outcome_with_lines(&numbered_lines(COLLAPSE_THRESHOLD_ROWS), 101);
+        assert_eq!(
+            tool_output_preview(&at_collapse, false),
+            ToolOutputPreview::Tail {
+                hidden: COLLAPSE_THRESHOLD_ROWS - PREVIEW_TAIL_ROWS,
+                lines: numbered_lines(COLLAPSE_THRESHOLD_ROWS)
+                    [(COLLAPSE_THRESHOLD_ROWS - PREVIEW_TAIL_ROWS)..]
+                    .to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn tool_output_preview_shows_both_edges_of_a_huge_failure() {
+        let huge = numbered_lines(30);
+        let outcome = outcome_with_lines(&huge, 101);
+        assert_eq!(
+            tool_output_preview(&outcome, false),
+            ToolOutputPreview::HeadTail {
+                head: huge[..PREVIEW_EDGE_ROWS].to_vec(),
+                elided: 30 - 2 * PREVIEW_EDGE_ROWS,
+                tail: huge[30 - PREVIEW_EDGE_ROWS..].to_vec(),
+            }
+        );
+
+        let just_over = outcome_with_lines(&numbered_lines(COLLAPSE_THRESHOLD_ROWS + 1), 101);
+        assert_eq!(
+            tool_output_preview(&just_over, false),
+            ToolOutputPreview::HeadTail {
+                head: numbered_lines(COLLAPSE_THRESHOLD_ROWS + 1)[..PREVIEW_EDGE_ROWS].to_vec(),
+                elided: COLLAPSE_THRESHOLD_ROWS + 1 - 2 * PREVIEW_EDGE_ROWS,
+                tail: numbered_lines(COLLAPSE_THRESHOLD_ROWS + 1)
+                    [COLLAPSE_THRESHOLD_ROWS + 1 - PREVIEW_EDGE_ROWS..]
+                    .to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn tool_output_preview_expands_failures_and_treats_timeouts_and_interrupts_as_failures() {
+        let lines = numbered_lines(20);
+        let failed = outcome_with_lines(&lines, 101);
+        assert_eq!(
+            tool_output_preview(&failed, true),
+            ToolOutputPreview::All(lines.clone())
+        );
+
+        let mut timed_out = outcome_with_lines(&lines, 124);
+        timed_out.timed_out = true;
+        assert!(matches!(
+            tool_output_preview(&timed_out, false),
+            ToolOutputPreview::HeadTail { .. }
+        ));
+
+        let mut interrupted = outcome_with_lines(&lines, 124);
+        interrupted.interrupted = true;
+        assert!(matches!(
+            tool_output_preview(&interrupted, false),
+            ToolOutputPreview::HeadTail { .. }
+        ));
+    }
+
+    #[test]
     fn quiet_row_clips_command_without_losing_the_status_or_overflowing() {
         let mut card = ToolCard::new(
             "call-narrow-row",
@@ -2217,6 +2492,146 @@ mod tests {
         let visible = build_transcript_rows(&tab, 80).plain_rows().join("\n");
         assert!(visible.contains("✖ exit 101 · 2.5s"), "{visible}");
         assert!(visible.contains("boom"), "{visible}");
+    }
+
+    fn output_rows(rows: &[String]) -> Vec<&String> {
+        rows.iter().filter(|row| row.contains("line ")).collect()
+    }
+
+    #[test]
+    fn failed_card_shows_head_and_tail_with_an_elided_count() {
+        let mut card =
+            ToolCard::new("call-huge", "seq 30", 120).with_fixed_elapsed(Duration::from_secs(1));
+        card.finish(outcome_with_lines(&numbered_lines(30), 101));
+        let tab = tool_tab(card);
+
+        let artifact = build_transcript_rows(&tab, 120);
+        let visible = artifact.plain_rows().join("\n");
+        assert!(visible.contains("⋮ 26 lines elided"), "{visible}");
+        assert!(visible.contains("… 26 lines hidden · expand"), "{visible}");
+
+        let rows = artifact.plain_rows();
+        let output = output_rows(&rows);
+        assert_eq!(output.len(), 4, "only both edges are shown: {output:#?}");
+        assert!(output[0].contains("line 0"), "{:?}", output[0]);
+        assert!(output[1].contains("line 1"), "{:?}", output[1]);
+        assert!(output[2].contains("line 28"), "{:?}", output[2]);
+        assert!(output[3].contains("line 29"), "{:?}", output[3]);
+    }
+
+    #[test]
+    fn failed_card_shows_its_tail_with_a_hidden_count() {
+        let mut card =
+            ToolCard::new("call-tail", "seq 10", 120).with_fixed_elapsed(Duration::from_secs(1));
+        card.finish(outcome_with_lines(&numbered_lines(10), 101));
+        let tab = tool_tab(card);
+
+        let artifact = build_transcript_rows(&tab, 120);
+        let visible = artifact.plain_rows().join("\n");
+        assert!(visible.contains("… 4 lines hidden"), "{visible}");
+
+        let rows = artifact.plain_rows();
+        let output = output_rows(&rows);
+        assert_eq!(output.len(), 6, "{output:#?}");
+        assert!(output[0].contains("line 4"), "{:?}", output[0]);
+        assert!(output[5].contains("line 9"), "{:?}", output[5]);
+        for hidden in 0..4 {
+            assert!(
+                !visible.contains(&format!("line {hidden} ")),
+                "leading line {hidden} leaked: {visible}"
+            );
+        }
+    }
+
+    #[test]
+    fn moderate_failure_tail_keeps_an_expand_control_to_show_everything() {
+        let mut card = ToolCard::new("call-tail-toggle", "seq 10", 120)
+            .with_fixed_elapsed(Duration::from_secs(1));
+        card.finish(outcome_with_lines(&numbered_lines(10), 101));
+        let mut tab = tool_tab(card);
+
+        let artifact = build_transcript_rows(&tab, 120);
+        assert!(artifact.hitboxes.iter().any(|hitbox| {
+            hitbox.action
+                == HitboxAction::Expand {
+                    key: "call-tail-toggle".into(),
+                }
+        }));
+
+        tab.expanded_calls.insert("call-tail-toggle".to_string());
+        let artifact = build_transcript_rows(&tab, 120);
+        let visible = artifact.plain_rows().join("\n");
+        assert!(visible.contains("line 0"), "{visible}");
+        assert!(visible.contains("line 9"), "{visible}");
+        assert!(!visible.contains("lines hidden"), "{visible}");
+        assert!(artifact.hitboxes.iter().any(|hitbox| {
+            hitbox.action
+                == HitboxAction::Collapse {
+                    key: "call-tail-toggle".into(),
+                }
+        }));
+    }
+
+    #[test]
+    fn non_inline_failed_card_shows_only_the_pointer() {
+        let mut card = ToolCard::new("call-pointer", "cargo test", 120)
+            .with_fixed_elapsed(Duration::from_secs(1));
+        let mut outcome = outcome_with_lines(&numbered_lines(20), 101);
+        outcome.inline = false;
+        outcome.path = Some(PathBuf::from("/tmp/session/output/42.log"));
+        card.finish(outcome);
+        let tab = tool_tab(card);
+
+        let visible = build_transcript_rows(&tab, 120).plain_rows().join("\n");
+        assert!(
+            visible.contains("→ /tmp/session/output/42.log"),
+            "{visible}"
+        );
+        assert!(!visible.contains("line 0"), "{visible}");
+        assert!(!visible.contains("line 19"), "{visible}");
+        assert!(!visible.contains("elided"), "{visible}");
+        assert!(!visible.contains("hidden"), "{visible}");
+    }
+
+    #[test]
+    fn empty_failure_card_renders_no_blank_preview_row() {
+        let mut card = ToolCard::new("call-empty-failure", "false", 120)
+            .with_fixed_elapsed(Duration::from_secs(1));
+        card.finish(outcome_with_lines(&[], 101));
+        let tab = tool_tab(card);
+
+        let artifact = build_transcript_rows(&tab, 120);
+        let rows = artifact.plain_rows();
+        assert_eq!(
+            rows.len(),
+            4,
+            "header, command, bottom border, trailing blank only: {rows:#?}"
+        );
+        assert!(rows[0].contains('╭'), "{rows:#?}");
+        assert!(rows[1].contains("$ false"), "{rows:#?}");
+        assert!(rows[2].contains('╰'), "{rows:#?}");
+    }
+
+    #[test]
+    fn wrapped_failure_tail_rows_stay_inside_the_card() {
+        let long = "q".repeat(200);
+        let mut card = ToolCard::new("call-long-tail", "cat long.txt", 120)
+            .with_fixed_elapsed(Duration::from_secs(1));
+        card.finish(outcome_with_lines(std::slice::from_ref(&long), 101));
+        let tab = tool_tab(card);
+
+        let width = 60;
+        let artifact = build_transcript_rows(&tab, width);
+        let rows = artifact.plain_rows();
+        assert!(rows.iter().all(|row| row.width() <= width), "{rows:#?}");
+        let q_rows: Vec<&String> = rows.iter().filter(|row| row.contains('q')).collect();
+        assert!(q_rows.len() > 1, "the tail did not wrap: {rows:#?}");
+        for row in q_rows {
+            assert!(
+                row.trim_end().ends_with('│'),
+                "wrapped row lost its right border: {row:?}"
+            );
+        }
     }
 
     #[test]
