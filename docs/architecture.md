@@ -507,7 +507,7 @@ The TUI owns:
   the completion toast alive, and leaves the manager's job and answer intact.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
 - right rail: trust panel with model, posture, cache hit, tokens in/out,
-  context bar, turns/cap, tok/s and cost when available, workspace name + session
+  context bar, turns/cap, tok/s when available, workspace name + session
   GUID/temp with copy affordances, git branch, and skills invoked with U/W.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
   busy queue chip; Enter sends. A row of image chips (type, size, remove with

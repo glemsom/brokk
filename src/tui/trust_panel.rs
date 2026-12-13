@@ -295,12 +295,6 @@ impl TrustInfo {
         self.tok_per_sec().map(|rate| format!("{rate:.0} tok/s"))
     }
 
-    /// Cost estimate. Brokk has no pricing config, so this is a tasteful dash
-    /// whenever usage is visible rather than an invented number.
-    pub fn cost_line(&self) -> Option<&'static str> {
-        self.has_usage().then_some("—")
-    }
-
     /// A short session id for narrow rails.
     pub fn short_session_id(&self) -> &str {
         self.session_id.get(..8).unwrap_or(&self.session_id)
@@ -639,14 +633,7 @@ fn token_line(info: &TrustInfo) -> Line<'static> {
 
 fn derived_line(info: &TrustInfo) -> Line<'static> {
     let mut spans = Vec::new();
-    if let Some(cost) = info.cost_line() {
-        spans.push(Span::styled("cost ", theme::muted()));
-        spans.push(Span::styled(cost, theme::text()));
-    }
     if let Some(rate) = info.tok_per_sec_line() {
-        if !spans.is_empty() {
-            spans.push(Span::styled(" · ", theme::muted()));
-        }
         spans.push(Span::styled(rate, theme::accent()));
     }
     Line::from(spans)
@@ -1228,7 +1215,6 @@ mod tests {
         assert_eq!(info.tokens_out_line(), "—");
         assert_eq!(info.context_usage_percent(), None);
         assert_eq!(info.context_line(), "Context Window   — / 200.0k");
-        assert_eq!(info.cost_line(), None);
         assert_eq!(info.tok_per_sec_line(), None);
     }
 
@@ -1263,12 +1249,10 @@ mod tests {
     fn derived_metrics_need_reported_usage_and_elapsed_time() {
         let mut info = info("bubblewrap");
         assert_eq!(info.tok_per_sec(), None);
-        assert_eq!(info.cost_line(), None);
 
         info.tokens_out = 820;
         info.usage_reported = true;
         assert_eq!(info.tok_per_sec(), None, "no elapsed time");
-        assert_eq!(info.cost_line(), Some("—"), "no pricing config");
 
         info.elapsed = Some(Duration::from_secs(10));
         assert_eq!(info.tok_per_sec_line().as_deref(), Some("82 tok/s"));
