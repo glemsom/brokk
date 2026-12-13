@@ -1077,10 +1077,20 @@ cannot cover it.
   the log file) and skip; rescan when `/` opens. Frontmatter parsing is
   dependency-free and accepts plain, quoted, and `|`/`>` block-scalar values,
   including `-`/`+` chomping and a `1`–`9` indentation indicator; malformed
-  input still warns and skips. The system-prompt catalog lists each resolved
-  skill as `- <name> — <description>` with no path or provenance; the prompt
-  tells the model that the activation payload supplies the skill directory for
-  supporting files. Slash invocation and model-initiated
+  input still warns and skips. Metadata is validated leniently against the
+  Agent Skills rules: the name must be 1–64 characters of lowercase kebab-case
+  and match its parent directory, and the description must be 1–1024
+  characters (a trailing block-scalar newline is formatting, not content). A
+  too-long or non-kebab-case name, a name/directory mismatch, or an oversized
+  description warns with the skill path and the specific violation but still
+  loads, so skills authored for other clients remain usable; only a missing,
+  empty, or whitespace-only `name`/`description` skips the skill. Skill
+  directories may be symlinks; the name/directory check uses the scanned entry
+  name rather than the canonical target. The system-prompt catalog lists each
+  resolved skill as `- <name> — <description>`
+  with no path or provenance; the prompt tells the model that the activation
+  payload supplies the skill directory for supporting files. Slash invocation
+  and model-initiated
   `brokk ctl skill` share one canonical activation payload from
   `Skill::activation_payload`: a stable `<brokk-skill>` wrapper carrying name,
   source, directory, description, and the capped body. Literal
