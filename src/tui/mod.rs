@@ -7895,6 +7895,39 @@ mod tests {
         let mut failure = tool_card_app(failure_card);
         insta::assert_snapshot!("tool_card_failure_120x30", draw(&mut failure, 120, 30));
 
+        let mut failure_tail_card = ToolCard::new("call-failure-tail", "seq 10", 120)
+            .with_fixed_elapsed(Duration::from_millis(2500));
+        failure_tail_card.finish(tool_outcome_with_lines(10, 101));
+        let mut failure_tail = tool_card_app(failure_tail_card);
+        insta::assert_snapshot!(
+            "tool_card_failure_tail_120x30",
+            draw(&mut failure_tail, 120, 30)
+        );
+
+        let mut failure_huge_card = ToolCard::new("call-failure-huge", "seq 30", 120)
+            .with_fixed_elapsed(Duration::from_millis(2500));
+        failure_huge_card.finish(tool_outcome_with_lines(30, 101));
+        let mut failure_huge = tool_card_app(failure_huge_card);
+        insta::assert_snapshot!(
+            "tool_card_failure_huge_120x30",
+            draw(&mut failure_huge, 120, 30)
+        );
+
+        let mut pointer_card = ToolCard::new("call-pointer", "cargo test", 120)
+            .with_fixed_elapsed(Duration::from_millis(2500));
+        let mut pointer_outcome = tool_outcome_with_lines(20, 101);
+        pointer_outcome.inline = false;
+        pointer_outcome.path = Some(PathBuf::from("/tmp/session/output/42.log"));
+        pointer_card.finish(pointer_outcome);
+        let mut pointer = tool_card_app(pointer_card);
+        insta::assert_snapshot!("tool_card_pointer_120x30", draw(&mut pointer, 120, 30));
+
+        let mut empty_card = ToolCard::new("call-empty", "false", 120)
+            .with_fixed_elapsed(Duration::from_millis(2500));
+        empty_card.finish(tool_outcome_with_lines(0, 101));
+        let mut empty = tool_card_app(empty_card);
+        insta::assert_snapshot!("tool_card_empty_120x30", draw(&mut empty, 120, 30));
+
         let mut retry_card = ToolCard::new("call-retry", "cargo test", 120)
             .with_fixed_elapsed(Duration::from_millis(2500));
         retry_card.finish(tool_outcome_with_lines(2, 101));
@@ -7917,6 +7950,13 @@ mod tests {
             "tool_card_row_expanded_120x40",
             draw(&mut expanded, 120, 40)
         );
+
+        let mut full_card = ToolCard::new("call-full", "seq 30", 120)
+            .with_fixed_elapsed(Duration::from_millis(400));
+        full_card.finish(tool_outcome_with_lines(30, 0));
+        let mut full = tool_card_app(full_card);
+        full.tabs[0].expanded_calls.insert("call-full".to_string());
+        insta::assert_snapshot!("tool_card_expanded_full_120x40", draw(&mut full, 120, 40));
 
         let mut narrow_card = ToolCard::new(
             "call-narrow",
