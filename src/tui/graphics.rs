@@ -739,13 +739,13 @@ pub fn plan_shell_chrome_with(
         dx: 0,
         dy: 2,
         blur: 4,
-        color: palette.shadow,
+        color: Rgba::new(0, 0, 0, 170),
     };
     let card_ambient_shadow = Shadow {
         dx: 0,
-        dy: 8,
-        blur: 20,
-        color: Rgba::new(0, 0, 0, 55),
+        dy: 10,
+        blur: 24,
+        color: Rgba::new(0, 0, 0, 65),
     };
     if layout.top_rail.width > 0 && layout.top_rail.height > 0 {
         surfaces.push(ChromeSurface {
