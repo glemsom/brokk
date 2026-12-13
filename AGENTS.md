@@ -1,3 +1,21 @@
+## Build and test
+
+Everything runs through devbox so the toolchain matches CI. Do not call `cargo`
+directly; prefix it with `devbox run`.
+
+- Test: `devbox run test` (wraps `cargo test`; unit, CLI, and `insta` snapshots).
+- Single test or filter: `devbox run cargo test trust_panel`.
+- Build: `devbox run cargo build`; release: `devbox run cargo build --release`.
+- Lint: `devbox run cargo clippy --all-targets -- -D warnings`.
+- Format before committing: `devbox run cargo fmt`.
+- Run the TUI: `devbox run cargo run -- <args>`.
+
+Snapshots: `cargo-insta` is not in the devbox, so review `.snap` diffs in git
+after a failing run rather than using `cargo insta review`. To accept the
+current output, rewrite them with
+`INSTA_UPDATE=always devbox run cargo test <filter>`, then commit the updated
+`.snap` files with the code change that caused them.
+
 ## Agent skills
 
 ### Issue tracker
