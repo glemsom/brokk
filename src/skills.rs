@@ -14,8 +14,10 @@
 //! skipped: a broken skill never crashes the app.
 //!
 //! Parsing is deliberately a two-key subset rather than a general YAML
-//! dependency. It supports plain and quoted values plus `#` comments, which is
-//! all the emerging Agent Skills format needs.
+//! dependency. It supports plain and quoted values (including colons and
+//! escaped quotes), `|`/`>` block scalars with the usual chomping and
+//! indentation indicators, and `#` comments, which is all the emerging Agent
+//! Skills format needs.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -338,24 +340,43 @@ fn split_frontmatter(text: &str) -> Result<(&str, &str), String> {
 
 /// Parses the two-key frontmatter subset.
 fn parse_frontmatter(frontmatter: &str) -> Result<(String, String), String> {
+    let lines: Vec<&str> = frontmatter.lines().collect();
     let mut name = None;
     let mut description = None;
+    let mut index = 0;
 
-    for raw in frontmatter.lines() {
-        let line = raw.trim();
+    while index < lines.len() {
+        let line = lines[index].trim();
+        index += 1;
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (key, value) = line
+        let (key, raw_value) = line
             .split_once(':')
             .ok_or_else(|| format!("not a `key: value` line: {line:?}"))?;
-        let value = parse_value(value.trim());
+        let raw_value = raw_value.trim();
+        let value = match block_header(raw_value) {
+            Some(header) => {
+                let scalar = parse_block_scalar(&lines[index..], header);
+                index += scalar.lines_consumed;
+                scalar.text
+            }
+            None => parse_value(raw_value),
+        };
         match key.trim() {
             "name" => name = Some(value),
             "description" => description = Some(value),
             // Unknown keys are tolerated: skills written for other agents may
-            // carry extra metadata. Only name/description are required.
-            _ => {}
+            // carry extra metadata. Only name/description are required. Skip
+            // any indented children so nested mappings cannot masquerade as
+            // top-level keys.
+            _ => {
+                while index < lines.len()
+                    && (is_blank(lines[index]) || leading_indent(lines[index]) > 0)
+                {
+                    index += 1;
+                }
+            }
         }
     }
 
@@ -368,13 +389,210 @@ fn parse_frontmatter(frontmatter: &str) -> Result<(String, String), String> {
     }
 }
 
+/// The style, chomping, and optional indentation of a `|` or `>` block scalar.
+#[derive(Debug, Clone, Copy)]
+struct BlockHeader {
+    folded: bool,
+    chomp: Chomp,
+    /// An explicit indentation indicator (`|2`), measured in spaces.
+    indentation: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Chomp {
+    Strip,
+    Clip,
+    Keep,
+}
+
+/// A decoded block scalar and how many following lines it consumed.
+struct BlockScalar {
+    text: String,
+    lines_consumed: usize,
+}
+
+/// Recognizes a block scalar header (`|`, `>-`, `|+`, `>2`, ...).
+///
+/// Returns `None` for ordinary values so the caller falls back to plain or
+/// quoted parsing. Trailing content other than a comment disqualifies the
+/// header, keeping the parser conservative about malformed input.
+fn block_header(value: &str) -> Option<BlockHeader> {
+    let folded = match value.chars().next()? {
+        '|' => false,
+        '>' => true,
+        _ => return None,
+    };
+    let rest = value[1..].trim_end();
+    let indicator = match rest.find('#') {
+        // A `#` only starts a comment when whitespace precedes it.
+        Some(hash) if hash > 0 && rest[..hash].ends_with(char::is_whitespace) => {
+            rest[..hash].trim_end()
+        }
+        Some(_) => return None,
+        None => rest,
+    };
+
+    let mut chomp = None;
+    let mut indentation = None;
+    for ch in indicator.chars() {
+        match ch {
+            '-' | '+' if chomp.is_none() => {
+                chomp = Some(if ch == '-' { Chomp::Strip } else { Chomp::Keep });
+            }
+            '1'..='9' if indentation.is_none() => {
+                indentation = Some((ch as u8 - b'0') as usize);
+            }
+            _ => return None,
+        }
+    }
+
+    Some(BlockHeader {
+        folded,
+        chomp: chomp.unwrap_or(Chomp::Clip),
+        indentation,
+    })
+}
+
+/// Reads the indented lines that follow a block scalar header.
+///
+/// The block ends at the first non-empty line with no indentation. An explicit
+/// indentation indicator fixes the base indentation; otherwise it is taken from
+/// the first non-empty content line.
+fn parse_block_scalar(lines: &[&str], header: BlockHeader) -> BlockScalar {
+    let mut lines_consumed = 0;
+    let mut raw_lines = Vec::new();
+    for line in lines {
+        if is_blank(line) {
+            raw_lines.push("");
+            lines_consumed += 1;
+            continue;
+        }
+        if leading_indent(line) == 0 {
+            break;
+        }
+        raw_lines.push(line);
+        lines_consumed += 1;
+    }
+
+    let indent = header.indentation.unwrap_or_else(|| {
+        raw_lines
+            .iter()
+            .find(|line| !is_blank(line))
+            .map(|line| leading_indent(line))
+            .unwrap_or(0)
+    });
+    let mut content: Vec<&str> = raw_lines
+        .iter()
+        .map(|line| {
+            if is_blank(line) {
+                ""
+            } else {
+                let leading = leading_indent(line);
+                line.get(indent.min(leading)..)
+                    .unwrap_or_else(|| line.trim_start())
+            }
+        })
+        .collect();
+
+    let trailing_blank = content
+        .iter()
+        .rev()
+        .take_while(|line| line.is_empty())
+        .count();
+    content.truncate(content.len() - trailing_blank);
+
+    let mut text = if header.folded {
+        fold_lines(&content)
+    } else {
+        content.join("\n")
+    };
+
+    match header.chomp {
+        Chomp::Strip => {}
+        Chomp::Clip => {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+        }
+        Chomp::Keep => {
+            if !text.is_empty() {
+                text.push('\n');
+                for _ in 0..trailing_blank {
+                    text.push('\n');
+                }
+            }
+        }
+    }
+
+    BlockScalar {
+        text,
+        lines_consumed,
+    }
+}
+
+/// Folds `>` block scalar lines using YAML folding rules.
+///
+/// Breaks between equally-indented non-empty lines become spaces. Blank lines
+/// become newlines, and any break adjacent to a more-indented line is preserved.
+/// Leading blank lines are preserved as leading newlines.
+fn fold_lines(lines: &[&str]) -> String {
+    let mut text = String::new();
+    let mut index = 0;
+
+    while index < lines.len() && lines[index].is_empty() {
+        text.push('\n');
+        index += 1;
+    }
+
+    while index < lines.len() {
+        let line = lines[index];
+        let more_indented = leading_indent(line) > 0;
+        text.push_str(line);
+        index += 1;
+
+        let mut blank_lines = 0;
+        while index < lines.len() && lines[index].is_empty() {
+            blank_lines += 1;
+            index += 1;
+        }
+        if index == lines.len() {
+            break;
+        }
+
+        let next_more_indented = leading_indent(lines[index]) > 0;
+        if more_indented || next_more_indented {
+            text.push('\n');
+            for _ in 0..blank_lines {
+                text.push('\n');
+            }
+        } else if blank_lines > 0 {
+            for _ in 0..blank_lines {
+                text.push('\n');
+            }
+        } else {
+            text.push(' ');
+        }
+    }
+    text
+}
+
+/// The number of leading space or tab bytes on `line`.
+fn leading_indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// Whether `line` is empty or contains only whitespace.
+fn is_blank(line: &str) -> bool {
+    line.trim().is_empty()
+}
+
 /// Unquotes a scalar and strips a basic trailing comment.
 fn parse_value(value: &str) -> String {
-    if let Some(inner) = strip_quotes(value, '"') {
-        return inner.replace("\\\"", "\"").replace("\\\\", "\\");
+    if let Some(inner) = parse_quoted(value, '"') {
+        return inner;
     }
-    if let Some(inner) = strip_quotes(value, '\'') {
-        return inner.replace("''", "'");
+    if let Some(inner) = parse_quoted(value, '\'') {
+        return inner;
     }
     match value.find(" #") {
         Some(index) => value[..index].trim().to_string(),
@@ -382,10 +600,45 @@ fn parse_value(value: &str) -> String {
     }
 }
 
-fn strip_quotes(value: &str, quote: char) -> Option<String> {
+/// Parses a quoted scalar, honoring escaped quotes and a trailing comment.
+///
+/// Returns `None` when the value is not a properly closed quoted scalar, so the
+/// caller can fall back to lenient plain-value handling.
+fn parse_quoted(value: &str, quote: char) -> Option<String> {
     let rest = value.strip_prefix(quote)?;
-    let end = rest.rfind(quote)?;
-    Some(rest[..end].to_string())
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if ch == quote {
+            if quote == '\'' {
+                // YAML escapes a single quote inside single quotes by doubling.
+                if let Some((_, '\'')) = chars.clone().next() {
+                    chars.next();
+                    out.push('\'');
+                    continue;
+                }
+            }
+            let remainder = rest[index + ch.len_utf8()..].trim_start();
+            if remainder.is_empty() || remainder.starts_with('#') {
+                return Some(out);
+            }
+            return None;
+        }
+        if quote == '"' && ch == '\\' {
+            match chars.next() {
+                Some((_, '"')) => out.push('"'),
+                Some((_, '\\')) => out.push('\\'),
+                Some((_, other)) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => return None,
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    None
 }
 
 /// Truncates `text` to at most `cap` bytes on a UTF-8 boundary.
@@ -484,6 +737,76 @@ mod tests {
     }
 
     #[test]
+    fn folded_block_scalar_descriptions_fold_and_chomp() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "folded",
+            "---\nname: folded\ndescription: >\n  Use this skill when:\n  something happens\n---\nbody\n",
+        );
+        write_skill(
+            &user,
+            "folded-strip",
+            "---\nname: folded-strip\ndescription: >-\n  Use this skill\n  when needed\n---\nbody\n",
+        );
+        write_skill(
+            &user,
+            "folded-keep",
+            "---\nname: folded-keep\ndescription: >+\n  Use this skill\n\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        assert_eq!(
+            loader.get("folded").unwrap().description,
+            "Use this skill when: something happens\n"
+        );
+        assert_eq!(
+            loader.get("folded-strip").unwrap().description,
+            "Use this skill when needed"
+        );
+        assert_eq!(
+            loader.get("folded-keep").unwrap().description,
+            "Use this skill\n\n"
+        );
+    }
+
+    #[test]
+    fn literal_block_scalar_descriptions_preserve_line_breaks() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "literal",
+            "---\nname: literal\ndescription: |\n  first line\n  second line\n---\nbody\n",
+        );
+        write_skill(
+            &user,
+            "literal-strip",
+            "---\nname: literal-strip\ndescription: |-\n  first line\n  second line\n---\nbody\n",
+        );
+        write_skill(
+            &user,
+            "literal-keep",
+            "---\nname: literal-keep\ndescription: |+\n  first line\n\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        assert_eq!(
+            loader.get("literal").unwrap().description,
+            "first line\nsecond line\n"
+        );
+        assert_eq!(
+            loader.get("literal-strip").unwrap().description,
+            "first line\nsecond line"
+        );
+        assert_eq!(
+            loader.get("literal-keep").unwrap().description,
+            "first line\n\n"
+        );
+    }
+
+    #[test]
     fn quoted_values_and_comments_are_supported() {
         let (_tmp, user, workspace) = fixture();
         write_skill(
@@ -500,6 +823,184 @@ mod tests {
         let loader = SkillLoader::with_roots(&user, &workspace);
         let skill = loader.get("deploy").unwrap();
         assert_eq!(skill.description, "Deploy the app to staging");
+    }
+
+    #[test]
+    fn quoted_descriptions_keep_colons_and_escaped_quotes() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "double",
+            "---\nname: double\ndescription: \"Use when: debugging, e.g. \\\"timeouts\\\"\"\n---\nbody\n",
+        );
+        write_skill(
+            &user,
+            "single",
+            "---\nname: single\ndescription: 'Use when: it''s needed'\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        assert_eq!(
+            loader.get("double").unwrap().description,
+            "Use when: debugging, e.g. \"timeouts\""
+        );
+        assert_eq!(
+            loader.get("single").unwrap().description,
+            "Use when: it's needed"
+        );
+    }
+
+    #[test]
+    fn an_unquoted_description_with_a_colon_loads_leniently() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "colon",
+            "---\nname: colon\ndescription: Use this skill when: something happens\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        assert_eq!(
+            loader.get("colon").unwrap().description,
+            "Use this skill when: something happens"
+        );
+    }
+
+    #[test]
+    fn unknown_keys_including_block_scalars_are_ignored() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "extras",
+            "---\nname: extras\ndescription: Extras\n\
+             allowed-tools: Bash(git:*)\n\
+             metadata: >\n  owner: platform\n  tags:\n    - internal\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+        let skill = loader.get("extras").expect("extras skill");
+
+        assert_eq!(skill.description, "Extras");
+        assert_eq!(skill.body, "body\n");
+    }
+
+    #[test]
+    fn folded_block_scalars_preserve_paragraphs_and_more_indented_lines() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "folded-structure",
+            "---\nname: folded-structure\ndescription: >-\n  first line\n  second line\n\n  new paragraph\n\n    indented code\n    stays literal\n\n  back to normal\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        assert_eq!(
+            loader.get("folded-structure").unwrap().description,
+            "first line second line\nnew paragraph\n\n  indented code\n  stays literal\n\nback to normal"
+        );
+    }
+
+    #[test]
+    fn folded_block_scalars_keep_leading_blank_lines() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "leading-blank",
+            "---\nname: leading-blank\ndescription: >-\n\n  leading text\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        assert_eq!(
+            loader.get("leading-blank").unwrap().description,
+            "\nleading text"
+        );
+    }
+
+    #[test]
+    fn block_scalar_indentation_indicators_are_honoured() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "literal-indent",
+            "---\nname: literal-indent\ndescription: |2\n    indented body\n---\nbody\n",
+        );
+        write_skill(
+            &user,
+            "folded-indent",
+            "---\nname: folded-indent\ndescription: >2\n    folded body\n    second line\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        assert_eq!(
+            loader.get("literal-indent").unwrap().description,
+            "  indented body\n"
+        );
+        assert_eq!(
+            loader.get("folded-indent").unwrap().description,
+            "  folded body\n  second line\n"
+        );
+    }
+
+    #[test]
+    fn indented_children_of_unknown_keys_do_not_override_known_keys() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "nested-metadata",
+            "---\nname: nested-metadata\ndescription: right\nmetadata:\n  name: wrong\n  description: wrong\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+        let skill = loader.get("nested-metadata").expect("skill");
+
+        assert_eq!(skill.name, "nested-metadata");
+        assert_eq!(skill.description, "right");
+    }
+
+    #[test]
+    fn block_scalar_indentation_is_preserved_beyond_the_base_indent() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "indented",
+            "---\nname: indented\ndescription: |\n  Summary line.\n    indented detail\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        assert_eq!(
+            loader.get("indented").unwrap().description,
+            "Summary line.\n  indented detail\n"
+        );
+    }
+
+    #[test]
+    fn malformed_block_scalars_and_missing_delimiters_still_skip() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "empty-block",
+            "---\nname: empty-block\ndescription: >\n---\nbody\n",
+        );
+        write_skill(
+            &user,
+            "missing-open",
+            "name: no-open\ndescription: >\n  text\n---\nbody\n",
+        );
+        write_skill(
+            &user,
+            "missing-close-block",
+            "---\nname: no-close\ndescription: |\n  text\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        assert!(loader.skills().is_empty());
     }
 
     #[test]
