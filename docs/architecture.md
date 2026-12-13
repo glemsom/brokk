@@ -1218,7 +1218,11 @@ glow, and the active-tab pill is treated as content by the debounce: moving it
 on a tab switch never invalidates the rest of the chrome cache. The main card
 paints below the rail, trust rail, and composer (`z = -6`) so its shadow bleed
 is covered by adjacent opaque cards instead of streaking into the composer's
-top edge.
+top edge. `ChromeSurface::clip` also trims the main card's vertical bleed and
+the composer's upward bleed, so neither the main shadow nor the focus/busy
+composer glow can paint into the other card — including after the first prompt,
+when the landing-page hero halo disappears and the composer switches to its
+stronger busy glow.
 
 ## Testing seams
 

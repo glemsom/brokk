@@ -599,6 +599,11 @@ pub struct ChromeSurface {
     pub ambient_shadow: Option<Shadow>,
     /// Optional coloured halo around the outline.
     pub glow: Option<Glow>,
+    /// Optional canvas clip, applied after the shadow/glow bleed is expanded.
+    ///
+    /// Adjacent cards use this to keep their light effects from painting into
+    /// each other while still allowing sideways bleed into open space.
+    pub clip: Option<Rect>,
     /// Optional one-pixel accent line along the top edge.
     pub rim: Option<Rgba>,
 }
@@ -638,12 +643,22 @@ impl ChromeSurface {
         let bottom = self
             .bleed_y
             .min(viewport.bottom().saturating_sub(self.rect.bottom()));
-        Rect::new(
+        let expanded = Rect::new(
             self.rect.x.saturating_sub(left),
             self.rect.y.saturating_sub(top),
             self.rect.width.saturating_add(left).saturating_add(right),
             self.rect.height.saturating_add(top).saturating_add(bottom),
-        )
+        );
+        match self.clip {
+            Some(clip) if clip.width > 0 && clip.height > 0 => {
+                let x = expanded.x.max(clip.x);
+                let y = expanded.y.max(clip.y);
+                let right = expanded.right().min(clip.right());
+                let bottom = expanded.bottom().min(clip.bottom());
+                Rect::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
+            }
+            _ => expanded,
+        }
     }
 }
 
@@ -712,6 +727,7 @@ pub fn plan_shell_chrome_with(
             shadow: None,
             ambient_shadow: None,
             glow: None,
+            clip: None,
             rim: None,
         });
     }
@@ -754,6 +770,7 @@ pub fn plan_shell_chrome_with(
                 color: Rgba::new(0, 0, 0, 40),
             }),
             glow: None,
+            clip: None,
             rim: None,
         });
         if let Some(tab) = hints.active_tab {
@@ -784,6 +801,7 @@ pub fn plan_shell_chrome_with(
                         color: accent(35),
                         blur: 10,
                     }),
+                    clip: None,
                     rim: Some(accent(190)),
                 });
             }
@@ -814,6 +832,15 @@ pub fn plan_shell_chrome_with(
                 color: accent(34),
                 blur: 44,
             }),
+            // No vertical bleed: the rail above and composer below are
+            // adjacent opaque cards, and letting the shadow cross into them
+            // leaves a dark streak in their padding.
+            clip: Some(Rect::new(
+                area.x,
+                layout.main.y,
+                area.width,
+                layout.main.height,
+            )),
             rim: hints.hero.then_some(accent(150)),
         });
     }
@@ -843,6 +870,7 @@ pub fn plan_shell_chrome_with(
                 color: Rgba::new(0, 0, 0, 50),
             }),
             glow: None,
+            clip: None,
             rim: None,
         });
     }
@@ -881,6 +909,14 @@ pub fn plan_shell_chrome_with(
                 color: Rgba::new(0, 0, 0, 65),
             }),
             glow,
+            // The composer sits flush under the main card. Clip its top bleed
+            // so the focus/busy halo never paints over the main transcript.
+            clip: Some(Rect::new(
+                area.x,
+                layout.composer_input.y,
+                area.width,
+                area.bottom().saturating_sub(layout.composer_input.y),
+            )),
             rim: Some(accent(rim_alpha)),
         });
     }
@@ -915,6 +951,7 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
             shadow: None,
             ambient_shadow: None,
             glow: None,
+            clip: None,
             rim: None,
         });
     }
@@ -953,6 +990,7 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
                 color: Rgba::new(palette.accent.r, palette.accent.g, palette.accent.b, 48),
                 blur: 26,
             }),
+            clip: None,
             rim: Some(Rgba::new(
                 palette.accent.r,
                 palette.accent.g,
@@ -1615,6 +1653,7 @@ mod tests {
                 }),
                 ambient_shadow: None,
                 glow: None,
+                clip: None,
                 rim: None,
             }],
         }
@@ -2243,6 +2282,60 @@ mod tests {
             !same_base_geometry(&left, &resized),
             "a real resize still debounces and rebuilds"
         );
+    }
+
+    #[test]
+    fn adjacent_cards_keep_their_bleed_out_of_each_other() {
+        let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
+        let palette = ChromePalette::brand();
+        let tab = Rect::new(3, layout.top_rail.y, 12, 1);
+        // Cover the landing page before and after the first prompt: the hero
+        // halo disappears and the composer turns focused+busy.
+        for hints in [
+            ShellChromeHints {
+                active_tab: Some(tab),
+                composer_focused: true,
+                hero: true,
+                ..ShellChromeHints::default()
+            },
+            ShellChromeHints {
+                active_tab: Some(tab),
+                composer_focused: true,
+                composer_busy: true,
+                hero: false,
+            },
+        ] {
+            let spec = plan_shell_chrome_with(&layout, palette, hints);
+            let main = surface(&spec, CHROME_MAIN_KEY);
+            let composer = surface(&spec, CHROME_COMPOSER_KEY);
+            let rail = surface(&spec, CHROME_TOP_KEY);
+            let main_canvas = main.canvas_rect(spec.viewport);
+            let composer_canvas = composer.canvas_rect(spec.viewport);
+            let rail_canvas = rail.canvas_rect(spec.viewport);
+
+            assert!(
+                main_canvas.bottom() <= composer.rect.y,
+                "main shadow/glow must stop above the composer: {:?} vs {:?}",
+                main_canvas,
+                composer.rect
+            );
+            assert!(
+                composer_canvas.y >= main.rect.bottom(),
+                "composer glow must stop below the main card: {:?} vs {:?}",
+                composer_canvas,
+                main.rect
+            );
+            assert!(
+                main_canvas.y >= rail.rect.bottom(),
+                "main glow must stop below the top rail: {:?} vs {:?}",
+                main_canvas,
+                rail.rect
+            );
+            assert!(
+                rail_canvas.height > 0 && main_canvas.height > 0,
+                "clipping never collapses a card"
+            );
+        }
     }
 
     #[test]

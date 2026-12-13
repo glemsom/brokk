@@ -46,7 +46,8 @@ note against `example-mockup.png` when performing this checklist.
       turn runs, and neutral steel while an overlay owns input. Its outer glow
       fades evenly into the shadow.
 - [ ] The main window's drop shadow stays inside its own card bleed: no shadow
-      streaks into the composer's top border or padding.
+      streaks into the composer's top border or padding, both on the landing
+      page and after the first prompt when the composer turns busy.
 - [ ] The active-tab glow is a quiet half-strength accent rather than a bright
       bloom.
 - [ ] Gauge fills brighten toward their leading edge and every card keeps its
