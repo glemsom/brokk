@@ -2,7 +2,7 @@
 source: src/tui/mod.rs
 expression: "draw(&mut pointer, 120, 30)"
 ---
-  ▸ main (main orchestrator)                                                                         ⌂ workspace · main 
+  ▸ main (main orchestrator)                                                                                            
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
 │⌘ cargo test · ✖ exit 101 · 2.5s                                                      │  │                            │
 │                                                                                      │  │                            │

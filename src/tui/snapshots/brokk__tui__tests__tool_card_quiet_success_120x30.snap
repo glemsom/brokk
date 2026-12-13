@@ -2,7 +2,7 @@
 source: src/tui/mod.rs
 expression: "draw(&mut success, 120, 30)"
 ---
-  ▸ main (main orchestrator)                                                                         ⌂ workspace · main 
+  ▸ main (main orchestrator)                                                                                            
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
 │⌘ rg --files src · ✓ 0.4s · 3 lines                                                   │  │                            │
 │                                                                                      │  │                            │

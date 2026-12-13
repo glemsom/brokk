@@ -20,6 +20,8 @@ use super::graphics::Rgba;
 use super::theme;
 use crate::session::Session;
 
+pub use super::graphics::RailCard;
+
 /// The provenance values with a copy affordance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyField {
@@ -50,21 +52,6 @@ pub struct CopyHitbox {
     pub value: String,
 }
 
-/// One trust-rail section rendered as a pixel micro-card.
-///
-/// The card is geometry only: the declarative chrome plan turns it into a
-/// rounded surface, while the header stays ordinary cell text. Keys are stable
-/// across frames so the graphics layer can reuse the cached image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RailCard {
-    /// Stable chrome key, e.g. `"rail:posture"`.
-    pub key: &'static str,
-    /// The section block that was drawn, including its text-mode border row.
-    pub rect: Rect,
-    /// Semantic accent used for the hairline and the header dot.
-    pub accent: Rgba,
-}
-
 /// Everything the trust rail reports to the shell for one frame.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RailRender {
@@ -77,6 +64,24 @@ pub struct RailRender {
 /// Semantic accent for a theme color, with the muted rail color as fallback.
 fn accent(color: Color) -> Rgba {
     Rgba::from_color(color).unwrap_or(Rgba::new(0x6f, 0x7a, 0x8c, 255))
+}
+
+/// Sandbox posture accent: healthy green when confined, amber when not.
+fn sandbox_accent(healthy: bool) -> Color {
+    if healthy {
+        theme::HEALTHY
+    } else {
+        theme::WARN
+    }
+}
+
+/// Provenance accent: the cool session accent while sandboxed, amber when not.
+fn provenance_accent(healthy: bool) -> Color {
+    if healthy {
+        theme::ACCENT_DIM
+    } else {
+        theme::WARN
+    }
 }
 
 /// The values the trust panel displays.
@@ -435,13 +440,12 @@ fn section_header(
     frame: &mut Frame<'_>,
     area: Rect,
     title: &'static str,
-    text_color: Color,
-    pixel_accent: Color,
+    accent: Color,
     pixel_chrome: bool,
 ) -> Rect {
     let inner = Block::bordered().inner(area);
     if !pixel_chrome {
-        let block = card(title, text_color);
+        let block = card(title, accent);
         frame.render_widget(block, area);
         return inner;
     }
@@ -453,7 +457,7 @@ fn section_header(
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("● ", Style::default().fg(pixel_accent)),
+            Span::styled("● ", Style::default().fg(accent)),
             Span::styled(title, theme::muted()),
         ])),
         header,
@@ -604,15 +608,10 @@ pub fn render(
     };
     if remaining.height >= 3 {
         let area = take(&mut remaining, posture_height);
-        let color = if info.is_sandboxed() {
-            theme::HEALTHY
-        } else {
-            theme::WARN
-        };
         cards.push(RailCard {
             key: "rail:posture",
             rect: area,
-            accent: accent(color),
+            accent: accent(sandbox_accent(info.is_sandboxed())),
         });
         render_posture(frame, area, info, pixel_chrome);
         if !compact {
@@ -657,15 +656,10 @@ pub fn render(
             gap(&mut remaining);
         }
         let area = take(&mut remaining, provenance_height);
-        let color = if info.is_sandboxed() {
-            theme::ACCENT_DIM
-        } else {
-            theme::WARN
-        };
         cards.push(RailCard {
             key: "rail:provenance",
             rect: area,
-            accent: accent(color),
+            accent: accent(provenance_accent(info.is_sandboxed())),
         });
         copies = render_provenance(
             frame,
@@ -730,12 +724,8 @@ fn render_posture(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chr
     if area.height < 3 {
         return;
     }
-    let color = if info.is_sandboxed() {
-        theme::HEALTHY
-    } else {
-        theme::WARN
-    };
-    let inner = section_header(frame, area, "SANDBOX POSTURE", color, color, pixel_chrome);
+    let color = sandbox_accent(info.is_sandboxed());
+    let inner = section_header(frame, area, "SANDBOX POSTURE", color, pixel_chrome);
 
     let line_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
     let mut lines = vec![Line::from(Span::styled(info.posture_line(), line_style))];
@@ -1194,7 +1184,6 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chr
         frame,
         area,
         "TELEMETRY",
-        theme::ACCENT_DIM,
         telemetry_accent(info),
         pixel_chrome,
     );
@@ -1320,19 +1309,8 @@ fn render_provenance(
     if area.height < 3 {
         return Vec::new();
     }
-    let color = if info.is_sandboxed() {
-        theme::ACCENT_DIM
-    } else {
-        theme::WARN
-    };
-    let inner = section_header(
-        frame,
-        area,
-        "SESSION & VCS PROVENANCE",
-        color,
-        color,
-        pixel_chrome,
-    );
+    let color = provenance_accent(info.is_sandboxed());
+    let inner = section_header(frame, area, "SESSION & VCS PROVENANCE", color, pixel_chrome);
 
     let width = inner.width;
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1422,14 +1400,7 @@ fn render_skills(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chro
     if area.height < 3 {
         return;
     }
-    let inner = section_header(
-        frame,
-        area,
-        "SKILLS INVOKED",
-        theme::CONTEXT,
-        theme::CONTEXT,
-        pixel_chrome,
-    );
+    let inner = section_header(frame, area, "SKILLS INVOKED", theme::CONTEXT, pixel_chrome);
 
     let mut lines = Vec::new();
     if info.skills.is_empty() {
@@ -2023,6 +1994,16 @@ mod tests {
         insta::assert_snapshot!(
             "rail_pixel_120x40_populated",
             draw_pixel(&populated(), 120, 40)
+        );
+    }
+
+    #[test]
+    fn rail_pixel_snapshot_120x20_populated() {
+        // Short rail: compact height class drops provenance and skills, so the
+        // pixel snapshot proves the sections that remain still read as cards.
+        insta::assert_snapshot!(
+            "rail_pixel_120x20_populated",
+            draw_pixel(&populated(), 120, 20)
         );
     }
 

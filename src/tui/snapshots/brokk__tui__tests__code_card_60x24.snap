@@ -2,7 +2,7 @@
 source: src/tui/mod.rs
 expression: "draw(&mut narrow, 60, 24)"
 ---
-  ▸ main (main orchestrator)             ⌂ workspace · main 
+  ▸ main (main orchestrator)                                
 ╭──────────────────────────────────────────────────────────╮
 │◆ brokk                                                   │
 │Here is the entry point:                                  │

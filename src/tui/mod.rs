@@ -628,7 +628,7 @@ pub struct App {
     /// Copy affordances placed by the trust rail on the last frame.
     pub trust_copy_hitboxes: Vec<trust_panel::CopyHitbox>,
     /// Pixel micro-cards reported by the trust rail on the last frame.
-    pub rail_cards: Vec<trust_panel::RailCard>,
+    pub rail_cards: Vec<graphics::RailCard>,
     /// Transcript hitboxes from the last frame, already mapped to screen space.
     pub transcript_hitboxes: Vec<crate::tui::transcript::Hitbox>,
     /// Frame-level interaction registry composed from transcript, tabs, and
@@ -986,7 +986,7 @@ impl App {
             return;
         }
         self.pending_graphics_revalidation = false;
-        self.chrome.revalidate();
+        self.chrome.revalidate(self.viewport);
         self.inline.revalidate();
     }
 
@@ -3029,6 +3029,11 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
 
     let mut app = App::new(deps);
     app.set_capabilities(capabilities);
+    // `Terminal::new`/`clear` above cleared the whole screen, which the
+    // graphics protocol treats as removing every image. Nothing is applied
+    // yet, but recording the clear here keeps the startup path on the same
+    // revalidation rule as later resizes and explicit clears.
+    app.note_full_screen_clear();
     let mut subagent_events = app.deps.subagent_events.take();
     let mut skill_invocations = app.deps.skill_invocations.take();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
@@ -3258,6 +3263,20 @@ fn open_link_target_with(
     Ok(safe)
 }
 
+/// Which chrome language the shell is composing for.
+///
+/// The desk margin and the two-row rail are both parts of the pixel-chrome
+/// shell, so they travel together as one value instead of two adjacent bools
+/// that could be transposed. Text-only layouts use [`ShellMode::Flush`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellMode {
+    /// Text-only composition: flush to the terminal edge, one-row rail.
+    Flush,
+    /// Pixel chrome: a desk margin at comfortable sizes and a two-row rail at
+    /// normal heights (each size threshold still applies independently).
+    Chrome,
+}
+
 /// Computes the responsive shell layout.
 pub fn layout(area: Rect, composer_rows: u16) -> LayoutAreas {
     layout_with_chip(area, composer_rows, 0)
@@ -3281,34 +3300,41 @@ pub const TWO_ROW_RAIL_MIN_HEIGHT: u16 = 20;
 
 /// Computes the layout, optionally inset by one cell on every side.
 ///
-/// `desk` asks for the floating-card composition: when the terminal is at
-/// least [`DESK_MARGIN_MIN_WIDTH`] by [`DESK_MARGIN_MIN_HEIGHT`], the whole
-/// shell is inset by one cell so the dark desk and the cards' shadows have
-/// room to read. Smaller terminals, and text-only terminals (which pass
-/// `false`), keep the flush composition.
+/// `desk` asks for the pixel-chrome composition ([`ShellMode::Chrome`]);
+/// `false` keeps the text-only flush composition. The two thresholds are
+/// independent: the desk margin needs `80x24`, while the two-row rail needs
+/// only 20 rows, so a short-but-wide graphical terminal can still have the
+/// taller rail without the margin.
 pub fn layout_with_desk(area: Rect, composer_rows: u16, chip_rows: u16, desk: bool) -> LayoutAreas {
-    // Desk layouts are the graphical shell, so they default to the two-row
-    // rail. Text-only callers pass `false` and keep the compact one-row rail.
-    layout_with_chrome(area, composer_rows, chip_rows, desk, desk)
+    let mode = if desk {
+        ShellMode::Chrome
+    } else {
+        ShellMode::Flush
+    };
+    layout_with_chrome(area, composer_rows, chip_rows, mode)
 }
 
-/// Computes the layout with independent desk-margin and rail-height choices.
+/// Computes the layout for one [`ShellMode`].
 ///
-/// `two_row_rail` is the graphical-shell rail: each tab gets a name row and a
-/// role/status row. Text-only terminals keep the one-row rail, and terminals
-/// shorter than [`TWO_ROW_RAIL_MIN_HEIGHT`] collapse even with pixel chrome.
+/// In [`ShellMode::Chrome`] the shell is inset by one cell when the viewport is
+/// at least [`DESK_MARGIN_MIN_WIDTH`] by [`DESK_MARGIN_MIN_HEIGHT`], and the
+/// rail uses two rows when the inset area is at least
+/// [`TWO_ROW_RAIL_MIN_HEIGHT`] tall. Those choices are intentionally
+/// independent. [`ShellMode::Flush`] keeps the text-only flush composition and
+/// the one-row rail.
 pub fn layout_with_chrome(
     area: Rect,
     composer_rows: u16,
     chip_rows: u16,
-    desk: bool,
-    two_row_rail: bool,
+    mode: ShellMode,
 ) -> LayoutAreas {
     if area.width == 0 || area.height == 0 {
         return LayoutAreas::default();
     }
     let viewport = area;
-    let desk = desk && area.width >= DESK_MARGIN_MIN_WIDTH && area.height >= DESK_MARGIN_MIN_HEIGHT;
+    let chrome = mode == ShellMode::Chrome;
+    let desk =
+        chrome && area.width >= DESK_MARGIN_MIN_WIDTH && area.height >= DESK_MARGIN_MIN_HEIGHT;
     let area = if desk {
         Rect::new(
             area.x.saturating_add(1),
@@ -3332,7 +3358,7 @@ pub fn layout_with_chrome(
     let composer_height = composer_rows + 3 + chip_rows;
     // Two rows so each tab can carry a name and a role/status line; short
     // terminals and text-only mode keep the one-row rail.
-    let top_height = if two_row_rail && area.height >= TWO_ROW_RAIL_MIN_HEIGHT {
+    let top_height = if chrome && area.height >= TWO_ROW_RAIL_MIN_HEIGHT {
         2
     } else {
         1
@@ -3430,8 +3456,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         frame.area(),
         rows_wanted,
         chip_rows,
-        pixel_chrome,
-        pixel_chrome,
+        if pixel_chrome {
+            ShellMode::Chrome
+        } else {
+            ShellMode::Flush
+        },
     );
     frame.render_widget(
         Block::default().style(Style::default().bg(theme::BG)),
@@ -3532,13 +3561,13 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
     let inner_left = area.x.saturating_add(1);
     let inner_right = area.right().saturating_sub(1);
 
-    struct Prepared {
+    struct TabPill {
         id: TabId,
         name: String,
         role: String,
         width: u16,
     }
-    let prepared: Vec<Prepared> = app
+    let pills: Vec<TabPill> = app
         .tabs
         .iter()
         .enumerate()
@@ -3560,7 +3589,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
             } else {
                 name.width() + role.width() + 3
             };
-            Prepared {
+            TabPill {
                 id: tab.id,
                 name,
                 role,
@@ -3571,38 +3600,41 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
 
     // Decide the chip before laying out the tabs: the chip is only drawn when
     // every tab still fits beside it. Otherwise it is omitted rather than
-    // truncating the tab list.
+    // truncating the tab list. The chip is part of the pixel-chrome rail
+    // model; text-only terminals keep their unchanged flush layout.
     let mut tabs_right = inner_right;
     let mut chip = None;
-    if let Some(text) = workspace_chip(app) {
-        let chip_width = text.width() as u16;
-        let tabs_width = prepared
-            .iter()
-            .map(|item| u32::from(item.width) + 1)
-            .sum::<u32>()
-            .saturating_sub(1);
-        if chip_width > 0
-            && u32::from(inner_left) + tabs_width + 2 + u32::from(chip_width)
-                <= u32::from(inner_right)
-        {
-            tabs_right = inner_right.saturating_sub(chip_width.saturating_add(2));
-            chip = Some((text, chip_width));
+    if pixel_chrome {
+        if let Some(text) = workspace_chip(app) {
+            let chip_width = text.width() as u16;
+            let tabs_width = pills
+                .iter()
+                .map(|pill| u32::from(pill.width) + 1)
+                .sum::<u32>()
+                .saturating_sub(1);
+            if chip_width > 0
+                && u32::from(inner_left) + tabs_width + 2 + u32::from(chip_width)
+                    <= u32::from(inner_right)
+            {
+                tabs_right = inner_right.saturating_sub(chip_width.saturating_add(2));
+                chip = Some((text, chip_width));
+            }
         }
     }
 
     let mut x = inner_left;
     let mut hitboxes = Vec::new();
-    for (index, item) in prepared.iter().enumerate() {
+    for (index, pill) in pills.iter().enumerate() {
         let remaining = tabs_right.saturating_sub(x);
         if remaining < 3 {
             break;
         }
         // A tab that runs past the rail is clipped to the edge, and its
         // hitbox uses the same clipped width.
-        let width = item.width.min(remaining);
+        let width = pill.width.min(remaining);
         let active = index == app.active_tab;
         let hovered = app.hover_tab_index == Some(index);
-        let pill = Rect::new(x, area.y, width, area.height);
+        let hitbox = Rect::new(x, area.y, width, area.height);
         // Text mode supplies its own pill surface; pixel chrome draws the
         // rounded fill behind the cells and the text stays foreground-only.
         if !pixel_chrome && (active || hovered) {
@@ -3611,10 +3643,12 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
             } else {
                 theme::tab_hover()
             };
-            frame.render_widget(Block::default().style(style), pill);
+            frame.render_widget(Block::default().style(style), hitbox);
         }
-        let label_style = if active {
+        let label_style = if active && pixel_chrome {
             theme::accent_bold()
+        } else if active {
+            theme::tab_active()
         } else if hovered {
             theme::body()
         } else {
@@ -3630,30 +3664,30 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
 
         let text_width = width.saturating_sub(2);
         if text_width > 0 {
-            let name_width = (item.name.width() as u16).min(text_width);
+            let name_width = (pill.name.width() as u16).min(text_width);
             frame.render_widget(
-                Paragraph::new(Span::styled(item.name.clone(), label_style)),
+                Paragraph::new(Span::styled(pill.name.clone(), label_style)),
                 Rect::new(x.saturating_add(1), area.y, name_width, 1),
             );
             if two_rows {
-                let role_width = (item.role.width() as u16).min(text_width);
+                let role_width = (pill.role.width() as u16).min(text_width);
                 frame.render_widget(
-                    Paragraph::new(Span::styled(item.role.clone(), role_style)),
+                    Paragraph::new(Span::styled(pill.role.clone(), role_style)),
                     Rect::new(x.saturating_add(1), area.y.saturating_add(1), role_width, 1),
                 );
             } else if name_width < text_width {
                 let role_x = x.saturating_add(1 + name_width + 1);
                 let role_width =
-                    (item.role.width() as u16).min(x.saturating_add(width).saturating_sub(role_x));
+                    (pill.role.width() as u16).min(x.saturating_add(width).saturating_sub(role_x));
                 if role_width > 0 {
                     frame.render_widget(
-                        Paragraph::new(Span::styled(item.role.clone(), role_style)),
+                        Paragraph::new(Span::styled(pill.role.clone(), role_style)),
                         Rect::new(role_x, area.y, role_width, 1),
                     );
                 }
             }
         }
-        hitboxes.push((pill, item.id));
+        hitboxes.push((hitbox, pill.id));
         x = x.saturating_add(width + 1);
     }
 
@@ -4919,6 +4953,15 @@ mod tests {
             .collect()
     }
 
+    /// Backdrop, four cards, active pill, and face, plus one micro-card per
+    /// trust section (and the hover pill while one is planned).
+    fn expected_shell_surface_count(app: &App) -> usize {
+        let hovered = app.hover_tab_index.is_some()
+            && app.hover_tab_rect.is_some()
+            && app.hover_tab_index != Some(app.active_tab);
+        7 + app.rail_cards.len() + usize::from(hovered)
+    }
+
     fn deletions_targeting(
         effects: &[effects::Effect],
         ids: &std::collections::BTreeSet<u32>,
@@ -5120,6 +5163,53 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_never_replaces_the_stale_pre_resize_plan() {
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        for _ in 0..2 {
+            draw_frame_recorded(&mut terminal, &mut app);
+        }
+        assert!(app.chrome().is_applied());
+        let stale: Vec<effects::GraphicsPlacement> = app
+            .chrome()
+            .layer()
+            .placements()
+            .map(|placement| placement.mode.to_graphics())
+            .collect();
+        assert!(!stale.is_empty());
+
+        terminal.backend_mut().resize(60, 15);
+        app.handle_resize();
+        let first = draw_frame_recorded(&mut terminal, &mut app);
+        let places: Vec<effects::GraphicsPlacement> = first
+            .iter()
+            .filter_map(|effect| match effect {
+                effects::Effect::Graphics(effects::GraphicsEffect::Place { mode, .. }) => {
+                    Some(*mode)
+                }
+                _ => None,
+            })
+            .collect();
+        for mode in &places {
+            let (y, height) = match mode {
+                effects::GraphicsPlacement::Absolute { y, h, .. }
+                | effects::GraphicsPlacement::Sliced { y, h, .. } => {
+                    (usize::from(*y), usize::from(*h))
+                }
+                effects::GraphicsPlacement::Placeholder { y, .. } => (usize::from(*y), 1),
+            };
+            assert!(
+                y + height <= 15,
+                "the resize frame never re-places pre-resize geometry: {mode:?}"
+            );
+        }
+        assert!(
+            places.iter().all(|mode| !stale.contains(mode)),
+            "no placement from the stale plan survives the resize: {places:?}"
+        );
+    }
+
+    #[test]
     fn submitting_a_text_prompt_keeps_every_shell_surface_placed() {
         let mut app = graphical_app();
         // Settle the landing-page chrome first so the only change under test is
@@ -5254,7 +5344,7 @@ mod tests {
         draw(&mut app, 120, 40);
         assert_eq!(
             app.chrome().layer().placement_count(),
-            7 + app.rail_cards.len()
+            expected_shell_surface_count(&app)
         );
         let rail_keys: Vec<&str> = app.rail_cards.iter().map(|card| card.key).collect();
         for key in &rail_keys {
@@ -5337,7 +5427,7 @@ mod tests {
         draw(&mut app, 120, 40);
         assert_eq!(
             app.chrome().layer().placement_count(),
-            7 + app.rail_cards.len()
+            expected_shell_surface_count(&app)
         );
     }
 
@@ -5348,7 +5438,7 @@ mod tests {
         draw(&mut app, 120, 40);
         assert_eq!(
             app.chrome().layer().placement_count(),
-            7 + app.rail_cards.len()
+            expected_shell_surface_count(&app)
         );
         let before: Vec<_> = app
             .chrome()
@@ -5368,7 +5458,7 @@ mod tests {
         draw(&mut app, 120, 40);
         assert_eq!(
             app.chrome().layer().placement_count(),
-            7 + app.rail_cards.len()
+            expected_shell_surface_count(&app)
         );
         let after: Vec<_> = app
             .chrome()
@@ -6123,7 +6213,7 @@ mod tests {
 
     #[test]
     fn short_terminals_collapse_the_top_rail_to_one_row() {
-        let areas = layout_with_chrome(Rect::new(0, 0, 120, 19), 2, 0, true, true);
+        let areas = layout_with_chrome(Rect::new(0, 0, 120, 19), 2, 0, ShellMode::Chrome);
         assert_eq!(areas.top_rail.height, 1);
         assert_eq!(areas.main.y, areas.top_rail.bottom());
 
