@@ -67,7 +67,7 @@ impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
         subagent_status(id: String),
     );
 
-    async fn skill(&self, name: String) -> CtlResult<Value> {
+    async fn skill(&self, name: String, force: bool) -> CtlResult<Value> {
         let skill = {
             let loader = self
                 .loader
@@ -77,13 +77,13 @@ impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
         }
         .ok_or_else(|| CtlError::method(format!("unknown skill: {name}")))?;
 
-        let payload = skill.activation_payload();
+        let text = skill.activation_text(self.session.skill_activations(), force);
         self.session
             .record(&TranscriptEvent::skill_invoked(
                 &skill.name,
                 skill.dir.display().to_string(),
                 skill.source.as_str(),
-                payload.len() as u64,
+                text.len() as u64,
             ))
             .map_err(|error| {
                 CtlError::method(format!(
@@ -95,7 +95,7 @@ impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
             notifier(&skill.name, skill.source.as_str());
         }
 
-        Ok(json!(payload))
+        Ok(json!(text))
     }
 }
 
@@ -168,7 +168,10 @@ mod tests {
             .get("deploy")
             .unwrap()
             .activation_payload();
-        let result = ctl(&fixture).skill("deploy".to_string()).await.unwrap();
+        let result = ctl(&fixture)
+            .skill("deploy".to_string(), false)
+            .await
+            .unwrap();
         let text = result.as_str().unwrap();
 
         assert_eq!(text, expected);
@@ -187,6 +190,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeat_activation_returns_the_short_note_and_still_records_the_event() {
+        let fixture = fixture("Deploy it.\n");
+        let expected = fixture
+            .loader
+            .read()
+            .unwrap()
+            .get("deploy")
+            .unwrap()
+            .activation_payload();
+        let note = fixture
+            .loader
+            .read()
+            .unwrap()
+            .get("deploy")
+            .unwrap()
+            .already_active_note();
+        let ctl = ctl(&fixture);
+
+        let first = ctl.skill("deploy".to_string(), false).await.unwrap();
+        assert_eq!(first.as_str().unwrap(), expected);
+        let second = ctl.skill("deploy".to_string(), false).await.unwrap();
+        assert_eq!(second.as_str().unwrap(), note);
+        assert!(!second.as_str().unwrap().contains("Deploy it."));
+
+        let events = transcript(&fixture);
+        assert_eq!(events.len(), 2, "deduplicated activations are audited too");
+        assert_eq!(events[0]["type"], "skill_invoked");
+        assert_eq!(events[0]["bytes"], expected.len() as u64);
+        assert_eq!(events[1]["type"], "skill_invoked");
+        assert_eq!(events[1]["name"], "deploy");
+        assert_eq!(events[1]["source"], "user");
+        assert_eq!(events[1]["path"], fixture.dir.display().to_string());
+        assert_eq!(events[1]["bytes"], note.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn force_rerenders_the_full_payload_after_a_deduplicated_activation() {
+        let fixture = fixture("Deploy it.\n");
+        let expected = fixture
+            .loader
+            .read()
+            .unwrap()
+            .get("deploy")
+            .unwrap()
+            .activation_payload();
+        let ctl = ctl(&fixture);
+
+        ctl.skill("deploy".to_string(), false).await.unwrap();
+        ctl.skill("deploy".to_string(), false).await.unwrap();
+        let forced = ctl.skill("deploy".to_string(), true).await.unwrap();
+
+        assert_eq!(forced.as_str().unwrap(), expected);
+        let events = transcript(&fixture);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2]["bytes"], expected.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn main_and_subagent_activation_sets_are_isolated_and_a_new_session_starts_empty() {
+        let fixture = fixture("Deploy it.\n");
+        let expected = fixture
+            .loader
+            .read()
+            .unwrap()
+            .get("deploy")
+            .unwrap()
+            .activation_payload();
+        let note = fixture
+            .loader
+            .read()
+            .unwrap()
+            .get("deploy")
+            .unwrap()
+            .already_active_note();
+        let root = fixture.session.dir().parent().unwrap();
+        let subagent_session = Session::create_in(root).unwrap();
+        let main = ctl(&fixture);
+        let subagent = SkillCtl::new(Inner, fixture.loader.clone(), subagent_session);
+
+        assert_eq!(
+            main.skill("deploy".to_string(), false)
+                .await
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            subagent
+                .skill("deploy".to_string(), false)
+                .await
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            expected,
+            "a subagent starts with its own empty activation set"
+        );
+        assert_eq!(
+            main.skill("deploy".to_string(), false)
+                .await
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            note,
+            "the subagent activation did not mark the skill active in main"
+        );
+        assert_eq!(
+            subagent
+                .skill("deploy".to_string(), false)
+                .await
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            note,
+            "the main activation did not mark the skill active in the subagent"
+        );
+
+        let fresh_session = Session::create_in(root).unwrap();
+        let fresh = SkillCtl::new(Inner, fixture.loader.clone(), fresh_session);
+        assert_eq!(
+            fresh
+                .skill("deploy".to_string(), false)
+                .await
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            expected,
+            "a new session starts empty"
+        );
+    }
+
+    #[tokio::test]
     async fn a_notifier_observes_model_initiated_skill_use() {
         let fixture = fixture("body\n");
         let seen: Arc<std::sync::Mutex<Vec<(String, String)>>> =
@@ -199,7 +334,7 @@ mod tests {
                 .push((name.to_string(), source.to_string()));
         }));
 
-        ctl.skill("deploy".to_string()).await.unwrap();
+        ctl.skill("deploy".to_string(), false).await.unwrap();
 
         assert_eq!(
             seen.lock().unwrap().clone(),
@@ -210,7 +345,10 @@ mod tests {
     #[tokio::test]
     async fn unknown_skill_is_a_method_error_without_a_transcript_event() {
         let fixture = fixture("body\n");
-        let error = ctl(&fixture).skill("nope".to_string()).await.unwrap_err();
+        let error = ctl(&fixture)
+            .skill("nope".to_string(), false)
+            .await
+            .unwrap_err();
 
         assert!(error.to_string().contains("unknown skill: nope"));
         assert!(transcript(&fixture).is_empty());
@@ -237,7 +375,10 @@ mod tests {
     async fn body_over_the_cap_gets_one_truncation_line() {
         let body = "x".repeat(crate::skills::MAX_BODY_BYTES + 5);
         let fixture = fixture(&body);
-        let result = ctl(&fixture).skill("deploy".to_string()).await.unwrap();
+        let result = ctl(&fixture)
+            .skill("deploy".to_string(), false)
+            .await
+            .unwrap();
         let text = result.as_str().unwrap();
 
         assert!(text.starts_with("<brokk-skill>\n"));

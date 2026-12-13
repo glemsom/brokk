@@ -119,8 +119,11 @@ pub trait CtlHandler: Send + Sync {
         ))
     }
 
-    /// Returns a resolved skill's canonical activation payload.
-    async fn skill(&self, _name: String) -> CtlResult<Value> {
+    /// Returns a resolved skill's canonical activation payload, or the short
+    /// already-active note when it was already delivered this session.
+    ///
+    /// `force` re-renders the full canonical payload even when already active.
+    async fn skill(&self, _name: String, _force: bool) -> CtlResult<Value> {
         Err(CtlError::method(
             "skill invocation is not available in this context",
         ))
@@ -280,8 +283,9 @@ pub fn method_documentation() -> Vec<(String, String)> {
             "Spawn, wait for, or inspect a subagent job.".to_string(),
         ),
         (
-            "skill <name>".to_string(),
-            "Print a resolved skill.".to_string(),
+            "skill [--force] <name>".to_string(),
+            "Print a resolved skill (already-active skills return a short note; --force re-renders)."
+                .to_string(),
         ),
     ]
 }
@@ -504,6 +508,6 @@ mod tests {
         assert!(bare.subagent_spawn("p".into()).await.is_err());
         assert!(bare.subagent_wait("id".into()).await.is_err());
         assert!(bare.subagent_status("id".into()).await.is_err());
-        assert!(bare.skill("deploy".into()).await.is_err());
+        assert!(bare.skill("deploy".into(), false).await.is_err());
     }
 }

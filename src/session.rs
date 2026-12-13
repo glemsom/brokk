@@ -9,8 +9,10 @@
 //! - `brokk.sock` — escape-hatch socket
 //! - `transcript.jsonl` — append-only, one self-describing JSON line per event
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -18,14 +20,45 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
+/// Per-session set of skills whose full activation body has been delivered.
+///
+/// Clones share the same set, so the TUI's slash path and the session's ctl
+/// handler see one activation state. Every new [`Session`] starts empty, and a
+/// subagent's separate session can never mark a skill active in the main
+/// session (or in another subagent).
+#[derive(Debug, Clone, Default)]
+pub struct SkillActivations {
+    active: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl SkillActivations {
+    /// Marks `name` active. Returns `true` when it was not already active.
+    pub fn activate(&self, name: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(name.to_string())
+    }
+
+    /// Whether `name` has already been activated in this session.
+    pub fn is_active(&self, name: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(name)
+    }
+}
+
 /// A single Brokk run: a time-ordered id plus its state directory.
 ///
 /// Cheap to clone; transcripts are appended with `O_APPEND` per record, so
 /// clones (or `Arc<Session>`) can record concurrently without coordination.
+/// Skill activation state is shared by clones and scoped to the session.
 #[derive(Debug, Clone)]
 pub struct Session {
     id: Uuid,
     dir: PathBuf,
+    skill_activations: SkillActivations,
 }
 
 impl Session {
@@ -41,7 +74,11 @@ impl Session {
         let id = Uuid::now_v7();
         let dir = root.join(id.to_string());
         std::fs::create_dir_all(dir.join("output"))?;
-        Ok(Self { id, dir })
+        Ok(Self {
+            id,
+            dir,
+            skill_activations: SkillActivations::default(),
+        })
     }
 
     /// Session id (UUID v7, time ordered).
@@ -69,6 +106,22 @@ impl Session {
         self.dir.join("brokk.sock")
     }
 
+    /// Marks a skill as active, returning `true` when it is the first
+    /// activation in this session.
+    pub fn activate_skill(&self, name: &str) -> bool {
+        self.skill_activations.activate(name)
+    }
+
+    /// Whether a skill's full body has already been delivered this session.
+    pub fn skill_is_active(&self, name: &str) -> bool {
+        self.skill_activations.is_active(name)
+    }
+
+    /// The session's activation set, shared with every clone.
+    pub fn skill_activations(&self) -> &SkillActivations {
+        &self.skill_activations
+    }
+
     /// Opens an existing session directory.
     pub fn open(dir: &Path) -> Result<Self> {
         if !dir.is_dir() {
@@ -90,6 +143,7 @@ impl Session {
         Ok(Self {
             id,
             dir: dir.to_path_buf(),
+            skill_activations: SkillActivations::default(),
         })
     }
 
@@ -150,7 +204,8 @@ pub enum TranscriptEvent {
         name: String,
         path: String,
         source: String,
-        /// Bytes actually delivered: the capped, wrapped activation payload.
+        /// Bytes actually delivered: the canonical payload or the short
+        /// already-active note.
         bytes: u64,
     },
     /// An image attachment sent with a user message. Bytes are never embedded;
@@ -546,6 +601,25 @@ mod tests {
         assert_eq!(value["origin"], "paste");
         assert!(value.get("data").is_none());
         assert!(value.get("data_base64").is_none());
+    }
+
+    #[test]
+    fn skill_activations_are_shared_by_clones_and_scoped_to_a_session() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+
+        assert!(!session.skill_is_active("deploy"));
+        assert!(session.activate_skill("deploy"));
+        assert!(session.skill_is_active("deploy"));
+
+        let clone = session.clone();
+        assert!(clone.skill_is_active("deploy"));
+        assert!(!clone.activate_skill("deploy"));
+
+        let other = Session::create_in(root.path()).unwrap();
+        assert!(!other.skill_is_active("deploy"));
+        assert!(other.activate_skill("deploy"));
+        assert!(session.skill_is_active("deploy"));
     }
 
     #[test]

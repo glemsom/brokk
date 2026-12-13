@@ -73,7 +73,8 @@ brokk ctl notify --title T --body B    send a desktop notification
 brokk ctl subagent --prompt P          spawn a subagent (new tab, runs in parallel); prints a job ID
 brokk ctl subagent --wait <id>         block until that subagent finishes, print its answer
 brokk ctl subagent --status <id>       one-line status check
-brokk ctl skill <name>                 print a skill's full instructions (records use in the transcript)
+brokk ctl skill <name>                 activate a skill (first time full body; repeats return a short note)
+brokk ctl skill --force <name>         re-render a skill's full body on demand
 brokk ctl --list / --help              discover the available methods
 ```
 
@@ -103,6 +104,12 @@ Skills are reusable instruction bundles. Invoke one with
 a `<brokk-skill>` block carrying the full body and the skill `directory`. Use
 that directory to read supporting files with `bash`. The catalog lists only
 names and descriptions, so activate a skill before opening its files.
+
+The first activation in a session delivers the full payload. Later activations
+return a short note instead of repeating the body; use `brokk ctl skill --force
+<name>` when you deliberately need the body again. Activation state is scoped
+to the session, so a subagent's activations are independent from the main
+session and from other subagents.
 
 {{skills_catalog}}
 

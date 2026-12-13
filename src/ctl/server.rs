@@ -226,10 +226,16 @@ pub async fn dispatch(method: Method, params: &Value, handler: &dyn CtlHandler) 
             Ok(id) => handler.subagent_status(id).await,
             Err(error) => Err(error),
         },
-        Method::Skill => match string_param(params, "name") {
-            Ok(name) => handler.skill(name).await,
-            Err(error) => Err(error),
-        },
+        Method::Skill => {
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match string_param(params, "name") {
+                Ok(name) => handler.skill(name, force).await,
+                Err(error) => Err(error),
+            }
+        }
     };
 
     match result {
