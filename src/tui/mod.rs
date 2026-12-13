@@ -43,7 +43,7 @@ use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use futures::StreamExt;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -627,6 +627,8 @@ pub struct App {
     pub trust: TrustInfo,
     /// Copy affordances placed by the trust rail on the last frame.
     pub trust_copy_hitboxes: Vec<trust_panel::CopyHitbox>,
+    /// Pixel micro-cards reported by the trust rail on the last frame.
+    pub rail_cards: Vec<trust_panel::RailCard>,
     /// Transcript hitboxes from the last frame, already mapped to screen space.
     pub transcript_hitboxes: Vec<crate::tui::transcript::Hitbox>,
     /// Frame-level interaction registry composed from transcript, tabs, and
@@ -702,6 +704,9 @@ pub struct App {
     capabilities: effects::Capabilities,
     /// Pixel chrome state (debounce + graphics layer).
     chrome: graphics::ChromeController,
+    /// Set when the terminal cleared the screen (resize or an explicit clear);
+    /// the next frame re-places the surviving graphics without retransmitting.
+    pending_graphics_revalidation: bool,
     /// Inline transcript images and their cached placements.
     inline: InlineImageController,
     /// Image blocks reserved by the last rendered transcript.
@@ -782,6 +787,7 @@ impl App {
             pending_dispatches: Vec::new(),
             trust,
             trust_copy_hitboxes: Vec::new(),
+            rail_cards: Vec::new(),
             transcript_hitboxes: Vec::new(),
             interaction: InteractionRegistry::new(),
             hover_hitbox: None,
@@ -817,6 +823,7 @@ impl App {
                 graphics::DEFAULT_BUDGET_BYTES,
                 image_ids.clone(),
             ),
+            pending_graphics_revalidation: false,
             inline: InlineImageController::with_allocator(
                 graphics::DEFAULT_BUDGET_BYTES,
                 image_ids,
@@ -921,6 +928,7 @@ impl App {
                 composer_focused: !self.picker.open,
                 composer_busy: self.active().is_busy(),
                 hero: self.welcome_visible(),
+                rail_cards: self.rail_cards.clone(),
             };
             Some(graphics::plan_shell_chrome_with(
                 &self.layout,
@@ -950,6 +958,36 @@ impl App {
         for effect in self.inline.take_effects() {
             effects.emit(effect);
         }
+    }
+
+    /// Handles a terminal resize event.
+    ///
+    /// ratatui autoresizes (and clears the whole viewport) inside the next
+    /// `terminal.draw`. The graphics protocol treats a full-screen clear as
+    /// deleting every image, so the shell schedules a re-placement for the
+    /// frame that performs the clear.
+    pub fn handle_resize(&mut self) {
+        self.pending_graphics_revalidation = true;
+    }
+
+    /// Handles any other full-screen clear (for example an explicit
+    /// `terminal.clear()`), scheduling the same re-placement as a resize.
+    pub fn note_full_screen_clear(&mut self) {
+        self.pending_graphics_revalidation = true;
+    }
+
+    /// Re-places the chrome and inline graphics that survived a full-screen
+    /// clear, then clears the pending flag.
+    ///
+    /// Only the applied plan is re-emitted; a plan still debouncing is left to
+    /// its normal apply. No PNG is retransmitted.
+    fn revalidate_graphics_after_draw(&mut self) {
+        if !self.pending_graphics_revalidation {
+            return;
+        }
+        self.pending_graphics_revalidation = false;
+        self.chrome.revalidate();
+        self.inline.revalidate();
     }
 
     /// The inline-image controller (diagnostics/tests).
@@ -3026,6 +3064,30 @@ async fn next_skill_invocation(rx: &mut Option<SkillInvocations>) -> Option<(Str
     }
 }
 
+/// Draws one frame and flushes the graphics it planned.
+///
+/// ratatui performs its autoresize (and the resulting full-screen clear) inside
+/// `terminal.draw`, so graphics revalidation must happen after the draw and
+/// before the flush; placing images earlier would emit them into a screen that
+/// is about to be cleared.
+fn draw_frame<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    effects: &mut effects::Effects,
+) -> Result<(), B::Error> {
+    effects.begin_frame();
+    let draw_result = terminal.draw(|frame| {
+        render(frame, app);
+    });
+    if draw_result.is_ok() {
+        app.revalidate_graphics_after_draw();
+        app.flush_graphics(effects);
+    }
+    effects.end_frame();
+    draw_result?;
+    Ok(())
+}
+
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -3054,15 +3116,9 @@ async fn event_loop(
         effects.set_manage_colors(manage_colors);
 
         // Wrap every draw in synchronized output when the terminal supports
-        // it, so streaming updates never tear.
-        effects.begin_frame();
-        let draw_result = terminal.draw(|frame| {
-            render(frame, app);
-        });
-        if draw_result.is_ok() {
-            app.flush_graphics(effects);
-        }
-        effects.end_frame();
+        // it, so streaming updates never tear. Revalidation of graphics that a
+        // resize cleared happens inside the draw window (see `draw_frame`).
+        let draw_result = draw_frame(terminal, app, effects);
         // Apply the graphics policy after this frame's flush: turning graphics
         // off lets the frame that hid the placements delete them first, and
         // turning them on is ready before the next debounced placement.
@@ -3119,7 +3175,7 @@ async fn event_loop(
                         }
                     }
                     Some(Ok(Event::Paste(text))) => app.handle_paste(&text),
-                    Some(Ok(Event::Resize(_, _))) => {}
+                    Some(Ok(Event::Resize(_, _))) => app.handle_resize(),
                     Some(Ok(Event::FocusGained)) => app.note_focus(true),
                     Some(Ok(Event::FocusLost)) => app.note_focus(false),
                     Some(Err(error)) => return Err(error.into()),
@@ -3401,7 +3457,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         trust_highlight,
         pixel_chrome,
     );
-    app.trust_copy_hitboxes = copies;
+    app.trust_copy_hitboxes = copies.copies;
+    app.rail_cards = copies.cards;
     render_composer(frame, &areas, app);
     render_tab_tooltip(frame, app);
     render_skill_picker(frame, &areas, app, overlay_selection);
@@ -4888,6 +4945,180 @@ mod tests {
         flush_graphics(app);
     }
 
+    /// Draws one frame through the real event-loop path (draw, revalidate after
+    /// any cleared screen, flush) and records what reached the terminal.
+    fn draw_frame_recorded(
+        terminal: &mut Terminal<TestBackend>,
+        app: &mut App,
+    ) -> Vec<effects::Effect> {
+        let caps = app.capabilities.clone();
+        let mut emitter =
+            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, false);
+        draw_frame(terminal, app, &mut emitter).unwrap();
+        emitter.recording_effects().unwrap().to_vec()
+    }
+
+    fn has_transmit(effects: &[effects::Effect]) -> bool {
+        effects.iter().any(|effect| match effect {
+            effects::Effect::Graphics(_) => graphics_text(effect).contains("a=t,f=100"),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn chrome_returns_after_a_full_screen_clear_without_retransmitting() {
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        for _ in 0..2 {
+            draw_frame_recorded(&mut terminal, &mut app);
+        }
+        assert!(app.chrome().is_applied(), "the shell settles");
+        let shell = chrome_surfaces(&app);
+        let ids = chrome_ids(&app);
+        assert!(ids.len() >= 7, "the shell has its own ids: {shell:?}");
+        let settled = draw_frame_recorded(&mut terminal, &mut app);
+        assert!(!has_transmit(&settled), "a stable frame transmits nothing");
+
+        // The terminal cleared every image (resize or explicit clear); the
+        // applied plan and its cached transmissions are still valid.
+        app.note_full_screen_clear();
+        let restored = draw_frame_recorded(&mut terminal, &mut app);
+
+        assert_eq!(
+            chrome_surfaces(&app),
+            shell,
+            "every shell surface is still placed"
+        );
+        assert!(
+            !has_transmit(&restored),
+            "restoring chrome costs no PNG transmission: {restored:?}"
+        );
+        let placed: Vec<u32> = restored
+            .iter()
+            .filter_map(|effect| match effect {
+                effects::Effect::Graphics(effects::GraphicsEffect::Place { id, .. }) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            ids.iter().all(|id| placed.contains(id)),
+            "every chrome image is re-placed after the clear: placed {placed:?}, shell {ids:?}"
+        );
+    }
+
+    #[test]
+    fn resizing_while_streaming_keeps_chrome_and_inline_images_correct() {
+        let mut app = graphical_app();
+        let attachment = test_attachment(&app, "resize-image", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+        app.apply_agent_event(
+            app.tabs[0].id,
+            AgentEvent::TextDelta("streaming words".to_string()),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        for _ in 0..2 {
+            draw_frame_recorded(&mut terminal, &mut app);
+        }
+        let shell = chrome_surfaces(&app);
+        assert!(app.chrome().is_applied());
+        assert_eq!(app.inline_controller().placement_count(), 1);
+
+        // A resize clears the screen and changes every derived rectangle; the
+        // event loop must tell the app so the next frame re-places what it can.
+        terminal.backend_mut().resize(100, 30);
+        app.handle_resize();
+        for _ in 0..2 {
+            draw_frame_recorded(&mut terminal, &mut app);
+        }
+
+        assert!(app.chrome().is_applied(), "the shell returns after resize");
+        // Trust-rail micro-cards depend on the rail's current size class, so a
+        // resize may legitimately drop one (skills are the first to go). The
+        // shell itself must still be planned in full.
+        let shell_keys = |surfaces: Vec<(String, u32)>| -> Vec<String> {
+            surfaces
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| !key.starts_with("rail:"))
+                .collect()
+        };
+        assert_eq!(
+            shell_keys(chrome_surfaces(&app)),
+            shell_keys(shell),
+            "every shell surface is planned again after the resize"
+        );
+        let viewport = Rect::new(0, 0, 100, 30);
+        for placement in app.chrome().layer().placements() {
+            let rows = placement.mode.row_range();
+            assert!(
+                rows.start < usize::from(viewport.bottom()),
+                "{} stays inside the resized viewport: {:?}",
+                placement.key.0,
+                placement.mode
+            );
+        }
+        assert_eq!(
+            app.inline_controller().placement_count(),
+            1,
+            "the streaming image is still placed after resize"
+        );
+        let expected = inline_images::visible_placement(
+            app.inline_images
+                .first()
+                .expect("the transcript still reserves a row block"),
+            app.scroll,
+            app.layout.main_inner,
+        )
+        .expect("the image is visible after resize");
+        let inline = app
+            .inline_controller()
+            .layer()
+            .placements()
+            .next()
+            .expect("inline placement");
+        assert_eq!(
+            inline.mode,
+            graphics::PlacementMode::Sliced {
+                x: expected.0.x,
+                y: expected.0.y,
+                w: expected.0.width,
+                h: expected.0.height,
+                source: expected.1,
+            },
+            "the inline image is re-sliced against the new transcript area"
+        );
+        let inline_ids: std::collections::BTreeSet<u32> = app
+            .inline_controller()
+            .layer()
+            .placements()
+            .map(|placement| placement.id.0)
+            .collect();
+        assert!(
+            inline_ids.is_disjoint(&chrome_ids(&app)),
+            "chrome and inline images keep disjoint ids across a resize"
+        );
+
+        // With the new layout settled, another resize notification re-places
+        // the current plan without retransmitting its PNGs.
+        app.handle_resize();
+        let restored = draw_frame_recorded(&mut terminal, &mut app);
+        assert!(
+            !has_transmit(&restored),
+            "resize revalidation never retransmits: {restored:?}"
+        );
+        let placed: Vec<u32> = restored
+            .iter()
+            .filter_map(|effect| match effect {
+                effects::Effect::Graphics(effects::GraphicsEffect::Place { id, .. }) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            chrome_ids(&app).iter().all(|id| placed.contains(id)),
+            "the resize notification re-places every chrome surface: {placed:?}"
+        );
+    }
+
     #[test]
     fn submitting_a_text_prompt_keeps_every_shell_surface_placed() {
         let mut app = graphical_app();
@@ -5018,9 +5249,23 @@ mod tests {
         assert!(!flush_graphics(&mut app).is_empty());
 
         // The second stable frame generates the full shell: backdrop + four
-        // cards + the active-tab pill + the face.
+        // cards + the active-tab pill + the face + one micro-card per rail
+        // section.
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(
+            app.chrome().layer().placement_count(),
+            7 + app.rail_cards.len()
+        );
+        let rail_keys: Vec<&str> = app.rail_cards.iter().map(|card| card.key).collect();
+        for key in &rail_keys {
+            assert!(
+                app.chrome()
+                    .layer()
+                    .placements()
+                    .any(|placement| placement.key.0 == *key),
+                "the trust rail micro-card {key} is placed"
+            );
+        }
         let effects = flush_graphics(&mut app);
         assert!(
             effects.iter().any(|effect| matches!(
@@ -5090,7 +5335,10 @@ mod tests {
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 1);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(
+            app.chrome().layer().placement_count(),
+            7 + app.rail_cards.len()
+        );
     }
 
     #[test]
@@ -5098,7 +5346,10 @@ mod tests {
         let mut app = graphical_app();
         draw(&mut app, 120, 40);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(
+            app.chrome().layer().placement_count(),
+            7 + app.rail_cards.len()
+        );
         let before: Vec<_> = app
             .chrome()
             .layer()
@@ -5115,7 +5366,10 @@ mod tests {
         app.active_tab = 1;
         draw(&mut app, 120, 40);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(
+            app.chrome().layer().placement_count(),
+            7 + app.rail_cards.len()
+        );
         let after: Vec<_> = app
             .chrome()
             .layer()

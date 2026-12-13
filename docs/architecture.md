@@ -711,6 +711,32 @@ outline. The text-only path keeps `Block::bordered(Rounded)` as its fallback.
 This is why the same inner rectangles drive transcript, composer, and rail
 geometry in both modes.
 
+The trust rail uses the same rule one level down. `tui/trust_panel.rs` returns a
+`RailRender` — the provenance copy hitboxes plus one `RailCard` per section —
+and the shell passes the cards to the plan through `ShellChromeHints`. Each card
+becomes a rounded `ChromeSurface` at `z = -4` (above the trust card, below the
+face and text) with the elevated fill one step above the trust card, a
+`fill` gradient, a low-alpha border gradient in the section's semantic accent, a
+small contact shadow, one-cell bleed, one-cell inset, and `clip = Some(trust)` so
+the micro-card light never leaves the rail. Keys are stable
+(`rail:posture`, `rail:telemetry`, `rail:provenance`, `rail:skills`). The
+bordered block still computes the section's inner rectangle, so in pixel mode
+only the top border row is replaced by a typographic header (accent dot +
+muted label); every value and gauge keeps the exact text-mode row and column.
+Text-only terminals keep the boxed cards and their snapshots unchanged.
+
+```rust
+pub struct RailCard {
+    pub key: &'static str,   // stable chrome key, e.g. "rail:posture"
+    pub rect: Rect,          // the section block that was drawn
+    pub accent: Rgba,        // semantic hairline/header accent
+}
+pub struct RailRender {
+    pub copies: Vec<CopyHitbox>,
+    pub cards: Vec<RailCard>,
+}
+```
+
 ```rust
 pub struct ImageId(pub u32);
 pub struct ImageIdAllocator { /* Arc<AtomicU32>, starts at 1 */ }
@@ -735,6 +761,7 @@ impl GraphicsLayer {
     pub fn clear(&mut self);
     pub fn retain_visible(&mut self, rows: std::ops::Range<usize>);
     pub fn retain_keys(&mut self, keys: &BTreeSet<GraphicKey>);
+    pub fn revalidate(&mut self);   // re-emit Place for survivors, no transmit
     pub fn placements(&self) -> impl Iterator<Item = &Placement>;
     pub fn take_effects(&mut self) -> Vec<Effect>;
 }
@@ -749,8 +776,9 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8>;
 pub fn render_chrome_png_in(surface: &ChromeSurface, canvas: Rect, cell: CellSize) -> Vec<u8>;
 ```
 
-The shell plan uses z=-10 for the ambient backdrop and z=-6/-5 for the cards,
-so every decoration stays behind ordinary text cells. The backdrop rectangle is
+The shell plan uses z=-10 for the ambient backdrop, z=-6/-5 for the cards, and
+z=-4 for trust micro-cards and the active tab pill, so every decoration stays
+behind ordinary text cells. The backdrop rectangle is
 `LayoutAreas::viewport`, not the union of the cards: it includes the one-cell
 desk margin, so the desk is visible around the shell and the backdrop never
 shrinks to a strip. `ChromeSpec::viewport` is the same rectangle and is what
@@ -817,6 +845,21 @@ Integration rules:
 - Resize, cell-size, and theme/palette changes invalidate the plan.
   Unchanged surfaces also keep their image id and cache entry, so an idle or
   same-size frame neither regenerates nor re-transmits PNGs.
+- A full-screen clear is treated as deleting every image. ratatui performs its
+  autoresize (and the resulting full-screen clear) inside `terminal.draw`, and
+  the graphics protocol treats a clear as removing all placements. The event
+  loop therefore forwards `Event::Resize` to `App::handle_resize` (and any
+  explicit `terminal.clear()` site to `App::note_full_screen_clear`); after the
+  next successful draw, before the frame's effects are flushed,
+  `ChromeController::revalidate` and `InlineImageController::revalidate`
+  re-emit `a=p` places for the surfaces still in the applied plan. No PNG is
+  retransmitted: the ids and cached transmissions survive the clear. A plan
+  that the resize itself invalidated (changed geometry) is not re-placed; it
+  waits for the normal debounce and regenerates at the new size. Revalidation
+  assumes `Place` is sufficient for ids the terminal still holds; if a terminal
+  discards the transmitted data itself, the next plan regeneration retransmits
+  through the ordinary cache path.
+
 
 #### Elevation ladder and desk spacing
 
@@ -1279,6 +1322,9 @@ With Kitty graphics usable, the shell is planned by
 - `hovered_tab` adds a second, weaker pill at the same z: one surface step
   lighter than the rail, with a faint accent rim but no glow. When the pointer
   rests on the active tab the hints match and no hover surface is emitted;
+- `rail_cards` adds one clipped micro-card per trust-rail section at `z = -4`,
+  with the elevated fill, a semantic accent hairline, and a small contact
+  shadow; the pixelless header row carries the accent dot and muted label;
 - `composer_focused`/`composer_busy` drive the composer rim and an emitted
   accent glow (stronger and wider while a turn runs);
 - `hero` adds a quiet accent halo and rim to the main card only while the

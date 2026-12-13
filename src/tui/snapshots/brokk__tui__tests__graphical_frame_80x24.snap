@@ -10,14 +10,14 @@ expression: text
                 ◈  B R O K K  ◈                                                 
         terminal-native coding assistant                                        
                                                                                 
-              Ready when you are.                 ╭ SANDBOX POSTURE ─────────╮  
-                                                  │🛡 BUBBLEWRAP (isolated)   │  
-      Enter send  ·  @ files  ·  / skills         ╰──────────────────────────╯  
-                                                  ╭ TELEMETRY ───────────────╮  
-   workspace  /tmp/brokk-tui-tests/workspace      │Model  gpt-5              │  
-         sandbox  bubblewrap · isolated           │Ctx — ▱▱▱▱▱▱▱▱▱▱          │  
-                                                  │Turns 0/250 · 250 left ▱▱▱│  
-                                                  ╰──────────────────────────╯  
+              Ready when you are.                  ● SANDBOX POSTURE            
+                                                   🛡 BUBBLEWRAP (isolated)      
+      Enter send  ·  @ files  ·  / skills                                       
+                                                   ● TELEMETRY                  
+   workspace  /tmp/brokk-tui-tests/workspace       Model  gpt-5                 
+         sandbox  bubblewrap · isolated            Ctx — ▱▱▱▱▱▱▱▱▱▱             
+                                                   Turns 0/250 · 250 left ▱▱▱   
+                                                                                
                                                                                 
                                                                                 
                                                                                 

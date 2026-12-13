@@ -34,6 +34,7 @@ use super::effects::{
 };
 use super::inline_images::fit_cells;
 use super::theme;
+use super::trust_panel::RailCard;
 use super::LayoutAreas;
 use crate::assets;
 
@@ -454,6 +455,26 @@ impl GraphicsLayer {
         std::mem::take(&mut self.commands)
     }
 
+    /// Re-emits a `Place` for every surviving placement without retransmitting
+    /// image data.
+    ///
+    /// A terminal resize makes ratatui clear the whole screen, and the graphics
+    /// protocol treats a full clear as removing every image. The cached image
+    /// ids are still valid, so re-placing them restores the screen without
+    /// spending another PNG transmission. Nothing is emitted when the layer is
+    /// empty.
+    pub fn revalidate(&mut self) {
+        let places: Vec<(u32, i32, GraphicsPlacement)> = self
+            .ordered_placements()
+            .into_iter()
+            .map(|placement| (placement.id.0, placement.z, placement.mode.to_graphics()))
+            .collect();
+        for (id, z, mode) in places {
+            self.commands
+                .push(Effect::Graphics(GraphicsEffect::Place { id, z, mode }));
+        }
+    }
+
     fn remove_placement_only(&mut self, key: &GraphicKey) {
         if let Some(placement) = self.placements.remove(key) {
             // Remove only the on-screen placement so the transmitted image
@@ -753,7 +774,7 @@ pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec {
 /// Everything here is optional or has a neutral default, so the plain
 /// [`plan_shell_chrome`] entry point still describes the idle appearance a
 /// text-only terminal sees.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShellChromeHints {
     /// Screen rectangle of the active tab, used for the lit rail pill.
     pub active_tab: Option<Rect>,
@@ -765,6 +786,8 @@ pub struct ShellChromeHints {
     pub composer_busy: bool,
     /// Whether the landing page is visible, enabling the hero halo.
     pub hero: bool,
+    /// Trust-rail sections drawn this frame, one micro-card each.
+    pub rail_cards: Vec<RailCard>,
 }
 
 /// Plans chrome for the ordinary shell (no modal overlay).
@@ -969,6 +992,38 @@ pub fn plan_shell_chrome_with(
             glow: None,
             clip: None,
             rim: Some(palette.rim),
+        });
+    }
+    // Trust-rail micro-cards: one rounded surface per section, a step above the
+    // outer rail and clipped to it so their small shadows never spill into the
+    // transcript gutter.
+    for card in hints.rail_cards {
+        if card.rect.width == 0 || card.rect.height == 0 {
+            continue;
+        }
+        let accent = card.accent;
+        surfaces.push(ChromeSurface {
+            key: GraphicKey::new(card.key),
+            rect: card.rect,
+            z: -4,
+            radius_px: 8,
+            inset_px: 1,
+            bleed_x: 1,
+            bleed_y: 1,
+            fill: palette.elevated,
+            gradient: Some(palette.fill),
+            border: Rgba::new(accent.r, accent.g, accent.b, 90),
+            border_gradient: Some(Rgba::new(accent.r, accent.g, accent.b, 34)),
+            shadow: Some(Shadow {
+                dx: 0,
+                dy: 1,
+                blur: 3,
+                color: Rgba::new(0, 0, 0, 120),
+            }),
+            ambient_shadow: None,
+            glow: None,
+            clip: Some(layout.trust),
+            rim: None,
         });
     }
     if layout.composer_input.width > 0 && layout.composer_input.height > 0 {
@@ -1683,6 +1738,21 @@ impl ChromeController {
         }
     }
 
+    /// Re-emits `Place` effects for the applied chrome plan after the terminal
+    /// cleared the screen.
+    ///
+    /// The cached image ids and their PNG transmissions survive a resize, so
+    /// re-placing them restores the shell without spending a new transmission.
+    /// Only surfaces still in the applied plan (plus the face) are re-placed;
+    /// a controller with nothing applied or with a debouncing plan emits
+    /// nothing.
+    pub fn revalidate(&mut self) {
+        if self.applied.is_none() {
+            return;
+        }
+        self.layer.revalidate();
+    }
+
     /// Drains queued graphics effects.
     pub fn take_effects(&mut self) -> Vec<Effect> {
         self.layer.take_effects()
@@ -1887,6 +1957,47 @@ mod tests {
         assert_ne!(next_chrome, chrome_id);
         assert_ne!(next_chrome, inline_id);
         assert_ne!(next_chrome, next_inline);
+    }
+
+    #[test]
+    fn revalidate_reemits_places_for_every_survivor_without_retransmitting() {
+        let mut layer = GraphicsLayer::new(DEFAULT_BUDGET_BYTES);
+        let main = layer
+            .place(key(CHROME_MAIN_KEY), -6, absolute(0, 4, 20, 10), b"main")
+            .clone();
+        let top = layer
+            .place(key(CHROME_TOP_KEY), -5, absolute(0, 0, 20, 4), b"top")
+            .clone();
+        layer.take_effects();
+
+        // A full-screen clear drops every image on the terminal while the
+        // layer still holds the placements and their cached transmissions.
+        layer.revalidate();
+        let effects = layer.take_effects();
+
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::Graphics(GraphicsEffect::Place { .. }))),
+            "revalidation only re-places; it never transmits or deletes: {effects:?}"
+        );
+        let places: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Graphics(GraphicsEffect::Place { id, z, mode }) => Some((*id, *z, *mode)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            places,
+            vec![
+                (main.id.0, main.z, main.mode.to_graphics()),
+                (top.id.0, top.z, top.mode.to_graphics()),
+            ],
+            "every surviving placement returns in back-to-front order with its original id"
+        );
+        assert_eq!(layer.placement_count(), 2, "revalidation loses no state");
+        assert!(layer.take_effects().is_empty(), "effects are drained");
     }
 
     #[test]
@@ -2195,6 +2306,50 @@ mod tests {
     }
 
     #[test]
+    fn chrome_controller_revalidates_only_the_applied_plan_without_retransmitting() {
+        let mut controller = ChromeController::default();
+        // Nothing applied yet: a clear has nothing to restore.
+        controller.revalidate();
+        assert!(controller.take_effects().is_empty());
+
+        controller.update(Some(spec(40, 20)), &graphical_caps());
+        controller.update(Some(spec(40, 20)), &graphical_caps());
+        assert!(controller.is_applied());
+        controller.take_effects();
+        let applied: Vec<_> = controller
+            .layer()
+            .ordered_placements()
+            .into_iter()
+            .map(|placement| (placement.id.0, placement.z, placement.mode.to_graphics()))
+            .collect();
+
+        // The screen was cleared, but the plan and its cached transmissions
+        // survive, so the controller restores it with places alone.
+        controller.revalidate();
+        let effects = controller.take_effects();
+        assert!(
+            effects
+                .iter()
+                .all(|effect| matches!(effect, Effect::Graphics(GraphicsEffect::Place { .. }))),
+            "revalidation never retransmits: {effects:?}"
+        );
+        let places: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Graphics(GraphicsEffect::Place { id, z, mode }) => Some((*id, *z, *mode)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(places, applied, "the applied plan is re-placed as it was");
+
+        // Once hidden there is no applied plan, so a clear re-places nothing.
+        controller.update(None, &graphical_caps());
+        controller.take_effects();
+        controller.revalidate();
+        assert!(controller.take_effects().is_empty());
+    }
+
+    #[test]
     fn chrome_controller_debounces_resizes_and_clears_on_hide() {
         let mut controller = ChromeController::default();
         controller.update(Some(spec(40, 20)), &graphical_caps());
@@ -2397,6 +2552,7 @@ mod tests {
                 composer_focused: true,
                 composer_busy: false,
                 hero: true,
+                ..ShellChromeHints::default()
             },
         );
         let pill = surface(&lit, CHROME_ACTIVE_TAB_KEY);
@@ -2666,6 +2822,7 @@ mod tests {
                 composer_focused: true,
                 composer_busy: true,
                 hero: false,
+                ..ShellChromeHints::default()
             },
         ] {
             let spec = plan_shell_chrome_with(&layout, palette, hints);
@@ -2822,6 +2979,70 @@ mod tests {
                 decoded.get_pixel(mid_x, (body_bottom + 1).min(decoded.height() - 1))[3] > 0,
                 "{key} casts a bottom shadow"
             );
+        }
+    }
+
+    #[test]
+    fn rail_micro_cards_sit_above_the_trust_card_below_text_and_clip_to_it() {
+        let layout = desk_layout(120, 40);
+        let palette = ChromePalette::brand();
+        let accent = |color: ratatui::style::Color| Rgba::from_color(color).unwrap();
+        let cards: Vec<RailCard> = [
+            ("rail:posture", theme::HEALTHY, 4),
+            ("rail:telemetry", theme::ACCENT, 6),
+            ("rail:provenance", theme::ACCENT_DIM, 8),
+            ("rail:skills", theme::CONTEXT, 3),
+        ]
+        .into_iter()
+        .scan(layout.trust.y + 1, |y, (key, color, height)| {
+            let rect = Rect::new(layout.trust.x + 1, *y, layout.trust.width - 2, height);
+            *y += height + 1;
+            Some(RailCard {
+                key,
+                rect,
+                accent: accent(color),
+            })
+        })
+        .collect();
+
+        let spec = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                rail_cards: cards.clone(),
+                ..ShellChromeHints::default()
+            },
+        );
+        let trust = surface(&spec, CHROME_TRUST_KEY);
+        for card in &cards {
+            let micro = surface(&spec, card.key);
+            assert_eq!(micro.rect, card.rect, "the surface matches the drawn block");
+            assert_eq!(micro.z, -4);
+            assert!(micro.z > trust.z, "micro-cards sit above the trust card");
+            assert!(micro.z < 0, "micro-cards stay behind text");
+            assert_eq!(
+                micro.fill, palette.elevated,
+                "micro-card fill is one step above the trust card"
+            );
+            assert_eq!(micro.gradient, Some(palette.fill));
+            assert_eq!(micro.inset_px, 1);
+            assert_eq!((micro.bleed_x, micro.bleed_y), (1, 1));
+            assert!(micro.shadow.is_some(), "micro-cards cast a small shadow");
+            assert_eq!(micro.clip, Some(layout.trust), "viewports clip to the rail");
+            assert_eq!(
+                (micro.border.r, micro.border.g, micro.border.b),
+                (card.accent.r, card.accent.g, card.accent.b),
+                "the hairline carries the semantic accent"
+            );
+            assert!(
+                micro.border.a < card.accent.a,
+                "the accent border is drawn at low alpha"
+            );
+            let canvas = micro.canvas_rect(spec.viewport);
+            assert!(canvas.x >= layout.trust.x && canvas.y >= layout.trust.y);
+            assert!(canvas.right() <= layout.trust.right());
+            assert!(canvas.bottom() <= layout.trust.bottom());
+            assert!(canvas.width > 0 && canvas.height > 0);
         }
     }
 
