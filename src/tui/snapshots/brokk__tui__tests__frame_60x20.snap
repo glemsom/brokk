@@ -15,8 +15,8 @@ expression: text
 │        workspace  /tmp/brokk-tui-tests/workspace         │
 │              sandbox  bubblewrap · isolated              │
 │                                                          │
+│                                                          │
 ╰──────────────────────────────────────────────────────────╯
-                                                            
 ╭──────────────────────────────────────────────────────────╮
 │ Ask Brokk anything…                                      │
 │                                                          │

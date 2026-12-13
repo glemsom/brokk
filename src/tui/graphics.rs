@@ -832,13 +832,14 @@ pub fn plan_shell_chrome_with(
                 color: accent(34),
                 blur: 44,
             }),
-            // No bleed into the rail (covered anyway) or the composer, but the
-            // reserved gap row is fair game for the drop shadow.
+            // No vertical bleed: the rail above and composer below are
+            // adjacent opaque cards, and letting the shadow cross into them
+            // leaves a dark streak in their padding.
             clip: Some(Rect::new(
                 area.x,
                 layout.main.y,
                 area.width,
-                layout.composer_input.y.saturating_sub(layout.main.y),
+                layout.main.height,
             )),
             rim: hints.hero.then_some(accent(150)),
         });
@@ -908,8 +909,8 @@ pub fn plan_shell_chrome_with(
                 color: Rgba::new(0, 0, 0, 65),
             }),
             glow,
-            // The composer keeps its halo below its own top edge; the shadow
-            // gap belongs to the main card and the rail ends at the composer.
+            // The composer sits flush under the main card. Clip its top bleed
+            // so the focus/busy halo never paints over the main transcript.
             clip: Some(Rect::new(
                 area.x,
                 layout.composer_input.y,
@@ -2320,12 +2321,12 @@ mod tests {
             );
             assert_eq!(
                 main_canvas.bottom(),
-                composer.rect.y,
-                "the main card uses the full reserved gap row for its drop shadow"
+                main.rect.bottom(),
+                "the main card's shadow is clipped at its own bottom edge"
             );
             assert_eq!(
                 composer_canvas.y, composer.rect.y,
-                "the composer's upward glow stays out of the main card's gap"
+                "the composer's upward glow stays out of the main card"
             );
             assert!(
                 composer_canvas.y >= main.rect.bottom(),
@@ -2347,8 +2348,22 @@ mod tests {
     }
 
     #[test]
-    fn main_shadow_fills_the_reserved_gap_row() {
+    fn main_and_trust_cards_end_flush_above_the_composer() {
         let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
+        assert_eq!(
+            layout.main.bottom(),
+            layout.trust.bottom(),
+            "the main window and trust rail share a bottom edge"
+        );
+        assert_eq!(
+            layout.main.height, layout.trust.height,
+            "both cards share the same height"
+        );
+        assert_eq!(
+            layout.main.bottom(),
+            layout.composer_input.y,
+            "both cards end flush over the composer"
+        );
         let spec = plan_shell_chrome_with(
             &layout,
             ChromePalette::brand(),
@@ -2362,19 +2377,8 @@ mod tests {
         let canvas = main.canvas_rect(spec.viewport);
         assert_eq!(
             canvas.bottom(),
-            layout.composer_input.y,
-            "the main card's canvas reaches exactly to the composer"
-        );
-        let cell = CellSize {
-            width: 8,
-            height: 16,
-        };
-        let png = render_chrome_png_in(main, canvas, cell);
-        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
-        let gap_pixel = decoded.get_pixel(decoded.width() / 2, decoded.height() - 2);
-        assert!(
-            gap_pixel[3] > 0,
-            "the drop shadow is actually painted in the reserved row: {gap_pixel:?}"
+            layout.main.bottom(),
+            "the main shadow does not leak into the composer"
         );
     }
 
