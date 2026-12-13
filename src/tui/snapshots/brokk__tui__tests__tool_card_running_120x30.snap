@@ -2,7 +2,7 @@
 source: src/tui/mod.rs
 expression: "draw(&mut running, 120, 30)"
 ---
-  ▸ main (main orchestrator)                                                                                            
+  ▸ main                                                                                                                
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
 │⌘ cargo test --quiet · ● running 1.2s                                                 │  │                            │
 │                                                                                      │  │                            │

@@ -32,10 +32,10 @@ note against `example-mockup.png` when performing this checklist.
 
 ## Layout and baseline
 
-- [ ] Launch Brokk at 120x40 and at 80x24. The top rail is a two-row bar of
-      tab pills at 20 or more rows (name on the first row, role/status on the
-      second) and collapses to one row below 20 rows. Each tab pill is filled,
-      rimmed, and softly glowing; the main window is bordered, the trust rail is
+- [ ] Launch Brokk at 120x40 and at 80x24. The top rail is a one-row bar of
+      tab pills (name plus lifecycle status; the role is in the hover tooltip).
+      Each tab pill is filled, rimmed, and softly glowing; a one-row gap
+      separates the bar from the cards below. The main window is bordered, the trust rail is
       on the right at wide widths and hidden below 72 columns, and the composer
       sits at the bottom with its footer hint. At 80x24 and larger the whole
       shell is inset by one cell on every side; at 60x20 or 120x20 it is flush.
@@ -45,16 +45,15 @@ note against `example-mockup.png` when performing this checklist.
 - [ ] The shell matches `example-mockup.png`'s intent: top rail, main window,
       trust rail, composer, layered chrome when graphics are supported.
 - [ ] Every card shows a one-pixel steel highlight along its top edge,
-      including each trust-rail micro-card; the composer and landing-page hero
-      keep their accent rim.
+      including each trust-rail micro-card; the composer keeps its accent rim.
 - [ ] The active tab is an opaque, accent-tinted pill with a soft cyan glow
       contained by the rail, and switching tabs moves the pill without
       retransmitting the other cards. An inactive hovered tab lifts to the next
       neutral surface step (the same step text mode uses). A workspace/branch
       chip appears on the right when the tabs still fit; text-only terminals do
       not render it.
-- [ ] The landing page shows a cyan→violet wordmark ramp and a quiet accent
-      halo around the main card; sending the first message removes the halo.
+- [ ] The landing page shows a cyan→violet wordmark ramp over the plain main
+      card; sending the first message leaves the card unchanged.
 - [ ] The composer's top rim is bright accent while focused, stronger while a
       turn runs, and neutral steel while an overlay owns input. Its outer glow
       fades evenly into the shadow.

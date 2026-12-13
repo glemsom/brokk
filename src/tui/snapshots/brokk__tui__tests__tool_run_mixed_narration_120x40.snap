@@ -2,7 +2,7 @@
 source: src/tui/mod.rs
 expression: "draw(&mut mixed, 120, 40)"
 ---
-  ▸ main (main orchestrator)                                                                                            
+  ▸ main                                                                                                                
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
 │⌘ cargo check · ✓ 2.5s · 2 lines                                                      │  │                            │
 │⌘ cargo clippy · ✓ 2.5s · 2 lines                                                     │  │                            │

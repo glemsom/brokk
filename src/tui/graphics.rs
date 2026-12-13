@@ -593,8 +593,8 @@ pub struct Shadow {
 ///
 /// Unlike a [`Shadow`], a glow has no offset: it radiates evenly from the
 /// rounded rectangle and is painted before the shadows, so it reads as emitted
-/// light rather than cast darkness. The composer uses it for focus, the
-/// landing page for its hero halo, and the active tab for a lit pill.
+/// light rather than cast darkness. The composer uses it for focus and the
+/// active tab for a lit pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Glow {
     /// Glow colour; alpha is the peak opacity at the card edge.
@@ -864,8 +864,6 @@ pub struct ShellChromeHints {
     pub composer_focused: bool,
     /// Whether the active tab has a live turn.
     pub composer_busy: bool,
-    /// Whether the landing page is visible, enabling the hero halo.
-    pub hero: bool,
     /// Trust-rail sections drawn this frame, one micro-card each.
     pub rail_cards: Vec<RailCard>,
 }
@@ -958,8 +956,8 @@ pub fn plan_shell_chrome_with(
             glow_clip: None,
             rim: Some(palette.rim),
         });
-        // The active and hovered pills use the full tab hitbox (both rows) and
-        // are clipped to the rail: their glow and shadow may light the rail
+        // The active and hovered pills use the full tab hitbox and are
+        // clipped to the rail: their glow and shadow may light the rail
         // itself, but can never paint into the main card below.
         let pill_rect = |tab: Rect| -> Option<Rect> {
             let left = tab.x.saturating_sub(1).max(layout.top_rail.x);
@@ -1028,12 +1026,9 @@ pub fn plan_shell_chrome_with(
             border_gradient: Some(palette.border_bottom),
             shadow: Some(card_shadow),
             ambient_shadow: Some(card_ambient_shadow),
-            // The landing page gets a quiet emitted-light halo behind the
-            // wordmark card; conversation frames keep the plain shadow.
-            glow: hints.hero.then_some(Glow {
-                color: accent(34),
-                blur: 44,
-            }),
+            // The main card emits no light: only the composer and the active
+            // tab glow.
+            glow: None,
             // The rail above and composer below are adjacent opaque cards.
             // Their z-order covers the main bleed, but the clip still stops the
             // shadow above the composer so it fades into the gutter instead of
@@ -1049,7 +1044,7 @@ pub fn plan_shell_chrome_with(
                     .max(layout.main.height),
             )),
             glow_clip: None,
-            rim: Some(if hints.hero { accent(150) } else { palette.rim }),
+            rim: Some(palette.rim),
         });
     }
     if layout.trust.width > 0 && layout.trust.height > 0 {
@@ -2714,7 +2709,6 @@ mod tests {
                 hovered_tab: None,
                 composer_focused: true,
                 composer_busy: false,
-                hero: true,
                 ..ShellChromeHints::default()
             },
         );
@@ -2736,9 +2730,12 @@ mod tests {
         let plain_rim = surface(&plain, CHROME_COMPOSER_KEY).rim.unwrap().a;
         assert!(focused.rim.unwrap().a > plain_rim);
 
-        let hero = surface(&lit, CHROME_MAIN_KEY);
-        assert!(hero.glow.is_some(), "the landing page gets a hero halo");
-        assert!(hero.rim.is_some());
+        let main = surface(&lit, CHROME_MAIN_KEY);
+        assert!(
+            main.glow.is_none(),
+            "the main card stays quiet even with the landing page up"
+        );
+        assert!(main.rim.is_some());
     }
 
     fn channel_sum(color: Rgba) -> u32 {
@@ -2991,25 +2988,22 @@ mod tests {
     }
 
     #[test]
-    fn hero_glow_toggles_with_the_landing_page_hint() {
+    fn main_card_never_emits_a_glow() {
         let layout = desk_layout(120, 40);
         let palette = ChromePalette::brand();
-        let quiet = plan_shell_chrome(&layout, palette);
-        let hero = plan_shell_chrome_with(
-            &layout,
-            palette,
+        for hints in [
+            ShellChromeHints::default(),
             ShellChromeHints {
-                hero: true,
+                composer_focused: true,
+                composer_busy: true,
                 ..ShellChromeHints::default()
             },
-        );
-        assert!(surface(&quiet, CHROME_MAIN_KEY).glow.is_none());
-        assert!(surface(&hero, CHROME_MAIN_KEY).glow.is_some());
-        assert_eq!(
-            surface(&quiet, CHROME_MAIN_KEY).rect,
-            surface(&hero, CHROME_MAIN_KEY).rect,
-            "the halo never changes layout"
-        );
+        ] {
+            let spec = plan_shell_chrome_with(&layout, palette, hints);
+            let main = surface(&spec, CHROME_MAIN_KEY);
+            assert!(main.glow.is_none(), "the main card stays plain");
+            assert_eq!(main.rim, Some(palette.rim));
+        }
     }
 
     #[test]
@@ -3058,13 +3052,11 @@ mod tests {
         let layout = desk_layout(120, 40);
         let palette = ChromePalette::brand();
         let tab = Rect::new(3, layout.top_rail.y, 12, 1);
-        // Cover the landing page before and after the first prompt: the hero
-        // halo disappears and the composer turns focused+busy.
+        // Cover the composer before and after the first prompt: it turns busy.
         for hints in [
             ShellChromeHints {
                 active_tab: Some(tab),
                 composer_focused: true,
-                hero: true,
                 ..ShellChromeHints::default()
             },
             ShellChromeHints {
@@ -3072,7 +3064,6 @@ mod tests {
                 hovered_tab: None,
                 composer_focused: true,
                 composer_busy: true,
-                hero: false,
                 ..ShellChromeHints::default()
             },
         ] {
@@ -3185,7 +3176,7 @@ mod tests {
         let y = decoded.height() - 1;
         assert!(
             decoded.get_pixel(x, y)[3] > 0,
-            "the main shadow is still painted after the hero halo disappears"
+            "the main shadow is still painted after the first prompt"
         );
     }
 

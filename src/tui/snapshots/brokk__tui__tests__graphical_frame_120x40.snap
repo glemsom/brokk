@@ -3,8 +3,8 @@ source: src/tui/mod.rs
 expression: text
 ---
                                                                                                                         
-   ▸ main                                                                                                               
-   (main orchestrator)                                                                              ⌂ workspace · main  
+   ▸ main                                                                                           ⌂ workspace · main  
+                                                                                                                        
                                                                                                                         
                                                                                                                         
                         ██████  ██████   ██████  ██   ██ ██   ██                                                        

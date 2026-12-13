@@ -2,7 +2,7 @@
 source: src/tui/mod.rs
 expression: "draw(&mut app, 60, 24)"
 ---
-  ▸ main (main orchestrator)                                
+  ▸ main                                                    
 ╭──────────────────────────────────────────────────────────╮
 │┌ image ───────────────────────────────────────────────┐  │
 ││ diagram.png                                         │   │

@@ -2,7 +2,7 @@
 source: src/tui/mod.rs
 expression: "draw(&mut single, 120, 30)"
 ---
-  ▸ main (main orchestrator)                                                                                            
+  ▸ main                                                                                                                
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
 │⌘ command 0 --flag · ✓ 2.5s · 2 lines                                                 │  │                            │
 │                                                                                      │  │                            │

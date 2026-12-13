@@ -2,5 +2,4 @@
 source: src/tui/mod.rs
 expression: rail
 ---
-  main                  ▸ researcher                                                                                  
-  (main orchestrator)   (subagent)                                                                 ⌂ workspace · main
+  main   ▸ researcher                                                                              ⌂ workspace · main
