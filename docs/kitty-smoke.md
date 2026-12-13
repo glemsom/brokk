@@ -46,10 +46,11 @@ note against `example-mockup.png` when performing this checklist.
       turn runs, and neutral steel while an overlay owns input. Its outer glow
       fades evenly into the shadow.
 - [ ] The main window and trust rail share a bottom edge, with a one-row
-      gutter above the composer and a two-column gutter between the cards. Both
-      the main shadow and the composer glow fill that gutter, both on the landing
-      page and after the first prompt when the composer turns busy; the shadow
-      never disappears behind the composer and never paints over the transcript.
+      gutter above the composer and a two-column gutter between the cards. The
+      main shadow fills the gutter on the landing page and after the first
+      prompt when the composer turns busy; the composer glow stays inside its own
+      card instead of washing the shadow out, and never paints over the
+      transcript.
 - [ ] The active-tab glow is a quiet half-strength accent rather than a bright
       bloom.
 - [ ] Gauge fills brighten toward their leading edge and every card keeps its

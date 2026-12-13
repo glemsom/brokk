@@ -1222,12 +1222,11 @@ on a tab switch never invalidates the rest of the chrome cache. The main card
 paints below the rail, trust rail, and composer (`z = -6`) so its shadow bleed
 is covered by adjacent opaque cards. `ChromeSurface::clip` keeps the main card's
 drop shadow out of the top rail and composer while letting it fade into the
-one-row gutter beneath the main window; the composer clips its upward glow at
-the top of the body gutter, so the halo can fill that gap without painting over
-the transcript. The main shadow and the focus/busy composer glow therefore stay
-visible on both sides of the gutter — including after the first prompt, when the
-landing-page hero halo disappears and the composer switches to its stronger busy
-glow.
+one-row gutter beneath the main window; the composer clips its upward glow to
+its own top edge, so the gutter reads as cast shadow rather than a mix of shadow
+and accent light. The main shadow therefore stays visible on both sides of the
+gutter — including after the first prompt, when the landing-page hero halo
+disappears and the composer switches to its stronger busy glow.
 
 ## Testing seams
 

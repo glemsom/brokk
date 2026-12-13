@@ -914,13 +914,14 @@ pub fn plan_shell_chrome_with(
                 color: Rgba::new(0, 0, 0, 65),
             }),
             glow,
-            // Let the focus/busy halo fade into the gutter beneath the main
-            // card, but never paint over the main transcript itself.
+            // The gutter belongs to the main card's shadow. Keep the
+            // focus/busy halo inside the composer so emitted cyan light does
+            // not wash out the shadow above it.
             clip: Some(Rect::new(
                 area.x,
-                layout.main.bottom(),
+                layout.composer_input.y,
                 area.width,
-                area.bottom().saturating_sub(layout.main.bottom()),
+                area.bottom().saturating_sub(layout.composer_input.y),
             )),
             rim: Some(accent(rim_alpha)),
         });
@@ -2334,9 +2335,9 @@ mod tests {
                 composer_canvas,
                 main.rect
             );
-            assert!(
-                composer_canvas.y <= main.rect.bottom() + 1,
-                "the composer glow reaches into the gutter but not the main card"
+            assert_eq!(
+                composer_canvas.y, composer.rect.y,
+                "composer glow stays inside the composer instead of washing out the gutter"
             );
             assert!(
                 main_canvas.y >= rail.rect.bottom(),
