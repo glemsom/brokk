@@ -1189,6 +1189,37 @@ terminal width (clamped to 30–48 columns and hidden below 72 columns), compose
 as the slightly stronger card with a subtle accent rim, and a footer hint line.
 Emojis and box drawing must render cleanly in Ghostty/kitty.
 
+Every brand gradient goes through `theme::lerp_color` / `theme::ramp`, so the
+wordmark, gauge fills, and pixel chrome share one ramp primitive. The wide
+wordmark is a five-row cyan→violet ramp; gauge fills brighten toward their
+leading edge (`theme::lighten`); text-mode composer borders use the accent on
+focus and return to neutral steel while an overlay owns input. Without pixel
+chrome the active tab is a `theme::TAB_ACTIVE` tinted pill (accent foreground
+on a cool lifted surface); with graphics the same role moves to the pixel pill
+behind fill-free text.
+
+With Kitty graphics usable, the shell is planned by
+`graphics::plan_shell_chrome_with` and the frame-derived
+`ShellChromeHints`:
+
+- `active_tab` adds a translucent accent pill behind the selected rail tab,
+  with its own rim and soft glow, at `z = -4` above the rail card;
+- `composer_focused`/`composer_busy` drive the composer rim and an emitted
+  accent glow (stronger and wider while a turn runs);
+- `hero` adds a quiet accent halo and rim to the main card only while the
+  landing page is visible.
+
+`ChromeSurface` supports two declarative light effects: `shadow`/
+`ambient_shadow` for cast darkness and `glow` (a new `Glow { color, blur }`)
+for emitted colour. Glows are painted before shadows and use a squared falloff
+outside the rounded body, so they read as light rather than a fill. Cards carry
+a `fill` → `fill_deep` vertical gradient, overlay cards carry an accent rim and
+glow, and the active-tab pill is treated as content by the debounce: moving it
+on a tab switch never invalidates the rest of the chrome cache. The main card
+paints below the rail, trust rail, and composer (`z = -6`) so its shadow bleed
+is covered by adjacent opaque cards instead of streaking into the composer's
+top edge.
+
 ## Testing seams
 
 - `brokk` CLI startup/help/non-TTY/malformed-config paths via `assert_cmd`.

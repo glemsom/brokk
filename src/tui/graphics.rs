@@ -67,6 +67,8 @@ pub const CHROME_COMPOSER_KEY: &str = "chrome:composer";
 pub const CHROME_OVERLAY_DIM_KEY: &str = "chrome:overlay-dim";
 /// The elevated card behind the active modal overlay.
 pub const CHROME_OVERLAY_CARD_KEY: &str = "chrome:overlay-card";
+/// Pill behind the active tab in the top rail.
+pub const CHROME_ACTIVE_TAB_KEY: &str = "chrome:active-tab";
 /// The trust-rail face image, placed on the shared graphics layer.
 pub const CHROME_FACE_KEY: &str = "chrome:face";
 
@@ -506,11 +508,27 @@ pub struct Shadow {
     pub color: Rgba,
 }
 
+/// A coloured halo that hugs a card's outline.
+///
+/// Unlike a [`Shadow`], a glow has no offset: it radiates evenly from the
+/// rounded rectangle and is painted before the shadows, so it reads as emitted
+/// light rather than cast darkness. The composer uses it for focus, the
+/// landing page for its hero halo, and the active tab for a lit pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Glow {
+    /// Glow colour; alpha is the peak opacity at the card edge.
+    pub color: Rgba,
+    /// Fade distance in pixels.
+    pub blur: u16,
+}
+
 /// The brand palette used by the chrome plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChromePalette {
     /// Card fill.
     pub fill: Rgba,
+    /// Deeper end of the card fill gradient.
+    pub fill_deep: Rgba,
     /// Elevated card fill (top rail, composer, overlay cards).
     pub elevated: Rgba,
     /// Top edge of the card border gradient.
@@ -534,6 +552,7 @@ impl ChromePalette {
     pub fn brand() -> Self {
         Self {
             fill: Rgba::from_color(theme::PANEL).unwrap_or(Rgba::new(7, 9, 13, 255)),
+            fill_deep: Rgba::new(0x05, 0x07, 0x0a, 255),
             elevated: Rgba::from_color(theme::ELEVATED).unwrap_or(Rgba::new(10, 13, 18, 255)),
             border: Rgba::from_color(theme::BORDER_TOP).unwrap_or(Rgba::new(0x5a, 0x74, 0x98, 255)),
             border_bottom: Rgba::from_color(theme::BORDER_BOTTOM)
@@ -578,6 +597,8 @@ pub struct ChromeSurface {
     pub shadow: Option<Shadow>,
     /// Wide ambient shadow, drawn behind the contact shadow.
     pub ambient_shadow: Option<Shadow>,
+    /// Optional coloured halo around the outline.
+    pub glow: Option<Glow>,
     /// Optional one-pixel accent line along the top edge.
     pub rim: Option<Rgba>,
 }
@@ -644,10 +665,37 @@ pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec {
     plan_shell_chrome(layout, palette)
 }
 
+/// Frame-derived emphasis for the shell chrome plan.
+///
+/// Everything here is optional or has a neutral default, so the plain
+/// [`plan_shell_chrome`] entry point still describes the idle appearance a
+/// text-only terminal sees.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShellChromeHints {
+    /// Screen rectangle of the active tab, used for the lit rail pill.
+    pub active_tab: Option<Rect>,
+    /// Whether the composer owns input this frame.
+    pub composer_focused: bool,
+    /// Whether the active tab has a live turn.
+    pub composer_busy: bool,
+    /// Whether the landing page is visible, enabling the hero halo.
+    pub hero: bool,
+}
+
 /// Plans chrome for the ordinary shell (no modal overlay).
 pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec {
+    plan_shell_chrome_with(layout, palette, ShellChromeHints::default())
+}
+
+/// Plans the shell chrome with frame-derived emphasis.
+pub fn plan_shell_chrome_with(
+    layout: &LayoutAreas,
+    palette: ChromePalette,
+    hints: ShellChromeHints,
+) -> ChromeSpec {
     let mut surfaces = Vec::new();
     let area = shell_area(layout);
+    let accent = |alpha: u8| Rgba::new(palette.accent.r, palette.accent.g, palette.accent.b, alpha);
     if area.width > 0 && area.height > 0 {
         surfaces.push(ChromeSurface {
             key: GraphicKey::new(CHROME_BACKDROP_KEY),
@@ -663,6 +711,7 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> Chrome
             border_gradient: None,
             shadow: None,
             ambient_shadow: None,
+            glow: None,
             rim: None,
         });
     }
@@ -704,25 +753,68 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> Chrome
                 blur: 10,
                 color: Rgba::new(0, 0, 0, 40),
             }),
+            glow: None,
             rim: None,
         });
+        if let Some(tab) = hints.active_tab {
+            let left = tab.x.saturating_sub(1).max(layout.top_rail.x);
+            let right = tab.right().saturating_add(1).min(layout.top_rail.right());
+            let rect = Rect::new(
+                left,
+                layout.top_rail.y,
+                right.saturating_sub(left),
+                layout.top_rail.height,
+            );
+            if rect.width > 0 && rect.height > 0 {
+                surfaces.push(ChromeSurface {
+                    key: GraphicKey::new(CHROME_ACTIVE_TAB_KEY),
+                    rect,
+                    z: -4,
+                    radius_px: 8,
+                    inset_px: 1,
+                    bleed_x: 1,
+                    bleed_y: 1,
+                    fill: accent(44),
+                    gradient: Some(accent(16)),
+                    border: accent(120),
+                    border_gradient: Some(accent(48)),
+                    shadow: None,
+                    ambient_shadow: None,
+                    glow: Some(Glow {
+                        color: accent(35),
+                        blur: 10,
+                    }),
+                    rim: Some(accent(190)),
+                });
+            }
+        }
     }
     if layout.main.width > 0 && layout.main.height > 0 {
         surfaces.push(ChromeSurface {
             key: GraphicKey::new(CHROME_MAIN_KEY),
             rect: layout.main,
-            z: -5,
+            // Behind the rail, trust rail, and composer. Those cards are
+            // adjacent to the main window, so their opaque bodies must paint
+            // over its shadow bleed instead of letting it streak into their
+            // padding (most visibly into the composer's top edge).
+            z: -6,
             radius_px: 10,
             inset_px: 2,
             bleed_x: 2,
             bleed_y: 1,
             fill: palette.fill,
-            gradient: None,
+            gradient: Some(palette.fill_deep),
             border: palette.border,
             border_gradient: Some(palette.border_bottom),
             shadow: Some(contact_shadow),
             ambient_shadow: Some(ambient_shadow),
-            rim: None,
+            // The landing page gets a quiet emitted-light halo behind the
+            // wordmark card; conversation frames keep the plain shadow.
+            glow: hints.hero.then_some(Glow {
+                color: accent(34),
+                blur: 44,
+            }),
+            rim: hints.hero.then_some(accent(150)),
         });
     }
     if layout.trust.width > 0 && layout.trust.height > 0 {
@@ -735,7 +827,7 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> Chrome
             bleed_x: 2,
             bleed_y: 1,
             fill: palette.fill,
-            gradient: None,
+            gradient: Some(palette.fill_deep),
             border: palette.border,
             border_gradient: Some(palette.border_bottom),
             shadow: Some(Shadow {
@@ -750,10 +842,20 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> Chrome
                 blur: 16,
                 color: Rgba::new(0, 0, 0, 50),
             }),
+            glow: None,
             rim: None,
         });
     }
     if layout.composer_input.width > 0 && layout.composer_input.height > 0 {
+        let rim_alpha = match (hints.composer_focused, hints.composer_busy) {
+            (true, true) => 240,
+            (true, false) => 205,
+            (false, _) => 90,
+        };
+        let glow = hints.composer_focused.then_some(Glow {
+            color: accent(if hints.composer_busy { 92 } else { 58 }),
+            blur: if hints.composer_busy { 28 } else { 18 },
+        });
         surfaces.push(ChromeSurface {
             key: GraphicKey::new(CHROME_COMPOSER_KEY),
             rect: layout.composer_input,
@@ -778,12 +880,8 @@ pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> Chrome
                 blur: 24,
                 color: Rgba::new(0, 0, 0, 65),
             }),
-            rim: Some(Rgba::new(
-                palette.accent.r,
-                palette.accent.g,
-                palette.accent.b,
-                150,
-            )),
+            glow,
+            rim: Some(accent(rim_alpha)),
         });
     }
 
@@ -816,6 +914,7 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
             border_gradient: None,
             shadow: None,
             ambient_shadow: None,
+            glow: None,
             rim: None,
         });
     }
@@ -849,7 +948,17 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
                 blur: 24,
                 color: Rgba::new(0, 0, 0, 70),
             }),
-            rim: None,
+            // Overlays read as lit glass above the dimmed shell.
+            glow: Some(Glow {
+                color: Rgba::new(palette.accent.r, palette.accent.g, palette.accent.b, 48),
+                blur: 26,
+            }),
+            rim: Some(Rgba::new(
+                palette.accent.r,
+                palette.accent.g,
+                palette.accent.b,
+                170,
+            )),
         });
     }
     ChromeSpec {
@@ -940,6 +1049,51 @@ pub fn render_chrome_png_in(surface: &ChromeSurface, canvas: Rect, cell: CellSiz
         .min(body_width / 2.0)
         .min(body_height / 2.0)
         .max(0.0);
+
+    // A glow radiates outwards from the same rounded outline, so paint it
+    // before the shadows that are allowed to darken its outer edge.
+    if let Some(glow) = surface.glow {
+        let blur = f32::from(glow.blur).max(0.5);
+        for y in 0..height {
+            for x in 0..width {
+                let body_coverage = rounded_rect_coverage(
+                    x as f32,
+                    y as f32,
+                    body_left,
+                    body_top,
+                    body_width,
+                    body_height,
+                    radius,
+                );
+                if body_coverage >= 1.0 {
+                    continue;
+                }
+                let distance = rounded_rect_sdf(
+                    x as f32,
+                    y as f32,
+                    body_left,
+                    body_top,
+                    body_width,
+                    body_height,
+                    radius,
+                );
+                let falloff = (1.0 - distance / blur).clamp(0.0, 1.0);
+                // Squaring the falloff keeps the halo concentrated at the
+                // edge instead of washing the whole card background.
+                let coverage = falloff * falloff * (1.0 - body_coverage);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let alpha = (f32::from(glow.color.a) * coverage).round() as u8;
+                blend_pixel(
+                    &mut image,
+                    x,
+                    y,
+                    image::Rgba([glow.color.r, glow.color.g, glow.color.b, alpha]),
+                );
+            }
+        }
+    }
 
     // Ambient first, then the tight contact shadow on top of it.
     for shadow in [surface.ambient_shadow, surface.shadow]
@@ -1206,9 +1360,13 @@ pub const DEBOUNCE_FRAMES: u8 = 2;
 /// An unchanged layout keeps the cards alive so their image ids are reused; a
 /// resize or an overlay swap changes the geometry and clears immediately.
 fn same_base_geometry(left: &ChromeSpec, right: &ChromeSpec) -> bool {
+    // The active-tab pill follows the rail selection, so its rectangle moves
+    // without a resize. Treat it as content: a tab switch must not invalidate
+    // and retransmit every other chrome surface.
     let base = |spec: &ChromeSpec| {
         spec.surfaces
             .iter()
+            .filter(|surface| surface.key.0 != CHROME_ACTIVE_TAB_KEY)
             .map(|surface| (surface.key.clone(), surface.rect))
             .collect::<BTreeMap<_, _>>()
     };
@@ -1456,6 +1614,7 @@ mod tests {
                     color: Rgba::new(0, 0, 0, 150),
                 }),
                 ambient_shadow: None,
+                glow: None,
                 rim: None,
             }],
         }
@@ -1898,6 +2057,13 @@ mod tests {
         for surface in &spec.surfaces {
             assert!(surface.z < 0, "chrome sits behind text: {surface:?}");
         }
+        let main_z = surface(&spec, CHROME_MAIN_KEY).z;
+        for adjacent in [CHROME_TOP_KEY, CHROME_TRUST_KEY, CHROME_COMPOSER_KEY] {
+            assert!(
+                surface(&spec, adjacent).z > main_z,
+                "{adjacent} must paint over the main window's shadow bleed"
+            );
+        }
         assert!(surface(&spec, CHROME_BACKDROP_KEY).gradient.is_some());
         assert!(surface(&spec, CHROME_TRUST_KEY).shadow.is_some());
         assert!(
@@ -1915,6 +2081,167 @@ mod tests {
         assert!(
             surface(&spec, CHROME_COMPOSER_KEY).rim.is_some(),
             "the composer carries the single accent rim"
+        );
+    }
+
+    #[test]
+    fn active_tab_pill_and_composer_focus_light_the_shell() {
+        let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
+        let palette = ChromePalette::brand();
+        let plain = plan_shell_chrome(&layout, palette);
+        assert!(
+            !keys(&plain).contains(&CHROME_ACTIVE_TAB_KEY),
+            "an idle plan without hints has no lit pill"
+        );
+        assert!(surface(&plain, CHROME_COMPOSER_KEY).glow.is_none());
+
+        let tab = Rect::new(3, layout.top_rail.y, 12, 1);
+        let lit = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                active_tab: Some(tab),
+                composer_focused: true,
+                composer_busy: false,
+                hero: true,
+            },
+        );
+        let pill = surface(&lit, CHROME_ACTIVE_TAB_KEY);
+        assert_eq!(pill.rect.y, layout.top_rail.y);
+        assert_eq!(pill.rect.x, 2, "the pill pads one column each side");
+        assert_eq!(pill.rect.width, 14);
+        assert!(pill.z > surface(&lit, CHROME_TOP_KEY).z);
+        assert!(pill.z < 0, "even the pill stays behind text");
+        assert_eq!(
+            pill.glow.expect("the active tab emits a soft glow").color.a,
+            35,
+            "the rail glow is kept to half strength"
+        );
+        assert!(pill.rim.is_some());
+
+        let focused = surface(&lit, CHROME_COMPOSER_KEY);
+        assert!(focused.glow.is_some(), "focus lights the composer");
+        let plain_rim = surface(&plain, CHROME_COMPOSER_KEY).rim.unwrap().a;
+        assert!(focused.rim.unwrap().a > plain_rim);
+
+        let hero = surface(&lit, CHROME_MAIN_KEY);
+        assert!(hero.glow.is_some(), "the landing page gets a hero halo");
+        assert!(hero.rim.is_some());
+    }
+
+    #[test]
+    fn busy_composer_glow_is_stronger_than_idle_focus() {
+        let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
+        let palette = ChromePalette::brand();
+        let idle = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                composer_focused: true,
+                ..ShellChromeHints::default()
+            },
+        );
+        let busy = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                composer_focused: true,
+                composer_busy: true,
+                ..ShellChromeHints::default()
+            },
+        );
+        let idle = surface(&idle, CHROME_COMPOSER_KEY);
+        let busy = surface(&busy, CHROME_COMPOSER_KEY);
+        assert!(busy.glow.unwrap().color.a > idle.glow.unwrap().color.a);
+        assert!(busy.glow.unwrap().blur > idle.glow.unwrap().blur);
+        assert!(busy.rim.unwrap().a > idle.rim.unwrap().a);
+    }
+
+    #[test]
+    fn glow_paints_a_halo_outside_the_card_body() {
+        let mut surface = spec(10, 4).surfaces.pop().unwrap();
+        surface.shadow = None;
+        surface.ambient_shadow = None;
+        surface.glow = Some(Glow {
+            color: Rgba::new(46, 230, 246, 220),
+            blur: 8,
+        });
+        let cell = CellSize {
+            width: 8,
+            height: 16,
+        };
+        let png = render_chrome_png(&surface, cell);
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        let canvas_x = surface.rect.x.saturating_sub(surface.bleed_x);
+        let body_left = u32::from(surface.rect.x - canvas_x) * u32::from(cell.width)
+            + u32::from(surface.inset_px);
+        let body_right = body_left + u32::from(surface.rect.width) * u32::from(cell.width)
+            - u32::from(surface.inset_px) * 2;
+        let x = (body_right + 3).min(decoded.width() - 1);
+        let y = decoded.height() / 2;
+        let pixel = decoded.get_pixel(x, y);
+        assert!(pixel[3] > 0, "glow reaches the bleed outside the card");
+        assert!(pixel[2] > pixel[0], "the halo keeps the accent hue");
+    }
+
+    #[test]
+    fn hero_glow_toggles_with_the_landing_page_hint() {
+        let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
+        let palette = ChromePalette::brand();
+        let quiet = plan_shell_chrome(&layout, palette);
+        let hero = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                hero: true,
+                ..ShellChromeHints::default()
+            },
+        );
+        assert!(surface(&quiet, CHROME_MAIN_KEY).glow.is_none());
+        assert!(surface(&hero, CHROME_MAIN_KEY).glow.is_some());
+        assert_eq!(
+            surface(&quiet, CHROME_MAIN_KEY).rect,
+            surface(&hero, CHROME_MAIN_KEY).rect,
+            "the halo never changes layout"
+        );
+    }
+
+    #[test]
+    fn moving_the_active_tab_pill_does_not_invalidate_base_geometry() {
+        let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
+        let palette = ChromePalette::brand();
+        let left = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                active_tab: Some(Rect::new(2, layout.top_rail.y, 10, 1)),
+                ..ShellChromeHints::default()
+            },
+        );
+        let right = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                active_tab: Some(Rect::new(20, layout.top_rail.y, 14, 1)),
+                ..ShellChromeHints::default()
+            },
+        );
+        assert!(
+            same_base_geometry(&left, &right),
+            "a tab switch only moves the pill, it is not a resize"
+        );
+        let resized = crate::tui::layout(Rect::new(0, 0, 119, 40), 3);
+        let resized = plan_shell_chrome_with(
+            &resized,
+            palette,
+            ShellChromeHints {
+                active_tab: Some(Rect::new(20, layout.top_rail.y, 14, 1)),
+                ..ShellChromeHints::default()
+            },
+        );
+        assert!(
+            !same_base_geometry(&left, &resized),
+            "a real resize still debounces and rebuilds"
         );
     }
 

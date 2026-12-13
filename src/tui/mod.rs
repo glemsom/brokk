@@ -904,7 +904,17 @@ impl App {
                 palette,
             ))
         } else {
-            Some(graphics::plan_shell_chrome(&self.layout, palette))
+            let hints = graphics::ShellChromeHints {
+                active_tab: self.active_tab_rect(),
+                composer_focused: !self.picker.open,
+                composer_busy: self.active().is_busy(),
+                hero: self.welcome_visible(),
+            };
+            Some(graphics::plan_shell_chrome_with(
+                &self.layout,
+                palette,
+                hints,
+            ))
         };
         let cell = self
             .capabilities
@@ -1017,6 +1027,22 @@ impl App {
     /// The active tab.
     pub fn active(&self) -> &AgentTab {
         &self.tabs[self.active_tab.min(self.tabs.len() - 1)]
+    }
+
+    /// The screen rectangle of the active tab's rail label, if it was laid out
+    /// this frame.
+    fn active_tab_rect(&self) -> Option<Rect> {
+        let id = self.tab_id_at(self.active_tab)?;
+        self.tab_hitboxes
+            .iter()
+            .find(|(_, hit)| *hit == id)
+            .map(|(rect, _)| *rect)
+    }
+
+    /// Whether the active tab is showing the designed landing page.
+    fn welcome_visible(&self) -> bool {
+        let tab = self.active();
+        tab.blocks.len() == 1 && tab.blocks[0].kind == BlockKind::Welcome && tab.streaming.is_none()
     }
 
     /// The current rail position of a stable tab identity.
@@ -3330,6 +3356,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
     let rail = Block::default().style(theme::elevated());
     frame.render_widget(rail, area);
 
@@ -3358,9 +3385,12 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
             .unwrap_or_default();
         let role = format!("({}){marker} ", tab.role);
         // The rail has pixel chrome behind it, so active state lives in the
-        // foreground rather than a fill (see `theme::selection`).
-        let label_style = if active {
+        // foreground rather than a fill (see `theme::selection`). Without
+        // graphics, a tinted pill stands in for the pixel surface.
+        let label_style = if active && pixel_chrome {
             theme::accent_bold()
+        } else if active {
+            theme::tab_active()
         } else if hovered {
             theme::body()
         } else {
@@ -3368,7 +3398,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         };
         let role_style = if tab.status != TabStatus::Idle {
             tab.status.style()
-        } else if hovered {
+        } else if active || hovered {
             // Surface-free: `text()` carries PANEL and would paint a darker
             // patch inside the elevated rail.
             theme::body()
@@ -3720,9 +3750,21 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         // border would otherwise sit on top of its accent rim and shadow.
         frame.render_widget(Block::default().style(theme::elevated()), area);
     } else {
+        // Text mode mirrors the pixel rim: an idle composer keeps the neutral
+        // steel border, focus moves it to the accent, and a running turn makes
+        // it brighter still.
+        let focused =
+            app.settings.is_none() && !app.palette.open && !app.mission.open && !app.picker.open;
+        let border_style = if focused && app.active().is_busy() {
+            theme::accent_bold()
+        } else if focused {
+            theme::accent_dim()
+        } else {
+            theme::border()
+        };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(theme::border())
+            .border_style(border_style)
             .style(theme::elevated());
         frame.render_widget(block, area);
     }
@@ -4215,14 +4257,7 @@ mod tests {
     }
 
     fn draw(app: &mut App, width: u16, height: u16) -> String {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| {
-                render(frame, app);
-            })
-            .unwrap();
-        buffer_text(terminal.backend().buffer())
+        buffer_text(&draw_buffer(app, width, height))
     }
 
     fn png_bytes(width: u32, height: u32) -> Vec<u8> {
@@ -4622,9 +4657,9 @@ mod tests {
         assert!(!flush_graphics(&mut app).is_empty());
 
         // The second stable frame generates the full shell: backdrop + four
-        // cards + the face.
+        // cards + the active-tab pill + the face.
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 6);
+        assert_eq!(app.chrome().layer().placement_count(), 7);
         let effects = flush_graphics(&mut app);
         assert!(
             effects.iter().any(|effect| matches!(
@@ -4685,7 +4720,7 @@ mod tests {
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 1);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 6);
+        assert_eq!(app.chrome().layer().placement_count(), 7);
     }
 
     #[test]
@@ -4693,11 +4728,15 @@ mod tests {
         let mut app = graphical_app();
         draw(&mut app, 120, 40);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 6);
+        assert_eq!(app.chrome().layer().placement_count(), 7);
         let before: Vec<_> = app
             .chrome()
             .layer()
             .placements()
+            .filter(|placement| {
+                placement.key.0 != graphics::CHROME_ACTIVE_TAB_KEY
+                    && placement.key.0 != graphics::CHROME_MAIN_KEY
+            })
             .map(|placement| (placement.key.clone(), placement.id))
             .collect();
         flush_graphics(&mut app);
@@ -4705,17 +4744,40 @@ mod tests {
         app.tabs.push(AgentTab::new("sub", "subagent"));
         app.active_tab = 1;
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 6);
+        draw(&mut app, 120, 40);
+        assert_eq!(app.chrome().layer().placement_count(), 7);
         let after: Vec<_> = app
             .chrome()
             .layer()
             .placements()
+            .filter(|placement| {
+                placement.key.0 != graphics::CHROME_ACTIVE_TAB_KEY
+                    && placement.key.0 != graphics::CHROME_MAIN_KEY
+            })
             .map(|placement| (placement.key.clone(), placement.id))
             .collect();
-        assert_eq!(before, after, "shell chrome is reused across tabs");
+        assert_eq!(
+            before, after,
+            "rail, trust, composer, backdrop, and face are reused across tabs"
+        );
         assert!(
-            flush_graphics(&mut app).is_empty(),
-            "an unchanged tab does not retransmit or replace chrome"
+            app.chrome()
+                .layer()
+                .placements()
+                .any(|placement| placement.key.0 == graphics::CHROME_ACTIVE_TAB_KEY),
+            "the lit pill follows the active tab"
+        );
+        assert!(
+            app.chrome()
+                .layer()
+                .placements()
+                .any(|placement| placement.key.0 == graphics::CHROME_MAIN_KEY),
+            "the main card is replanned for the new tab's landing state"
+        );
+        let pill_effects = flush_graphics(&mut app);
+        assert!(
+            !pill_effects.is_empty(),
+            "the pill and main card are redrawn on a tab switch"
         );
     }
 
@@ -5206,6 +5268,36 @@ mod tests {
     }
 
     #[test]
+    fn text_mode_composer_border_lights_on_focus_and_neutralizes_in_overlays() {
+        let mut app = sample_app();
+        let buffer = draw_buffer(&mut app, 80, 24);
+        let area = app.layout.composer_input;
+        let corner = &buffer[(area.x, area.y)];
+        assert_eq!(corner.symbol(), "╭");
+        assert_eq!(
+            corner.fg,
+            theme::ACCENT_DIM,
+            "the focused composer border carries the brand accent"
+        );
+
+        // Render just the composer so the overlay's own cells cannot mask the
+        // border style under test.
+        app.palette.open = true;
+        let layout = app.layout;
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_composer(frame, &layout, &mut app))
+            .unwrap();
+        let corner = &terminal.backend().buffer()[(area.x, area.y)];
+        assert_eq!(
+            corner.fg,
+            theme::BORDER,
+            "an overlay owns focus, so the composer returns to neutral steel"
+        );
+    }
+
+    #[test]
     fn composer_has_no_main_chip_and_input_starts_at_the_left_edge() {
         let mut app = sample_app();
         app.composer.insert_text("hello");
@@ -5222,6 +5314,27 @@ mod tests {
             Some('h'),
             "typed input starts at the composer's left edge: {line}"
         );
+    }
+
+    #[test]
+    fn active_tab_reads_as_a_pill_with_and_without_pixel_chrome() {
+        let mut text_app = sample_app();
+        let buffer = draw_buffer(&mut text_app, 120, 40);
+        let railed = &buffer[(text_app.layout.top_rail.x + 1, text_app.layout.top_rail.y)];
+        assert_eq!(railed.bg, theme::TAB_ACTIVE);
+        assert_eq!(railed.fg, theme::ACCENT);
+
+        let mut pixel_app = graphical_app();
+        draw(&mut pixel_app, 120, 40);
+        draw(&mut pixel_app, 120, 40);
+        let buffer = draw_buffer(&mut pixel_app, 120, 40);
+        let railed = &buffer[(pixel_app.layout.top_rail.x + 1, pixel_app.layout.top_rail.y)];
+        assert_ne!(
+            railed.bg,
+            theme::TAB_ACTIVE,
+            "the Kitty pill supplies the surface, so cells stay fill-free"
+        );
+        assert_eq!(railed.fg, theme::ACCENT);
     }
 
     #[test]
@@ -5267,7 +5380,7 @@ mod tests {
     /// compositing blind spot.
     #[test]
     fn top_rail_text_is_readable_over_pixel_chrome() {
-        let mut app = sample_app();
+        let mut app = graphical_app();
         app.tabs.push(AgentTab::new("researcher", "subagent"));
 
         // Active tab, idle tab, and hovered idle tab all share the rail.

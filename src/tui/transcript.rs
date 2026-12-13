@@ -717,9 +717,16 @@ pub fn welcome_rows(
     }
 
     if wide {
-        for line in WORDMARK {
+        // The wordmark is the landing page's hero: a vertical cyan→violet
+        // ramp makes the block read as one lit object rather than five
+        // unrelated rows of accent text.
+        let colors = theme::ramp(theme::ACCENT, theme::CONTEXT, WORDMARK.len());
+        for (line, color) in WORDMARK.iter().zip(colors) {
             rows.push(centered_row(
-                vec![Span::styled(line, theme::accent_bold())],
+                vec![Span::styled(
+                    *line,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                )],
                 width,
             ));
         }
@@ -1695,6 +1702,7 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Color;
 
     /// Real identity from a real tab, for registry tests that need an opaque id.
     fn tab_id() -> crate::tui::TabId {
@@ -1734,6 +1742,25 @@ mod tests {
             let from_spans: String = row.spans.iter().map(|span| span.content.as_ref()).collect();
             assert_eq!(row.text, from_spans);
         }
+    }
+
+    #[test]
+    fn welcome_wordmark_is_a_vertical_accent_to_context_gradient() {
+        let artifact = welcome_rows(80, 30, "/tmp/work", "bubblewrap");
+        let colors: Vec<Color> = artifact
+            .rows
+            .iter()
+            .filter(|row| row.text.contains('█'))
+            .filter_map(|row| row.spans.iter().find(|span| span.content.contains('█')))
+            .filter_map(|span| span.style.fg)
+            .collect();
+        assert_eq!(colors.len(), 5, "one lit row per wordmark line");
+        assert_eq!(colors.first(), Some(&theme::ACCENT));
+        assert_eq!(colors.last(), Some(&theme::CONTEXT));
+        assert!(
+            colors.windows(2).all(|pair| pair[0] != pair[1]),
+            "each wordmark row takes a distinct ramp step: {colors:?}"
+        );
     }
 
     #[test]

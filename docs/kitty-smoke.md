@@ -38,6 +38,19 @@ note against `example-mockup.png` when performing this checklist.
       footer hint.
 - [ ] The shell matches `example-mockup.png`'s intent: top rail, main window,
       trust rail, composer, layered chrome when graphics are supported.
+- [ ] The active tab sits in a translucent accent pill with a soft cyan glow,
+      and switching tabs moves the pill without retransmitting the other cards.
+- [ ] The landing page shows a cyan→violet wordmark ramp and a quiet accent
+      halo around the main card; sending the first message removes the halo.
+- [ ] The composer's top rim is bright accent while focused, stronger while a
+      turn runs, and neutral steel while an overlay owns input. Its outer glow
+      fades evenly into the shadow.
+- [ ] The main window's drop shadow stays inside its own card bleed: no shadow
+      streaks into the composer's top border or padding.
+- [ ] The active-tab glow is a quiet half-strength accent rather than a bright
+      bloom.
+- [ ] Gauge fills brighten toward their leading edge and every card keeps its
+      rounded corners and vertical fill gradient at 120x40 and 80x24.
 - [ ] The face portrait appears in the trust rail at wide heights and shrinks or
       gives way before core telemetry at short heights.
 - [ ] Resize while idle and while streaming. No stale image, stretched card,

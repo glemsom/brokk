@@ -1015,10 +1015,20 @@ fn bar_line(fraction: f64, width: u16, color: Color) -> Line<'static> {
 fn bar_spans(fraction: f64, width: usize, color: Color) -> Vec<Span<'static>> {
     let filled = ((width as f64) * fraction.clamp(0.0, 1.0)).round() as usize;
     let empty = width.saturating_sub(filled);
-    vec![
-        Span::styled("▰".repeat(filled), Style::default().fg(color)),
-        Span::styled("▱".repeat(empty), theme::border()),
-    ]
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(filled.min(1) + 1);
+    if filled > 0 {
+        // The filled run brightens toward its leading edge, so a budget reads
+        // as a lit meter instead of a flat block of colour. One span per cell
+        // keeps the ramp smooth at every rail width.
+        let ramp = theme::ramp(color, theme::lighten(color, 0.4), filled);
+        for tint in ramp {
+            spans.push(Span::styled("▰", Style::default().fg(tint)));
+        }
+    }
+    if empty > 0 {
+        spans.push(Span::styled("▱".repeat(empty), theme::border()));
+    }
+    spans
 }
 
 fn compact_metric_line(
@@ -1395,6 +1405,30 @@ mod tests {
             })
             .unwrap();
         buffer_text(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn gauge_fill_brightens_toward_its_leading_edge() {
+        let spans = bar_spans(1.0, 8, theme::CONTEXT);
+        assert_eq!(spans.len(), 8, "one span per filled cell");
+        let colors: Vec<Color> = spans.iter().filter_map(|span| span.style.fg).collect();
+        assert_eq!(colors.len(), 8);
+        assert_eq!(colors.first(), Some(&theme::CONTEXT));
+        assert_ne!(colors.first(), colors.last());
+        // Each cell is brighter than the one before it.
+        let luminance = |color: Color| match color {
+            Color::Rgb(r, g, b) => u32::from(r) + u32::from(g) + u32::from(b),
+            _ => 0,
+        };
+        assert!(
+            colors
+                .windows(2)
+                .all(|pair| luminance(pair[0]) <= luminance(pair[1])),
+            "fill is a monotonic ramp: {colors:?}"
+        );
+        let empty = bar_spans(0.0, 6, theme::CONTEXT);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].content.as_ref(), "▱▱▱▱▱▱");
     }
 
     #[test]

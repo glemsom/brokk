@@ -17,6 +17,10 @@ pub const ELEVATED: Color = Color::Rgb(0x0a, 0x0d, 0x12);
 /// Cursor-line tint: barely lifted from [`ELEVATED`], so the line being edited
 /// reads as focused without drawing a border or underline.
 pub const CURSOR_LINE: Color = Color::Rgb(0x0e, 0x13, 0x1a);
+/// Text-mode active-tab pill: a deep cyan-tinted surface that keeps the accent
+/// foreground readable and reads as a rounded-ish selection on terminals
+/// without pixel chrome.
+pub const TAB_ACTIVE: Color = Color::Rgb(0x10, 0x24, 0x2c);
 /// Default border color: a cool steel blue that reads as intentional chrome
 /// rather than a hairline.
 pub const BORDER: Color = Color::Rgb(0x3d, 0x4d, 0x66);
@@ -80,6 +84,55 @@ pub const SELECTION_FG: Color = BG;
 
 /// Selection background (OSC 19): the brand accent.
 pub const SELECTION_BG: Color = ACCENT;
+
+/// Converts a color to its RGB channels.
+fn rgb_channels(color: Color) -> Option<(u8, u8, u8)> {
+    match color {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        _ => None,
+    }
+}
+
+/// Linearly interpolates two brand colors.
+///
+/// The brand palette is fixed RGB, so this is the single primitive every
+/// gradient surface (wordmark, gauges, chrome) uses. Non-RGB inputs fall back
+/// to `start` rather than inventing a terminal-index color.
+pub fn lerp_color(start: Color, end: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    match (rgb_channels(start), rgb_channels(end)) {
+        (Some((sr, sg, sb)), Some((er, eg, eb))) => {
+            let mix = |a: u8, b: u8| -> u8 {
+                (f64::from(a) + (f64::from(b) - f64::from(a)) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            Color::Rgb(mix(sr, er), mix(sg, eg), mix(sb, eb))
+        }
+        _ => start,
+    }
+}
+
+/// Builds a `steps`-long color ramp from `start` to `end`, endpoints included.
+///
+/// A single step returns `start`; an empty request returns an empty vector.
+pub fn ramp(start: Color, end: Color, steps: usize) -> Vec<Color> {
+    match steps {
+        0 => Vec::new(),
+        1 => vec![start],
+        steps => (0..steps)
+            .map(|index| lerp_color(start, end, index as f64 / (steps - 1) as f64))
+            .collect(),
+    }
+}
+
+/// Brightens a brand color toward white by `amount` (`0.0..=1.0`).
+///
+/// Used for gradient highlights on gauges; it never leaves the fixed RGB
+/// palette because both endpoints are RGB.
+pub fn lighten(color: Color, amount: f64) -> Color {
+    lerp_color(color, Color::Rgb(0xff, 0xff, 0xff), amount)
+}
 
 /// Base application style.
 pub fn base() -> Style {
@@ -163,6 +216,18 @@ pub fn selected() -> Style {
     Style::default()
         .fg(BG)
         .bg(ACCENT)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Active tab in text mode: an accent foreground on a cyan-tinted pill.
+///
+/// With pixel chrome on, the translucent rail pill is drawn behind the text and
+/// the label stays foreground-only (see [`selection`]); this style is the
+/// cell-only equivalent for terminals without graphics.
+pub fn tab_active() -> Style {
+    Style::default()
+        .fg(ACCENT)
+        .bg(TAB_ACTIVE)
         .add_modifier(Modifier::BOLD)
 }
 
@@ -329,5 +394,56 @@ mod tests {
         assert_eq!(style.bg, Some(BG));
         assert_eq!(DEFAULT_FG, TEXT);
         assert_eq!(DEFAULT_BG, BG);
+    }
+
+    #[test]
+    fn text_mode_tab_pill_keeps_accent_text_on_a_tinted_surface() {
+        let style = tab_active();
+        assert_eq!(style.fg, Some(ACCENT));
+        assert_eq!(style.bg, Some(TAB_ACTIVE));
+        assert!(style.add_modifier.contains(Modifier::BOLD));
+        // The pill is lifted from the rail surface rather than black.
+        let (r, g, b) = rgb(TAB_ACTIVE);
+        let rail = rgb(ELEVATED);
+        assert!(r as u32 + g as u32 + b as u32 > rail.0 as u32 + rail.1 as u32 + rail.2 as u32);
+        assert!(b > r, "the tint stays in the brand's cool range");
+    }
+
+    #[test]
+    fn color_ramp_is_inclusive_and_hits_its_endpoints() {
+        let steps = ramp(ACCENT, CONTEXT, 5);
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps.first(), Some(&ACCENT));
+        assert_eq!(steps.last(), Some(&CONTEXT));
+        assert_eq!(lerp_color(ACCENT, CONTEXT, 0.0), ACCENT);
+        assert_eq!(lerp_color(ACCENT, CONTEXT, 1.0), CONTEXT);
+        assert!(ramp(ACCENT, CONTEXT, 0).is_empty());
+        assert_eq!(ramp(ACCENT, CONTEXT, 1), vec![ACCENT]);
+    }
+
+    #[test]
+    fn color_ramp_is_monotonic_between_its_endpoints() {
+        let (_, _, ab) = rgb(ACCENT);
+        let (_, _, bb) = rgb(CONTEXT);
+        // Accent is cyan (low red, high blue); context is violet (higher red,
+        // still high blue). The red channel should climb and blue stay bright.
+        let ramp = ramp(ACCENT, CONTEXT, 7);
+        let reds: Vec<u8> = ramp.iter().map(|color| rgb(*color).0).collect();
+        assert!(reds.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(reds.first().copied().unwrap() < reds.last().copied().unwrap());
+        for color in &ramp {
+            let (_, _, blue) = rgb(*color);
+            assert!(blue >= ab.min(bb), "blue stays saturated");
+        }
+    }
+
+    #[test]
+    fn lighten_moves_toward_white_without_leaving_rgb() {
+        let lit = lighten(ACCENT, 0.25);
+        let (r, g, b) = rgb(lit);
+        let (ar, ag, ab) = rgb(ACCENT);
+        assert!(r >= ar && g >= ag && b >= ab);
+        assert_eq!(lighten(ACCENT, 0.0), ACCENT);
+        assert_eq!(lighten(ACCENT, 1.0), Color::Rgb(255, 255, 255));
     }
 }
