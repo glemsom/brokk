@@ -2,7 +2,7 @@
 source: src/tui/mod.rs
 expression: "draw(&mut narrow, 60, 24)"
 ---
-  ▸ main (main orchestrator)                                
+  ▸ main (main orchestrator)             ⌂ workspace · main 
 ╭──────────────────────────────────────────────────────────╮
 │⌘ rg --files --hidden --glob '!target… · ✓ 2.5s · 24 lines│
 │⌘ rg --files --hidden --glob '!target… · ✓ 2.5s · 24 lines│

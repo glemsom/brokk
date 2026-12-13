@@ -3,19 +3,19 @@ source: src/tui/mod.rs
 expression: text
 ---
                                                                                 
-   ▸ main (main orchestrator)                                                   
+   ▸ main                                                                       
+   (main orchestrator)                                      ⌂ workspace · main  
                                                                                 
                                                                                 
                 ◈  B R O K K  ◈                                                 
         terminal-native coding assistant                                        
                                                                                 
-              Ready when you are.                                               
-                                                   ● SANDBOX POSTURE            
-      Enter send  ·  @ files  ·  / skills          🛡 BUBBLEWRAP (isolated)      
-                                                                                
-   workspace  /tmp/brokk-tui-tests/workspace       ● TELEMETRY                  
-         sandbox  bubblewrap · isolated            Model  gpt-5                 
-                                                   Ctx — ▱▱▱▱▱▱▱▱▱▱             
+              Ready when you are.                  ● SANDBOX POSTURE            
+                                                   🛡 BUBBLEWRAP (isolated)      
+      Enter send  ·  @ files  ·  / skills                                       
+                                                   ● TELEMETRY                  
+   workspace  /tmp/brokk-tui-tests/workspace       Model  gpt-5                 
+         sandbox  bubblewrap · isolated            Ctx — ▱▱▱▱▱▱▱▱▱▱             
                                                    Turns 0/250 · 250 left ▱▱▱   
                                                                                 
                                                                                 

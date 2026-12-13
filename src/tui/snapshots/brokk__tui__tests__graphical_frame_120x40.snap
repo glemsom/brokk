@@ -3,7 +3,8 @@ source: src/tui/mod.rs
 expression: text
 ---
                                                                                                                         
-   ▸ main (main orchestrator)                                                                                           
+   ▸ main                                                                                                               
+   (main orchestrator)                                                                              ⌂ workspace · main  
                                                                                                                         
                                                                                                                         
                         ██████  ██████   ██████  ██   ██ ██   ██                                                        
@@ -31,7 +32,6 @@ expression: text
                                                                                                                         
                                                                                            ● SKILLS INVOKED             
                                                                                            — none this session          
-                                                                                                                        
                                                                                                                         
                                                                                                                         
    drag to copy · PgUp/PgDn scroll                                                                                      

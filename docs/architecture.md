@@ -481,9 +481,15 @@ apply to the next completion without a restart, and persists everything in
 
 The TUI owns:
 
-- top rail: a single row of tabs: main agent tab first, subagent tabs after;
-  click switches; each tab shows name + short role/description. No model,
-  renderer, or workspace chip. Every tab carries a process-unique `TabId`
+- top rail: a floating two-row bar of tab pills. The main agent tab comes first
+  and subagent tabs follow. Each pill carries the tab name on its first row and
+  its role plus lifecycle status on the second; clicking either row switches
+  tabs. Pixel chrome fills the active pill (elevated surface, faint accent tint,
+  accent border gradient, rim, quiet glow) and lifts a hovered inactive pill by
+  one surface step. A right-aligned workspace/branch chip appears when the
+  remaining width allows; otherwise it is omitted rather than shortening the
+  tab list. Terminals shorter than 20 rows, and text-only terminals, keep a
+  one-row rail with a tinted active pill. Every tab carries a process-unique `TabId`
   (`src/tui/mod.rs`) that is independent of its rail position: subagent
   spawn/event/finish routing, queued dispatches, completion-toast targets, tab
   hitboxes, and mission-control cards all target that identity in production,
@@ -1298,17 +1304,24 @@ Every brand gradient goes through `theme::lerp_color` / `theme::ramp`, so the
 wordmark, gauge fills, and pixel chrome share one ramp primitive. The wide
 wordmark is a five-row cyan→violet ramp; gauge fills brighten toward their
 leading edge (`theme::lighten`); text-mode composer borders use the accent on
-focus and return to neutral steel while an overlay owns input. Without pixel
-chrome the active tab is a `theme::TAB_ACTIVE` tinted pill (accent foreground
-on a cool lifted surface); with graphics the same role moves to the pixel pill
-behind fill-free text.
+focus and return to neutral steel while an overlay owns input. The top rail is
+a two-row tab bar with a workspace/branch chip on the right when it fits. Without
+pixel chrome the active tab is a `theme::TAB_ACTIVE` tinted one-row pill (accent
+foreground on a cool lifted surface) and hover uses the next surface step; with
+graphics the same pills become two rows and the active/hover surfaces move to
+the pixel pill behind fill-free text, clipped to the rail so no light leaks into
+the transcript.
 
 With Kitty graphics usable, the shell is planned by
 `graphics::plan_shell_chrome_with` and the frame-derived
 `ShellChromeHints`:
 
-- `active_tab` adds a translucent accent pill behind the selected rail tab,
-  with its own rim and soft glow, at `z = -4` above the rail card;
+- `active_tab` adds a two-row pill behind the selected rail tab. Its fill is
+  the elevated rail surface tinted toward the accent, with an accent border
+  gradient, an accent rim, and a quiet glow at `z = -4` above the rail card;
+- `hovered_tab` adds a second, weaker pill at the same z: one surface step
+  lighter than the rail, with a faint accent rim but no glow. When the pointer
+  rests on the active tab the hints match and no hover surface is emitted;
 - `rail_cards` adds one clipped micro-card per trust-rail section at `z = -4`,
   with the elevated fill, a semantic accent hairline, and a small contact
   shadow; the pixelless header row carries the accent dot and muted label;
@@ -1316,6 +1329,22 @@ With Kitty graphics usable, the shell is planned by
   accent glow (stronger and wider while a turn runs);
 - `hero` adds a quiet accent halo and rim to the main card only while the
   landing page is visible.
+
+The rail model is text-free in the chrome plan. `LayoutAreas::top_rail` is two
+rows whenever pixel chrome is active and the terminal is at least 20 rows high;
+shorter terminals and text-only terminals keep one row, and the text renderer
+falls back to the same tab data with a `theme::TAB_ACTIVE` fill (or
+`theme::CURSOR_LINE` for hover). Each tab's hitbox is the full pill rectangle,
+so either row selects it and the hover tooltip anchors below the pill rather
+than over its detail row. Tabs are laid out left to right; a tab that would
+overrun the rail is clipped at the rail edge and its hitbox is clipped to match,
+so no hitbox ever extends outside the rail. Before laying out the tabs, the
+renderer reserves the right-aligned workspace/branch chip only when every tab
+still fits beside it. The pill's `ChromeSurface::clip` is the rail rectangle, so
+its glow and shadow can light the rail but cannot paint into the main card
+below. Both the active and hover keys are treated as content by the debounce,
+so moving the selection or the pointer never invalidates the rest of the chrome
+cache.
 
 `ChromeSurface` supports two declarative light effects: `shadow`/
 `ambient_shadow` for cast darkness and `glow` (a new `Glow { color, blur }`)

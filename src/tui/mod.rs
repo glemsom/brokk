@@ -924,6 +924,7 @@ impl App {
         } else {
             let hints = graphics::ShellChromeHints {
                 active_tab: self.active_tab_rect(),
+                hovered_tab: self.hover_tab_rect,
                 composer_focused: !self.picker.open,
                 composer_busy: self.active().is_busy(),
                 hero: self.welcome_visible(),
@@ -3275,6 +3276,8 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
 pub const DESK_MARGIN_MIN_WIDTH: u16 = 80;
 /// The minimum terminal height that can afford a one-cell desk margin.
 pub const DESK_MARGIN_MIN_HEIGHT: u16 = 24;
+/// Below this height the top rail collapses to a single row of tabs.
+pub const TWO_ROW_RAIL_MIN_HEIGHT: u16 = 20;
 
 /// Computes the layout, optionally inset by one cell on every side.
 ///
@@ -3284,6 +3287,23 @@ pub const DESK_MARGIN_MIN_HEIGHT: u16 = 24;
 /// room to read. Smaller terminals, and text-only terminals (which pass
 /// `false`), keep the flush composition.
 pub fn layout_with_desk(area: Rect, composer_rows: u16, chip_rows: u16, desk: bool) -> LayoutAreas {
+    // Desk layouts are the graphical shell, so they default to the two-row
+    // rail. Text-only callers pass `false` and keep the compact one-row rail.
+    layout_with_chrome(area, composer_rows, chip_rows, desk, desk)
+}
+
+/// Computes the layout with independent desk-margin and rail-height choices.
+///
+/// `two_row_rail` is the graphical-shell rail: each tab gets a name row and a
+/// role/status row. Text-only terminals keep the one-row rail, and terminals
+/// shorter than [`TWO_ROW_RAIL_MIN_HEIGHT`] collapse even with pixel chrome.
+pub fn layout_with_chrome(
+    area: Rect,
+    composer_rows: u16,
+    chip_rows: u16,
+    desk: bool,
+    two_row_rail: bool,
+) -> LayoutAreas {
     if area.width == 0 || area.height == 0 {
         return LayoutAreas::default();
     }
@@ -3310,7 +3330,14 @@ pub fn layout_with_desk(area: Rect, composer_rows: u16, chip_rows: u16, desk: bo
     let chip_rows = chip_rows.min(1);
     // Composer = pending chip + top border + text rows + bottom border + footer.
     let composer_height = composer_rows + 3 + chip_rows;
-    let top_height = 1.min(area.height);
+    // Two rows so each tab can carry a name and a role/status line; short
+    // terminals and text-only mode keep the one-row rail.
+    let top_height = if two_row_rail && area.height >= TWO_ROW_RAIL_MIN_HEIGHT {
+        2
+    } else {
+        1
+    }
+    .min(area.height);
     let composer_height = composer_height.min(area.height.saturating_sub(top_height));
     let available_body = area.height.saturating_sub(top_height + composer_height);
     // Leave a quiet gutter between the floating cards and the composer so
@@ -3399,7 +3426,13 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // side at comfortable sizes, so the cards' shadows can fade. Text-only
     // terminals keep the flush composition.
     let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
-    let mut areas = layout_with_desk(frame.area(), rows_wanted, chip_rows, pixel_chrome);
+    let mut areas = layout_with_chrome(
+        frame.area(),
+        rows_wanted,
+        chip_rows,
+        pixel_chrome,
+        pixel_chrome,
+    );
     frame.render_widget(
         Block::default().style(Style::default().bg(theme::BG)),
         frame.area(),
@@ -3472,6 +3505,20 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.update_inline_images();
 }
 
+/// The right-aligned workspace/branch chip, if the rail can afford it.
+fn workspace_chip(app: &App) -> Option<String> {
+    let workspace = app.deps.workspace.file_name()?.to_string_lossy();
+    if workspace.is_empty() {
+        return None;
+    }
+    let branch = app.trust.git_branch.trim();
+    Some(if branch.is_empty() {
+        format!("⌂ {workspace}")
+    } else {
+        format!("⌂ {workspace} · {branch}")
+    })
+}
+
 fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     let area = areas.top_rail;
     if area.width == 0 || area.height == 0 {
@@ -3481,75 +3528,144 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
     let rail = Block::default().style(theme::elevated());
     frame.render_widget(rail, area);
 
-    let row = Rect::new(area.x, area.y, area.width, 1);
+    let two_rows = area.height >= 2;
+    let inner_left = area.x.saturating_add(1);
+    let inner_right = area.right().saturating_sub(1);
 
-    let tabs_area = Rect::new(
-        row.x.saturating_add(1),
-        row.y,
-        row.width.saturating_sub(2),
-        1,
-    );
-    let mut x = tabs_area.x;
+    struct Prepared {
+        id: TabId,
+        name: String,
+        role: String,
+        width: u16,
+    }
+    let prepared: Vec<Prepared> = app
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            let active = index == app.active_tab;
+            let name = if active {
+                format!("▸ {}", tab.name)
+            } else {
+                tab.name.clone()
+            };
+            let marker = tab
+                .status
+                .marker()
+                .map(|glyph| format!(" {glyph}"))
+                .unwrap_or_default();
+            let role = format!("({}){marker}", tab.role);
+            let width = if two_rows {
+                name.width().max(role.width()) + 2
+            } else {
+                name.width() + role.width() + 3
+            };
+            Prepared {
+                id: tab.id,
+                name,
+                role,
+                width: width as u16,
+            }
+        })
+        .collect();
+
+    // Decide the chip before laying out the tabs: the chip is only drawn when
+    // every tab still fits beside it. Otherwise it is omitted rather than
+    // truncating the tab list.
+    let mut tabs_right = inner_right;
+    let mut chip = None;
+    if let Some(text) = workspace_chip(app) {
+        let chip_width = text.width() as u16;
+        let tabs_width = prepared
+            .iter()
+            .map(|item| u32::from(item.width) + 1)
+            .sum::<u32>()
+            .saturating_sub(1);
+        if chip_width > 0
+            && u32::from(inner_left) + tabs_width + 2 + u32::from(chip_width)
+                <= u32::from(inner_right)
+        {
+            tabs_right = inner_right.saturating_sub(chip_width.saturating_add(2));
+            chip = Some((text, chip_width));
+        }
+    }
+
+    let mut x = inner_left;
     let mut hitboxes = Vec::new();
-    for (index, tab) in app.tabs.iter().enumerate() {
+    for (index, item) in prepared.iter().enumerate() {
+        let remaining = tabs_right.saturating_sub(x);
+        if remaining < 3 {
+            break;
+        }
+        // A tab that runs past the rail is clipped to the edge, and its
+        // hitbox uses the same clipped width.
+        let width = item.width.min(remaining);
         let active = index == app.active_tab;
         let hovered = app.hover_tab_index == Some(index);
-        let label = if active {
-            format!(" ▸ {} ", tab.name)
-        } else {
-            format!(" {} ", tab.name)
-        };
-        let marker = tab
-            .status
-            .marker()
-            .map(|glyph| format!(" {glyph}"))
-            .unwrap_or_default();
-        let role = format!("({}){marker} ", tab.role);
-        // The rail has pixel chrome behind it, so active state lives in the
-        // foreground rather than a fill (see `theme::selection`). Without
-        // graphics, a tinted pill stands in for the pixel surface.
-        let label_style = if active && pixel_chrome {
+        let pill = Rect::new(x, area.y, width, area.height);
+        // Text mode supplies its own pill surface; pixel chrome draws the
+        // rounded fill behind the cells and the text stays foreground-only.
+        if !pixel_chrome && (active || hovered) {
+            let style = if active {
+                theme::tab_active()
+            } else {
+                theme::tab_hover()
+            };
+            frame.render_widget(Block::default().style(style), pill);
+        }
+        let label_style = if active {
             theme::accent_bold()
-        } else if active {
-            theme::tab_active()
         } else if hovered {
             theme::body()
         } else {
             theme::faint()
         };
-        let role_style = if tab.status != TabStatus::Idle {
-            tab.status.style()
+        let role_style = if app.tabs[index].status != TabStatus::Idle {
+            app.tabs[index].status.style()
         } else if active || hovered {
-            // Surface-free: `text()` carries PANEL and would paint a darker
-            // patch inside the elevated rail.
             theme::body()
         } else {
             theme::faint()
         };
-        let label_width = label.width() as u16;
-        let role_width = role.width() as u16;
-        let total = label_width + role_width;
-        if x + total > tabs_area.right() {
-            break;
-        }
-        frame.render_widget(
-            Paragraph::new(Span::styled(label, label_style)),
-            Rect::new(x, row.y, label_width, 1),
-        );
-        if role_width > 0 {
+
+        let text_width = width.saturating_sub(2);
+        if text_width > 0 {
+            let name_width = (item.name.width() as u16).min(text_width);
             frame.render_widget(
-                Paragraph::new(Span::styled(role, role_style)),
-                Rect::new(
-                    x + label_width,
-                    row.y,
-                    role_width.min(tabs_area.right() - x - label_width),
-                    1,
-                ),
+                Paragraph::new(Span::styled(item.name.clone(), label_style)),
+                Rect::new(x.saturating_add(1), area.y, name_width, 1),
             );
+            if two_rows {
+                let role_width = (item.role.width() as u16).min(text_width);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(item.role.clone(), role_style)),
+                    Rect::new(x.saturating_add(1), area.y.saturating_add(1), role_width, 1),
+                );
+            } else if name_width < text_width {
+                let role_x = x.saturating_add(1 + name_width + 1);
+                let role_width =
+                    (item.role.width() as u16).min(x.saturating_add(width).saturating_sub(role_x));
+                if role_width > 0 {
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(item.role.clone(), role_style)),
+                        Rect::new(role_x, area.y, role_width, 1),
+                    );
+                }
+            }
         }
-        hitboxes.push((Rect::new(x, row.y, total, 1), tab.id));
-        x += total + 1;
+        hitboxes.push((pill, item.id));
+        x = x.saturating_add(width + 1);
     }
+
+    if let Some((text, chip_width)) = chip {
+        let row = area.y.saturating_add(area.height.saturating_sub(1));
+        let x = inner_right.saturating_sub(chip_width);
+        frame.render_widget(
+            Paragraph::new(Span::styled(text, theme::faint())),
+            Rect::new(x, row, chip_width, 1),
+        );
+    }
+
     app.tab_hitboxes = hitboxes;
 }
 
@@ -3576,8 +3692,11 @@ fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
         return;
     }
     let x = anchor.x.min(frame_area.right().saturating_sub(width));
-    let y = if anchor.y + 3 < frame_area.bottom() {
-        anchor.y + 1
+    // The anchor is the full pill hitbox (two rows), so the tooltip starts
+    // below its bottom edge instead of covering the role/status row.
+    let below = anchor.y.saturating_add(anchor.height);
+    let y = if below.saturating_add(3) <= frame_area.bottom() {
+        below
     } else {
         anchor.y.saturating_sub(3)
     };
@@ -4381,6 +4500,20 @@ mod tests {
         buffer_text(&draw_buffer(app, width, height))
     }
 
+    /// Renders the frame and returns only the top-rail cells.
+    fn rail_text(app: &mut App, width: u16, height: u16) -> String {
+        let buffer = draw_buffer(app, width, height);
+        let rail = app.layout.top_rail;
+        let mut out = String::new();
+        for y in rail.y..rail.bottom() {
+            for x in rail.x..rail.right() {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     fn png_bytes(width: u32, height: u32) -> Vec<u8> {
         use image::{ImageFormat, Rgba, RgbaImage};
         let image = RgbaImage::from_pixel(width, height, Rgba([1, 2, 3, 255]));
@@ -4899,13 +5032,19 @@ mod tests {
         }
 
         assert!(app.chrome().is_applied(), "the shell returns after resize");
-        let resized_keys: Vec<String> = chrome_surfaces(&app)
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
-        let shell_keys: Vec<String> = shell.into_iter().map(|(key, _)| key).collect();
+        // Trust-rail micro-cards depend on the rail's current size class, so a
+        // resize may legitimately drop one (skills are the first to go). The
+        // shell itself must still be planned in full.
+        let shell_keys = |surfaces: Vec<(String, u32)>| -> Vec<String> {
+            surfaces
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| !key.starts_with("rail:"))
+                .collect()
+        };
         assert_eq!(
-            resized_keys, shell_keys,
+            shell_keys(chrome_surfaces(&app)),
+            shell_keys(shell),
             "every shell surface is planned again after the resize"
         );
         let viewport = Rect::new(0, 0, 100, 30);
@@ -5790,9 +5929,14 @@ mod tests {
             let full = Rect::new(0, 0, width, height);
             let areas = layout_with_desk(full, 2, 0, desk);
             assert_eq!(areas.viewport, full);
+            let rail_height = if desk && height >= TWO_ROW_RAIL_MIN_HEIGHT {
+                2
+            } else {
+                1
+            };
             assert_eq!(
                 areas.top_rail,
-                Rect::new(0, 0, width, 1),
+                Rect::new(0, 0, width, rail_height),
                 "{width}x{height} desk={desk} must stay flush"
             );
             assert_eq!(areas.main.x, 0);
@@ -5810,10 +5954,15 @@ mod tests {
     fn desk_and_flush_layouts_share_the_same_information_density() {
         let flush = layout_with_desk(Rect::new(0, 0, 120, 40), 2, 0, false);
         let desk = layout_with_desk(Rect::new(0, 0, 120, 40), 2, 0, true);
+        assert_eq!(flush.top_rail.height, 1, "text mode keeps the one-row rail");
+        assert_eq!(
+            desk.top_rail.height, 2,
+            "pixel chrome uses the two-row rail"
+        );
         assert_eq!(
             desk.main.height,
-            flush.main.height - 2,
-            "the one-cell top and bottom margin costs exactly two body rows"
+            flush.main.height - 3,
+            "the desk margin costs two body rows and the two-row rail costs one"
         );
         assert_eq!(
             desk.trust.width, flush.trust.width,
@@ -5898,54 +6047,92 @@ mod tests {
     fn active_tab_reads_as_a_pill_with_and_without_pixel_chrome() {
         let mut text_app = sample_app();
         let buffer = draw_buffer(&mut text_app, 120, 40);
-        let railed = &buffer[(text_app.layout.top_rail.x + 1, text_app.layout.top_rail.y)];
-        assert_eq!(railed.bg, theme::TAB_ACTIVE);
-        assert_eq!(railed.fg, theme::ACCENT);
+        let rail = text_app.layout.top_rail;
+        for y in rail.y..rail.bottom() {
+            let railed = &buffer[(rail.x + 1, y)];
+            assert_eq!(
+                railed.bg,
+                theme::TAB_ACTIVE,
+                "text mode tints the full two-row pill (row {y})"
+            );
+        }
+        let active_name = (rail.x..rail.right())
+            .find(|x| !buffer[(*x, rail.y)].symbol().trim().is_empty())
+            .expect("active tab name");
+        assert_eq!(buffer[(active_name, rail.y)].fg, theme::ACCENT);
 
         let mut pixel_app = graphical_app();
         draw(&mut pixel_app, 120, 40);
         draw(&mut pixel_app, 120, 40);
         let buffer = draw_buffer(&mut pixel_app, 120, 40);
-        let railed = &buffer[(pixel_app.layout.top_rail.x + 1, pixel_app.layout.top_rail.y)];
-        assert_ne!(
-            railed.bg,
-            theme::TAB_ACTIVE,
-            "the Kitty pill supplies the surface, so cells stay fill-free"
-        );
-        assert_eq!(railed.fg, theme::ACCENT);
+        let rail = pixel_app.layout.top_rail;
+        for y in rail.y..rail.bottom() {
+            let railed = &buffer[(rail.x + 1, y)];
+            assert_ne!(
+                railed.bg,
+                theme::TAB_ACTIVE,
+                "the Kitty pill supplies the surface, so cells stay fill-free (row {y})"
+            );
+        }
+        let active_name = (rail.x..rail.right())
+            .find(|x| !buffer[(*x, rail.y)].symbol().trim().is_empty())
+            .expect("active tab name");
+        assert_eq!(buffer[(active_name, rail.y)].fg, theme::ACCENT);
     }
 
     #[test]
-    fn top_rail_is_a_single_row_of_tabs() {
-        let mut app = sample_app();
-        let text = draw(&mut app, 120, 40);
-        let mut lines = text.lines();
-        let tabs_row = lines.next().expect("tab row");
-        let next_row = lines.next().expect("row below the tabs");
+    fn top_rail_is_a_two_row_rail_of_tabs() {
+        let mut app = graphical_app();
+        let rail = rail_text(&mut app, 120, 40);
+        let mut lines = rail.lines();
+        let name_row = lines.next().expect("tab name row");
+        let role_row = lines.next().expect("tab role row");
 
         assert!(
-            tabs_row.contains("▸ main (main orchestrator)"),
-            "tabs still render: {tabs_row}"
-        );
-        assert!(!tabs_row.contains("gpt-5"), "no model chip: {tabs_row}");
-        assert!(
-            !tabs_row.contains("kitty-gfx"),
-            "no renderer chip: {tabs_row}"
+            name_row.contains("▸ main"),
+            "the active tab name owns the first row: {name_row}"
         );
         assert!(
-            !tabs_row.contains("live 250ms"),
-            "no liveness suffix: {tabs_row}"
+            !name_row.contains("main orchestrator"),
+            "the role moves to the second row: {name_row}"
         );
         assert!(
-            !tabs_row.contains('⌂'),
-            "the top rail no longer shows the workspace: {tabs_row}"
+            role_row.contains("(main orchestrator)"),
+            "the role/status line owns the second row: {role_row}"
         );
         assert!(
-            !next_row.contains('⌂'),
-            "no second workspace row: {next_row}"
+            role_row.contains("⌂ workspace"),
+            "the workspace/branch chip is right-aligned on the detail row: {role_row}"
         );
+        assert!(
+            role_row.contains("main"),
+            "the chip carries the git branch: {role_row}"
+        );
+        assert!(!name_row.contains("gpt-5"), "no model chip: {name_row}");
+        assert!(
+            !name_row.contains("kitty-gfx"),
+            "no renderer chip: {name_row}"
+        );
+        assert_eq!(app.layout.top_rail.height, 2);
+        assert_eq!(
+            app.layout.main.y,
+            app.layout.top_rail.bottom(),
+            "the body starts right below the two-row tabs"
+        );
+    }
+
+    #[test]
+    fn short_terminals_collapse_the_top_rail_to_one_row() {
+        let areas = layout_with_chrome(Rect::new(0, 0, 120, 19), 2, 0, true, true);
+        assert_eq!(areas.top_rail.height, 1);
+        assert_eq!(areas.main.y, areas.top_rail.bottom());
+
+        let mut app = graphical_app();
+        let rail = rail_text(&mut app, 120, 19);
+        let rail_row = rail.lines().next().expect("one-row rail");
+        assert!(rail_row.contains("▸ main"), "{rail_row}");
+        assert!(rail_row.contains("(main orchestrator)"), "{rail_row}");
         assert_eq!(app.layout.top_rail.height, 1);
-        assert_eq!(app.layout.main.y, 1, "the body starts right below the tabs");
     }
 
     /// Every top-rail glyph must be legible against the rail's own surface.
@@ -5971,27 +6158,29 @@ mod tests {
             });
             let buffer = draw_buffer(&mut app, 120, 40);
 
-            let row = app.layout.top_rail.y;
+            let rail = app.layout.top_rail;
             let mut checked = 0usize;
-            for x in app.layout.top_rail.x..app.layout.top_rail.right() {
-                let cell = &buffer[(x, row)];
-                if cell.symbol().trim().is_empty() {
-                    continue;
+            for row in rail.y..rail.bottom() {
+                for x in rail.x..rail.right() {
+                    let cell = &buffer[(x, row)];
+                    if cell.symbol().trim().is_empty() {
+                        continue;
+                    }
+                    checked += 1;
+                    assert_eq!(
+                        cell.style().bg,
+                        Some(theme::ELEVATED),
+                        "top-rail glyph {:?} at x={x}, y={row} relies on a cell fill that pixel chrome hides",
+                        cell.symbol()
+                    );
+                    let fg = cell.style().fg.expect("top-rail glyph has a foreground");
+                    let ratio = contrast_ratio(fg, theme::ELEVATED);
+                    assert!(
+                        ratio >= 4.5,
+                        "top-rail glyph {:?} at x={x}, y={row} has only {ratio:.2}:1 contrast against the rail",
+                        cell.symbol()
+                    );
                 }
-                checked += 1;
-                assert_eq!(
-                    cell.style().bg,
-                    Some(theme::ELEVATED),
-                    "top-rail glyph {:?} at x={x} relies on a cell fill that pixel chrome hides",
-                    cell.symbol()
-                );
-                let fg = cell.style().fg.expect("top-rail glyph has a foreground");
-                let ratio = contrast_ratio(fg, theme::ELEVATED);
-                assert!(
-                    ratio >= 4.5,
-                    "top-rail glyph {:?} at x={x} has only {ratio:.2}:1 contrast against the rail",
-                    cell.symbol()
-                );
             }
             assert!(checked >= 20, "checked only {checked} top-rail glyphs");
         }
@@ -6057,15 +6246,59 @@ mod tests {
     }
 
     #[test]
-    fn narrow_terminals_hide_the_workspace_indicator_without_panicking() {
+    fn narrow_terminals_hide_the_trust_rail_without_panicking() {
         let mut app = sample_app();
         let text = draw(&mut app, 60, 20);
         assert_eq!(app.layout.trust.width, 0);
-        assert!(
-            !text.contains('⌂'),
-            "no workspace fallback when the rail is hidden: {text}"
-        );
         assert_eq!(text.lines().count(), 20);
+    }
+
+    #[test]
+    fn overflowing_tabs_stop_at_the_rail_edge_with_matching_hitboxes() {
+        let mut app = graphical_app();
+        for index in 0..8 {
+            app.tabs
+                .push(AgentTab::new(format!("worker-{index}"), "subagent"));
+        }
+        let _ = draw(&mut app, 40, 20);
+        let rail = app.layout.top_rail;
+
+        assert_eq!(rail.height, 2, "20 rows still affords two rows");
+        assert!(!app.tab_hitboxes.is_empty(), "tabs still render");
+        for (rect, _) in &app.tab_hitboxes {
+            assert_eq!(rect.y, rail.y);
+            assert_eq!(rect.height, rail.height, "hitbox covers the full pill");
+            assert!(rect.x >= rail.x);
+            assert!(
+                rect.right() <= rail.right(),
+                "hitbox {rect:?} must not spill past the rail {rail:?}"
+            );
+        }
+        for pair in app.tab_hitboxes.windows(2) {
+            assert!(
+                pair[0].0.right() <= pair[1].0.x,
+                "tabs and their hitboxes must not overlap: {:?}",
+                app.tab_hitboxes
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_chip_is_omitted_rather_than_truncating_many_tabs() {
+        let mut app = graphical_app();
+        for index in 0..6 {
+            app.tabs
+                .push(AgentTab::new(format!("worker-{index}"), "subagent"));
+        }
+        let rail = rail_text(&mut app, 60, 20);
+        assert!(
+            !rail.contains('⌂'),
+            "the chip is omitted when the tabs need the width: {rail}"
+        );
+        assert!(
+            rail.contains("worker-0"),
+            "the tab list is not shortened to make room for a chip: {rail}"
+        );
     }
 
     #[test]
@@ -6585,6 +6818,46 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_second_row_of_a_tab_pill_selects_it() {
+        let mut app = graphical_app();
+        app.tabs.push(AgentTab::new("researcher", "subagent"));
+        let _ = draw(&mut app, 120, 40);
+
+        let target = app.tab_hitboxes[1].0;
+        assert_eq!(target.height, 2, "the hitbox covers both pill rows");
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: target.x + 1,
+            row: target.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(mouse);
+
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active().name, "researcher");
+    }
+
+    #[test]
+    fn tab_status_markers_stay_visible_on_the_detail_row() {
+        let mut app = graphical_app();
+        let mut tab = AgentTab::new("researcher", "subagent");
+        tab.status = TabStatus::Running;
+        app.tabs.push(tab);
+        let buffer = draw_buffer(&mut app, 120, 40);
+
+        let rail = app.layout.top_rail;
+        let detail_row = rail.y + rail.height - 1;
+        let marker = (rail.x..rail.right())
+            .find(|x| buffer[(*x, detail_row)].symbol() == "●")
+            .expect("running marker is rendered on the detail row");
+        assert_eq!(
+            buffer[(marker, detail_row)].fg,
+            theme::ACCENT,
+            "the status marker keeps its semantic colour"
+        );
+    }
+
+    #[test]
     fn drag_select_copies_the_rendered_rows() {
         let mut app = sample_app();
         let _ = draw(&mut app, 120, 40);
@@ -6714,6 +6987,14 @@ mod tests {
 
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("researcher · subagent · running"), "{text}");
+        let tooltip_row = text
+            .lines()
+            .position(|line| line.contains("researcher · subagent · running"))
+            .expect("tooltip line");
+        assert!(
+            tooltip_row as u16 >= app.layout.top_rail.bottom(),
+            "the tooltip anchors below the full two-row pill, not inside it"
+        );
 
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Moved,
@@ -8529,6 +8810,76 @@ mod tests {
         let mut app = graphical_app();
         let text = draw(&mut app, 60, 20);
         insta::assert_snapshot!("graphical_frame_60x20", text);
+    }
+
+    #[test]
+    fn top_rail_idle_snapshot() {
+        let mut app = graphical_app();
+        let rail = rail_text(&mut app, 120, 40);
+        assert_eq!(app.layout.top_rail.height, 2);
+        insta::assert_snapshot!("top_rail_idle_120x40", rail);
+    }
+
+    #[test]
+    fn top_rail_hover_snapshot() {
+        let mut app = graphical_app();
+        app.tabs.push(AgentTab::new("researcher", "subagent"));
+        let _ = draw(&mut app, 120, 40);
+        let _ = draw(&mut app, 120, 40);
+        let hover = app.tab_hitboxes[1].0;
+        app.hover_tab_index = Some(1);
+        app.hover_tab_rect = Some(hover);
+        // One frame plans the hover pill, the next applies it after debounce.
+        let _ = rail_text(&mut app, 120, 40);
+        let rail = rail_text(&mut app, 120, 40);
+        assert!(
+            app.chrome()
+                .layer()
+                .placements()
+                .any(|placement| placement.key.0 == graphics::CHROME_HOVER_TAB_KEY),
+            "the hover pill is planned on the shared chrome layer"
+        );
+        insta::assert_snapshot!("top_rail_hover_120x40", rail);
+    }
+
+    #[test]
+    fn top_rail_active_subagent_snapshot() {
+        let mut app = graphical_app();
+        app.tabs.push(AgentTab::new("researcher", "subagent"));
+        app.active_tab = 1;
+        let rail = rail_text(&mut app, 120, 40);
+        assert_eq!(app.layout.top_rail.height, 2);
+        insta::assert_snapshot!("top_rail_active_120x40", rail);
+    }
+
+    #[test]
+    fn top_rail_long_names_snapshot() {
+        let mut app = graphical_app();
+        app.tabs.push(AgentTab::new(
+            "long-running-researcher",
+            "parallel researcher with a long role",
+        ));
+        let rail = rail_text(&mut app, 120, 40);
+        insta::assert_snapshot!("top_rail_long_names_120x40", rail);
+    }
+
+    #[test]
+    fn top_rail_many_tabs_snapshot() {
+        let mut app = graphical_app();
+        for index in 0..8 {
+            app.tabs
+                .push(AgentTab::new(format!("worker-{index}"), "subagent"));
+        }
+        let rail = rail_text(&mut app, 100, 24);
+        insta::assert_snapshot!("top_rail_many_tabs_100x24", rail);
+    }
+
+    #[test]
+    fn top_rail_narrow_snapshot() {
+        let mut app = graphical_app();
+        app.tabs.push(AgentTab::new("researcher", "subagent"));
+        let rail = rail_text(&mut app, 48, 20);
+        insta::assert_snapshot!("top_rail_narrow_48x20", rail);
     }
 
     fn conversation_app() -> App {

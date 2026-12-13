@@ -1,0 +1,6 @@
+---
+source: src/tui/mod.rs
+expression: rail
+---
+  ▸ main                                                                                                              
+  (main orchestrator)                                                                              ⌂ workspace · main

@@ -2,7 +2,7 @@
 source: src/tui/mission.rs
 expression: text
 ---
-  ▸ main (main orchestrator)   worker1 (subagent) ✓   worker2 (subagent) ✓                                              
+  ▸ main (main orchestrator)   worker1 (subagent) ✓   worker2 (subagent) ✓                           ⌂ workspace · main 
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
 │                                                                                      │  │                            │
 │                       ██████  ██████   ██████  ██   ██ ██   ██                       │  │                            │

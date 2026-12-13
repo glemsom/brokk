@@ -2,7 +2,7 @@
 source: src/tui/mod.rs
 expression: "draw(&mut failure, 120, 40)"
 ---
-  ▸ main (main orchestrator)                                                                                            
+  ▸ main (main orchestrator)                                                                         ⌂ workspace · main 
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
 │⌘ command 0 --flag · ✓ 2.5s · 2 lines                                                 │  │                            │
 │⌘ cargo test · ✖ exit 101 · 2.5s                                                      │  │                            │

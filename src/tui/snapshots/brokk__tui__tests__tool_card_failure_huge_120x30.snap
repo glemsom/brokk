@@ -2,7 +2,7 @@
 source: src/tui/mod.rs
 expression: "draw(&mut failure_huge, 120, 30)"
 ---
-  ▸ main (main orchestrator)                                                                                            
+  ▸ main (main orchestrator)                                                                         ⌂ workspace · main 
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
 │⌘ seq 30 · ✖ exit 101 · 2.5s                                                          │  │                            │
 │                                                                                      │  │                            │
