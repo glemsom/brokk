@@ -19,13 +19,13 @@ expression: "draw(&mut full, 120, 40)"
 │  │ output line 12                                                                  │  │ │                            │
 │  │ output line 13                                                                  │  │ │╭ TELEMETRY ───────────────╮│
 │  │ output line 14                                                                  │  │ ││Model  gpt-5              ││
-│  │ output line 15                                                                  │  │ ││Cache Hit  —              ││
-│  │ output line 16                                                                  │  │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│  │ output line 17                                                                  │  │ ││Turns  0 / 250            ││
-│  │ output line 18                                                                  │  │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│  │ output line 19                                                                  │  │ ││IN  —    OUT  —           ││
-│  │ output line 20                                                                  │  │ ││Ctx —/200.0k —            ││
-│  │ output line 21                                                                  │  │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│  │ output line 15                                                                  │  │ ││CONTEXT                  —││
+│  │ output line 16                                                                  │  │ ││— / 200.0k                ││
+│  │ output line 17                                                                  │  │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│  │ output line 18                                                                  │  │ ││TURNS   0 / 250 · 250 left││
+│  │ output line 19                                                                  │  │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│  │ output line 20                                                                  │  │ ││in — · out —              ││
+│  │ output line 21                                                                  │  │ ││                          ││
 │  │ output line 22                                                                  │  │ │╰──────────────────────────╯│
 │  │ output line 23                                                                  │  │ │                            │
 │  │ output line 24                                                                  │  │ │╭ SESSION & VCS PROVENANCE ╮│

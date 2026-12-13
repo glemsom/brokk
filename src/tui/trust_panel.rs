@@ -278,6 +278,44 @@ impl TrustInfo {
         }
     }
 
+    /// Turns still available under the session cap.
+    pub fn turns_left(&self) -> u32 {
+        self.turn_cap.saturating_sub(self.turns_used)
+    }
+
+    /// Tokens still free in the context window, or `None` before usage.
+    pub fn context_left_line(&self) -> Option<String> {
+        self.has_usage()
+            .then(|| format_tokens(self.context_window.saturating_sub(self.context_used)))
+    }
+
+    /// Cached tokens reported by the provider, when any.
+    pub fn cache_saved_line(&self) -> Option<String> {
+        self.cached_tokens.map(format_token_count)
+    }
+
+    /// Average tokens per turn (input + output), once turns exist.
+    pub fn tokens_per_turn_line(&self) -> Option<String> {
+        if !self.has_usage() || self.turns_used == 0 {
+            return None;
+        }
+        let total = self.tokens_in.saturating_add(self.tokens_out) as f64;
+        let per_turn = (total / self.turns_used as f64).round() as usize;
+        Some(format!("{}/turn", format_tokens(per_turn)))
+    }
+
+    /// The measured usage window, as a compact duration.
+    pub fn elapsed_line(&self) -> Option<String> {
+        self.elapsed.map(|elapsed| {
+            let seconds = elapsed.as_secs();
+            if seconds >= 60 {
+                format!("{}m {:02}s", seconds / 60, seconds % 60)
+            } else {
+                format!("{seconds}s")
+            }
+        })
+    }
+
     /// Output tokens per second over the measured usage window.
     ///
     /// Only available once the provider reports usage and time has elapsed;
@@ -615,108 +653,357 @@ fn model_line(info: &TrustInfo) -> Line<'static> {
     ])
 }
 
-fn cache_header(info: &TrustInfo) -> Line<'static> {
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| span.content.width()).sum()
+}
+
+/// Places `left` and `right` at opposite ends of one row, dropping `right`
+/// when both would not fit.
+fn edge_line(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: u16) -> Line<'static> {
+    let left_width = spans_width(&left);
+    let right_width = spans_width(&right);
+    if right.is_empty() || left_width + right_width + 1 > width as usize {
+        return Line::from(left);
+    }
+    let pad = width as usize - left_width - right_width;
+    let mut spans = left;
+    spans.push(Span::raw(" ".repeat(pad)));
+    spans.extend(right);
+    Line::from(spans)
+}
+
+fn split_columns(width: u16) -> (u16, u16, u16) {
+    const GUTTER: u16 = 1;
+    let left = width.saturating_sub(GUTTER) / 2;
+    (left, GUTTER, width.saturating_sub(left + GUTTER))
+}
+
+/// Two left-aligned columns, each ellipsized to its half of the row.
+fn dual_text_line(
+    left: String,
+    left_style: Style,
+    right: String,
+    right_style: Style,
+    width: u16,
+) -> Line<'static> {
+    let (left_width, gutter, right_width) = split_columns(width);
+    let left = ellipsize(&left, left_width);
+    let right = ellipsize(&right, right_width);
+    let pad = (left_width as usize).saturating_sub(left.width()) + gutter as usize;
     Line::from(vec![
-        Span::styled("Cache Hit  ", theme::muted()),
-        Span::styled(info.cache_line(), theme::accent_bold()),
+        Span::styled(left, left_style),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(right, right_style),
     ])
 }
 
-fn token_line(info: &TrustInfo) -> Line<'static> {
-    Line::from(vec![
-        Span::styled("IN  ", theme::muted()),
-        Span::styled(info.tokens_in_line(), theme::accent_bold()),
-        Span::styled("    OUT  ", theme::muted()),
-        Span::styled(info.tokens_out_line(), theme::accent_bold()),
-    ])
+fn dual_bar_line(
+    left: f64,
+    right: f64,
+    width: u16,
+    left_color: Color,
+    right_color: Color,
+) -> Line<'static> {
+    let (left_width, gutter, right_width) = split_columns(width);
+    let mut spans = bar_spans(left, left_width as usize, left_color);
+    spans.push(Span::raw(" ".repeat(gutter as usize)));
+    spans.extend(bar_spans(right, right_width as usize, right_color));
+    Line::from(spans)
 }
 
-fn derived_line(info: &TrustInfo) -> Line<'static> {
-    let mut spans = Vec::new();
-    if let Some(rate) = info.tok_per_sec_line() {
-        spans.push(Span::styled(rate, theme::accent()));
+fn gauge_style(color: Color) -> Style {
+    Style::default().fg(color).add_modifier(Modifier::BOLD)
+}
+
+/// Joins `·`-separated groups in priority order, keeping only those that fit.
+fn packed_line(groups: &[Vec<Span<'static>>], width: u16) -> Line<'static> {
+    let width = width as usize;
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    for group in groups {
+        let group_width = spans_width(group);
+        let extra = if spans.is_empty() {
+            group_width
+        } else {
+            3 + group_width
+        };
+        if used + extra > width {
+            continue;
+        }
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", theme::muted()));
+            used += 3;
+        }
+        spans.extend(group.iter().cloned());
+        used += group_width;
     }
     Line::from(spans)
 }
 
-fn context_line(info: &TrustInfo) -> Line<'static> {
+fn percent_text(info: &TrustInfo) -> String {
+    info.context_usage_percent()
+        .map(|percent| format!("{percent:.1}%"))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn context_used_text(info: &TrustInfo) -> String {
     let used = if info.has_usage() {
         format_tokens(info.context_used)
     } else {
         "—".to_string()
     };
-    let percent = info
-        .context_usage_percent()
-        .map(|percent| format!("{percent:.1}%"))
-        .unwrap_or_else(|| "—".to_string());
-    Line::from(vec![
-        Span::styled("Context ", theme::muted()),
-        Span::styled(used, theme::text()),
-        Span::styled(" / ", theme::muted()),
-        Span::styled(format_tokens(info.context_window), theme::text()),
-        Span::styled(" · ", theme::muted()),
-        Span::styled(percent, theme::context()),
-    ])
+    format!("{used} / {}", format_tokens(info.context_window))
 }
 
-fn context_line_compact(info: &TrustInfo) -> Line<'static> {
-    let used = if info.has_usage() {
-        format_tokens(info.context_used)
-    } else {
-        "—".to_string()
-    };
-    let percent = info
-        .context_usage_percent()
-        .map(|percent| format!("{percent:.1}%"))
-        .unwrap_or_else(|| "—".to_string());
-    Line::from(vec![
-        Span::styled("Ctx ", theme::muted()),
-        Span::styled(used, theme::text()),
-        Span::styled("/", theme::muted()),
-        Span::styled(format_tokens(info.context_window), theme::text()),
-        Span::styled(" ", theme::muted()),
-        Span::styled(percent, theme::context()),
-    ])
+fn context_free_text(info: &TrustInfo) -> Option<String> {
+    info.context_left_line().map(|left| format!("{left} free"))
 }
 
-/// Fits token in/out and context onto one row for the shortest telemetry
-/// cards, where a separate token row would not fit. Falls back to the token
-/// pair alone when even the labelled form would clip.
-fn compact_usage_line(info: &TrustInfo, width: u16) -> Line<'static> {
-    let percent = info
-        .context_usage_percent()
-        .map(|percent| format!("{percent:.1}%"))
-        .unwrap_or_else(|| "—".to_string());
-    let tokens_in = info.tokens_in_line();
-    let tokens_out = info.tokens_out_line();
-    let pair = format!("{tokens_in}/{tokens_out}");
-    let labelled = format!("Ctx {percent} · {pair}");
-    let with_unit = format!("Ctx {percent} · tok {pair}");
-    if with_unit.width() <= width as usize {
-        Line::from(vec![
-            Span::styled("Ctx ", theme::muted()),
-            Span::styled(percent, theme::context()),
-            Span::styled(" · tok ", theme::muted()),
-            Span::styled(tokens_in, theme::accent_bold()),
-            Span::styled("/", theme::muted()),
-            Span::styled(tokens_out, theme::accent_bold()),
-        ])
-    } else if labelled.width() <= width as usize {
-        Line::from(vec![
-            Span::styled("Ctx ", theme::muted()),
-            Span::styled(percent, theme::context()),
-            Span::styled(" · ", theme::muted()),
-            Span::styled(tokens_in, theme::accent_bold()),
-            Span::styled("/", theme::muted()),
-            Span::styled(tokens_out, theme::accent_bold()),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(tokens_in, theme::accent_bold()),
-            Span::styled("/", theme::muted()),
-            Span::styled(tokens_out, theme::accent_bold()),
-        ])
+fn context_summary(info: &TrustInfo) -> String {
+    match context_free_text(info) {
+        Some(free) => format!("{} · {free}", percent_text(info)),
+        None => percent_text(info),
     }
+}
+
+fn turns_ratio_text(info: &TrustInfo) -> String {
+    format!("{} / {}", info.turns_used, info.turn_cap)
+}
+
+fn turns_left_text(info: &TrustInfo) -> String {
+    format!("{} left", info.turns_left())
+}
+
+fn model_left(info: &TrustInfo) -> Vec<Span<'static>> {
+    vec![
+        Span::styled("Model  ", theme::muted()),
+        Span::styled(info.model.clone(), theme::accent_bold()),
+    ]
+}
+
+fn speed_right(info: &TrustInfo) -> Vec<Span<'static>> {
+    info.tok_per_sec_line()
+        .map(|rate| vec![Span::styled(rate, theme::accent())])
+        .unwrap_or_default()
+}
+
+fn model_speed_line(info: &TrustInfo, width: u16) -> Line<'static> {
+    edge_line(model_left(info), speed_right(info), width)
+}
+
+fn cache_chip(info: &TrustInfo) -> Option<Vec<Span<'static>>> {
+    info.cache_hit_percent()
+        .map(|percent| vec![Span::styled(format!("{percent:.0}%c"), theme::accent())])
+}
+
+fn token_groups(info: &TrustInfo, width: u16, include_cache: bool) -> Vec<Vec<Span<'static>>> {
+    let mut groups = vec![
+        vec![
+            Span::styled("in ", theme::muted()),
+            Span::styled(info.tokens_in_line(), theme::accent_bold()),
+        ],
+        vec![
+            Span::styled("out ", theme::muted()),
+            Span::styled(info.tokens_out_line(), theme::accent_bold()),
+        ],
+    ];
+    if include_cache {
+        groups.extend(cache_chip(info));
+    }
+    if width >= 41 {
+        if let Some(saved) = info.cache_saved_line() {
+            groups.push(vec![Span::styled(format!("saved {saved}"), theme::muted())]);
+        }
+    }
+    groups
+}
+
+fn derived_groups(info: &TrustInfo, include_speed: bool) -> Vec<Vec<Span<'static>>> {
+    let mut groups = Vec::new();
+    if include_speed {
+        groups.extend(speed_right(info).into_iter().map(|span| vec![span]));
+    }
+    if let Some(elapsed) = info.elapsed_line() {
+        groups.push(vec![
+            Span::styled("elapsed ", theme::muted()),
+            Span::styled(elapsed, theme::text()),
+        ]);
+    }
+    if let Some(per_turn) = info.tokens_per_turn_line() {
+        groups.push(vec![Span::styled(per_turn, theme::muted())]);
+    }
+    groups
+}
+
+fn gauge_header(label: &str, value: &str, width: u16, color: Color) -> Line<'static> {
+    edge_line(
+        vec![Span::styled(label.to_string(), gauge_style(color))],
+        vec![Span::styled(value.to_string(), gauge_style(color))],
+        width,
+    )
+}
+
+/// Side-by-side gauges for the widest rails.
+fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
+    let context_fraction = info.context_fraction();
+    let turn_fraction = info.turns_fraction();
+    let context_color = context_color(context_fraction);
+    let turns_color = turns_color(turn_fraction);
+    let turns_summary = match info.tok_per_sec_line() {
+        Some(rate) => format!("{} · {rate}", turns_left_text(info)),
+        None => turns_left_text(info),
+    };
+    vec![
+        model_line(info),
+        dual_text_line(
+            "CONTEXT".to_string(),
+            gauge_style(context_color),
+            "TURNS".to_string(),
+            gauge_style(turns_color),
+            width,
+        ),
+        dual_text_line(
+            context_used_text(info),
+            theme::text(),
+            turns_ratio_text(info),
+            theme::text(),
+            width,
+        ),
+        dual_bar_line(
+            context_fraction,
+            turn_fraction,
+            width,
+            context_color,
+            turns_color,
+        ),
+        dual_text_line(
+            context_summary(info),
+            gauge_style(context_color),
+            turns_summary,
+            theme::muted(),
+            width,
+        ),
+        Line::from(""),
+        packed_line(&token_groups(info, width, true), width),
+        packed_line(&derived_groups(info, false), width),
+    ]
+}
+
+/// Stacked gauges for tall-but-narrow rails.
+fn layout_full(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
+    let context_fraction = info.context_fraction();
+    let turn_fraction = info.turns_fraction();
+    let context_color = context_color(context_fraction);
+    let turns_color = turns_color(turn_fraction);
+    let turns_header = format!("{} · {}", turns_ratio_text(info), turns_left_text(info));
+    vec![
+        model_speed_line(info, width),
+        gauge_header("CONTEXT", &percent_text(info), width, context_color),
+        edge_line(
+            vec![Span::styled(context_used_text(info), theme::text())],
+            context_free_text(info)
+                .map(|free| vec![Span::styled(free, theme::muted())])
+                .unwrap_or_default(),
+            width,
+        ),
+        bar_line(context_fraction, width, context_color),
+        edge_line(
+            vec![Span::styled("TURNS", gauge_style(turns_color))],
+            vec![Span::styled(turns_header, theme::muted())],
+            width,
+        ),
+        bar_line(turn_fraction, width, turns_color),
+        packed_line(&token_groups(info, width, true), width),
+        packed_line(&derived_groups(info, false), width),
+    ]
+}
+
+/// Compact gauges with a header and bar per budget.
+fn layout_compact(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> {
+    let context_fraction = info.context_fraction();
+    let turn_fraction = info.turns_fraction();
+    let context_color = context_color(context_fraction);
+    let turns_color = turns_color(turn_fraction);
+    let turns_header = format!("{} · {}", turns_ratio_text(info), turns_left_text(info));
+    let mut lines = vec![
+        model_speed_line(info, width),
+        gauge_header("CONTEXT", &percent_text(info), width, context_color),
+        bar_line(context_fraction, width, context_color),
+        edge_line(
+            vec![Span::styled("TURNS", gauge_style(turns_color))],
+            vec![Span::styled(turns_header, theme::muted())],
+            width,
+        ),
+        bar_line(turn_fraction, width, turns_color),
+    ];
+    if height >= 6 {
+        lines.push(packed_line(&token_groups(info, width, true), width));
+    }
+    if height >= 7 {
+        lines.push(packed_line(&derived_groups(info, true), width));
+    }
+    lines
+}
+
+/// Inline meters for the shortest rails.
+fn layout_tiny(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> {
+    let context_fraction = info.context_fraction();
+    let turn_fraction = info.turns_fraction();
+    let context_color = context_color(context_fraction);
+    let turns_color = turns_color(turn_fraction);
+    let left = model_left(info);
+    let mut right = cache_chip(info).unwrap_or_default();
+    let speed = speed_right(info);
+    if !speed.is_empty() {
+        let combined = spans_width(&right)
+            + usize::from(!right.is_empty())
+            + spans_width(&speed)
+            + spans_width(&left)
+            + 1;
+        if combined <= width as usize {
+            if !right.is_empty() {
+                right.push(Span::raw(" "));
+            }
+            right.extend(speed);
+        } else if right.is_empty() {
+            right = speed;
+        }
+    }
+    let mut lines = vec![edge_line(left, right, width)];
+    let context_value = match (info.context_usage_percent(), width >= 34) {
+        (Some(percent), true) => match context_free_text(info) {
+            Some(free) => format!("{percent:.1}% · {free}"),
+            None => format!("{percent:.1}%"),
+        },
+        (Some(percent), false) => format!("{percent:.1}%"),
+        (None, _) => "—".to_string(),
+    };
+    lines.push(compact_metric_line(
+        "Ctx",
+        &context_value,
+        context_fraction,
+        width,
+        context_color,
+    ));
+    let turns_value = format!(
+        "{}/{} · {} left",
+        info.turns_used,
+        info.turn_cap,
+        info.turns_left()
+    );
+    lines.push(compact_metric_line(
+        "Turns",
+        &turns_value,
+        turn_fraction,
+        width,
+        turns_color,
+    ));
+    if height >= 4 {
+        let mut groups = token_groups(info, width, false);
+        groups.extend(derived_groups(info, false));
+        lines.push(packed_line(&groups, width));
+    }
+    lines
 }
 
 fn bar_line(fraction: f64, width: u16, color: Color) -> Line<'static> {
@@ -784,80 +1071,15 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let context_fraction = info.context_fraction();
-    let turn_fraction = info.turns_fraction();
     let width = inner.width;
-    let turns_label = if width < 32 {
-        format!("Turns  {} / {}", info.turns_used, info.turn_cap)
-    } else {
-        info.turns_line()
-    };
-    let context = if width < 34 {
-        context_line_compact(info)
-    } else {
-        context_line(info)
-    };
-    let lines = if inner.height >= 9 {
-        vec![
-            model_line(info),
-            cache_header(info),
-            bar_line(info.cache_fraction(), width, theme::ACCENT),
-            Line::from(Span::styled(turns_label.clone(), theme::muted())),
-            bar_line(turn_fraction, width, turns_color(turn_fraction)),
-            token_line(info),
-            derived_line(info),
-            context.clone(),
-            bar_line(context_fraction, width, context_color(context_fraction)),
-        ]
+    let lines = if inner.height >= 8 && width >= 38 {
+        layout_wide(info, width)
     } else if inner.height >= 8 {
-        vec![
-            model_line(info),
-            cache_header(info),
-            bar_line(info.cache_fraction(), width, theme::ACCENT),
-            Line::from(Span::styled(turns_label.clone(), theme::muted())),
-            bar_line(turn_fraction, width, turns_color(turn_fraction)),
-            token_line(info),
-            context.clone(),
-            bar_line(context_fraction, width, context_color(context_fraction)),
-        ]
+        layout_full(info, width)
+    } else if inner.height >= 5 {
+        layout_compact(info, width, inner.height)
     } else {
-        let turns = format!("{} / {}", info.turns_used, info.turn_cap);
-        let context_value = info
-            .context_usage_percent()
-            .map(|percent| format!("{percent:.1}%"))
-            .unwrap_or_else(|| "—".to_string());
-        let mut lines = vec![model_line(info)];
-        if inner.height >= 3 {
-            lines.push(compact_metric_line(
-                "Cache",
-                &info.cache_line(),
-                info.cache_fraction(),
-                width,
-                theme::ACCENT,
-            ));
-        }
-        if inner.height >= 4 {
-            lines.push(compact_metric_line(
-                "Turns",
-                &turns,
-                turn_fraction,
-                width,
-                turns_color(turn_fraction),
-            ));
-        }
-        if inner.height >= 5 {
-            lines.push(token_line(info));
-            lines.push(compact_metric_line(
-                "Context",
-                &context_value,
-                context_fraction,
-                width,
-                context_color(context_fraction),
-            ));
-        } else {
-            lines.push(compact_usage_line(info, width));
-        }
-        lines
+        layout_tiny(info, width, inner.height)
     };
 
     frame.render_widget(
@@ -1442,7 +1664,7 @@ mod tests {
     }
 
     #[test]
-    fn short_rails_keep_the_model_and_cache_visible() {
+    fn short_rails_keep_the_model_and_budget_visible() {
         let text = draw(&populated(), 120, 20);
         let lines: Vec<&str> = text.lines().collect();
         let title = lines
@@ -1455,12 +1677,9 @@ mod tests {
                 .is_some_and(|line| line.contains("gpt-5")),
             "model leads telemetry: {text}"
         );
-        assert!(
-            lines
-                .get(title + 2)
-                .is_some_and(|line| line.contains("Cache")),
-            "cache stays visible on short rails: {text}"
-        );
+        assert!(text.contains("84%c"), "cache chip stays visible: {text}");
+        assert!(text.contains("Ctx"), "context meter stays visible: {text}");
+        assert!(text.contains("Turns"), "turn meter stays visible: {text}");
     }
 
     #[test]
@@ -1471,9 +1690,27 @@ mod tests {
         info.tokens_out = 50_000;
         let text = draw(&info, 80, 24);
         assert!(
-            text.contains("Ctx 99.9% · 250.0k/50.0k"),
+            text.contains("in 250.0k · out 50.0k"),
             "large values fit the compact row: {text}"
         );
+    }
+
+    #[test]
+    fn budget_helpers_expose_headroom_and_rates() {
+        let mut sample = populated();
+        sample.context_used = 55_100;
+        assert_eq!(sample.context_left_line().as_deref(), Some("144.9k"));
+        assert_eq!(sample.turns_left(), 36);
+        assert_eq!(sample.tokens_per_turn_line().as_deref(), Some("4.0k/turn"));
+        assert_eq!(sample.cache_saved_line().as_deref(), Some("40.6k"));
+        assert_eq!(sample.elapsed_line().as_deref(), Some("10s"));
+
+        let empty = info("bubblewrap");
+        assert_eq!(empty.context_left_line(), None);
+        assert_eq!(empty.turns_left(), 250);
+        assert_eq!(empty.tokens_per_turn_line(), None);
+        assert_eq!(empty.cache_saved_line(), None);
+        assert_eq!(empty.elapsed_line(), None);
     }
 
     #[test]

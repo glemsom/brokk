@@ -19,9 +19,9 @@ expression: text
 │             workspace  /tmp/brokk-tui-tests/workspace             │ │                            │
 │                  sandbox  bubblewrap · isolated                   │ │╭ TELEMETRY ───────────────╮│
 │                                                                   │ ││Model  gpt-5              ││
-│                                                                   │ ││Cache — ▱▱▱▱▱▱▱▱▱▱        ││
-│                                                                   │ ││Turns 0 / 250 ▱▱▱▱▱▱▱▱▱▱  ││
-│╭ @ files src/ · 3 matches ───────────────────────────────────────╮│ ││Ctx — · tok —/—           ││
+│                                                                   │ ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
+│                                                                   │ ││Turns 0/250 · 250 left ▱▱▱││
+│╭ @ files src/ · 3 matches ───────────────────────────────────────╮│ ││in — · out —              ││
 ││▸   📁  src/tui/                                                  ││ │╰──────────────────────────╯│
 ││    📄  src/main.rs                                               ││ │                            │
 ││    📄  src/tui/mod.rs                                            ││ │                            │

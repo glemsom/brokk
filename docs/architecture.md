@@ -506,9 +506,12 @@ The TUI owns:
   settled but never count as successful. Auto-close never touches main, keeps
   the completion toast alive, and leaves the manager's job and answer intact.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
-- right rail: trust panel with model, posture, cache hit, tokens in/out,
-  context bar, turns/cap, tok/s when available, workspace name + session
-  GUID/temp with copy affordances, git branch, and skills invoked with U/W.
+- right rail: trust panel with model and posture, context and turn budgets
+  rendered as gauges with headroom, token in/out plus cache hit and cached
+  tokens, tok/s and elapsed measured time when available, workspace name +
+  session GUID/temp with copy affordances, git branch, and skills invoked with
+  U/W. Wide rails place the two gauges side by side; short rails fall back to
+  inline meters.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
   busy queue chip; Enter sends. A row of image chips (type, size, remove with
   Ctrl+X) appears above the composer while attachments are pending; the busy
