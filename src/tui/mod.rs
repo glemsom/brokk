@@ -6392,6 +6392,14 @@ mod tests {
         app
     }
 
+    /// A completed card with pinned timing and `count` output lines.
+    fn completed_tool_card(call_id: &str, command: &str, count: usize, exit_code: i32) -> ToolCard {
+        let mut card =
+            ToolCard::new(call_id, command, 120).with_fixed_elapsed(Duration::from_millis(2500));
+        card.finish(tool_outcome_with_lines(count, exit_code));
+        card
+    }
+
     fn click(app: &mut App, hit: &Hitbox) -> AppAction {
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -7889,25 +7897,18 @@ mod tests {
             draw(&mut success, 120, 30)
         );
 
-        let mut failure_card = ToolCard::new("call-failure", "cargo test", 120)
-            .with_fixed_elapsed(Duration::from_millis(2500));
-        failure_card.finish(tool_outcome_with_lines(2, 101));
-        let mut failure = tool_card_app(failure_card);
+        let mut failure = tool_card_app(completed_tool_card("call-failure", "cargo test", 2, 101));
         insta::assert_snapshot!("tool_card_failure_120x30", draw(&mut failure, 120, 30));
 
-        let mut failure_tail_card = ToolCard::new("call-failure-tail", "seq 10", 120)
-            .with_fixed_elapsed(Duration::from_millis(2500));
-        failure_tail_card.finish(tool_outcome_with_lines(10, 101));
-        let mut failure_tail = tool_card_app(failure_tail_card);
+        let mut failure_tail =
+            tool_card_app(completed_tool_card("call-failure-tail", "seq 10", 10, 101));
         insta::assert_snapshot!(
             "tool_card_failure_tail_120x30",
             draw(&mut failure_tail, 120, 30)
         );
 
-        let mut failure_huge_card = ToolCard::new("call-failure-huge", "seq 30", 120)
-            .with_fixed_elapsed(Duration::from_millis(2500));
-        failure_huge_card.finish(tool_outcome_with_lines(30, 101));
-        let mut failure_huge = tool_card_app(failure_huge_card);
+        let mut failure_huge =
+            tool_card_app(completed_tool_card("call-failure-huge", "seq 30", 30, 101));
         insta::assert_snapshot!(
             "tool_card_failure_huge_120x30",
             draw(&mut failure_huge, 120, 30)
@@ -7922,15 +7923,10 @@ mod tests {
         let mut pointer = tool_card_app(pointer_card);
         insta::assert_snapshot!("tool_card_pointer_120x30", draw(&mut pointer, 120, 30));
 
-        let mut empty_card = ToolCard::new("call-empty", "false", 120)
-            .with_fixed_elapsed(Duration::from_millis(2500));
-        empty_card.finish(tool_outcome_with_lines(0, 101));
-        let mut empty = tool_card_app(empty_card);
+        let mut empty = tool_card_app(completed_tool_card("call-empty", "false", 0, 101));
         insta::assert_snapshot!("tool_card_empty_120x30", draw(&mut empty, 120, 30));
 
-        let mut retry_card = ToolCard::new("call-retry", "cargo test", 120)
-            .with_fixed_elapsed(Duration::from_millis(2500));
-        retry_card.finish(tool_outcome_with_lines(2, 101));
+        let retry_card = completed_tool_card("call-retry", "cargo test", 2, 101);
         let retry_call =
             RetryCall::new("call-retry", "cargo test", tool_outcome_with_lines(2, 101));
         let mut retry = tool_card_app(retry_card);

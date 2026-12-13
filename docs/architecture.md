@@ -960,9 +960,10 @@ this rule rather than re-deriving it.
     non-inline output shows only its `→ path` pointer; empty output adds no body
     rows at all.
 
-Expanding a quiet row shows the framed card for that call; a quiet-success card
-always carries a `collapse` control, even when its output is too short to be
-collapsible, so the row can be restored. Actions live on the card edges.
+Expanding a quiet row shows the framed card for that call, with the full output
+and a size-labelled `… N lines · collapse` control; a quiet-success card always
+carries a collapse control, even when its output is too short to be collapsible
+or empty, so the row can be restored. Actions live on the card edges.
 `[copy cmd]` sits on the header's right edge; `[↻ retry]` joins it only for a
 failed call whose turn has ended. The header degrades on narrow terminals by
 dropping the timeout and right-edge actions and, before the status badge itself,
@@ -976,8 +977,9 @@ directly instead of only through a full render. The policy is ordered: non-inlin
 output yields its pointer, empty output yields nothing, an expanded card yields
 all lines, and an unexpanded quiet success yields nothing. A failure, timeout,
 or interrupt that is not expanded shows the last `PREVIEW_TAIL_ROWS` (6) lines
-when the output fits within `COLLAPSE_THRESHOLD_ROWS` (12), prefixed by a faint
-`… N lines hidden` marker whose count is exact. Larger output shows the first
+when the output is longer than that but still within
+`COLLAPSE_THRESHOLD_ROWS` (12), prefixed by a faint exact `… N lines hidden`
+marker; shorter failures fit whole with no marker. Larger output shows the first
 and last `PREVIEW_EDGE_ROWS` (2) lines around a faint `⋮ N lines elided` marker,
 never a wall of leading lines.
 
