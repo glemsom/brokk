@@ -1049,7 +1049,7 @@ cannot cover it.
 - `templates/system_prompt.md` is versioned and rendered with workspace,
   branch, date, tool docs, escape-hatch docs, sandbox writable paths, posture,
   network description, write scope, and the skill catalog. Snapshot tests use a
-  fixture catalog and fixed date/paths.
+  fixture catalog and fixed workspace/branch/date values.
   `prompt::system_prompt_with_catalog(workspace, sandbox, catalog)` renders an
   explicit catalog and is used at startup; `prompt::system_prompt(workspace,
   sandbox)` is the no-catalog convenience wrapper. `PromptContext` + `render`

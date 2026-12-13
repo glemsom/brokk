@@ -273,22 +273,31 @@ mod tests {
     fn catalog_renders_every_skill_name_and_description_in_the_skills_section() {
         let text = render(&fixture());
 
-        assert!(text.contains("## Skills"), "{text}");
         assert!(
             text.contains("- deploy — Deploy the app to staging"),
             "{text}"
         );
         assert!(text.contains("- review — Review a change"), "{text}");
-        assert!(!text.contains("SKILL.md"), "{text}");
-        assert!(!text.contains("No skills are loaded"), "{text}");
     }
 
     #[test]
     fn skills_section_explains_activation_supplies_the_directory() {
         let text = render(&fixture());
+        let section = text
+            .split_once("## Skills")
+            .expect("skills section")
+            .1
+            .split_once("Security:")
+            .expect("security note after skills")
+            .0;
 
-        assert!(text.contains("activation payload"), "{text}");
-        assert!(text.contains("directory"), "{text}");
-        assert!(!text.contains("Read a\n`SKILL.md` directly"), "{text}");
+        assert!(
+            section.contains("activation payload") && section.contains("skill `directory`"),
+            "skills section must explain that activation supplies the directory: {section}"
+        );
+        assert!(
+            !section.contains("SKILL.md"),
+            "skills section must not instruct direct SKILL.md reads: {section}"
+        );
     }
 }

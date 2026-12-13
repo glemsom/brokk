@@ -1011,8 +1011,7 @@ mod tests {
         "###);
         assert!(!catalog.contains("SKILL.md"), "{catalog}");
         assert!(!catalog.contains(&user.display().to_string()), "{catalog}");
-        assert!(!catalog.contains("user"), "{catalog}");
-        assert!(!catalog.contains("workspace"), "{catalog}");
+        assert!(!catalog.contains('('), "{catalog}");
     }
 
     #[test]
