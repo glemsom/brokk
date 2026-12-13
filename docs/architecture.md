@@ -863,32 +863,45 @@ as a card while the surrounding text keeps the normal `tui-markdown` pipeline.
 `bash` calls are first-class status cards in `tui/transcript.rs`. Each card
 keeps a `ToolCard` (stable call id, exact command, timeout, start `Instant`, and
 optional completion outcome) in its own tab, so a `ToolCallFinished` event updates
-the same block without losing the running timer. The card renders:
+the same block without losing the running timer. Every card is one framed
+object on the elevated surface, using the same `markdown.rs` card-frame helper
+(top border, body row, bottom border) as fenced code cards, with a symmetric
+two-cell inset on both sides. The card renders:
 
-- a `⌘ bash` header and the exact command with a `$ ` prompt;
-- a running line with a live elapsed timer and timeout, or a success/failure
-  badge with exit code (interrupted/timed-out/signal states included). Success
-  uses the healthy palette, failures the error palette;
-- the captured output as ordinary selectable rows.
+- one header row carrying `⌘ bash`, the live status badge, elapsed time, and
+  (when there is room) the timeout: `● running 1.2s`, `✓ exit 0 · 1.2s`,
+  `✖ exit 1 · 2.5s`, or the interrupted/timed-out/signal variants. Only the
+  badge is semantically coloured — success uses the healthy palette, nonzero
+  exits the error palette, and interrupted/timed-out/signal states the muted
+  palette — while the frame stays neutral;
+- the exact command as the first body row with a `$ ` prompt;
+- the captured output as ordinary selectable rows, wrapped inside the card's
+  inner width so the right border never breaks.
+
+Actions live on the card edges. `[copy cmd]` sits on the header's right edge;
+`[↻ retry]` joins it only for a failed call whose turn has ended. The header
+degrades on narrow terminals by dropping the timeout and right-edge actions
+and, before the status badge itself, the `⌘ bash` identity prefix; clipped
+runs end in an ellipsis. The status badge is the last thing to go. The command
+rows keep their exact-copy hitbox, so clicking the command still copies the raw
+command byte-for-byte without the prompt, gutters, borders, or escapes.
 
 Output longer than `COLLAPSE_THRESHOLD_ROWS` (12 logical lines) collapses by
-default to a head preview plus an exact `N lines hidden · expand` control at the
-end of the card. Expanding shows the full output and a `N lines · collapse`
+default to a head preview plus an exact `… N lines hidden · expand` control on
+the bottom border. Expanding shows the full output and a `… N lines · collapse`
 control. The hidden count is the number of logical output lines not in the
 preview. Both controls are `HitboxAction::Expand`/`Collapse` with the call id as
 key, so activation flows through the existing interaction registry. Expansion
 state lives in the tab's `expanded_calls` set, keyed by call id rather than row
-position, so scrolling, streaming deltas, tab switches, and resizes preserve it. The command
-row registers a `HitboxAction::Copy(exact command)`; copied text never includes
-the prompt, gutters, or escapes. Running timers are derived from `Instant` on
+position, so scrolling, streaming deltas, tab switches, and resizes preserve it. Running timers are derived from `Instant` on
 render and the transcript cache keys on whole elapsed seconds, so they update in
 place without reparsing on every frame. Tests can pin `ToolCard::fixed_elapsed`
 for deterministic snapshots.
 
 ### Retry on failed tool calls
 
-A failed `bash` card offers a `↻ retry failed call` control once its turn has
-ended. Failure state is captured on `ToolCallFinished` into a `RetryCall`
+A failed `bash` card offers a `[↻ retry]` control on its header once its turn
+has ended. Failure state is captured on `ToolCallFinished` into a `RetryCall`
 record keyed by the stable provider call id (`AgentTab::retry_calls`), holding
 the exact command and `BashOutcome`; the card itself only exposes
 `HitboxAction::Retry { call_id }` when the tab is idle, so a running turn never
