@@ -85,6 +85,14 @@ note against `example-mockup.png` when performing this checklist.
 - [ ] `F3` opens mission control with one card per tab. Up/Down, Enter, click,
       Esc, and a second `F3` behave as documented. With one tab the overlay still
       works. The palette's mission-control entry opens the same overlay.
+- [ ] `Ctrl+W` and the palette's "Close tab" close the active subagent tab but
+      never main. Closing a finished tab removes it at once; closing a running
+      one cancels its turn and removes the tab when it settles. The nearest
+      surviving tab (preferring the left neighbour) becomes active.
+- [ ] In mission control, `x`/`Delete` closes the selected subagent and the
+      card's `×` affordance does the same without focusing it. `X` closes every
+      finished subagent tab and leaves running and main tabs alone. Main has no
+      close affordance.
 - [ ] Spawn two or three subagents. Completion/failure raises at most three
       toasts, oldest first; hovering pauses dismissal, leaving resumes it, and a
       click focuses the target tab and dismisses that toast. Toasts never cover

@@ -33,6 +33,8 @@ pub enum PaletteAction {
     MainTab,
     /// Open mission control (`F3`).
     MissionControl,
+    /// Close the active subagent tab (`Ctrl+W`).
+    CloseTab,
     /// Copy the visible transcript rows.
     CopyTranscript,
     /// Copy the session GUID.
@@ -90,6 +92,12 @@ const ENTRIES: &[PaletteEntry] = &[
         label: "Mission control",
         shortcut: "F3",
         action: PaletteAction::MissionControl,
+    },
+    PaletteEntry {
+        group: "Navigation",
+        label: "Close tab",
+        shortcut: "Ctrl+W",
+        action: PaletteAction::CloseTab,
     },
     PaletteEntry {
         group: "Session",
@@ -578,6 +586,20 @@ mod tests {
         assert_eq!(
             palette.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
             PaletteOutcome::Close
+        );
+    }
+
+    #[test]
+    fn close_tab_entry_mirrors_ctrl_w() {
+        let mut palette = open_palette();
+        type_text(&mut palette, "close tab");
+
+        let hit = palette.selected_match().expect("close tab entry");
+        assert_eq!(hit.entry.label, "Close tab");
+        assert_eq!(hit.entry.shortcut, "Ctrl+W");
+        assert_eq!(
+            palette.handle_key(key(KeyCode::Enter)),
+            PaletteOutcome::Run(PaletteAction::CloseTab)
         );
     }
 

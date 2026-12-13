@@ -117,7 +117,7 @@ Invoke a skill with: brokk ctl skill <name>  (paths below also point at supporti
 ```
 
 ### Terminal UI
-- Top rail: Showing agent tabs. (We always have the first as the main agent, subagents will follow after that). Support mouse click. Each tab shows the agent's name and a short role/description
+- Top rail: Showing agent tabs. (We always have the first as the main agent, subagents will follow after that). Support mouse click. Each tab shows the agent's name and a short role/description. Subagent tabs can be closed with `Ctrl+W`, the palette's "Close tab", or mission control; the main tab is never closable. Closing a running subagent cancels it and removes its tab when the turn settles; closing a finished one removes it immediately. Closing is UI-only and the job's answer stays retrievable by the main agent
 - Main window: This is where the conversation with the LLM provider is shown. Support rendering markdown,
 - Right-side rail as a **trust panel**: cache hit percentage, total tokens in/out, current context window size (used / window, %), turns used / session cap, session GUID, session temp path, git branch, skills invoked this session (name + `U`/`W` source marker: user vs workspace override), and sandbox posture (`bubblewrap` versus `unsafe`). Posture text states the network is **shared/unfiltered** (matching `--share-net`), never "filtered". Derived metrics (cost estimate, tok/s) are shown only when the provider reports the underlying usage
     - Right rail also shows the face of brokk (face.png)
