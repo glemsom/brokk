@@ -732,13 +732,16 @@ pub fn plan_shell_chrome_with(
         });
     }
 
-    let contact_shadow = Shadow {
+    // Every card in the shell casts the same shadow. The main window, trust
+    // rail, and composer share these values so the layering reads as one
+    // surface rather than three differently lit panes.
+    let card_shadow = Shadow {
         dx: 0,
         dy: 2,
         blur: 4,
         color: palette.shadow,
     };
-    let ambient_shadow = Shadow {
+    let card_ambient_shadow = Shadow {
         dx: 0,
         dy: 8,
         blur: 20,
@@ -824,8 +827,8 @@ pub fn plan_shell_chrome_with(
             gradient: Some(palette.fill_deep),
             border: palette.border,
             border_gradient: Some(palette.border_bottom),
-            shadow: Some(contact_shadow),
-            ambient_shadow: Some(ambient_shadow),
+            shadow: Some(card_shadow),
+            ambient_shadow: Some(card_ambient_shadow),
             // The landing page gets a quiet emitted-light halo behind the
             // wordmark card; conversation frames keep the plain shadow.
             glow: hints.hero.then_some(Glow {
@@ -862,18 +865,8 @@ pub fn plan_shell_chrome_with(
             gradient: Some(palette.fill_deep),
             border: palette.border,
             border_gradient: Some(palette.border_bottom),
-            shadow: Some(Shadow {
-                dx: 0,
-                dy: 1,
-                blur: 3,
-                color: palette.shadow,
-            }),
-            ambient_shadow: Some(Shadow {
-                dx: 0,
-                dy: 6,
-                blur: 16,
-                color: Rgba::new(0, 0, 0, 50),
-            }),
+            shadow: Some(card_shadow),
+            ambient_shadow: Some(card_ambient_shadow),
             glow: None,
             clip: None,
             rim: None,
@@ -901,18 +894,8 @@ pub fn plan_shell_chrome_with(
             gradient: Some(palette.fill),
             border: palette.border,
             border_gradient: Some(palette.border_bottom),
-            shadow: Some(Shadow {
-                dx: 0,
-                dy: 2,
-                blur: 4,
-                color: Rgba::new(0, 0, 0, 170),
-            }),
-            ambient_shadow: Some(Shadow {
-                dx: 0,
-                dy: 10,
-                blur: 24,
-                color: Rgba::new(0, 0, 0, 65),
-            }),
+            shadow: Some(card_shadow),
+            ambient_shadow: Some(card_ambient_shadow),
             glow,
             // The gutter belongs to the main card's shadow. Keep the
             // focus/busy halo inside the composer so emitted cyan light does
@@ -2152,6 +2135,25 @@ mod tests {
             surface(&spec, CHROME_COMPOSER_KEY).rim.is_some(),
             "the composer carries the single accent rim"
         );
+    }
+
+    #[test]
+    fn shell_cards_cast_the_same_shadow() {
+        let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
+        let spec = plan_shell_chrome(&layout, ChromePalette::brand());
+        let main = surface(&spec, CHROME_MAIN_KEY);
+        let trust = surface(&spec, CHROME_TRUST_KEY);
+        let composer = surface(&spec, CHROME_COMPOSER_KEY);
+        for (name, card) in [("trust", trust), ("composer", composer)] {
+            assert_eq!(
+                card.shadow, main.shadow,
+                "the {name} contact shadow matches the main window"
+            );
+            assert_eq!(
+                card.ambient_shadow, main.ambient_shadow,
+                "the {name} ambient shadow matches the main window"
+            );
+        }
     }
 
     #[test]

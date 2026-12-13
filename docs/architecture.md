@@ -693,8 +693,9 @@ trust rail, and composer, and a dimmed backdrop plus elevated card while an
 overlay owns the frame. Card borders carry a static vertical brand gradient so
 every surface reads as finished without any focus-dependent styling. Each card
 also reserves shadow bleed outside its layout rectangle and renders an ambient
-shadow plus a tight contact shadow into it; the composer adds one low-alpha
-accent rim along the top edge.
+shadow plus a tight contact shadow into it. The main window, trust rail, and
+composer share one ambient/contact pair so their edges read as a single lit
+surface; the composer adds one low-alpha accent rim along the top edge.
 
 When pixel chrome is active the renderers keep the cell border rectangle for
 layout but leave its border cells blank, so the Kitty hairline is the only
