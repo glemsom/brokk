@@ -505,6 +505,8 @@ pub struct StatusLine {
 /// The layout computed for one frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LayoutAreas {
+    /// Full terminal viewport, including the desk margin.
+    pub viewport: Rect,
     /// Top rail (tabs and workspace name).
     pub top_rail: Rect,
     /// Main conversation window including its border.
@@ -3258,9 +3260,46 @@ pub fn layout(area: Rect, composer_rows: u16) -> LayoutAreas {
 
 /// Computes the layout with an optional one-row pending chip above the
 /// composer.
+///
+/// This is the text-only (flush) composition. Pixel chrome uses
+/// [`layout_with_desk`] so a one-cell desk margin can surround the cards.
 pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> LayoutAreas {
+    layout_with_desk(area, composer_rows, chip_rows, false)
+}
+
+/// The minimum terminal size that can afford a one-cell desk margin.
+pub const DESK_MARGIN_MIN_WIDTH: u16 = 80;
+/// The minimum terminal height that can afford a one-cell desk margin.
+pub const DESK_MARGIN_MIN_HEIGHT: u16 = 24;
+
+/// Computes the layout, optionally inset by one cell on every side.
+///
+/// `desk` asks for the floating-card composition: when the terminal is at
+/// least [`DESK_MARGIN_MIN_WIDTH`] by [`DESK_MARGIN_MIN_HEIGHT`], the whole
+/// shell is inset by one cell so the dark desk and the cards' shadows have
+/// room to read. Smaller terminals, and text-only terminals (which pass
+/// `false`), keep the flush composition.
+pub fn layout_with_desk(area: Rect, composer_rows: u16, chip_rows: u16, desk: bool) -> LayoutAreas {
     if area.width == 0 || area.height == 0 {
         return LayoutAreas::default();
+    }
+    let viewport = area;
+    let desk = desk && area.width >= DESK_MARGIN_MIN_WIDTH && area.height >= DESK_MARGIN_MIN_HEIGHT;
+    let area = if desk {
+        Rect::new(
+            area.x.saturating_add(1),
+            area.y.saturating_add(1),
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        )
+    } else {
+        area
+    };
+    if area.width == 0 || area.height == 0 {
+        return LayoutAreas {
+            viewport,
+            ..LayoutAreas::default()
+        };
     }
 
     let composer_rows = composer_rows.clamp(2, 8);
@@ -3334,6 +3373,7 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
     };
 
     LayoutAreas {
+        viewport,
         top_rail,
         main,
         main_inner: Rect::default(),
@@ -3351,7 +3391,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     let attachment_rows = u16::from(!app.attachments.is_empty());
     let queue_rows = u16::from(!app.active().queue.is_empty());
     let chip_rows = attachment_rows + queue_rows;
-    let mut areas = layout_with_chip(frame.area(), rows_wanted, chip_rows);
+    // Pixel chrome floats the shell on a desk: one cell of margin on every
+    // side at comfortable sizes, so the cards' shadows can fade. Text-only
+    // terminals keep the flush composition.
+    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let mut areas = layout_with_desk(frame.area(), rows_wanted, chip_rows, pixel_chrome);
     frame.render_widget(
         Block::default().style(Style::default().bg(theme::BG)),
         frame.area(),
@@ -3363,7 +3407,6 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // The face is a pixel surface too, but it now goes through the shared
     // graphics layer. With graphics off (or unusable) the rail keeps its text
     // fallback instead of drawing through a second image protocol.
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
     // One overlay selection style: filled accent bar with chrome off, foreground
     // emphasis with it on (see `theme::selection`).
     let overlay_selection = theme::selection(pixel_chrome);
@@ -5087,13 +5130,22 @@ mod tests {
             .placements()
             .find(|placement| placement.key.0 == graphics::CHROME_TRUST_KEY)
             .expect("trust card");
+        // The trust card hugs the desk's right edge, so its two-column bleed
+        // is clamped to the single desk cell there, while the left side gets
+        // the full bleed into the main/rail gutter.
+        let viewport = app.layout.viewport;
+        let card = app.layout.trust;
+        let left = 2.min(card.x.saturating_sub(viewport.x));
+        let right = 2.min(viewport.right().saturating_sub(card.right()));
+        let top = 1.min(card.y.saturating_sub(viewport.y));
+        let bottom = 1.min(viewport.bottom().saturating_sub(card.bottom()));
         assert_eq!(
             trust.mode,
             graphics::PlacementMode::Absolute {
-                x: app.layout.trust.x.saturating_sub(2),
-                y: app.layout.trust.y.saturating_sub(1),
-                w: app.layout.trust.width.saturating_add(2),
-                h: app.layout.trust.height.saturating_add(2),
+                x: card.x.saturating_sub(left),
+                y: card.y.saturating_sub(top),
+                w: card.width.saturating_add(left).saturating_add(right),
+                h: card.height.saturating_add(top).saturating_add(bottom),
             }
         );
 
@@ -5662,6 +5714,85 @@ mod tests {
                 .any(|effect| matches!(effect, effects::Effect::CleanupGraphics)),
             "terminal cleanup is emitted: {recorded:?}"
         );
+    }
+
+    #[test]
+    fn wide_layouts_float_the_shell_on_a_one_cell_desk() {
+        let full = Rect::new(0, 0, 120, 40);
+        let areas = layout_with_desk(full, 2, 0, true);
+        assert_eq!(areas.viewport, full, "the viewport covers the whole frame");
+        let desk = Rect::new(1, 1, 118, 38);
+        for (name, rect) in [
+            ("top rail", areas.top_rail),
+            ("main", areas.main),
+            ("trust", areas.trust),
+            ("composer", areas.composer_input),
+            ("footer", areas.footer),
+        ] {
+            assert!(
+                rect.x >= desk.x
+                    && rect.y >= desk.y
+                    && rect.right() <= desk.right()
+                    && rect.bottom() <= desk.bottom(),
+                "{name} {rect:?} must sit inside the desk {desk:?}"
+            );
+        }
+        assert_eq!(areas.top_rail.x, 1);
+        assert_eq!(areas.top_rail.y, 1);
+        assert_eq!(areas.top_rail.width, 118);
+        assert_eq!(areas.composer_input.x, 1);
+        assert_eq!(areas.composer_input.width, 118);
+        assert_eq!(areas.footer.bottom(), 39, "one desk row below the footer");
+        assert_eq!(areas.main.x, 1, "one desk column left of the main card");
+        assert_eq!(
+            areas.trust.right(),
+            119,
+            "one desk column right of the trust card"
+        );
+    }
+
+    #[test]
+    fn short_narrow_and_text_only_layouts_stay_flush() {
+        for (width, height, desk) in [
+            (79, 24, true),
+            (80, 23, true),
+            (60, 20, true),
+            (120, 40, false),
+        ] {
+            let full = Rect::new(0, 0, width, height);
+            let areas = layout_with_desk(full, 2, 0, desk);
+            assert_eq!(areas.viewport, full);
+            assert_eq!(
+                areas.top_rail,
+                Rect::new(0, 0, width, 1),
+                "{width}x{height} desk={desk} must stay flush"
+            );
+            assert_eq!(areas.main.x, 0);
+            assert_eq!(areas.footer.width, width);
+            assert_eq!(areas.footer.bottom(), height);
+            if areas.trust.width > 0 {
+                assert_eq!(areas.trust.right(), width);
+            } else {
+                assert_eq!(areas.main.width, width);
+            }
+        }
+    }
+
+    #[test]
+    fn desk_and_flush_layouts_share_the_same_information_density() {
+        let flush = layout_with_desk(Rect::new(0, 0, 120, 40), 2, 0, false);
+        let desk = layout_with_desk(Rect::new(0, 0, 120, 40), 2, 0, true);
+        assert_eq!(
+            desk.main.height,
+            flush.main.height - 2,
+            "the one-cell top and bottom margin costs exactly two body rows"
+        );
+        assert_eq!(
+            desk.trust.width, flush.trust.width,
+            "the margin must not steal transcript columns at this width"
+        );
+        assert_eq!(desk.main.x, flush.main.x + 1, "only the origin moves");
+        assert_eq!(desk.main.width, flush.main.width - 2);
     }
 
     #[test]
@@ -8332,6 +8463,44 @@ mod tests {
         let mut app = sample_app();
         let text = draw(&mut app, 120, 20);
         insta::assert_snapshot!("frame_120x20", text);
+    }
+
+    // The graphical frames prove the desk margin and floating composition at
+    // wide (180x50), normal (120x40), narrow (60x20), and short (120x20)
+    // sizes. Text-only frames above stay flush and unchanged.
+    #[test]
+    fn graphical_frame_180x50_snapshot() {
+        let mut app = graphical_app();
+        let text = draw(&mut app, 180, 50);
+        insta::assert_snapshot!("graphical_frame_180x50", text);
+    }
+
+    #[test]
+    fn graphical_frame_120x40_snapshot() {
+        let mut app = graphical_app();
+        let text = draw(&mut app, 120, 40);
+        insta::assert_snapshot!("graphical_frame_120x40", text);
+    }
+
+    #[test]
+    fn graphical_frame_80x24_snapshot() {
+        let mut app = graphical_app();
+        let text = draw(&mut app, 80, 24);
+        insta::assert_snapshot!("graphical_frame_80x24", text);
+    }
+
+    #[test]
+    fn graphical_frame_120x20_snapshot() {
+        let mut app = graphical_app();
+        let text = draw(&mut app, 120, 20);
+        insta::assert_snapshot!("graphical_frame_120x20", text);
+    }
+
+    #[test]
+    fn graphical_frame_60x20_snapshot() {
+        let mut app = graphical_app();
+        let text = draw(&mut app, 60, 20);
+        insta::assert_snapshot!("graphical_frame_60x20", text);
     }
 
     fn conversation_app() -> App {

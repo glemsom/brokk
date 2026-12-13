@@ -35,9 +35,15 @@ note against `example-mockup.png` when performing this checklist.
 - [ ] Launch Brokk at 120x40 and at 80x24. The top rail is one row of tabs, the
       main window is bordered, the trust rail is on the right at wide widths and
       hidden below 72 columns, and the composer sits at the bottom with its
-      footer hint.
+      footer hint. At 80x24 and larger the whole shell is inset by one cell on
+      every side; at 60x20 or 120x20 it is flush.
+- [ ] The desk is visibly darker than the panels, and the panels are visibly
+      darker than the rail/composer. The desk surrounds the cards at 120x40 and
+      180x50.
 - [ ] The shell matches `example-mockup.png`'s intent: top rail, main window,
       trust rail, composer, layered chrome when graphics are supported.
+- [ ] Every card shows a one-pixel steel highlight along its top edge; the
+      composer and landing-page hero keep their accent rim.
 - [ ] The active tab sits in a translucent accent pill with a soft cyan glow,
       and switching tabs moves the pill without retransmitting the other cards.
 - [ ] The landing page shows a cyan→violet wordmark ramp and a quiet accent
@@ -48,9 +54,12 @@ note against `example-mockup.png` when performing this checklist.
 - [ ] The main window and trust rail share a bottom edge, with a one-row
       gutter above the composer and a two-column gutter between the cards. The
       main shadow fills the gutter on the landing page and after the first
-      prompt when the composer turns busy; the composer glow stays inside its own
-      card instead of washing the shadow out, and never paints over the
-      transcript.
+      prompt when the composer turns busy; the composer shadow/glow fades up
+      into the gutter but stops at the main card's bottom edge, and never paints
+      over the transcript.
+- [ ] At 120x40, all four sides of the main, trust, rail, and composer cards
+      show a shadow fade inside the desk margin; no shadow is clipped flat at
+      the terminal edge.
 - [ ] The active-tab glow is a quiet half-strength accent rather than a bright
       bloom.
 - [ ] Gauge fills brighten toward their leading edge and every card keeps its
