@@ -1098,6 +1098,25 @@ pub fn render_chrome_png_in(surface: &ChromeSurface, canvas: Rect, cell: CellSiz
     // before the shadows that are allowed to darken its outer edge.
     if let Some(glow) = surface.glow {
         let blur = f32::from(glow.blur).max(0.5);
+        // The glow is only drawn outside the card body, so its natural reach
+        // is bounded by the canvas. When the blur is wider than the bleed the
+        // halo would otherwise stop dead at the canvas edge and read as a
+        // flat, boxy band in the narrow gutter between adjacent cards (the
+        // landing-page halo did exactly that beside the trust rail). Fade the
+        // halo to nothing over whatever room the canvas actually has.
+        let canvas_right = f32::from(canvas.width) * f32::from(cell.width);
+        let canvas_bottom = f32::from(canvas.height) * f32::from(cell.height);
+        let left_room = body_left;
+        let right_room = (canvas_right - (body_left + body_width)).max(0.0);
+        let top_room = body_top;
+        let bottom_room = (canvas_bottom - (body_top + body_height)).max(0.0);
+        let edge_fade = |distance: f32, room: f32| -> f32 {
+            if room <= 0.0 || room >= blur {
+                1.0
+            } else {
+                (distance / room).clamp(0.0, 1.0)
+            }
+        };
         for y in 0..height {
             for x in 0..width {
                 let body_coverage = rounded_rect_coverage(
@@ -1124,7 +1143,13 @@ pub fn render_chrome_png_in(surface: &ChromeSurface, canvas: Rect, cell: CellSiz
                 let falloff = (1.0 - distance / blur).clamp(0.0, 1.0);
                 // Squaring the falloff keeps the halo concentrated at the
                 // edge instead of washing the whole card background.
-                let coverage = falloff * falloff * (1.0 - body_coverage);
+                let center_x = x as f32 + 0.5;
+                let center_y = y as f32 + 0.5;
+                let canvas_fade = edge_fade(center_x, left_room)
+                    .min(edge_fade(canvas_right - center_x, right_room))
+                    .min(edge_fade(center_y, top_room))
+                    .min(edge_fade(canvas_bottom - center_y, bottom_room));
+                let coverage = falloff * falloff * (1.0 - body_coverage) * canvas_fade;
                 if coverage <= 0.0 {
                     continue;
                 }
@@ -2227,6 +2252,40 @@ mod tests {
         let pixel = decoded.get_pixel(x, y);
         assert!(pixel[3] > 0, "glow reaches the bleed outside the card");
         assert!(pixel[2] > pixel[0], "the halo keeps the accent hue");
+    }
+
+    #[test]
+    fn glow_fades_instead_of_clipping_at_the_canvas_edge() {
+        // A blur wider than the reserved bleed used to paint a flat, boxy
+        // halo right up to the canvas edge (visible in the gutter beside the
+        // trust rail on the landing page).
+        let mut surface = spec(10, 4).surfaces.pop().unwrap();
+        surface.shadow = None;
+        surface.ambient_shadow = None;
+        surface.glow = Some(Glow {
+            color: Rgba::new(46, 230, 246, 220),
+            blur: 64,
+        });
+        let cell = CellSize {
+            width: 8,
+            height: 16,
+        };
+        let png = render_chrome_png(&surface, cell);
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        let canvas_x = surface.rect.x.saturating_sub(surface.bleed_x);
+        let body_left = u32::from(surface.rect.x - canvas_x) * u32::from(cell.width)
+            + u32::from(surface.inset_px);
+        let body_right = body_left + u32::from(surface.rect.width) * u32::from(cell.width)
+            - u32::from(surface.inset_px) * 2;
+        let y = decoded.height() / 2;
+        let near_card = decoded.get_pixel(body_right + 1, y)[3];
+        let at_canvas_edge = decoded.get_pixel(decoded.width() - 1, y)[3];
+        assert!(near_card > 0, "the halo still starts at the card edge");
+        assert!(
+            at_canvas_edge < near_card / 4,
+            "the halo fades out by the canvas edge instead of being cut off: \
+             {at_canvas_edge} vs {near_card}"
+        );
     }
 
     #[test]

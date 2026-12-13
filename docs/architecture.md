@@ -1215,8 +1215,11 @@ With Kitty graphics usable, the shell is planned by
 `ChromeSurface` supports two declarative light effects: `shadow`/
 `ambient_shadow` for cast darkness and `glow` (a new `Glow { color, blur }`)
 for emitted colour. Glows are painted before shadows and use a squared falloff
-outside the rounded body, so they read as light rather than a fill. Cards carry
-a `fill` → `fill_deep` vertical gradient, overlay cards carry an accent rim and
+outside the rounded body, so they read as light rather than a fill. When a
+glow's blur is wider than the surface's bleed (for example the landing-page
+halo in the two-column gutter), the renderer fades it to nothing within the
+canvas instead of letting it stop dead at the canvas edge as a flat band.
+Cards carry a `fill` → `fill_deep` vertical gradient, overlay cards carry an accent rim and
 glow, and the active-tab pill is treated as content by the debounce: moving it
 on a tab switch never invalidates the rest of the chrome cache. The main card
 paints below the rail, trust rail, and composer (`z = -6`) so its shadow bleed
