@@ -712,8 +712,10 @@ This is why the same inner rectangles drive transcript, composer, and rail
 geometry in both modes.
 
 The trust rail uses the same rule one level down. `tui/trust_panel.rs` returns a
-`RailRender` — the provenance copy hitboxes plus one `RailCard` per section —
-and the shell passes the cards to the plan through `ShellChromeHints`. Each card
+`RailRender` — the provenance copy hitboxes plus one `graphics::RailCard` per
+section — and the shell passes the cards to the plan through
+`ShellChromeHints`. The card type lives in `graphics.rs` beside
+`ChromeSurface`, so the graphics layer stays independent of the trust renderer. Each card
 becomes a rounded `ChromeSurface` at `z = -4` (above the trust card, below the
 face and text) with the elevated fill one step above the trust card, a
 `fill` gradient, a low-alpha border gradient in the section's semantic accent, a
@@ -767,7 +769,7 @@ impl GraphicsLayer {
 }
 pub struct ChromeSurface { /* key, rect, z, radius, inset, bleed_x, bleed_y,
                              fill, gradient, border, border_gradient,
-                             shadow, ambient_shadow, rim */ }
+                             shadow, ambient_shadow, glow, clip, glow_clip, rim */ }
 pub struct ChromeSpec { pub viewport: Rect, pub surfaces: Vec<ChromeSurface> }
 pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec;
 pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec;
@@ -848,13 +850,14 @@ Integration rules:
 - A full-screen clear is treated as deleting every image. ratatui performs its
   autoresize (and the resulting full-screen clear) inside `terminal.draw`, and
   the graphics protocol treats a clear as removing all placements. The event
-  loop therefore forwards `Event::Resize` to `App::handle_resize` (and any
-  explicit `terminal.clear()` site to `App::note_full_screen_clear`); after the
-  next successful draw, before the frame's effects are flushed,
-  `ChromeController::revalidate` and `InlineImageController::revalidate`
-  re-emit `a=p` places for the surfaces still in the applied plan. No PNG is
-  retransmitted: the ids and cached transmissions survive the clear. A plan
-  that the resize itself invalidated (changed geometry) is not re-placed; it
+  loop therefore forwards `Event::Resize` to `App::handle_resize` and records
+  the startup `terminal.clear()` (and any later explicit `terminal.clear()`
+  site) through `App::note_full_screen_clear`; after the next successful draw,
+  before the frame's effects are flushed, `ChromeController::revalidate(viewport)`
+  and `InlineImageController::revalidate` re-emit `a=p` places for the surfaces
+  still in the applied plan. No PNG is retransmitted: the ids and cached
+  transmissions survive the clear. A plan that the resize itself invalidated
+  (changed geometry, or a different recorded viewport) is not re-placed; it
   waits for the normal debounce and regenerates at the new size. Revalidation
   assumes `Place` is sufficient for ids the terminal still holds; if a terminal
   discards the transmitted data itself, the next plan regeneration retransmits
@@ -878,12 +881,19 @@ between roles, not merely a monotonic ordering.
 
 Spacing rules:
 
-- `layout_with_desk(area, composer_rows, chip_rows, desk)` owns the shell
-  geometry. It always records `viewport = area`.
-- When `desk` is true and the viewport is at least 80 columns by 24 rows, the
-  shell is inset by one cell on all four sides. Below either threshold, or for
-  text-only terminals (the render path passes `desk = pixel_chrome`), the
-  composition stays flush.
+- `layout_with_chrome(area, composer_rows, chip_rows, mode)` owns the shell
+  geometry for one [`ShellMode`]: `Flush` is the text-only composition and
+  `Chrome` is the pixel-chrome shell. It always records `viewport = area`.
+  `layout`, `layout_with_chip`, and `layout_with_desk(bool)` are thin
+  compatibility wrappers that select a mode.
+- In `ShellMode::Chrome` the shell is inset by one cell on all four sides when
+  the viewport is at least `DESK_MARGIN_MIN_WIDTH` (80) by
+  `DESK_MARGIN_MIN_HEIGHT` (24). The two-row rail is a separate threshold:
+  `TWO_ROW_RAIL_MIN_HEIGHT` (20) rows. A wide-but-short graphical terminal can
+  therefore keep the tall rail without the desk margin, and below either
+  threshold the corresponding decoration drops out.
+- `ShellMode::Flush` always keeps the flush composition and the one-row rail,
+  so text-only terminals are byte-identical to the pre-elevation shell.
 - The desk margin costs at most two rows and two columns and drops out below
   80x24, so narrow and short terminals pay nothing for decoration.
 - The existing two-column main/rail gutter and one-row gutter above the
@@ -1305,12 +1315,12 @@ wordmark, gauge fills, and pixel chrome share one ramp primitive. The wide
 wordmark is a five-row cyan→violet ramp; gauge fills brighten toward their
 leading edge (`theme::lighten`); text-mode composer borders use the accent on
 focus and return to neutral steel while an overlay owns input. The top rail is
-a two-row tab bar with a workspace/branch chip on the right when it fits. Without
-pixel chrome the active tab is a `theme::TAB_ACTIVE` tinted one-row pill (accent
-foreground on a cool lifted surface) and hover uses the next surface step; with
-graphics the same pills become two rows and the active/hover surfaces move to
-the pixel pill behind fill-free text, clipped to the rail so no light leaks into
-the transcript.
+a two-row tab bar with a workspace/branch chip on the right when it fits; the
+chip is part of the pixel-chrome model only. Without pixel chrome the active tab
+is a `theme::TAB_ACTIVE` tinted one-row pill (accent foreground on a cool lifted
+surface) and hover uses the next surface step; with graphics the same pills
+become two rows and the active/hover surfaces move to the pixel pill behind
+fill-free text, clipped to the rail so no light leaks into the transcript.
 
 With Kitty graphics usable, the shell is planned by
 `graphics::plan_shell_chrome_with` and the frame-derived
@@ -1319,12 +1329,14 @@ With Kitty graphics usable, the shell is planned by
 - `active_tab` adds a two-row pill behind the selected rail tab. Its fill is
   the elevated rail surface tinted toward the accent, with an accent border
   gradient, an accent rim, and a quiet glow at `z = -4` above the rail card;
-- `hovered_tab` adds a second, weaker pill at the same z: one surface step
-  lighter than the rail, with a faint accent rim but no glow. When the pointer
-  rests on the active tab the hints match and no hover surface is emitted;
+- `hovered_tab` adds a second, weaker pill at the same z: the next neutral
+  surface step (`CURSOR_LINE`, the same step text mode uses), with a faint
+  accent rim but no glow. When the pointer rests on the active tab the hints
+  match and no hover surface is emitted;
 - `rail_cards` adds one clipped micro-card per trust-rail section at `z = -4`,
-  with the elevated fill, a semantic accent hairline, and a small contact
-  shadow; the pixelless header row carries the accent dot and muted label;
+  with the elevated fill, a semantic accent hairline, a steel top rim, and a
+  small contact shadow; the pixelless header row carries the accent dot and
+  muted label;
 - `composer_focused`/`composer_busy` drive the composer rim and an emitted
   accent glow (stronger and wider while a turn runs);
 - `hero` adds a quiet accent halo and rim to the main card only while the
@@ -1353,16 +1365,19 @@ outside the rounded body, so they read as light rather than a fill. When a
 glow's blur is wider than the surface's bleed (for example the landing-page
 halo in the two-column gutter), the renderer fades it to nothing within the
 canvas instead of letting it stop dead at the canvas edge as a flat band.
-Cards carry a `fill` → `fill_deep` vertical gradient, every card carries the
-steel top rim, overlay cards carry an accent rim and glow, and the active-tab
-pill is treated as content by the debounce: moving it on a tab switch never
-invalidates the rest of the chrome cache. The main card paints below the rail,
-trust rail, and composer (`z = -6`) so its shadow bleed is covered by adjacent
-opaque cards. `ChromeSurface::clip` keeps a card's light out of the *body* of an
-adjacent opaque card, but lets it fade into the desk margin and the one-row
-gutter: the composer's upward shadow/glow reaches the main card's bottom edge,
-and every card's canvas may expand on all four sides inside `viewport`. The
-main shadow therefore stays visible on the left, right, top, and bottom,
+Cards carry a `fill` → `fill_deep` vertical gradient, every card (including
+each rail micro-card) carries the steel top rim, overlay cards carry an accent
+rim and glow, and the active-tab pill is treated as content by the debounce:
+moving it on a tab switch never invalidates the rest of the chrome cache. The
+main card paints below the rail, trust rail, and composer (`z = -6`) so its
+shadow bleed is covered by adjacent opaque cards. `ChromeSurface::clip` keeps a
+card's light out of the *body* of an adjacent opaque card, but lets it fade into
+the desk margin and the one-row gutter: the composer's upward shadow reaches the
+main card's bottom edge, and every card's canvas may expand on all four sides
+inside `viewport`. `ChromeSurface::glow_clip` is a glow-only clip applied on top
+of that canvas: the composer uses it to keep its accent halo inside its own top
+edge while its black shadow still fades into the gutter. The main shadow
+therefore stays visible on the left, right, top, and bottom,
 including after the first prompt, when the landing-page hero halo disappears
 and the composer switches to its stronger busy glow.
 

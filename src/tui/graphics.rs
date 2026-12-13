@@ -34,7 +34,6 @@ use super::effects::{
 };
 use super::inline_images::fit_cells;
 use super::theme;
-use super::trust_panel::RailCard;
 use super::LayoutAreas;
 use crate::assets;
 
@@ -657,6 +656,61 @@ impl ChromePalette {
     }
 }
 
+/// Visual values for one rail tab pill.
+///
+/// The active and hovered pills differ only in these values; sharing the
+/// constructor below keeps their geometry, clipping, and z-order identical.
+#[derive(Debug, Clone, Copy)]
+struct PillStyle {
+    fill: Rgba,
+    gradient: Rgba,
+    border: Rgba,
+    border_gradient: Rgba,
+    rim: Rgba,
+    glow: Option<Glow>,
+}
+
+fn pill_style(
+    fill: Rgba,
+    gradient: Rgba,
+    border: Rgba,
+    border_gradient: Rgba,
+    rim: Rgba,
+    glow: Option<Glow>,
+) -> PillStyle {
+    PillStyle {
+        fill,
+        gradient,
+        border,
+        border_gradient,
+        rim,
+        glow,
+    }
+}
+
+/// Builds one tab pill surface at `z = -4`, clipped to the rail.
+fn rail_pill(key: &'static str, rect: Rect, rail: Rect, style: PillStyle) -> ChromeSurface {
+    ChromeSurface {
+        key: GraphicKey::new(key),
+        rect,
+        z: -4,
+        radius_px: 8,
+        inset_px: 1,
+        bleed_x: 1,
+        bleed_y: 1,
+        fill: style.fill,
+        gradient: Some(style.gradient),
+        border: style.border,
+        border_gradient: Some(style.border_gradient),
+        shadow: None,
+        ambient_shadow: None,
+        glow: style.glow,
+        clip: Some(rail),
+        glow_clip: None,
+        rim: Some(style.rim),
+    }
+}
+
 /// One declarative chrome surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChromeSurface {
@@ -693,6 +747,13 @@ pub struct ChromeSurface {
     /// Adjacent cards use this to keep their light effects from painting into
     /// each other while still allowing sideways bleed into open space.
     pub clip: Option<Rect>,
+    /// Optional clip for the glow only, applied after the shadow/glow bleed.
+    ///
+    /// This lets a card keep a four-sided cast shadow while holding its
+    /// emitted halo back from an adjacent region (the composer keeps its focus
+    /// glow out of the transcript while its shadow still fades into the
+    /// gutter).
+    pub glow_clip: Option<Rect>,
     /// Optional one-pixel light line along the top edge.
     pub rim: Option<Rgba>,
 }
@@ -749,6 +810,25 @@ impl ChromeSurface {
             _ => expanded,
         }
     }
+}
+
+/// One trust-rail section rendered as a pixel micro-card.
+///
+/// The card is geometry only: the declarative chrome plan turns it into a
+/// rounded surface, while the header stays ordinary cell text. Keys are stable
+/// across frames so the graphics layer can reuse the cached image.
+///
+/// It lives in this module (rather than `trust_panel`) because it is part of
+/// the chrome plan's input: keeping it here means the graphics layer has no
+/// dependency on the trust renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RailCard {
+    /// Stable chrome key, e.g. `"rail:posture"`.
+    pub key: &'static str,
+    /// The section block that was drawn, including its text-mode border row.
+    pub rect: Rect,
+    /// Semantic accent used for the hairline and the header dot.
+    pub accent: Rgba,
 }
 
 /// A declarative description of every pixel surface in one frame.
@@ -828,6 +908,7 @@ pub fn plan_shell_chrome_with(
             ambient_shadow: None,
             glow: None,
             clip: None,
+            glow_clip: None,
             rim: None,
         });
     }
@@ -874,6 +955,7 @@ pub fn plan_shell_chrome_with(
             }),
             glow: None,
             clip: None,
+            glow_clip: None,
             rim: Some(palette.rim),
         });
         // The active and hovered pills use the full tab hitbox (both rows) and
@@ -886,49 +968,44 @@ pub fn plan_shell_chrome_with(
             let rect = Rect::new(left, layout.top_rail.y, right.saturating_sub(left), height);
             (rect.width > 0 && rect.height > 0).then_some(rect)
         };
+        // Hover is the next neutral surface step (the same `CURSOR_LINE` step
+        // text mode uses), not an accent tint. Keeping it on the ladder makes
+        // "lifted" read consistently in both chrome languages.
+        let hover_fill =
+            Rgba::from_color(theme::CURSOR_LINE).unwrap_or(Rgba::new(0x16, 0x1e, 0x2a, 255));
         if let Some(rect) = hints.active_tab.and_then(pill_rect) {
-            surfaces.push(ChromeSurface {
-                key: GraphicKey::new(CHROME_ACTIVE_TAB_KEY),
+            surfaces.push(rail_pill(
+                CHROME_ACTIVE_TAB_KEY,
                 rect,
-                z: -4,
-                radius_px: 8,
-                inset_px: 1,
-                bleed_x: 1,
-                bleed_y: 1,
-                fill: tint(palette.elevated, palette.accent, 0.18),
-                gradient: Some(tint(palette.elevated, palette.fill_deep, 0.45)),
-                border: accent(120),
-                border_gradient: Some(accent(48)),
-                shadow: None,
-                ambient_shadow: None,
-                glow: Some(Glow {
-                    color: accent(35),
-                    blur: 10,
-                }),
-                clip: Some(layout.top_rail),
-                rim: Some(accent(190)),
-            });
+                layout.top_rail,
+                pill_style(
+                    tint(palette.elevated, palette.accent, 0.18),
+                    tint(palette.elevated, palette.fill_deep, 0.45),
+                    accent(120),
+                    accent(48),
+                    accent(190),
+                    Some(Glow {
+                        color: accent(35),
+                        blur: 10,
+                    }),
+                ),
+            ));
         }
         if hints.hovered_tab != hints.active_tab {
             if let Some(rect) = hints.hovered_tab.and_then(pill_rect) {
-                surfaces.push(ChromeSurface {
-                    key: GraphicKey::new(CHROME_HOVER_TAB_KEY),
+                surfaces.push(rail_pill(
+                    CHROME_HOVER_TAB_KEY,
                     rect,
-                    z: -4,
-                    radius_px: 8,
-                    inset_px: 1,
-                    bleed_x: 1,
-                    bleed_y: 1,
-                    fill: tint(palette.elevated, palette.accent, 0.08),
-                    gradient: Some(tint(palette.elevated, palette.fill_deep, 0.18)),
-                    border: accent(55),
-                    border_gradient: Some(accent(30)),
-                    shadow: None,
-                    ambient_shadow: None,
-                    glow: None,
-                    clip: Some(layout.top_rail),
-                    rim: Some(accent(90)),
-                });
+                    layout.top_rail,
+                    pill_style(
+                        hover_fill,
+                        tint(hover_fill, palette.fill_deep, 0.35),
+                        accent(45),
+                        accent(24),
+                        accent(90),
+                        None,
+                    ),
+                ));
             }
         }
     }
@@ -971,6 +1048,7 @@ pub fn plan_shell_chrome_with(
                     .saturating_sub(area.y)
                     .max(layout.main.height),
             )),
+            glow_clip: None,
             rim: Some(if hints.hero { accent(150) } else { palette.rim }),
         });
     }
@@ -991,6 +1069,7 @@ pub fn plan_shell_chrome_with(
             ambient_shadow: Some(card_ambient_shadow),
             glow: None,
             clip: None,
+            glow_clip: None,
             rim: Some(palette.rim),
         });
     }
@@ -1023,7 +1102,8 @@ pub fn plan_shell_chrome_with(
             ambient_shadow: None,
             glow: None,
             clip: Some(layout.trust),
-            rim: None,
+            glow_clip: None,
+            rim: Some(palette.rim),
         });
     }
     if layout.composer_input.width > 0 && layout.composer_input.height > 0 {
@@ -1057,14 +1137,23 @@ pub fn plan_shell_chrome_with(
             ambient_shadow: Some(card_ambient_shadow),
             glow,
             // The gutter between the main card and the composer belongs to
-            // both cards' shadows. Let the composer's focus shadow/glow fade
-            // upward into it, but stop at the main card's bottom edge so it
-            // never washes out the transcript.
+            // both cards' shadows. Let the composer's contact/ambient shadow
+            // fade upward into it, but stop at the main card's bottom edge so
+            // it never streaks down the transcript.
             clip: Some(Rect::new(
                 area.x,
                 clip_top,
                 area.width,
                 area.bottom().saturating_sub(clip_top),
+            )),
+            // The accent halo is focus feedback for the composer only, so it
+            // stays inside the composer's own top edge instead of washing the
+            // transcript above it.
+            glow_clip: Some(Rect::new(
+                area.x,
+                layout.composer_input.y,
+                area.width,
+                area.bottom().saturating_sub(layout.composer_input.y),
             )),
             rim: Some(accent(rim_alpha)),
         });
@@ -1101,6 +1190,7 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
             ambient_shadow: None,
             glow: None,
             clip: None,
+            glow_clip: None,
             rim: None,
         });
     }
@@ -1140,6 +1230,7 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
                 blur: 26,
             }),
             clip: None,
+            glow_clip: None,
             rim: Some(Rgba::new(
                 palette.accent.r,
                 palette.accent.g,
@@ -1264,8 +1355,27 @@ pub fn render_chrome_png_in(surface: &ChromeSurface, canvas: Rect, cell: CellSiz
                 (distance / room).clamp(0.0, 1.0)
             }
         };
+        // A glow may be held back from an adjacent region without shrinking
+        // the canvas: the composer keeps its four-sided shadow but its halo
+        // starts at its own top edge.
+        let glow_bounds = surface.glow_clip.map(|clip| {
+            (
+                f32::from(clip.x.saturating_sub(canvas.x)) * f32::from(cell.width),
+                f32::from(clip.y.saturating_sub(canvas.y)) * f32::from(cell.height),
+                f32::from(clip.right().saturating_sub(canvas.x)) * f32::from(cell.width),
+                f32::from(clip.bottom().saturating_sub(canvas.y)) * f32::from(cell.height),
+            )
+        });
         for y in 0..height {
             for x in 0..width {
+                if let Some((left, top, right, bottom)) = glow_bounds {
+                    let center_x = x as f32 + 0.5;
+                    let center_y = y as f32 + 0.5;
+                    if center_x < left || center_x >= right || center_y < top || center_y >= bottom
+                    {
+                        continue;
+                    }
+                }
                 let body_coverage = rounded_rect_coverage(
                     x as f32,
                     y as f32,
@@ -1746,8 +1856,16 @@ impl ChromeController {
     /// Only surfaces still in the applied plan (plus the face) are re-placed;
     /// a controller with nothing applied or with a debouncing plan emits
     /// nothing.
-    pub fn revalidate(&mut self) {
-        if self.applied.is_none() {
+    ///
+    /// `viewport` guards against placing a plan that a resize already made
+    /// stale. When the applied plan was built for a different viewport, its
+    /// rectangles may lie outside the new screen; the debounce will apply the
+    /// new plan (and place it) instead.
+    pub fn revalidate(&mut self, viewport: Rect) {
+        let Some(applied) = &self.applied else {
+            return;
+        };
+        if applied.viewport != viewport {
             return;
         }
         self.layer.revalidate();
@@ -1854,6 +1972,7 @@ mod tests {
                 ambient_shadow: None,
                 glow: None,
                 clip: None,
+                glow_clip: None,
                 rim: None,
             }],
         }
@@ -2309,7 +2428,7 @@ mod tests {
     fn chrome_controller_revalidates_only_the_applied_plan_without_retransmitting() {
         let mut controller = ChromeController::default();
         // Nothing applied yet: a clear has nothing to restore.
-        controller.revalidate();
+        controller.revalidate(Rect::new(0, 0, 120, 40));
         assert!(controller.take_effects().is_empty());
 
         controller.update(Some(spec(40, 20)), &graphical_caps());
@@ -2325,7 +2444,7 @@ mod tests {
 
         // The screen was cleared, but the plan and its cached transmissions
         // survive, so the controller restores it with places alone.
-        controller.revalidate();
+        controller.revalidate(Rect::new(0, 0, 120, 40));
         let effects = controller.take_effects();
         assert!(
             effects
@@ -2345,8 +2464,30 @@ mod tests {
         // Once hidden there is no applied plan, so a clear re-places nothing.
         controller.update(None, &graphical_caps());
         controller.take_effects();
-        controller.revalidate();
+        controller.revalidate(Rect::new(0, 0, 120, 40));
         assert!(controller.take_effects().is_empty());
+    }
+
+    #[test]
+    fn chrome_controller_does_not_revalidate_a_stale_viewport() {
+        let mut controller = ChromeController::default();
+        controller.update(Some(spec(40, 20)), &graphical_caps());
+        controller.update(Some(spec(40, 20)), &graphical_caps());
+        assert!(controller.is_applied());
+        controller.take_effects();
+
+        // The resize already invalidated the applied geometry. Re-placing it
+        // would emit places at the pre-resize rectangles, possibly outside the
+        // new viewport; the debounce must apply the new plan instead.
+        controller.revalidate(Rect::new(0, 0, 100, 30));
+        assert!(
+            controller.take_effects().is_empty(),
+            "a stale plan is never re-placed"
+        );
+
+        // The same viewport restores normally.
+        controller.revalidate(Rect::new(0, 0, 120, 40));
+        assert!(!controller.take_effects().is_empty());
     }
 
     #[test]
@@ -2458,8 +2599,30 @@ mod tests {
     fn every_card_carries_a_one_pixel_top_rim() {
         let layout = desk_layout(120, 40);
         let palette = ChromePalette::brand();
-        let spec = plan_shell_chrome(&layout, palette);
-        for key in [CHROME_TOP_KEY, CHROME_MAIN_KEY, CHROME_TRUST_KEY] {
+        let cards = vec![RailCard {
+            key: "rail:posture",
+            rect: Rect::new(
+                layout.trust.x + 1,
+                layout.trust.y + 1,
+                layout.trust.width - 2,
+                4,
+            ),
+            accent: Rgba::from_color(theme::HEALTHY).unwrap(),
+        }];
+        let spec = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                rail_cards: cards,
+                ..ShellChromeHints::default()
+            },
+        );
+        for key in [
+            CHROME_TOP_KEY,
+            CHROME_MAIN_KEY,
+            CHROME_TRUST_KEY,
+            "rail:posture",
+        ] {
             let card = surface(&spec, key);
             assert_eq!(
                 card.rim,
@@ -2583,6 +2746,48 @@ mod tests {
     }
 
     #[test]
+    fn composer_glow_stays_below_its_top_edge_while_the_shadow_fades_up() {
+        let layout = desk_layout(120, 40);
+        let spec = plan_shell_chrome_with(
+            &layout,
+            ChromePalette::brand(),
+            ShellChromeHints {
+                composer_focused: true,
+                composer_busy: true,
+                ..ShellChromeHints::default()
+            },
+        );
+        let composer = surface(&spec, CHROME_COMPOSER_KEY);
+        let glow_clip = composer.glow_clip.expect("composer glow has its own clip");
+        assert_eq!(
+            glow_clip.y, layout.composer_input.y,
+            "the accent halo starts at the composer's top edge"
+        );
+        let canvas = composer.canvas_rect(spec.viewport);
+        assert!(
+            canvas.y < composer.rect.y,
+            "the shadow canvas still fades into the gutter above"
+        );
+
+        let cell = CellSize {
+            width: 8,
+            height: 16,
+        };
+        let png = render_chrome_png_in(composer, canvas, cell);
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        let glow_top = u32::from(glow_clip.y.saturating_sub(canvas.y)) * u32::from(cell.height);
+        for y in 0..glow_top.min(decoded.height()) {
+            for x in 0..decoded.width() {
+                let pixel = decoded.get_pixel(x, y);
+                assert!(
+                    pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0,
+                    "only the black shadow may paint above the composer glow at ({x},{y}): {pixel:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn active_and_hover_pills_are_clipped_to_the_rail() {
         let layout = desk_layout(120, 40);
         let palette = ChromePalette::brand();
@@ -2630,6 +2835,15 @@ mod tests {
             "hover lifts the surface without a halo"
         );
         assert!(hover_pill.rim.is_some());
+        let hover_step = Rgba::from_color(theme::CURSOR_LINE).unwrap();
+        assert_eq!(
+            hover_pill.fill, hover_step,
+            "hover is the next neutral ladder step, not an accent tint"
+        );
+        assert_ne!(
+            hover_pill.fill, rail.fill,
+            "hover is visibly above the idle rail surface"
+        );
         assert!(
             channel_sum(hover_pill.fill) > channel_sum(rail.fill),
             "hover is one surface step above the rail"
@@ -2648,6 +2862,43 @@ mod tests {
             },
         );
         assert!(!keys(&no_hover).contains(&CHROME_HOVER_TAB_KEY));
+    }
+
+    #[test]
+    fn hover_plans_a_lifted_pill_even_though_the_cells_are_unchanged() {
+        let layout = desk_layout(120, 40);
+        let palette = ChromePalette::brand();
+        let hover = Rect::new(
+            layout.top_rail.x + 22,
+            layout.top_rail.y,
+            16,
+            layout.top_rail.height,
+        );
+        let spec = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                active_tab: Some(Rect::new(
+                    layout.top_rail.x + 2,
+                    layout.top_rail.y,
+                    16,
+                    layout.top_rail.height,
+                )),
+                hovered_tab: Some(hover),
+                ..ShellChromeHints::default()
+            },
+        );
+        let pill = surface(&spec, CHROME_HOVER_TAB_KEY);
+        assert_eq!(
+            pill.fill,
+            Rgba::from_color(theme::CURSOR_LINE).unwrap(),
+            "the hovered pill carries the next ladder fill in the plan"
+        );
+        assert_ne!(pill.fill, surface(&spec, CHROME_TOP_KEY).fill);
+        assert!(
+            !render_chrome_png(pill, DEFAULT_CELL_SIZE).is_empty(),
+            "the hovered surface renders its own pixels"
+        );
     }
 
     #[test]
