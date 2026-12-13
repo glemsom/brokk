@@ -22,6 +22,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc,
+};
 
 use ratatui::layout::Rect;
 
@@ -75,6 +79,43 @@ pub const CHROME_FACE_KEY: &str = "chrome:face";
 /// A kitty image id (always non-zero).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImageId(pub u32);
+
+/// Terminal-global allocator for Kitty image ids.
+///
+/// Every graphics layer in the app draws from one allocator so chrome, the
+/// trust-rail face, inline transcript images, and zoom placements never share
+/// an id. A deleted id is not handed out again.
+#[derive(Debug, Clone)]
+pub struct ImageIdAllocator {
+    next: Arc<AtomicU32>,
+}
+
+impl Default for ImageIdAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImageIdAllocator {
+    /// Starts a fresh id namespace at one.
+    pub fn new() -> Self {
+        Self {
+            next: Arc::new(AtomicU32::new(1)),
+        }
+    }
+
+    /// Allocates the next non-zero image id.
+    pub fn allocate(&self) -> ImageId {
+        loop {
+            // Fetch-and-increment is atomic across every layer sharing this
+            // allocator. Zero is reserved by the protocol, so skip it on wrap.
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return ImageId(id);
+            }
+        }
+    }
+}
 
 /// A source rectangle in image pixels, used to draw only the visible slice of
 /// an inline image while it scrolls.
@@ -189,7 +230,7 @@ struct CachedAsset {
 /// and z-order.
 #[derive(Debug)]
 pub struct GraphicsLayer {
-    next_id: u32,
+    ids: ImageIdAllocator,
     placements: BTreeMap<GraphicKey, Placement>,
     cache: BTreeMap<GraphicKey, CachedAsset>,
     transmitted: BTreeSet<ImageId>,
@@ -206,10 +247,15 @@ impl Default for GraphicsLayer {
 }
 
 impl GraphicsLayer {
-    /// Creates a layer with a bounded PNG cache.
+    /// Creates a layer with a bounded PNG cache and its own id namespace.
     pub fn new(budget_bytes: usize) -> Self {
+        Self::with_allocator(budget_bytes, ImageIdAllocator::new())
+    }
+
+    /// Creates a layer that allocates ids from a shared terminal namespace.
+    pub fn with_allocator(budget_bytes: usize, ids: ImageIdAllocator) -> Self {
         Self {
-            next_id: 1,
+            ids,
             placements: BTreeMap::new(),
             cache: BTreeMap::new(),
             transmitted: BTreeSet::new(),
@@ -426,13 +472,7 @@ impl GraphicsLayer {
     }
 
     fn allocate_id(&mut self) -> ImageId {
-        // Image id zero is reserved by the protocol.
-        if self.next_id == 0 {
-            self.next_id = 1;
-        }
-        let id = ImageId(self.next_id);
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        id
+        self.ids.allocate()
     }
 
     fn touch(&mut self, key: &GraphicKey) {
@@ -1443,10 +1483,15 @@ impl Default for ChromeController {
 }
 
 impl ChromeController {
-    /// Creates a controller with a bounded cache.
+    /// Creates a controller with a bounded cache and its own id namespace.
     pub fn new(budget_bytes: usize) -> Self {
+        Self::with_allocator(budget_bytes, ImageIdAllocator::new())
+    }
+
+    /// Creates a controller whose layer allocates from a shared id namespace.
+    pub fn with_allocator(budget_bytes: usize, ids: ImageIdAllocator) -> Self {
         Self {
-            layer: GraphicsLayer::new(budget_bytes),
+            layer: GraphicsLayer::with_allocator(budget_bytes, ids),
             applied: None,
             pending: None,
             pending_frames: 0,
@@ -1732,6 +1777,45 @@ mod tests {
             )),
             "new placement is emitted: {effects:?}"
         );
+    }
+
+    #[test]
+    fn layers_sharing_an_allocator_allocate_disjoint_image_ids() {
+        let ids = ImageIdAllocator::new();
+        let mut chrome = GraphicsLayer::with_allocator(DEFAULT_BUDGET_BYTES, ids.clone());
+        let mut inline = GraphicsLayer::with_allocator(DEFAULT_BUDGET_BYTES, ids.clone());
+
+        let chrome_id = chrome
+            .place(key(CHROME_TRUST_KEY), -1, absolute(0, 0, 4, 2), b"chrome")
+            .id;
+        let inline_id = inline
+            .place(key("img:one@4x2"), 0, absolute(0, 10, 4, 2), b"inline")
+            .id;
+        assert_ne!(
+            chrome_id, inline_id,
+            "chrome and inline images must never share a terminal image id"
+        );
+
+        // Deleting one layer's asset must not let the shared allocator hand the
+        // same id to the other layer.
+        chrome.remove(&key(CHROME_TRUST_KEY));
+        let next_inline = inline
+            .place(key("img:two@4x2"), 0, absolute(0, 12, 4, 2), b"inline two")
+            .id;
+        assert_ne!(next_inline, inline_id);
+        assert_ne!(next_inline, chrome_id);
+
+        let next_chrome = chrome
+            .place(
+                key(CHROME_BACKDROP_KEY),
+                -10,
+                absolute(0, 0, 4, 2),
+                b"backdrop",
+            )
+            .id;
+        assert_ne!(next_chrome, chrome_id);
+        assert_ne!(next_chrome, inline_id);
+        assert_ne!(next_chrome, next_inline);
     }
 
     #[test]
