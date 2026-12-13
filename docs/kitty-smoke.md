@@ -64,8 +64,9 @@ note against `example-mockup.png` when performing this checklist.
 
 - [ ] Run a command with short output and one with more than 12 logical lines.
       The running timer updates in place; the long card collapses with an exact
-      `N lines hidden · expand` control and expands/collapses without losing
-      state across scroll, streaming, resize, or tab switch.
+      `… N lines hidden · expand` control on its bottom border and
+      expands/collapses without losing state across scroll, streaming, resize,
+      or tab switch.
 - [ ] Copy a tool command exactly; retry a failed call. Retry starts a normal
       visible turn with the command and compact failure summary, respects a busy
       queue, and does not execute bash directly.

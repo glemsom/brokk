@@ -840,38 +840,29 @@ fn append_block_rows(artifact: &mut TranscriptArtifact, kind: BlockKind, body: &
     artifact.rows.push(blank_row());
 }
 
-fn push_wrapped_output(
+fn append_card_body(
     artifact: &mut TranscriptArtifact,
-    line: &str,
+    content: Vec<markdown::CardPiece>,
     width: usize,
-    style: Style,
-    gutter_style: Style,
-) {
-    for wrapped in wrap_text(line, width.saturating_sub(2)) {
-        artifact.rows.push(spans_row(vec![
-            Span::styled("│ ", gutter_style),
-            Span::styled(wrapped, style),
-        ]));
-    }
+) -> usize {
+    let row_index = artifact.rows.len();
+    let line = markdown::body_line(content, width);
+    artifact.rows.push(spans_row(line.spans));
+    row_index
 }
 
-fn push_control_row(
-    artifact: &mut TranscriptArtifact,
-    text: String,
-    action: HitboxAction,
-    width: usize,
-) {
-    let row_index = artifact.rows.len();
-    let style = theme::accent_dim();
-    let row = plain_row(text, style);
-    let rect_width = row.text.width().min(width).min(u16::MAX as usize) as u16;
-    artifact.hitboxes.push(Hitbox {
-        rect: Rect::new(0, row_index.min(u16::MAX as usize) as u16, rect_width, 1),
+fn card_slot_hitbox(row: usize, slot: &markdown::CardSlot, action: HitboxAction, z: u8) -> Hitbox {
+    Hitbox {
+        rect: Rect::new(
+            slot.start.min(u16::MAX as usize) as u16,
+            row.min(u16::MAX as usize) as u16,
+            slot.width.min(u16::MAX as usize) as u16,
+            1,
+        ),
         action,
         priority: PRIORITY_TRANSCRIPT,
-        z: 1,
-    });
-    artifact.rows.push(row);
+        z,
+    }
 }
 
 fn append_tool_card_rows(
@@ -882,45 +873,13 @@ fn append_tool_card_rows(
     width: usize,
     now: Instant,
 ) {
-    // Header: the card identity. The status line below carries the live state.
-    artifact
-        .rows
-        .push(plain_row("⌘ bash", theme::accent_bold()));
-
-    // Command: exact copy text via a hitbox on the command rows. The `$ ` is
-    // only chrome; copy returns the raw command byte-for-byte.
-    let command_lines: Vec<&str> = if card.command.is_empty() {
-        vec![""]
-    } else {
-        card.command.lines().collect()
-    };
-    for (index, line) in command_lines.iter().enumerate() {
-        let row_index = artifact.rows.len();
-        let prefix = if index == 0 { "$ " } else { "  " };
-        let spans = vec![
-            Span::styled(prefix, theme::accent_dim()),
-            Span::styled((*line).to_string(), theme::text()),
-        ];
-        let row = spans_row(spans);
-        let rect_width = row.text.width().min(width).min(u16::MAX as usize) as u16;
-        if rect_width > 0 {
-            artifact.hitboxes.push(Hitbox {
-                rect: Rect::new(0, row_index.min(u16::MAX as usize) as u16, rect_width, 1),
-                action: HitboxAction::Copy(card.command.clone()),
-                priority: PRIORITY_TRANSCRIPT,
-                z: 1,
-            });
-        }
-        artifact.rows.push(row);
-    }
-
-    // Status: running timer or success/failure badge with exit code.
+    let inner = markdown::card_body_width(width);
     let elapsed = format_elapsed(card.elapsed(now));
+
+    // One header line carries the tool identity, the live status badge, and
+    // (when there is room) the timeout. The status is never dropped.
     let (status_text, status_style) = match &card.outcome {
-        None => (
-            format!("● running · {elapsed} · timeout {}s", card.timeout_secs),
-            theme::accent(),
-        ),
+        None => (format!("● running {elapsed}"), theme::accent()),
         Some(outcome) if outcome.interrupted => (
             format!("✖ interrupted · {elapsed}"),
             theme::error().add_modifier(Modifier::BOLD),
@@ -931,11 +890,11 @@ fn append_tool_card_rows(
         ),
         Some(outcome) => match outcome.exit_code {
             Some(0) => (
-                format!("✓ success · exit 0 · {elapsed}"),
+                format!("✓ exit 0 · {elapsed}"),
                 theme::healthy().add_modifier(Modifier::BOLD),
             ),
             Some(code) => (
-                format!("✖ failed · exit {code} · {elapsed}"),
+                format!("✖ exit {code} · {elapsed}"),
                 theme::error().add_modifier(Modifier::BOLD),
             ),
             None => match outcome.signal {
@@ -950,58 +909,156 @@ fn append_tool_card_rows(
             },
         },
     };
-    artifact
-        .rows
-        .push(plain_row(format!("  {status_text}"), status_style));
 
-    // Retry is offered only for a failed call whose turn has ended; activating
-    // it starts a normal agent turn with the command and a compact failure
-    // summary. The shell never executes the command itself.
-    if can_retry {
-        push_control_row(
-            artifact,
-            "  ↻ retry failed call".to_string(),
+    let mut left = Vec::new();
+    if width >= 34 {
+        left.push(markdown::CardPiece::new("⌘ bash", theme::accent_bold()));
+        left.push(markdown::CardPiece::new(" · ", theme::border()));
+    }
+    left.push(markdown::CardPiece::new(status_text, status_style));
+    if card.is_running() && width >= 80 {
+        left.push(markdown::CardPiece::new(
+            format!(" · timeout {}s", card.timeout_secs),
+            theme::border(),
+        ));
+    }
+
+    // Actions sit on the header's right edge. Narrow terminals drop the copy
+    // label first; retry and the status badge survive longest.
+    let mut right = Vec::new();
+    if can_retry && width >= 60 {
+        right.push(markdown::CardPiece::tagged(
+            "[↻ retry]",
+            theme::accent(),
+            "retry",
+        ));
+    }
+    if width >= 60 {
+        right.push(markdown::CardPiece::tagged(
+            "[copy cmd]",
+            theme::accent(),
+            "copy",
+        ));
+    }
+
+    let header = markdown::top_border(left, right, width);
+    let header_row = artifact.rows.len();
+    if let Some(slot) = header.slot("copy") {
+        artifact.hitboxes.push(card_slot_hitbox(
+            header_row,
+            slot,
+            HitboxAction::Copy(card.command.clone()),
+            0,
+        ));
+    }
+    if let Some(slot) = header.slot("retry") {
+        artifact.hitboxes.push(card_slot_hitbox(
+            header_row,
+            slot,
             HitboxAction::Retry {
                 call_id: card.key().to_string(),
             },
-            width,
-        );
+            0,
+        ));
     }
+    artifact.rows.push(spans_row(header.spans));
 
-    // Output: plain selectable rows in both collapsed and expanded states.
-    if let Some(outcome) = &card.outcome {
-        let lines = tool_output_lines(outcome);
-        let collapsible = lines.len() > COLLAPSE_THRESHOLD_ROWS;
-        if collapsible && !expanded {
-            let head = PREVIEW_HEAD_ROWS.min(lines.len());
-            for line in &lines[..head] {
-                push_wrapped_output(artifact, line, width, theme::faint(), theme::border());
-            }
-            let hidden = lines.len().saturating_sub(head);
-            push_control_row(
+    // The command is the first body row. Every wrapped row stays
+    // click-to-copy with the exact raw command, never the prompt or chrome.
+    let content_start = markdown::CARD_INSET + 2;
+    let command_lines: Vec<&str> = if card.command.is_empty() {
+        vec![""]
+    } else {
+        card.command.lines().collect()
+    };
+    for (index, line) in command_lines.iter().enumerate() {
+        let prefix = if index == 0 { "$ " } else { "  " };
+        let wrap_width = inner.saturating_sub(prefix.width());
+        let wrapped = wrap_text(line, wrap_width);
+        for (wrapped_index, segment) in wrapped.iter().enumerate() {
+            let prefix = if wrapped_index == 0 { prefix } else { "  " };
+            let row = append_card_body(
                 artifact,
-                format!("  … {hidden} lines hidden · expand"),
-                HitboxAction::Expand {
-                    key: card.key().to_string(),
-                },
+                vec![
+                    markdown::CardPiece::new(prefix, theme::accent_dim()),
+                    markdown::CardPiece::new(segment.clone(), theme::text()),
+                ],
                 width,
             );
-        } else {
-            for line in &lines {
-                push_wrapped_output(artifact, line, width, theme::faint(), theme::border());
+            if inner > 0 {
+                artifact.hitboxes.push(Hitbox {
+                    rect: Rect::new(
+                        content_start.min(u16::MAX as usize) as u16,
+                        row.min(u16::MAX as usize) as u16,
+                        inner.min(u16::MAX as usize) as u16,
+                        1,
+                    ),
+                    action: HitboxAction::Copy(card.command.clone()),
+                    priority: PRIORITY_TRANSCRIPT,
+                    z: 1,
+                });
             }
-            if collapsible {
-                push_control_row(
+        }
+    }
+
+    // Output is wrapped inside the card's inner width. A quiet body row
+    // separates it from the command, matching the card's visual rhythm.
+    let mut bottom_left = Vec::new();
+    if let Some(outcome) = &card.outcome {
+        let lines = tool_output_lines(outcome);
+        if !lines.is_empty() {
+            append_card_body(artifact, Vec::new(), width);
+        }
+        let collapsible = lines.len() > COLLAPSE_THRESHOLD_ROWS;
+        let head = PREVIEW_HEAD_ROWS.min(lines.len());
+        let shown = if collapsible && !expanded {
+            &lines[..head]
+        } else {
+            &lines[..]
+        };
+        for line in shown {
+            for wrapped in wrap_text(line, inner) {
+                append_card_body(
                     artifact,
-                    format!("  … {} lines · collapse", lines.len()),
-                    HitboxAction::Collapse {
-                        key: card.key().to_string(),
-                    },
+                    vec![markdown::CardPiece::new(wrapped, theme::faint())],
                     width,
                 );
             }
         }
+        if collapsible {
+            let label = if expanded {
+                format!("… {} lines · collapse", lines.len())
+            } else {
+                format!(
+                    "… {} lines hidden · expand",
+                    lines.len().saturating_sub(head)
+                )
+            };
+            bottom_left.push(markdown::CardPiece::tagged(
+                label,
+                theme::accent_dim(),
+                "toggle",
+            ));
+        }
     }
+
+    let bottom = markdown::bottom_border(bottom_left, Vec::new(), width);
+    let bottom_row = artifact.rows.len();
+    if let Some(slot) = bottom.slot("toggle") {
+        let action = if expanded {
+            HitboxAction::Collapse {
+                key: card.key().to_string(),
+            }
+        } else {
+            HitboxAction::Expand {
+                key: card.key().to_string(),
+            }
+        };
+        artifact
+            .hitboxes
+            .push(card_slot_hitbox(bottom_row, slot, action, 1));
+    }
+    artifact.rows.push(spans_row(bottom.spans));
 
     artifact.rows.push(blank_row());
 }
@@ -1759,7 +1816,7 @@ mod tests {
 
         let visible = build_transcript_rows(&tab, 80).plain_rows().join("\n");
         assert!(
-            visible.contains("● running · 1.2s · timeout 30s"),
+            visible.contains("● running 1.2s · timeout 30s"),
             "{visible}"
         );
     }
@@ -1772,8 +1829,64 @@ mod tests {
         let tab = tool_tab(card);
 
         let visible = build_transcript_rows(&tab, 80).plain_rows().join("\n");
-        assert!(visible.contains("✖ failed · exit 101 · 2.5s"), "{visible}");
+        assert!(visible.contains("✖ exit 101 · 2.5s"), "{visible}");
         assert!(visible.contains("boom"), "{visible}");
+    }
+
+    #[test]
+    fn tool_card_header_is_one_framed_row_with_status_and_no_floating_status_line() {
+        let card =
+            ToolCard::new("call-4", "sleep 2", 30).with_fixed_elapsed(Duration::from_millis(1200));
+        let tab = tool_tab(card);
+
+        let rows = build_transcript_rows(&tab, 80).plain_rows();
+        let headers: Vec<&String> = rows.iter().filter(|row| row.contains("⌘ bash")).collect();
+        assert_eq!(headers.len(), 1, "expected one header row: {rows:#?}");
+        assert!(headers[0].starts_with("  ╭─ "), "{:?}", headers[0]);
+        assert!(headers[0].contains("● running 1.2s"), "{:?}", headers[0]);
+        assert!(headers[0].trim_end().ends_with('╮'), "{:?}", headers[0]);
+        assert!(!rows.iter().any(|row| row.trim_start().starts_with("● ")));
+    }
+
+    #[test]
+    fn long_tool_output_wraps_inside_the_card_without_breaking_the_right_border() {
+        let long = "q".repeat(200);
+        let mut card = ToolCard::new("call-long", "cat long.txt", 30)
+            .with_fixed_elapsed(Duration::from_secs(1));
+        card.finish(outcome_with_lines(std::slice::from_ref(&long), 0));
+        let tab = tool_tab(card);
+
+        let width = 60;
+        let rows = build_transcript_rows(&tab, width).plain_rows();
+
+        assert!(
+            rows.iter().all(|row| row.width() <= width),
+            "a row overflowed the pane: {:?}",
+            rows.iter()
+                .map(|row| (row.width(), row.as_str()))
+                .collect::<Vec<_>>()
+        );
+        let output_rows: Vec<&String> = rows.iter().filter(|row| row.contains('q')).collect();
+        assert!(output_rows.len() > 1, "long output did not wrap: {rows:#?}");
+        for row in &output_rows {
+            assert!(
+                row.trim_end().ends_with('│'),
+                "wrapped row lost its right border: {row:?}"
+            );
+        }
+        let q_count: usize = output_rows.iter().map(|row| row.matches('q').count()).sum();
+        assert_eq!(q_count, long.len());
+    }
+
+    #[test]
+    fn narrow_tool_card_header_drops_actions_before_the_status() {
+        let card = ToolCard::new("call-narrow", "cargo test", 30)
+            .with_fixed_elapsed(Duration::from_secs(1));
+        let tab = tool_tab(card);
+
+        let visible = build_transcript_rows(&tab, 40).plain_rows().join("\n");
+        assert!(visible.contains("● running 1.0s"), "{visible}");
+        assert!(!visible.contains("copy cmd"), "{visible}");
     }
 
     fn retry_from(card: &ToolCard) -> RetryCall {
@@ -1800,10 +1913,7 @@ mod tests {
 
         tab.retry_calls.insert("call-1".into(), retry_from(&failed));
         let artifact = build_transcript_rows(&tab, 80);
-        assert!(artifact
-            .plain_rows()
-            .join("\n")
-            .contains("retry failed call"));
+        assert!(artifact.plain_rows().join("\n").contains("↻ retry"));
         assert!(artifact.hitboxes.iter().any(|hitbox| {
             hitbox.action
                 == HitboxAction::Retry {

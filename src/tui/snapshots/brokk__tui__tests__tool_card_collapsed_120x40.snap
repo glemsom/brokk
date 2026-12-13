@@ -4,16 +4,16 @@ expression: "draw(&mut collapsed, 120, 40)"
 ---
   ▸ main (main orchestrator)                                                                                            
 ╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
-│⌘ bash                                                                                 │ │                            │
-│$ seq 30                                                                               │ │                            │
-│  ✓ success · exit 0 · 1.2s                                                            │ │                            │
-││ output line 0                                                                        │ │          ◈ BROKK ◈         │
-││ output line 1                                                                        │ │                            │
-││ output line 2                                                                        │ │                            │
-││ output line 3                                                                        │ │                            │
-││ output line 4                                                                        │ │                            │
-││ output line 5                                                                        │ │╭ SANDBOX POSTURE ─────────╮│
-│  … 24 lines hidden · expand                                                           │ ││🛡 BUBBLEWRAP (isolated)   ││
+│  ╭─ ⌘ bash · ✓ exit 0 · 1.2s ───────────────────────────────────────── [copy cmd] ─╮  │ │                            │
+│  │ $ seq 30                                                                        │  │ │                            │
+│  │                                                                                 │  │ │                            │
+│  │ output line 0                                                                   │  │ │          ◈ BROKK ◈         │
+│  │ output line 1                                                                   │  │ │                            │
+│  │ output line 2                                                                   │  │ │                            │
+│  │ output line 3                                                                   │  │ │                            │
+│  │ output line 4                                                                   │  │ │                            │
+│  │ output line 5                                                                   │  │ │╭ SANDBOX POSTURE ─────────╮│
+│  ╰─ … 24 lines hidden · expand ─────────────────────────────────────────────────────╯ │ ││🛡 BUBBLEWRAP (isolated)   ││
 │                                                                                       │ ││Writable  workspace + tmp ││
 │                                                                                       │ │╰──────────────────────────╯│
 │                                                                                       │ │                            │

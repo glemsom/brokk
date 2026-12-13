@@ -440,6 +440,259 @@ fn code_surface() -> Style {
     Style::default().fg(theme::TEXT).bg(theme::ELEVATED)
 }
 
+/// Empty columns kept on either side of every framed card.
+pub(crate) const CARD_INSET: usize = 2;
+
+/// Display width available for body text inside a card drawn at `width`.
+///
+/// Accounts for the left inset, both borders, the space after the left border,
+/// and the right inset.
+pub(crate) fn card_body_width(width: usize) -> usize {
+    width.saturating_sub(CARD_INSET * 2 + 3)
+}
+
+/// One styled run on a card border or body row.
+///
+/// A `tag` names the run so callers can register a hitbox over exactly that
+/// text without re-deriving column offsets from the rendered spans.
+#[derive(Debug, Clone)]
+pub(crate) struct CardPiece {
+    text: String,
+    style: Style,
+    tag: Option<&'static str>,
+}
+
+impl CardPiece {
+    /// A plain card run, painted on the elevated card surface.
+    pub(crate) fn new(text: impl Into<String>, style: Style) -> Self {
+        Self {
+            text: text.into(),
+            style,
+            tag: None,
+        }
+    }
+
+    /// A card run that callers can address by `tag`.
+    pub(crate) fn tagged(text: impl Into<String>, style: Style, tag: &'static str) -> Self {
+        Self {
+            text: text.into(),
+            style,
+            tag: Some(tag),
+        }
+    }
+}
+
+/// A tagged, clickable run inside a [`CardLine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CardSlot {
+    /// The piece's tag.
+    pub tag: &'static str,
+    /// Starting display column, measured from the row's first column.
+    pub start: usize,
+    /// Display width of the piece.
+    pub width: usize,
+}
+
+/// One rendered card row plus the column ranges of its tagged pieces.
+#[derive(Debug, Clone)]
+pub(crate) struct CardLine {
+    /// Styled spans making up the row.
+    pub spans: Vec<Span<'static>>,
+    /// Tagged runs, in render order.
+    pub slots: Vec<CardSlot>,
+}
+
+impl CardLine {
+    /// Returns the slot registered for `tag`.
+    pub(crate) fn slot(&self, tag: &str) -> Option<&CardSlot> {
+        self.slots.iter().find(|slot| slot.tag == tag)
+    }
+}
+
+fn push_card_span(spans: &mut Vec<Span<'static>>, span: Span<'static>, col: &mut usize) {
+    *col += span.content.width();
+    spans.push(span);
+}
+
+fn push_card_piece(
+    spans: &mut Vec<Span<'static>>,
+    slots: &mut Vec<CardSlot>,
+    col: &mut usize,
+    piece: CardPiece,
+) {
+    let width = piece.text.width();
+    if let Some(tag) = piece.tag {
+        if width > 0 {
+            slots.push(CardSlot {
+                tag,
+                start: *col,
+                width,
+            });
+        }
+    }
+    let style = piece.style.patch(Style::default().bg(theme::ELEVATED));
+    push_card_span(spans, Span::styled(piece.text, style), col);
+}
+
+/// Truncates a run of pieces to `max_width`, dropping any pieces past it.
+fn truncate_pieces(pieces: Vec<CardPiece>, max_width: usize) -> Vec<CardPiece> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for piece in pieces {
+        let width = piece.text.width();
+        let remaining = max_width.saturating_sub(used);
+        if width <= remaining {
+            used += width;
+            out.push(piece);
+            continue;
+        }
+        if remaining > 0 {
+            out.push(CardPiece {
+                text: truncate_to_width(&piece.text, remaining),
+                style: piece.style,
+                tag: piece.tag,
+            });
+        }
+        break;
+    }
+    out
+}
+
+fn pieces_width(pieces: &[CardPiece]) -> usize {
+    pieces.iter().map(|piece| piece.text.width()).sum()
+}
+
+/// Builds a card border row (`╭─ … ─╮` or `╰─ … ─╯`).
+fn card_border_line(
+    open: char,
+    close: char,
+    left: Vec<CardPiece>,
+    right: Vec<CardPiece>,
+    width: usize,
+) -> CardLine {
+    let card_width = width.saturating_sub(CARD_INSET * 2).max(4);
+    let mut spans = vec![Span::raw(" ".repeat(CARD_INSET))];
+    let mut slots = Vec::new();
+    let mut col = CARD_INSET;
+
+    // A plain divider with no slots has no need for the label gutter.
+    if left.is_empty() && right.is_empty() {
+        let fill = card_width.saturating_sub(2);
+        push_card_span(
+            &mut spans,
+            Span::styled(format!("{open}{}{close}", "─".repeat(fill)), card_border()),
+            &mut col,
+        );
+        push_card_span(&mut spans, Span::raw(" ".repeat(CARD_INSET)), &mut col);
+        return CardLine { spans, slots };
+    }
+
+    let prefix = format!("{open}─ ");
+    let prefix_width = 3;
+    let right_width = if right.is_empty() {
+        0
+    } else {
+        // leading space + joined pieces + " ─"
+        pieces_width(&right) + right.len() + 2
+    };
+    let gap_width = 1;
+    let available_left = card_width.saturating_sub(prefix_width + gap_width + right_width + 1);
+    let left = truncate_pieces(left, available_left);
+    let left_width = pieces_width(&left);
+    let fill = card_width.saturating_sub(prefix_width + left_width + gap_width + right_width + 1);
+
+    push_card_span(&mut spans, Span::styled(prefix, card_border()), &mut col);
+    for piece in left {
+        push_card_piece(&mut spans, &mut slots, &mut col, piece);
+    }
+    push_card_span(
+        &mut spans,
+        Span::styled(" ".to_string(), card_border()),
+        &mut col,
+    );
+    if fill > 0 {
+        push_card_span(
+            &mut spans,
+            Span::styled("─".repeat(fill), card_border()),
+            &mut col,
+        );
+    }
+    if right.is_empty() {
+        push_card_span(
+            &mut spans,
+            Span::styled(format!("─{close}"), card_border()),
+            &mut col,
+        );
+    } else {
+        push_card_span(
+            &mut spans,
+            Span::styled(" ".to_string(), card_border()),
+            &mut col,
+        );
+        let last = right.len().saturating_sub(1);
+        for (index, piece) in right.into_iter().enumerate() {
+            push_card_piece(&mut spans, &mut slots, &mut col, piece);
+            if index < last {
+                push_card_span(
+                    &mut spans,
+                    Span::styled(" ".to_string(), card_border()),
+                    &mut col,
+                );
+            }
+        }
+        push_card_span(
+            &mut spans,
+            Span::styled(format!(" ─{close}"), card_border()),
+            &mut col,
+        );
+    }
+    push_card_span(&mut spans, Span::raw(" ".repeat(CARD_INSET)), &mut col);
+    CardLine { spans, slots }
+}
+
+/// Builds the top border of a framed card.
+pub(crate) fn top_border(left: Vec<CardPiece>, right: Vec<CardPiece>, width: usize) -> CardLine {
+    card_border_line('╭', '╮', left, right, width)
+}
+
+/// Builds the bottom border of a framed card.
+pub(crate) fn bottom_border(left: Vec<CardPiece>, right: Vec<CardPiece>, width: usize) -> CardLine {
+    card_border_line('╰', '╯', left, right, width)
+}
+
+/// Builds one body row, padding or truncating `content` to the card's inner
+/// width so the right border never breaks.
+pub(crate) fn body_line(content: Vec<CardPiece>, width: usize) -> CardLine {
+    let inner = card_body_width(width);
+    let content = truncate_pieces(content, inner);
+    let used = pieces_width(&content);
+    let pad = inner.saturating_sub(used);
+
+    let mut spans = vec![
+        Span::raw(" ".repeat(CARD_INSET)),
+        Span::styled("│ ".to_string(), card_border()),
+    ];
+    let mut slots = Vec::new();
+    let mut col = CARD_INSET + 2;
+    for piece in content {
+        push_card_piece(&mut spans, &mut slots, &mut col, piece);
+    }
+    if pad > 0 {
+        push_card_span(
+            &mut spans,
+            Span::styled(" ".repeat(pad), Style::default().bg(theme::ELEVATED)),
+            &mut col,
+        );
+    }
+    push_card_span(
+        &mut spans,
+        Span::styled("│".to_string(), card_border()),
+        &mut col,
+    );
+    push_card_span(&mut spans, Span::raw(" ".repeat(CARD_INSET)), &mut col);
+    CardLine { spans, slots }
+}
+
 fn truncate_to_width(text: &str, width: usize) -> String {
     let mut out = String::new();
     let mut used = 0usize;
@@ -469,35 +722,19 @@ fn code_label(block: &CodeBlock) -> String {
 }
 
 fn code_header(block: &CodeBlock, width: usize) -> MarkdownRow {
-    let prefix = "  ╭─ ";
-    let suffix = " [copy] ─╮";
-    let prefix_width = prefix.width();
-    let suffix_width = suffix.width();
-    let available = width.saturating_sub(prefix_width + suffix_width);
-    let label = truncate_to_width(&code_label(block), available);
-    let label_width = label.width();
-    let fill = available.saturating_sub(label_width);
-    let copy_start = prefix_width + label_width + fill + 1;
-
-    let fill = if fill > 0 {
-        format!(" {}", "─".repeat(fill - 1))
-    } else {
-        String::new()
-    };
-
+    let line = top_border(
+        vec![CardPiece::new(code_label(block), theme::accent_bold())],
+        vec![CardPiece::tagged("[copy]", theme::accent(), "copy")],
+        width,
+    );
+    let copy = line.slot("copy").map(|slot| CopyRegion {
+        start: slot.start,
+        width: slot.width,
+        text: block.code.clone(),
+    });
     MarkdownRow {
-        spans: vec![
-            Span::styled(prefix.to_string(), card_border()),
-            Span::styled(label, theme::accent_bold()),
-            Span::styled(fill, card_border()),
-            Span::styled(" [copy] ".to_string(), theme::accent()),
-            Span::styled("─╮".to_string(), card_border()),
-        ],
-        copy: Some(CopyRegion {
-            start: copy_start,
-            width: 6,
-            text: block.code.clone(),
-        }),
+        spans: line.spans,
+        copy,
         links: Vec::new(),
         wrappable: false,
     }
@@ -525,24 +762,25 @@ fn diff_line_style(line: &str) -> Style {
     Style::default().fg(color).bg(theme::ELEVATED)
 }
 
-fn code_line_row(line: &str, is_diff: bool) -> MarkdownRow {
-    let mut spans = vec![Span::styled("  │ ".to_string(), card_border())];
+fn code_line_row(line: &str, is_diff: bool, width: usize) -> MarkdownRow {
+    let mut content = Vec::new();
     if is_diff {
         let style = diff_line_style(line);
         if let Some((gutter, rest)) = line.split_at_checked(1) {
-            spans.push(Span::styled(
+            content.push(CardPiece::new(
                 gutter.to_string(),
                 style.add_modifier(Modifier::BOLD),
             ));
-            spans.push(Span::styled(rest.to_string(), style));
+            content.push(CardPiece::new(rest.to_string(), style));
         } else {
-            spans.push(Span::styled(line.to_string(), style));
+            content.push(CardPiece::new(line.to_string(), style));
         }
     } else {
-        spans.push(Span::styled(line.to_string(), code_surface()));
+        content.push(CardPiece::new(line.to_string(), code_surface()));
     }
+    let line = body_line(content, width);
     MarkdownRow {
-        spans,
+        spans: line.spans,
         copy: None,
         links: Vec::new(),
         wrappable: false,
@@ -553,13 +791,11 @@ fn code_card_rows(block: &CodeBlock, width: usize) -> Vec<MarkdownRow> {
     let is_diff = matches!(block.language.as_str(), "diff" | "patch");
     let mut rows = vec![code_header(block, width)];
     for line in &block.lines {
-        rows.push(code_line_row(line, is_diff));
+        rows.push(code_line_row(line, is_diff, width));
     }
+    let bottom = bottom_border(Vec::new(), Vec::new(), width);
     rows.push(MarkdownRow {
-        spans: vec![Span::styled(
-            format!("  ╰{}╯", "─".repeat(width.saturating_sub(4))),
-            card_border(),
-        )],
+        spans: bottom.spans,
         copy: None,
         links: Vec::new(),
         wrappable: false,

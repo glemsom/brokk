@@ -4,13 +4,13 @@ expression: "draw(&mut success, 120, 30)"
 ---
   ▸ main (main orchestrator)                                                                                            
 ╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
-│⌘ bash                                                                                 │ │                            │
-│$ rg --files src                                                                       │ │                            │
-│  ✓ success · exit 0 · 0.4s                                                            │ │                            │
-││ output line 0                                                                        │ │          ◈ BROKK ◈         │
-││ output line 1                                                                        │ │                            │
-││ output line 2                                                                        │ │                            │
-│                                                                                       │ │                            │
+│  ╭─ ⌘ bash · ✓ exit 0 · 0.4s ───────────────────────────────────────── [copy cmd] ─╮  │ │                            │
+│  │ $ rg --files src                                                                │  │ │                            │
+│  │                                                                                 │  │ │                            │
+│  │ output line 0                                                                   │  │ │          ◈ BROKK ◈         │
+│  │ output line 1                                                                   │  │ │                            │
+│  │ output line 2                                                                   │  │ │                            │
+│  ╰─────────────────────────────────────────────────────────────────────────────────╯  │ │                            │
 │                                                                                       │ │                            │
 │                                                                                       │ │╭ SANDBOX POSTURE ─────────╮│
 │                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││

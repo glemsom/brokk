@@ -7,12 +7,12 @@ expression: "draw(&mut narrow, 60, 24)"
 │◆ brokk                                                   │
 │Here is the entry point:                                  │
 │                                                          │
-│  ╭─ rust · src/main.rs · 4 lines ────────────── [copy] ─╮│
-│  │ fn main() {                                           │
-│  │     let greeting = "hello";                           │
-│  │     println!("{greeting}");                           │
-│  │ }                                                     │
-│  ╰──────────────────────────────────────────────────────╯│
+│  ╭─ rust · src/main.rs · 4 lines ──────────── [copy] ─╮  │
+│  │ fn main() {                                        │  │
+│  │     let greeting = "hello";                        │  │
+│  │     println!("{greeting}");                        │  │
+│  │ }                                                  │  │
+│  ╰────────────────────────────────────────────────────╯  │
 │                                                          │
 │                                                          │
 │                                                          │
