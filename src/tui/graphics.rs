@@ -885,8 +885,8 @@ pub fn plan_shell_chrome_with(
 ) -> ChromeSpec {
     let mut surfaces = Vec::new();
     // The backdrop and every shadow clip use the full viewport, not the union
-    // of the cards: the one-cell desk margin around the shell must stay visible
-    // and the cards' shadows must be able to fade into it on every side.
+    // of the cards: the horizontal desk margin around the shell must stay
+    // visible and the cards' shadows must be able to fade into it.
     let area = if layout.viewport.width > 0 && layout.viewport.height > 0 {
         layout.viewport
     } else {
@@ -1258,7 +1258,7 @@ pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette)
 ///
 /// This is the fallback backdrop when a caller did not populate
 /// [`LayoutAreas::viewport`]. Real frames always use the full viewport so the
-/// desk margin is included.
+/// horizontal desk margin is included.
 pub fn shell_area(layout: &LayoutAreas) -> Rect {
     let rects = [
         layout.top_rail,
@@ -2669,7 +2669,7 @@ mod tests {
     }
 
     #[test]
-    fn desk_margin_lets_every_card_shadow_fade_on_all_four_sides() {
+    fn desk_margin_lets_card_shadows_fade_horizontally() {
         let layout = desk_layout(120, 40);
         let spec = plan_shell_chrome(&layout, ChromePalette::brand());
         for key in [
@@ -2690,17 +2690,19 @@ mod tests {
                 "{key} shadow fades on the right: {canvas:?} vs {:?}",
                 card.rect
             );
-            assert!(
-                canvas.y < card.rect.y,
-                "{key} shadow fades on the top: {canvas:?} vs {:?}",
-                card.rect
-            );
-            assert!(
-                canvas.bottom() > card.rect.bottom(),
-                "{key} shadow fades on the bottom: {canvas:?} vs {:?}",
-                card.rect
-            );
         }
+        let rail = surface(&spec, CHROME_TOP_KEY);
+        assert_eq!(
+            rail.canvas_rect(spec.viewport).y,
+            spec.viewport.y,
+            "the rail sits on the top edge, so its shadow is clipped there"
+        );
+        let composer = surface(&spec, CHROME_COMPOSER_KEY);
+        assert_eq!(
+            composer.canvas_rect(spec.viewport).bottom(),
+            spec.viewport.bottom(),
+            "the composer sits on the bottom edge, so its shadow is clipped there"
+        );
     }
 
     #[test]
@@ -3251,14 +3253,29 @@ mod tests {
                 decoded.get_pixel((body_right + 1).min(decoded.width() - 1), mid_y)[3] > 0,
                 "{key} casts a right shadow"
             );
-            assert!(
-                body_top > 4 && decoded.get_pixel(mid_x, body_top - 4)[3] > 0,
-                "{key} casts a top shadow"
-            );
-            assert!(
-                decoded.get_pixel(mid_x, (body_bottom + 1).min(decoded.height() - 1))[3] > 0,
-                "{key} casts a bottom shadow"
-            );
+            if card.rect.y > spec.viewport.y {
+                assert!(
+                    body_top > 4 && decoded.get_pixel(mid_x, body_top - 4)[3] > 0,
+                    "{key} casts a top shadow"
+                );
+            } else {
+                assert_eq!(
+                    canvas.y, card.rect.y,
+                    "{key} sits on the top edge, so it has no top bleed"
+                );
+            }
+            if card.rect.bottom() < spec.viewport.bottom() {
+                assert!(
+                    decoded.get_pixel(mid_x, (body_bottom + 1).min(decoded.height() - 1))[3] > 0,
+                    "{key} casts a bottom shadow"
+                );
+            } else {
+                assert_eq!(
+                    canvas.bottom(),
+                    card.rect.bottom(),
+                    "{key} sits on the bottom edge, so it has no bottom bleed"
+                );
+            }
         }
     }
 

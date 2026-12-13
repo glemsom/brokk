@@ -2,7 +2,6 @@
 source: src/tui/mod.rs
 expression: text
 ---
-                                                                                                                        
    ▸ main                                                                                           ⌂ workspace · main  
                                                                                                                         
                                                                                                                         
@@ -32,6 +31,8 @@ expression: text
                                                                                                                         
                                                                                            ● SKILLS INVOKED             
                                                                                            — none this session          
+                                                                                                                        
+                                                                                                                        
                                                                                                                         
                                                                                                                         
    drag to copy · PgUp/PgDn scroll                                                                                      

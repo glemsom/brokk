@@ -3290,11 +3290,13 @@ pub const DESK_MARGIN_MIN_WIDTH: u16 = 80;
 /// The minimum terminal height that can afford a one-cell desk margin.
 pub const DESK_MARGIN_MIN_HEIGHT: u16 = 24;
 
-/// Computes the layout, optionally inset by one cell on every side.
+/// Computes the layout, optionally inset by one cell on the left and right.
 ///
 /// `desk` asks for the pixel-chrome composition ([`ShellMode::Chrome`]);
 /// `false` keeps the text-only flush composition. Pixel chrome also leaves a
-/// one-row gap below the tab bar so the floating cards do not crowd it.
+/// one-row gap below the tab bar so the floating cards do not crowd it. The
+/// desk margin is horizontal only: the rail hugs the top edge and the footer
+/// hugs the bottom edge, so no rows are spent on empty space.
 pub fn layout_with_desk(area: Rect, composer_rows: u16, chip_rows: u16, desk: bool) -> LayoutAreas {
     let mode = if desk {
         ShellMode::Chrome
@@ -3306,10 +3308,12 @@ pub fn layout_with_desk(area: Rect, composer_rows: u16, chip_rows: u16, desk: bo
 
 /// Computes the layout for one [`ShellMode`].
 ///
-/// In [`ShellMode::Chrome`] the shell is inset by one cell when the viewport is
-/// at least [`DESK_MARGIN_MIN_WIDTH`] by [`DESK_MARGIN_MIN_HEIGHT`], and a
-/// one-row gap separates the tab bar from the body cards. [`ShellMode::Flush`]
-/// keeps the text-only flush composition with the body directly below the bar.
+/// In [`ShellMode::Chrome`] the shell is inset by one cell on the left and
+/// right when the viewport is at least [`DESK_MARGIN_MIN_WIDTH`] by
+/// [`DESK_MARGIN_MIN_HEIGHT`], and a one-row gap separates the tab bar from the
+/// body cards. The rails stay flush with the top and bottom edges.
+/// [`ShellMode::Flush`] keeps the text-only flush composition with the body
+/// directly below the bar.
 pub fn layout_with_chrome(
     area: Rect,
     composer_rows: u16,
@@ -3326,9 +3330,9 @@ pub fn layout_with_chrome(
     let area = if desk {
         Rect::new(
             area.x.saturating_add(1),
-            area.y.saturating_add(1),
+            area.y,
             area.width.saturating_sub(2),
-            area.height.saturating_sub(2),
+            area.height,
         )
     } else {
         area
@@ -3438,9 +3442,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     let attachment_rows = u16::from(!app.attachments.is_empty());
     let queue_rows = u16::from(!app.active().queue.is_empty());
     let chip_rows = attachment_rows + queue_rows;
-    // Pixel chrome floats the shell on a desk: one cell of margin on every
-    // side at comfortable sizes, so the cards' shadows can fade. Text-only
-    // terminals keep the flush composition.
+    // Pixel chrome floats the shell on a desk: one cell of margin on each
+    // side at comfortable sizes, so the cards' shadows can fade sideways.
+    // No rows are spent above or below the shell. Text-only terminals keep
+    // the flush composition.
     let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
     let mut areas = layout_with_chrome(
         frame.area(),
@@ -5945,11 +5950,11 @@ mod tests {
     }
 
     #[test]
-    fn wide_layouts_float_the_shell_on_a_one_cell_desk() {
+    fn wide_layouts_float_the_shell_on_a_horizontal_desk() {
         let full = Rect::new(0, 0, 120, 40);
         let areas = layout_with_desk(full, 2, 0, true);
         assert_eq!(areas.viewport, full, "the viewport covers the whole frame");
-        let desk = Rect::new(1, 1, 118, 38);
+        let desk = Rect::new(1, 0, 118, 40);
         for (name, rect) in [
             ("top rail", areas.top_rail),
             ("main", areas.main),
@@ -5966,11 +5971,11 @@ mod tests {
             );
         }
         assert_eq!(areas.top_rail.x, 1);
-        assert_eq!(areas.top_rail.y, 1);
+        assert_eq!(areas.top_rail.y, 0, "the rail hugs the top edge");
         assert_eq!(areas.top_rail.width, 118);
         assert_eq!(areas.composer_input.x, 1);
         assert_eq!(areas.composer_input.width, 118);
-        assert_eq!(areas.footer.bottom(), 39, "one desk row below the footer");
+        assert_eq!(areas.footer.bottom(), 40, "the footer hugs the bottom edge");
         assert_eq!(areas.main.x, 1, "one desk column left of the main card");
         assert_eq!(
             areas.trust.right(),
@@ -6026,8 +6031,8 @@ mod tests {
         );
         assert_eq!(
             desk.main.height,
-            flush.main.height - 3,
-            "the desk margin costs two body rows and the rail gap one"
+            flush.main.height - 1,
+            "only the rail gap costs a body row; the desk margin is horizontal"
         );
         assert_eq!(
             desk.trust.width, flush.trust.width,
