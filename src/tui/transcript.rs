@@ -33,6 +33,12 @@ use crate::bash::BashOutcome;
 pub const COLLAPSE_THRESHOLD_ROWS: usize = 12;
 /// Number of leading output lines shown in a collapsed card.
 pub const PREVIEW_HEAD_ROWS: usize = 6;
+/// Minimum card width that keeps the header's right-edge copy action.
+const HEADER_ACTIONS_MIN_WIDTH: usize = 60;
+/// Minimum card width that keeps the retry action on a failed call.
+const HEADER_RETRY_MIN_WIDTH: usize = 40;
+/// Minimum card width that keeps the running timeout in the header.
+const HEADER_TIMEOUT_MIN_WIDTH: usize = 80;
 
 /// Structured state for one `bash` tool call rendered as a status card.
 ///
@@ -846,19 +852,23 @@ fn append_card_body(
     width: usize,
 ) -> usize {
     let row_index = artifact.rows.len();
-    let line = markdown::body_line(content, width);
+    let line = markdown::card_body_line(content, width);
     artifact.rows.push(spans_row(line.spans));
     row_index
 }
 
+fn card_rect(start: usize, row: usize, width: usize) -> Rect {
+    Rect::new(
+        start.min(u16::MAX as usize) as u16,
+        row.min(u16::MAX as usize) as u16,
+        width.min(u16::MAX as usize) as u16,
+        1,
+    )
+}
+
 fn card_slot_hitbox(row: usize, slot: &markdown::CardSlot, action: HitboxAction, z: u8) -> Hitbox {
     Hitbox {
-        rect: Rect::new(
-            slot.start.min(u16::MAX as usize) as u16,
-            row.min(u16::MAX as usize) as u16,
-            slot.width.min(u16::MAX as usize) as u16,
-            1,
-        ),
+        rect: card_rect(slot.start, row, slot.width),
         action,
         priority: PRIORITY_TRANSCRIPT,
         z,
@@ -880,13 +890,12 @@ fn append_tool_card_rows(
     // (when there is room) the timeout. The status is never dropped.
     let (status_text, status_style) = match &card.outcome {
         None => (format!("● running {elapsed}"), theme::accent()),
-        Some(outcome) if outcome.interrupted => (
-            format!("✖ interrupted · {elapsed}"),
-            theme::error().add_modifier(Modifier::BOLD),
-        ),
+        Some(outcome) if outcome.interrupted => {
+            (format!("✖ interrupted · {elapsed}"), theme::muted())
+        }
         Some(outcome) if outcome.timed_out => (
             format!("✖ timed out · exit 124 · {elapsed}"),
-            theme::error().add_modifier(Modifier::BOLD),
+            theme::muted(),
         ),
         Some(outcome) => match outcome.exit_code {
             Some(0) => (
@@ -900,40 +909,24 @@ fn append_tool_card_rows(
             None => match outcome.signal {
                 Some(signal) => (
                     format!("✖ failed · signal {signal} · {elapsed}"),
-                    theme::error().add_modifier(Modifier::BOLD),
+                    theme::muted(),
                 ),
-                None => (
-                    format!("✖ failed · {elapsed}"),
-                    theme::error().add_modifier(Modifier::BOLD),
-                ),
+                None => (format!("✖ failed · {elapsed}"), theme::muted()),
             },
         },
     };
 
-    let mut left = Vec::new();
-    if width >= 34 {
-        left.push(markdown::CardPiece::new("⌘ bash", theme::accent_bold()));
-        left.push(markdown::CardPiece::new(" · ", theme::border()));
-    }
-    left.push(markdown::CardPiece::new(status_text, status_style));
-    if card.is_running() && width >= 80 {
-        left.push(markdown::CardPiece::new(
-            format!(" · timeout {}s", card.timeout_secs),
-            theme::border(),
-        ));
-    }
-
     // Actions sit on the header's right edge. Narrow terminals drop the copy
     // label first; retry and the status badge survive longest.
     let mut right = Vec::new();
-    if can_retry && width >= 60 {
+    if can_retry && width >= HEADER_RETRY_MIN_WIDTH {
         right.push(markdown::CardPiece::tagged(
             "[↻ retry]",
             theme::accent(),
             "retry",
         ));
     }
-    if width >= 60 {
+    if width >= HEADER_ACTIONS_MIN_WIDTH {
         right.push(markdown::CardPiece::tagged(
             "[copy cmd]",
             theme::accent(),
@@ -941,7 +934,24 @@ fn append_tool_card_rows(
         ));
     }
 
-    let header = markdown::top_border(left, right, width);
+    // The identity prefix is dropped before the status when the left edge runs
+    // out of room, so the badge is the last thing to go.
+    let status_width = status_text.width();
+    let name = "⌘ bash · ";
+    let mut left = Vec::new();
+    if name.width() + status_width <= markdown::card_left_width(width, &right) {
+        left.push(markdown::CardPiece::new("⌘ bash", theme::accent_bold()));
+        left.push(markdown::CardPiece::new(" · ", theme::border()));
+    }
+    left.push(markdown::CardPiece::new(status_text, status_style));
+    if card.is_running() && width >= HEADER_TIMEOUT_MIN_WIDTH {
+        left.push(markdown::CardPiece::new(
+            format!(" · timeout {}s", card.timeout_secs),
+            theme::border(),
+        ));
+    }
+
+    let header = markdown::card_top_border(left, right, width);
     let header_row = artifact.rows.len();
     if let Some(slot) = header.slot("copy") {
         artifact.hitboxes.push(card_slot_hitbox(
@@ -965,7 +975,7 @@ fn append_tool_card_rows(
 
     // The command is the first body row. Every wrapped row stays
     // click-to-copy with the exact raw command, never the prompt or chrome.
-    let content_start = markdown::CARD_INSET + 2;
+    let content_start = markdown::card_body_origin();
     let command_lines: Vec<&str> = if card.command.is_empty() {
         vec![""]
     } else {
@@ -987,12 +997,7 @@ fn append_tool_card_rows(
             );
             if inner > 0 {
                 artifact.hitboxes.push(Hitbox {
-                    rect: Rect::new(
-                        content_start.min(u16::MAX as usize) as u16,
-                        row.min(u16::MAX as usize) as u16,
-                        inner.min(u16::MAX as usize) as u16,
-                        1,
-                    ),
+                    rect: card_rect(content_start, row, inner),
                     action: HitboxAction::Copy(card.command.clone()),
                     priority: PRIORITY_TRANSCRIPT,
                     z: 1,
@@ -1042,7 +1047,7 @@ fn append_tool_card_rows(
         }
     }
 
-    let bottom = markdown::bottom_border(bottom_left, Vec::new(), width);
+    let bottom = markdown::card_bottom_border(bottom_left, Vec::new(), width);
     let bottom_row = artifact.rows.len();
     if let Some(slot) = bottom.slot("toggle") {
         let action = if expanded {
@@ -1887,6 +1892,27 @@ mod tests {
         let visible = build_transcript_rows(&tab, 40).plain_rows().join("\n");
         assert!(visible.contains("● running 1.0s"), "{visible}");
         assert!(!visible.contains("copy cmd"), "{visible}");
+
+        // Even at a very narrow width the identity prefix yields before the
+        // badge, so the status survives.
+        let visible = build_transcript_rows(&tab, 24).plain_rows().join("\n");
+        assert!(visible.contains("● running 1.0s"), "{visible}");
+        assert!(!visible.contains("⌘ bash"), "{visible}");
+    }
+
+    #[test]
+    fn narrow_failed_tool_card_keeps_retry_after_copy_is_dropped() {
+        let mut card = ToolCard::new("call-retry-narrow", "cargo test", 120)
+            .with_fixed_elapsed(Duration::from_secs(1));
+        card.finish(outcome_with_lines(&["boom".to_string()], 101));
+        let mut tab = tool_tab(card.clone());
+        tab.retry_calls
+            .insert("call-retry-narrow".into(), retry_from(&card));
+
+        let visible = build_transcript_rows(&tab, 50).plain_rows().join("\n");
+        assert!(visible.contains("↻ retry"), "{visible}");
+        assert!(!visible.contains("copy cmd"), "{visible}");
+        assert!(visible.contains("✖ exit 101 · 1.0s"), "{visible}");
     }
 
     fn retry_from(card: &ToolCard) -> RetryCall {

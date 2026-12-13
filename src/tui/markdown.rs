@@ -451,6 +451,11 @@ pub(crate) fn card_body_width(width: usize) -> usize {
     width.saturating_sub(CARD_INSET * 2 + 3)
 }
 
+/// First display column of card body content (the inset plus the left gutter).
+pub(crate) fn card_body_origin() -> usize {
+    CARD_INSET + 2
+}
+
 /// One styled run on a card border or body row.
 ///
 /// A `tag` names the run so callers can register a hitbox over exactly that
@@ -547,8 +552,15 @@ fn truncate_pieces(pieces: Vec<CardPiece>, max_width: usize) -> Vec<CardPiece> {
             continue;
         }
         if remaining > 0 {
+            let text = if remaining > 1 {
+                let mut text = truncate_to_width(&piece.text, remaining - 1);
+                text.push('…');
+                text
+            } else {
+                "…".to_string()
+            };
             out.push(CardPiece {
-                text: truncate_to_width(&piece.text, remaining),
+                text,
                 style: piece.style,
                 tag: piece.tag,
             });
@@ -560,6 +572,17 @@ fn truncate_pieces(pieces: Vec<CardPiece>, max_width: usize) -> Vec<CardPiece> {
 
 fn pieces_width(pieces: &[CardPiece]) -> usize {
     pieces.iter().map(|piece| piece.text.width()).sum()
+}
+
+/// Display width available to a border's left content for a given right slot.
+pub(crate) fn card_left_width(width: usize, right: &[CardPiece]) -> usize {
+    let card_width = width.saturating_sub(CARD_INSET * 2).max(4);
+    let right_width = if right.is_empty() {
+        0
+    } else {
+        pieces_width(right) + right.len() + 2
+    };
+    card_width.saturating_sub(3 + 1 + right_width + 1)
 }
 
 /// Builds a card border row (`╭─ … ─╮` or `╰─ … ─╯`).
@@ -651,18 +674,26 @@ fn card_border_line(
 }
 
 /// Builds the top border of a framed card.
-pub(crate) fn top_border(left: Vec<CardPiece>, right: Vec<CardPiece>, width: usize) -> CardLine {
+pub(crate) fn card_top_border(
+    left: Vec<CardPiece>,
+    right: Vec<CardPiece>,
+    width: usize,
+) -> CardLine {
     card_border_line('╭', '╮', left, right, width)
 }
 
 /// Builds the bottom border of a framed card.
-pub(crate) fn bottom_border(left: Vec<CardPiece>, right: Vec<CardPiece>, width: usize) -> CardLine {
+pub(crate) fn card_bottom_border(
+    left: Vec<CardPiece>,
+    right: Vec<CardPiece>,
+    width: usize,
+) -> CardLine {
     card_border_line('╰', '╯', left, right, width)
 }
 
 /// Builds one body row, padding or truncating `content` to the card's inner
 /// width so the right border never breaks.
-pub(crate) fn body_line(content: Vec<CardPiece>, width: usize) -> CardLine {
+pub(crate) fn card_body_line(content: Vec<CardPiece>, width: usize) -> CardLine {
     let inner = card_body_width(width);
     let content = truncate_pieces(content, inner);
     let used = pieces_width(&content);
@@ -722,7 +753,7 @@ fn code_label(block: &CodeBlock) -> String {
 }
 
 fn code_header(block: &CodeBlock, width: usize) -> MarkdownRow {
-    let line = top_border(
+    let line = card_top_border(
         vec![CardPiece::new(code_label(block), theme::accent_bold())],
         vec![CardPiece::tagged("[copy]", theme::accent(), "copy")],
         width,
@@ -778,7 +809,7 @@ fn code_line_row(line: &str, is_diff: bool, width: usize) -> MarkdownRow {
     } else {
         content.push(CardPiece::new(line.to_string(), code_surface()));
     }
-    let line = body_line(content, width);
+    let line = card_body_line(content, width);
     MarkdownRow {
         spans: line.spans,
         copy: None,
@@ -793,7 +824,7 @@ fn code_card_rows(block: &CodeBlock, width: usize) -> Vec<MarkdownRow> {
     for line in &block.lines {
         rows.push(code_line_row(line, is_diff, width));
     }
-    let bottom = bottom_border(Vec::new(), Vec::new(), width);
+    let bottom = card_bottom_border(Vec::new(), Vec::new(), width);
     rows.push(MarkdownRow {
         spans: bottom.spans,
         copy: None,
@@ -1072,6 +1103,7 @@ pub fn panel_style() -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthChar;
 
     fn plain_text(lines: &[Line<'static>]) -> String {
         lines
@@ -1183,6 +1215,59 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn card_text(line: &CardLine) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn card_column_text(line: &CardLine, slot: &CardSlot) -> String {
+        let mut out = String::new();
+        let mut col = 0usize;
+        for ch in line.spans.iter().flat_map(|span| span.content.chars()) {
+            let width = ch.width().unwrap_or(0);
+            if col >= slot.start && col < slot.start + slot.width {
+                out.push(ch);
+            }
+            col += width;
+        }
+        out
+    }
+
+    #[test]
+    fn card_frame_is_symmetric_and_tags_exact_slots() {
+        let line = card_top_border(
+            vec![CardPiece::new("rust · 3 lines", theme::accent_bold())],
+            vec![CardPiece::tagged("[copy]", theme::accent(), "copy")],
+            40,
+        );
+        let text = card_text(&line);
+        assert_eq!(text.width(), 40);
+        assert!(text.starts_with("  ╭─ rust · 3 lines "), "{text:?}");
+        assert!(text.ends_with("╮  "), "{text:?}");
+
+        let copy = line.slot("copy").expect("copy slot");
+        assert_eq!(copy.width, 6);
+        assert_eq!(card_column_text(&line, copy), "[copy]");
+        assert_eq!(card_left_width(40, &[]), 31);
+    }
+
+    #[test]
+    fn card_body_rows_fill_the_frame_and_show_a_clip_marker() {
+        assert_eq!(card_body_width(40), 33);
+        let line = card_body_line(vec![CardPiece::new("hello", theme::text())], 40);
+        let text = card_text(&line);
+        assert_eq!(text.width(), 40);
+        assert!(text.starts_with("  │ hello"), "{text:?}");
+        assert!(text.trim_end().ends_with('│'), "{text:?}");
+
+        let clipped = card_body_line(vec![CardPiece::new("x".repeat(80), theme::text())], 40);
+        let clipped_text = card_text(&clipped);
+        assert_eq!(clipped_text.width(), 40);
+        assert!(clipped_text.contains('…'), "{clipped_text:?}");
     }
 
     #[test]

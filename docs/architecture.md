@@ -871,18 +871,20 @@ two-cell inset on both sides. The card renders:
 - one header row carrying `⌘ bash`, the live status badge, elapsed time, and
   (when there is room) the timeout: `● running 1.2s`, `✓ exit 0 · 1.2s`,
   `✖ exit 1 · 2.5s`, or the interrupted/timed-out/signal variants. Only the
-  badge is semantically coloured — success uses the healthy palette and
-  failures/interrupts the error palette — while the frame stays neutral;
+  badge is semantically coloured — success uses the healthy palette, nonzero
+  exits the error palette, and interrupted/timed-out/signal states the muted
+  palette — while the frame stays neutral;
 - the exact command as the first body row with a `$ ` prompt;
 - the captured output as ordinary selectable rows, wrapped inside the card's
   inner width so the right border never breaks.
 
 Actions live on the card edges. `[copy cmd]` sits on the header's right edge;
-`[↻ retry]` joins it only for a failed call whose turn has ended. On narrow
-terminals the header drops the copy label and timeout first (then the retry
-action), never the status badge. The command rows keep their exact-copy hitbox,
-so clicking the command still copies the raw command byte-for-byte without the
-prompt, gutters, borders, or escapes.
+`[↻ retry]` joins it only for a failed call whose turn has ended. The header
+degrades on narrow terminals by dropping the timeout and right-edge actions
+and, before the status badge itself, the `⌘ bash` identity prefix; clipped
+runs end in an ellipsis. The status badge is the last thing to go. The command
+rows keep their exact-copy hitbox, so clicking the command still copies the raw
+command byte-for-byte without the prompt, gutters, borders, or escapes.
 
 Output longer than `COLLAPSE_THRESHOLD_ROWS` (12 logical lines) collapses by
 default to a head preview plus an exact `… N lines hidden · expand` control on
