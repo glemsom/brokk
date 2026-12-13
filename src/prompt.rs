@@ -133,9 +133,7 @@ mod tests {
     use crate::sandbox::REQUIRED_HOST_TOOLS;
 
     fn fixture_catalog() -> String {
-        "- deploy (/home/user/.agents/skills/deploy/SKILL.md) — Deploy the app to staging\n\
-         - review (/home/user/project/.agents/skills/review/SKILL.md) — Review a change"
-            .to_string()
+        "- deploy — Deploy the app to staging\n- review — Review a change".to_string()
     }
 
     fn fixture() -> PromptContext {
@@ -272,16 +270,25 @@ mod tests {
     }
 
     #[test]
-    fn catalog_renders_every_skill_name_path_and_description_in_the_skills_section() {
+    fn catalog_renders_every_skill_name_and_description_in_the_skills_section() {
         let text = render(&fixture());
 
         assert!(text.contains("## Skills"), "{text}");
-        assert!(text.contains(
-            "deploy (/home/user/.agents/skills/deploy/SKILL.md) — Deploy the app to staging"
-        ));
-        assert!(text.contains(
-            "review (/home/user/project/.agents/skills/review/SKILL.md) — Review a change"
-        ));
+        assert!(
+            text.contains("- deploy — Deploy the app to staging"),
+            "{text}"
+        );
+        assert!(text.contains("- review — Review a change"), "{text}");
+        assert!(!text.contains("SKILL.md"), "{text}");
         assert!(!text.contains("No skills are loaded"), "{text}");
+    }
+
+    #[test]
+    fn skills_section_explains_activation_supplies_the_directory() {
+        let text = render(&fixture());
+
+        assert!(text.contains("activation payload"), "{text}");
+        assert!(text.contains("directory"), "{text}");
+        assert!(!text.contains("Read a\n`SKILL.md` directly"), "{text}");
     }
 }
