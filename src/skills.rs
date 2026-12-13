@@ -16,8 +16,11 @@
 //! Metadata is validated leniently against the Agent Skills rules. A name over
 //! 64 characters, a non-kebab-case name, a name that differs from its parent
 //! directory, or a description over 1024 characters is logged with the skill
-//! path and the specific violation, but the skill still loads. Only a missing
-//! or empty `name`/`description` skips a skill.
+//! path and the specific violation, but the skill still loads. Lengths are
+//! measured on semantic content, so a block scalar's trailing newline does not
+//! count. The name/directory check uses the scanned entry directory name, so a
+//! symlinked skill is validated against its link name, not the target. Only a
+//! missing, empty, or whitespace-only `name`/`description` skips a skill.
 //!
 //! Parsing is deliberately a two-key subset rather than a general YAML
 //! dependency. It supports plain and quoted values (including colons and
@@ -32,10 +35,10 @@ use crate::prompt::empty_catalog;
 use crate::session::{Session, SkillActivations, TranscriptEvent};
 
 /// The maximum skill name length in characters (Agent Skills rule).
-pub const MAX_NAME_CHARS: usize = 64;
+const MAX_NAME_CHARS: usize = 64;
 
 /// The maximum skill description length in characters (Agent Skills rule).
-pub const MAX_DESCRIPTION_CHARS: usize = 1024;
+const MAX_DESCRIPTION_CHARS: usize = 1024;
 
 /// The file every skill directory must contain.
 pub const SKILL_FILE: &str = "SKILL.md";
@@ -346,7 +349,9 @@ fn scan_root(root: &Path, source: SkillSource) -> Vec<Skill> {
     let mut skills = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+        // Follow symlinks so a skill directory can be linked into a root; the
+        // scanned entry name (not the canonical target) is used for validation.
+        if !path.is_dir() {
             continue;
         }
         let skill_path = path.join(SKILL_FILE);
@@ -387,11 +392,12 @@ fn scan_root(root: &Path, source: SkillSource) -> Vec<Skill> {
 /// Checks the Agent Skills metadata rules, returning one message per violation.
 ///
 /// These are cosmetic diagnostics: a non-conforming skill still loads, because
-/// skills authored for other clients must keep working. Missing or empty
-/// required fields never reach this check (frontmatter parsing skips those
-/// skills). `dir` is the skill's actual directory, so the name/directory
-/// comparison is not affected by canonicalization.
-fn metadata_violations(name: &str, description: &str, dir: &Path) -> Vec<String> {
+/// skills authored for other clients must keep working. Missing, empty, or
+/// whitespace-only required fields never reach this check (frontmatter parsing
+/// skips those skills). `skill_dir` is the skill's scanned directory, so the
+/// name/directory comparison uses the entry name rather than a canonical
+/// symlink target.
+fn metadata_violations(name: &str, description: &str, skill_dir: &Path) -> Vec<String> {
     let mut violations = Vec::new();
 
     let name_chars = name.chars().count();
@@ -405,7 +411,7 @@ fn metadata_violations(name: &str, description: &str, dir: &Path) -> Vec<String>
             "name {name:?} must be lowercase kebab-case (a-z, 0-9, single hyphens between words)"
         ));
     }
-    if let Some(directory_name) = dir.file_name() {
+    if let Some(directory_name) = skill_dir.file_name() {
         let directory_name = directory_name.to_string_lossy();
         if directory_name != name {
             violations.push(format!(
@@ -414,7 +420,10 @@ fn metadata_violations(name: &str, description: &str, dir: &Path) -> Vec<String>
         }
     }
 
-    let description_chars = description.chars().count();
+    // Block scalars commonly end with a formatting newline (`description: |`
+    // clips one). That newline is not semantic content, so a 1024-character
+    // description must not warn just because the stored value ends in `\n`.
+    let description_chars = description.trim_end().chars().count();
     if description_chars > MAX_DESCRIPTION_CHARS {
         violations.push(format!(
             "description is {description_chars} characters; the maximum is {MAX_DESCRIPTION_CHARS}"
@@ -518,8 +527,8 @@ fn parse_frontmatter(frontmatter: &str) -> Result<(String, String), String> {
         }
     }
 
-    let name = name.filter(|value| !value.is_empty());
-    let description = description.filter(|value| !value.is_empty());
+    let name = name.filter(|value| !value.trim().is_empty());
+    let description = description.filter(|value| !value.trim().is_empty());
     match (name, description) {
         (Some(name), Some(description)) => Ok((name, description)),
         (None, _) => Err("frontmatter is missing `name`".to_string()),
@@ -829,6 +838,34 @@ mod tests {
         std::fs::write(dir.join(SKILL_FILE), frontmatter).unwrap();
     }
 
+    /// Writes one skill per cosmetic metadata violation and returns the
+    /// too-long name.
+    fn write_cosmetic_violation_skills(root: &Path) -> String {
+        let long_name = "a".repeat(MAX_NAME_CHARS + 1);
+        let long_description = "x".repeat(MAX_DESCRIPTION_CHARS + 1);
+        write_skill(
+            root,
+            &long_name,
+            &format!("---\nname: {long_name}\ndescription: A long name\n---\nbody\n"),
+        );
+        write_skill(
+            root,
+            "Non_Kebab",
+            "---\nname: Non_Kebab\ndescription: Not kebab\n---\nbody\n",
+        );
+        write_skill(
+            root,
+            "wrong-dir",
+            "---\nname: declared-name\ndescription: Mismatch\n---\nbody\n",
+        );
+        write_skill(
+            root,
+            "long-description",
+            &format!("---\nname: long-description\ndescription: {long_description}\n---\nbody\n"),
+        );
+        long_name
+    }
+
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let user = tmp.path().join("user");
@@ -883,28 +920,7 @@ mod tests {
     #[test]
     fn cosmetic_metadata_violations_warn_but_still_load() {
         let (_tmp, user, workspace) = fixture();
-        let long_name = "a".repeat(65);
-        let long_description = "x".repeat(1025);
-        write_skill(
-            &user,
-            &long_name,
-            &format!("---\nname: {long_name}\ndescription: A long name\n---\nbody\n"),
-        );
-        write_skill(
-            &user,
-            "Non_Kebab",
-            "---\nname: Non_Kebab\ndescription: Not kebab\n---\nbody\n",
-        );
-        write_skill(
-            &user,
-            "wrong-dir",
-            "---\nname: declared-name\ndescription: Mismatch\n---\nbody\n",
-        );
-        write_skill(
-            &user,
-            "long-description",
-            &format!("---\nname: long-description\ndescription: {long_description}\n---\nbody\n"),
-        );
+        let long_name = write_cosmetic_violation_skills(&user);
 
         let loader = SkillLoader::with_roots(&user, &workspace);
 
@@ -919,36 +935,20 @@ mod tests {
             std::fs::canonicalize(user.join("wrong-dir")).unwrap()
         );
         assert_eq!(
-            loader.get("long-description").unwrap().description.len(),
-            1025
+            loader
+                .get("long-description")
+                .unwrap()
+                .description
+                .chars()
+                .count(),
+            MAX_DESCRIPTION_CHARS + 1
         );
     }
 
     #[test]
     fn metadata_warnings_name_the_skill_path_and_violation() {
         let (_tmp, user, workspace) = fixture();
-        let long_name = "a".repeat(65);
-        let long_description = "x".repeat(1025);
-        write_skill(
-            &user,
-            "wrong-dir",
-            "---\nname: declared-name\ndescription: Mismatch\n---\nbody\n",
-        );
-        write_skill(
-            &user,
-            "Non_Kebab",
-            "---\nname: Non_Kebab\ndescription: Not kebab\n---\nbody\n",
-        );
-        write_skill(
-            &user,
-            &long_name,
-            &format!("---\nname: {long_name}\ndescription: A long name\n---\nbody\n"),
-        );
-        write_skill(
-            &user,
-            "long-description",
-            &format!("---\nname: long-description\ndescription: {long_description}\n---\nbody\n"),
-        );
+        write_cosmetic_violation_skills(&user);
 
         let (loader, log) = capture_warnings(|| SkillLoader::with_roots(&user, &workspace));
 
@@ -959,6 +959,56 @@ mod tests {
         assert!(log.contains("maximum is 64"), "{log}");
         assert!(log.contains("maximum is 1024"), "{log}");
         assert!(log.contains("loading anyway"), "{log}");
+    }
+
+    #[test]
+    fn a_block_scalar_description_at_the_limit_does_not_warn() {
+        let (_tmp, user, workspace) = fixture();
+        let description = "x".repeat(MAX_DESCRIPTION_CHARS);
+        write_skill(
+            &user,
+            "block-description",
+            &format!("---\nname: block-description\ndescription: |\n  {description}\n---\nbody\n"),
+        );
+
+        let (loader, log) = capture_warnings(|| SkillLoader::with_roots(&user, &workspace));
+
+        let skill = loader.get("block-description").expect("skill loads");
+        assert_eq!(
+            skill.description,
+            format!("{description}\n"),
+            "the stored description keeps the block scalar's formatting newline"
+        );
+        assert!(!log.contains("description"), "{log}");
+    }
+
+    #[test]
+    fn missing_name_or_description_keys_skip_the_skill() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "missing-name",
+            "---\ndescription: Has no name key\n---\nbody\n",
+        );
+        write_skill(
+            &user,
+            "missing-description",
+            "---\nname: missing-description\n---\nbody\n",
+        );
+        write_skill(&user, "deploy", deploy());
+
+        let (loader, log) = capture_warnings(|| SkillLoader::with_roots(&user, &workspace));
+
+        assert_eq!(
+            loader
+                .skills()
+                .iter()
+                .map(|skill| skill.name.as_str())
+                .collect::<Vec<_>>(),
+            ["deploy"]
+        );
+        assert!(log.contains("missing `name`"), "{log}");
+        assert!(log.contains("missing `description`"), "{log}");
     }
 
     #[test]
@@ -988,6 +1038,87 @@ mod tests {
         );
         assert!(log.contains("missing `name`"), "{log}");
         assert!(log.contains("missing `description`"), "{log}");
+    }
+
+    #[test]
+    fn whitespace_only_name_or_description_skips_the_skill() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "blank-name",
+            "---\nname: \"   \"\ndescription: Has a blank name\n---\nbody\n",
+        );
+        write_skill(
+            &user,
+            "blank-description",
+            "---\nname: blank-description\ndescription: \"   \"\n---\nbody\n",
+        );
+        write_skill(&user, "deploy", deploy());
+
+        let (loader, log) = capture_warnings(|| SkillLoader::with_roots(&user, &workspace));
+
+        assert_eq!(
+            loader
+                .skills()
+                .iter()
+                .map(|skill| skill.name.as_str())
+                .collect::<Vec<_>>(),
+            ["deploy"]
+        );
+        assert!(log.contains("missing `name`"), "{log}");
+        assert!(log.contains("missing `description`"), "{log}");
+    }
+
+    #[test]
+    fn kebab_case_edge_cases_warn_but_still_load() {
+        let (_tmp, user, workspace) = fixture();
+        for (dir, name) in [
+            ("-leading", "-leading"),
+            ("trailing-", "trailing-"),
+            ("double--hyphen", "double--hyphen"),
+            ("v2-skill", "v2-skill"),
+            ("single-hyphen", "single-hyphen"),
+        ] {
+            write_skill(
+                &user,
+                dir,
+                &format!("---\nname: {name}\ndescription: Kebab case check\n---\nbody\n"),
+            );
+        }
+
+        let (loader, log) = capture_warnings(|| SkillLoader::with_roots(&user, &workspace));
+
+        assert_eq!(loader.skills().len(), 5, "every case still loads");
+        for name in ["-leading", "trailing-", "double--hyphen"] {
+            assert!(
+                log.contains(&format!("name {name:?} must be lowercase kebab-case")),
+                "{name}: {log}"
+            );
+        }
+        for name in ["v2-skill", "single-hyphen"] {
+            assert!(!log.contains(&format!("name {name:?}")), "{name}: {log}");
+        }
+    }
+
+    #[test]
+    fn symlinked_skill_is_validated_against_its_entry_name() {
+        let (tmp, user, workspace) = fixture();
+        let target = tmp.path().join("real-skill-target");
+        write_skill(
+            tmp.path(),
+            "real-skill-target",
+            "---\nname: linked-skill\ndescription: Linked\n---\nbody\n",
+        );
+        std::os::unix::fs::symlink(&target, user.join("linked-skill")).unwrap();
+
+        let (loader, log) = capture_warnings(|| SkillLoader::with_roots(&user, &workspace));
+
+        let skill = loader.get("linked-skill").expect("symlinked skill loads");
+        assert_eq!(skill.dir, std::fs::canonicalize(&target).unwrap());
+        assert!(
+            !log.contains("does not match parent directory"),
+            "the scanned entry name matches even though the target differs: {log}"
+        );
     }
 
     #[test]
