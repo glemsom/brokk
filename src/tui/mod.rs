@@ -1805,22 +1805,9 @@ impl App {
         }
     }
 
-    /// Records a skill invocation in the transcript and trust rail.
-    fn record_skill_invocation(&mut self, skill: &Skill, delivered_bytes: u64) {
-        self.note_skill_invoked(&skill.name, skill.source.as_str());
-        let _ = self
-            .deps
-            .session
-            .record(&crate::session::TranscriptEvent::skill_invoked(
-                &skill.name,
-                skill.dir.display().to_string(),
-                skill.source.as_str(),
-                delivered_bytes,
-            ));
-    }
-
     /// Invokes `skill`: records the event, shows a self-describing block,
-    /// injects the body as its own message, and starts a turn with `args`.
+    /// injects the payload or already-active note as its own message, and
+    /// starts a turn with `args`.
     pub fn invoke_skill(
         &mut self,
         skill: Skill,
@@ -1828,8 +1815,20 @@ impl App {
         ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
         let index = self.active_tab;
-        let payload = skill.activation_text(self.deps.session.skill_activations(), false);
-        self.record_skill_invocation(&skill, payload.len() as u64);
+        let session = self.deps.session.clone();
+        let delivered = skill
+            .deliver_activation(session.skill_activations(), false, |text| {
+                if let Err(error) = crate::skills::record_activation(&session, &skill, text) {
+                    tracing::warn!(
+                        skill = %skill.name,
+                        %error,
+                        "failed to record skill invocation in the transcript"
+                    );
+                }
+                Ok::<(), ()>(())
+            })
+            .expect("the best-effort skill audit never fails");
+        self.note_skill_invoked(&skill.name, skill.source.as_str());
 
         {
             let tab = &mut self.tabs[index];
@@ -1862,7 +1861,7 @@ impl App {
 
         self.ensure_runtime(index);
         if let Some(runtime) = &self.tabs[index].runtime {
-            runtime.inject_user_message(payload);
+            runtime.inject_user_message(delivered);
         }
         self.start_turn(prompt, ui_tx)
     }

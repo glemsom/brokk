@@ -8,6 +8,7 @@
 //! - `output/<n>.log` — captured command output
 //! - `brokk.sock` — escape-hatch socket
 //! - `transcript.jsonl` — append-only, one self-describing JSON line per event
+//! - `skills.json` — skill identities already activated in this session
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -20,32 +21,91 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
-/// Per-session set of skills whose full activation body has been delivered.
+/// File name that persists a session's active skill identities.
+pub const SKILL_ACTIVATIONS_FILE: &str = "skills.json";
+
+/// Per-session set of skill identities whose full activation body has been
+/// delivered.
 ///
 /// Clones share the same set, so the TUI's slash path and the session's ctl
-/// handler see one activation state. Every new [`Session`] starts empty, and a
+/// handler see one activation state. The set is persisted in the session
+/// directory and reloaded by [`Session::open`], so reopening an existing
+/// session keeps its activations. Every new [`Session`] starts empty, and a
 /// subagent's separate session can never mark a skill active in the main
 /// session (or in another subagent).
 #[derive(Debug, Clone, Default)]
 pub struct SkillActivations {
     active: Arc<Mutex<BTreeSet<String>>>,
+    path: Option<PathBuf>,
 }
 
 impl SkillActivations {
-    /// Marks `name` active. Returns `true` when it was not already active.
-    pub fn activate(&self, name: &str) -> bool {
-        self.active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(name.to_string())
+    /// Loads an existing activation set, or an empty one when the file is
+    /// missing or malformed.
+    fn load(path: PathBuf) -> Self {
+        let active = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<String>>(&bytes) {
+                Ok(keys) => keys.into_iter().collect(),
+                Err(error) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "malformed skill activation state; starting empty"
+                    );
+                    BTreeSet::new()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "cannot read skill activation state; starting empty"
+                );
+                BTreeSet::new()
+            }
+        };
+        Self {
+            active: Arc::new(Mutex::new(active)),
+            path: Some(path),
+        }
     }
 
-    /// Whether `name` has already been activated in this session.
-    pub fn is_active(&self, name: &str) -> bool {
+    /// Marks `key` active. Returns `true` when it was not already active.
+    ///
+    /// Persistence is best-effort: a write failure is logged and never fails
+    /// the activation.
+    pub fn activate(&self, key: &str) -> bool {
+        let snapshot = {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !active.insert(key.to_string()) {
+                return false;
+            }
+            self.path
+                .as_ref()
+                .and_then(|_| serde_json::to_vec(&*active).ok())
+        };
+        if let (Some(path), Some(bytes)) = (&self.path, snapshot) {
+            if let Err(error) = std::fs::write(path, bytes) {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "cannot persist skill activation state"
+                );
+            }
+        }
+        true
+    }
+
+    /// Whether `key` has already been activated in this session.
+    pub fn is_active(&self, key: &str) -> bool {
         self.active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(name)
+            .contains(key)
     }
 }
 
@@ -74,10 +134,11 @@ impl Session {
         let id = Uuid::now_v7();
         let dir = root.join(id.to_string());
         std::fs::create_dir_all(dir.join("output"))?;
+        let skill_activations = SkillActivations::load(dir.join(SKILL_ACTIVATIONS_FILE));
         Ok(Self {
             id,
             dir,
-            skill_activations: SkillActivations::default(),
+            skill_activations,
         })
     }
 
@@ -106,17 +167,6 @@ impl Session {
         self.dir.join("brokk.sock")
     }
 
-    /// Marks a skill as active, returning `true` when it is the first
-    /// activation in this session.
-    pub fn activate_skill(&self, name: &str) -> bool {
-        self.skill_activations.activate(name)
-    }
-
-    /// Whether a skill's full body has already been delivered this session.
-    pub fn skill_is_active(&self, name: &str) -> bool {
-        self.skill_activations.is_active(name)
-    }
-
     /// The session's activation set, shared with every clone.
     pub fn skill_activations(&self) -> &SkillActivations {
         &self.skill_activations
@@ -140,10 +190,11 @@ impl Session {
                 dir.display()
             ))
         })?;
+        let skill_activations = SkillActivations::load(dir.join(SKILL_ACTIVATIONS_FILE));
         Ok(Self {
             id,
             dir: dir.to_path_buf(),
-            skill_activations: SkillActivations::default(),
+            skill_activations,
         })
     }
 
@@ -199,6 +250,10 @@ pub enum TranscriptEvent {
         truncated: bool,
     },
     /// A skill invocation (`/name` or `brokk ctl skill`).
+    ///
+    /// Recorded for every activation, including a deduplicated one; `bytes`
+    /// counts the text actually delivered. `--force` re-renders the canonical
+    /// payload instead of the short already-active note.
     SkillInvoked {
         ts: String,
         name: String,
@@ -607,19 +662,53 @@ mod tests {
     fn skill_activations_are_shared_by_clones_and_scoped_to_a_session() {
         let root = tempfile::tempdir().unwrap();
         let session = Session::create_in(root.path()).unwrap();
+        let activations = session.skill_activations();
 
-        assert!(!session.skill_is_active("deploy"));
-        assert!(session.activate_skill("deploy"));
-        assert!(session.skill_is_active("deploy"));
+        assert!(!activations.is_active("deploy"));
+        assert!(activations.activate("deploy"));
+        assert!(activations.is_active("deploy"));
 
         let clone = session.clone();
-        assert!(clone.skill_is_active("deploy"));
-        assert!(!clone.activate_skill("deploy"));
+        assert!(clone.skill_activations().is_active("deploy"));
+        assert!(!clone.skill_activations().activate("deploy"));
 
         let other = Session::create_in(root.path()).unwrap();
-        assert!(!other.skill_is_active("deploy"));
-        assert!(other.activate_skill("deploy"));
-        assert!(session.skill_is_active("deploy"));
+        assert!(!other.skill_activations().is_active("deploy"));
+        assert!(other.skill_activations().activate("deploy"));
+        assert!(session.skill_activations().is_active("deploy"));
+    }
+
+    #[test]
+    fn reopening_a_session_restores_its_active_skills() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let dir = session.dir().to_path_buf();
+        assert!(session
+            .skill_activations()
+            .activate("workspace:deploy:/ws/deploy"));
+        drop(session);
+
+        let reopened = Session::open(&dir).unwrap();
+
+        assert!(reopened
+            .skill_activations()
+            .is_active("workspace:deploy:/ws/deploy"));
+        assert!(!reopened
+            .skill_activations()
+            .is_active("user:deploy:/home/u/deploy"));
+    }
+
+    #[test]
+    fn malformed_activation_state_reopens_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let dir = session.dir().to_path_buf();
+        drop(session);
+        std::fs::write(dir.join(SKILL_ACTIVATIONS_FILE), b"not json").unwrap();
+
+        let reopened = Session::open(&dir).unwrap();
+
+        assert!(!reopened.skill_activations().is_active("deploy"));
     }
 
     #[test]

@@ -4,10 +4,13 @@
 //! overrides only `skill`. Every other method delegates unchanged, so the
 //! `open_in_browser`/`notify` pair keeps working under subagent wrappers too.
 //!
-//! `skill` resolves the loader's catalog, records a `skill_invoked` transcript
-//! event, and returns the canonical activation payload (see
-//! [`crate::skills::Skill::activation_payload`]). The body is capped at
-//! [`MAX_BODY_BYTES`] with one explicit truncation line. An unknown name is a
+//! `skill` resolves the loader's catalog and returns the canonical activation
+//! payload (see [`crate::skills::Skill::activation_payload`]) on first use.
+//! The body is capped at [`MAX_BODY_BYTES`] with one explicit truncation line.
+//! A repeat activation of the same identity returns the short already-active
+//! note instead, unless `force` is set; `force` re-renders the full payload.
+//! Every activation, including a deduplicated one, records a `skill_invoked`
+//! transcript event before the activation is committed. An unknown name is a
 //! method error (CLI exit 1) with no payload.
 
 use std::sync::{Arc, RwLock};
@@ -16,7 +19,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::ctl::methods::{delegate_ctl, CtlError, CtlHandler, CtlResult};
-use crate::session::{Session, TranscriptEvent};
+use crate::session::Session;
 use crate::skills::SkillLoader;
 
 /// Notified after a model-initiated `skill` call resolves successfully.
@@ -77,19 +80,13 @@ impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
         }
         .ok_or_else(|| CtlError::method(format!("unknown skill: {name}")))?;
 
-        let text = skill.activation_text(self.session.skill_activations(), force);
-        self.session
-            .record(&TranscriptEvent::skill_invoked(
-                &skill.name,
-                skill.dir.display().to_string(),
-                skill.source.as_str(),
-                text.len() as u64,
-            ))
-            .map_err(|error| {
+        let text = skill.deliver_activation(self.session.skill_activations(), force, |text| {
+            crate::skills::record_activation(&self.session, &skill, text).map_err(|error| {
                 CtlError::method(format!(
                     "failed to record skill invocation in the transcript: {error}"
                 ))
-            })?;
+            })
+        })?;
 
         if let Some(notifier) = &self.notifier {
             notifier(&skill.name, skill.source.as_str());
@@ -245,6 +242,32 @@ mod tests {
         let events = transcript(&fixture);
         assert_eq!(events.len(), 3);
         assert_eq!(events[2]["bytes"], expected.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn a_failed_audit_does_not_mark_the_skill_active_and_retry_delivers_the_payload() {
+        let fixture = fixture("Deploy it.\n");
+        let expected = fixture
+            .loader
+            .read()
+            .unwrap()
+            .get("deploy")
+            .unwrap()
+            .activation_payload();
+        let dir = fixture.session.dir().to_path_buf();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let ctl = ctl(&fixture);
+
+        let error = ctl.skill("deploy".to_string(), false).await.unwrap_err();
+        assert!(error.to_string().contains("failed to record"), "{error}");
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let retry = ctl.skill("deploy".to_string(), false).await.unwrap();
+        assert_eq!(
+            retry.as_str().unwrap(),
+            expected,
+            "a failed audit must not suppress the retry's full payload"
+        );
     }
 
     #[tokio::test]

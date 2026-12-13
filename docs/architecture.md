@@ -131,16 +131,14 @@ impl Session {
     pub fn output_dir(&self) -> PathBuf;              // <dir>/output
     pub fn transcript_path(&self) -> PathBuf;         // <dir>/transcript.jsonl
     pub fn socket_path(&self) -> PathBuf;             // <dir>/brokk.sock
-    pub fn activate_skill(&self, name: &str) -> bool; // true on first activation
-    pub fn skill_is_active(&self, name: &str) -> bool;
     pub fn skill_activations(&self) -> &SkillActivations;
     pub fn record(&self, event: &TranscriptEvent) -> Result<()>; // one JSONL line
 }
 
-pub struct SkillActivations { /* Arc<Mutex<BTreeSet<String>>>, Default */ }
+pub struct SkillActivations { /* Arc<Mutex<BTreeSet<String>>>, path: Option<PathBuf> */ }
 impl SkillActivations {
-    pub fn activate(&self, name: &str) -> bool;      // true when newly inserted
-    pub fn is_active(&self, name: &str) -> bool;
+    pub fn activate(&self, identity: &str) -> bool;  // true when newly inserted
+    pub fn is_active(&self, identity: &str) -> bool;
 }
 
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -163,8 +161,12 @@ pub enum TranscriptEvent {
 embedded in the transcript.
 
 `SkillActivations` lives with the session and every clone shares the same set,
-so the TUI slash path and the session's ctl handler agree. A new session (and
-every subagent's own session) starts empty; no activation state is global.
+so the TUI slash path and the session's ctl handler agree. Identities are
+name + source + canonical directory, so a workspace skill that shadows a
+same-named user skill is a different activation. The set is persisted as
+`<session>/skills.json` and reloaded by `Session::open`, so reopening a session
+keeps its activations; a genuinely new session and every subagent's own session
+start empty. No activation state is global.
 
 ### attachment.rs
 
@@ -1088,14 +1090,17 @@ cannot cover it.
   the main session also notifies the trust panel. The `[skills] enabled` config
   toggle keeps the catalog empty and makes `brokk ctl skill` report unknown
   names.
-- Activation is tracked per session (`Session::activate_skill`). The first
-  slash or ctl activation delivers the canonical payload and marks the skill
-  active. Later activations deliver `Skill::already_active_note` — a short,
-  stable note pointing at `--force` — instead of repeating the body, but still
-  record `skill_invoked` with the note's byte size. `--force` re-renders the
-  canonical payload. Because activation state hangs off the session, slash and
-  main-session ctl share it, while each subagent's independent session starts
-  empty and cannot mark a skill active in main or another subagent.
+- Activation is tracked per session by skill identity (name + source +
+  directory). The first slash or ctl activation delivers the canonical payload;
+  the audit record is written first and the identity is marked active only
+  after it succeeds, so a retry after an audit failure still gets the full body.
+  Later activations deliver `Skill::already_active_note` — a short, stable note
+  pointing at `--force` — instead of repeating the body, but still record
+  `skill_invoked` with the note's byte size. `--force` re-renders the canonical
+  payload. Because activation state hangs off the session and persists to
+  `skills.json`, slash and main-session ctl share it and a reopened session
+  keeps it, while each subagent's independent session starts empty and cannot
+  mark a skill active in main or another subagent.
 - `brokk ctl skill <name>` prints the canonical activation payload (or the
   short note when already active), body capped at 32 KiB with one truncation
   line; `--force` re-renders the full payload; unknown name exits 1.
