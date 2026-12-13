@@ -28,6 +28,8 @@ pub struct Config {
     pub terminal: TerminalConfig,
     /// Skills loading.
     pub skills: SkillsConfig,
+    /// Automatic closing of finished subagent tabs.
+    pub subagent_auto_close: AutoCloseMode,
 }
 
 /// Provider connection settings.
@@ -115,6 +117,40 @@ pub struct SkillsConfig {
     pub enabled: bool,
 }
 
+/// Automatic closing policy for settled subagent tabs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoCloseMode {
+    /// Never auto-close a subagent tab.
+    #[default]
+    Off,
+    /// Close tabs whose turn completed successfully; keep failures and
+    /// cancellations open.
+    Successful,
+    /// Close every settled subagent tab, successful or not.
+    All,
+}
+
+impl AutoCloseMode {
+    /// Cycles to the next policy (settings-pane toggle order).
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Successful,
+            Self::Successful => Self::All,
+            Self::All => Self::Off,
+        }
+    }
+
+    /// Short label used by the settings pane.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Successful => "successful",
+            Self::All => "all",
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -123,6 +159,7 @@ impl Default for Config {
             sandbox: SandboxConfig::default(),
             terminal: TerminalConfig::default(),
             skills: SkillsConfig::default(),
+            subagent_auto_close: AutoCloseMode::default(),
         }
     }
 }
@@ -328,12 +365,45 @@ notifications = false
                 notifications: false,
             },
             skills: SkillsConfig { enabled: false },
+            subagent_auto_close: AutoCloseMode::All,
         };
 
         config.save_to(&path).unwrap();
         let loaded = Config::load_from(&path).unwrap();
 
         assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn auto_close_defaults_off_and_round_trips_all_modes() {
+        assert_eq!(Config::default().subagent_auto_close, AutoCloseMode::Off);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto-close.toml");
+        for (mode, text) in [
+            (AutoCloseMode::Off, "\"off\""),
+            (AutoCloseMode::Successful, "\"successful\""),
+            (AutoCloseMode::All, "\"all\""),
+        ] {
+            let config = Config {
+                subagent_auto_close: mode,
+                ..Default::default()
+            };
+            config.save_to(&path).unwrap();
+            let serialized = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                serialized.contains(&format!("subagent_auto_close = {text}")),
+                "{serialized}"
+            );
+            assert_eq!(Config::load_from(&path).unwrap(), config);
+        }
+
+        // Missing field keeps the serde default, so old configs stay valid.
+        std::fs::write(&path, "[provider]\nmodel = \"m\"\n").unwrap();
+        assert_eq!(
+            Config::load_from(&path).unwrap().subagent_auto_close,
+            AutoCloseMode::Off
+        );
     }
 
     #[test]

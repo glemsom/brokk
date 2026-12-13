@@ -70,7 +70,10 @@ pub struct Config {
     pub sandbox: SandboxConfig,
     pub terminal: TerminalConfig,
     pub skills: SkillsConfig,
+    pub subagent_auto_close: AutoCloseMode, // Off | Successful | All
 }
+
+pub enum AutoCloseMode { Off, Successful, All } // serde snake_case, default Off
 
 pub struct ProviderConfig {
     pub name: String,
@@ -102,6 +105,11 @@ pub struct SkillsConfig { pub enabled: bool }  // default true
 and suppresses *all* ownership sequences: palette, cursor, selection, default
 fg/bg. The other terminal fields are additive serde defaults, so old config
 files keep loading.
+
+`subagent_auto_close` is `off` by default. `successful` closes settled
+subagent tabs whose turn completed without error or interruption; `all` also
+closes failed and cancelled tabs. The main tab is never eligible, and this is a
+UI-only policy: the `SubagentManager` keeps every job and answer.
 
 `Config::load()` reads `~/.config/brokk/config.toml` (respecting the
 `BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
@@ -446,12 +454,14 @@ not report there.
 The settings pane edits provider name, base URL, model, wire format, context
 window, session turn cap, the vision toggle, extra writable paths, the skills
 toggle, terminal color takeover, graphics (`auto`/`off`), motion
-(`full`/`reduced`), and notifications. `api_key_env` is shown read-only because
-it is the *name* of a secret variable, never the secret itself. Disabling vision
-rejects an attachment-bearing turn before it starts, with a composer/status
-message; it never silently drops images. Saving applies the terminal toggles
-live through the effects seam (see the degradation matrix below) and persists
-them in `config.toml`, so the next launch starts with the same policy.
+(`full`/`reduced`), notifications, and subagent tab auto-close
+(`off`/`successful`/`all`). `api_key_env` is shown read-only because it is the
+*name* of a secret variable, never the secret itself. Disabling vision rejects
+an attachment-bearing turn before it starts, with a composer/status message; it
+never silently drops images. Saving applies the terminal toggles live through
+the effects seam (see the degradation matrix below), makes the auto-close policy
+apply to the next completion without a restart, and persists everything in
+`config.toml`, so the next launch starts with the same policy.
 
 The TUI owns:
 
@@ -462,7 +472,8 @@ The TUI owns:
   spawn/event/finish routing, queued dispatches, completion-toast targets, tab
   hitboxes, and mission-control cards all target that identity in production,
   and only rendering/ordinal navigation resolves it back to a position.
-  `App::remove_tab` is the single removal seam. Closing a settled subagent
+  `App::remove_tab` (with `remove_tab_with` for auto-close's toast-preserving
+  variant) is the single removal seam. Closing a settled subagent
   removes it immediately; closing a live one marks it closing, cancels its
   current turn, and removes the tab (and its routing entry) when that turn
   settles. The cancel token, not the runtime's transient busy flag, decides
@@ -471,7 +482,13 @@ The TUI owns:
   events, clicks, toasts, or queued dispatches for a removed tab are discarded
   safely and can never focus or update a different tab. When the active tab
   closes, the nearest surviving tab is activated, preferring the left
-  neighbour.
+  neighbour. Opt-in auto-close (`off`/`successful`/`all`) applies this same
+  removal seam to settled subagent tabs: only inactive tabs close immediately;
+  an active finished tab is deferred until the user switches away, and a
+  follow-up turn cancels that deferral. A queued follow-up means the job is not
+  finished, so its turn starts instead of closing. Interrupted turns are
+  settled but never count as successful. Auto-close never touches main, keeps
+  the completion toast alive, and leaves the manager's job and answer intact.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
 - right rail: trust panel with model, posture, cache hit, tokens in/out,
   context bar, turns/cap, tok/s and cost when available, workspace name + session
@@ -988,9 +1005,11 @@ tests. Hovering a toast pauses its timer and leaving resumes it by shifting
 `created` forward by the hovered span; hover is resolved from the previous
 frame's toast rectangles and never starts a selection. A click is
 `HitboxAction::FocusToast(id)` with overlay priority: it dismisses that toast
-and activates its `TabId` target. Toasts render only inside the main/transcript
-area, which the layout always ends above the composer, so they cannot cover
-it.
+and activates its `TabId` target. If auto-close already removed the target tab,
+the click focuses main and shows a status note pointing at the main agent's
+retrievable result instead of dead-ending. Toasts render only inside the
+main/transcript area, which the layout always ends above the composer, so they
+cannot cover it.
 
 ### ctl and subagents
 
@@ -1082,6 +1101,9 @@ Emojis and box drawing must render cleanly in Ghostty/kitty.
 - Tab closing through every surface: `Ctrl+W`, the palette, mission-control
   `x`/`Delete`, card close affordances, and close-all-finished; running-tab
   settle/cancel lifecycle, left-neighbour activation, and main-tab protection.
+  Auto-close covers all three config modes, inactive and deferred active tabs,
+  follow-up cancellation, queued turns, failed/cancelled turns, and toast
+  fallback to main.
 - Degradation regressions: graphics off on a capable profile, runtime
   graphics re-enable, reduced motion spinner, live color-management toggles,
   notification gating/rate limiting, image culling/cache reuse, overlay chrome
