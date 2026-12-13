@@ -6,12 +6,16 @@ use std::sync::{Arc, RwLock};
 
 use assert_cmd::Command;
 use async_trait::async_trait;
+use brokk::config::Config;
 use brokk::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle, SkillCtl};
+use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
-use brokk::skills::{SkillLoader, SKILL_FILE};
+use brokk::skills::{SkillLoader, MAX_BODY_BYTES, SKILL_FILE};
+use brokk::tui::{App, TuiDeps};
 use predicates::prelude::*;
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
 
 struct MockCtl;
 
@@ -249,30 +253,36 @@ fn subagent_cli_prints_id_status_and_final_answer() {
 struct SkillFixture {
     _tmp: tempfile::TempDir,
     socket: PathBuf,
+    workspace: PathBuf,
     skill_dir: PathBuf,
+    loader: Arc<RwLock<SkillLoader>>,
+    session: Session,
     runtime: Runtime,
     handle: Option<CtlServerHandle>,
 }
 
 impl SkillFixture {
     fn start() -> Self {
+        Self::start_with_body("Run `scripts/deploy.sh`.\n")
+    }
+
+    fn start_with_body(body: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         let skill_dir = workspace.join(".agents/skills/deploy");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(
             skill_dir.join(SKILL_FILE),
-            "---\nname: deploy\ndescription: Deploy the app to staging\n---\n\nRun `scripts/deploy.sh`.\n",
+            format!("---\nname: deploy\ndescription: Deploy the app to staging\n---\n\n{body}"),
         )
         .unwrap();
-        let loader =
-            SkillLoader::with_roots(tmp.path().join("user"), workspace.join(".agents/skills"));
+        let loader = Arc::new(RwLock::new(SkillLoader::with_roots(
+            tmp.path().join("user"),
+            workspace.join(".agents/skills"),
+        )));
         let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
-        let handler: Arc<dyn CtlHandler> = Arc::new(SkillCtl::new(
-            MockCtl,
-            Arc::new(RwLock::new(loader)),
-            session,
-        ));
+        let handler: Arc<dyn CtlHandler> =
+            Arc::new(SkillCtl::new(MockCtl, loader.clone(), session.clone()));
         let socket = tmp.path().join("brokk.sock");
         let runtime = Runtime::new().unwrap();
         let handle = {
@@ -282,10 +292,48 @@ impl SkillFixture {
         Self {
             _tmp: tmp,
             socket,
+            workspace,
             skill_dir: std::fs::canonicalize(skill_dir).unwrap(),
+            loader,
+            session,
             runtime,
             handle: Some(handle),
         }
+    }
+
+    /// Runs the slash-activation path and returns the exact text injected into
+    /// the provider context.
+    fn slash_payload(&self) -> String {
+        let config = Config::default();
+        let sandbox = Sandbox::with_brokk_exe(
+            &config,
+            &self.workspace,
+            self.session.dir(),
+            Posture::Unsafe,
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let provider_factory: brokk::agent::ProviderFactory =
+            Arc::new(|_, _| Err(anyhow::anyhow!("no provider in ctl tests")));
+        let mut app = App::new(TuiDeps {
+            config: Arc::new(RwLock::new(config)),
+            session: self.session.clone(),
+            workspace: self.workspace.clone(),
+            sandbox_posture: "unsafe".to_string(),
+            provider_factory,
+            sandbox: Arc::new(sandbox),
+            system_prompt: "You are Brokk.".to_string(),
+            subagent_events: None,
+            skill_invocations: None,
+            skills: self.loader.clone(),
+            config_path: None,
+        });
+        let skill = app.resolve_skill("deploy").expect("deploy skill");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.invoke_skill(skill, String::new(), &tx).unwrap();
+        app.tabs[0].runtime.as_ref().unwrap().history()[0]
+            .content
+            .clone()
     }
 
     fn command(&self) -> Command {
@@ -327,8 +375,42 @@ fn skill_prints_the_canonical_activation_payload_snapshot() {
 
     Run `scripts/deploy.sh`.
     </brokk-skill>
-
     "###);
+}
+
+#[test]
+fn slash_ctl_and_cli_deliver_identical_payload_bytes_including_truncation() {
+    let fixture = SkillFixture::start_with_body(&"x".repeat(MAX_BODY_BYTES + 100));
+
+    let ctl = fixture
+        .runtime
+        .block_on(
+            SkillCtl::new(MockCtl, fixture.loader.clone(), fixture.session.clone())
+                .skill("deploy".to_string()),
+        )
+        .unwrap();
+    let ctl = ctl.as_str().unwrap().to_string();
+
+    let slash = {
+        let _guard = fixture.runtime.enter();
+        fixture.slash_payload()
+    };
+
+    assert_eq!(slash, ctl, "slash and ctl payloads must be byte-identical");
+    assert!(slash.contains("truncated — full file at"));
+    assert_eq!(slash.matches("truncated — full file at").count(), 1);
+
+    let output = fixture
+        .command()
+        .args(["ctl", "skill", "deploy"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout, slash,
+        "CLI stdout must be the exact slash payload bytes"
+    );
 }
 
 #[test]

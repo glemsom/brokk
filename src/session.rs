@@ -150,6 +150,7 @@ pub enum TranscriptEvent {
         name: String,
         path: String,
         source: String,
+        /// Bytes actually delivered: the capped, wrapped activation payload.
         bytes: u64,
     },
     /// An image attachment sent with a user message. Bytes are never embedded;

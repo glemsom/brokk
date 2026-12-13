@@ -77,12 +77,13 @@ impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
         }
         .ok_or_else(|| CtlError::method(format!("unknown skill: {name}")))?;
 
+        let payload = skill.activation_payload();
         self.session
             .record(&TranscriptEvent::skill_invoked(
                 &skill.name,
                 skill.dir.display().to_string(),
                 skill.source.as_str(),
-                skill.bytes,
+                payload.len() as u64,
             ))
             .map_err(|error| {
                 CtlError::method(format!(
@@ -94,7 +95,7 @@ impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
             notifier(&skill.name, skill.source.as_str());
         }
 
-        Ok(json!(skill.activation_payload()))
+        Ok(json!(payload))
     }
 }
 
@@ -182,7 +183,7 @@ mod tests {
         assert_eq!(events[0]["name"], "deploy");
         assert_eq!(events[0]["source"], "user");
         assert_eq!(events[0]["path"], fixture.dir.display().to_string());
-        assert_eq!(events[0]["bytes"], 11);
+        assert_eq!(events[0]["bytes"], text.len() as u64);
     }
 
     #[tokio::test]

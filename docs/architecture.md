@@ -141,6 +141,7 @@ pub enum TranscriptEvent {
     ToolCall { ts: String, call_id: String, command: String, timeout_secs: u64 },
     ToolResult { ts: String, call_id: String, exit_code: Option<i32>, output: String,
                  inline: bool, path: Option<String>, bytes: u64, lines: u64, truncated: bool },
+    // bytes = delivered activation payload size
     SkillInvoked { ts: String, name: String, path: String, source: String, bytes: u64 },
     Attachment { ts: String, id: String, mime: String, bytes: u64, width: u32,
                  height: u32, path: String, origin: String },
@@ -1059,10 +1060,13 @@ cannot cover it.
   the log file) and skip; rescan when `/` opens. Slash invocation and
   model-initiated `brokk ctl skill` share one canonical activation payload from
   `Skill::activation_payload`: a stable `<brokk-skill>` wrapper carrying name,
-  source, directory, description, and the capped body. Both record
-  `skill_invoked`; the ctl path in the main session also notifies the trust
-  panel. The `[skills] enabled` config toggle keeps the catalog empty and makes
-  `brokk ctl skill` report unknown names.
+  source, directory, description, and the capped body. Literal
+  `</brokk-skill>` sentinels inside any field are escaped to
+  `&lt;/brokk-skill&gt;` so skill content cannot close the wrapper early. Both
+  record `skill_invoked` with the delivered payload's byte size; the ctl path in
+  the main session also notifies the trust panel. The `[skills] enabled` config
+  toggle keeps the catalog empty and makes `brokk ctl skill` report unknown
+  names.
 - `brokk ctl skill <name>` prints the canonical activation payload, body capped
   at 32 KiB with one truncation line; unknown name exits 1.
 
