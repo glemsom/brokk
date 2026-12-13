@@ -4,7 +4,7 @@ expression: "draw(&mut narrow, 60, 24)"
 ---
   ▸ main (main orchestrator)                                
 ╭──────────────────────────────────────────────────────────╮
-│⌘ rg --files --hidden --glob '!target' --glob '!… · ✓ 0.3s│
+│⌘ rg --files --hidden --glob '!target… · ✓ 0.3s · 24 lines│
 │                                                          │
 │                                                          │
 │                                                          │

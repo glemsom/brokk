@@ -45,7 +45,7 @@ const HEADER_TIMEOUT_MIN_WIDTH: usize = 80;
 /// This is the single presentation decision: callers and follow-on affordances
 /// should ask [`ToolCard::presentation`] rather than re-deriving the rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolCallPresentation {
+pub(crate) enum ToolCallPresentation {
     /// A successful, unexpanded call collapses to one quiet row.
     CompactRow,
     /// Every other state (running, failed, timed out, interrupted, expanded)
@@ -95,8 +95,14 @@ impl ToolCard {
         self
     }
 
-    /// Marks the call complete.
+    /// Marks the call complete and freezes its elapsed time.
+    ///
+    /// A finished call's duration must not keep growing on every re-render; a
+    /// pinned [`fixed_elapsed`](Self::fixed_elapsed) (tests, snapshots) wins.
     pub fn finish(&mut self, outcome: BashOutcome) {
+        if self.fixed_elapsed.is_none() {
+            self.fixed_elapsed = Some(self.started.elapsed());
+        }
         self.outcome = Some(outcome);
     }
 
@@ -116,19 +122,29 @@ impl ToolCard {
         &self.call_id
     }
 
+    /// Whether this call finished with a quiet success.
+    ///
+    /// Timeouts and interrupts report exit 124, so [`tool_call_failed`] covers
+    /// them; the explicit flags keep the predicate honest if that changes.
+    pub(crate) fn is_quiet_success(&self) -> bool {
+        match &self.outcome {
+            Some(outcome) => {
+                !tool_call_failed(outcome) && !outcome.interrupted && !outcome.timed_out
+            }
+            None => false,
+        }
+    }
+
     /// Chooses the one presentation for this call's state and expansion.
     ///
-    /// Only a quietly successful (exit 0, not interrupted, not timed out) call
-    /// may collapse; expanding it always restores the framed card.
-    pub fn presentation(&self, expanded: bool) -> ToolCallPresentation {
-        if !expanded {
-            if let Some(outcome) = &self.outcome {
-                if !tool_call_failed(outcome) && !outcome.interrupted && !outcome.timed_out {
-                    return ToolCallPresentation::CompactRow;
-                }
-            }
+    /// Only a quietly successful call may collapse; expanding it always
+    /// restores the framed card.
+    pub(crate) fn presentation(&self, expanded: bool) -> ToolCallPresentation {
+        if !expanded && self.is_quiet_success() {
+            ToolCallPresentation::CompactRow
+        } else {
+            ToolCallPresentation::Card
         }
-        ToolCallPresentation::Card
     }
 }
 
@@ -262,6 +278,9 @@ pub fn tool_output_lines(outcome: &BashOutcome) -> Vec<String> {
 }
 
 /// The short result hint shown at the end of a quiet tool row.
+///
+/// Non-inline output points at its capture file; otherwise the hint is the
+/// capture's line count, falling back to bytes for a single unterminated line.
 fn compact_tool_hint(outcome: &BashOutcome) -> Option<String> {
     if !outcome.inline {
         return outcome
@@ -270,35 +289,14 @@ fn compact_tool_hint(outcome: &BashOutcome) -> Option<String> {
             .map(|path| format!("→ {}", path.display()));
     }
     if outcome.lines == 0 {
-        return None;
+        if outcome.bytes == 0 {
+            return None;
+        }
+        let noun = if outcome.bytes == 1 { "byte" } else { "bytes" };
+        return Some(format!("{} {noun}", outcome.bytes));
     }
     let noun = if outcome.lines == 1 { "line" } else { "lines" };
     Some(format!("{} {noun}", outcome.lines))
-}
-
-/// Clips text to `width` display columns, adding an ellipsis when shortened.
-fn clip_text_to_width(text: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if text.width() <= width {
-        return text.to_string();
-    }
-    if width == 1 {
-        return "…".to_string();
-    }
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let ch_width = ch.width().unwrap_or(0);
-        if used + ch_width > width - 1 {
-            break;
-        }
-        out.push(ch);
-        used += ch_width;
-    }
-    out.push('…');
-    out
 }
 
 /// Appends a successful call's single quiet row and its whole-row expand hitbox.
@@ -321,30 +319,25 @@ fn append_compact_tool_row(
     if width < base {
         // No room for the command; the status is the last thing to survive.
         spans.push(Span::styled(
-            clip_text_to_width(&status, width),
+            markdown::clip_to_width(&status, width),
             theme::healthy(),
         ));
     } else {
-        let hint_segment = hint.as_ref().map(|hint| format!("{separator}{hint}"));
-        let include_hint = hint_segment
+        // The hint is part of the row's shape: keep it whenever it fits and
+        // clip the command to make room, rather than dropping the outcome.
+        let hint = hint.filter(|hint| base + separator.width() + hint.width() <= width);
+        let hint_width = hint
             .as_ref()
-            .is_some_and(|segment| base + segment.width() + command.width() <= width);
-        let reserved = base
-            + hint_segment
-                .as_ref()
-                .filter(|_| include_hint)
-                .map_or(0, |segment| segment.width());
-        let command_width = width.saturating_sub(reserved);
+            .map_or(0, |hint| separator.width() + hint.width());
+        let command_width = width.saturating_sub(base + hint_width);
         spans.push(Span::styled(prefix, theme::accent_dim()));
-        if command_width > 0 {
-            spans.push(Span::styled(
-                clip_text_to_width(command, command_width),
-                theme::faint(),
-            ));
-        }
+        spans.push(Span::styled(
+            markdown::clip_to_width(command, command_width),
+            theme::faint(),
+        ));
         spans.push(Span::styled(separator, theme::border()));
         spans.push(Span::styled(status, theme::healthy()));
-        if let (true, Some(hint)) = (include_hint, hint) {
+        if let Some(hint) = hint {
             spans.push(Span::styled(separator, theme::border()));
             spans.push(Span::styled(hint, theme::muted()));
         }
@@ -1183,7 +1176,7 @@ fn append_tool_card_rows(
                 theme::accent_dim(),
                 "toggle",
             ));
-        } else if expanded && card.presentation(false) == ToolCallPresentation::CompactRow {
+        } else if expanded && card.is_quiet_success() {
             // A quietly successful call has no collapsible output, but it can
             // still return to its quiet row, so the card keeps a collapse control.
             bottom_left.push(markdown::CardPiece::tagged(
@@ -1996,8 +1989,18 @@ mod tests {
             assert_eq!(rows.len(), 1, "{width}: {rows:#?}");
             assert!(rows[0].width() <= width, "{width}: {:?}", rows[0]);
             assert!(rows[0].contains("✓ 1.2s"), "{width}: {:?}", rows[0]);
-            assert!(!rows[0].contains("3 lines"), "{width}: {:?}", rows[0]);
+            assert!(rows[0].contains("3 lines"), "{width}: {:?}", rows[0]);
+            assert!(rows[0].contains('…'), "{width}: {:?}", rows[0]);
         }
+
+        // When even the hint cannot fit, the status still survives and the
+        // command takes the remaining columns.
+        let artifact = build_transcript_rows(&tab, 16);
+        let rows = artifact.plain_rows();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert!(rows[0].width() <= 16, "{rows:?}");
+        assert!(rows[0].contains("✓ 1.2s"), "{rows:?}");
+        assert!(!rows[0].contains("3 lines"), "{rows:?}");
     }
 
     #[test]
@@ -2026,6 +2029,35 @@ mod tests {
         assert!(row.contains("✓ 0.3s"), "{row}");
         assert!(!row.contains("lines"), "{row}");
         assert!(!row.contains('→'), "{row}");
+    }
+
+    #[test]
+    fn quiet_row_falls_back_to_bytes_for_unterminated_output() {
+        let mut card = ToolCard::new("call-bytes", "printf hi", 120)
+            .with_fixed_elapsed(Duration::from_millis(300));
+        let mut outcome = outcome_with_lines(&[], 0);
+        outcome.output = "exit code: 0\n\nhi".to_string();
+        outcome.lines = 0;
+        outcome.bytes = 2;
+        card.finish(outcome);
+        let tab = tool_tab(card);
+
+        let row = build_transcript_rows(&tab, 80).plain_rows().join("\n");
+        assert!(row.contains("2 bytes"), "{row}");
+    }
+
+    #[test]
+    fn finished_call_freezes_its_elapsed_time() {
+        let mut card = ToolCard::new("call-frozen", "true", 120);
+        card.started -= Duration::from_secs(5);
+        card.finish(outcome_with_lines(&[], 0));
+        let frozen = card.elapsed(Instant::now());
+        assert!(frozen >= Duration::from_secs(5), "{frozen:?}");
+        assert_eq!(
+            card.elapsed(Instant::now() + Duration::from_secs(10)),
+            frozen,
+            "a finished call's duration must not keep growing"
+        );
     }
 
     #[test]
@@ -2067,6 +2099,24 @@ mod tests {
             hitbox.action
                 == HitboxAction::Collapse {
                     key: "call-expanded-quiet".into(),
+                }
+        }));
+    }
+
+    #[test]
+    fn expanded_empty_success_card_still_offers_collapse() {
+        let mut card = ToolCard::new("call-empty-expanded", "true", 120)
+            .with_fixed_elapsed(Duration::from_millis(300));
+        card.finish(outcome_with_lines(&[], 0));
+        let mut tab = tool_tab(card);
+        tab.expanded_calls.insert("call-empty-expanded".to_string());
+
+        let artifact = build_transcript_rows(&tab, 80);
+        assert!(artifact.plain_rows().join("\n").contains("collapse"));
+        assert!(artifact.hitboxes.iter().any(|hitbox| {
+            hitbox.action
+                == HitboxAction::Collapse {
+                    key: "call-empty-expanded".into(),
                 }
         }));
     }

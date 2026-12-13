@@ -6532,6 +6532,58 @@ mod tests {
     }
 
     #[test]
+    fn dragging_across_a_quiet_tool_row_copies_instead_of_expanding() {
+        let mut card = ToolCard::new("call-quiet-drag", "rg --files src", 120)
+            .with_fixed_elapsed(Duration::from_millis(300));
+        card.finish(tool_outcome_with_lines(3, 0));
+        let mut app = tool_card_app(card);
+        let _ = draw(&mut app, 120, 30);
+
+        let expand = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| {
+                hitbox.action
+                    == HitboxAction::Expand {
+                        key: "call-quiet-drag".into(),
+                    }
+            })
+            .cloned()
+            .expect("quiet row expand hitbox");
+        let row = expand.rect.y;
+        let start = expand.rect.x;
+        let end = expand.rect.right().saturating_sub(1);
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: start,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: end,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: end,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        assert!(
+            matches!(action, AppAction::Copy(_)),
+            "a drag must copy, got {action:?}"
+        );
+        assert!(
+            !app.tabs[0].expanded_calls.contains("call-quiet-drag"),
+            "drag-selection must win over the row's expand hitbox"
+        );
+    }
+
+    #[test]
     fn tool_card_command_copy_through_registry_is_exact() {
         let command = "git status --short";
         let card =
