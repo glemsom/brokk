@@ -65,6 +65,8 @@ pub enum Target {
     Motion,
     /// Desktop notifications toggle.
     Notifications,
+    /// Auto-close finished subagent tabs (`off` / `successful` / `all`).
+    AutoClose,
     /// Vision/image-attachment toggle.
     Vision,
     /// Save and apply.
@@ -163,6 +165,7 @@ impl SettingsPane {
             Target::Graphics,
             Target::Motion,
             Target::Notifications,
+            Target::AutoClose,
             Target::Vision,
             Target::Save,
             Target::Cancel,
@@ -278,6 +281,10 @@ impl SettingsPane {
                 self.config.terminal.notifications = !self.config.terminal.notifications;
                 self.error = None;
             }
+            Target::AutoClose => {
+                self.config.subagent_auto_close = self.config.subagent_auto_close.next();
+                self.error = None;
+            }
             Target::Vision => {
                 self.config.provider.vision = !self.config.provider.vision;
                 self.error = None;
@@ -300,6 +307,7 @@ impl SettingsPane {
             | Target::Graphics
             | Target::Motion
             | Target::Notifications
+            | Target::AutoClose
             | Target::Vision => {
                 self.toggle_if_toggle();
             }
@@ -853,6 +861,16 @@ impl SettingsPane {
             false,
         ));
         rows.push(field(
+            Target::AutoClose,
+            "auto-close tabs",
+            format!(
+                "{} · {}",
+                self.config.subagent_auto_close.label(),
+                self.config.subagent_auto_close.description()
+            ),
+            false,
+        ));
+        rows.push(field(
             Target::Vision,
             "vision",
             if self.config.provider.vision {
@@ -925,6 +943,7 @@ fn byte_index(text: &str, char_index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AutoCloseMode;
     use crossterm::event::{KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -1050,6 +1069,27 @@ mod tests {
         navigate_to(&mut pane, Target::Vision);
         pane.handle_key(plain(KeyCode::Enter));
         assert!(!pane.config().provider.vision);
+    }
+
+    #[test]
+    fn auto_close_toggle_cycles_three_states_and_is_saved() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::AutoClose);
+        assert_eq!(pane.config().subagent_auto_close, AutoCloseMode::Off);
+
+        pane.handle_key(plain(KeyCode::Right));
+        assert_eq!(pane.config().subagent_auto_close, AutoCloseMode::Successful);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert_eq!(pane.config().subagent_auto_close, AutoCloseMode::All);
+        pane.handle_key(plain(KeyCode::Char(' ')));
+        assert_eq!(pane.config().subagent_auto_close, AutoCloseMode::Off);
+        pane.handle_key(plain(KeyCode::Right));
+
+        let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let SettingsAction::Save(config) = action else {
+            panic!("expected save, got {action:?}");
+        };
+        assert_eq!(config.subagent_auto_close, AutoCloseMode::Successful);
     }
 
     #[test]

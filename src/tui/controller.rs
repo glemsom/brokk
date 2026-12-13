@@ -94,6 +94,9 @@ impl App {
             .config
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
+        if config.subagent_auto_close == AutoCloseMode::Off {
+            self.pending_auto_close.clear();
+        }
         if let Some(sandbox) = new_sandbox {
             self.deps.sandbox = Arc::new(sandbox);
         }
@@ -168,6 +171,7 @@ impl App {
                     return None;
                 }
                 let index = self.tab_index(tab_id)?;
+                let terminal = !matches!(state, JobState::Running);
                 let name = {
                     let tab = &mut self.tabs[index];
                     // A queued follow-up may already have started on this
@@ -179,6 +183,7 @@ impl App {
                             JobState::Failed => TabStatus::Failed,
                         };
                     }
+                    tab.job_finished |= terminal;
                     tab.name.clone()
                 };
                 if index == self.active_tab {
@@ -189,7 +194,7 @@ impl App {
                 }
                 // Completion and failure raise a capped, clickable toast.
                 // Running finishes are not a terminal transition.
-                match state {
+                let finished = match state {
                     JobState::Done => {
                         self.raise_subagent_toast(tab_id, false);
                         Some(FinishedSubagent {
@@ -202,7 +207,13 @@ impl App {
                         Some(FinishedSubagent { name, failed: true })
                     }
                     JobState::Running => None,
+                };
+                // Toast/notification paths have already run; closing the tab
+                // now keeps its completion toast alive for the fallback.
+                if terminal {
+                    self.consider_auto_close(tab_id);
                 }
+                finished
             }
         }
     }
@@ -241,6 +252,97 @@ impl App {
             format!("subagent {} spawned", info.id),
             Duration::from_secs(3),
         );
+    }
+
+    /// Applies the live auto-close policy to one settled tab.
+    ///
+    /// Only subagent tabs are eligible, never main. Active tabs are deferred
+    /// until the user switches away so a result is never yanked from under the
+    /// reader. A queued follow-up means the job is not finished; its turn is
+    /// dispatched normally instead.
+    pub(crate) fn consider_auto_close(&mut self, id: TabId) {
+        let mode = self
+            .deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .subagent_auto_close;
+        if mode == AutoCloseMode::Off {
+            self.pending_auto_close.remove(&id);
+            return;
+        }
+        let Some(index) = self.tab_index(id) else {
+            return;
+        };
+        let tab = &self.tabs[index];
+        if tab.is_main() || tab.is_running() {
+            return;
+        }
+        if !matches!(tab.status, TabStatus::Done | TabStatus::Failed) {
+            return;
+        }
+        if !tab.queue.is_empty()
+            || self
+                .pending_dispatches
+                .iter()
+                .any(|(target, _)| *target == id)
+        {
+            // The queued turn starts instead of closing; it is not finished.
+            self.pending_auto_close.remove(&id);
+            return;
+        }
+        let successful = tab.status == TabStatus::Done && !tab.interrupted;
+        if !mode.should_close(successful) {
+            self.pending_auto_close.remove(&id);
+            return;
+        }
+        if index == self.active_tab {
+            if self.pending_auto_close.insert(id) {
+                let name = self.tabs[index].name.clone();
+                self.set_status(
+                    format!("{name} finished · closes when you switch tabs"),
+                    Duration::from_secs(4),
+                );
+            }
+            return;
+        }
+        self.pending_auto_close.remove(&id);
+        self.auto_close_tab(id);
+    }
+
+    /// Closes a settled tab after auto-close decided it may go.
+    ///
+    /// The completion toast targeting this tab is intentionally kept so its
+    /// click falls back to main with a status note instead of dead-ending.
+    fn auto_close_tab(&mut self, id: TabId) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        if tab.is_main() {
+            return;
+        }
+        let name = tab.name.clone();
+        if self.remove_tab_with(id, Dismiss::Keep).is_some() {
+            self.set_status(
+                format!("auto-closed {name} · result stays available to main"),
+                Duration::from_secs(3),
+            );
+        }
+    }
+
+    /// Closes deferred tabs once the user has activated another tab.
+    pub(crate) fn close_deferred_auto_closes(&mut self, newly_active: TabId) {
+        let deferred: Vec<TabId> = self
+            .pending_auto_close
+            .iter()
+            .copied()
+            .filter(|id| *id != newly_active)
+            .collect();
+        for id in deferred {
+            // Re-check the live policy: turning auto-close off cancels pending
+            // closes without closing anything.
+            self.consider_auto_close(id);
+        }
     }
 }
 

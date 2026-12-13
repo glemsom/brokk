@@ -5,7 +5,6 @@ expression: text
                                                                                                                         
                                                                                                                         
                                                                                                                         
-                                                                                                                        
                 ╭ ⚙ settings non-secret configuration ─────────────────────────────────────────────────╮                
                 │── Provider ──                                                                        │                
                 │▸ name                  openai                                                        │                
@@ -26,6 +25,7 @@ expression: text
                 │  graphics                auto · use probed capabilities                              │                
                 │  motion                  full                                                        │                
                 │  notifications           enabled                                                     │                
+                │  auto-close tabs         off · keep finished subagent tabs                           │                
                 │  vision                  images enabled · paste attaches a thumbnail chip            │                
                 │── Actions ──                                                                         │                
                 │  save                    write config.toml & apply                                   │                
