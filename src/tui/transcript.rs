@@ -308,12 +308,12 @@ pub enum HitboxAction {
         /// Stable provider tool-call id.
         call_id: String,
     },
-    /// Switch to a tab.
-    ActivateTab(usize),
+    /// Switch to a tab with this stable identity.
+    ActivateTab(super::TabId),
     /// Focus a toast.
     FocusToast(super::mission::ToastId),
-    /// Focus a mission-control card.
-    MissionCard(usize),
+    /// Focus a mission-control card with this stable tab identity.
+    MissionCard(super::TabId),
     /// Open the zoom overlay for an inline attachment.
     ZoomImage {
         /// Stable attachment id.
@@ -1374,7 +1374,12 @@ mod tests {
             9,
             HitboxAction::Expand { key: "code".into() },
         ));
-        registry.push(hit(rect, PRIORITY_CONTROL, 1, HitboxAction::ActivateTab(1)));
+        registry.push(hit(
+            rect,
+            PRIORITY_CONTROL,
+            1,
+            HitboxAction::ActivateTab(crate::tui::TabId(1)),
+        ));
         registry.push(hit(
             rect,
             PRIORITY_OVERLAY,
@@ -1387,7 +1392,7 @@ mod tests {
         registry.hitboxes.retain(|h| h.priority != PRIORITY_OVERLAY);
         assert_eq!(
             registry.hit(3, 3).unwrap().action,
-            HitboxAction::ActivateTab(1)
+            HitboxAction::ActivateTab(crate::tui::TabId(1))
         );
 
         registry.hitboxes.retain(|h| h.priority != PRIORITY_CONTROL);
@@ -1405,12 +1410,27 @@ mod tests {
         let rect = Rect::new(1, 1, 3, 1);
         let mut registry = InteractionRegistry::new();
         registry.begin_frame(area);
-        registry.push(hit(rect, PRIORITY_CONTROL, 1, HitboxAction::ActivateTab(0)));
-        registry.push(hit(rect, PRIORITY_CONTROL, 2, HitboxAction::ActivateTab(1)));
-        registry.push(hit(rect, PRIORITY_CONTROL, 2, HitboxAction::ActivateTab(2)));
+        registry.push(hit(
+            rect,
+            PRIORITY_CONTROL,
+            1,
+            HitboxAction::ActivateTab(crate::tui::TabId(0)),
+        ));
+        registry.push(hit(
+            rect,
+            PRIORITY_CONTROL,
+            2,
+            HitboxAction::ActivateTab(crate::tui::TabId(1)),
+        ));
+        registry.push(hit(
+            rect,
+            PRIORITY_CONTROL,
+            2,
+            HitboxAction::ActivateTab(crate::tui::TabId(2)),
+        ));
         assert_eq!(
             registry.hit(2, 1).unwrap().action,
-            HitboxAction::ActivateTab(2)
+            HitboxAction::ActivateTab(crate::tui::TabId(2))
         );
     }
 
@@ -1422,7 +1442,7 @@ mod tests {
             Rect::new(0, 0, 40, 20),
             PRIORITY_CONTROL,
             0,
-            HitboxAction::ActivateTab(1),
+            HitboxAction::ActivateTab(crate::tui::TabId(1)),
         ));
         assert!(registry.hit(5, 5).is_some());
 
@@ -1437,7 +1457,7 @@ mod tests {
             Rect::new(0, 0, 80, 40),
             PRIORITY_CONTROL,
             0,
-            HitboxAction::ActivateTab(1),
+            HitboxAction::ActivateTab(crate::tui::TabId(1)),
         ));
         assert!(registry.hit(20, 10).is_none());
     }

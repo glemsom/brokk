@@ -95,8 +95,8 @@ impl MissionControl {
 /// One card's display values, derived from the rail/trust state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissionCard {
-    /// Tab index the card activates.
-    pub tab_index: usize,
+    /// Stable tab identity the card activates.
+    pub tab_id: super::TabId,
     /// Agent name (`main` for the orchestrator).
     pub name: String,
     /// Short role shown next to the tab name.
@@ -128,7 +128,7 @@ pub fn cards(tabs: &[AgentTab], trust: &TrustInfo) -> Vec<MissionCard> {
                 .map(|runtime| runtime.turns_used())
                 .unwrap_or(if index == 0 { trust.turns_used } else { 0 });
             MissionCard {
-                tab_index: index,
+                tab_id: tab.id,
                 name: tab.name.clone(),
                 role: tab.role.clone(),
                 status: tab.status.label().to_string(),
@@ -175,13 +175,14 @@ pub fn overlay_area(area: Rect, tab_count: usize) -> Option<Rect> {
     Some(Rect::new(x, y, width, height))
 }
 
-/// Draws mission control and returns one hitbox rectangle per visible card.
+/// Draws mission control and returns one hitbox rectangle per visible card,
+/// paired with the stable tab identity it activates.
 pub fn render(
     frame: &mut Frame<'_>,
     area: Rect,
     mission: &MissionControl,
     cards: &[MissionCard],
-) -> Vec<Rect> {
+) -> Vec<(Rect, super::TabId)> {
     let Some(overlay) = overlay_area(area, cards.len()) else {
         return Vec::new();
     };
@@ -218,7 +219,7 @@ pub fn render(
             Paragraph::new(card_lines(card, selected, width)).style(theme::panel()),
             rect,
         );
-        rects.push(rect);
+        rects.push((rect, card.tab_id));
         y = y.saturating_add(CARD_HEIGHT);
     }
     rects
@@ -305,8 +306,8 @@ pub struct Toast {
     pub title: String,
     /// One-line detail (last answer/error line).
     pub body: String,
-    /// Tab a click focuses.
-    pub target_tab: usize,
+    /// Stable tab identity a click focuses.
+    pub target_tab: super::TabId,
     /// Creation instant, pushed forward by hover time.
     pub created: Instant,
     /// Whether the pointer is currently over this toast.
@@ -367,7 +368,7 @@ impl ToastStack {
         &mut self,
         title: impl Into<String>,
         body: impl Into<String>,
-        target_tab: usize,
+        target_tab: super::TabId,
     ) -> ToastId {
         self.push_at(title, body, target_tab, Instant::now())
     }
@@ -377,7 +378,7 @@ impl ToastStack {
         &mut self,
         title: impl Into<String>,
         body: impl Into<String>,
-        target_tab: usize,
+        target_tab: super::TabId,
         now: Instant,
     ) -> ToastId {
         if self.toasts.len() >= MAX_TOASTS {
@@ -538,8 +539,10 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(index) = self.mission.selected_tab(self.tabs.len()) {
-                    self.mission.close();
-                    self.activate_tab(index);
+                    if let Some(id) = self.tab_id_at(index) {
+                        self.mission.close();
+                        self.activate_tab_id(id);
+                    }
                 }
             }
             _ => {}
@@ -566,8 +569,8 @@ impl App {
     }
 
     /// Raises the completion/failure toast for a finished subagent tab.
-    pub fn raise_subagent_toast(&mut self, index: usize, failed: bool) {
-        let Some(tab) = self.tabs.get(index) else {
+    pub fn raise_subagent_toast(&mut self, id: super::TabId, failed: bool) {
+        let Some(tab) = self.tab_mut(id) else {
             return;
         };
         let name = tab.name.clone();
@@ -583,7 +586,7 @@ impl App {
             .map(|line| line.trim().to_string())
             .unwrap_or_else(|| format!("click to focus {name}"));
         let title = format!("subagent {name} {}", if failed { "failed" } else { "done" });
-        self.toasts.push(title, body, index);
+        self.toasts.push(title, body, id);
     }
 
     /// Advances toast auto-dismiss at an explicit instant (tests and the
@@ -606,15 +609,14 @@ impl App {
 
 /// Screen-space hitboxes for the mission cards and toasts of the last frame.
 pub(crate) fn overlay_hitboxes(
-    mission_card_rects: &[Rect],
+    mission_card_rects: &[(Rect, super::TabId)],
     toast_hitboxes: &[(Rect, ToastId)],
 ) -> Vec<Hitbox> {
     let mut hitboxes: Vec<Hitbox> = mission_card_rects
         .iter()
-        .enumerate()
-        .map(|(index, rect)| Hitbox {
+        .map(|(rect, id)| Hitbox {
             rect: *rect,
-            action: HitboxAction::MissionCard(index),
+            action: HitboxAction::MissionCard(*id),
             priority: PRIORITY_OVERLAY,
             z: 3,
         })
@@ -762,7 +764,7 @@ mod tests {
         let cards = app.mission_cards();
         assert_eq!(cards.len(), app.tabs.len());
         for (index, card) in cards.iter().enumerate() {
-            assert_eq!(card.tab_index, index);
+            assert_eq!(card.tab_id, app.tabs[index].id);
             assert_eq!(card.name, app.tabs[index].name);
             assert_eq!(card.role, app.tabs[index].role);
             assert_eq!(card.status, app.tabs[index].status.label());
@@ -824,7 +826,7 @@ mod tests {
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("mission control"), "{text}");
 
-        let rect = app.mission_card_rects[1];
+        let rect = app.mission_card_rects[1].0;
         let mouse = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: rect.x + 2,
@@ -875,7 +877,7 @@ mod tests {
             stack.push_at(
                 format!("toast {index}"),
                 format!("body {index}"),
-                index,
+                crate::tui::TabId(index as u64),
                 now,
             );
         }
@@ -888,7 +890,7 @@ mod tests {
     fn toasts_auto_dismiss_after_the_ttl() {
         let mut stack = ToastStack::with_ttl(Duration::from_secs(2));
         let now = Instant::now();
-        stack.push_at("done", "body", 0, now);
+        stack.push_at("done", "body", crate::tui::TabId(0), now);
         assert_eq!(stack.tick(now + Duration::from_millis(1999)), 0);
         assert_eq!(stack.len(), 1);
         assert_eq!(stack.tick(now + Duration::from_secs(2)), 1);
@@ -899,7 +901,7 @@ mod tests {
     fn hover_pauses_auto_dismiss_and_leave_resumes_it() {
         let mut stack = ToastStack::with_ttl(Duration::from_secs(2));
         let now = Instant::now();
-        stack.push_at("done", "body", 0, now);
+        stack.push_at("done", "body", crate::tui::TabId(0), now);
 
         stack.set_hover(Some(ToastId(1)), now + Duration::from_millis(500));
         assert_eq!(stack.tick(now + Duration::from_secs(30)), 0);
@@ -916,7 +918,7 @@ mod tests {
     #[test]
     fn hovering_a_toast_never_starts_a_selection() {
         let mut app = app();
-        app.toasts.push("done", "body", 0);
+        app.toasts.push("done", "body", app.tabs[0].id);
         let _ = draw(&mut app, 120, 40);
         let rect = app.toast_hitboxes[0].0;
 
@@ -935,7 +937,8 @@ mod tests {
     #[test]
     fn clicking_a_toast_focuses_its_tab_and_dismisses_it() {
         let mut app = with_tabs(2);
-        app.toasts.push("subagent worker1 done", "result", 1);
+        app.toasts
+            .push("subagent worker1 done", "result", app.tabs[1].id);
         let _ = draw(&mut app, 120, 40);
         assert_eq!(app.toast_hitboxes.len(), 1);
         let rect = app.toast_hitboxes[0].0;
@@ -958,8 +961,12 @@ mod tests {
         let now = Instant::now();
         app.toasts = ToastStack::with_ttl(TOAST_TTL);
         for index in 0..3 {
-            app.toasts
-                .push_at(format!("toast {index}"), "body", index, now);
+            app.toasts.push_at(
+                format!("toast {index}"),
+                "body",
+                crate::tui::TabId(index as u64),
+                now,
+            );
         }
         let _ = draw(&mut app, 120, 40);
 
@@ -982,7 +989,8 @@ mod tests {
             body: "the answer".to_string(),
         });
         app.tabs.push(tab);
-        app.subagent_tabs.insert("job-1".to_string(), 1);
+        app.subagent_tabs
+            .insert("job-1".to_string(), app.tabs[1].id);
 
         app.apply_subagent_event(crate::subagent::SubagentUiEvent::Finished {
             id: "job-1".to_string(),
@@ -990,7 +998,7 @@ mod tests {
         });
         assert_eq!(app.toasts.len(), 1);
         let toast = app.toasts.iter().next().unwrap();
-        assert_eq!(toast.target_tab, 1);
+        assert_eq!(toast.target_tab, app.tabs[1].id);
         assert!(toast.title.contains("done"), "{}", toast.title);
         assert_eq!(toast.body, "the answer");
     }
@@ -1025,12 +1033,16 @@ mod tests {
         let mut app = with_tabs(2);
         let now = Instant::now();
         app.toasts = ToastStack::with_ttl(TOAST_TTL);
-        app.toasts
-            .push_at("subagent worker1 done", "worker 1 result line", 1, now);
+        app.toasts.push_at(
+            "subagent worker1 done",
+            "worker 1 result line",
+            app.tabs[1].id,
+            now,
+        );
         app.toasts.push_at(
             "subagent worker2 failed",
             "exit code 1: could not build",
-            2,
+            crate::tui::TabId(2),
             now,
         );
         let text = draw(&mut app, 120, 40);
@@ -1040,12 +1052,15 @@ mod tests {
     #[test]
     fn overlay_hitboxes_are_overlay_priority() {
         let hitboxes = overlay_hitboxes(
-            &[Rect::new(1, 1, 10, 3)],
+            &[(Rect::new(1, 1, 10, 3), crate::tui::TabId(9))],
             &[(Rect::new(20, 1, 10, 3), ToastId(7))],
         );
         assert_eq!(hitboxes.len(), 2);
         assert!(hitboxes.iter().all(|hit| hit.priority == PRIORITY_OVERLAY));
-        assert_eq!(hitboxes[0].action, HitboxAction::MissionCard(0));
+        assert_eq!(
+            hitboxes[0].action,
+            HitboxAction::MissionCard(crate::tui::TabId(9))
+        );
         assert_eq!(hitboxes[1].action, HitboxAction::FocusToast(ToastId(7)));
     }
 }
