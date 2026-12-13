@@ -40,6 +40,19 @@ const HEADER_RETRY_MIN_WIDTH: usize = 40;
 /// Minimum card width that keeps the running timeout in the header.
 const HEADER_TIMEOUT_MIN_WIDTH: usize = 80;
 
+/// How one `bash` call should appear in the transcript.
+///
+/// This is the single presentation decision: callers and follow-on affordances
+/// should ask [`ToolCard::presentation`] rather than re-deriving the rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCallPresentation {
+    /// A successful, unexpanded call collapses to one quiet row.
+    CompactRow,
+    /// Every other state (running, failed, timed out, interrupted, expanded)
+    /// keeps the full framed card.
+    Card,
+}
+
 /// Structured state for one `bash` tool call rendered as a status card.
 ///
 /// The card keeps its own start instant so a finish event can update the same
@@ -101,6 +114,21 @@ impl ToolCard {
     /// The stable expansion key for this call.
     pub fn key(&self) -> &str {
         &self.call_id
+    }
+
+    /// Chooses the one presentation for this call's state and expansion.
+    ///
+    /// Only a quietly successful (exit 0, not interrupted, not timed out) call
+    /// may collapse; expanding it always restores the framed card.
+    pub fn presentation(&self, expanded: bool) -> ToolCallPresentation {
+        if !expanded {
+            if let Some(outcome) = &self.outcome {
+                if !tool_call_failed(outcome) && !outcome.interrupted && !outcome.timed_out {
+                    return ToolCallPresentation::CompactRow;
+                }
+            }
+        }
+        ToolCallPresentation::Card
     }
 }
 
@@ -231,6 +259,110 @@ pub fn tool_output_lines(outcome: &BashOutcome) -> Vec<String> {
         .lines()
         .map(|line| line.to_string())
         .collect::<Vec<_>>()
+}
+
+/// The short result hint shown at the end of a quiet tool row.
+fn compact_tool_hint(outcome: &BashOutcome) -> Option<String> {
+    if !outcome.inline {
+        return outcome
+            .path
+            .as_ref()
+            .map(|path| format!("→ {}", path.display()));
+    }
+    if outcome.lines == 0 {
+        return None;
+    }
+    let noun = if outcome.lines == 1 { "line" } else { "lines" };
+    Some(format!("{} {noun}", outcome.lines))
+}
+
+/// Clips text to `width` display columns, adding an ellipsis when shortened.
+fn clip_text_to_width(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text.width() <= width {
+        return text.to_string();
+    }
+    if width == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let ch_width = ch.width().unwrap_or(0);
+        if used + ch_width > width - 1 {
+            break;
+        }
+        out.push(ch);
+        used += ch_width;
+    }
+    out.push('…');
+    out
+}
+
+/// Appends a successful call's single quiet row and its whole-row expand hitbox.
+fn append_compact_tool_row(
+    artifact: &mut TranscriptArtifact,
+    card: &ToolCard,
+    width: usize,
+    now: Instant,
+) {
+    let row_index = artifact.rows.len();
+    let width = width.max(1);
+    let status = format!("✓ {}", format_elapsed(card.elapsed(now)));
+    let prefix = "⌘ ";
+    let separator = " · ";
+    let base = prefix.width() + separator.width() + status.width();
+    let command = card.command.lines().next().unwrap_or("");
+    let hint = card.outcome.as_ref().and_then(compact_tool_hint);
+
+    let mut spans = Vec::new();
+    if width < base {
+        // No room for the command; the status is the last thing to survive.
+        spans.push(Span::styled(
+            clip_text_to_width(&status, width),
+            theme::healthy(),
+        ));
+    } else {
+        let hint_segment = hint.as_ref().map(|hint| format!("{separator}{hint}"));
+        let include_hint = hint_segment
+            .as_ref()
+            .is_some_and(|segment| base + segment.width() + command.width() <= width);
+        let reserved = base
+            + hint_segment
+                .as_ref()
+                .filter(|_| include_hint)
+                .map_or(0, |segment| segment.width());
+        let command_width = width.saturating_sub(reserved);
+        spans.push(Span::styled(prefix, theme::accent_dim()));
+        if command_width > 0 {
+            spans.push(Span::styled(
+                clip_text_to_width(command, command_width),
+                theme::faint(),
+            ));
+        }
+        spans.push(Span::styled(separator, theme::border()));
+        spans.push(Span::styled(status, theme::healthy()));
+        if let (true, Some(hint)) = (include_hint, hint) {
+            spans.push(Span::styled(separator, theme::border()));
+            spans.push(Span::styled(hint, theme::muted()));
+        }
+    }
+    artifact.rows.push(spans_row(spans));
+    artifact.hitboxes.push(Hitbox {
+        rect: Rect::new(
+            0,
+            row_index.min(u16::MAX as usize) as u16,
+            width.min(u16::MAX as usize) as u16,
+            1,
+        ),
+        action: HitboxAction::Expand {
+            key: card.key().to_string(),
+        },
+        priority: PRIORITY_TRANSCRIPT,
+        z: 1,
+    });
 }
 
 /// Priority of a transcript hitbox (links, expand controls, code copy).
@@ -885,6 +1017,11 @@ fn append_tool_card_rows(
     width: usize,
     now: Instant,
 ) {
+    if card.presentation(expanded) == ToolCallPresentation::CompactRow {
+        append_compact_tool_row(artifact, card, width, now);
+        return;
+    }
+
     let inner = markdown::card_body_width(width);
     let elapsed = format_elapsed(card.elapsed(now));
 
@@ -1043,6 +1180,14 @@ fn append_tool_card_rows(
             };
             bottom_left.push(markdown::CardPiece::tagged(
                 label,
+                theme::accent_dim(),
+                "toggle",
+            ));
+        } else if expanded && card.presentation(false) == ToolCallPresentation::CompactRow {
+            // A quietly successful call has no collapsible output, but it can
+            // still return to its quiet row, so the card keeps a collapse control.
+            bottom_left.push(markdown::CardPiece::tagged(
+                "collapse",
                 theme::accent_dim(),
                 "toggle",
             ));
@@ -1768,35 +1913,189 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_tool_card_reports_exact_hidden_count_and_head_preview() {
-        let lines = numbered_lines(30);
-        let card =
-            ToolCard::new("call-1", "seq 30", 120).with_fixed_elapsed(Duration::from_millis(1200));
-        let mut card = card;
-        card.finish(outcome_with_lines(&lines, 0));
+    fn successful_unexpanded_call_renders_one_quiet_row() {
+        let mut card = ToolCard::new("call-quiet", "rg --files src", 120)
+            .with_fixed_elapsed(Duration::from_millis(300));
+        card.finish(outcome_with_lines(&numbered_lines(3), 0));
         let tab = tool_tab(card);
 
         let artifact = build_transcript_rows(&tab, 80);
-        let visible = artifact.plain_rows().join("\n");
-        let hidden = 30 - PREVIEW_HEAD_ROWS;
+        let rows = artifact.plain_rows();
 
-        assert!(
-            visible.contains(&format!("{hidden} lines hidden · expand")),
-            "{visible}"
+        assert_eq!(
+            rows.len(),
+            1,
+            "quiet row must not add adjacent rows: {rows:#?}"
         );
-        assert!(visible.contains("line 0"), "{visible}");
-        assert!(
-            !visible.contains(&format!("line {}", PREVIEW_HEAD_ROWS)),
-            "collapsed card leaked a line past the head preview: {visible}"
+        let row = &rows[0];
+        assert!(row.contains('⌘'), "{row}");
+        assert!(row.contains("rg --files src"), "{row}");
+        assert!(row.contains("✓ 0.3s"), "{row}");
+        assert!(row.contains("3 lines"), "{row}");
+        assert!(!row.contains('╭'), "{row}");
+        assert!(!row.contains('╰'), "{row}");
+        assert!(!row.contains('│'), "{row}");
+        let expand = artifact
+            .hitboxes
+            .iter()
+            .find(|hitbox| {
+                hitbox.action
+                    == HitboxAction::Expand {
+                        key: "call-quiet".into(),
+                    }
+            })
+            .expect("quiet row expand hitbox");
+        assert_eq!(expand.rect.width, 80, "the row hitbox must span the row");
+        assert_eq!(expand.priority, PRIORITY_TRANSCRIPT);
+    }
+
+    #[test]
+    fn presentation_collapses_only_successful_unexpanded_calls() {
+        let running = ToolCard::new("running", "sleep 2", 30);
+        assert_eq!(running.presentation(false), ToolCallPresentation::Card);
+
+        let mut success = ToolCard::new("success", "true", 30);
+        success.finish(outcome_with_lines(&[], 0));
+        assert_eq!(
+            success.presentation(false),
+            ToolCallPresentation::CompactRow
         );
-        assert!(!visible.contains("line 15"), "{visible}");
-        assert!(!visible.contains("line 29"), "{visible}");
+        assert_eq!(success.presentation(true), ToolCallPresentation::Card);
+
+        let mut failed = ToolCard::new("failed", "false", 30);
+        failed.finish(outcome_with_lines(&[], 1));
+        assert_eq!(failed.presentation(false), ToolCallPresentation::Card);
+
+        let mut timed_out = ToolCard::new("timeout", "sleep 2", 30);
+        let mut outcome = outcome_with_lines(&[], 124);
+        outcome.timed_out = true;
+        timed_out.finish(outcome);
+        assert_eq!(timed_out.presentation(false), ToolCallPresentation::Card);
+
+        let mut interrupted = ToolCard::new("interrupt", "sleep 2", 30);
+        let mut outcome = outcome_with_lines(&[], 124);
+        outcome.interrupted = true;
+        interrupted.finish(outcome);
+        assert_eq!(interrupted.presentation(false), ToolCallPresentation::Card);
+    }
+
+    #[test]
+    fn quiet_row_clips_command_without_losing_the_status_or_overflowing() {
+        let mut card = ToolCard::new(
+            "call-narrow-row",
+            "rg --files --hidden --glob '!target' --glob '!node_modules' src tests",
+            120,
+        )
+        .with_fixed_elapsed(Duration::from_millis(1200));
+        card.finish(outcome_with_lines(&numbered_lines(3), 0));
+        let tab = tool_tab(card);
+
+        for width in [60, 40, 24] {
+            let artifact = build_transcript_rows(&tab, width);
+            let rows = artifact.plain_rows();
+            assert_eq!(rows.len(), 1, "{width}: {rows:#?}");
+            assert!(rows[0].width() <= width, "{width}: {:?}", rows[0]);
+            assert!(rows[0].contains("✓ 1.2s"), "{width}: {:?}", rows[0]);
+            assert!(!rows[0].contains("3 lines"), "{width}: {:?}", rows[0]);
+        }
+    }
+
+    #[test]
+    fn quiet_row_shows_the_non_inline_output_pointer() {
+        let mut card = ToolCard::new("call-path", "cargo test", 120)
+            .with_fixed_elapsed(Duration::from_millis(300));
+        let mut outcome = outcome_with_lines(&[], 0);
+        outcome.inline = false;
+        outcome.path = Some(PathBuf::from("/tmp/session/output/42.log"));
+        card.finish(outcome);
+        let tab = tool_tab(card);
+
+        let row = build_transcript_rows(&tab, 100).plain_rows().join("\n");
+        assert!(row.contains("→ /tmp/session/output/42.log"), "{row}");
+        assert!(!row.contains("0 lines"), "{row}");
+    }
+
+    #[test]
+    fn quiet_row_omits_the_hint_when_there_is_no_output() {
+        let mut card =
+            ToolCard::new("call-empty", "true", 120).with_fixed_elapsed(Duration::from_millis(300));
+        card.finish(outcome_with_lines(&[], 0));
+        let tab = tool_tab(card);
+
+        let row = build_transcript_rows(&tab, 80).plain_rows().join("\n");
+        assert!(row.contains("✓ 0.3s"), "{row}");
+        assert!(!row.contains("lines"), "{row}");
+        assert!(!row.contains('→'), "{row}");
+    }
+
+    #[test]
+    fn running_and_failed_calls_keep_framed_cards() {
+        let running =
+            ToolCard::new("call-running", "sleep 2", 30).with_fixed_elapsed(Duration::from_secs(1));
+        let running_rows = build_transcript_rows(&tool_tab(running), 80)
+            .plain_rows()
+            .join("\n");
+        assert!(running_rows.contains('╭'), "{running_rows}");
+        assert!(running_rows.contains("● running 1.0s"), "{running_rows}");
+        assert!(running_rows.contains("timeout 30s"), "{running_rows}");
+
+        let mut failed =
+            ToolCard::new("call-failed", "false", 30).with_fixed_elapsed(Duration::from_secs(1));
+        failed.finish(outcome_with_lines(&["boom".to_string()], 101));
+        let failed_rows = build_transcript_rows(&tool_tab(failed), 80)
+            .plain_rows()
+            .join("\n");
+        assert!(failed_rows.contains('╭'), "{failed_rows}");
+        assert!(failed_rows.contains("✖ exit 101 · 1.0s"), "{failed_rows}");
+    }
+
+    #[test]
+    fn expanded_quiet_success_card_still_offers_collapse() {
+        let mut card = ToolCard::new("call-expanded-quiet", "rg --files src", 120)
+            .with_fixed_elapsed(Duration::from_millis(300));
+        card.finish(outcome_with_lines(&numbered_lines(3), 0));
+        let mut tab = tool_tab(card);
+        tab.expanded_calls.insert("call-expanded-quiet".to_string());
+
+        let artifact = build_transcript_rows(&tab, 80);
+        let visible = artifact.plain_rows().join("\n");
+        assert!(visible.contains('╭'), "{visible}");
+        assert!(visible.contains("$ rg --files src"), "{visible}");
+        assert!(visible.contains("collapse"), "{visible}");
+        assert!(!visible.contains("lines hidden"), "{visible}");
+        assert!(artifact.hitboxes.iter().any(|hitbox| {
+            hitbox.action
+                == HitboxAction::Collapse {
+                    key: "call-expanded-quiet".into(),
+                }
+        }));
+    }
+
+    #[test]
+    fn quiet_success_row_does_not_show_preview_until_expanded() {
+        let lines = numbered_lines(30);
+        let mut card =
+            ToolCard::new("call-1", "seq 30", 120).with_fixed_elapsed(Duration::from_millis(1200));
+        card.finish(outcome_with_lines(&lines, 0));
+        let mut tab = tool_tab(card);
+
+        let artifact = build_transcript_rows(&tab, 80);
+        let visible = artifact.plain_rows().join("\n");
+        assert_eq!(artifact.rows.len(), 1, "{visible}");
+        assert!(visible.contains("30 lines"), "{visible}");
+        assert!(!visible.contains("line 0"), "{visible}");
         assert!(artifact.hitboxes.iter().any(|hitbox| {
             hitbox.action
                 == HitboxAction::Expand {
                     key: "call-1".into(),
                 }
         }));
+
+        tab.expanded_calls.insert("call-1".to_string());
+        let expanded = build_transcript_rows(&tab, 80).plain_rows().join("\n");
+        assert!(expanded.contains("line 0"), "{expanded}");
+        assert!(expanded.contains("line 29"), "{expanded}");
+        assert!(expanded.contains("30 lines · collapse"), "{expanded}");
     }
 
     #[test]
@@ -1891,7 +2190,8 @@ mod tests {
         let mut card = ToolCard::new("call-long", "cat long.txt", 30)
             .with_fixed_elapsed(Duration::from_secs(1));
         card.finish(outcome_with_lines(std::slice::from_ref(&long), 0));
-        let tab = tool_tab(card);
+        let mut tab = tool_tab(card);
+        tab.expanded_calls.insert("call-long".to_string());
 
         let width = 60;
         let rows = build_transcript_rows(&tab, width).plain_rows();

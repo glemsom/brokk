@@ -6457,6 +6457,81 @@ mod tests {
     }
 
     #[test]
+    fn clicking_quiet_tool_row_expands_it_and_collapse_returns_to_the_row() {
+        let mut card = ToolCard::new("call-quiet", "rg --files src", 120)
+            .with_fixed_elapsed(Duration::from_millis(300));
+        card.finish(tool_outcome_with_lines(3, 0));
+        let mut app = tool_card_app(card);
+
+        let text = draw(&mut app, 120, 30);
+        assert!(
+            text.contains("⌘ rg --files src · ✓ 0.3s · 3 lines"),
+            "{text}"
+        );
+        assert!(!text.contains("$ rg --files src"), "{text}");
+
+        let expand = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| {
+                hitbox.action
+                    == HitboxAction::Expand {
+                        key: "call-quiet".into(),
+                    }
+            })
+            .cloned()
+            .expect("quiet row expand hitbox");
+        let inner = app.layout.main_inner;
+        assert_eq!(expand.rect.x, inner.x, "the hitbox starts at the left edge");
+        assert_eq!(
+            expand.rect.width, inner.width,
+            "the hitbox covers the whole row"
+        );
+        assert_eq!(expand.rect.height, 1);
+
+        // A click at the far right of the row still expands it.
+        let right = expand.rect.right().saturating_sub(1);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: right,
+            row: expand.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: right,
+            row: expand.rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.tabs[0].expanded_calls.contains("call-quiet"));
+
+        let text = draw(&mut app, 120, 30);
+        assert!(text.contains("$ rg --files src"), "{text}");
+        assert!(text.contains("⌘ bash"), "{text}");
+
+        let collapse = app
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| {
+                hitbox.action
+                    == HitboxAction::Collapse {
+                        key: "call-quiet".into(),
+                    }
+            })
+            .cloned()
+            .expect("expanded quiet card collapse hitbox");
+        assert_eq!(click(&mut app, &collapse), AppAction::None);
+        assert!(!app.tabs[0].expanded_calls.contains("call-quiet"));
+
+        let text = draw(&mut app, 120, 30);
+        assert!(
+            text.contains("⌘ rg --files src · ✓ 0.3s · 3 lines"),
+            "{text}"
+        );
+        assert!(!text.contains("$ rg --files src"), "{text}");
+    }
+
+    #[test]
     fn tool_card_command_copy_through_registry_is_exact() {
         let command = "git status --short";
         let card =
@@ -7757,7 +7832,10 @@ mod tests {
             .with_fixed_elapsed(Duration::from_millis(400));
         success_card.finish(tool_outcome_with_lines(3, 0));
         let mut success = tool_card_app(success_card);
-        insta::assert_snapshot!("tool_card_success_120x30", draw(&mut success, 120, 30));
+        insta::assert_snapshot!(
+            "tool_card_quiet_success_120x30",
+            draw(&mut success, 120, 30)
+        );
 
         let mut failure_card = ToolCard::new("call-failure", "cargo test", 120)
             .with_fixed_elapsed(Duration::from_millis(2500));
@@ -7776,20 +7854,30 @@ mod tests {
             .insert("call-retry".to_string(), retry_call);
         insta::assert_snapshot!("tool_card_retry_120x30", draw(&mut retry, 120, 30));
 
-        let mut collapsed_card = ToolCard::new("call-collapsed", "seq 30", 120)
-            .with_fixed_elapsed(Duration::from_millis(1200));
-        collapsed_card.finish(tool_outcome_with_lines(30, 0));
-        let mut collapsed = tool_card_app(collapsed_card);
-        insta::assert_snapshot!("tool_card_collapsed_120x40", draw(&mut collapsed, 120, 40));
-
-        let mut expanded_card = ToolCard::new("call-expanded", "seq 30", 120)
-            .with_fixed_elapsed(Duration::from_millis(1200));
-        expanded_card.finish(tool_outcome_with_lines(30, 0));
+        let mut expanded_card = ToolCard::new("call-expanded", "rg --files src", 120)
+            .with_fixed_elapsed(Duration::from_millis(400));
+        expanded_card.finish(tool_outcome_with_lines(3, 0));
         let mut expanded = tool_card_app(expanded_card);
         expanded.tabs[0]
             .expanded_calls
             .insert("call-expanded".to_string());
-        insta::assert_snapshot!("tool_card_expanded_120x40", draw(&mut expanded, 120, 40));
+        insta::assert_snapshot!(
+            "tool_card_row_expanded_120x40",
+            draw(&mut expanded, 120, 40)
+        );
+
+        let mut narrow_card = ToolCard::new(
+            "call-narrow",
+            "rg --files --hidden --glob '!target' --glob '!node_modules' src tests",
+            120,
+        )
+        .with_fixed_elapsed(Duration::from_millis(300));
+        narrow_card.finish(tool_outcome_with_lines(24, 0));
+        let mut narrow = tool_card_app(narrow_card);
+        insta::assert_snapshot!(
+            "tool_card_quiet_success_narrow_60x24",
+            draw(&mut narrow, 60, 24)
+        );
     }
 
     #[test]

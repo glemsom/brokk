@@ -622,7 +622,11 @@ fn card_border_line(
     let available_left = card_width.saturating_sub(prefix_width + gap_width + right_width + 1);
     let left = truncate_pieces(left, available_left);
     let left_width = pieces_width(&left);
-    let fill = card_width.saturating_sub(prefix_width + left_width + gap_width + right_width + 1);
+    // With no right slot the closing run is just `─╯`; with one it starts with
+    // an extra space and ends in ` ─╯`, so the fill differs by one column.
+    let closing_width = if right.is_empty() { 2 } else { 1 };
+    let fill = card_width
+        .saturating_sub(prefix_width + left_width + gap_width + right_width + closing_width);
 
     push_card_span(&mut spans, Span::styled(prefix, card_border()), &mut col);
     for piece in left {
@@ -1253,6 +1257,18 @@ mod tests {
         assert_eq!(copy.width, 6);
         assert_eq!(card_column_text(&line, copy), "[copy]");
         assert_eq!(card_left_width(40, &[]), 31);
+    }
+
+    #[test]
+    fn card_bottom_border_with_a_left_label_only_keeps_the_frame_width() {
+        let line = card_bottom_border(
+            vec![CardPiece::new("collapse", theme::accent_dim())],
+            vec![],
+            40,
+        );
+        let text = card_text(&line);
+        assert_eq!(text.width(), 40, "{text:?}");
+        assert!(text.ends_with("─╯  "), "{text:?}");
     }
 
     #[test]

@@ -1,19 +1,19 @@
 ---
 source: src/tui/mod.rs
-expression: "draw(&mut collapsed, 120, 40)"
+expression: "draw(&mut expanded, 120, 40)"
 ---
   ▸ main (main orchestrator)                                                                                            
 ╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
-│  ╭─ ⌘ bash · ✓ exit 0 · 1.2s ───────────────────────────────────────── [copy cmd] ─╮  │ │                            │
-│  │ $ seq 30                                                                        │  │ │                            │
+│  ╭─ ⌘ bash · ✓ exit 0 · 0.4s ───────────────────────────────────────── [copy cmd] ─╮  │ │                            │
+│  │ $ rg --files src                                                                │  │ │                            │
 │  │                                                                                 │  │ │                            │
 │  │ output line 0                                                                   │  │ │          ◈ BROKK ◈         │
 │  │ output line 1                                                                   │  │ │                            │
 │  │ output line 2                                                                   │  │ │                            │
-│  │ output line 3                                                                   │  │ │                            │
-│  │ output line 4                                                                   │  │ │                            │
-│  │ output line 5                                                                   │  │ │╭ SANDBOX POSTURE ─────────╮│
-│  ╰─ … 24 lines hidden · expand ─────────────────────────────────────────────────────╯ │ ││🛡 BUBBLEWRAP (isolated)   ││
+│  ╰─ collapse ──────────────────────────────────────────────────────────────────────╯  │ │                            │
+│                                                                                       │ │                            │
+│                                                                                       │ │╭ SANDBOX POSTURE ─────────╮│
+│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
 │                                                                                       │ ││Writable  workspace + tmp ││
 │                                                                                       │ │╰──────────────────────────╯│
 │                                                                                       │ │                            │
