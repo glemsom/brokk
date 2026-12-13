@@ -2,7 +2,7 @@
 source: src/tui/mod.rs
 expression: "draw(&mut expanded, 120, 40)"
 ---
-  ▸ main (main orchestrator)                                                                                            
+  ▸ main (main orchestrator)                                                                         ⌂ workspace · main 
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
 │  ╭─ ⌘ bash · ✓ exit 0 · 0.4s ──────────────────────────────────────── [copy cmd] ─╮  │  │                            │
 │  │ $ rg --files src                                                               │  │  │                            │

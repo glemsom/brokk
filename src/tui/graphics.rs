@@ -73,6 +73,8 @@ pub const CHROME_OVERLAY_DIM_KEY: &str = "chrome:overlay-dim";
 pub const CHROME_OVERLAY_CARD_KEY: &str = "chrome:overlay-card";
 /// Pill behind the active tab in the top rail.
 pub const CHROME_ACTIVE_TAB_KEY: &str = "chrome:active-tab";
+/// One-surface-step lift behind the hovered tab in the top rail.
+pub const CHROME_HOVER_TAB_KEY: &str = "chrome:hover-tab";
 /// The trust-rail face image, placed on the shared graphics layer.
 pub const CHROME_FACE_KEY: &str = "chrome:face";
 
@@ -535,6 +537,25 @@ impl Rgba {
     }
 }
 
+/// Mixes two chrome colors, keeping `base`'s alpha.
+///
+/// Used to tint the elevated rail fill with the accent without making the pill
+/// translucent: the rail card behind it already supplies the surface.
+fn tint(base: Rgba, tint: Rgba, amount: f64) -> Rgba {
+    let amount = amount.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| -> u8 {
+        (f64::from(a) + (f64::from(b) - f64::from(a)) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Rgba::new(
+        mix(base.r, tint.r),
+        mix(base.g, tint.g),
+        mix(base.b, tint.b),
+        base.a,
+    )
+}
+
 /// A soft drop shadow described declaratively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shadow {
@@ -736,6 +757,8 @@ pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec {
 pub struct ShellChromeHints {
     /// Screen rectangle of the active tab, used for the lit rail pill.
     pub active_tab: Option<Rect>,
+    /// Screen rectangle of the hovered tab, used for a one-step lift.
+    pub hovered_tab: Option<Rect>,
     /// Whether the composer owns input this frame.
     pub composer_focused: bool,
     /// Whether the active tab has a live turn.
@@ -830,36 +853,58 @@ pub fn plan_shell_chrome_with(
             clip: None,
             rim: Some(palette.rim),
         });
-        if let Some(tab) = hints.active_tab {
+        // The active and hovered pills use the full tab hitbox (both rows) and
+        // are clipped to the rail: their glow and shadow may light the rail
+        // itself, but can never paint into the main card below.
+        let pill_rect = |tab: Rect| -> Option<Rect> {
             let left = tab.x.saturating_sub(1).max(layout.top_rail.x);
             let right = tab.right().saturating_add(1).min(layout.top_rail.right());
-            let rect = Rect::new(
-                left,
-                layout.top_rail.y,
-                right.saturating_sub(left),
-                layout.top_rail.height,
-            );
-            if rect.width > 0 && rect.height > 0 {
+            let height = tab.height.min(layout.top_rail.height).max(1);
+            let rect = Rect::new(left, layout.top_rail.y, right.saturating_sub(left), height);
+            (rect.width > 0 && rect.height > 0).then_some(rect)
+        };
+        if let Some(rect) = hints.active_tab.and_then(pill_rect) {
+            surfaces.push(ChromeSurface {
+                key: GraphicKey::new(CHROME_ACTIVE_TAB_KEY),
+                rect,
+                z: -4,
+                radius_px: 8,
+                inset_px: 1,
+                bleed_x: 1,
+                bleed_y: 1,
+                fill: tint(palette.elevated, palette.accent, 0.18),
+                gradient: Some(tint(palette.elevated, palette.fill_deep, 0.45)),
+                border: accent(120),
+                border_gradient: Some(accent(48)),
+                shadow: None,
+                ambient_shadow: None,
+                glow: Some(Glow {
+                    color: accent(35),
+                    blur: 10,
+                }),
+                clip: Some(layout.top_rail),
+                rim: Some(accent(190)),
+            });
+        }
+        if hints.hovered_tab != hints.active_tab {
+            if let Some(rect) = hints.hovered_tab.and_then(pill_rect) {
                 surfaces.push(ChromeSurface {
-                    key: GraphicKey::new(CHROME_ACTIVE_TAB_KEY),
+                    key: GraphicKey::new(CHROME_HOVER_TAB_KEY),
                     rect,
                     z: -4,
                     radius_px: 8,
                     inset_px: 1,
                     bleed_x: 1,
                     bleed_y: 1,
-                    fill: accent(44),
-                    gradient: Some(accent(16)),
-                    border: accent(120),
-                    border_gradient: Some(accent(48)),
+                    fill: tint(palette.elevated, palette.accent, 0.08),
+                    gradient: Some(tint(palette.elevated, palette.fill_deep, 0.18)),
+                    border: accent(55),
+                    border_gradient: Some(accent(30)),
                     shadow: None,
                     ambient_shadow: None,
-                    glow: Some(Glow {
-                        color: accent(35),
-                        blur: 10,
-                    }),
-                    clip: None,
-                    rim: Some(accent(190)),
+                    glow: None,
+                    clip: Some(layout.top_rail),
+                    rim: Some(accent(90)),
                 });
             }
         }
@@ -1476,13 +1521,15 @@ pub const DEBOUNCE_FRAMES: u8 = 2;
 /// An unchanged layout keeps the cards alive so their image ids are reused; a
 /// resize or an overlay swap changes the geometry and clears immediately.
 fn same_base_geometry(left: &ChromeSpec, right: &ChromeSpec) -> bool {
-    // The active-tab pill follows the rail selection, so its rectangle moves
-    // without a resize. Treat it as content: a tab switch must not invalidate
-    // and retransmit every other chrome surface.
+    // The active and hovered pills follow the rail selection/pointer, so their
+    // rectangles move without a resize. Treat them as content: a tab switch or
+    // hover must not invalidate and retransmit every other chrome surface.
     let base = |spec: &ChromeSpec| {
         spec.surfaces
             .iter()
-            .filter(|surface| surface.key.0 != CHROME_ACTIVE_TAB_KEY)
+            .filter(|surface| {
+                surface.key.0 != CHROME_ACTIVE_TAB_KEY && surface.key.0 != CHROME_HOVER_TAB_KEY
+            })
             .map(|surface| (surface.key.clone(), surface.rect))
             .collect::<BTreeMap<_, _>>()
     };
@@ -2346,6 +2393,7 @@ mod tests {
             palette,
             ShellChromeHints {
                 active_tab: Some(tab),
+                hovered_tab: None,
                 composer_focused: true,
                 composer_busy: false,
                 hero: true,
@@ -2372,6 +2420,78 @@ mod tests {
         let hero = surface(&lit, CHROME_MAIN_KEY);
         assert!(hero.glow.is_some(), "the landing page gets a hero halo");
         assert!(hero.rim.is_some());
+    }
+
+    fn channel_sum(color: Rgba) -> u32 {
+        u32::from(color.r) + u32::from(color.g) + u32::from(color.b)
+    }
+
+    #[test]
+    fn active_and_hover_pills_are_clipped_to_the_rail() {
+        let layout = desk_layout(120, 40);
+        let palette = ChromePalette::brand();
+        let active = Rect::new(
+            layout.top_rail.x + 2,
+            layout.top_rail.y,
+            16,
+            layout.top_rail.height,
+        );
+        let hover = Rect::new(
+            layout.top_rail.x + 22,
+            layout.top_rail.y,
+            16,
+            layout.top_rail.height,
+        );
+        let spec = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                active_tab: Some(active),
+                hovered_tab: Some(hover),
+                ..ShellChromeHints::default()
+            },
+        );
+
+        let rail = surface(&spec, CHROME_TOP_KEY);
+        let active_pill = surface(&spec, CHROME_ACTIVE_TAB_KEY);
+        let hover_pill = surface(&spec, CHROME_HOVER_TAB_KEY);
+        for pill in [active_pill, hover_pill] {
+            assert_eq!(
+                pill.clip,
+                Some(layout.top_rail),
+                "pill glow/shadow is clipped to the top rail"
+            );
+            let canvas = pill.canvas_rect(spec.viewport);
+            assert!(canvas.y >= layout.top_rail.y);
+            assert!(canvas.bottom() <= layout.top_rail.bottom());
+            assert!(canvas.x >= layout.top_rail.x);
+            assert!(canvas.right() <= layout.top_rail.right());
+            assert!(canvas.bottom() <= layout.main.y);
+        }
+        assert!(active_pill.glow.is_some(), "the active pill emits light");
+        assert!(
+            hover_pill.glow.is_none(),
+            "hover lifts the surface without a halo"
+        );
+        assert!(hover_pill.rim.is_some());
+        assert!(
+            channel_sum(hover_pill.fill) > channel_sum(rail.fill),
+            "hover is one surface step above the rail"
+        );
+        assert!(
+            channel_sum(active_pill.fill) > channel_sum(hover_pill.fill),
+            "the active pill is the strongest fill"
+        );
+
+        let no_hover = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                active_tab: Some(active),
+                ..ShellChromeHints::default()
+            },
+        );
+        assert!(!keys(&no_hover).contains(&CHROME_HOVER_TAB_KEY));
     }
 
     #[test]
@@ -2493,7 +2613,8 @@ mod tests {
             &layout,
             palette,
             ShellChromeHints {
-                active_tab: Some(Rect::new(2, layout.top_rail.y, 10, 1)),
+                active_tab: Some(Rect::new(2, layout.top_rail.y, 10, 2)),
+                hovered_tab: None,
                 ..ShellChromeHints::default()
             },
         );
@@ -2501,13 +2622,14 @@ mod tests {
             &layout,
             palette,
             ShellChromeHints {
-                active_tab: Some(Rect::new(20, layout.top_rail.y, 14, 1)),
+                active_tab: Some(Rect::new(20, layout.top_rail.y, 14, 2)),
+                hovered_tab: Some(Rect::new(40, layout.top_rail.y, 12, 2)),
                 ..ShellChromeHints::default()
             },
         );
         assert!(
             same_base_geometry(&left, &right),
-            "a tab switch only moves the pill, it is not a resize"
+            "a tab switch or hover only moves the pill, it is not a resize"
         );
         let resized = desk_layout(119, 40);
         let resized = plan_shell_chrome_with(
@@ -2540,6 +2662,7 @@ mod tests {
             },
             ShellChromeHints {
                 active_tab: Some(tab),
+                hovered_tab: None,
                 composer_focused: true,
                 composer_busy: true,
                 hero: false,

@@ -231,6 +231,12 @@ pub fn tab_active() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// Hovered tab in text mode: one surface step above the elevated rail, with
+/// body text so the name stays readable without the accent selection.
+pub fn tab_hover() -> Style {
+    Style::default().fg(TEXT).bg(CURSOR_LINE)
+}
+
 /// Selected row in an overlay.
 ///
 /// With pixel chrome off this is the filled accent bar. Kitty draws a negative-z
