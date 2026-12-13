@@ -1547,19 +1547,23 @@ pub fn styled_transcript_row(
     row: &TranscriptRow,
     index: usize,
     selection: &Selection,
+    pixel_chrome: bool,
 ) -> Line<'static> {
-    styled_transcript_row_with_hover(row, index, selection, None)
+    styled_transcript_row_with_hover(row, index, selection, None, pixel_chrome)
 }
 
 /// Applies selection and hover styling to one transcript row.
 ///
 /// Selection wins over hover, so a drag never loses its highlight to a
-/// pointer resting over a hitbox.
+/// pointer resting over a hitbox. `pixel_chrome` selects the visible-surface
+/// form of the selection style: on a graphical terminal the chrome backdrop
+/// covers cell backgrounds, so the highlight must move into the foreground.
 pub fn styled_transcript_row_with_hover(
     row: &TranscriptRow,
     index: usize,
     selection: &Selection,
     hover: Option<(usize, usize)>,
+    pixel_chrome: bool,
 ) -> Line<'static> {
     if row.text.is_empty() || (selection.is_empty() && hover.is_none()) {
         return Line::from(row.spans.clone());
@@ -1578,7 +1582,7 @@ pub fn styled_transcript_row_with_hover(
             let hovered = hover.is_some_and(|(start, end)| col >= start && col < end);
             if let Some(previous) = run_state {
                 if previous != (selected, hovered) {
-                    let style = row_char_style(selected, hovered, span.style);
+                    let style = row_char_style(selected, hovered, span.style, pixel_chrome);
                     spans.push(Span::styled(std::mem::take(&mut buffer), style));
                 }
             }
@@ -1590,16 +1594,16 @@ pub fn styled_transcript_row_with_hover(
             let (selected, hovered) = run_state.unwrap_or((false, false));
             spans.push(Span::styled(
                 buffer,
-                row_char_style(selected, hovered, span.style),
+                row_char_style(selected, hovered, span.style, pixel_chrome),
             ));
         }
     }
     Line::from(spans)
 }
 
-fn row_char_style(selected: bool, hovered: bool, base: Style) -> Style {
+fn row_char_style(selected: bool, hovered: bool, base: Style, pixel_chrome: bool) -> Style {
     if selected {
-        Style::default().fg(theme::BG).bg(theme::ACCENT)
+        theme::selection(pixel_chrome)
     } else if hovered {
         theme::hover()
     } else {

@@ -973,7 +973,10 @@ captures a drag, or mutates the transcript. The hovered hitbox is resolved
 through the same `InteractionRegistry` as clicks, so tabs, transcript links,
 copy affordances, expand/collapse controls, and trust-rail copy rows all behave
 consistently. A hovered control is painted with the hover style; drag-selection
-always wins, and selection styling takes precedence over hover.
+always wins, and selection styling takes precedence over hover. With pixel
+chrome on, the transcript selection also moves into the foreground through
+`theme::selection(pixel_chrome)`, since the negative-z backdrop hides cell
+fills.
 
 Assistant markdown rows carry `LinkRange` metadata for inline markdown links and
 safe bare URLs. Only `http`, `https`, `file`, and existing local paths survive;

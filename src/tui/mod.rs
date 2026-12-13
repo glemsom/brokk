@@ -3833,7 +3833,13 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         .map(|(index, row)| {
             let hover = hover_range
                 .and_then(|(hover_row, start, end)| (index == hover_row).then_some((start, end)));
-            transcript::styled_transcript_row_with_hover(row, index, &app.selection, hover)
+            transcript::styled_transcript_row_with_hover(
+                row,
+                index,
+                &app.selection,
+                hover,
+                draw_pixel_images,
+            )
         })
         .collect();
     if draw_pixel_images {
@@ -6943,6 +6949,61 @@ mod tests {
         let expected: String = app.rendered_rows[1].chars().take(8).collect();
         assert_eq!(text, expected);
         assert!(app.status.as_ref().unwrap().text.contains("copied"));
+    }
+
+    /// The drag-selection highlight must survive pixel chrome.
+    ///
+    /// Kitty draws the shell's negative-z backdrop above cell backgrounds but
+    /// below glyphs, so a background-only selection is invisible on a
+    /// graphical terminal. With chrome on, the selected glyphs must carry the
+    /// accent in the foreground and paint no accent fill of their own.
+    #[test]
+    fn drag_selection_is_legible_over_pixel_chrome() {
+        let mut app = graphical_app();
+        let _ = draw(&mut app, 120, 40);
+        let inner = app.layout.main_inner;
+        let target_index = app
+            .rendered_rows
+            .iter()
+            .position(|row| !row.trim().is_empty())
+            .expect("a non-empty transcript row");
+        let target_row = inner.y + (target_index - app.scroll) as u16;
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner.x,
+            row: target_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: inner.right().saturating_sub(1),
+            row: target_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let buffer = draw_buffer(&mut app, 120, 40);
+
+        let mut checked = 0usize;
+        for x in inner.x..inner.right() {
+            let cell = &buffer[(x, target_row)];
+            if cell.symbol().trim().is_empty() {
+                continue;
+            }
+            checked += 1;
+            assert_eq!(
+                cell.style().fg,
+                Some(theme::ACCENT),
+                "selected glyph {:?} at x={x} lost its visible highlight",
+                cell.symbol()
+            );
+            assert_ne!(
+                cell.style().bg,
+                Some(theme::ACCENT),
+                "selected glyph {:?} at x={x} relies on a fill that pixel chrome hides",
+                cell.symbol()
+            );
+        }
+        assert!(checked > 0, "the drag selected no glyphs to inspect");
     }
 
     #[test]
