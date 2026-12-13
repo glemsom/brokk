@@ -3,30 +3,30 @@ source: src/tui/mod.rs
 expression: text
 ---
   ▸ main (main orchestrator)                                                                        
-╭───────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
-│                                                                   │ │                            │
-│             ██████  ██████   ██████  ██   ██ ██   ██              │ │                            │
-│             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██               │ │                            │
-│             ██████  ██████  ██    ██ █████   █████                │ │          ◈ BROKK ◈         │
-│             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██               │ │                            │
-│             ██████  ██   ██  ██████  ██   ██ ██   ██              │ │                            │
-│                 terminal-native coding assistant                  │ │                            │
-│                                                                   │ │                            │
-│                        Ready when you are.                        │ │╭ SANDBOX POSTURE ─────────╮│
-│                                                                   │ ││🛡 BUBBLEWRAP (isolated)   ││
-│        Enter send    @ files    / skills    ⇧Enter newline        │ ││Writable  workspace + tmp ││
-│                                                                   │ │╰──────────────────────────╯│
-│             workspace  /tmp/brokk-tui-tests/workspace             │ │                            │
-│                  sandbox  bubblewrap · isolated                   │ │╭ TELEMETRY ───────────────╮│
-│                                                                   │ ││Model  gpt-5              ││
-│                                                                   │ ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
-│                                                                   │ ││Turns 0/250 · 250 left ▱▱▱││
-│╭ @ files src/ · 3 matches ───────────────────────────────────────╮│ ││in — · out —              ││
-││▸   📁  src/tui/                                                  ││ │╰──────────────────────────╯│
-││    📄  src/main.rs                                               ││ │                            │
-││    📄  src/tui/mod.rs                                            ││ │                            │
-│╰─────────────────────────────────────────────────────────────────╯│ │                            │
-╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────╯ ╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
+│                                                                  │  │                            │
+│             ██████  ██████   ██████  ██   ██ ██   ██             │  │                            │
+│             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██              │  │                            │
+│             ██████  ██████  ██    ██ █████   █████               │  │          ◈ BROKK ◈         │
+│             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██              │  │                            │
+│             ██████  ██   ██  ██████  ██   ██ ██   ██             │  │                            │
+│                 terminal-native coding assistant                 │  │                            │
+│                                                                  │  │                            │
+│                       Ready when you are.                        │  │╭ SANDBOX POSTURE ─────────╮│
+│                                                                  │  ││🛡 BUBBLEWRAP (isolated)   ││
+│       Enter send    @ files    / skills    ⇧Enter newline        │  ││Writable  workspace + tmp ││
+│                                                                  │  │╰──────────────────────────╯│
+│            workspace  /tmp/brokk-tui-tests/workspace             │  │                            │
+│                  sandbox  bubblewrap · isolated                  │  │╭ TELEMETRY ───────────────╮│
+│                                                                  │  ││Model  gpt-5              ││
+│                                                                  │  ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
+│╭ @ files src/ · 3 matches ──────────────────────────────────────╮│  ││Turns 0/250 · 250 left ▱▱▱││
+││▸   📁  src/tui/                                                 ││  ││in — · out —              ││
+││    📄  src/main.rs                                              ││  │╰──────────────────────────╯│
+││    📄  src/tui/mod.rs                                           ││  │                            │
+│╰────────────────────────────────────────────────────────────────╯│  │                            │
+╰ drag to copy · PgUp/PgDn scroll ─────────────────────────────────╯  ╰────────────────────────────╯
+                                                                                                    
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
 │see @src/                                                                                         │
 │                                                                                                  │

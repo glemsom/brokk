@@ -552,7 +552,7 @@ pub fn render(
     let full_provenance = provenance_height(info, remaining.width);
     let (provenance_height, compact_provenance) = if remaining.height > full_provenance {
         (full_provenance, false)
-    } else if remaining.height > COMPACT_PROVENANCE_HEIGHT {
+    } else if remaining.height >= COMPACT_PROVENANCE_HEIGHT {
         (COMPACT_PROVENANCE_HEIGHT, true)
     } else if remaining.height >= full_provenance {
         (full_provenance, false)

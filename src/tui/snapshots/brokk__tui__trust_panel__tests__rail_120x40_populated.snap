@@ -27,7 +27,6 @@ expression: "draw(&populated(), 120, 40)"
                                                                                           ││in 48.2k · out 8.2k · 84%c││
                                                                                           ││elapsed 10s · 4.0k/turn   ││
                                                                                           │╰──────────────────────────╯│
-                                                                                          │                            │
                                                                                           │╭ SESSION & VCS PROVENANCE ╮│
                                                                                           ││Git Branch  ⑂ feat/trust-p││
                                                                                           ││Workspace   ⌂ project     ││

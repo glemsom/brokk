@@ -1187,10 +1187,10 @@ errors. The layout mirrors `example-mockup.png`: top rail with tabs, main
 window as a quiet floating card, right trust rail roughly a quarter of the
 terminal width (clamped to 30–48 columns and hidden below 72 columns), composer
 as the slightly stronger card with a subtle accent rim, and a footer hint line.
-The main window and the trust rail share the full body height and end flush on
-the same row above the composer, so the two cards' bottom edges read as one
-line over the composer. Emojis and box drawing must render cleanly in
-Ghostty/kitty.
+The main window and the trust rail share the full body height and end on the
+same row, with a quiet one-row gutter between the cards and the composer and a
+two-column gutter between the main window and the trust rail. Emojis and box
+drawing must render cleanly in Ghostty/kitty.
 
 Every brand gradient goes through `theme::lerp_color` / `theme::ramp`, so the
 wordmark, gauge fills, and pixel chrome share one ramp primitive. The wide
@@ -1221,11 +1221,13 @@ glow, and the active-tab pill is treated as content by the debounce: moving it
 on a tab switch never invalidates the rest of the chrome cache. The main card
 paints below the rail, trust rail, and composer (`z = -6`) so its shadow bleed
 is covered by adjacent opaque cards. `ChromeSurface::clip` keeps the main card's
-drop shadow inside its own rectangle so it stays out of the composer; the
-composer clips its upward glow to its own rectangle. Neither the main shadow
-nor the focus/busy composer glow can paint over the other card — including after
-the first prompt, when the landing-page hero halo disappears and the composer
-switches to its stronger busy glow.
+drop shadow out of the top rail and composer while letting it fade into the
+one-row gutter beneath the main window; the composer clips its upward glow at
+the top of the body gutter, so the halo can fill that gap without painting over
+the transcript. The main shadow and the focus/busy composer glow therefore stay
+visible on both sides of the gutter — including after the first prompt, when the
+landing-page hero halo disappears and the composer switches to its stronger busy
+glow.
 
 ## Testing seams
 

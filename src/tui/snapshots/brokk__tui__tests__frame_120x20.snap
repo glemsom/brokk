@@ -3,20 +3,20 @@ source: src/tui/mod.rs
 expression: text
 ---
   ▸ main (main orchestrator)                                                                                            
-╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
-│                                                                                       │ │                            │
-│                                    ◈  B R O K K  ◈                                    │ │          ◈ BROKK ◈         │
-│                           terminal-native coding assistant                            │ │                            │
-│                                                                                       │ │                            │
-│                                  Ready when you are.                                  │ │╭ SANDBOX POSTURE ─────────╮│
-│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
-│                  Enter send    @ files    / skills    ⇧Enter newline                  │ │╰──────────────────────────╯│
-│                                                                                       │ │╭ TELEMETRY ───────────────╮│
-│      workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated      │ ││Model  gpt-5              ││
-│                                                                                       │ ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
-│                                                                                       │ ││Turns 0/250 · 250 left ▱▱▱││
-│                                                                                       │ │╰──────────────────────────╯│
-╰───────────────────────────────────────────────────────────────────────────────────────╯ ╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
+│                                                                                      │  │                            │
+│                                   ◈  B R O K K  ◈                                    │  │          ◈ BROKK ◈         │
+│                           terminal-native coding assistant                           │  │                            │
+│                                                                                      │  │╭ SANDBOX POSTURE ─────────╮│
+│                                 Ready when you are.                                  │  ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                      │  │╰──────────────────────────╯│
+│                 Enter send    @ files    / skills    ⇧Enter newline                  │  │╭ TELEMETRY ───────────────╮│
+│                                                                                      │  ││Model  gpt-5              ││
+│     workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated      │  ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
+│                                                                                      │  ││Turns 0/250 · 250 left ▱▱▱││
+│                                                                                      │  │╰──────────────────────────╯│
+╰──────────────────────────────────────────────────────────────────────────────────────╯  ╰────────────────────────────╯
+                                                                                                                        
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ Ask Brokk anything…                                                                                                  │
 │                                                                                                                      │

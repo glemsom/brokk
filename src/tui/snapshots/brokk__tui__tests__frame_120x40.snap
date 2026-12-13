@@ -3,40 +3,40 @@ source: src/tui/mod.rs
 expression: text
 ---
   ▸ main (main orchestrator)                                                                                            
-╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
-│                                                                                       │ │                            │
-│                       ██████  ██████   ██████  ██   ██ ██   ██                        │ │                            │
-│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ │                            │
-│                       ██████  ██████  ██    ██ █████   █████                          │ │          ◈ BROKK ◈         │
-│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ │                            │
-│                       ██████  ██   ██  ██████  ██   ██ ██   ██                        │ │                            │
-│                           terminal-native coding assistant                            │ │                            │
-│                                                                                       │ │                            │
-│                                  Ready when you are.                                  │ │╭ SANDBOX POSTURE ─────────╮│
-│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
-│                  Enter send    @ files    / skills    ⇧Enter newline                  │ ││Writable  workspace + tmp ││
-│                                                                                       │ │╰──────────────────────────╯│
-│      workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated      │ │                            │
-│                                                                                       │ │╭ TELEMETRY ───────────────╮│
-│                                                                                       │ ││Model  gpt-5              ││
-│                                                                                       │ ││CONTEXT                  —││
-│                                                                                       │ ││— / 200.0k                ││
-│                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│                                                                                       │ ││TURNS   0 / 250 · 250 left││
-│                                                                                       │ ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│                                                                                       │ ││in — · out —              ││
-│                                                                                       │ ││                          ││
-│                                                                                       │ │╰──────────────────────────╯│
-│                                                                                       │ │                            │
-│                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
-│                                                                                       │ ││Git Branch  ⑂ main        ││
-│                                                                                       │ ││Workspace   ⌂ workspace   ││
-│                                                                                       │ ││Session GUID        [copy]││
-│                                                                                       │ ││018f0a2c-1234-7abc-9def-0…││
-│                                                                                       │ ││Temp Path           [copy]││
-│                                                                                       │ ││/run/brokk/018f0a2c       ││
-│                                                                                       │ │╰──────────────────────────╯│
-╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────────────────────────╯ ╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
+│                                                                                      │  │                            │
+│                       ██████  ██████   ██████  ██   ██ ██   ██                       │  │                            │
+│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                        │  │                            │
+│                       ██████  ██████  ██    ██ █████   █████                         │  │          ◈ BROKK ◈         │
+│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                        │  │                            │
+│                       ██████  ██   ██  ██████  ██   ██ ██   ██                       │  │                            │
+│                           terminal-native coding assistant                           │  │                            │
+│                                                                                      │  │                            │
+│                                 Ready when you are.                                  │  │╭ SANDBOX POSTURE ─────────╮│
+│                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││
+│                 Enter send    @ files    / skills    ⇧Enter newline                  │  ││Writable  workspace + tmp ││
+│                                                                                      │  │╰──────────────────────────╯│
+│     workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · isolated      │  │                            │
+│                                                                                      │  │╭ TELEMETRY ───────────────╮│
+│                                                                                      │  ││Model  gpt-5              ││
+│                                                                                      │  ││CONTEXT                  —││
+│                                                                                      │  ││— / 200.0k                ││
+│                                                                                      │  ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                      │  ││TURNS   0 / 250 · 250 left││
+│                                                                                      │  ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                      │  ││in — · out —              ││
+│                                                                                      │  ││                          ││
+│                                                                                      │  │╰──────────────────────────╯│
+│                                                                                      │  │╭ SESSION & VCS PROVENANCE ╮│
+│                                                                                      │  ││Git Branch  ⑂ main        ││
+│                                                                                      │  ││Workspace   ⌂ workspace   ││
+│                                                                                      │  ││Session GUID        [copy]││
+│                                                                                      │  ││018f0a2c-1234-7abc-9def-0…││
+│                                                                                      │  ││Temp Path           [copy]││
+│                                                                                      │  ││/run/brokk/018f0a2c       ││
+│                                                                                      │  │╰──────────────────────────╯│
+╰ drag to copy · PgUp/PgDn scroll ─────────────────────────────────────────────────────╯  ╰────────────────────────────╯
+                                                                                                                        
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ Ask Brokk anything…                                                                                                  │
 │                                                                                                                      │

@@ -3208,7 +3208,12 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
     let composer_height = composer_rows + 3 + chip_rows;
     let top_height = 1.min(area.height);
     let composer_height = composer_height.min(area.height.saturating_sub(top_height));
-    let body_height = area.height.saturating_sub(top_height + composer_height);
+    let available_body = area.height.saturating_sub(top_height + composer_height);
+    // Leave a quiet gutter between the floating cards and the composer so
+    // their shadows have room to read. Tiny terminals keep at least one body
+    // row instead of spending it on the gutter.
+    let body_gap = 1.min(available_body.saturating_sub(1));
+    let body_height = available_body.saturating_sub(body_gap);
 
     let top_rail = Rect::new(area.x, area.y, area.width, top_height);
     let body = Rect::new(
@@ -3219,7 +3224,7 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
     );
     let composer = Rect::new(
         area.x,
-        area.y.saturating_add(top_height + body_height),
+        area.y.saturating_add(top_height + body_height + body_gap),
         area.width,
         composer_height,
     );
@@ -3244,11 +3249,12 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
     // needs room to be useful; below 72 columns the main window takes the full
     // width instead of squeezing into an unreadable strip.
     // The main window and the trust rail share the full body height so their
-    // bottom edges line up flush over the composer.
+    // bottom edges line up over the composer. A two-column gutter keeps the
+    // cards visually separate and gives their side shadows somewhere to fade.
     let card_height = body.height;
     let (main, trust) = if body.width >= 72 {
         let trust_width = (body.width / 4).clamp(30, 48).min(body.width / 2);
-        let gap = 1u16;
+        let gap = 2u16;
         let main_width = body.width.saturating_sub(trust_width + gap);
         (
             Rect::new(body.x, body.y, main_width, card_height),
@@ -5270,16 +5276,19 @@ mod tests {
         let areas = layout(Rect::new(0, 0, 120, 40), 2);
         assert!(areas.trust.width >= 24);
         assert!(areas.main.width >= 40);
-        assert_eq!(areas.main.x + areas.main.width + 1, areas.trust.x);
         assert_eq!(
-            areas.composer_input.y,
-            areas.main.bottom(),
-            "the main card ends flush over the composer"
+            areas.main.x + areas.main.width + 2,
+            areas.trust.x,
+            "a two-column gutter separates the main card from the rail"
+        );
+        assert!(
+            areas.composer_input.y > areas.main.bottom(),
+            "the main card ends above the composer with a gutter between"
         );
         assert_eq!(
             areas.trust.bottom(),
             areas.main.bottom(),
-            "the rail and main cards share the same bottom edge over the composer"
+            "the rail and main cards share the same bottom edge over the gutter"
         );
         assert_eq!(areas.trust.height, areas.main.height);
     }

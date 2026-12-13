@@ -3,20 +3,20 @@ source: src/tui/mission.rs
 expression: text
 ---
   ▸ main (main orchestrator)   worker1 (subagent) ✓   worker2 (subagent) ✓                                              
-╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
-│                                                                                       │ │                            │
-│                       ██████  ██████   ██████  ██   ██ ██   ██                        │ │                            │
-│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ │                            │
-│                       ██████  ██████  ██    ██ █████   █████                          │ │          ◈ BROKK ◈         │
-│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                         │ │                            │
-│                       ██████  ██   ██  ██████  ██   ██ ██   ██                        │ │                            │
-│                           terminal-native coding assistant                            │ │                            │
-│                                                                                       │ │                            │
-│                                  Ready when you are.                                  │ │╭ SANDBOX POSTURE ─────────╮│
-│                                                                                       │ ││🛡 BUBBLEWRAP (isolated)   ││
-│                  Enter send    @ files    / skills    ⇧Enter newline                  │ ││Writable  workspace + tmp ││
-│                                                                                       │ │╰──────────────────────────╯│
-│    workspace  /tmp/b╭ ⚑ mission control · 3 agents ────────────────────────────────────────────╮                     │
+╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
+│                                                                                      │  │                            │
+│                       ██████  ██████   ██████  ██   ██ ██   ██                       │  │                            │
+│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                        │  │                            │
+│                       ██████  ██████  ██    ██ █████   █████                         │  │          ◈ BROKK ◈         │
+│                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                        │  │                            │
+│                       ██████  ██   ██  ██████  ██   ██ ██   ██                       │  │                            │
+│                           terminal-native coding assistant                           │  │                            │
+│                                                                                      │  │                            │
+│                                 Ready when you are.                                  │  │╭ SANDBOX POSTURE ─────────╮│
+│                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││
+│                 Enter send    @ files    / skills    ⇧Enter newline                  │  ││Writable  workspace + tmp ││
+│                                                                                      │  │╰──────────────────────────╯│
+│   workspace  /tmp/br╭ ⚑ mission control · 3 agents ────────────────────────────────────────────╮                     │
 │                     │▸ main (main orchestrator)                                            idle│ETRY ───────────────╮│
 │                     │  turns 2 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │ gpt-5     412 tok/s││
 │                     │  last  Brokk is ready.                                                   │T               0.0%││
@@ -27,16 +27,16 @@ expression: text
 │                     │  turns 0 / 250 · tokens in 4.0k out 180 · elapsed 3.5s                   │0k · out 1.4k       ││
 │                     │  last  worker 2 result line                                              │d 3s · 11.7k/turn   ││
 │                     ╰ ↑↓ select · Enter focus · x/Delete/× close · X close finished · Esc ─────╯────────────────────╯│
-│                                                                                       │ │                            │
-│                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
-│                                                                                       │ ││Git Branch  ⑂ main        ││
-│                                                                                       │ ││Workspace   ⌂ workspace   ││
-│                                                                                       │ ││Session GUID        [copy]││
-│                                                                                       │ ││018f0a2c-1234-7abc-9def-0…││
-│                                                                                       │ ││Temp Path           [copy]││
-│                                                                                       │ ││/run/brokk/018f0a2c       ││
-│                                                                                       │ │╰──────────────────────────╯│
-╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────────────────────────╯ ╰────────────────────────────╯
+│                                                                                      │  │╭ SESSION & VCS PROVENANCE ╮│
+│                                                                                      │  ││Git Branch  ⑂ main        ││
+│                                                                                      │  ││Workspace   ⌂ workspace   ││
+│                                                                                      │  ││Session GUID        [copy]││
+│                                                                                      │  ││018f0a2c-1234-7abc-9def-0…││
+│                                                                                      │  ││Temp Path           [copy]││
+│                                                                                      │  ││/run/brokk/018f0a2c       ││
+│                                                                                      │  │╰──────────────────────────╯│
+╰ drag to copy · PgUp/PgDn scroll ─────────────────────────────────────────────────────╯  ╰────────────────────────────╯
+                                                                                                                        
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ Ask Brokk anything…                                                                                                  │
 │                                                                                                                      │

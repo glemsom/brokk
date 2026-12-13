@@ -3,40 +3,40 @@ source: src/tui/mod.rs
 expression: text
 ---
   ▸ main (main orchestrator)                                                                                            
-╭───────────────────────────────────────────────────────────────────────────────────────╮ ╭────────────────────────────╮
-│▸ you                                                                                  │ │                            │
-││ Summarise the repo and show a table                                                  │ │                            │
-│                                                                                       │ │                            │
-│◆ brokk                                                                                │ │          ◈ BROKK ◈         │
-│▍ Ship report 🚀                                                                        │ │                            │
-│                                                                                       │ │                            │
-│Brokk streams answers and renders inline code.                                         │ │                            │
-│                                                                                       │ │                            │
-│- fast sandboxed bash                                                                  │ │╭ SANDBOX POSTURE ─────────╮│
-│- docs (https://example.com)                                                           │ ││🛡 BUBBLEWRAP (isolated)   ││
-│                                                                                       │ ││Writable  workspace + tmp ││
-│┌──────────┬──────────┐                                                                │ │╰──────────────────────────╯│
-││ Surface  │ State    │                                                                │ │                            │
-│├──────────┼──────────┤                                                                │ │╭ TELEMETRY ───────────────╮│
-││ trust    │ ✅  live  │                                                                │ ││Model  gpt-5     820 tok/s││
-│├──────────┼──────────┤                                                                │ ││CONTEXT              27.6%││
-││ composer │ ✅  ready │                                                                │ ││55.1k / 200.0k 144.9k free││
-│└──────────┴──────────┘                                                                │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│                                                                                       │ ││TURNS    14 / 50 · 36 left││
-│  ╭─ rust · 3 lines ─────────────────────────────────────────────────────── [copy] ─╮  │ ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│  │ fn main() {                                                                     │  │ ││in 46.9k · out 8.2k · 87%c││
-│  │     println!("hello");                                                          │  │ ││elapsed 10s · 3.9k/turn   ││
-│  │ }                                                                               │  │ │╰──────────────────────────╯│
-│  ╰─────────────────────────────────────────────────────────────────────────────────╯  │ │                            │
-│                                                                                       │ │╭ SESSION & VCS PROVENANCE ╮│
-│> Everything stays calm under pressure.                                                │ ││Git Branch  ⑂ main        ││
-│                                                                                       │ ││Workspace   ⌂ workspace   ││
-│⌘ rg --files · ✓ exit 0 · 812 bytes · 24 lines                                         │ ││Session GUID        [copy]││
-│                                                                                       │ ││018f0a2c-1234-7abc-9def-0…││
-│                                                                                       │ ││Temp Path           [copy]││
-│                                                                                       │ ││/run/brokk/018f0a2c       ││
-│                                                                                       │ │╰──────────────────────────╯│
-╰ drag to copy · PgUp/PgDn scroll ──────────────────────────────────────────────────────╯ ╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
+│▸ you                                                                                 │  │                            │
+││ Summarise the repo and show a table                                                 │  │                            │
+│                                                                                      │  │                            │
+│◆ brokk                                                                               │  │          ◈ BROKK ◈         │
+│▍ Ship report 🚀                                                                       │  │                            │
+│                                                                                      │  │                            │
+│Brokk streams answers and renders inline code.                                        │  │                            │
+│                                                                                      │  │                            │
+│- fast sandboxed bash                                                                 │  │╭ SANDBOX POSTURE ─────────╮│
+│- docs (https://example.com)                                                          │  ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                      │  ││Writable  workspace + tmp ││
+│┌──────────┬──────────┐                                                               │  │╰──────────────────────────╯│
+││ Surface  │ State    │                                                               │  │                            │
+│├──────────┼──────────┤                                                               │  │╭ TELEMETRY ───────────────╮│
+││ trust    │ ✅  live  │                                                               │  ││Model  gpt-5     820 tok/s││
+│├──────────┼──────────┤                                                               │  ││CONTEXT              27.6%││
+││ composer │ ✅  ready │                                                               │  ││55.1k / 200.0k 144.9k free││
+│└──────────┴──────────┘                                                               │  ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│                                                                                      │  ││TURNS    14 / 50 · 36 left││
+│  ╭─ rust · 3 lines ────────────────────────────────────────────────────── [copy] ─╮  │  ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│  │ fn main() {                                                                    │  │  ││in 46.9k · out 8.2k · 87%c││
+│  │     println!("hello");                                                         │  │  ││elapsed 10s · 3.9k/turn   ││
+│  │ }                                                                              │  │  │╰──────────────────────────╯│
+│  ╰────────────────────────────────────────────────────────────────────────────────╯  │  │╭ SESSION & VCS PROVENANCE ╮│
+│                                                                                      │  ││Git Branch  ⑂ main        ││
+│> Everything stays calm under pressure.                                               │  ││Workspace   ⌂ workspace   ││
+│                                                                                      │  ││Session GUID        [copy]││
+│⌘ rg --files · ✓ exit 0 · 812 bytes · 24 lines                                        │  ││018f0a2c-1234-7abc-9def-0…││
+│                                                                                      │  ││Temp Path           [copy]││
+│                                                                                      │  ││/run/brokk/018f0a2c       ││
+│                                                                                      │  │╰──────────────────────────╯│
+╰ drag to copy · PgUp/PgDn scroll ─────────────────────────────────────────────────────╯  ╰────────────────────────────╯
+                                                                                                                        
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ Ask Brokk anything…                                                                                                  │
 │                                                                                                                      │

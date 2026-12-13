@@ -832,14 +832,19 @@ pub fn plan_shell_chrome_with(
                 color: accent(34),
                 blur: 44,
             }),
-            // No vertical bleed: the rail above and composer below are
-            // adjacent opaque cards, and letting the shadow cross into them
-            // leaves a dark streak in their padding.
+            // The rail above and composer below are adjacent opaque cards.
+            // Clip the vertical bleed to the gutter beneath the main card so
+            // its shadow can fade into open space without crossing into the
+            // composer's padding.
             clip: Some(Rect::new(
                 area.x,
                 layout.main.y,
                 area.width,
-                layout.main.height,
+                layout
+                    .queue_chip
+                    .y
+                    .saturating_sub(layout.main.y)
+                    .max(layout.main.height),
             )),
             rim: hints.hero.then_some(accent(150)),
         });
@@ -909,13 +914,13 @@ pub fn plan_shell_chrome_with(
                 color: Rgba::new(0, 0, 0, 65),
             }),
             glow,
-            // The composer sits flush under the main card. Clip its top bleed
-            // so the focus/busy halo never paints over the main transcript.
+            // Let the focus/busy halo fade into the gutter beneath the main
+            // card, but never paint over the main transcript itself.
             clip: Some(Rect::new(
                 area.x,
-                layout.composer_input.y,
+                layout.main.bottom(),
                 area.width,
-                area.bottom().saturating_sub(layout.composer_input.y),
+                area.bottom().saturating_sub(layout.main.bottom()),
             )),
             rim: Some(accent(rim_alpha)),
         });
@@ -2319,20 +2324,19 @@ mod tests {
                 main_canvas,
                 composer.rect
             );
-            assert_eq!(
-                main_canvas.bottom(),
-                main.rect.bottom(),
-                "the main card's shadow is clipped at its own bottom edge"
-            );
-            assert_eq!(
-                composer_canvas.y, composer.rect.y,
-                "the composer's upward glow stays out of the main card"
+            assert!(
+                main_canvas.bottom() > main.rect.bottom(),
+                "the main card's shadow fades into the gutter beneath it"
             );
             assert!(
                 composer_canvas.y >= main.rect.bottom(),
                 "composer glow must stop below the main card: {:?} vs {:?}",
                 composer_canvas,
                 main.rect
+            );
+            assert!(
+                composer_canvas.y <= main.rect.bottom() + 1,
+                "the composer glow reaches into the gutter but not the main card"
             );
             assert!(
                 main_canvas.y >= rail.rect.bottom(),
@@ -2348,7 +2352,7 @@ mod tests {
     }
 
     #[test]
-    fn main_and_trust_cards_end_flush_above_the_composer() {
+    fn main_and_trust_cards_share_a_bottom_edge_above_the_gutter() {
         let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
         assert_eq!(
             layout.main.bottom(),
@@ -2359,10 +2363,14 @@ mod tests {
             layout.main.height, layout.trust.height,
             "both cards share the same height"
         );
+        assert!(
+            layout.composer_input.y > layout.main.bottom(),
+            "a gutter separates the cards from the composer"
+        );
         assert_eq!(
-            layout.main.bottom(),
-            layout.composer_input.y,
-            "both cards end flush over the composer"
+            layout.trust.x,
+            layout.main.right() + 2,
+            "a two-column gutter separates the main card from the rail"
         );
         let spec = plan_shell_chrome_with(
             &layout,
@@ -2377,8 +2385,40 @@ mod tests {
         let canvas = main.canvas_rect(spec.viewport);
         assert_eq!(
             canvas.bottom(),
-            layout.main.bottom(),
-            "the main shadow does not leak into the composer"
+            layout.queue_chip.y,
+            "the main shadow fills the gutter but does not leak into the composer"
+        );
+    }
+
+    #[test]
+    fn main_shadow_fills_the_gutter_below_the_card_after_the_first_prompt() {
+        let layout = crate::tui::layout(Rect::new(0, 0, 120, 40), 3);
+        let spec = plan_shell_chrome_with(
+            &layout,
+            ChromePalette::brand(),
+            ShellChromeHints {
+                composer_focused: true,
+                composer_busy: true,
+                ..ShellChromeHints::default()
+            },
+        );
+        let main = surface(&spec, CHROME_MAIN_KEY);
+        let canvas = main.canvas_rect(spec.viewport);
+        assert!(
+            canvas.bottom() > main.rect.bottom(),
+            "the gutter beneath the main card stays in its canvas"
+        );
+        let cell = CellSize {
+            width: 8,
+            height: 16,
+        };
+        let png = render_chrome_png_in(main, canvas, cell);
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        let x = decoded.width() / 2;
+        let y = decoded.height() - 1;
+        assert!(
+            decoded.get_pixel(x, y)[3] > 0,
+            "the main shadow is still painted after the hero halo disappears"
         );
     }
 
