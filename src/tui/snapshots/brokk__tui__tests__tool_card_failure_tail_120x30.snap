@@ -14,7 +14,7 @@ expression: "draw(&mut failure_tail, 120, 30)"
 │  │ output line 7                                                                   │  │ │                            │
 │  │ output line 8                                                                   │  │ │╭ SANDBOX POSTURE ─────────╮│
 │  │ output line 9                                                                   │  │ ││🛡 BUBBLEWRAP (isolated)   ││
-│  ╰─────────────────────────────────────────────────────────────────────────────────╯  │ ││Writable  workspace + tmp ││
+│  ╰─ … 4 lines hidden · expand ─────────────────────────────────────────────────────╯  │ ││Writable  workspace + tmp ││
 │                                                                                       │ │╰──────────────────────────╯│
 │                                                                                       │ │                            │
 │                                                                                       │ │╭ TELEMETRY ───────────────╮│

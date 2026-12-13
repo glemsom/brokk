@@ -1279,7 +1279,10 @@ fn append_tool_card_rows(
                 }
             }
         }
-        let collapsible = lines.len() > COLLAPSE_THRESHOLD_ROWS;
+        // Any preview that hides lines needs an expand control, even below the
+        // old collapse threshold; an expanded card with a hidden collapsed
+        // preview needs the matching collapse control.
+        let collapsible = lines.len() > PREVIEW_TAIL_ROWS;
         if collapsible {
             let label = if expanded {
                 format!("… {} lines · collapse", lines.len())
@@ -2514,6 +2517,35 @@ mod tests {
                 "leading line {hidden} leaked: {visible}"
             );
         }
+    }
+
+    #[test]
+    fn moderate_failure_tail_keeps_an_expand_control_to_show_everything() {
+        let mut card = ToolCard::new("call-tail-toggle", "seq 10", 120)
+            .with_fixed_elapsed(Duration::from_secs(1));
+        card.finish(outcome_with_lines(&numbered_lines(10), 101));
+        let mut tab = tool_tab(card);
+
+        let artifact = build_transcript_rows(&tab, 120);
+        assert!(artifact.hitboxes.iter().any(|hitbox| {
+            hitbox.action
+                == HitboxAction::Expand {
+                    key: "call-tail-toggle".into(),
+                }
+        }));
+
+        tab.expanded_calls.insert("call-tail-toggle".to_string());
+        let artifact = build_transcript_rows(&tab, 120);
+        let visible = artifact.plain_rows().join("\n");
+        assert!(visible.contains("line 0"), "{visible}");
+        assert!(visible.contains("line 9"), "{visible}");
+        assert!(!visible.contains("lines hidden"), "{visible}");
+        assert!(artifact.hitboxes.iter().any(|hitbox| {
+            hitbox.action
+                == HitboxAction::Collapse {
+                    key: "call-tail-toggle".into(),
+                }
+        }));
     }
 
     #[test]

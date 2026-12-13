@@ -981,8 +981,8 @@ when the output fits within `COLLAPSE_THRESHOLD_ROWS` (12), prefixed by a faint
 and last `PREVIEW_EDGE_ROWS` (2) lines around a faint `⋮ N lines elided` marker,
 never a wall of leading lines.
 
-Cards with more than `COLLAPSE_THRESHOLD_ROWS` logical lines keep an
-`… N lines hidden · expand` control on the bottom border; expanding shows the
+Cards whose unexpanded preview hides any lines (`> PREVIEW_TAIL_ROWS`, 6) keep
+an `… N lines hidden · expand` control on the bottom border; expanding shows the
 full output and a `… N lines · collapse` control. Both controls are
 `HitboxAction::Expand`/`Collapse` with the call id as key, so activation flows
 through the existing interaction registry; the in-body preview markers are
