@@ -89,7 +89,7 @@ pub enum Method {
     SubagentWait,
     /// Report one subagent job's status.
     SubagentStatus,
-    /// Print a resolved skill.
+    /// Print a resolved skill, or its short already-active note.
     Skill,
 }
 

@@ -296,6 +296,14 @@ mod tests {
             "skills section must explain that activation supplies the directory: {section}"
         );
         assert!(
+            section.contains("already") || section.contains("short note"),
+            "skills section must explain repeat activation deduplication: {section}"
+        );
+        assert!(
+            section.contains("--force"),
+            "skills section must explain forced re-rendering: {section}"
+        );
+        assert!(
             !section.contains("SKILL.md"),
             "skills section must not instruct direct SKILL.md reads: {section}"
         );

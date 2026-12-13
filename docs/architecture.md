@@ -120,7 +120,7 @@ back with secrets never included.
 ### session.rs
 
 ```rust
-pub struct Session { /* id: Uuid v7, dir: PathBuf */ }
+pub struct Session { /* id: Uuid v7, dir: PathBuf, skill_activations */ }
 
 impl Session {
     pub fn create() -> Result<Self>;                  // ~/.local/state/brokk/sessions/<guid>
@@ -131,7 +131,14 @@ impl Session {
     pub fn output_dir(&self) -> PathBuf;              // <dir>/output
     pub fn transcript_path(&self) -> PathBuf;         // <dir>/transcript.jsonl
     pub fn socket_path(&self) -> PathBuf;             // <dir>/brokk.sock
+    pub fn skill_activations(&self) -> &SkillActivations;
     pub fn record(&self, event: &TranscriptEvent) -> Result<()>; // one JSONL line
+}
+
+pub struct SkillActivations { /* Arc<Mutex<BTreeSet<String>>>, path: Option<PathBuf> */ }
+impl SkillActivations {
+    pub fn activate(&self, identity: &str) -> bool;  // true when newly inserted
+    pub fn is_active(&self, identity: &str) -> bool;
 }
 
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -141,7 +148,7 @@ pub enum TranscriptEvent {
     ToolCall { ts: String, call_id: String, command: String, timeout_secs: u64 },
     ToolResult { ts: String, call_id: String, exit_code: Option<i32>, output: String,
                  inline: bool, path: Option<String>, bytes: u64, lines: u64, truncated: bool },
-    // bytes = delivered activation payload size
+    // bytes = delivered text size (canonical payload or already-active note)
     SkillInvoked { ts: String, name: String, path: String, source: String, bytes: u64 },
     Attachment { ts: String, id: String, mime: String, bytes: u64, width: u32,
                  height: u32, path: String, origin: String },
@@ -152,6 +159,14 @@ pub enum TranscriptEvent {
 
 `Attachment` records metadata and the stored path only; image bytes are never
 embedded in the transcript.
+
+`SkillActivations` lives with the session and every clone shares the same set,
+so the TUI slash path and the session's ctl handler agree. Identities are
+name + source + canonical directory, so a workspace skill that shadows a
+same-named user skill is a different activation. The set is persisted as
+`<session>/skills.json` and reloaded by `Session::open`, so reopening a session
+keeps its activations; a genuinely new session and every subagent's own session
+start empty. No activation state is global.
 
 ### attachment.rs
 
@@ -1033,9 +1048,11 @@ cannot cover it.
   `skill`.
 - `SubagentManagerParams.handler_factory: Arc<dyn Fn(&Session) -> Arc<dyn CtlHandler> + Send + Sync>`
   builds a base handler bound to each subagent's own `Session` (so `brokk ctl
-  skill` records in that subagent's transcript); `DepthLimited` wraps it. The
-  main handler is `SubagentCtl::new(SkillCtl(HostCtl), manager)`, and the main
-  `SkillCtl` may carry a notifier into the TUI trust panel.
+  skill` records in that subagent's transcript and uses that subagent's
+  activation set); `DepthLimited` wraps it. The main handler is
+  `SubagentCtl::new(SkillCtl(HostCtl), manager)`, and the main `SkillCtl` may
+  carry a notifier into the TUI trust panel. Each subagent session has its own
+  activation set, so main and subagent activations never leak into each other.
 - Each subagent gets its own `Session` (own temp dir + socket) and a config
   snapshot taken at spawn time, so later main-agent settings changes do not
   leak into running or follow-up subagent turns. The server for a subagent's
@@ -1069,12 +1086,24 @@ cannot cover it.
   source, directory, description, and the capped body. Literal
   `</brokk-skill>` sentinels inside any field are escaped to
   `&lt;/brokk-skill&gt;` so skill content cannot close the wrapper early. Both
-  record `skill_invoked` with the delivered payload's byte size; the ctl path in
+  record `skill_invoked` with the delivered text's byte size; the ctl path in
   the main session also notifies the trust panel. The `[skills] enabled` config
   toggle keeps the catalog empty and makes `brokk ctl skill` report unknown
   names.
-- `brokk ctl skill <name>` prints the canonical activation payload, body capped
-  at 32 KiB with one truncation line; unknown name exits 1.
+- Activation is tracked per session by skill identity (name + source +
+  directory). The first slash or ctl activation delivers the canonical payload;
+  the audit record is written first and the identity is marked active only
+  after it succeeds, so a retry after an audit failure still gets the full body.
+  Later activations deliver `Skill::already_active_note` — a short, stable note
+  pointing at `--force` — instead of repeating the body, but still record
+  `skill_invoked` with the note's byte size. `--force` re-renders the canonical
+  payload. Because activation state hangs off the session and persists to
+  `skills.json`, slash and main-session ctl share it and a reopened session
+  keeps it, while each subagent's independent session starts empty and cannot
+  mark a skill active in main or another subagent.
+- `brokk ctl skill <name>` prints the canonical activation payload (or the
+  short note when already active), body capped at 32 KiB with one truncation
+  line; `--force` re-renders the full payload; unknown name exits 1.
 
 ### Degradation matrix
 

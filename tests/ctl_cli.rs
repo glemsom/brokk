@@ -379,14 +379,162 @@ fn skill_prints_the_canonical_activation_payload_snapshot() {
 }
 
 #[test]
+fn slash_then_ctl_on_the_same_session_returns_the_already_active_note() {
+    let fixture = SkillFixture::start();
+    let canonical = fixture
+        .loader
+        .read()
+        .unwrap()
+        .get("deploy")
+        .unwrap()
+        .activation_payload();
+    let note = fixture
+        .loader
+        .read()
+        .unwrap()
+        .get("deploy")
+        .unwrap()
+        .already_active_note();
+
+    let slash = {
+        let _guard = fixture.runtime.enter();
+        fixture.slash_payload()
+    };
+    assert_eq!(slash, canonical);
+
+    let output = fixture
+        .command()
+        .args(["ctl", "skill", "deploy"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), note);
+
+    let transcript = std::fs::read_to_string(fixture.session.transcript_path()).unwrap();
+    let events: Vec<Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|event: &Value| event["type"] == "skill_invoked")
+        .collect();
+    assert_eq!(
+        events.len(),
+        2,
+        "both activations are recorded: {transcript}"
+    );
+    assert_eq!(events[0]["bytes"], canonical.len() as u64);
+    assert_eq!(events[1]["bytes"], note.len() as u64);
+}
+
+#[test]
+fn ctl_then_slash_on_the_same_session_returns_the_already_active_note() {
+    let fixture = SkillFixture::start();
+    let canonical = fixture
+        .loader
+        .read()
+        .unwrap()
+        .get("deploy")
+        .unwrap()
+        .activation_payload();
+    let note = fixture
+        .loader
+        .read()
+        .unwrap()
+        .get("deploy")
+        .unwrap()
+        .already_active_note();
+
+    let output = fixture
+        .command()
+        .args(["ctl", "skill", "deploy"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), canonical);
+
+    let slash = {
+        let _guard = fixture.runtime.enter();
+        fixture.slash_payload()
+    };
+    assert_eq!(slash, note);
+
+    let transcript = std::fs::read_to_string(fixture.session.transcript_path()).unwrap();
+    let events: Vec<Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|event: &Value| event["type"] == "skill_invoked")
+        .collect();
+    assert_eq!(
+        events.len(),
+        2,
+        "both activations are recorded: {transcript}"
+    );
+    assert_eq!(events[0]["bytes"], canonical.len() as u64);
+    assert_eq!(events[1]["bytes"], note.len() as u64);
+}
+
+#[test]
+fn skill_ctl_deduplicates_and_force_rerenders_the_full_payload() {
+    let fixture = SkillFixture::start();
+    let canonical = fixture
+        .loader
+        .read()
+        .unwrap()
+        .get("deploy")
+        .unwrap()
+        .activation_payload();
+    let note = fixture
+        .loader
+        .read()
+        .unwrap()
+        .get("deploy")
+        .unwrap()
+        .already_active_note();
+
+    let first = fixture
+        .command()
+        .args(["ctl", "skill", "deploy"])
+        .output()
+        .unwrap();
+    assert!(first.status.success());
+    assert_eq!(String::from_utf8(first.stdout).unwrap(), canonical);
+
+    let repeat = fixture
+        .command()
+        .args(["ctl", "skill", "deploy"])
+        .output()
+        .unwrap();
+    assert!(repeat.status.success());
+    assert_eq!(String::from_utf8(repeat.stdout).unwrap(), note);
+
+    let forced = fixture
+        .command()
+        .args(["ctl", "skill", "--force", "deploy"])
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+    assert_eq!(String::from_utf8(forced.stdout).unwrap(), canonical);
+
+    let transcript = std::fs::read_to_string(fixture.session.transcript_path()).unwrap();
+    let events: Vec<Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3, "every activation is audited: {transcript}");
+    assert_eq!(events[0]["bytes"], canonical.len() as u64);
+    assert_eq!(events[1]["bytes"], note.len() as u64);
+    assert_eq!(events[2]["bytes"], canonical.len() as u64);
+}
+
+#[test]
 fn slash_ctl_and_cli_deliver_identical_payload_bytes_including_truncation() {
     let fixture = SkillFixture::start_with_body(&"x".repeat(MAX_BODY_BYTES + 100));
 
+    let ctl_session = Session::create_in(fixture.session.dir().parent().unwrap()).unwrap();
     let ctl = fixture
         .runtime
         .block_on(
-            SkillCtl::new(MockCtl, fixture.loader.clone(), fixture.session.clone())
-                .skill("deploy".to_string()),
+            SkillCtl::new(MockCtl, fixture.loader.clone(), ctl_session)
+                .skill("deploy".to_string(), false),
         )
         .unwrap();
     let ctl = ctl.as_str().unwrap().to_string();
@@ -402,7 +550,7 @@ fn slash_ctl_and_cli_deliver_identical_payload_bytes_including_truncation() {
 
     let output = fixture
         .command()
-        .args(["ctl", "skill", "deploy"])
+        .args(["ctl", "skill", "--force", "deploy"])
         .output()
         .unwrap();
     assert!(output.status.success());

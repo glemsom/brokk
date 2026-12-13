@@ -554,7 +554,7 @@ impl<H: CtlHandler + ?Sized> CtlHandler for DepthLimited<H> {
     delegate_ctl!(inner;
         open_in_browser(target: String),
         notify(title: String, body: String),
-        skill(name: String),
+        skill(name: String, force: bool),
     );
 
     async fn subagent_spawn(&self, _prompt: String) -> CtlResult<Value> {
@@ -592,7 +592,7 @@ impl<H: CtlHandler + ?Sized> CtlHandler for SubagentCtl<H> {
     delegate_ctl!(inner;
         open_in_browser(target: String),
         notify(title: String, body: String),
-        skill(name: String),
+        skill(name: String, force: bool),
     );
 
     async fn subagent_spawn(&self, prompt: String) -> CtlResult<Value> {
@@ -862,7 +862,7 @@ mod tests {
             Ok(json!({ "notified": true, "title": title, "body": body }))
         }
 
-        async fn skill(&self, name: String) -> CtlResult<Value> {
+        async fn skill(&self, name: String, _force: bool) -> CtlResult<Value> {
             self.skills.fetch_add(1, Ordering::SeqCst);
             Ok(json!(format!("skill {name}")))
         }
@@ -1105,7 +1105,7 @@ mod tests {
             .await
             .is_ok());
         assert_eq!(
-            limited.skill("deploy".to_string()).await.unwrap(),
+            limited.skill("deploy".to_string(), false).await.unwrap(),
             json!("skill deploy")
         );
         assert_eq!(base.opens.load(Ordering::SeqCst), 1);

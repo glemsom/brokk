@@ -10,6 +10,12 @@ a `<brokk-skill>` block carrying the full body and the skill `directory`. Use
 that directory to read supporting files with `bash`. The catalog lists only
 names and descriptions, so activate a skill before opening its files.
 
+The first activation in a session delivers the full payload. Later activations
+return a short note instead of repeating the body; use `brokk ctl skill --force
+<name>` when you deliberately need the body again. Activation state is scoped
+to the session, so a subagent's activations are independent from the main
+session and from other subagents.
+
 - deploy — Deploy the app to staging
 - review — Review a change
 

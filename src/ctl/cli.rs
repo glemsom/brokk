@@ -82,6 +82,9 @@ pub enum CtlMethod {
 
     /// Print a resolved skill's canonical activation payload.
     Skill {
+        /// Re-render the full payload even if the skill is already active.
+        #[arg(long)]
+        force: bool,
         /// Skill name.
         name: String,
     },
@@ -145,7 +148,10 @@ impl CtlMethod {
                     )
                 }
             }
-            Self::Skill { name } => ("skill", Request::new("skill", json!({ "name": name }))),
+            Self::Skill { name, force } => (
+                "skill",
+                Request::new("skill", json!({ "name": name, "force": force })),
+            ),
         };
         Ok(PreparedRequest { method, request })
     }
@@ -252,7 +258,21 @@ mod tests {
             .prepare()
             .unwrap();
         assert_eq!(prepared.method, "skill");
-        assert_eq!(prepared.request.params, json!({ "name": "deploy" }));
+        assert_eq!(
+            prepared.request.params,
+            json!({ "name": "deploy", "force": false })
+        );
+
+        let forced = parse(&["ctl", "skill", "--force", "deploy"])
+            .method
+            .unwrap()
+            .prepare()
+            .unwrap();
+        assert_eq!(forced.method, "skill");
+        assert_eq!(
+            forced.request.params,
+            json!({ "name": "deploy", "force": true })
+        );
 
         assert!(parse(&["ctl", "--list"]).list);
     }

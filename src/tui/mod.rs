@@ -1805,22 +1805,9 @@ impl App {
         }
     }
 
-    /// Records a skill invocation in the transcript and trust rail.
-    fn record_skill_invocation(&mut self, skill: &Skill, delivered_bytes: u64) {
-        self.note_skill_invoked(&skill.name, skill.source.as_str());
-        let _ = self
-            .deps
-            .session
-            .record(&crate::session::TranscriptEvent::skill_invoked(
-                &skill.name,
-                skill.dir.display().to_string(),
-                skill.source.as_str(),
-                delivered_bytes,
-            ));
-    }
-
     /// Invokes `skill`: records the event, shows a self-describing block,
-    /// injects the body as its own message, and starts a turn with `args`.
+    /// injects the payload or already-active note as its own message, and
+    /// starts a turn with `args`.
     pub fn invoke_skill(
         &mut self,
         skill: Skill,
@@ -1828,8 +1815,20 @@ impl App {
         ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
         let index = self.active_tab;
-        let payload = skill.activation_payload();
-        self.record_skill_invocation(&skill, payload.len() as u64);
+        let session = self.deps.session.clone();
+        let delivered = skill
+            .deliver_activation(session.skill_activations(), false, |text| {
+                if let Err(error) = crate::skills::record_activation(&session, &skill, text) {
+                    tracing::warn!(
+                        skill = %skill.name,
+                        %error,
+                        "failed to record skill invocation in the transcript"
+                    );
+                }
+                Ok::<(), ()>(())
+            })
+            .expect("the best-effort skill audit never fails");
+        self.note_skill_invoked(&skill.name, skill.source.as_str());
 
         {
             let tab = &mut self.tabs[index];
@@ -1862,7 +1861,7 @@ impl App {
 
         self.ensure_runtime(index);
         if let Some(runtime) = &self.tabs[index].runtime {
-            runtime.inject_user_message(payload);
+            runtime.inject_user_message(delivered);
         }
         self.start_turn(prompt, ui_tx)
     }
@@ -5561,6 +5560,56 @@ mod tests {
         let event: serde_json::Value =
             serde_json::from_str(transcript.lines().next().unwrap()).unwrap();
         assert_eq!(event["bytes"], history[0].content.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_slash_activation_injects_the_short_note_and_still_records_it() {
+        let mut app = app_with_fixture_skill();
+        let skill = app.resolve_skill("deploy").unwrap();
+        let payload = skill.activation_payload();
+        let note = skill.already_active_note();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        app.invoke_skill(skill.clone(), String::new(), &tx).unwrap();
+        while let Some((_, event)) = rx.recv().await {
+            if matches!(event, AgentEvent::Done) {
+                break;
+            }
+        }
+        app.invoke_skill(skill, String::new(), &tx).unwrap();
+        while let Some((_, event)) = rx.recv().await {
+            if matches!(event, AgentEvent::Done) {
+                break;
+            }
+        }
+
+        let history = app.tabs[0].runtime.as_ref().unwrap().history();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|message| message.content == payload)
+                .count(),
+            1,
+            "the full body is injected only once"
+        );
+        assert!(
+            history.iter().any(|message| message.content == note),
+            "the repeated activation injects the short note: {history:?}"
+        );
+
+        let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
+        let events: Vec<serde_json::Value> = transcript
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|event: &serde_json::Value| event["type"] == "skill_invoked")
+            .collect();
+        assert_eq!(
+            events.len(),
+            2,
+            "both activations are recorded: {transcript}"
+        );
+        assert_eq!(events[0]["bytes"], payload.len() as u64);
+        assert_eq!(events[1]["bytes"], note.len() as u64);
     }
 
     #[test]
