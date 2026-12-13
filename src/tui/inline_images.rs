@@ -19,7 +19,8 @@ use ratatui::layout::Rect;
 
 use super::effects::{Capabilities, CellSize};
 use super::graphics::{
-    GraphicKey, GraphicsLayer, PlacementMode, SourceRect, DEFAULT_BUDGET_BYTES, DEFAULT_CELL_SIZE,
+    GraphicKey, GraphicsLayer, ImageIdAllocator, PlacementMode, SourceRect, DEFAULT_BUDGET_BYTES,
+    DEFAULT_CELL_SIZE,
 };
 use crate::attachment::{human_bytes, Attachment};
 
@@ -145,10 +146,15 @@ impl Default for InlineImageController {
 }
 
 impl InlineImageController {
-    /// Creates a controller with a bounded image cache.
+    /// Creates a controller with a bounded image cache and its own id namespace.
     pub fn new(budget_bytes: usize) -> Self {
+        Self::with_allocator(budget_bytes, ImageIdAllocator::new())
+    }
+
+    /// Creates a controller whose layer allocates from a shared id namespace.
+    pub fn with_allocator(budget_bytes: usize, ids: ImageIdAllocator) -> Self {
         Self {
-            layer: GraphicsLayer::new(budget_bytes),
+            layer: GraphicsLayer::with_allocator(budget_bytes, ids),
             sources: BTreeMap::new(),
             source_bytes: 0,
             cell: DEFAULT_CELL_SIZE,

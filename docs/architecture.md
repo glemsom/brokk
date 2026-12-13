@@ -707,6 +707,11 @@ geometry in both modes.
 
 ```rust
 pub struct ImageId(pub u32);
+pub struct ImageIdAllocator { /* Arc<AtomicU32>, starts at 1 */ }
+impl ImageIdAllocator {
+    pub fn new() -> Self;
+    pub fn allocate(&self) -> ImageId;  // non-zero, never reused after deletion
+}
 pub struct GraphicKey(pub String);
 pub struct Placement {
     pub key: GraphicKey,
@@ -716,8 +721,9 @@ pub struct Placement {
     pub bytes_hash: u64,
 }
 pub struct SourceRect { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
-pub struct GraphicsLayer { /* next_id, placements, bounded cache, commands */ }
+pub struct GraphicsLayer { /* shared allocator, placements, bounded cache, commands */ }
 impl GraphicsLayer {
+    pub fn with_allocator(budget_bytes: usize, ids: ImageIdAllocator) -> Self;
     pub fn place(&mut self, key, z, mode, bytes: &[u8]) -> &Placement;
     pub fn remove(&mut self, key: &GraphicKey);
     pub fn clear(&mut self);
@@ -759,6 +765,12 @@ in both modes.
 
 Identifier and cache rules:
 
+- Chrome, the trust-rail face, inline transcript images, and zoom are distinct
+  graphics layers but draw their ids from one terminal-global
+  `ImageIdAllocator` owned by `App`. Ids are non-zero and never reused after a
+  layer deletes them, so one layer's placement or delete can never target
+  another layer's image. Each layer keeps its own key namespace, cache, and
+  placement map.
 - `place` reuses the existing `ImageId` when the content hash is unchanged, so
   an idle frame emits no transmission and no new placement. Changed bytes
   allocate a new id: the old image is deleted, the new PNG is retransmitted, and

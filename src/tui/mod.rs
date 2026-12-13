@@ -766,6 +766,9 @@ impl App {
         trust.set_session(&deps.session);
         let tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
         let autocomplete = Autocomplete::new(deps.workspace.clone());
+        // Chrome, the trust face, inline images, and zoom share one terminal
+        // image-id namespace so their placements can never collide.
+        let image_ids = graphics::ImageIdAllocator::new();
         Self {
             deps,
             tabs: vec![tab],
@@ -810,8 +813,14 @@ impl App {
             viewport: Rect::default(),
             spinner: 0,
             capabilities: effects::Capabilities::text_only(),
-            chrome: graphics::ChromeController::default(),
-            inline: InlineImageController::default(),
+            chrome: graphics::ChromeController::with_allocator(
+                graphics::DEFAULT_BUDGET_BYTES,
+                image_ids.clone(),
+            ),
+            inline: InlineImageController::with_allocator(
+                graphics::DEFAULT_BUDGET_BYTES,
+                image_ids,
+            ),
             inline_images: Vec::new(),
             zoom: None,
             zoom_rect: None,
@@ -4699,6 +4708,170 @@ mod tests {
             ..effects::Capabilities::default()
         };
         effects::sequence_for(effect, &caps).unwrap_or_default()
+    }
+
+    fn chrome_surfaces(app: &App) -> Vec<(String, u32)> {
+        let mut surfaces: Vec<_> = app
+            .chrome()
+            .layer()
+            .placements()
+            .map(|placement| (placement.key.0.clone(), placement.id.0))
+            .collect();
+        surfaces.sort();
+        surfaces
+    }
+
+    fn chrome_ids(app: &App) -> std::collections::BTreeSet<u32> {
+        app.chrome()
+            .layer()
+            .placements()
+            .map(|placement| placement.id.0)
+            .collect()
+    }
+
+    fn deletions_targeting(
+        effects: &[effects::Effect],
+        ids: &std::collections::BTreeSet<u32>,
+    ) -> Vec<u32> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                effects::Effect::Graphics(effects::GraphicsEffect::Delete { id })
+                | effects::Effect::Graphics(effects::GraphicsEffect::DeletePlacement { id }) => {
+                    ids.contains(id).then_some(*id)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn settle_chrome(app: &mut App, width: u16, height: u16) {
+        draw(app, width, height);
+        draw(app, width, height);
+        assert!(
+            app.chrome().is_applied(),
+            "two stable frames apply the shell chrome"
+        );
+        flush_graphics(app);
+    }
+
+    #[test]
+    fn submitting_a_text_prompt_keeps_every_shell_surface_placed() {
+        let mut app = graphical_app();
+        // Settle the landing-page chrome first so the only change under test is
+        // the prompt, not the hero glow disappearing with the welcome block.
+        settle_chrome(&mut app, 120, 40);
+        app.composer.insert_text("first");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            AppAction::Submit("first".to_string())
+        );
+        settle_chrome(&mut app, 120, 40);
+        let before = chrome_surfaces(&app);
+        let ids = chrome_ids(&app);
+        assert!(ids.len() >= 7, "the shell has its own ids: {before:?}");
+
+        app.composer.insert_text("hello there");
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, AppAction::Submit("hello there".to_string()));
+
+        let mut effects = Vec::new();
+        for _ in 0..2 {
+            draw(&mut app, 120, 40);
+            effects.extend(flush_graphics(&mut app));
+        }
+
+        assert_eq!(
+            chrome_surfaces(&app),
+            before,
+            "a text prompt leaves every shell surface placed and unchanged"
+        );
+        assert!(
+            deletions_targeting(&effects, &ids).is_empty(),
+            "a text prompt deletes no chrome image: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn submitting_a_prompt_with_an_image_keeps_chrome_and_zoom_on_disjoint_ids() {
+        let mut app = graphical_app();
+        // Settle the landing-page chrome first so the only change under test is
+        // the inline attachment, not the hero glow disappearing.
+        settle_chrome(&mut app, 120, 40);
+        app.composer.insert_text("first");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            AppAction::Submit("first".to_string())
+        );
+        settle_chrome(&mut app, 120, 40);
+        let shell = chrome_surfaces(&app);
+        let chrome_ids = chrome_ids(&app);
+
+        let attachment = app
+            .attach_image_bytes(&png_bytes(80, 40), Some("image/png"))
+            .unwrap();
+        app.composer.insert_text("what is this?");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            AppAction::Submit("what is this?".to_string())
+        );
+        // The event loop's `start_turn` consumes the pending chips.
+        app.attachments.clear();
+
+        let mut effects = Vec::new();
+        for _ in 0..2 {
+            draw(&mut app, 120, 40);
+            effects.extend(flush_graphics(&mut app));
+        }
+        assert_eq!(
+            app.inline_controller().placement_count(),
+            1,
+            "the submitted attachment renders inline"
+        );
+        let inline_ids: std::collections::BTreeSet<u32> = app
+            .inline_controller()
+            .layer()
+            .placements()
+            .map(|placement| placement.id.0)
+            .collect();
+        assert!(
+            inline_ids.is_disjoint(&chrome_ids),
+            "inline ids {inline_ids:?} collide with chrome ids {chrome_ids:?}"
+        );
+        assert_eq!(chrome_surfaces(&app), shell, "the shell is untouched");
+        assert!(
+            deletions_targeting(&effects, &chrome_ids).is_empty(),
+            "rendering the attachment deletes no chrome image: {effects:?}"
+        );
+
+        // Zoom swaps the inline placement for a full-size one and back. Neither
+        // transition may delete or replace a chrome image.
+        assert!(app.open_zoom(&attachment.id));
+        draw(&mut app, 120, 40);
+        let zoom_effects = flush_graphics(&mut app);
+        assert!(
+            deletions_targeting(&zoom_effects, &chrome_ids).is_empty(),
+            "opening zoom never targets chrome ids: {zoom_effects:?}"
+        );
+        assert_eq!(chrome_surfaces(&app), shell, "zoom leaves the shell placed");
+
+        app.close_zoom();
+        draw(&mut app, 120, 40);
+        let close_effects = flush_graphics(&mut app);
+        assert!(
+            deletions_targeting(&close_effects, &chrome_ids).is_empty(),
+            "closing zoom never targets chrome ids: {close_effects:?}"
+        );
+        assert_eq!(
+            chrome_surfaces(&app),
+            shell,
+            "closing zoom restores the shell exactly"
+        );
+        assert_eq!(
+            app.inline_controller().placement_count(),
+            1,
+            "the inline image returns after zoom closes"
+        );
     }
 
     #[test]
