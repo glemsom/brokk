@@ -34,6 +34,7 @@ use super::effects::{
 };
 use super::inline_images::fit_cells;
 use super::theme;
+use super::trust_panel::RailCard;
 use super::LayoutAreas;
 use crate::assets;
 
@@ -752,7 +753,7 @@ pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec {
 /// Everything here is optional or has a neutral default, so the plain
 /// [`plan_shell_chrome`] entry point still describes the idle appearance a
 /// text-only terminal sees.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShellChromeHints {
     /// Screen rectangle of the active tab, used for the lit rail pill.
     pub active_tab: Option<Rect>,
@@ -762,6 +763,8 @@ pub struct ShellChromeHints {
     pub composer_busy: bool,
     /// Whether the landing page is visible, enabling the hero halo.
     pub hero: bool,
+    /// Trust-rail sections drawn this frame, one micro-card each.
+    pub rail_cards: Vec<RailCard>,
 }
 
 /// Plans chrome for the ordinary shell (no modal overlay).
@@ -944,6 +947,38 @@ pub fn plan_shell_chrome_with(
             glow: None,
             clip: None,
             rim: Some(palette.rim),
+        });
+    }
+    // Trust-rail micro-cards: one rounded surface per section, a step above the
+    // outer rail and clipped to it so their small shadows never spill into the
+    // transcript gutter.
+    for card in hints.rail_cards {
+        if card.rect.width == 0 || card.rect.height == 0 {
+            continue;
+        }
+        let accent = card.accent;
+        surfaces.push(ChromeSurface {
+            key: GraphicKey::new(card.key),
+            rect: card.rect,
+            z: -4,
+            radius_px: 8,
+            inset_px: 1,
+            bleed_x: 1,
+            bleed_y: 1,
+            fill: palette.elevated,
+            gradient: Some(palette.fill),
+            border: Rgba::new(accent.r, accent.g, accent.b, 90),
+            border_gradient: Some(Rgba::new(accent.r, accent.g, accent.b, 34)),
+            shadow: Some(Shadow {
+                dx: 0,
+                dy: 1,
+                blur: 3,
+                color: Rgba::new(0, 0, 0, 120),
+            }),
+            ambient_shadow: None,
+            glow: None,
+            clip: Some(layout.trust),
+            rim: None,
         });
     }
     if layout.composer_input.width > 0 && layout.composer_input.height > 0 {
@@ -2469,6 +2504,7 @@ mod tests {
                 composer_focused: true,
                 composer_busy: false,
                 hero: true,
+                ..ShellChromeHints::default()
             },
         );
         let pill = surface(&lit, CHROME_ACTIVE_TAB_KEY);
@@ -2663,6 +2699,7 @@ mod tests {
                 composer_focused: true,
                 composer_busy: true,
                 hero: false,
+                ..ShellChromeHints::default()
             },
         ] {
             let spec = plan_shell_chrome_with(&layout, palette, hints);
@@ -2819,6 +2856,70 @@ mod tests {
                 decoded.get_pixel(mid_x, (body_bottom + 1).min(decoded.height() - 1))[3] > 0,
                 "{key} casts a bottom shadow"
             );
+        }
+    }
+
+    #[test]
+    fn rail_micro_cards_sit_above_the_trust_card_below_text_and_clip_to_it() {
+        let layout = desk_layout(120, 40);
+        let palette = ChromePalette::brand();
+        let accent = |color: ratatui::style::Color| Rgba::from_color(color).unwrap();
+        let cards: Vec<RailCard> = [
+            ("rail:posture", theme::HEALTHY, 4),
+            ("rail:telemetry", theme::ACCENT, 6),
+            ("rail:provenance", theme::ACCENT_DIM, 8),
+            ("rail:skills", theme::CONTEXT, 3),
+        ]
+        .into_iter()
+        .scan(layout.trust.y + 1, |y, (key, color, height)| {
+            let rect = Rect::new(layout.trust.x + 1, *y, layout.trust.width - 2, height);
+            *y += height + 1;
+            Some(RailCard {
+                key,
+                rect,
+                accent: accent(color),
+            })
+        })
+        .collect();
+
+        let spec = plan_shell_chrome_with(
+            &layout,
+            palette,
+            ShellChromeHints {
+                rail_cards: cards.clone(),
+                ..ShellChromeHints::default()
+            },
+        );
+        let trust = surface(&spec, CHROME_TRUST_KEY);
+        for card in &cards {
+            let micro = surface(&spec, card.key);
+            assert_eq!(micro.rect, card.rect, "the surface matches the drawn block");
+            assert_eq!(micro.z, -4);
+            assert!(micro.z > trust.z, "micro-cards sit above the trust card");
+            assert!(micro.z < 0, "micro-cards stay behind text");
+            assert_eq!(
+                micro.fill, palette.elevated,
+                "micro-card fill is one step above the trust card"
+            );
+            assert_eq!(micro.gradient, Some(palette.fill));
+            assert_eq!(micro.inset_px, 1);
+            assert_eq!((micro.bleed_x, micro.bleed_y), (1, 1));
+            assert!(micro.shadow.is_some(), "micro-cards cast a small shadow");
+            assert_eq!(micro.clip, Some(layout.trust), "viewports clip to the rail");
+            assert_eq!(
+                (micro.border.r, micro.border.g, micro.border.b),
+                (card.accent.r, card.accent.g, card.accent.b),
+                "the hairline carries the semantic accent"
+            );
+            assert!(
+                micro.border.a < card.accent.a,
+                "the accent border is drawn at low alpha"
+            );
+            let canvas = micro.canvas_rect(spec.viewport);
+            assert!(canvas.x >= layout.trust.x && canvas.y >= layout.trust.y);
+            assert!(canvas.right() <= layout.trust.right());
+            assert!(canvas.bottom() <= layout.trust.bottom());
+            assert!(canvas.width > 0 && canvas.height > 0);
         }
     }
 

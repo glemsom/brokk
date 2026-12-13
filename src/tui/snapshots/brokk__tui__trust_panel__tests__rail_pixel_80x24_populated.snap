@@ -1,0 +1,20 @@
+---
+source: src/tui/trust_panel.rs
+expression: "draw_pixel(&populated(), 80, 24)"
+---
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                    ● SANDBOX POSTURE           
+                                                    🛡 BUBBLEWRAP (isolated)     
+                                                                                
+                                                    ● TELEMETRY                 
+                                                    Model  gpt-5          84%c  
+                                                    Ctx 27.6% ▰▰▰▱▱▱▱▱▱▱        
+                                                    Turns 14/50 · 36 left ▰▱▱▱  
+                                                    in 48.2k · out 8.2k

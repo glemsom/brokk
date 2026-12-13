@@ -627,6 +627,8 @@ pub struct App {
     pub trust: TrustInfo,
     /// Copy affordances placed by the trust rail on the last frame.
     pub trust_copy_hitboxes: Vec<trust_panel::CopyHitbox>,
+    /// Pixel micro-cards reported by the trust rail on the last frame.
+    pub rail_cards: Vec<trust_panel::RailCard>,
     /// Transcript hitboxes from the last frame, already mapped to screen space.
     pub transcript_hitboxes: Vec<crate::tui::transcript::Hitbox>,
     /// Frame-level interaction registry composed from transcript, tabs, and
@@ -785,6 +787,7 @@ impl App {
             pending_dispatches: Vec::new(),
             trust,
             trust_copy_hitboxes: Vec::new(),
+            rail_cards: Vec::new(),
             transcript_hitboxes: Vec::new(),
             interaction: InteractionRegistry::new(),
             hover_hitbox: None,
@@ -924,6 +927,7 @@ impl App {
                 composer_focused: !self.picker.open,
                 composer_busy: self.active().is_busy(),
                 hero: self.welcome_visible(),
+                rail_cards: self.rail_cards.clone(),
             };
             Some(graphics::plan_shell_chrome_with(
                 &self.layout,
@@ -3420,7 +3424,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         trust_highlight,
         pixel_chrome,
     );
-    app.trust_copy_hitboxes = copies;
+    app.trust_copy_hitboxes = copies.copies;
+    app.rail_cards = copies.cards;
     render_composer(frame, &areas, app);
     render_tab_tooltip(frame, app);
     render_skill_picker(frame, &areas, app, overlay_selection);
@@ -5105,9 +5110,23 @@ mod tests {
         assert!(!flush_graphics(&mut app).is_empty());
 
         // The second stable frame generates the full shell: backdrop + four
-        // cards + the active-tab pill + the face.
+        // cards + the active-tab pill + the face + one micro-card per rail
+        // section.
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(
+            app.chrome().layer().placement_count(),
+            7 + app.rail_cards.len()
+        );
+        let rail_keys: Vec<&str> = app.rail_cards.iter().map(|card| card.key).collect();
+        for key in &rail_keys {
+            assert!(
+                app.chrome()
+                    .layer()
+                    .placements()
+                    .any(|placement| placement.key.0 == *key),
+                "the trust rail micro-card {key} is placed"
+            );
+        }
         let effects = flush_graphics(&mut app);
         assert!(
             effects.iter().any(|effect| matches!(
@@ -5177,7 +5196,10 @@ mod tests {
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 1);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(
+            app.chrome().layer().placement_count(),
+            7 + app.rail_cards.len()
+        );
     }
 
     #[test]
@@ -5185,7 +5207,10 @@ mod tests {
         let mut app = graphical_app();
         draw(&mut app, 120, 40);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(
+            app.chrome().layer().placement_count(),
+            7 + app.rail_cards.len()
+        );
         let before: Vec<_> = app
             .chrome()
             .layer()
@@ -5202,7 +5227,10 @@ mod tests {
         app.active_tab = 1;
         draw(&mut app, 120, 40);
         draw(&mut app, 120, 40);
-        assert_eq!(app.chrome().layer().placement_count(), 7);
+        assert_eq!(
+            app.chrome().layer().placement_count(),
+            7 + app.rail_cards.len()
+        );
         let after: Vec<_> = app
             .chrome()
             .layer()
