@@ -16,8 +16,11 @@ use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::graphics::Rgba;
 use super::theme;
 use crate::session::Session;
+
+pub use super::graphics::RailCard;
 
 /// The provenance values with a copy affordance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +50,38 @@ pub struct CopyHitbox {
     pub rect: Rect,
     /// The full value to put on the clipboard.
     pub value: String,
+}
+
+/// Everything the trust rail reports to the shell for one frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RailRender {
+    /// `[copy]` hitboxes placed by provenance.
+    pub copies: Vec<CopyHitbox>,
+    /// Pixel micro-cards, in reading order.
+    pub cards: Vec<RailCard>,
+}
+
+/// Semantic accent for a theme color, with the muted rail color as fallback.
+fn accent(color: Color) -> Rgba {
+    Rgba::from_color(color).unwrap_or(Rgba::new(0x6f, 0x7a, 0x8c, 255))
+}
+
+/// Sandbox posture accent: healthy green when confined, amber when not.
+fn sandbox_accent(healthy: bool) -> Color {
+    if healthy {
+        theme::HEALTHY
+    } else {
+        theme::WARN
+    }
+}
+
+/// Provenance accent: the cool session accent while sandboxed, amber when not.
+fn provenance_accent(healthy: bool) -> Color {
+    if healthy {
+        theme::ACCENT_DIM
+    } else {
+        theme::WARN
+    }
 }
 
 /// The values the trust panel displays.
@@ -396,6 +431,52 @@ fn card(title: &'static str, color: Color) -> Block<'static> {
         ))
 }
 
+/// Draws the section header and returns the content rectangle.
+///
+/// Text mode keeps the box-drawn card. Pixel mode replaces only the top border
+/// row with a typographic header — an accent dot plus a muted label — so the
+/// content rectangle, and therefore every value, stays byte-for-byte in place.
+fn section_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &'static str,
+    accent: Color,
+    pixel_chrome: bool,
+) -> Rect {
+    let inner = Block::bordered().inner(area);
+    if !pixel_chrome {
+        let block = card(title, accent);
+        frame.render_widget(block, area);
+        return inner;
+    }
+    let header = Rect::new(
+        area.x.saturating_add(1),
+        area.y,
+        area.width.saturating_sub(2),
+        1,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("● ", Style::default().fg(accent)),
+            Span::styled(title, theme::muted()),
+        ])),
+        header,
+    );
+    inner
+}
+
+/// The telemetry hairline follows the budget closest to its limit: the context
+/// window (purple) or the session turn cap (cyan, amber, then red).
+fn telemetry_accent(info: &TrustInfo) -> Color {
+    let context = info.context_fraction();
+    let turns = info.turns_fraction();
+    if turns > context {
+        turns_color(turns)
+    } else {
+        context_color(context)
+    }
+}
+
 fn take(area: &mut Rect, height: u16) -> Rect {
     let height = height.min(area.height);
     let out = Rect { height, ..*area };
@@ -474,16 +555,16 @@ fn gap(area: &mut Rect) {
 }
 
 /// Renders the trust rail into `area`, returning the `[copy]` hitboxes it
-/// placed so the shell can wire clicks/keys.
+/// placed and the pixel micro-cards the shell should plan behind the sections.
 pub fn render(
     frame: &mut Frame<'_>,
     area: Rect,
     info: &TrustInfo,
     highlighted_copy: Option<CopyField>,
     pixel_chrome: bool,
-) -> Vec<CopyHitbox> {
+) -> RailRender {
     if area.width < 12 || area.height < 3 {
-        return Vec::new();
+        return RailRender::default();
     }
 
     // The pixel card owns the rail outline when graphics are active. Keep the
@@ -502,6 +583,7 @@ pub fn render(
     let height = inner.height;
     let mut remaining = inner;
     let mut copies = Vec::new();
+    let mut cards = Vec::new();
     let size = rail_size(height);
     let compact = size == RailSize::Compact;
 
@@ -526,7 +608,12 @@ pub fn render(
     };
     if remaining.height >= 3 {
         let area = take(&mut remaining, posture_height);
-        render_posture(frame, area, info);
+        cards.push(RailCard {
+            key: "rail:posture",
+            rect: area,
+            accent: accent(sandbox_accent(info.is_sandboxed())),
+        });
+        render_posture(frame, area, info, pixel_chrome);
         if !compact {
             gap(&mut remaining);
         }
@@ -541,7 +628,12 @@ pub fn render(
     };
     if remaining.height >= 3 {
         let area = take(&mut remaining, metrics_height);
-        render_metrics(frame, area, info);
+        cards.push(RailCard {
+            key: "rail:telemetry",
+            rect: area,
+            accent: accent(telemetry_accent(info)),
+        });
+        render_metrics(frame, area, info, pixel_chrome);
     }
 
     // Provenance (full GUID/path + copy affordances): use the wrapped card
@@ -564,7 +656,19 @@ pub fn render(
             gap(&mut remaining);
         }
         let area = take(&mut remaining, provenance_height);
-        copies = render_provenance(frame, area, info, highlighted_copy, compact_provenance);
+        cards.push(RailCard {
+            key: "rail:provenance",
+            rect: area,
+            accent: accent(provenance_accent(info.is_sandboxed())),
+        });
+        copies = render_provenance(
+            frame,
+            area,
+            info,
+            highlighted_copy,
+            compact_provenance,
+            pixel_chrome,
+        );
     }
 
     // Skills last: useful, but the first card to drop when the doubled face
@@ -574,10 +678,15 @@ pub fn render(
     if remaining.height >= needed {
         gap(&mut remaining);
         let area = take(&mut remaining, skills_height);
-        render_skills(frame, area, info);
+        cards.push(RailCard {
+            key: "rail:skills",
+            rect: area,
+            accent: accent(theme::CONTEXT),
+        });
+        render_skills(frame, area, info, pixel_chrome);
     }
 
-    copies
+    RailRender { copies, cards }
 }
 
 fn render_face(frame: &mut Frame<'_>, area: Rect, face_pixels: bool) {
@@ -611,18 +720,12 @@ fn render_face(frame: &mut Frame<'_>, area: Rect, face_pixels: bool) {
     frame.render_widget(placeholder, area);
 }
 
-fn render_posture(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
+fn render_posture(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
     if area.height < 3 {
         return;
     }
-    let color = if info.is_sandboxed() {
-        theme::HEALTHY
-    } else {
-        theme::WARN
-    };
-    let block = card("SANDBOX POSTURE", color);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let color = sandbox_accent(info.is_sandboxed());
+    let inner = section_header(frame, area, "SANDBOX POSTURE", color, pixel_chrome);
 
     let line_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
     let mut lines = vec![Line::from(Span::styled(info.posture_line(), line_style))];
@@ -1073,13 +1176,17 @@ fn turns_color(fraction: f64) -> Color {
     }
 }
 
-fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
+fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
     if area.height < 3 {
         return;
     }
-    let block = card("TELEMETRY", theme::ACCENT_DIM);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = section_header(
+        frame,
+        area,
+        "TELEMETRY",
+        telemetry_accent(info),
+        pixel_chrome,
+    );
 
     let width = inner.width;
     let lines = if inner.height >= 8 && width >= 38 {
@@ -1197,20 +1304,13 @@ fn render_provenance(
     info: &TrustInfo,
     focused: Option<CopyField>,
     compact: bool,
+    pixel_chrome: bool,
 ) -> Vec<CopyHitbox> {
     if area.height < 3 {
         return Vec::new();
     }
-    let block = card(
-        "SESSION & VCS PROVENANCE",
-        if info.is_sandboxed() {
-            theme::ACCENT_DIM
-        } else {
-            theme::WARN
-        },
-    );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let color = provenance_accent(info.is_sandboxed());
+    let inner = section_header(frame, area, "SESSION & VCS PROVENANCE", color, pixel_chrome);
 
     let width = inner.width;
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1296,13 +1396,11 @@ fn render_provenance(
     copies
 }
 
-fn render_skills(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo) {
+fn render_skills(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
     if area.height < 3 {
         return;
     }
-    let block = card("SKILLS INVOKED", theme::CONTEXT);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = section_header(frame, area, "SKILLS INVOKED", theme::CONTEXT, pixel_chrome);
 
     let mut lines = Vec::new();
     if info.skills.is_empty() {
@@ -1609,7 +1707,7 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = super::super::layout(frame.area(), 2).trust;
-                hitboxes = render(frame, area, &info, None, false);
+                hitboxes = render(frame, area, &info, None, false).copies;
             })
             .unwrap();
 
@@ -1745,6 +1843,176 @@ mod tests {
         assert_eq!(empty.tokens_per_turn_line(), None);
         assert_eq!(empty.cache_saved_line(), None);
         assert_eq!(empty.elapsed_line(), None);
+    }
+
+    fn draw_pixel(info: &TrustInfo, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = super::super::layout(frame.area(), 2).trust;
+                render(frame, area, info, None, true);
+            })
+            .unwrap();
+        buffer_text(terminal.backend().buffer())
+    }
+
+    fn render_at(
+        info: &TrustInfo,
+        width: u16,
+        height: u16,
+        pixel_chrome: bool,
+    ) -> (String, RailRender) {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut result = None;
+        terminal
+            .draw(|frame| {
+                let area = super::super::layout(frame.area(), 2).trust;
+                result = Some(render(frame, area, info, None, pixel_chrome));
+            })
+            .unwrap();
+        (
+            buffer_text(terminal.backend().buffer()),
+            result.expect("trust render ran"),
+        )
+    }
+
+    #[test]
+    fn rail_render_exposes_a_semantic_micro_card_per_section() {
+        let (_, render) = render_at(&populated(), 180, 70, true);
+        let keys: Vec<&str> = render.cards.iter().map(|card| card.key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "rail:posture",
+                "rail:telemetry",
+                "rail:provenance",
+                "rail:skills"
+            ],
+            "every section is a micro-card in reading order"
+        );
+
+        let accents: Vec<Rgba> = render.cards.iter().map(|card| card.accent).collect();
+        for pair in accents.windows(2) {
+            assert_ne!(pair[0], pair[1], "each section carries its own accent");
+        }
+        assert_eq!(
+            render.cards[0].accent,
+            Rgba::from_color(theme::HEALTHY).unwrap(),
+            "sandbox posture is healthy green"
+        );
+        assert_eq!(
+            render.cards[2].accent,
+            Rgba::from_color(theme::ACCENT_DIM).unwrap(),
+            "sandboxed provenance is the quiet accent"
+        );
+        assert_eq!(
+            render.cards[3].accent,
+            Rgba::from_color(theme::CONTEXT).unwrap(),
+            "skills keep the context hue"
+        );
+
+        // Cards stay inside the rail and keep a printable height.
+        for card in &render.cards {
+            assert!(card.rect.width > 0 && card.rect.height >= 3, "{card:?}");
+        }
+        assert!(
+            render
+                .cards
+                .windows(2)
+                .all(|pair| pair[0].rect.y + pair[0].rect.height <= pair[1].rect.y),
+            "micro-cards never overlap: {:?}",
+            render.cards
+        );
+        assert_eq!(render.copies.len(), 2, "copy affordances survive");
+    }
+
+    #[test]
+    fn pixel_mode_drops_borders_and_keeps_values_in_place() {
+        let (text, _) = render_at(&populated(), 180, 70, false);
+        let (pixel, _) = render_at(&populated(), 180, 70, true);
+
+        assert!(text.contains('╭'), "text mode keeps box-drawn cards");
+        for glyph in ['╭', '╮', '╰', '╯', '│', '─'] {
+            assert!(
+                !pixel.contains(glyph),
+                "pixel mode drops every box glyph {glyph:?}: {pixel}"
+            );
+        }
+        assert!(pixel.contains('●'), "headers use an accent dot: {pixel}");
+        assert!(
+            pixel.contains("SANDBOX POSTURE")
+                && pixel.contains("TELEMETRY")
+                && pixel.contains("SESSION & VCS PROVENANCE")
+                && pixel.contains("SKILLS INVOKED"),
+            "typographic headers replace the box titles: {pixel}"
+        );
+
+        // Values keep the same row and column: the bordered inner rectangle is
+        // still the text area in both modes.
+        let position = |text: &str, needle: &str| {
+            text.lines().enumerate().find_map(|(row, line)| {
+                line.find(needle)
+                    .map(|byte| (row, line[..byte].chars().count()))
+            })
+        };
+        for needle in ["gpt-5", "Git Branch", "deploy"] {
+            assert_eq!(
+                position(&text, needle),
+                position(&pixel, needle),
+                "{needle:?} must not move between text and pixel mode"
+            );
+        }
+    }
+
+    #[test]
+    fn pixel_mode_preserves_the_copy_hitboxes() {
+        let (_, text) = render_at(&populated(), 180, 50, false);
+        let (_, pixel) = render_at(&populated(), 180, 50, true);
+        let copies = |render: &RailRender| {
+            render
+                .copies
+                .iter()
+                .map(|copy| (copy.field, copy.rect, copy.value.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(copies(&pixel), copies(&text));
+        assert_eq!(pixel.copies.len(), 2);
+    }
+
+    #[test]
+    fn rail_pixel_snapshot_80x24_populated() {
+        insta::assert_snapshot!(
+            "rail_pixel_80x24_populated",
+            draw_pixel(&populated(), 80, 24)
+        );
+    }
+
+    #[test]
+    fn rail_pixel_snapshot_120x40_populated() {
+        insta::assert_snapshot!(
+            "rail_pixel_120x40_populated",
+            draw_pixel(&populated(), 120, 40)
+        );
+    }
+
+    #[test]
+    fn rail_pixel_snapshot_120x20_populated() {
+        // Short rail: compact height class drops provenance and skills, so the
+        // pixel snapshot proves the sections that remain still read as cards.
+        insta::assert_snapshot!(
+            "rail_pixel_120x20_populated",
+            draw_pixel(&populated(), 120, 20)
+        );
+    }
+
+    #[test]
+    fn rail_pixel_snapshot_180x50_populated() {
+        insta::assert_snapshot!(
+            "rail_pixel_180x50_populated",
+            draw_pixel(&populated(), 180, 50)
+        );
     }
 
     #[test]

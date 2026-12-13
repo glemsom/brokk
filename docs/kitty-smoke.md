@@ -32,14 +32,27 @@ note against `example-mockup.png` when performing this checklist.
 
 ## Layout and baseline
 
-- [ ] Launch Brokk at 120x40 and at 80x24. The top rail is one row of tabs, the
-      main window is bordered, the trust rail is on the right at wide widths and
-      hidden below 72 columns, and the composer sits at the bottom with its
-      footer hint.
+- [ ] Launch Brokk at 120x40 and at 80x24. The top rail is a two-row bar of
+      tab pills at 20 or more rows (name on the first row, role/status on the
+      second) and collapses to one row below 20 rows. Each tab pill is filled,
+      rimmed, and softly glowing; the main window is bordered, the trust rail is
+      on the right at wide widths and hidden below 72 columns, and the composer
+      sits at the bottom with its footer hint. At 80x24 and larger the whole
+      shell is inset by one cell on every side; at 60x20 or 120x20 it is flush.
+- [ ] The desk is visibly darker than the panels, and the panels are visibly
+      darker than the rail/composer. The desk surrounds the cards at 120x40 and
+      180x50.
 - [ ] The shell matches `example-mockup.png`'s intent: top rail, main window,
       trust rail, composer, layered chrome when graphics are supported.
-- [ ] The active tab sits in a translucent accent pill with a soft cyan glow,
-      and switching tabs moves the pill without retransmitting the other cards.
+- [ ] Every card shows a one-pixel steel highlight along its top edge,
+      including each trust-rail micro-card; the composer and landing-page hero
+      keep their accent rim.
+- [ ] The active tab is an opaque, accent-tinted pill with a soft cyan glow
+      contained by the rail, and switching tabs moves the pill without
+      retransmitting the other cards. An inactive hovered tab lifts to the next
+      neutral surface step (the same step text mode uses). A workspace/branch
+      chip appears on the right when the tabs still fit; text-only terminals do
+      not render it.
 - [ ] The landing page shows a cyan→violet wordmark ramp and a quiet accent
       halo around the main card; sending the first message removes the halo.
 - [ ] The composer's top rim is bright accent while focused, stronger while a
@@ -48,9 +61,12 @@ note against `example-mockup.png` when performing this checklist.
 - [ ] The main window and trust rail share a bottom edge, with a one-row
       gutter above the composer and a two-column gutter between the cards. The
       main shadow fills the gutter on the landing page and after the first
-      prompt when the composer turns busy; the composer glow stays inside its own
-      card instead of washing the shadow out, and never paints over the
-      transcript.
+      prompt when the composer turns busy; the composer shadow fades up into the
+      gutter but stops at the main card's bottom edge, and the accent glow stays
+      inside the composer instead of painting over the transcript.
+- [ ] At 120x40, all four sides of the main, trust, rail, and composer cards
+      show a shadow fade inside the desk margin; no shadow is clipped flat at
+      the terminal edge.
 - [ ] The active-tab glow is a quiet half-strength accent rather than a bright
       bloom.
 - [ ] Gauge fills brighten toward their leading edge and every card keeps its
@@ -59,6 +75,13 @@ note against `example-mockup.png` when performing this checklist.
       gives way before core telemetry at short heights.
 - [ ] Resize while idle and while streaming. No stale image, stretched card,
       duplicated tab, or clipped composer remains after the debounce settles.
+      The shell cards return without new PNG transmissions when the plan's
+      geometry survives the clear, and inline images re-slice to the new
+      transcript rectangle.
+- [ ] Trigger a full-screen clear without changing the layout (for example a
+      terminal-specific clear keybinding). The shell chrome and inline images
+      reappear without flicker once the frame finishes; a second clear does not
+      accumulate duplicate placements.
 - [ ] The terminal title and progress indicator change only on turn state
       changes, not on every streamed token. Title returns to `brokk · main` when
       idle and progress clears on completion/interruption.

@@ -1,0 +1,6 @@
+---
+source: src/tui/mod.rs
+expression: rail
+---
+  ▸ main                long-running-researcher                                                                       
+  (main orchestrator)   (parallel researcher with a long role)                                     ⌂ workspace · main

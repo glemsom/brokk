@@ -481,9 +481,15 @@ apply to the next completion without a restart, and persists everything in
 
 The TUI owns:
 
-- top rail: a single row of tabs: main agent tab first, subagent tabs after;
-  click switches; each tab shows name + short role/description. No model,
-  renderer, or workspace chip. Every tab carries a process-unique `TabId`
+- top rail: a floating two-row bar of tab pills. The main agent tab comes first
+  and subagent tabs follow. Each pill carries the tab name on its first row and
+  its role plus lifecycle status on the second; clicking either row switches
+  tabs. Pixel chrome fills the active pill (elevated surface, faint accent tint,
+  accent border gradient, rim, quiet glow) and lifts a hovered inactive pill by
+  one surface step. A right-aligned workspace/branch chip appears when the
+  remaining width allows; otherwise it is omitted rather than shortening the
+  tab list. Terminals shorter than 20 rows, and text-only terminals, keep a
+  one-row rail with a tinted active pill. Every tab carries a process-unique `TabId`
   (`src/tui/mod.rs`) that is independent of its rail position: subagent
   spawn/event/finish routing, queued dispatches, completion-toast targets, tab
   hitboxes, and mission-control cards all target that identity in production,
@@ -687,15 +693,17 @@ all of these sequences.
 `tui/graphics.rs` owns pixel identities, placements, z-order, and the bounded
 PNG cache. It never renders text: all text, selection, and copy behavior stays
 in ordinary ratatui cells. Chrome is planned declaratively from the layout,
-theme, and any open overlay as a list of surfaces: an ambient brand
-backdrop behind the work area, elevated cards behind the top rail, main window,
+theme, and any open overlay as a list of surfaces: an ambient brand backdrop
+covering the full viewport, elevated cards behind the top rail, main window,
 trust rail, and composer, and a dimmed backdrop plus elevated card while an
 overlay owns the frame. Card borders carry a static vertical brand gradient so
-every surface reads as finished without any focus-dependent styling. Each card
-also reserves shadow bleed outside its layout rectangle and renders an ambient
-shadow plus a tight contact shadow into it. The main window, trust rail, and
-composer share one ambient/contact pair so their edges read as a single lit
-surface; the composer adds one low-alpha accent rim along the top edge.
+every surface reads as finished without any focus-dependent styling. Every card
+also carries a one-pixel steel top rim (`ChromePalette::rim`: `BORDER_TOP` at
+reduced alpha) so the light source reads consistently; the composer and the
+landing-page hero keep their accent rim on top of that. Each card reserves
+shadow bleed outside its layout rectangle and renders an ambient shadow plus a
+tight contact shadow into it. The main window, trust rail, and composer share
+one ambient/contact pair so their edges read as a single lit surface.
 
 When pixel chrome is active the renderers keep the cell border rectangle for
 layout but leave its border cells blank, so the Kitty hairline is the only
@@ -703,8 +711,41 @@ outline. The text-only path keeps `Block::bordered(Rounded)` as its fallback.
 This is why the same inner rectangles drive transcript, composer, and rail
 geometry in both modes.
 
+The trust rail uses the same rule one level down. `tui/trust_panel.rs` returns a
+`RailRender` — the provenance copy hitboxes plus one `graphics::RailCard` per
+section — and the shell passes the cards to the plan through
+`ShellChromeHints`. The card type lives in `graphics.rs` beside
+`ChromeSurface`, so the graphics layer stays independent of the trust renderer. Each card
+becomes a rounded `ChromeSurface` at `z = -4` (above the trust card, below the
+face and text) with the elevated fill one step above the trust card, a
+`fill` gradient, a low-alpha border gradient in the section's semantic accent, a
+small contact shadow, one-cell bleed, one-cell inset, and `clip = Some(trust)` so
+the micro-card light never leaves the rail. Keys are stable
+(`rail:posture`, `rail:telemetry`, `rail:provenance`, `rail:skills`). The
+bordered block still computes the section's inner rectangle, so in pixel mode
+only the top border row is replaced by a typographic header (accent dot +
+muted label); every value and gauge keeps the exact text-mode row and column.
+Text-only terminals keep the boxed cards and their snapshots unchanged.
+
+```rust
+pub struct RailCard {
+    pub key: &'static str,   // stable chrome key, e.g. "rail:posture"
+    pub rect: Rect,          // the section block that was drawn
+    pub accent: Rgba,        // semantic hairline/header accent
+}
+pub struct RailRender {
+    pub copies: Vec<CopyHitbox>,
+    pub cards: Vec<RailCard>,
+}
+```
+
 ```rust
 pub struct ImageId(pub u32);
+pub struct ImageIdAllocator { /* Arc<AtomicU32>, starts at 1 */ }
+impl ImageIdAllocator {
+    pub fn new() -> Self;
+    pub fn allocate(&self) -> ImageId;  // non-zero, never reused after deletion
+}
 pub struct GraphicKey(pub String);
 pub struct Placement {
     pub key: GraphicKey,
@@ -714,19 +755,21 @@ pub struct Placement {
     pub bytes_hash: u64,
 }
 pub struct SourceRect { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
-pub struct GraphicsLayer { /* next_id, placements, bounded cache, commands */ }
+pub struct GraphicsLayer { /* shared allocator, placements, bounded cache, commands */ }
 impl GraphicsLayer {
+    pub fn with_allocator(budget_bytes: usize, ids: ImageIdAllocator) -> Self;
     pub fn place(&mut self, key, z, mode, bytes: &[u8]) -> &Placement;
     pub fn remove(&mut self, key: &GraphicKey);
     pub fn clear(&mut self);
     pub fn retain_visible(&mut self, rows: std::ops::Range<usize>);
     pub fn retain_keys(&mut self, keys: &BTreeSet<GraphicKey>);
+    pub fn revalidate(&mut self);   // re-emit Place for survivors, no transmit
     pub fn placements(&self) -> impl Iterator<Item = &Placement>;
     pub fn take_effects(&mut self) -> Vec<Effect>;
 }
 pub struct ChromeSurface { /* key, rect, z, radius, inset, bleed_x, bleed_y,
                              fill, gradient, border, border_gradient,
-                             shadow, ambient_shadow, rim */ }
+                             shadow, ambient_shadow, glow, clip, glow_clip, rim */ }
 pub struct ChromeSpec { pub viewport: Rect, pub surfaces: Vec<ChromeSurface> }
 pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec;
 pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec;
@@ -735,12 +778,16 @@ pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8>;
 pub fn render_chrome_png_in(surface: &ChromeSurface, canvas: Rect, cell: CellSize) -> Vec<u8>;
 ```
 
-The shell plan uses z=-10 for the ambient backdrop and z=-5 for the four cards,
-so every decoration stays behind ordinary text cells. There is no focus glow:
-all panes share the same static border treatment, and pointer presses never
-re-plan chrome. Overlay chrome uses z=-30 for the full-frame dim layer and z=-20
-for the card. Renderers expose their popup rectangle
-(`SettingsPane::popup_area`, `palette::overlay_area`, the autocomplete
+The shell plan uses z=-10 for the ambient backdrop, z=-6/-5 for the cards, and
+z=-4 for trust micro-cards and the active tab pill, so every decoration stays
+behind ordinary text cells. The backdrop rectangle is
+`LayoutAreas::viewport`, not the union of the cards: it includes the one-cell
+desk margin, so the desk is visible around the shell and the backdrop never
+shrinks to a strip. `ChromeSpec::viewport` is the same rectangle and is what
+clamps every card's shadow bleed. There is no focus glow outside the declared
+hints: pointer presses never re-plan chrome. Overlay chrome uses z=-30 for the
+full-frame dim layer and z=-20 for the card. Renderers expose their popup
+rectangle (`SettingsPane::popup_area`, `palette::overlay_area`, the autocomplete
 `popup_area`, and the skill-picker area) so the pixel card and the text card
 always match.
 
@@ -754,6 +801,12 @@ in both modes.
 
 Identifier and cache rules:
 
+- Chrome, the trust-rail face, inline transcript images, and zoom are distinct
+  graphics layers but draw their ids from one terminal-global
+  `ImageIdAllocator` owned by `App`. Ids are non-zero and never reused after a
+  layer deletes them, so one layer's placement or delete can never target
+  another layer's image. Each layer keeps its own key namespace, cache, and
+  placement map.
 - `place` reuses the existing `ImageId` when the content hash is unchanged, so
   an idle frame emits no transmission and no new placement. Changed bytes
   allocate a new id: the old image is deleted, the new PNG is retransmitted, and
@@ -794,6 +847,62 @@ Integration rules:
 - Resize, cell-size, and theme/palette changes invalidate the plan.
   Unchanged surfaces also keep their image id and cache entry, so an idle or
   same-size frame neither regenerates nor re-transmits PNGs.
+- A full-screen clear is treated as deleting every image. ratatui performs its
+  autoresize (and the resulting full-screen clear) inside `terminal.draw`, and
+  the graphics protocol treats a clear as removing all placements. The event
+  loop therefore forwards `Event::Resize` to `App::handle_resize` and records
+  the startup `terminal.clear()` (and any later explicit `terminal.clear()`
+  site) through `App::note_full_screen_clear`; after the next successful draw,
+  before the frame's effects are flushed, `ChromeController::revalidate(viewport)`
+  and `InlineImageController::revalidate` re-emit `a=p` places for the surfaces
+  still in the applied plan. No PNG is retransmitted: the ids and cached
+  transmissions survive the clear. A plan that the resize itself invalidated
+  (changed geometry, or a different recorded viewport) is not re-placed; it
+  waits for the normal debounce and regenerates at the new size. Revalidation
+  assumes `Place` is sufficient for ids the terminal still holds; if a terminal
+  discards the transmitted data itself, the next plan regeneration retransmits
+  through the ordinary cache path.
+
+
+#### Elevation ladder and desk spacing
+
+The surface ladder is a fixed design contract in `tui/theme.rs`:
+
+| Role | Constant | RGB | Use |
+|---|---|---|---|
+| Desk | `BG` | `#05070b` | terminal background, backdrop base, card gradient floor |
+| Panel | `PANEL` | `#0c1018` | main window, trust rail, card fill top |
+| Elevated | `ELEVATED` | `#121823` | top rail, composer, selected chips |
+| Cursor line | `CURSOR_LINE` | `#161e2a` | focused text row, one step above elevated |
+
+Accent (`#2ee6f6`), semantic colors, and the ANSI palette are unchanged. The
+theme tests assert the exact ladder and a visible per-channel/per-sum step
+between roles, not merely a monotonic ordering.
+
+Spacing rules:
+
+- `layout_with_chrome(area, composer_rows, chip_rows, mode)` owns the shell
+  geometry for one [`ShellMode`]: `Flush` is the text-only composition and
+  `Chrome` is the pixel-chrome shell. It always records `viewport = area`.
+  `layout`, `layout_with_chip`, and `layout_with_desk(bool)` are thin
+  compatibility wrappers that select a mode.
+- In `ShellMode::Chrome` the shell is inset by one cell on all four sides when
+  the viewport is at least `DESK_MARGIN_MIN_WIDTH` (80) by
+  `DESK_MARGIN_MIN_HEIGHT` (24). The two-row rail is a separate threshold:
+  `TWO_ROW_RAIL_MIN_HEIGHT` (20) rows. A wide-but-short graphical terminal can
+  therefore keep the tall rail without the desk margin, and below either
+  threshold the corresponding decoration drops out.
+- `ShellMode::Flush` always keeps the flush composition and the one-row rail,
+  so text-only terminals are byte-identical to the pre-elevation shell.
+- The desk margin costs at most two rows and two columns and drops out below
+  80x24, so narrow and short terminals pay nothing for decoration.
+- The existing two-column main/rail gutter and one-row gutter above the
+  composer are unchanged. `footer` remains the last row of the inset area.
+- Card bleed is clipped to `viewport`, so a wide terminal shows cast shadow on
+  the left, right, top, and bottom of each card. Clips only prevent light from
+  crossing into an adjacent opaque card; they no longer pin a card's shadow to
+  the viewport edge. Text and copy hitboxes are cell geometry and never depend
+  on the desk margin.
 
 ### Inline transcript images and zoom
 
@@ -1182,36 +1291,72 @@ settings/config fields drive the policy at runtime.
 ## Visual contract
 
 The palette is a fixed brand set defined in `tui/theme.rs` and used by every
-surface: near-black background, subtle elevated panels, cyan/blue accent,
-violet for context, green for healthy/sandbox, amber for warnings, red for
-errors. The layout mirrors `example-mockup.png`: top rail with tabs, main
-window as a quiet floating card, right trust rail roughly a quarter of the
-terminal width (clamped to 30–48 columns and hidden below 72 columns), composer
-as the slightly stronger card with a subtle accent rim, and a footer hint line.
-The main window and the trust rail share the full body height and end on the
-same row, with a quiet one-row gutter between the cards and the composer and a
-two-column gutter between the main window and the trust rail. Emojis and box
-drawing must render cleanly in Ghostty/kitty.
+surface: a near-black desk (`BG`), a lifted panel (`PANEL`), an elevated chrome
+surface (`ELEVATED`), cyan/blue accent, violet for context, green for
+healthy/sandbox, amber for warnings, red for errors. The layout mirrors
+`example-mockup.png`: top rail with tabs, main window as a quiet floating card,
+right trust rail roughly a quarter of the terminal width (clamped to 30–48
+columns and hidden below 72 columns), composer as the slightly stronger card
+with an accent rim, and a footer hint line. The main window and the trust rail
+share the full body height and end on the same row, with a quiet one-row gutter
+between the cards and the composer and a two-column gutter between the main
+window and the trust rail. Emojis and box drawing must render cleanly in
+Ghostty/kitty.
+
+At 80x24 and larger, pixel chrome insets the whole shell by one cell so the
+desk surrounds the cards and the backdrop covers the entire viewport. The
+margin disappears on narrow or short terminals, and text-only terminals always
+keep the flush composition. Every card carries the steel `ChromePalette::rim`
+one-pixel top highlight; the accent rim is reserved for the composer and the
+landing-page hero.
 
 Every brand gradient goes through `theme::lerp_color` / `theme::ramp`, so the
 wordmark, gauge fills, and pixel chrome share one ramp primitive. The wide
 wordmark is a five-row cyan→violet ramp; gauge fills brighten toward their
 leading edge (`theme::lighten`); text-mode composer borders use the accent on
-focus and return to neutral steel while an overlay owns input. Without pixel
-chrome the active tab is a `theme::TAB_ACTIVE` tinted pill (accent foreground
-on a cool lifted surface); with graphics the same role moves to the pixel pill
-behind fill-free text.
+focus and return to neutral steel while an overlay owns input. The top rail is
+a two-row tab bar with a workspace/branch chip on the right when it fits; the
+chip is part of the pixel-chrome model only. Without pixel chrome the active tab
+is a `theme::TAB_ACTIVE` tinted one-row pill (accent foreground on a cool lifted
+surface) and hover uses the next surface step; with graphics the same pills
+become two rows and the active/hover surfaces move to the pixel pill behind
+fill-free text, clipped to the rail so no light leaks into the transcript.
 
 With Kitty graphics usable, the shell is planned by
 `graphics::plan_shell_chrome_with` and the frame-derived
 `ShellChromeHints`:
 
-- `active_tab` adds a translucent accent pill behind the selected rail tab,
-  with its own rim and soft glow, at `z = -4` above the rail card;
+- `active_tab` adds a two-row pill behind the selected rail tab. Its fill is
+  the elevated rail surface tinted toward the accent, with an accent border
+  gradient, an accent rim, and a quiet glow at `z = -4` above the rail card;
+- `hovered_tab` adds a second, weaker pill at the same z: the next neutral
+  surface step (`CURSOR_LINE`, the same step text mode uses), with a faint
+  accent rim but no glow. When the pointer rests on the active tab the hints
+  match and no hover surface is emitted;
+- `rail_cards` adds one clipped micro-card per trust-rail section at `z = -4`,
+  with the elevated fill, a semantic accent hairline, a steel top rim, and a
+  small contact shadow; the pixelless header row carries the accent dot and
+  muted label;
 - `composer_focused`/`composer_busy` drive the composer rim and an emitted
   accent glow (stronger and wider while a turn runs);
 - `hero` adds a quiet accent halo and rim to the main card only while the
   landing page is visible.
+
+The rail model is text-free in the chrome plan. `LayoutAreas::top_rail` is two
+rows whenever pixel chrome is active and the terminal is at least 20 rows high;
+shorter terminals and text-only terminals keep one row, and the text renderer
+falls back to the same tab data with a `theme::TAB_ACTIVE` fill (or
+`theme::CURSOR_LINE` for hover). Each tab's hitbox is the full pill rectangle,
+so either row selects it and the hover tooltip anchors below the pill rather
+than over its detail row. Tabs are laid out left to right; a tab that would
+overrun the rail is clipped at the rail edge and its hitbox is clipped to match,
+so no hitbox ever extends outside the rail. Before laying out the tabs, the
+renderer reserves the right-aligned workspace/branch chip only when every tab
+still fits beside it. The pill's `ChromeSurface::clip` is the rail rectangle, so
+its glow and shadow can light the rail but cannot paint into the main card
+below. Both the active and hover keys are treated as content by the debounce,
+so moving the selection or the pointer never invalidates the rest of the chrome
+cache.
 
 `ChromeSurface` supports two declarative light effects: `shadow`/
 `ambient_shadow` for cast darkness and `glow` (a new `Glow { color, blur }`)
@@ -1220,17 +1365,21 @@ outside the rounded body, so they read as light rather than a fill. When a
 glow's blur is wider than the surface's bleed (for example the landing-page
 halo in the two-column gutter), the renderer fades it to nothing within the
 canvas instead of letting it stop dead at the canvas edge as a flat band.
-Cards carry a `fill` → `fill_deep` vertical gradient, overlay cards carry an accent rim and
-glow, and the active-tab pill is treated as content by the debounce: moving it
-on a tab switch never invalidates the rest of the chrome cache. The main card
-paints below the rail, trust rail, and composer (`z = -6`) so its shadow bleed
-is covered by adjacent opaque cards. `ChromeSurface::clip` keeps the main card's
-drop shadow out of the top rail and composer while letting it fade into the
-one-row gutter beneath the main window; the composer clips its upward glow to
-its own top edge, so the gutter reads as cast shadow rather than a mix of shadow
-and accent light. The main shadow therefore stays visible on both sides of the
-gutter — including after the first prompt, when the landing-page hero halo
-disappears and the composer switches to its stronger busy glow.
+Cards carry a `fill` → `fill_deep` vertical gradient, every card (including
+each rail micro-card) carries the steel top rim, overlay cards carry an accent
+rim and glow, and the active-tab pill is treated as content by the debounce:
+moving it on a tab switch never invalidates the rest of the chrome cache. The
+main card paints below the rail, trust rail, and composer (`z = -6`) so its
+shadow bleed is covered by adjacent opaque cards. `ChromeSurface::clip` keeps a
+card's light out of the *body* of an adjacent opaque card, but lets it fade into
+the desk margin and the one-row gutter: the composer's upward shadow reaches the
+main card's bottom edge, and every card's canvas may expand on all four sides
+inside `viewport`. `ChromeSurface::glow_clip` is a glow-only clip applied on top
+of that canvas: the composer uses it to keep its accent halo inside its own top
+edge while its black shadow still fades into the gutter. The main shadow
+therefore stays visible on the left, right, top, and bottom,
+including after the first prompt, when the landing-page hero halo disappears
+and the composer switches to its stronger busy glow.
 
 ## Testing seams
 
