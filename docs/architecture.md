@@ -729,6 +729,7 @@ impl GraphicsLayer {
     pub fn clear(&mut self);
     pub fn retain_visible(&mut self, rows: std::ops::Range<usize>);
     pub fn retain_keys(&mut self, keys: &BTreeSet<GraphicKey>);
+    pub fn revalidate(&mut self);   // re-emit Place for survivors, no transmit
     pub fn placements(&self) -> impl Iterator<Item = &Placement>;
     pub fn take_effects(&mut self) -> Vec<Effect>;
 }
@@ -811,6 +812,21 @@ Integration rules:
 - Resize, cell-size, and theme/palette changes invalidate the plan.
   Unchanged surfaces also keep their image id and cache entry, so an idle or
   same-size frame neither regenerates nor re-transmits PNGs.
+- A full-screen clear is treated as deleting every image. ratatui performs its
+  autoresize (and the resulting full-screen clear) inside `terminal.draw`, and
+  the graphics protocol treats a clear as removing all placements. The event
+  loop therefore forwards `Event::Resize` to `App::handle_resize` (and any
+  explicit `terminal.clear()` site to `App::note_full_screen_clear`); after the
+  next successful draw, before the frame's effects are flushed,
+  `ChromeController::revalidate` and `InlineImageController::revalidate`
+  re-emit `a=p` places for the surfaces still in the applied plan. No PNG is
+  retransmitted: the ids and cached transmissions survive the clear. A plan
+  that the resize itself invalidated (changed geometry) is not re-placed; it
+  waits for the normal debounce and regenerates at the new size. Revalidation
+  assumes `Place` is sufficient for ids the terminal still holds; if a terminal
+  discards the transmitted data itself, the next plan regeneration retransmits
+  through the ordinary cache path.
+
 
 #### Elevation ladder and desk spacing
 
