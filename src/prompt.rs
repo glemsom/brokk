@@ -292,17 +292,19 @@ mod tests {
 
         let lynx_line = text
             .lines()
-            .find(|line| line.contains("`lynx`"))
-            .expect("lynx line");
+            .find(|line| line.contains("lynx -dump"))
+            .expect("lynx web-access line");
         assert!(
-            lynx_line.contains("read web pages as plain text"),
-            "lynx needs its plain-text web role: {lynx_line}"
+            lynx_line.contains("-nolist") && lynx_line.contains("-stdin"),
+            "lynx needs its plain-text web path: {lynx_line}"
         );
-        let xdg_start = text.find("`xdg-open`").expect("xdg-open entry");
-        let xdg_entry = &text[xdg_start..text.len().min(xdg_start + 300)];
+        let xdg_line = text
+            .lines()
+            .find(|line| line.contains("xdg-open") && line.contains("D-Bus"))
+            .expect("xdg-open note line");
         assert!(
-            xdg_entry.contains("D-Bus") && xdg_entry.contains("display"),
-            "xdg-open must say it may not work in-sandbox: {xdg_entry}"
+            xdg_line.contains("D-Bus") && xdg_line.contains("display"),
+            "xdg-open must say it may not work in-sandbox: {xdg_line}"
         );
     }
 
