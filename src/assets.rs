@@ -5,9 +5,9 @@ pub const FACE_PNG: &[u8] = include_bytes!("../assets/face.png");
 
 /// Intrinsic pixel width of [`FACE_PNG`], used to preserve its aspect ratio
 /// when placing it on the cell grid.
-pub const FACE_WIDTH: u32 = 795;
+pub const FACE_WIDTH: u32 = 694;
 /// Intrinsic pixel height of [`FACE_PNG`].
-pub const FACE_HEIGHT: u32 = 989;
+pub const FACE_HEIGHT: u32 = 917;
 
 /// Returns the raw PNG bytes of Brokk's face.
 pub fn face_png_bytes() -> &'static [u8] {
@@ -32,38 +32,52 @@ mod tests {
     }
 
     #[test]
-    fn face_has_no_transparent_blue_matte() {
+    fn face_is_transparent_with_no_hidden_matte() {
         let image = image::load_from_memory(face_png_bytes())
             .expect("face decodes")
             .to_rgba8();
-        // The source art carried saturated blue RGB on near-transparent
-        // pixels, which terminals rendered as a blue halo. The asset is
-        // flattened onto the rail card background, so every pixel is opaque.
+        // The face is a transparent portrait composited by the terminal over
+        // the trust-rail card. Fully transparent pixels must carry zero RGB;
+        // a hidden colour matte there bleeds out as a halo in some terminals.
+        let (width, height) = image.dimensions();
+        let mut transparent = 0usize;
+        let mut opaque = 0usize;
         for (x, y, pixel) in image.enumerate_pixels() {
             let [r, g, b, a] = pixel.0;
-            assert_eq!(a, 255, "near-transparent halo pixel at ({x}, {y})");
-            assert!(
-                !(b > 200 && r < 64 && g < 64),
-                "blue matte pixel at ({x}, {y}): {r},{g},{b}"
-            );
+            if a == 0 {
+                transparent += 1;
+                assert_eq!(
+                    [r, g, b],
+                    [0, 0, 0],
+                    "hidden colour matte under transparent pixel at ({x}, {y})"
+                );
+            } else if a == 255 {
+                opaque += 1;
+            }
         }
-
-        let ratatui::style::Color::Rgb(r, g, b) = crate::tui::theme::PANEL else {
-            panic!("rail background must be an RGB color");
-        };
-        let (width, height) = image.dimensions();
-        for (x, y) in [
-            (0, 0),
-            (width - 1, 0),
-            (0, height - 1),
-            (width - 1, height - 1),
-        ] {
-            let pixel = image.get_pixel(x, y).0;
-            assert_eq!(
-                [pixel[0], pixel[1], pixel[2]],
-                [r, g, b],
-                "flattened background at ({x}, {y}) must match the rail"
-            );
-        }
+        assert!(
+            transparent > width as usize && opaque > width as usize,
+            "face should combine transparent and opaque regions"
+        );
+        assert_eq!(
+            image.get_pixel(0, 0).0[3],
+            0,
+            "cropped face corners are transparent"
+        );
+        assert_eq!(
+            image.get_pixel(width - 1, 0).0[3],
+            0,
+            "cropped face corners are transparent"
+        );
+        assert_eq!(
+            image.get_pixel(0, height - 1).0[3],
+            0,
+            "cropped face corners are transparent"
+        );
+        assert_eq!(
+            image.get_pixel(width - 1, height - 1).0[3],
+            0,
+            "cropped face corners are transparent"
+        );
     }
 }
