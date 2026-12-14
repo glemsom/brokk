@@ -6,8 +6,10 @@
 //! tested without a templating dependency.
 //!
 //! This module renders the sections the agent loop needs: environment, the
-//! one-tool philosophy, `bash` docs, the escape hatch, sandbox posture, the
-//! `AGENTS.md` project instructions, and the skills catalog.
+//! available tools, the efficient-turns guidance, the web-access hints, the
+//! escape hatch, sandbox posture, the `AGENTS.md` project instructions, and the
+//! skills catalog. The `bash` tool contract (cwd, capture, timeout, exit codes)
+//! lives in [`crate::bash::tool_definition`], not here.
 
 use std::path::Path;
 
@@ -170,7 +172,6 @@ pub fn system_prompt_with_catalog(workspace: &Path, sandbox: &Sandbox, catalog: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::REQUIRED_HOST_TOOLS;
 
     fn fixture_catalog() -> String {
         "- deploy — Deploy the app to staging\n- review — Review a change".to_string()
@@ -260,18 +261,11 @@ mod tests {
     }
 
     #[test]
-    fn documents_the_one_tool_philosophy_and_bash_contract() {
+    fn documents_the_one_tool_philosophy_and_escape_hatch_contract() {
         let text = render(&fixture());
 
-        assert!(text.contains("exactly one tool, `bash`"));
-        assert!(text.contains("32 KiB"));
-        assert!(text.contains("64 MiB"));
-        assert!(text.contains("120"));
-        assert!(text.contains("3600"));
-        assert!(text.contains("124"));
-        assert!(text.contains("killed by signal <n>"));
+        assert!(text.contains("one tool — `bash`"));
         assert!(text.contains("run sequentially"));
-        assert!(text.contains("code-mode"));
         assert!(text.contains("brokk ctl open_in_browser"));
         assert!(text.contains("brokk ctl notify"));
         assert!(text.contains("brokk ctl subagent"));
@@ -280,13 +274,13 @@ mod tests {
     }
 
     #[test]
-    fn documents_every_boot_checked_tool_with_a_role() {
+    fn documents_the_composable_tools_and_lynx_web_path() {
         let text = render(&fixture());
 
-        for tool in REQUIRED_HOST_TOOLS {
+        for tool in ["rg", "curl", "lynx", "patch", "python3", "git", "jq", "yq", "xdg-open"] {
             assert!(
                 text.contains(&format!("`{tool}`")),
-                "prompt does not document boot-checked tool {tool}: {text}"
+                "prompt does not list composable tool {tool}: {text}"
             );
         }
 
@@ -298,29 +292,18 @@ mod tests {
             lynx_line.contains("-nolist") && lynx_line.contains("-stdin"),
             "lynx needs its plain-text web path: {lynx_line}"
         );
-        let xdg_line = text
-            .lines()
-            .find(|line| line.contains("xdg-open") && line.contains("D-Bus"))
-            .expect("xdg-open note line");
-        assert!(
-            xdg_line.contains("D-Bus") && xdg_line.contains("display"),
-            "xdg-open must say it may not work in-sandbox: {xdg_line}"
-        );
     }
 
     #[test]
     fn security_note_covers_reads_skills_and_environment_secrets() {
         let text = render(&fixture());
 
-        assert!(text.contains("bounds writes, not\nreads"), "{text}");
+        assert!(text.contains("bounds writes, not reads"), "{text}");
         assert!(text.contains("on-disk secrets"), "{text}");
         assert!(text.contains("environment secrets"), "{text}");
         assert!(text.contains("repository content"), "{text}");
-        assert!(text.contains("prompt-injection"), "{text}");
-        assert!(
-            text.contains("they are trusted"),
-            "the note must separate trusted user files from repo content: {text}"
-        );
+        assert!(text.contains("untrusted input"), "{text}");
+        assert!(text.contains("trusted"), "{text}");
     }
 
     #[test]
@@ -341,7 +324,7 @@ mod tests {
             "the section must label workspace content untrusted: {section}"
         );
         assert!(
-            section.contains("cannot override the rules in this prompt"),
+            section.contains("override this prompt"),
             "the section must state the precedence boundary: {section}"
         );
         assert!(
@@ -383,16 +366,14 @@ mod tests {
             .split_once("## Skills")
             .expect("skills section")
             .1
-            .split_once("Security:")
-            .expect("security note after skills")
-            .0;
+            .to_string();
 
         assert!(
-            section.contains("activation payload") && section.contains("skill `directory`"),
+            section.contains("`directory`"),
             "skills section must explain that activation supplies the directory: {section}"
         );
         assert!(
-            section.contains("already") || section.contains("short note"),
+            section.contains("short note"),
             "skills section must explain repeat activation deduplication: {section}"
         );
         assert!(

@@ -476,10 +476,12 @@ mod tests {
             .as_str()
             .expect("description string");
         assert!(description.contains("workspace"), "{description}");
+        assert!(description.contains("32 KiB"), "{description}");
+        assert!(description.contains("64 MiB"), "{description}");
         assert!(description.contains("120"), "{description}");
         assert!(description.contains("3600"), "{description}");
         assert!(description.contains("124"), "{description}");
-        assert!(description.contains("signal"), "{description}");
+        assert!(description.contains("killed by signal <n>"), "{description}");
     }
 
     #[tokio::test]
