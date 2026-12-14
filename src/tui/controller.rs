@@ -100,8 +100,21 @@ impl App {
         if let Some(sandbox) = new_sandbox {
             self.deps.sandbox = Arc::new(sandbox);
         }
-        self.deps.system_prompt =
-            crate::prompt::system_prompt(&self.deps.workspace, &self.deps.sandbox);
+        // Rebuild from the session's own parts: the instruction set and the
+        // skill catalog both survive a settings save, exactly as they do for a
+        // catalog rescan.
+        let catalog = self
+            .deps
+            .skills
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .catalog();
+        self.deps.system_prompt = crate::prompt::system_prompt_with_parts(
+            &self.deps.workspace,
+            &self.deps.sandbox,
+            &catalog,
+            &self.deps.instructions,
+        );
 
         for tab in &mut self.tabs {
             if let Some(runtime) = tab.runtime.as_mut() {

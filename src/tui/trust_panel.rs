@@ -1,5 +1,5 @@
 //! Right-rail trust panel: live telemetry, sandbox posture, session/VCS
-//! provenance, skills, and the face image.
+//! provenance, project instructions, skills, and the face image.
 //!
 //! The panel is a pure renderer over [`TrustInfo`]. Values that the provider
 //! has not reported yet render as `—`, never as fabricated zeroes. The rail
@@ -18,6 +18,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::graphics::Rgba;
 use super::theme;
+use crate::instructions::{InstructionSet, InstructionSource};
 use crate::session::Session;
 
 pub use super::graphics::RailCard;
@@ -113,6 +114,9 @@ pub struct TrustInfo {
     pub turns_used: u32,
     /// Configured session turn cap.
     pub turn_cap: u32,
+    /// `AGENTS.md` files loaded for this session:
+    /// `(file name, source, truncated)`.
+    pub instructions: Vec<(String, InstructionSource, bool)>,
     /// Skills invoked this session: `(name, source marker U/W)`.
     pub skills: Vec<(String, char)>,
     /// Writable paths in effect for the sandbox (workspace, session temp,
@@ -158,6 +162,11 @@ impl TrustInfo {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.workspace.display().to_string())
+    }
+
+    /// Records the session's `AGENTS.md` files in the rail.
+    pub fn set_instructions(&mut self, instructions: &InstructionSet) {
+        self.instructions = instructions.rail_lines();
     }
 
     /// Records a skill invocation; repeated invocations update the source
@@ -669,6 +678,22 @@ pub fn render(
             compact_provenance,
             pixel_chrome,
         );
+    }
+
+    // Project instructions: what repo content is steering the agent, so the
+    // user always knows which files were read. Rendered above skills, so on a
+    // rail too short for both it is the skills card that gives way.
+    let instructions_height = if size == RailSize::Tall { 5 } else { 3 };
+    let needed = instructions_height + u16::from(remaining.height > 0);
+    if remaining.height >= needed {
+        gap(&mut remaining);
+        let area = take(&mut remaining, instructions_height);
+        cards.push(RailCard {
+            key: "rail:instructions",
+            rect: area,
+            accent: accent(theme::WARN),
+        });
+        render_instructions(frame, area, info, pixel_chrome);
     }
 
     // Skills last: useful, but the first card to drop when the doubled face
@@ -1396,6 +1421,41 @@ fn render_provenance(
     copies
 }
 
+fn render_instructions(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
+    if area.height < 3 {
+        return;
+    }
+    let inner = section_header(frame, area, "INSTRUCTIONS", theme::WARN, pixel_chrome);
+
+    let mut lines = Vec::new();
+    if info.instructions.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "— no AGENTS.md loaded",
+            theme::muted(),
+        )));
+    } else {
+        for (name, source, truncated) in &info.instructions {
+            let style = if source.is_untrusted() {
+                theme::warn()
+            } else {
+                theme::healthy()
+            };
+            let mut spans = vec![
+                Span::styled(format!("{name} "), theme::text()),
+                Span::styled(format!("[{}]", source.as_str()), style),
+            ];
+            if *truncated {
+                spans.push(Span::styled(" (capped)", theme::muted()));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme::PANEL)),
+        inner,
+    );
+}
+
 fn render_skills(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
     if area.height < 3 {
         return;
@@ -1449,6 +1509,7 @@ mod tests {
             cached_tokens: None,
             turns_used: 0,
             turn_cap: 250,
+            instructions: Vec::new(),
             skills: Vec::new(),
             writable_paths: vec![PathBuf::from("/work"), PathBuf::from("/tmp/brokk/018f0a2c")],
             usage_reported: false,
@@ -1475,6 +1536,7 @@ mod tests {
         info.cached_tokens = Some(40_600);
         info.turns_used = 14;
         info.turn_cap = 50;
+        info.instructions = vec![("AGENTS.md".to_string(), InstructionSource::Workspace, false)];
         info.skills = vec![("deploy".to_string(), 'W'), ("review".to_string(), 'U')];
         info.usage_reported = true;
         info.elapsed = Some(Duration::from_secs(10));
@@ -1888,6 +1950,7 @@ mod tests {
                 "rail:posture",
                 "rail:telemetry",
                 "rail:provenance",
+                "rail:instructions",
                 "rail:skills"
             ],
             "every section is a micro-card in reading order"
@@ -1909,6 +1972,11 @@ mod tests {
         );
         assert_eq!(
             render.cards[3].accent,
+            Rgba::from_color(theme::WARN).unwrap(),
+            "instructions carry the warning hue: repo content steers the agent"
+        );
+        assert_eq!(
+            render.cards[4].accent,
             Rgba::from_color(theme::CONTEXT).unwrap(),
             "skills keep the context hue"
         );
@@ -1926,6 +1994,59 @@ mod tests {
             render.cards
         );
         assert_eq!(render.copies.len(), 2, "copy affordances survive");
+    }
+
+    #[test]
+    fn the_instructions_card_names_each_loaded_file_and_its_trust() {
+        let mut info = populated();
+        info.instructions = vec![
+            ("AGENTS.md".to_string(), InstructionSource::User, false),
+            ("CLAUDE.md".to_string(), InstructionSource::Workspace, true),
+        ];
+
+        let (text, render) = render_at(&info, 180, 70, false);
+
+        assert!(text.contains("INSTRUCTIONS"), "{text}");
+        assert!(text.contains("AGENTS.md"), "{text}");
+        assert!(text.contains("CLAUDE.md"), "{text}");
+        assert!(
+            text.contains("[user]") && text.contains("[workspace]"),
+            "each file carries its source: {text}"
+        );
+        assert!(text.contains("(capped)"), "a capped file says so: {text}");
+        assert!(
+            render
+                .cards
+                .iter()
+                .any(|card| card.key == "rail:instructions"),
+            "the card is exposed to the shell"
+        );
+    }
+
+    #[test]
+    fn the_instructions_card_says_so_when_no_file_was_loaded() {
+        let (text, _) = render_at(&info("bubblewrap"), 180, 70, false);
+
+        assert!(
+            text.contains("no AGENTS.md loaded"),
+            "an empty set is explicit, not a blank card: {text}"
+        );
+    }
+
+    #[test]
+    fn set_instructions_replaces_the_rail_rows_from_the_loader() {
+        let mut info = info("bubblewrap");
+        let set = InstructionSet::from_files(vec![crate::instructions::Instructions {
+            path: PathBuf::from("/work/AGENTS.md"),
+            source: InstructionSource::Workspace,
+            body: "rules\n".to_string(),
+        }]);
+
+        info.set_instructions(&set);
+
+        assert_eq!(info.instructions.len(), 1);
+        assert_eq!(info.instructions[0].0, "AGENTS.md");
+        assert_eq!(info.instructions[0].1, InstructionSource::Workspace);
     }
 
     #[test]

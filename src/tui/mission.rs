@@ -730,6 +730,7 @@ mod tests {
             subagent_events: None,
             skill_invocations: None,
             skills,
+            instructions: crate::instructions::InstructionSet::default(),
             config_path: None,
         }
     }

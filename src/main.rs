@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use brokk::config::Config;
 use brokk::ctl::{cli, client, CtlArgs, CtlHandler, CtlServer, HostCtl, SkillCtl};
+use brokk::instructions;
 use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
 use brokk::skills::SkillLoader;
@@ -215,13 +216,21 @@ fn run(cli: Cli) -> ExitCode {
             session.clone(),
         ))
     });
+    // `AGENTS.md` is read once here, like skills at startup: editing a file
+    // applies to the next session, and the trust rail reports the same set the
+    // prompt was rendered from.
+    let instructions = instructions::load(&workspace, &config.instructions);
     let config = Arc::new(RwLock::new(config));
     let skills_catalog = skills
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .catalog();
-    let system_prompt =
-        brokk::prompt::system_prompt_with_catalog(&workspace, &sandbox, &skills_catalog);
+    let system_prompt = brokk::prompt::system_prompt_with_parts(
+        &workspace,
+        &sandbox,
+        &skills_catalog,
+        &instructions,
+    );
     let provider_factory: brokk::agent::ProviderFactory = Arc::new(brokk::provider::build);
     let (subagent_tx, subagent_rx) = tokio::sync::mpsc::unbounded_channel();
     let manager = Arc::new(SubagentManager::new(SubagentManagerParams {
@@ -262,6 +271,7 @@ fn run(cli: Cli) -> ExitCode {
         subagent_events: Some(subagent_rx),
         skill_invocations: Some(skill_rx),
         skills,
+        instructions,
         config_path: cli.config,
     };
 

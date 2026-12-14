@@ -19,10 +19,10 @@ expression: text
   │  add path                Enter an absolute path · Del removes            │  
   │── Features ──                                                            │  
   │  skills                  enabled                                         │  
+  │  AGENTS.md               enabled · read at startup                       │  
   │  terminal colors         brokk owns OSC 10/11 (next launch)              │  
   │  graphics                auto · use probed capabilities                  │  
   │  motion                  full                                            │  
-  │  notifications           enabled                                         │  
   │↑/↓ move   Enter edit/toggle   Del remove path   Ctrl+S save   Esc cancel │  
   │  🔒  keys stay in env vars — never stored in config.toml                  │  
   ╰──────────────────────────────────────────────────────────────────────────╯

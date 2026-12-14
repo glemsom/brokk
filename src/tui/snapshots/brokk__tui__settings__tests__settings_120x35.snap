@@ -21,6 +21,7 @@ expression: text
                 │  add path                Enter an absolute path · Del removes                        │                
                 │── Features ──                                                                        │                
                 │  skills                  enabled                                                     │                
+                │  AGENTS.md               enabled · read at startup                                   │                
                 │  terminal colors         brokk owns OSC 10/11 (next launch)                          │                
                 │  graphics                auto · use probed capabilities                              │                
                 │  motion                  full                                                        │                

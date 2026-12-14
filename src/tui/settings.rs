@@ -57,6 +57,8 @@ pub enum Target {
     AddExtra,
     /// Skills enabled toggle.
     SkillsEnabled,
+    /// `AGENTS.md` project-instruction toggle.
+    InstructionsEnabled,
     /// Terminal color takeover toggle.
     ManageColors,
     /// Pixel graphics toggle (`Auto` / `Off`).
@@ -161,6 +163,7 @@ impl SettingsPane {
         targets.extend([
             Target::AddExtra,
             Target::SkillsEnabled,
+            Target::InstructionsEnabled,
             Target::ManageColors,
             Target::Graphics,
             Target::Motion,
@@ -259,6 +262,10 @@ impl SettingsPane {
                 self.config.skills.enabled = !self.config.skills.enabled;
                 self.error = None;
             }
+            Target::InstructionsEnabled => {
+                self.config.instructions.enabled = !self.config.instructions.enabled;
+                self.error = None;
+            }
             Target::ManageColors => {
                 self.config.terminal.manage_colors = !self.config.terminal.manage_colors;
                 self.error = None;
@@ -303,6 +310,7 @@ impl SettingsPane {
             Target::AddExtra => self.begin_edit(TextTarget::ExtraPath),
             Target::WireFormat
             | Target::SkillsEnabled
+            | Target::InstructionsEnabled
             | Target::ManageColors
             | Target::Graphics
             | Target::Motion
@@ -825,6 +833,16 @@ impl SettingsPane {
             false,
         ));
         rows.push(field(
+            Target::InstructionsEnabled,
+            "AGENTS.md",
+            if self.config.instructions.enabled {
+                "enabled · read at startup".to_string()
+            } else {
+                "disabled".to_string()
+            },
+            false,
+        ));
+        rows.push(field(
             Target::ManageColors,
             "terminal colors",
             if self.config.terminal.manage_colors {
@@ -1037,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn toggles_flip_wire_format_skills_and_terminal_colors() {
+    fn toggles_flip_wire_format_skills_instructions_and_terminal_colors() {
         let mut pane = SettingsPane::new(&Config::default());
 
         navigate_to(&mut pane, Target::WireFormat);
@@ -1049,6 +1067,12 @@ mod tests {
         navigate_to(&mut pane, Target::SkillsEnabled);
         pane.handle_key(plain(KeyCode::Enter));
         assert!(!pane.config().skills.enabled);
+
+        navigate_to(&mut pane, Target::InstructionsEnabled);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.config().instructions.enabled);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(pane.config().instructions.enabled);
 
         navigate_to(&mut pane, Target::ManageColors);
         pane.handle_key(plain(KeyCode::Right));

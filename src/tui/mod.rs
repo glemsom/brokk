@@ -110,6 +110,8 @@ pub struct TuiDeps {
     pub skill_invocations: Option<mpsc::UnboundedReceiver<(String, String)>>,
     /// Shared skill loader; the composer picker rescans it on open.
     pub skills: Arc<RwLock<SkillLoader>>,
+    /// The session's `AGENTS.md` files, loaded once at startup.
+    pub instructions: crate::instructions::InstructionSet,
     /// Explicit config file written by the settings pane (the `--config`
     /// override). `None` means [`Config::save`], which honors `BROKK_CONFIG`.
     pub config_path: Option<PathBuf>,
@@ -757,6 +759,7 @@ impl App {
             cached_tokens: None,
             turns_used: 0,
             turn_cap,
+            instructions: Vec::new(),
             skills: Vec::new(),
             writable_paths: deps
                 .sandbox
@@ -769,6 +772,7 @@ impl App {
             elapsed: None,
         };
         trust.set_session(&deps.session);
+        trust.set_instructions(&deps.instructions);
         let tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
         let autocomplete = Autocomplete::new(deps.workspace.clone());
         // Chrome, the trust face, inline images, and zoom share one terminal
@@ -1862,9 +1866,13 @@ impl App {
     }
 
     /// Rebuilds the system prompt with `catalog` and pushes it to live runtimes.
+    ///
+    /// The session's `AGENTS.md` files are re-applied from the startup set, so
+    /// a catalog rescan can never silently drop the project instructions.
     pub fn refresh_system_prompt(&mut self, catalog: &str) {
         let mut context =
-            crate::prompt::PromptContext::for_session(&self.deps.workspace, &self.deps.sandbox);
+            crate::prompt::PromptContext::for_session(&self.deps.workspace, &self.deps.sandbox)
+                .with_instructions(&self.deps.instructions);
         context.skills_catalog = catalog.to_string();
         let prompt = crate::prompt::render(&context);
         self.deps.system_prompt = prompt.clone();
@@ -4348,6 +4356,7 @@ mod tests {
             subagent_events: None,
             skill_invocations: None,
             skills,
+            instructions: crate::instructions::InstructionSet::default(),
             config_path: None,
         }
     }
@@ -4397,6 +4406,7 @@ mod tests {
             subagent_events: None,
             skill_invocations: None,
             skills: Arc::new(RwLock::new(loader)),
+            instructions: crate::instructions::InstructionSet::default(),
             config_path: None,
         })
     }
@@ -4441,6 +4451,7 @@ mod tests {
             subagent_events: None,
             skill_invocations: None,
             skills: Arc::new(RwLock::new(loader)),
+            instructions: crate::instructions::InstructionSet::default(),
             config_path: None,
         })
     }
@@ -11044,6 +11055,66 @@ mod tests {
             crate::subagent::JobState::Done,
         );
         assert_eq!(app.tab_index(id), None);
+    }
+
+    #[test]
+    fn a_catalog_rescan_never_drops_the_project_instructions() {
+        let mut app = sample_app();
+        app.deps.instructions = crate::instructions::InstructionSet::from_files(vec![
+            crate::instructions::Instructions {
+                path: PathBuf::from("/work/AGENTS.md"),
+                source: crate::instructions::InstructionSource::Workspace,
+                body: "Run tests with devbox.\n".to_string(),
+            },
+        ]);
+        app.trust.set_instructions(&app.deps.instructions);
+
+        app.refresh_system_prompt(&crate::prompt::empty_catalog());
+
+        assert!(
+            app.deps
+                .system_prompt
+                .contains("### Source: /work/AGENTS.md"),
+            "the prompt keeps the instruction provenance after a rescan"
+        );
+        assert!(
+            app.deps.system_prompt.contains("Run tests with devbox."),
+            "the prompt keeps the instruction body after a rescan"
+        );
+        assert!(
+            app.trust
+                .instructions
+                .iter()
+                .any(|(name, _, _)| name == "AGENTS.md"),
+            "the rail keeps reporting the loaded file"
+        );
+    }
+
+    #[test]
+    fn saving_settings_keeps_the_instructions_and_the_skill_catalog() {
+        let mut app = sample_app();
+        app.deps.instructions = crate::instructions::InstructionSet::from_files(vec![
+            crate::instructions::Instructions {
+                path: PathBuf::from("/work/AGENTS.md"),
+                source: crate::instructions::InstructionSource::Workspace,
+                body: "Run tests with devbox.\n".to_string(),
+            },
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        app.deps.config_path = Some(dir.path().join("config.toml"));
+
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+        assert!(
+            app.deps.system_prompt.contains("Run tests with devbox."),
+            "the instruction set survives a settings save"
+        );
+        assert!(
+            app.deps.system_prompt.contains("No skills are loaded"),
+            "the catalog is rebuilt too, not dropped: {}",
+            app.deps.system_prompt
+        );
     }
 
     #[test]

@@ -326,6 +326,7 @@ impl SkillFixture {
             subagent_events: None,
             skill_invocations: None,
             skills: self.loader.clone(),
+            instructions: brokk::instructions::InstructionSet::default(),
             config_path: None,
         });
         let skill = app.resolve_skill("deploy").expect("deploy skill");

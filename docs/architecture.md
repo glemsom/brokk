@@ -39,6 +39,7 @@ architecture as implemented; product behavior lives in
 | `src/agent.rs` | agent loop, turn state, streaming, interrupt |
 | `src/prompt.rs`, `templates/` | versioned system prompt template |
 | `src/skills.rs` | skill loader, frontmatter, catalog, activation payload |
+| `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
@@ -70,6 +71,7 @@ pub struct Config {
     pub sandbox: SandboxConfig,
     pub terminal: TerminalConfig,
     pub skills: SkillsConfig,
+    pub instructions: InstructionsConfig,
     pub subagent_auto_close: AutoCloseMode, // Off | Successful | All
 }
 
@@ -99,6 +101,7 @@ pub struct TerminalConfig {
 pub enum GraphicsMode { Auto, Off }   // serde snake_case
 pub enum MotionMode { Full, Reduced } // serde snake_case
 pub struct SkillsConfig { pub enabled: bool }  // default true
+pub struct InstructionsConfig { pub enabled: bool }  // default true
 ```
 
 `manage_colors = false` keeps the terminal's own default foreground/background
@@ -458,6 +461,7 @@ pub struct TuiDeps {
     pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
     pub skill_invocations: Option<mpsc::UnboundedReceiver<(String, String)>>,
     pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this
+    pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
 }
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
@@ -469,7 +473,7 @@ not report there.
 
 The settings pane edits provider name, base URL, model, wire format, context
 window, session turn cap, the vision toggle, extra writable paths, the skills
-toggle, terminal color takeover, graphics (`auto`/`off`), motion
+toggle, the `AGENTS.md` toggle, terminal color takeover, graphics (`auto`/`off`), motion
 (`full`/`reduced`), notifications, and subagent tab auto-close
 (`off`/`successful`/`all`). `api_key_env` is shown read-only because it is the
 *name* of a secret variable, never the secret itself. Disabling vision rejects
@@ -721,7 +725,8 @@ face and text) with the elevated fill one step above the trust card, a
 `fill` gradient, a low-alpha border gradient in the section's semantic accent, a
 small contact shadow, one-cell bleed, one-cell inset, and `clip = Some(trust)` so
 the micro-card light never leaves the rail. Keys are stable
-(`rail:posture`, `rail:telemetry`, `rail:provenance`, `rail:skills`). The
+(`rail:posture`, `rail:telemetry`, `rail:provenance`, `rail:instructions`,
+`rail:skills`). The
 bordered block still computes the section's inner rectangle, so in pixel mode
 only the top border row is replaced by a typographic header (accent dot +
 muted label); every value and gauge keeps the exact text-mode row and column.
@@ -1221,12 +1226,16 @@ cannot cover it.
 
 - `templates/system_prompt.md` is versioned and rendered with workspace,
   branch, date, tool docs, escape-hatch docs, sandbox writable paths, posture,
-  network description, write scope, and the skill catalog. Snapshot tests use a
-  fixture catalog and fixed workspace/branch/date values.
-  `prompt::system_prompt_with_catalog(workspace, sandbox, catalog)` renders an
-  explicit catalog and is used at startup; `prompt::system_prompt(workspace,
-  sandbox)` is the no-catalog convenience wrapper. `PromptContext` + `render`
-  expose the same renderer to tests.
+  network description, write scope, the `AGENTS.md` project instructions, and
+  the skill catalog. Snapshot tests use a fixture catalog, a fixture
+  instruction set, and fixed workspace/branch/date values.
+  `prompt::system_prompt_with_parts(workspace, sandbox, catalog, instructions)`
+  renders explicit parts and is used at startup, at every catalog rescan, and
+  after a settings save; `prompt::system_prompt(workspace, sandbox)` is the
+  no-catalog, no-instructions convenience wrapper. `PromptContext` + `render`
+  expose the same renderer to tests. Every live rebuild path passes the
+  session's instruction set, so no rebuild can silently drop the project
+  instructions or the catalog.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to
@@ -1270,6 +1279,36 @@ cannot cover it.
 - `brokk ctl skill <name>` prints the canonical activation payload (or the
   short note when already active), body capped at 32 KiB with one truncation
   line; `--force` re-renders the full payload; unknown name exits 1.
+
+### project instructions (`AGENTS.md`)
+
+- Two fixed sources, no recursive walk: the user's own
+  `~/.config/brokk/AGENTS.md` (overridable with `$BROKK_INSTRUCTIONS`) and the
+  workspace root `AGENTS.md`, falling back to `CLAUDE.md` when the root file is
+  absent, empty, or unreadable. `instructions::load` resolves the user path from
+  the environment; `instructions::load_with_user_path(workspace, user_path,
+  config)` is the injectable seam tests use, so no test mutates
+  process-global environment variables. Both are concatenated with a
+  `### Source: <path>` provenance header rather than one shadowing the other,
+  so the model always knows which instructions came from where.
+- Workspace content is labelled untrusted, in the section itself and in the
+  template's security note: it is repository content, the same
+  prompt-injection class as `<workspace>/.agents/skills`, and it may not
+  override the prompt's rules, the sandbox posture, or the `brokk ctl`
+  contract.
+- Each file is capped at 32 KiB independently, with one explicit
+  `truncated — full file at <path>` line — the same philosophy as output
+  capture. Over-cap, empty, and unreadable files warn to the log file with
+  their path; only an unreadable or empty file is skipped, and the session
+  always continues.
+- Files are read once at startup (`instructions::load`) and never rescanned, so
+  the rendered prompt and the trust rail describe the same set and editing a
+  file applies to the next session. `[instructions] enabled = false` renders the
+  explicit `No project instructions are loaded for this workspace.` line.
+- The trust rail exposes an `INSTRUCTIONS` card (`rail:instructions`, warning
+  accent) above the skills card, listing each loaded file with its
+  `[user]`/`[workspace]` source and a `(capped)` marker, or `— no AGENTS.md
+  loaded`. On a rail too short for both, the skills card gives way.
 
 ### Degradation matrix
 

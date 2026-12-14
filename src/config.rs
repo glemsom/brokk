@@ -28,6 +28,8 @@ pub struct Config {
     pub terminal: TerminalConfig,
     /// Skills loading.
     pub skills: SkillsConfig,
+    /// `AGENTS.md` project-instruction loading.
+    pub instructions: InstructionsConfig,
     /// Automatic closing of finished subagent tabs.
     pub subagent_auto_close: AutoCloseMode,
 }
@@ -117,6 +119,20 @@ pub struct SkillsConfig {
     pub enabled: bool,
 }
 
+/// `AGENTS.md` project-instruction settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstructionsConfig {
+    /// Whether `AGENTS.md` files are read and rendered into the system prompt.
+    pub enabled: bool,
+}
+
+impl Default for InstructionsConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 /// Automatic closing policy for settled subagent tabs.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -179,6 +195,7 @@ impl Default for Config {
             sandbox: SandboxConfig::default(),
             terminal: TerminalConfig::default(),
             skills: SkillsConfig::default(),
+            instructions: InstructionsConfig::default(),
             subagent_auto_close: AutoCloseMode::default(),
         }
     }
@@ -288,6 +305,7 @@ mod tests {
         assert_eq!(config.terminal.motion, MotionMode::Full);
         assert!(config.terminal.notifications);
         assert!(config.skills.enabled);
+        assert!(config.instructions.enabled);
         assert!(config.provider.vision);
         assert!(config.sandbox.extra_writable_paths.is_empty());
         assert!(config.sandbox.env_allowlist.is_empty());
@@ -385,6 +403,7 @@ notifications = false
                 notifications: false,
             },
             skills: SkillsConfig { enabled: false },
+            instructions: InstructionsConfig { enabled: false },
             subagent_auto_close: AutoCloseMode::All,
         };
 
