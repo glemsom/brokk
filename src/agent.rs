@@ -338,7 +338,7 @@ async fn drive_turn(
 
     loop {
         if cancel.is_cancelled() {
-            commit_assistant_segment(params, inner, tx, "", true);
+            commit_assistant_segment(params, inner, tx, "", true, &[]);
             return Ok(());
         }
 
@@ -426,46 +426,36 @@ async fn drive_turn(
         let interrupted = interrupted || cancel.is_cancelled();
 
         if interrupted {
-            commit_assistant_segment(params, inner, tx, &text, true);
+            commit_assistant_segment(params, inner, tx, &text, true, &[]);
             return Ok(());
         }
 
         if let Some(message) = stream_error {
-            commit_assistant_segment(params, inner, tx, &text, false);
+            commit_assistant_segment(params, inner, tx, &text, false, &[]);
             return Err(message);
         }
 
         match task_result {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                commit_assistant_segment(params, inner, tx, &text, false);
+                commit_assistant_segment(params, inner, tx, &text, false, &[]);
                 return Err(format!("provider error: {error:#}"));
             }
             Err(join_error) => {
-                commit_assistant_segment(params, inner, tx, &text, false);
+                commit_assistant_segment(params, inner, tx, &text, false, &[]);
                 return Err(format!("provider task failed: {join_error}"));
             }
         }
 
         if calls.is_empty() {
-            commit_assistant_segment(params, inner, tx, &text, false);
+            commit_assistant_segment(params, inner, tx, &text, false, &[]);
             record_usage_base(inner, usage);
             return Ok(());
         }
 
-        {
-            let mut state = lock_state(inner);
-            state.history.push(ChatMessage {
-                role: Role::Assistant,
-                content: text.clone(),
-                tool_calls: calls.clone(),
-                tool_call_id: None,
-                attachments: Vec::new(),
-            });
-        }
-        if !text.is_empty() {
-            record_or_warn(&params.session, TranscriptEvent::assistant_message(&text));
-        }
+        // Commit the narration now, not at end of turn, so it stays above the
+        // tool rows it preceded instead of being painted under all of them.
+        commit_assistant_segment(params, inner, tx, &text, false, &calls);
         record_usage_base(inner, usage);
 
         for call in calls {
@@ -476,7 +466,7 @@ async fn drive_turn(
         }
 
         if cancel.is_cancelled() {
-            commit_assistant_segment(params, inner, tx, "", true);
+            commit_assistant_segment(params, inner, tx, "", true, &[]);
             return Ok(());
         }
     }
@@ -589,21 +579,26 @@ fn invalid_tool_call(
 /// Ends a streamed assistant text segment.
 ///
 /// This is the only place an assistant text segment is committed, so every way
-/// a segment can end — final answer, mid-turn narration before tool calls,
-/// interruption, and a failed provider — records exactly one history message,
-/// one transcript event, and one [`AgentEvent::AssistantComplete`]. A segment
-/// is announced to the UI at most once, and the interruption marker never rides
-/// along with the text: it is a separate notice on the interruption path only.
+/// a segment can end — narration before tool calls, final answer, interruption,
+/// and a failed provider — records exactly one history message, one transcript
+/// event, and one [`AgentEvent::AssistantComplete`]. A segment is announced to
+/// the UI at most once, and the interruption marker never rides along with the
+/// text: it is a separate notice on the interruption path only.
+///
+/// `calls` carries the tool calls that follow this narration. When there are
+/// any they ride on the same history message, which is what keeps the message
+/// valid for the provider (`tool_calls` must be answered by `tool` results).
 fn commit_assistant_segment(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
     tx: &mpsc::UnboundedSender<AgentEvent>,
     text: &str,
     interrupted: bool,
+    calls: &[ToolCall],
 ) {
     let trimmed = text.trim();
     if trimmed.is_empty() && !interrupted {
-        // Nothing was said: no segment to commit and nothing to tell the UI.
+        // Nothing was said and no calls follow: no segment to commit.
         return;
     }
 
@@ -616,11 +611,21 @@ fn commit_assistant_segment(
     };
     {
         let mut state = lock_state(inner);
-        state
-            .history
-            .push(ChatMessage::text(Role::Assistant, content.clone()));
+        state.history.push(ChatMessage {
+            role: Role::Assistant,
+            content: content.clone(),
+            tool_calls: calls.to_vec(),
+            tool_call_id: None,
+            attachments: Vec::new(),
+        });
     }
-    record_or_warn(&params.session, TranscriptEvent::assistant_message(content));
+    // The transcript records every committed segment, including an
+    // interruption with no text (its marker is the whole record). The UI is
+    // only told about text that was actually said.
+    record_or_warn(
+        &params.session,
+        TranscriptEvent::assistant_message(&content),
+    );
     if !trimmed.is_empty() {
         let _ = tx.send(AgentEvent::AssistantComplete(text.to_string()));
     }

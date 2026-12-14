@@ -2975,14 +2975,6 @@ impl App {
                     if tab.status != TabStatus::Failed {
                         tab.status = TabStatus::Done;
                     }
-                    if let Some(text) = tab.streaming.take() {
-                        if !text.is_empty() {
-                            tab.blocks.push(TranscriptBlock {
-                                kind: BlockKind::Assistant,
-                                body: text,
-                            });
-                        }
-                    }
                     let queued = tab.queue.pop_front();
                     if let Some(message) = &queued {
                         let index = tab.blocks.len();
@@ -4339,7 +4331,7 @@ fn skill_block_body(skill: &Skill) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{Provider, ProviderRequest, StreamEvent};
+    use crate::provider::{Provider, ProviderRequest, StreamEvent, ToolCall};
     use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -11373,5 +11365,260 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].model, "next-model");
+    }
+
+    /// Provider for a multi-call turn: narrate, ask for two tool calls, then
+    /// narrate again once the results are back.
+    ///
+    /// The second response is what makes prose-after-tool-rows observable, and
+    /// it happens inside the same agent turn because the loop continues until a
+    /// response carries no tool calls.
+    struct NarratingToolProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for NarratingToolProvider {
+        fn name(&self) -> &str {
+            "narrating-tool"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            let has_tool_result = request
+                .messages
+                .iter()
+                .any(|message| message.role == crate::provider::Role::Tool);
+
+            if !has_tool_result {
+                for delta in ["checking ", "the tree"] {
+                    let _ = tx.send(Ok(StreamEvent::TextDelta(delta.to_string()))).await;
+                }
+                for id in ["call-1", "call-2"] {
+                    let _ = tx
+                        .send(Ok(StreamEvent::ToolCall(ToolCall {
+                            id: id.to_string(),
+                            name: "bash".to_string(),
+                            arguments: serde_json::json!({ "command": format!("echo {id}") })
+                                .to_string(),
+                        })))
+                        .await;
+                }
+            } else {
+                for delta in ["done ", "looking"] {
+                    let _ = tx.send(Ok(StreamEvent::TextDelta(delta.to_string()))).await;
+                }
+            }
+            let _ = tx.send(Ok(StreamEvent::Done)).await;
+            Ok(())
+        }
+    }
+
+    /// A turn's narration stays where it happened.
+    ///
+    /// Today the whole turn's prose accumulates in one buffer committed only at
+    /// end of turn, so every tool row is painted above all of the turn's prose.
+    /// Committed blocks plus the pending buffer must reproduce the real order:
+    /// prose, tool rows, then any prose after them.
+    ///
+    /// This drives a real turn through the App rather than hand-fed events: the
+    /// ordering claim is about what the agent emits, and only the real path
+    /// proves it. Expected bodies are literals from the scripted provider.
+    /// The prose the transcript shows, in reading order.
+    fn prose_bodies(app: &App) -> Vec<String> {
+        app.tabs[0]
+            .blocks
+            .iter()
+            .filter(|block| block.kind == BlockKind::Assistant)
+            .map(|block| block.body.clone())
+            .collect()
+    }
+
+    /// One slot per transcript row: prose text for an assistant block, `None`
+    /// for any other row. Position is the assertion, so nothing is recomputed.
+    fn block_order(app: &App) -> Vec<Option<String>> {
+        app.tabs[0]
+            .blocks
+            .iter()
+            .map(|block| match block.kind {
+                BlockKind::Assistant => Some(block.body.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn narration_before_tool_calls_stays_above_the_tool_rows() {
+        let provider = Arc::new(NarratingToolProvider);
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+        app.start_turn("look around".to_string(), &tx).unwrap();
+
+        // At the first tool row, the narration that preceded it must already be
+        // committed: nothing may still be waiting in the pending buffer.
+        let stalled = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (index, event) = rx.recv().await.expect("ui channel closed");
+                let is_tool_start = matches!(event, AgentEvent::ToolCallStarted { .. });
+                app.apply_agent_event(index, event);
+                if is_tool_start {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_err();
+        assert!(!stalled, "turn stalled before the first tool call");
+
+        assert_eq!(
+            app.tabs[0].streaming.as_deref(),
+            None,
+            "narration is still pending once its tool calls began"
+        );
+        assert_eq!(
+            prose_bodies(&app),
+            vec!["checking the tree".to_string()],
+            "narration was not committed above the first tool row"
+        );
+
+        let mut done = false;
+        while !done {
+            let (index, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("turn timed out")
+                .expect("ui channel closed");
+            done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+        }
+
+        // Committed blocks alone must read as prose, tool rows, then prose.
+        assert_eq!(
+            block_order(&app),
+            vec![
+                Some("checking the tree".to_string()),
+                None,
+                None,
+                Some("done looking".to_string()),
+            ],
+            "the transcript does not reproduce the turn's real order"
+        );
+        assert_eq!(
+            app.tabs[0].streaming.as_deref(),
+            None,
+            "the pending buffer is not empty at end of turn"
+        );
+        assert_eq!(
+            prose_bodies(&app),
+            vec!["checking the tree".to_string(), "done looking".to_string()],
+            "a narration segment appeared a different number of times than once"
+        );
+    }
+
+    /// A turn interrupted mid-stream still shows its partial text, once.
+    ///
+    /// The narration commit moved out of end-of-turn, so the interrupt path has
+    /// to commit the segment itself: partial text above the tool rows, the
+    /// marker as its own notice, and nothing left pending.
+    #[tokio::test]
+    async fn an_interrupted_turn_shows_its_partial_text_once() {
+        let provider = Arc::new(StreamingProvider);
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+        app.start_turn("answer".to_string(), &tx).unwrap();
+        let cancel = app.tabs[0]
+            .cancel
+            .clone()
+            .expect("a started turn has a cancellation token");
+
+        // Stream one delta, then interrupt: the turn must commit the partial
+        // text it already received.
+        let stalled = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (index, event) = rx.recv().await.expect("ui channel closed");
+                app.apply_agent_event(index, event);
+                if app.tabs[0].streaming.is_some() {
+                    cancel.cancel();
+                    return;
+                }
+            }
+        })
+        .await
+        .is_err();
+        assert!(!stalled, "turn never streamed its partial text");
+
+        let mut done = false;
+        while !done {
+            let (index, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("interrupted turn timed out")
+                .expect("ui channel closed");
+            done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+        }
+
+        assert_eq!(
+            prose_bodies(&app),
+            vec!["partial answer".to_string()],
+            "the partial text is not shown exactly once"
+        );
+        assert_eq!(
+            app.tabs[0]
+                .blocks
+                .iter()
+                .filter(|block| block.kind == BlockKind::Notice)
+                .count(),
+            1,
+            "the interruption marker is not shown exactly once"
+        );
+        assert_eq!(
+            app.tabs[0].streaming.as_deref(),
+            None,
+            "the interrupted turn left text pending"
+        );
+    }
+
+    /// Streams one delta, then waits for cancellation (Esc mid-stream).
+    struct StreamingProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for StreamingProvider {
+        fn name(&self) -> &str {
+            "streaming"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            _request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            let _ = tx
+                .send(Ok(StreamEvent::TextDelta("partial answer".to_string())))
+                .await;
+            cancel.cancelled().await;
+            Ok(())
+        }
     }
 }
