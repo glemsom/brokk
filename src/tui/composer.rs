@@ -26,7 +26,7 @@ impl Composer {
         let mut textarea = TextArea::default();
         textarea.set_placeholder_text(" Ask Brokk anything…");
         textarea.set_placeholder_style(theme::muted());
-        textarea.set_style(Style::default().fg(theme::TEXT).bg(theme::ELEVATED));
+        textarea.set_style(Style::default().fg(theme::TEXT).bg(theme::PANEL));
         textarea.set_cursor_line_style(Style::default().bg(theme::CURSOR_LINE));
         textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
         Self { textarea }

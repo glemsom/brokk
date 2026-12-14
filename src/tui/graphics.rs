@@ -993,13 +993,10 @@ pub fn plan_shell_chrome_with(
                 pill_style(
                     tint(palette.elevated, palette.accent, 0.18),
                     tint(palette.elevated, palette.fill_deep, 0.45),
-                    accent(120),
-                    accent(48),
-                    accent(190),
-                    Some(Glow {
-                        color: accent(35),
-                        blur: 10,
-                    }),
+                    accent(75),
+                    accent(30),
+                    accent(110),
+                    None,
                 ),
             ));
         }
@@ -1040,8 +1037,7 @@ pub fn plan_shell_chrome_with(
             border_gradient: Some(palette.border_bottom),
             shadow: Some(card_shadow),
             ambient_shadow: Some(card_ambient_shadow),
-            // The main card emits no light: only the composer and the active
-            // tab glow.
+            // The main card emits no light: no shell card does.
             glow: None,
             // The rail above and composer below are adjacent opaque cards.
             // Their z-order covers the main bleed, but the clip still stops the
@@ -1116,15 +1112,14 @@ pub fn plan_shell_chrome_with(
         });
     }
     if layout.composer_input.width > 0 && layout.composer_input.height > 0 {
+        // Focus is carried by a single accent rim ramp, never a halo: the
+        // composer is one of the shell's cards and shares their surface and
+        // lighting, so only the top rim acknowledges input.
         let rim_alpha = match (hints.composer_focused, hints.composer_busy) {
-            (true, true) => 240,
-            (true, false) => 205,
+            (true, true) => 200,
+            (true, false) => 140,
             (false, _) => 90,
         };
-        let glow = hints.composer_focused.then_some(Glow {
-            color: accent(if hints.composer_busy { 92 } else { 58 }),
-            blur: if hints.composer_busy { 28 } else { 18 },
-        });
         let clip_top = if layout.main.height > 0 {
             layout.main.bottom()
         } else {
@@ -1138,13 +1133,13 @@ pub fn plan_shell_chrome_with(
             inset_px: 2,
             bleed_x: 2,
             bleed_y: 1,
-            fill: palette.elevated,
-            gradient: Some(palette.fill),
+            fill: palette.fill,
+            gradient: Some(palette.fill_deep),
             border: palette.border,
             border_gradient: Some(palette.border_bottom),
             shadow: Some(card_shadow),
             ambient_shadow: Some(card_ambient_shadow),
-            glow,
+            glow: None,
             // The gutter between the main card and the composer belongs to
             // both cards' shadows. Let the composer's contact/ambient shadow
             // fade upward into it, but stop at the main card's bottom edge so
@@ -1155,15 +1150,7 @@ pub fn plan_shell_chrome_with(
                 area.width,
                 area.bottom().saturating_sub(clip_top),
             )),
-            // The accent halo is focus feedback for the composer only, so it
-            // stays inside the composer's own top edge instead of washing the
-            // transcript above it.
-            glow_clip: Some(Rect::new(
-                area.x,
-                layout.composer_input.y,
-                area.width,
-                area.bottom().saturating_sub(layout.composer_input.y),
-            )),
+            glow_clip: None,
             rim: Some(accent(rim_alpha)),
         });
     }
@@ -2706,18 +2693,18 @@ mod tests {
     }
 
     #[test]
-    fn active_tab_pill_and_composer_focus_light_the_shell() {
+    fn active_tab_pill_and_composer_focus_stay_quiet() {
         let layout = desk_layout(120, 40);
         let palette = ChromePalette::brand();
         let plain = plan_shell_chrome(&layout, palette);
         assert!(
             !keys(&plain).contains(&CHROME_ACTIVE_TAB_KEY),
-            "an idle plan without hints has no lit pill"
+            "an idle plan without hints has no active pill"
         );
         assert!(surface(&plain, CHROME_COMPOSER_KEY).glow.is_none());
 
         let tab = Rect::new(3, layout.top_rail.y, 12, 1);
-        let lit = plan_shell_chrome_with(
+        let active = plan_shell_chrome_with(
             &layout,
             palette,
             ShellChromeHints {
@@ -2728,25 +2715,24 @@ mod tests {
                 ..ShellChromeHints::default()
             },
         );
-        let pill = surface(&lit, CHROME_ACTIVE_TAB_KEY);
+        let pill = surface(&active, CHROME_ACTIVE_TAB_KEY);
         assert_eq!(pill.rect.y, layout.top_rail.y);
         assert_eq!(pill.rect.x, 2, "the pill pads one column each side");
         assert_eq!(pill.rect.width, 14);
-        assert!(pill.z > surface(&lit, CHROME_TOP_KEY).z);
+        assert!(pill.z > surface(&active, CHROME_TOP_KEY).z);
         assert!(pill.z < 0, "even the pill stays behind text");
-        assert_eq!(
-            pill.glow.expect("the active tab emits a soft glow").color.a,
-            35,
-            "the rail glow is kept to half strength"
+        assert!(
+            pill.glow.is_none(),
+            "the active tab is marked by its tinted fill and border, not a halo"
         );
         assert!(pill.rim.is_some());
 
-        let focused = surface(&lit, CHROME_COMPOSER_KEY);
-        assert!(focused.glow.is_some(), "focus lights the composer");
+        let focused = surface(&active, CHROME_COMPOSER_KEY);
+        assert!(focused.glow.is_none(), "focus never lights a halo");
         let plain_rim = surface(&plain, CHROME_COMPOSER_KEY).rim.unwrap().a;
         assert!(focused.rim.unwrap().a > plain_rim);
 
-        let main = surface(&lit, CHROME_MAIN_KEY);
+        let main = surface(&active, CHROME_MAIN_KEY);
         assert!(
             main.glow.is_none(),
             "the main card stays quiet even with the landing page up"
@@ -2759,45 +2745,25 @@ mod tests {
     }
 
     #[test]
-    fn composer_glow_stays_below_its_top_edge_while_the_shadow_fades_up() {
+    fn composer_matches_the_other_shell_cards() {
         let layout = desk_layout(120, 40);
-        let spec = plan_shell_chrome_with(
-            &layout,
-            ChromePalette::brand(),
-            ShellChromeHints {
-                composer_focused: true,
-                composer_busy: true,
-                ..ShellChromeHints::default()
-            },
-        );
+        let spec = plan_shell_chrome(&layout, ChromePalette::brand());
+        let main = surface(&spec, CHROME_MAIN_KEY);
         let composer = surface(&spec, CHROME_COMPOSER_KEY);
-        let glow_clip = composer.glow_clip.expect("composer glow has its own clip");
         assert_eq!(
-            glow_clip.y, layout.composer_input.y,
-            "the accent halo starts at the composer's top edge"
+            (
+                composer.fill,
+                composer.gradient,
+                composer.border,
+                composer.border_gradient
+            ),
+            (main.fill, main.gradient, main.border, main.border_gradient),
+            "the composer shares the main window's surface and border ladder"
         );
-        let canvas = composer.canvas_rect(spec.viewport);
         assert!(
-            canvas.y < composer.rect.y,
-            "the shadow canvas still fades into the gutter above"
+            composer.glow.is_none(),
+            "the composer never outshines the other cards"
         );
-
-        let cell = CellSize {
-            width: 8,
-            height: 16,
-        };
-        let png = render_chrome_png_in(composer, canvas, cell);
-        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
-        let glow_top = u32::from(glow_clip.y.saturating_sub(canvas.y)) * u32::from(cell.height);
-        for y in 0..glow_top.min(decoded.height()) {
-            for x in 0..decoded.width() {
-                let pixel = decoded.get_pixel(x, y);
-                assert!(
-                    pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0,
-                    "only the black shadow may paint above the composer glow at ({x},{y}): {pixel:?}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -2856,10 +2822,9 @@ mod tests {
             assert!(canvas.x >= spec.viewport.x);
             assert!(canvas.right() <= spec.viewport.right());
         }
-        assert!(active_pill.glow.is_some(), "the active pill emits light");
         assert!(
-            hover_pill.glow.is_none(),
-            "hover lifts the surface without a halo"
+            active_pill.glow.is_none() && hover_pill.glow.is_none(),
+            "neither pill emits light"
         );
         assert!(hover_pill.rim.is_some());
         let hover_step = Rgba::from_color(theme::CURSOR_LINE).unwrap();
@@ -2929,7 +2894,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_composer_glow_is_stronger_than_idle_focus() {
+    fn busy_composer_rim_is_stronger_than_idle_focus() {
         let layout = desk_layout(120, 40);
         let palette = ChromePalette::brand();
         let idle = plan_shell_chrome_with(
@@ -2951,8 +2916,7 @@ mod tests {
         );
         let idle = surface(&idle, CHROME_COMPOSER_KEY);
         let busy = surface(&busy, CHROME_COMPOSER_KEY);
-        assert!(busy.glow.unwrap().color.a > idle.glow.unwrap().color.a);
-        assert!(busy.glow.unwrap().blur > idle.glow.unwrap().blur);
+        assert!(idle.glow.is_none() && busy.glow.is_none());
         assert!(busy.rim.unwrap().a > idle.rim.unwrap().a);
     }
 

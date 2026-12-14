@@ -3996,9 +3996,9 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
     let inner = Block::bordered().inner(area);
     if pixel_chrome {
-        // The elevated pixel card is the composer's only border; the cell
-        // border would otherwise sit on top of its accent rim and shadow.
-        frame.render_widget(Block::default().style(theme::elevated()), area);
+        // The pixel card is the composer's only border; the cell border would
+        // otherwise sit on top of its accent rim and shadow.
+        frame.render_widget(Block::default().style(theme::panel()), area);
     } else {
         // Text mode mirrors the pixel rim: an idle composer keeps the neutral
         // steel border, focus moves it to the accent, and a running turn makes
@@ -4015,7 +4015,7 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(border_style)
-            .style(theme::elevated());
+            .style(theme::panel());
         frame.render_widget(block, area);
     }
 
