@@ -963,13 +963,20 @@ what the transcript says and where it is.
 
 `InteractionRegistry` composes those hitboxes with the frame's tab strips and
 trust-rail copy affordances into screen space, rebuilt every frame. Mouse
-resolution is centralized in `App::handle_mouse`: an open overlay wins, then
-active controls, then transcript hitboxes. A press on the transcript starts a
-drag-selection and defers hitbox activation to release, so drag-select always
-wins; hover never starts a selection. `InteractionRegistry::begin_frame` drops
+resolution is centralized in `App::handle_mouse`: an open overlay wins every
+press, then active controls, then transcript hitboxes. A press on the transcript
+starts a drag-selection and defers hitbox activation to release, so drag-select always wins; hover never
+starts a selection. `InteractionRegistry::begin_frame` drops
 hitboxes when the frame size changes, so a resize cannot leave stale controls
 clickable. Copy text is only ever the artifact's plain rows (no escapes or
 decoration).
+
+The one input an overlay does not own is the mouse wheel. A wheel reaches the
+active tab's transcript wherever the pointer lands, so it still scrolls with
+mission control, settings, or the palette open: an overlay owns presses, never the
+wheel, because a wheel moves the same transcript the page keys move. One notch is a
+keyboard page plus `WHEEL_SCROLL_ROWS`, so the wheel crosses both ends
+`PageUp`/`PageDown` reach, and `scroll_by` keeps its tail-following rule intact.
 
 ### Hover, links, pointer shapes, and tooltips
 

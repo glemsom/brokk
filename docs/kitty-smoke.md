@@ -97,6 +97,10 @@ note against `example-mockup.png` when performing this checklist.
       byte-for-byte. Tables wrap by width and keep alignment and row separation.
 - [ ] Links are clickable with the expected pointer shape; unsafe schemes and
       malformed targets are not clickable. Hover never starts a selection.
+- [ ] Scroll the transcript with the mouse wheel over the card, over the rail, and
+      with the palette open. Every notch moves a page and the view stays pinned to
+      the tail at the bottom, exactly as `PgUp`/`PgDn` behave; a notch never selects
+      text or activates a control under the pointer.
 - [ ] Drag-select across prose, code, a link, and a tool card. The copied text is
       exactly the visible plain rows via OSC 52, with no hidden URLs or escapes.
       Drag-select wins over link/card hitboxes.

@@ -245,6 +245,15 @@ pub(crate) enum Dismiss {
 /// Role string that identifies the permanent main orchestrator tab.
 const MAIN_ROLE: &str = "main orchestrator";
 
+/// Rows the transcript moves per mouse-wheel notch on top of one keyboard page,
+/// so a wheel crosses the same two ends PageDown and PageUp reach.
+const WHEEL_SCROLL_ROWS: isize = 3;
+
+/// The main card's bottom-row scroll hint: one source for both the pixel card and
+/// the bordered frame so their hints cannot diverge. It names the wheel because
+/// the wheel scrolls the active tab's transcript wherever the pointer lands.
+const SCROLL_HINT: &str = " drag to copy · wheel/PgDn scroll ";
+
 /// One agent tab in the top rail.
 #[derive(Clone)]
 pub struct AgentTab {
@@ -2208,12 +2217,28 @@ impl App {
 
     /// Handles one mouse event.
     ///
-    /// Resolution order is explicit: an open overlay owns the frame (handled at
-    /// the top), then the shared interaction registry resolves active controls
-    /// and transcript hitboxes by precedence. Drag-selection starts only on a
-    /// press, never on hover, and a drag always copies instead of activating a
+    /// Resolution order is explicit: a mouse wheel is resolved first and scrolls
+    /// the active tab's transcript wherever the pointer lands, so it still works
+    /// with an open overlay; then an overlay owns the frame for every other press;
+    /// then the shared interaction registry resolves active controls and
+    /// transcript hitboxes by precedence. Drag-selection starts only on a press,
+    /// never on hover, and a drag always copies instead of activating a
     /// transcript hitbox under the pointer.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> AppAction {
+        // The wheel is the pointer form of PgUp/PgDn and is resolved before every
+        // overlay: it scrolls the active tab's transcript wherever the pointer
+        // lands, so a wheel over mission control, settings, or the palette still
+        // scrolls. It never starts a selection and never activates the control
+        // under the pointer. A notch covers a keyboard page plus
+        // [`WHEEL_SCROLL_ROWS`], so the wheel crosses the same two ends a page key
+        // crosses; scrolling away from the tail detaches the view and reaching the
+        // tail re-attaches it through [`App::scroll_by`], the rule PgUp/PgDn
+        // already follow.
+        if let Some(delta) = wheel_delta(mouse.kind) {
+            let step = self.layout.main_inner.height.max(1) as isize + WHEEL_SCROLL_ROWS;
+            self.scroll_by(delta * step);
+            return AppAction::None;
+        }
         // The palette is modal for the keyboard; ignore pointer input so a
         // click never starts a transcript selection behind it.
         if self.palette.open {
@@ -3070,6 +3095,17 @@ async fn next_skill_invocation(rx: &mut Option<SkillInvocations>) -> Option<(Str
     }
 }
 
+/// The signed rows one mouse wheel reports: `ScrollUp` above, `ScrollDown`
+/// below. Touchpad axes (`ScrollLeft`/`ScrollRight`) and every other kind report
+/// no rows and are ignored.
+fn wheel_delta(kind: MouseEventKind) -> Option<isize> {
+    match kind {
+        MouseEventKind::ScrollUp => Some(-1),
+        MouseEventKind::ScrollDown => Some(1),
+        _ => None,
+    }
+}
+
 /// Draws one frame and flushes the graphics it planned.
 ///
 /// ratatui performs its autoresize (and the resulting full-screen clear) inside
@@ -3737,10 +3773,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         frame.render_widget(Block::default().style(theme::panel()), area);
         if area.height >= 20 {
             frame.render_widget(
-                Paragraph::new(Span::styled(
-                    " drag to copy · PgUp/PgDn scroll ",
-                    theme::muted(),
-                )),
+                Paragraph::new(Span::styled(SCROLL_HINT, theme::muted())),
                 Rect::new(
                     area.x.saturating_add(1),
                     area.y.saturating_add(area.height.saturating_sub(1)),
@@ -3755,10 +3788,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
             .border_style(theme::border())
             .style(theme::panel());
         if area.height >= 20 {
-            block = block.title_bottom(Line::from(Span::styled(
-                " drag to copy · PgUp/PgDn scroll ",
-                theme::muted(),
-            )));
+            block = block.title_bottom(Line::from(Span::styled(SCROLL_HINT, theme::muted())));
         }
         frame.render_widget(block, area);
     }
@@ -7412,6 +7442,122 @@ mod tests {
             panic!("expected a copy action, got {action:?}");
         };
         assert_eq!(text, app.rendered_rows.join("\n"));
+    }
+
+    /// One mouse-wheel event at a screen position.
+    fn wheel(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    /// The wheel is the pointer form of PgUp/PgDn: whichever cell the pointer
+    /// it moves a keyboard page plus [`WHEEL_SCROLL_ROWS`], crosses the same ends
+    /// a page key crosses, reaches past an open overlay, and touches neither
+    /// selection nor the pointer state the drag-copy path owns.
+    #[test]
+    fn a_wheel_scrolls_the_transcript_wherever_the_pointer_lands() {
+        let mut app = sample_app();
+        let _ = draw(&mut app, 100, 24);
+        app.tabs[0].blocks.push(TranscriptBlock {
+            kind: BlockKind::Tool,
+            body: (0..60)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+        let _ = draw(&mut app, 100, 24);
+        let inner = app.layout.main_inner;
+        let centre = (inner.x + inner.width / 2, inner.y + inner.height / 2);
+
+        // New content pins the view to the tail, like the page-key test.
+        assert!(
+            app.is_following_tail(),
+            "new content keeps the view at the tail"
+        );
+
+        let before = app.scroll;
+        app.handle_mouse(wheel(MouseEventKind::ScrollUp, centre.0, centre.1));
+        let scrolled = app.scroll;
+        assert!(
+            scrolled < before,
+            "the wheel scrolls up: {before} -> {scrolled}"
+        );
+        assert!(
+            !app.is_following_tail(),
+            "a wheel away from the tail detaches the view"
+        );
+
+        // Back to the tail, which re-attaches following.
+        app.handle_mouse(wheel(MouseEventKind::ScrollDown, centre.0, centre.1));
+        assert!(
+            app.is_following_tail(),
+            "a wheel to the tail re-follows the newest rows"
+        );
+
+        // The ends are the ends the page keys reach: the notch leaves the first
+        // row and stays clamped at the last.
+        app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+        app.handle_mouse(wheel(MouseEventKind::ScrollUp, centre.0, centre.1));
+        assert_eq!(
+            app.scroll, 0,
+            "the wheel stays clamped at the first row, like PgUp"
+        );
+        app.handle_mouse(wheel(MouseEventKind::ScrollDown, centre.0, centre.1));
+        assert!(
+            app.scroll > 0,
+            "a notch from the top leaves the first row: {}",
+            app.scroll
+        );
+        let end = app.max_scroll;
+        app.handle_key(key(KeyCode::End, KeyModifiers::NONE));
+        app.handle_mouse(wheel(MouseEventKind::ScrollDown, centre.0, centre.1));
+        assert_eq!(
+            app.scroll, end,
+            "the wheel stays clamped at the last row, like PgDn"
+        );
+
+        // With an overlay open, the wheel still scrolls instead of being swallowed
+        // by the modal card, and it still selects nothing behind it.
+        app.palette.open = true;
+        for (column, row) in [
+            (centre.0, centre.1),
+            (inner.x, inner.y),
+            (
+                inner.right().saturating_sub(1),
+                inner.bottom().saturating_sub(1),
+            ),
+            (app.layout.top_rail.x + 1, app.layout.top_rail.y),
+            (app.viewport.width.saturating_sub(1), 0),
+        ] {
+            let before = app.scroll;
+            app.handle_mouse(wheel(MouseEventKind::ScrollUp, column, row));
+            let scrolled = app.scroll;
+            assert!(
+                scrolled < before || before == 0,
+                "a notch at {column},{row} scrolls up: {before} -> {scrolled}"
+            );
+            assert_eq!(
+                app.selection.clone(),
+                Selection::default(),
+                "the wheel never selects text at {column},{row}"
+            );
+        }
+
+        app.palette.open = false;
+        // Scrolling is never selection, and a notch never changes the pointer
+        // state the drag-copy path owns.
+        assert!(
+            !app.selection.dragging,
+            "the wheel never starts a drag selection"
+        );
+        assert!(
+            app.pending_hitbox.is_none(),
+            "the wheel never arms a transcript control"
+        );
     }
 
     #[test]
