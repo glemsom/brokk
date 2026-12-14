@@ -3515,18 +3515,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // One overlay selection style: filled accent bar with chrome off, foreground
     // emphasis with it on (see `theme::selection`).
     let overlay_selection = theme::selection(pixel_chrome);
-    app.face_rect = pixel_chrome
-        .then(|| trust_panel::face_area(areas.trust))
-        .flatten();
-    let copies = trust_panel::render(
-        frame,
-        areas.trust,
-        &app.trust,
-        trust_highlight,
-        pixel_chrome,
-    );
-    app.trust_copy_hitboxes = copies.copies;
-    app.rail_cards = copies.cards;
+    let rail_plan = trust_panel::plan(areas.trust, &app.trust);
+    app.face_rect = pixel_chrome.then_some(rail_plan.face).flatten();
+    app.trust_copy_hitboxes =
+        trust_panel::render(frame, &rail_plan, &app.trust, trust_highlight, pixel_chrome);
+    app.rail_cards = rail_plan.cards;
     render_composer(frame, &areas, app);
     render_tab_tooltip(frame, app);
     render_skill_picker(frame, &areas, app, overlay_selection);

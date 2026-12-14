@@ -1,10 +1,12 @@
 //! Right-rail trust panel: live telemetry, sandbox posture, session/VCS
 //! provenance, project instructions, skills, and the face image.
 //!
-//! The panel is a pure renderer over [`TrustInfo`]. Values that the provider
-//! has not reported yet render as `—`, never as fabricated zeroes. The rail
-//! also returns [`CopyHitbox`]es for its full session GUID and temp path so the
-//! shell can wire mouse clicks (and a focused-key shortcut) to OSC 52.
+//! [`plan`] owns the rail's fit policy and computes every reserved rectangle
+//! (face, sections, pixel micro-cards) from [`TrustInfo`]; [`render`] is a text
+//! adapter over that plan. Values that the provider has not reported yet render
+//! as `—`, never as fabricated zeroes. The rail also returns [`CopyHitbox`]es
+//! for its full session GUID and temp path so the shell can wire mouse clicks
+//! (and a focused-key shortcut) to OSC 52.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,12 +18,17 @@ use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::graphics::Rgba;
+use super::graphics::{RailCard, Rgba};
 use super::theme;
 use crate::instructions::{InstructionSet, InstructionSource};
 use crate::session::Session;
 
-pub use super::graphics::RailCard;
+/// Stable chrome keys for the trust-rail sections, in reading order.
+pub const KEY_POSTURE: &str = "rail:posture";
+pub const KEY_TELEMETRY: &str = "rail:telemetry";
+pub const KEY_PROVENANCE: &str = "rail:provenance";
+pub const KEY_INSTRUCTIONS: &str = "rail:instructions";
+pub const KEY_SKILLS: &str = "rail:skills";
 
 /// The provenance values with a copy affordance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,13 +60,27 @@ pub struct CopyHitbox {
     pub value: String,
 }
 
-/// Everything the trust rail reports to the shell for one frame.
+/// The trust rail's layout for one frame: the face reservation and every
+/// section rectangle, in reading order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RailRender {
-    /// `[copy]` hitboxes placed by provenance.
-    pub copies: Vec<CopyHitbox>,
-    /// Pixel micro-cards, in reading order.
+pub struct RailPlan {
+    /// The rail rectangle this plan was computed for.
+    pub area: Rect,
+    /// Reserved face rectangle, when the rail can afford one.
+    pub face: Option<Rect>,
+    /// Sections in reading order; each becomes one pixel micro-card.
     pub cards: Vec<RailCard>,
+    /// Whether provenance uses the single-line compact layout.
+    pub provenance_compact: bool,
+}
+
+impl RailPlan {
+    fn card(&self, key: &'static str) -> Option<Rect> {
+        self.cards
+            .iter()
+            .find(|card| card.key == key)
+            .map(|card| card.rect)
+    }
 }
 
 /// Semantic accent for a theme color, with the muted rail color as fallback.
@@ -538,61 +559,24 @@ fn face_height_for(height: u16) -> u16 {
     }
 }
 
-/// The rail rectangle reserved for the face, matching [`render`].
+/// Computes the trust rail's layout for one frame.
 ///
-/// The shell turns this into a pixel placement on the shared graphics layer;
-/// the panel itself only blanks or paints the text fallback.
-pub fn face_area(area: Rect) -> Option<Rect> {
+/// This is the single owner of the fit policy: which sections survive at a
+/// given height, how tall the face is, whether provenance renders compact, and
+/// the exact rectangle of every section. The text renderer and the shell's
+/// pixel-chrome hints both consume this plan.
+pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
+    let mut plan = RailPlan {
+        area,
+        ..RailPlan::default()
+    };
     if area.width < 12 || area.height < 3 {
-        return None;
-    }
-    let inner = Rect::new(
-        area.x.saturating_add(1),
-        area.y.saturating_add(1),
-        area.width.saturating_sub(2),
-        area.height.saturating_sub(2),
-    );
-    let height = face_height_for(inner.height);
-    (height > 0).then(|| Rect::new(inner.x, inner.y, inner.width, height))
-}
-
-fn gap(area: &mut Rect) {
-    if area.height > 0 {
-        area.y = area.y.saturating_add(1);
-        area.height = area.height.saturating_sub(1);
-    }
-}
-
-/// Renders the trust rail into `area`, returning the `[copy]` hitboxes it
-/// placed and the pixel micro-cards the shell should plan behind the sections.
-pub fn render(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    info: &TrustInfo,
-    highlighted_copy: Option<CopyField>,
-    pixel_chrome: bool,
-) -> RailRender {
-    if area.width < 12 || area.height < 3 {
-        return RailRender::default();
+        return plan;
     }
 
-    // The pixel card owns the rail outline when graphics are active. Keep the
-    // same inner rectangle as the text card so the face and cards do not move.
     let inner = Block::bordered().inner(area);
-    if pixel_chrome {
-        frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
-    } else {
-        let outer = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme::border())
-            .style(Style::default().bg(theme::BG));
-        frame.render_widget(outer, area);
-    }
-
     let height = inner.height;
     let mut remaining = inner;
-    let mut copies = Vec::new();
-    let mut cards = Vec::new();
     let size = rail_size(height);
     let compact = size == RailSize::Compact;
 
@@ -602,8 +586,8 @@ pub fn render(
     // first instead of pushing telemetry off the rail.
     let face_height = face_height_for(height);
     if remaining.height > 0 && face_height > 0 {
-        let area = take(&mut remaining, face_height);
-        render_face(frame, area, pixel_chrome);
+        let face = take(&mut remaining, face_height);
+        plan.face = Some(face);
         if size == RailSize::Tall {
             gap(&mut remaining);
         }
@@ -617,12 +601,11 @@ pub fn render(
     };
     if remaining.height >= 3 {
         let area = take(&mut remaining, posture_height);
-        cards.push(RailCard {
-            key: "rail:posture",
+        plan.cards.push(RailCard {
+            key: KEY_POSTURE,
             rect: area,
             accent: accent(sandbox_accent(info.is_sandboxed())),
         });
-        render_posture(frame, area, info, pixel_chrome);
         if !compact {
             gap(&mut remaining);
         }
@@ -637,12 +620,11 @@ pub fn render(
     };
     if remaining.height >= 3 {
         let area = take(&mut remaining, metrics_height);
-        cards.push(RailCard {
-            key: "rail:telemetry",
+        plan.cards.push(RailCard {
+            key: KEY_TELEMETRY,
             rect: area,
             accent: accent(telemetry_accent(info)),
         });
-        render_metrics(frame, area, info, pixel_chrome);
     }
 
     // Provenance (full GUID/path + copy affordances): use the wrapped card
@@ -665,19 +647,12 @@ pub fn render(
             gap(&mut remaining);
         }
         let area = take(&mut remaining, provenance_height);
-        cards.push(RailCard {
-            key: "rail:provenance",
+        plan.cards.push(RailCard {
+            key: KEY_PROVENANCE,
             rect: area,
             accent: accent(provenance_accent(info.is_sandboxed())),
         });
-        copies = render_provenance(
-            frame,
-            area,
-            info,
-            highlighted_copy,
-            compact_provenance,
-            pixel_chrome,
-        );
+        plan.provenance_compact = compact_provenance;
     }
 
     // Project instructions: what repo content is steering the agent, so the
@@ -688,12 +663,11 @@ pub fn render(
     if remaining.height >= needed {
         gap(&mut remaining);
         let area = take(&mut remaining, instructions_height);
-        cards.push(RailCard {
-            key: "rail:instructions",
+        plan.cards.push(RailCard {
+            key: KEY_INSTRUCTIONS,
             rect: area,
             accent: accent(theme::WARN),
         });
-        render_instructions(frame, area, info, pixel_chrome);
     }
 
     // Skills last: useful, but the first card to drop when the doubled face
@@ -703,15 +677,78 @@ pub fn render(
     if remaining.height >= needed {
         gap(&mut remaining);
         let area = take(&mut remaining, skills_height);
-        cards.push(RailCard {
-            key: "rail:skills",
+        plan.cards.push(RailCard {
+            key: KEY_SKILLS,
             rect: area,
             accent: accent(theme::CONTEXT),
         });
+    }
+
+    plan
+}
+
+fn gap(area: &mut Rect) {
+    if area.height > 0 {
+        area.y = area.y.saturating_add(1);
+        area.height = area.height.saturating_sub(1);
+    }
+}
+
+/// Renders the trust rail from its layout plan, returning the `[copy]`
+/// hitboxes placed by provenance.
+pub fn render(
+    frame: &mut Frame<'_>,
+    plan: &RailPlan,
+    info: &TrustInfo,
+    highlighted_copy: Option<CopyField>,
+    pixel_chrome: bool,
+) -> Vec<CopyHitbox> {
+    let area = plan.area;
+    if area.width < 12 || area.height < 3 {
+        return Vec::new();
+    }
+
+    // The pixel card owns the rail outline when graphics are active. Keep the
+    // same inner rectangle as the text card so the face and cards do not move.
+    if pixel_chrome {
+        frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
+    } else {
+        let outer = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::border())
+            .style(Style::default().bg(theme::BG));
+        frame.render_widget(outer, area);
+    }
+
+    if let Some(area) = plan.face {
+        render_face(frame, area, pixel_chrome);
+    }
+
+    if let Some(area) = plan.card(KEY_POSTURE) {
+        render_posture(frame, area, info, pixel_chrome);
+    }
+    if let Some(area) = plan.card(KEY_TELEMETRY) {
+        render_metrics(frame, area, info, pixel_chrome);
+    }
+    let mut copies = Vec::new();
+    if let Some(area) = plan.card(KEY_PROVENANCE) {
+        copies = render_provenance(
+            frame,
+            area,
+            info,
+            highlighted_copy,
+            plan.provenance_compact,
+            pixel_chrome,
+        );
+    }
+    if let Some(area) = plan.card(KEY_INSTRUCTIONS) {
+        render_instructions(frame, area, info, pixel_chrome);
+    }
+    if let Some(area) = plan.card(KEY_SKILLS) {
         render_skills(frame, area, info, pixel_chrome);
     }
 
-    RailRender { copies, cards }
+    copies
 }
 
 fn render_face(frame: &mut Frame<'_>, area: Rect, face_pixels: bool) {
@@ -1561,7 +1598,8 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = super::super::layout(frame.area(), 2).trust;
-                render(frame, area, info, None, false);
+                let rail = plan(area, info);
+                render(frame, &rail, info, None, false);
             })
             .unwrap();
         buffer_text(terminal.backend().buffer())
@@ -1769,7 +1807,8 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = super::super::layout(frame.area(), 2).trust;
-                hitboxes = render(frame, area, &info, None, false).copies;
+                let rail = plan(area, &info);
+                hitboxes = render(frame, &rail, &info, None, false);
             })
             .unwrap();
 
@@ -1817,17 +1856,74 @@ mod tests {
     }
 
     #[test]
-    fn face_area_matches_the_reserved_rows_and_is_none_when_too_small() {
+    fn plan_reserves_the_face_rows_and_gives_none_when_too_small() {
         let area = Rect::new(80, 1, 40, 24);
-        let face = face_area(area).expect("rail reserves a face");
+        let rail = plan(area, &info("bubblewrap"));
+        let face = rail.face.expect("rail reserves a face");
         assert_eq!(face.x, area.x + 1);
         assert_eq!(face.y, area.y + 1);
         assert_eq!(face.width, area.width - 2);
         assert_eq!(face.height, face_height_for(area.height - 2));
         assert!(face.bottom() < area.bottom());
 
-        assert_eq!(face_area(Rect::new(0, 0, 8, 4)), None);
-        assert_eq!(face_area(Rect::new(0, 0, 40, 3)), None);
+        assert_eq!(plan(Rect::new(0, 0, 8, 4), &info("bubblewrap")).face, None);
+        assert_eq!(plan(Rect::new(0, 0, 40, 3), &info("bubblewrap")).face, None);
+    }
+
+    #[test]
+    fn plan_drops_low_priority_sections_before_core_telemetry() {
+        let area = Rect::new(0, 0, 40, 20);
+        let rail = plan(area, &populated());
+        let keys: Vec<&str> = rail.cards.iter().map(|card| card.key).collect();
+        assert_eq!(keys, vec![KEY_POSTURE, KEY_TELEMETRY]);
+        assert!(rail.face.is_some());
+        for card in &rail.cards {
+            assert!(area.contains(card.rect.as_position()));
+            assert!(card.rect.right() <= area.right());
+            assert!(card.rect.bottom() <= area.bottom());
+        }
+    }
+
+    #[test]
+    fn plan_keeps_provenance_copy_layout_inside_a_compact_rail() {
+        let area = Rect::new(0, 0, 40, 34);
+        let rail = plan(area, &populated());
+        let provenance = rail
+            .cards
+            .iter()
+            .find(|card| card.key == KEY_PROVENANCE)
+            .expect("mid rail keeps provenance");
+        assert_eq!(provenance.rect.height, 8);
+        assert!(rail.provenance_compact);
+
+        let tall = plan(Rect::new(0, 0, 40, 50), &populated());
+        let tall_provenance = tall
+            .cards
+            .iter()
+            .find(|card| card.key == KEY_PROVENANCE)
+            .expect("tall rail keeps provenance");
+        assert!(tall_provenance.rect.height > provenance.rect.height);
+        assert!(!tall.provenance_compact);
+    }
+
+    #[test]
+    fn plan_sections_never_overlap_and_follow_reading_order() {
+        for height in [20u16, 24, 30, 40, 50, 70] {
+            let rail = plan(Rect::new(4, 1, 40, height), &populated());
+            let mut cursor = rail.area.y + 1;
+            if let Some(face) = rail.face {
+                assert!(face.y >= cursor);
+                cursor = face.bottom();
+            }
+            for card in &rail.cards {
+                assert!(
+                    card.rect.y >= cursor,
+                    "height {height}: {} overlaps the previous section",
+                    card.key
+                );
+                cursor = card.rect.bottom();
+            }
+        }
     }
 
     #[test]
@@ -1913,7 +2009,8 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = super::super::layout(frame.area(), 2).trust;
-                render(frame, area, info, None, true);
+                let rail = plan(area, info);
+                render(frame, &rail, info, None, true);
             })
             .unwrap();
         buffer_text(terminal.backend().buffer())
@@ -1924,14 +2021,15 @@ mod tests {
         width: u16,
         height: u16,
         pixel_chrome: bool,
-    ) -> (String, RailRender) {
+    ) -> (String, Vec<CopyHitbox>) {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut result = None;
         terminal
             .draw(|frame| {
                 let area = super::super::layout(frame.area(), 2).trust;
-                result = Some(render(frame, area, info, None, pixel_chrome));
+                let rail = plan(area, info);
+                result = Some(render(frame, &rail, info, None, pixel_chrome));
             })
             .unwrap();
         (
@@ -1941,59 +2039,60 @@ mod tests {
     }
 
     #[test]
-    fn rail_render_exposes_a_semantic_micro_card_per_section() {
-        let (_, render) = render_at(&populated(), 180, 70, true);
-        let keys: Vec<&str> = render.cards.iter().map(|card| card.key).collect();
+    fn plan_exposes_a_semantic_micro_card_per_section() {
+        let area = Rect::new(0, 0, 40, 68);
+        let rail = plan(area, &populated());
+        let keys: Vec<&str> = rail.cards.iter().map(|card| card.key).collect();
         assert_eq!(
             keys,
             vec![
-                "rail:posture",
-                "rail:telemetry",
-                "rail:provenance",
-                "rail:instructions",
-                "rail:skills"
+                KEY_POSTURE,
+                KEY_TELEMETRY,
+                KEY_PROVENANCE,
+                KEY_INSTRUCTIONS,
+                KEY_SKILLS
             ],
             "every section is a micro-card in reading order"
         );
 
-        let accents: Vec<Rgba> = render.cards.iter().map(|card| card.accent).collect();
+        let accents: Vec<Rgba> = rail.cards.iter().map(|card| card.accent).collect();
         for pair in accents.windows(2) {
             assert_ne!(pair[0], pair[1], "each section carries its own accent");
         }
         assert_eq!(
-            render.cards[0].accent,
+            rail.cards[0].accent,
             Rgba::from_color(theme::HEALTHY).unwrap(),
             "sandbox posture is healthy green"
         );
         assert_eq!(
-            render.cards[2].accent,
+            rail.cards[2].accent,
             Rgba::from_color(theme::ACCENT_DIM).unwrap(),
             "sandboxed provenance is the quiet accent"
         );
         assert_eq!(
-            render.cards[3].accent,
+            rail.cards[3].accent,
             Rgba::from_color(theme::WARN).unwrap(),
             "instructions carry the warning hue: repo content steers the agent"
         );
         assert_eq!(
-            render.cards[4].accent,
+            rail.cards[4].accent,
             Rgba::from_color(theme::CONTEXT).unwrap(),
             "skills keep the context hue"
         );
 
         // Cards stay inside the rail and keep a printable height.
-        for card in &render.cards {
+        for card in &rail.cards {
             assert!(card.rect.width > 0 && card.rect.height >= 3, "{card:?}");
         }
         assert!(
-            render
-                .cards
+            rail.cards
                 .windows(2)
                 .all(|pair| pair[0].rect.y + pair[0].rect.height <= pair[1].rect.y),
             "micro-cards never overlap: {:?}",
-            render.cards
+            rail.cards
         );
-        assert_eq!(render.copies.len(), 2, "copy affordances survive");
+        let (_, copies) = render_at(&populated(), 180, 70, true);
+        assert_eq!(copies.len(), 2, "copy affordances survive");
     }
 
     #[test]
@@ -2004,7 +2103,9 @@ mod tests {
             ("CLAUDE.md".to_string(), InstructionSource::Workspace, true),
         ];
 
-        let (text, render) = render_at(&info, 180, 70, false);
+        let (text, _) = render_at(&info, 180, 70, false);
+        let area = super::super::layout(Rect::new(0, 0, 180, 70), 2).trust;
+        let rail = plan(area, &info);
 
         assert!(text.contains("INSTRUCTIONS"), "{text}");
         assert!(text.contains("AGENTS.md"), "{text}");
@@ -2015,11 +2116,8 @@ mod tests {
         );
         assert!(text.contains("(capped)"), "a capped file says so: {text}");
         assert!(
-            render
-                .cards
-                .iter()
-                .any(|card| card.key == "rail:instructions"),
-            "the card is exposed to the shell"
+            rail.cards.iter().any(|card| card.key == KEY_INSTRUCTIONS),
+            "the section is exposed to the shell"
         );
     }
 
@@ -2091,15 +2189,14 @@ mod tests {
     fn pixel_mode_preserves_the_copy_hitboxes() {
         let (_, text) = render_at(&populated(), 180, 50, false);
         let (_, pixel) = render_at(&populated(), 180, 50, true);
-        let copies = |render: &RailRender| {
-            render
-                .copies
+        let copies = |copies: &[CopyHitbox]| {
+            copies
                 .iter()
                 .map(|copy| (copy.field, copy.rect, copy.value.clone()))
                 .collect::<Vec<_>>()
         };
         assert_eq!(copies(&pixel), copies(&text));
-        assert_eq!(pixel.copies.len(), 2);
+        assert_eq!(pixel.len(), 2);
     }
 
     #[test]
