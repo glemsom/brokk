@@ -62,9 +62,17 @@ signal is reported as `killed by signal <n>`.
 - Filter in the command: drop blanks, banners, imports, and generated or
   vendored blocks you were not asked about; keep comments that are the content
   (doc strings, rationale).
-- Edit with Python `Path.read_text()` / `Path.write_text()`; assert the anchor
-  appears exactly once (`assert count == 1`). On `AssertionError`, re-read the
-  fresh file first — a partial write may have landed.
+- Use small, literal, stable anchors unlikely to be reformatted; re-read the
+  fresh file before retrying after any failure.
+- Make each edit invocation atomic: read the fresh file, assert every anchor
+  matches exactly once, then write once. On failure, write nothing.
+- Avoid nested escaping for anchors containing quotes, backslashes, or
+  newlines; write the patch script via a quoted heredoc or use a form that
+  preserves the text literally.
+- Chain follow-up commands with `&&` or start with `set -euo pipefail` so a
+  failed edit cannot be masked by a later command's exit code.
+- Apply edits to the same file sequentially; never edit from a stale read or
+  assume a failed script partially wrote.
 - New files and rewrites: `cat <<'EOF' > file` heredocs.
 
 ## Web Access
