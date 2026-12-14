@@ -88,6 +88,13 @@ pub enum AgentEvent {
     Done,
 }
 
+/// The emitted notice that marks a turn stopped early (Esc).
+const INTERRUPTED_NOTICE: &str = "interrupted";
+
+/// The marker appended to a committed segment on the interruption path. The
+/// bracket keeps it readable as markup rather than as something the model said.
+const INTERRUPTED_MARKER: &str = "[interrupted]";
+
 /// A running (or finished) turn.
 pub struct AgentHandle {
     /// Stream of events for this turn.
@@ -331,7 +338,7 @@ async fn drive_turn(
 
     loop {
         if cancel.is_cancelled() {
-            finish_interrupted(params, inner, tx, "");
+            commit_assistant_segment(params, inner, tx, "", true);
             return Ok(());
         }
 
@@ -419,35 +426,29 @@ async fn drive_turn(
         let interrupted = interrupted || cancel.is_cancelled();
 
         if interrupted {
-            finish_interrupted(params, inner, tx, &text);
+            commit_assistant_segment(params, inner, tx, &text, true);
             return Ok(());
         }
 
         if let Some(message) = stream_error {
-            if !text.is_empty() {
-                append_assistant_text(params, inner, tx, &text);
-            }
+            commit_assistant_segment(params, inner, tx, &text, false);
             return Err(message);
         }
 
         match task_result {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                if !text.is_empty() {
-                    append_assistant_text(params, inner, tx, &text);
-                }
+                commit_assistant_segment(params, inner, tx, &text, false);
                 return Err(format!("provider error: {error:#}"));
             }
             Err(join_error) => {
-                if !text.is_empty() {
-                    append_assistant_text(params, inner, tx, &text);
-                }
+                commit_assistant_segment(params, inner, tx, &text, false);
                 return Err(format!("provider task failed: {join_error}"));
             }
         }
 
         if calls.is_empty() {
-            append_assistant_text(params, inner, tx, &text);
+            commit_assistant_segment(params, inner, tx, &text, false);
             record_usage_base(inner, usage);
             return Ok(());
         }
@@ -475,7 +476,7 @@ async fn drive_turn(
         }
 
         if cancel.is_cancelled() {
-            finish_interrupted(params, inner, tx, "");
+            commit_assistant_segment(params, inner, tx, "", true);
             return Ok(());
         }
     }
@@ -585,17 +586,33 @@ fn invalid_tool_call(
     Ok(())
 }
 
-/// Appends a partial assistant message and tells the UI it was interrupted.
-fn finish_interrupted(
+/// Ends a streamed assistant text segment.
+///
+/// This is the only place an assistant text segment is committed, so every way
+/// a segment can end — final answer, mid-turn narration before tool calls,
+/// interruption, and a failed provider — records exactly one history message,
+/// one transcript event, and one [`AgentEvent::AssistantComplete`]. A segment
+/// is announced to the UI at most once, and the interruption marker never rides
+/// along with the text: it is a separate notice on the interruption path only.
+fn commit_assistant_segment(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
     tx: &mpsc::UnboundedSender<AgentEvent>,
     text: &str,
+    interrupted: bool,
 ) {
-    let content = if text.trim().is_empty() {
-        "[interrupted]".to_string()
+    let trimmed = text.trim();
+    if trimmed.is_empty() && !interrupted {
+        // Nothing was said: no segment to commit and nothing to tell the UI.
+        return;
+    }
+
+    let content = if trimmed.is_empty() {
+        INTERRUPTED_MARKER.to_string()
+    } else if interrupted {
+        format!("{text}\n\n{INTERRUPTED_MARKER}")
     } else {
-        format!("{text}\n\n[interrupted]")
+        text.to_string()
     };
     {
         let mut state = lock_state(inner);
@@ -604,24 +621,12 @@ fn finish_interrupted(
             .push(ChatMessage::text(Role::Assistant, content.clone()));
     }
     record_or_warn(&params.session, TranscriptEvent::assistant_message(content));
-    if !text.is_empty() {
+    if !trimmed.is_empty() {
         let _ = tx.send(AgentEvent::AssistantComplete(text.to_string()));
     }
-    let _ = tx.send(AgentEvent::Notice("interrupted".to_string()));
-}
-
-fn append_assistant_text(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    tx: &mpsc::UnboundedSender<AgentEvent>,
-    text: &str,
-) {
-    {
-        let mut state = lock_state(inner);
-        state.history.push(ChatMessage::text(Role::Assistant, text));
+    if interrupted {
+        let _ = tx.send(AgentEvent::Notice(INTERRUPTED_NOTICE.to_string()));
     }
-    record_or_warn(&params.session, TranscriptEvent::assistant_message(text));
-    let _ = tx.send(AgentEvent::AssistantComplete(text.to_string()));
 }
 
 fn record_usage_base(inner: &Arc<Mutex<AgentState>>, usage: Option<Usage>) {
@@ -837,6 +842,16 @@ mod tests {
                         .unwrap()
                         .to_string()
                 })
+                .collect()
+        }
+
+        /// The assistant texts recorded in the session transcript, in order.
+        fn transcript_assistant_messages(&self) -> Vec<String> {
+            let text = std::fs::read_to_string(self.session.transcript_path()).unwrap_or_default();
+            text.lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|line| line["type"] == serde_json::json!("assistant_message"))
+                .filter_map(|line| line["content"].as_str().map(str::to_string))
                 .collect()
         }
     }
@@ -1509,6 +1524,156 @@ mod tests {
                 Some((1234, 0))
             ) > 1234
         );
+    }
+
+    /// The committed assistant texts, in the order they were committed.
+    fn committed(runtime: &AgentRuntime) -> Vec<String> {
+        runtime
+            .history()
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .map(|message| message.content.clone())
+            .collect()
+    }
+
+    /// Every path that ends an assistant text segment commits it once.
+    ///
+    /// The three ways a text segment ends — final answer, mid-stream interrupt,
+    /// and a provider failure — must produce the same commitment shape: exactly
+    /// one `AssistantComplete`, exactly one `assistant_message` in history, and
+    /// the interruption marker only on the interrupt path. Ticket 02 reuses this
+    /// step mid-turn, so the shape has to hold for callers added later.
+    #[tokio::test]
+    async fn every_path_that_ends_assistant_text_commits_it_once_and_only_once() {
+        const EXPECTED_INTERRUPTED: &str = "partial answer\n\n[interrupted]";
+
+        // Normal completion: the text commits, and nothing is marked interrupted.
+        let completed = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("the answer"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = completed.runtime(provider);
+        let mut handle = runtime.spawn_turn("ask".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert_eq!(
+            completions(&events),
+            vec!["the answer".to_string()],
+            "final answer did not commit exactly once: {events:?}"
+        );
+        assert_eq!(
+            committed(&runtime),
+            vec!["the answer".to_string()],
+            "final answer was not recorded exactly once"
+        );
+        assert_eq!(
+            completed.transcript_assistant_messages(),
+            vec!["the answer".to_string()],
+            "the final answer was not recorded in the transcript exactly once"
+        );
+        assert_eq!(
+            interruption_marker(&events),
+            None,
+            "a completed turn was marked interrupted: {events:?}"
+        );
+
+        // Mid-stream interrupt: partial text plus the interruption marker.
+        let interrupted = Harness::new(Posture::Unsafe);
+        let interrupted_runtime = interrupted.runtime(Arc::new(SlowProvider));
+        let mut handle = interrupted_runtime
+            .spawn_turn("answer".to_string())
+            .unwrap();
+        let mut interrupted_events = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            if matches!(event, AgentEvent::TextDelta(_)) {
+                handle.cancel.cancel();
+            }
+            let done = matches!(event, AgentEvent::Done);
+            interrupted_events.push(event);
+            if done {
+                break;
+            }
+        }
+        handle.join.await.unwrap();
+
+        assert_eq!(
+            completions(&interrupted_events),
+            vec!["partial answer".to_string()],
+            "partial text did not commit exactly once: {interrupted_events:?}"
+        );
+        assert_eq!(
+            committed(&interrupted_runtime),
+            vec![EXPECTED_INTERRUPTED.to_string()],
+            "the partial text and its marker must be one committed segment"
+        );
+        assert_eq!(
+            interrupted.transcript_assistant_messages(),
+            vec![EXPECTED_INTERRUPTED.to_string()],
+            "the interrupted turn's partial text was not recorded exactly once"
+        );
+        assert_eq!(
+            interruption_marker(&interrupted_events),
+            Some("interrupted".to_string()),
+            "the interrupted turn announced no marker: {interrupted_events:?}"
+        );
+
+        // Provider failure before any text: nothing is invented for the UI.
+        let failed = Harness::new(Posture::Unsafe);
+        let failed_runtime = failed.runtime(MockProvider::new(vec![Script::Error(
+            "network is down".to_string(),
+        )]));
+        let mut handle = failed_runtime.spawn_turn("ask".to_string()).unwrap();
+        let mut failed_events = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            failed_events.push(event);
+            if done {
+                break;
+            }
+        }
+        handle.join.await.unwrap();
+
+        assert_eq!(
+            completions(&failed_events),
+            Vec::<String>::new(),
+            "a failed provider committed text it never streamed: {failed_events:?}"
+        );
+        assert_eq!(
+            committed(&failed_runtime),
+            Vec::<String>::new(),
+            "a failed provider recorded assistant text it never streamed"
+        );
+        assert_eq!(
+            failed.transcript_assistant_messages(),
+            Vec::<String>::new(),
+            "a failed provider recorded transcript text it never streamed"
+        );
+        assert_eq!(
+            interruption_marker(&failed_events),
+            None,
+            "a provider failure was reported as an interrupt: {failed_events:?}"
+        );
+    }
+
+    /// The assistant answers a turn committed to the UI, in order.
+    fn completions(events: &[AgentEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::AssistantComplete(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The interruption notice, if the turn announced one.
+    fn interruption_marker(events: &[AgentEvent]) -> Option<String> {
+        events.iter().find_map(|event| match event {
+            AgentEvent::Notice(message) if message == "interrupted" => Some(message.clone()),
+            _ => None,
+        })
     }
 
     fn wait_until_gone(pid: i32, limit: Duration) -> bool {
