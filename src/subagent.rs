@@ -324,6 +324,7 @@ impl SubagentManager {
             config: frozen_config,
             system_prompt,
             initial_context,
+            skills_catalog: self.params.skills_catalog.clone(),
         });
         let handle = runtime
             .spawn_turn(prompt.clone())
@@ -1461,6 +1462,7 @@ mod tests {
             config: Arc::new(RwLock::new(parent_config)),
             system_prompt: "parent stable system".to_string(),
             initial_context: "parent-only context".to_string(),
+            skills_catalog: catalog.to_string(),
         });
         let parent_before = parent.history();
 
@@ -1519,6 +1521,76 @@ mod tests {
                 !transcript.contains("Run tests with devbox."),
                 "{transcript}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_runtimes_track_catalog_changes_independently() {
+        let provider = RecordingProvider::new();
+        let mut harness = Harness::new(provider.clone());
+
+        let first = harness.manager.spawn("first job".to_string()).unwrap();
+        let first_info = harness.drain_spawned().expect("first spawned tab");
+        harness.manager.wait(&first.id).await.unwrap();
+
+        let second = harness.manager.spawn("second job".to_string()).unwrap();
+        let second_info = harness.drain_spawned().expect("second spawned tab");
+        harness.manager.wait(&second.id).await.unwrap();
+
+        let updated_catalog = "- deploy — Deploy the app to staging\n- review — Review a change";
+        first_info
+            .runtime
+            .set_skill_catalog(updated_catalog.to_string());
+
+        for (runtime, prompt) in [
+            (&first_info.runtime, "first follow up"),
+            (&second_info.runtime, "second follow up"),
+        ] {
+            let mut handle = runtime.spawn_turn(prompt.to_string()).unwrap();
+            while let Some(event) = handle.events.recv().await {
+                if matches!(event, AgentEvent::Done) {
+                    break;
+                }
+            }
+            handle.join.await.unwrap();
+        }
+
+        let requests = provider
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(requests.len(), 4);
+        let catalog_notes = |request: &ProviderRequest| -> Vec<String> {
+            request
+                .messages
+                .iter()
+                .filter(|message| {
+                    message.content.starts_with(crate::meter::HARNESS_PREFIX)
+                        && message.content.contains("skills catalog updated")
+                })
+                .map(|message| message.content.clone())
+                .collect()
+        };
+        assert!(catalog_notes(&requests[0]).is_empty());
+        assert!(catalog_notes(&requests[1]).is_empty());
+        let first_notes = catalog_notes(&requests[2]);
+        assert_eq!(first_notes.len(), 1, "{:?}", requests[2].messages);
+        assert_eq!(
+            first_notes[0],
+            crate::prompt::catalog_update_note(updated_catalog)
+        );
+        assert!(
+            catalog_notes(&requests[3]).is_empty(),
+            "a sibling subagent runtime must not inherit another runtime's catalog change: {:?}",
+            requests[3].messages
+        );
+        for request in &requests {
+            assert!(request.system.contains("initial context message"));
+            assert!(!request.system.contains("review — Review a change"));
+            assert!(!request
+                .system
+                .contains("deploy — Deploy the app to staging"));
         }
     }
 

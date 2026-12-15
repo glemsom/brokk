@@ -1950,14 +1950,23 @@ impl App {
             return;
         }
         self.clear_inline_images();
-        let mut loader = self
-            .deps
-            .skills
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.picker.open(&mut loader);
-        // A catalog rescan never edits the stable system prompt. Delivering
-        // catalog changes is a runtime turn-boundary concern.
+        let catalog = {
+            let mut loader = self
+                .deps
+                .skills
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.picker.open(&mut loader);
+            loader.catalog()
+        };
+        // A catalog rescan never edits the stable system prompt. Each live
+        // runtime records the new catalog and delivers one compact harness
+        // note at its next turn boundary only if it changed.
+        for tab in &mut self.tabs {
+            if let Some(runtime) = &tab.runtime {
+                runtime.set_skill_catalog(catalog.clone());
+            }
+        }
     }
 
     /// Looks up a skill by name in the shared loader.
@@ -2767,6 +2776,7 @@ impl App {
             config: self.deps.config.clone(),
             system_prompt: self.deps.system_prompt.clone(),
             initial_context: crate::prompt::initial_context(&self.deps.instructions, &catalog),
+            skills_catalog: catalog,
         });
         self.tabs[index].runtime = Some(runtime);
     }
@@ -2852,11 +2862,21 @@ impl App {
             }
         }
         self.ensure_runtime(index);
+        let catalog = self
+            .deps
+            .skills
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .catalog();
         let runtime = self.tabs[index]
             .runtime
             .as_ref()
             .expect("runtime was just ensured")
             .clone();
+        // New-turn catalog check: record the current catalog so the runtime can
+        // emit a single harness update note at this turn boundary if it differs
+        // from what was last delivered. This never touches the system prompt.
+        runtime.set_skill_catalog(catalog);
         let handle = if parts.is_empty() {
             runtime.spawn_turn(prompt)?
         } else {
@@ -10221,6 +10241,7 @@ mod tests {
                 &app.deps.instructions,
                 &crate::prompt::empty_catalog(),
             ),
+            skills_catalog: crate::prompt::empty_catalog(),
         });
         SubagentTabInfo {
             id: id.to_string(),
@@ -11711,6 +11732,142 @@ mod tests {
             !transcript.contains("Harness-generated initial context"),
             "{transcript}"
         );
+    }
+
+    #[tokio::test]
+    async fn mid_session_catalog_update_note_is_delivered_at_the_next_turn_without_system_prompt_churn(
+    ) {
+        let mut app = app_with_fixture_skill();
+        app.deps.system_prompt = crate::prompt::system_prompt(
+            &app.deps.workspace,
+            &app.deps.sandbox,
+            crate::config::PromptProfile::Lean,
+        );
+        let provider = RequestRecordingProvider::new();
+        let factory_provider = provider.clone();
+        app.deps.provider_factory =
+            Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+        let mut run_turn = async |app: &mut App, prompt: &str| {
+            app.start_turn(prompt.to_string(), &tx).unwrap();
+            while let Some((index, event)) = rx.recv().await {
+                let done = matches!(event, AgentEvent::Done);
+                app.apply_agent_event(index, event);
+                if done {
+                    break;
+                }
+            }
+        };
+
+        // Turn 1 delivers the initial context with the deploy catalog.
+        run_turn(&mut app, "first prompt").await;
+
+        // An unchanged rescan adds no note on turn 2.
+        app.open_skill_picker();
+        run_turn(&mut app, "second prompt").await;
+
+        // Add a new skill, rescan via the picker, then start turn 3.
+        let review = app.deps.workspace.join(".agents/skills/review");
+        std::fs::create_dir_all(&review).unwrap();
+        std::fs::write(
+            review.join(crate::skills::SKILL_FILE),
+            "---\nname: review\ndescription: Review a change\n---\n\nReview the diff.\n",
+        )
+        .unwrap();
+        app.open_skill_picker();
+        run_turn(&mut app, "third prompt").await;
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        let stable_system = requests[0].system.clone();
+        assert!(stable_system.contains("initial context message"));
+        for request in &requests {
+            assert_eq!(
+                request.system, stable_system,
+                "the system prompt must stay byte-stable across catalog changes"
+            );
+            let initial = &request.messages[0];
+            assert_eq!(initial.role, crate::provider::Role::User);
+            assert!(
+                initial
+                    .content
+                    .contains("deploy — Deploy the app to staging"),
+                "{}",
+                initial.content
+            );
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| message.content == initial.content)
+                    .count(),
+                1,
+                "exactly one initial context message per request"
+            );
+        }
+
+        let catalog_notes = |request: &ProviderRequest| -> Vec<String> {
+            request
+                .messages
+                .iter()
+                .filter(|message| {
+                    message.content.starts_with(crate::meter::HARNESS_PREFIX)
+                        && message.content.contains("skills catalog updated")
+                })
+                .map(|message| message.content.clone())
+                .collect()
+        };
+        assert!(catalog_notes(&requests[0]).is_empty());
+        assert!(
+            catalog_notes(&requests[1]).is_empty(),
+            "an unchanged catalog must not add an update note"
+        );
+        let notes = catalog_notes(&requests[2]);
+        assert_eq!(notes.len(), 1, "{:?}", requests[2].messages);
+        let note_message = requests[2]
+            .messages
+            .iter()
+            .find(|message| message.content == notes[0])
+            .unwrap();
+        assert_eq!(note_message.role, crate::provider::Role::System);
+        assert!(
+            notes[0].contains("review — Review a change"),
+            "{}",
+            notes[0]
+        );
+        let update_index = requests[2]
+            .messages
+            .iter()
+            .position(|message| message.content == notes[0])
+            .unwrap();
+        let third_prompt_index = requests[2]
+            .messages
+            .iter()
+            .position(|message| message.content == "third prompt")
+            .unwrap();
+        assert!(update_index < third_prompt_index);
+        assert!(
+            !requests[0].messages[0]
+                .content
+                .contains("review — Review a change"),
+            "the initial context keeps the catalog delivered at runtime creation"
+        );
+
+        let tab = &app.tabs[0];
+        assert!(
+            !tab.blocks.iter().any(|block| {
+                block.body.contains("skills catalog updated")
+                    || block.body.contains("Review a change")
+            }),
+            "catalog update notes must not be visible transcript blocks"
+        );
+        let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
+        assert!(
+            !transcript.contains("skills catalog updated"),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("Review a change"), "{transcript}");
     }
 
     #[tokio::test]
