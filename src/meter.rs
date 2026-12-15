@@ -2,6 +2,33 @@
 
 use std::time::Duration;
 
+use crate::provider::Usage;
+
+/// Prefix shared by every harness-generated context note.
+pub const HARNESS_PREFIX: &str = "[harness]";
+
+/// Cumulative provider-reported token usage for one runtime.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UsageTotals {
+    /// Cumulative input tokens.
+    pub input_tokens: u64,
+    /// Cumulative cached input tokens (zero when absent).
+    pub cached_input_tokens: u64,
+    /// Cumulative output tokens.
+    pub output_tokens: u64,
+}
+
+impl UsageTotals {
+    /// Applies one provider round trip's usage snapshot.
+    pub fn apply(&mut self, usage: &Usage) {
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(usage.cached_tokens.unwrap_or(0));
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+    }
+}
+
 /// Inputs to the single status-line formatter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeterSnapshot {
@@ -34,19 +61,19 @@ pub fn context_percent(used: usize, window: usize) -> usize {
 pub fn format_status_line(snapshot: &MeterSnapshot) -> String {
     let minutes = snapshot.elapsed.as_secs_f64() / 60.0;
     format!(
-        "[harness] turn {} | context {}/{} tokens ({}%) | total in {} (cached {}) out {} | {:.1} min elapsed",
+        "{HARNESS_PREFIX} turn {} | context {}/{} tokens ({}%) | total in {} (cached {}) out {} | {:.1} min elapsed",
         snapshot.turn,
-        grouped(snapshot.context_tokens as u64),
-        grouped(snapshot.context_window as u64),
+        group_thousands(snapshot.context_tokens as u64),
+        group_thousands(snapshot.context_window as u64),
         context_percent(snapshot.context_tokens, snapshot.context_window),
-        grouped(snapshot.input_tokens),
-        grouped(snapshot.cached_input_tokens),
-        grouped(snapshot.output_tokens),
+        group_thousands(snapshot.input_tokens),
+        group_thousands(snapshot.cached_input_tokens),
+        group_thousands(snapshot.output_tokens),
         minutes,
     )
 }
 
-fn grouped(value: u64) -> String {
+fn group_thousands(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, ch) in digits.chars().enumerate() {

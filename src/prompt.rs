@@ -349,7 +349,10 @@ mod tests {
     fn documents_the_harness_status_meter() {
         let text = render(&fixture());
 
-        assert!(text.contains("[harness] turn"), "{text}");
+        assert!(
+            text.contains(&format!("{} turn", crate::meter::HARNESS_PREFIX)),
+            "{text}"
+        );
         assert!(text.contains("context"), "{text}");
         assert!(text.contains("cached"), "{text}");
         assert!(text.contains("min elapsed"), "{text}");

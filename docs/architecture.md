@@ -498,15 +498,27 @@ Token estimates live beside the loop as `estimate_text_tokens`,
 `estimate_messages_tokens`, `context_estimate`, and `context_threshold` (public
 so the TUI/tests can reason about them).
 
-After every provider round trip (tool-call round, final reply, interrupt, or
-provider error) the runtime appends one harness-owned `Role::System` status
-note in the shape `[harness] turn N | context X/Y tokens (P%) | total in A
-(cached C) out B | M min elapsed`. The note uses the context estimator
-calibrated by the last reported usage, cumulative provider-reported token totals
-(the runtime owns these counters; child/subagent runtimes start at zero), and
-wall-clock elapsed time from runtime creation. Notes are model context only:
-they are not UI events and are not written to the audit transcript. Formatting
-lives in `meter::format_status_line`.
+After every provider round trip (tool-call round, final reply, interrupt,
+provider error, or a provider that hangs past cancellation) the loop reaches a
+single post-round bookkeeping point that commits the assistant segment, applies
+that round's latest `Usage` snapshot once to a per-runtime `meter::UsageTotals`
+(gateways may repeat cumulative usage per chunk), runs any tool calls, and
+appends exactly one harness-owned `Role::System` status note in the shape
+`[harness] turn N | context X/Y tokens (P%) | total in A (cached C) out B | M
+min elapsed`. The note is model context only: it is never a UI event and is not
+written to the audit transcript.
+
+The meter seam lives in `src/meter.rs`: `HARNESS_PREFIX` is the shared
+`[harness]` note prefix, `UsageTotals` owns cumulative input/cached/output
+counters with `apply(usage)`, `MeterSnapshot` is the pure formatter input,
+`context_percent(used, window)` clamps the displayed percentage to 0–100, and
+`format_status_line(&MeterSnapshot)` renders the single line. The context figure
+estimates the next provider request including the note being appended, iterating
+the rendered note and estimate to a fixed point (bounded) so the reported number
+reflects the line the model actually sees. It uses the context estimator
+calibrated by the last reported usage base plus messages added since, and
+wall-clock elapsed time from runtime creation; child/subagent runtimes own
+independent totals starting at zero.
 
 ### tui
 

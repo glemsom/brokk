@@ -566,8 +566,18 @@ mod tests {
     #[test]
     fn harness_system_note_renders_in_the_non_user_system_position() {
         let mut request = request();
-        let note = "[harness] turn 1 | context 100/200,000 tokens (0%) | total in 100 (cached 0) out 10 | 0.0 min elapsed";
-        request.messages.push(ChatMessage::text(Role::System, note));
+        let note = crate::meter::format_status_line(&crate::meter::MeterSnapshot {
+            turn: 1,
+            context_tokens: 100,
+            context_window: 200_000,
+            input_tokens: 100,
+            cached_input_tokens: 0,
+            output_tokens: 10,
+            elapsed: std::time::Duration::ZERO,
+        });
+        request
+            .messages
+            .push(ChatMessage::text(Role::System, note.clone()));
 
         let body = build_request_body("gpt-test", &request);
         let messages = body["messages"].as_array().unwrap();
