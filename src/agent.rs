@@ -150,6 +150,16 @@ struct AgentState {
     /// History length covered by the last working-context sync. Items appended
     /// since are preserved after an adopted model edit.
     context_saved_len: usize,
+    /// True when the live history contains an adopted model edit that the
+    /// provider has not yet accepted. Last-good is not advanced while pending.
+    context_edit_pending: bool,
+    /// Current-turn items that were not in the last-good snapshot when an edit
+    /// was adopted, preserved if the provider rejects the edit.
+    pending_preserved_tail: Vec<ChatMessage>,
+    /// History length covered by the last-good snapshot last written.
+    last_good_history_len: usize,
+    /// One retry after a provider rejection of an adopted edit has been spent.
+    context_rejection_retried: bool,
     /// Provider/wire-format identity that last wrote the working-context file.
     /// A change forces re-serialization before any edit check.
     codec_identity: Option<CodecIdentity>,
@@ -190,6 +200,7 @@ impl AgentRuntime {
                 params.initial_context.clone(),
             ));
         }
+        let saved_len = history.len();
         Self {
             inner: Arc::new(Mutex::new(AgentState {
                 history,
@@ -202,7 +213,11 @@ impl AgentRuntime {
                 delivered_catalog: params.skills_catalog.clone(),
                 current_catalog: params.skills_catalog.clone(),
                 context_file_hash: None,
-                context_saved_len: 0,
+                context_saved_len: saved_len,
+                context_edit_pending: false,
+                pending_preserved_tail: Vec::new(),
+                last_good_history_len: 0,
+                context_rejection_retried: false,
                 codec_identity: None,
             })),
             params: Box::new(params),
@@ -506,6 +521,7 @@ async fn drive_turn(
     // schema is never interpreted as the new format.
     reserialize_context_if_codec_changed(params, inner, provider.as_ref(), &provider_config);
 
+    let mut retrying_rejected_context = false;
     loop {
         if cancel.is_cancelled() {
             commit_assistant_segment(params, inner, tx, "", true, &[]);
@@ -538,18 +554,24 @@ async fn drive_turn(
             return Ok(());
         }
 
-        let turn = {
-            let mut state = lock_state(inner);
-            if state.turns_used >= turn_cap {
-                let used = state.turns_used;
-                drop(state);
-                emit_turn_cap_notice(params, tx, used, turn_cap);
-                return Ok(());
-            }
-            state.turns_used += 1;
-            state.turns_used
-        };
-        let _ = tx.send(AgentEvent::TurnStarted(turn));
+        if retrying_rejected_context {
+            // The retried provider call belongs to the already-started turn; it
+            // does not consume another turn slot or emit a duplicate TurnStarted.
+            retrying_rejected_context = false;
+        } else {
+            let turn = {
+                let mut state = lock_state(inner);
+                if state.turns_used >= turn_cap {
+                    let used = state.turns_used;
+                    drop(state);
+                    emit_turn_cap_notice(params, tx, used, turn_cap);
+                    return Ok(());
+                }
+                state.turns_used += 1;
+                state.turns_used
+            };
+            let _ = tx.send(AgentEvent::TurnStarted(turn));
+        }
 
         let request = ProviderRequest {
             model,
@@ -633,6 +655,24 @@ async fn drive_turn(
             },
         };
 
+        if let RoundEnd::Failed { message, .. } = &end {
+            let should_revert = is_provider_context_rejection(message) && {
+                let state = lock_state(inner);
+                state.context_edit_pending && !state.context_rejection_retried
+            };
+            if should_revert
+                && revert_context_edit_after_provider_rejection(
+                    params,
+                    inner,
+                    provider.as_ref(),
+                    message,
+                )
+            {
+                retrying_rejected_context = true;
+                continue;
+            }
+        }
+
         match finish_round(
             params,
             inner,
@@ -705,6 +745,26 @@ async fn finish_round(
     {
         let mut state = lock_state(inner);
         state.apply_round_usage(usage);
+    }
+
+    // A provider that completed accepted whatever context was sent, including
+    // a pending model edit. Advance last-good now (before any tool call can
+    // adopt another unverified edit) and reset the rejection retry guard.
+    let accepted_pending = if matches!(&end, RoundEnd::Completed) {
+        let mut state = lock_state(inner);
+        state.context_rejection_retried = false;
+        if state.context_edit_pending {
+            state.context_edit_pending = false;
+            state.pending_preserved_tail.clear();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if accepted_pending {
+        write_last_good_snapshot(params, inner, provider);
     }
 
     let disposition = match end {
@@ -819,6 +879,10 @@ fn reserialize_context_if_codec_changed(
 
 /// Atomically writes the current conversation to the editable working-context
 /// file and records the hash/length used for edit detection.
+///
+/// The separate last-good recovery copy is advanced only when the history
+/// contains no unverified model edit; an adopted edit must first be accepted by
+/// the provider before it becomes last-good.
 fn sync_context_file(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
@@ -834,8 +898,110 @@ fn sync_context_file(
         }
         Err(error) => {
             tracing::warn!(%error, "failed to write editable context file");
+            return;
         }
     }
+    if !state.context_edit_pending {
+        match atomic_write(&params.session.context_last_good_path(), &bytes) {
+            Ok(()) => {
+                state.last_good_history_len = state.history.len();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to write last-good context file");
+            }
+        }
+    }
+}
+
+/// Writes the current history to the last-good snapshot without touching the
+/// live working-file hash/length bookkeeping.
+fn write_last_good_snapshot(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+) {
+    let mut state = lock_state(inner);
+    let bytes = encode_context_bytes(provider, &state.history);
+    match atomic_write(&params.session.context_last_good_path(), &bytes) {
+        Ok(()) => {
+            state.last_good_history_len = state.history.len();
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to write last-good context file");
+        }
+    }
+}
+
+/// Conservative classifier for provider API validation rejections of an edited
+/// context. Ordinary network/server/rate-limit/stream errors are not matched.
+fn is_provider_context_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "invalid_request_error",
+        "invalid request",
+        "bad request",
+        "http 400",
+        "http 422",
+        "status 400",
+        "status 422",
+        "unprocessable entity",
+        "validation error",
+        "invalid message",
+        "invalid tool_call_id",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// Restores the last-good snapshot after the provider rejected an adopted model
+/// edit, preserving current-turn items appended since that snapshot, adds a
+/// harness note with the rejection reason, records audit events, and rewrites
+/// the working file. Returns false if last-good cannot be read/decoded so the
+/// normal failure path can surface.
+fn revert_context_edit_after_provider_rejection(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+    reason: &str,
+) -> bool {
+    let baseline = match std::fs::read(params.session.context_last_good_path()) {
+        Ok(bytes) => match provider.decode_context(&bytes) {
+            Ok(messages) => messages,
+            Err(error) => {
+                tracing::warn!(%error, "last-good context file is invalid; cannot revert edit");
+                return false;
+            }
+        },
+        Err(error) => {
+            tracing::warn!(%error, "cannot read last-good context file; cannot revert edit");
+            return false;
+        }
+    };
+    {
+        let mut state = lock_state(inner);
+        let tail = std::mem::take(&mut state.pending_preserved_tail);
+        let mut history = baseline;
+        history.extend(tail);
+        history.push(ChatMessage::text(
+            Role::System,
+            format!(
+                "{HARNESS_PREFIX} context edit reverted: provider rejected edited context ({reason}); last-good context restored"
+            ),
+        ));
+        state.history = history;
+        state.usage_base = None;
+        state.context_edit_pending = false;
+        state.context_rejection_retried = true;
+    }
+    record_or_warn(
+        &params.session,
+        TranscriptEvent::context_edit_reverted(reason),
+    );
+    record_or_warn(
+        &params.session,
+        TranscriptEvent::context_restored(format!("provider rejected edited context: {reason}")),
+    );
+    sync_context_file(params, inner, provider);
+    true
 }
 
 /// Detects a model edit to the working-context file by byte hash and either
@@ -856,9 +1022,13 @@ fn adopt_context_edit_if_changed(
         }
     };
     let hash = hash_bytes(&bytes);
-    if lock_state(inner).context_file_hash == Some(hash) {
-        return false;
-    }
+    let initial_load = {
+        let state = lock_state(inner);
+        if state.context_file_hash == Some(hash) {
+            return false;
+        }
+        state.context_file_hash.is_none()
+    };
 
     match provider.decode_context(&bytes) {
         Ok(messages) => {
@@ -867,6 +1037,16 @@ fn adopt_context_edit_if_changed(
                 let mut state = lock_state(inner);
                 let saved_len = state.context_saved_len.min(state.history.len());
                 let tail = state.history[saved_len..].to_vec();
+                let recovery_tail = if state.context_edit_pending {
+                    let mut combined = std::mem::take(&mut state.pending_preserved_tail);
+                    combined.extend(tail.iter().cloned());
+                    combined
+                } else if initial_load {
+                    tail.clone()
+                } else {
+                    let last_good_len = state.last_good_history_len.min(state.history.len());
+                    state.history[last_good_len..].to_vec()
+                };
                 let mut history = messages;
                 history.extend(tail);
                 history.push(ChatMessage::text(
@@ -877,6 +1057,9 @@ fn adopt_context_edit_if_changed(
                 ));
                 state.history = history;
                 state.usage_base = None;
+                state.context_edit_pending = true;
+                state.pending_preserved_tail = recovery_tail;
+                state.context_rejection_retried = false;
             }
             record_or_warn(
                 &params.session,
@@ -887,6 +1070,9 @@ fn adopt_context_edit_if_changed(
         }
         Err(error) => {
             let reason = error.message().to_string();
+            if initial_load && restore_corrupted_working_context(params, inner, provider, &reason) {
+                return true;
+            }
             {
                 let mut state = lock_state(inner);
                 state.history.push(ChatMessage::text(
@@ -905,6 +1091,54 @@ fn adopt_context_edit_if_changed(
             true
         }
     }
+}
+
+/// Recovery for a corrupted working-context file encountered while loading a
+/// session/runtime: fall back to the last-good snapshot and preserve items
+/// appended during this runtime's current turn.
+fn restore_corrupted_working_context(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+    reason: &str,
+) -> bool {
+    let baseline = match std::fs::read(params.session.context_last_good_path()) {
+        Ok(bytes) => match provider.decode_context(&bytes) {
+            Ok(messages) => messages,
+            Err(error) => {
+                tracing::warn!(%error, "last-good context file is invalid; cannot restore");
+                return false;
+            }
+        },
+        Err(error) => {
+            tracing::warn!(%error, "cannot read last-good context file; cannot restore");
+            return false;
+        }
+    };
+    {
+        let mut state = lock_state(inner);
+        let saved_len = state.context_saved_len.min(state.history.len());
+        let tail = state.history[saved_len..].to_vec();
+        let mut history = baseline;
+        history.extend(tail);
+        history.push(ChatMessage::text(
+            Role::System,
+            format!(
+                "{HARNESS_PREFIX} working context corrupted: {reason}; last-good context restored"
+            ),
+        ));
+        state.history = history;
+        state.usage_base = None;
+        state.context_edit_pending = false;
+        state.pending_preserved_tail.clear();
+        state.context_rejection_retried = false;
+    }
+    record_or_warn(
+        &params.session,
+        TranscriptEvent::context_restored(format!("corrupted working context: {reason}")),
+    );
+    sync_context_file(params, inner, provider);
+    true
 }
 
 async fn run_tool_call(
@@ -1323,6 +1557,11 @@ mod tests {
 
         fn decoded_context(&self) -> Vec<ChatMessage> {
             crate::provider::chat::decode_context(&self.context_bytes()).unwrap()
+        }
+
+        fn decoded_last_good_context(&self) -> Vec<ChatMessage> {
+            let bytes = std::fs::read(self.session.context_last_good_path()).unwrap();
+            crate::provider::chat::decode_context(&bytes).unwrap()
         }
 
         fn write_context(&self, content: &str) {
@@ -3604,6 +3843,285 @@ mod tests {
             assert!(
                 !message.content.contains("context edit"),
                 "unedited turns must not adopt or add edit notes: {message:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_context_edit_advances_last_good_snapshot() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+        assert_eq!(harness.decoded_last_good_context(), runtime.history());
+
+        harness.write_context(r#"{"messages":[{"role":"user","content":"curated question"}]}"#);
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(harness.decoded_last_good_context(), runtime.history());
+        let last_good = harness.decoded_last_good_context();
+        assert_eq!(last_good[0].content, "curated question");
+        assert!(last_good.iter().any(|message| message.content == "two"));
+    }
+
+    #[tokio::test]
+    async fn provider_rejected_context_edit_is_reverted_to_last_good_and_retried_once() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Error(
+                "provider returned HTTP 400: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid role sequence\"}}"
+                    .to_string(),
+            ),
+            Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(r#"{"messages":[{"role":"user","content":"edited question"}]}"#);
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3, "one rejected attempt plus one retry");
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content == "edited question"));
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("context edit loaded")));
+
+        let retried = &requests[2].messages;
+        assert!(
+            !retried
+                .iter()
+                .any(|message| message.content == "edited question"),
+            "provider-rejected edit must be reverted: {retried:?}"
+        );
+        assert!(retried.iter().any(|message| message.content == "one"));
+        assert!(retried.iter().any(|message| message.content == "first"));
+        assert!(retried.iter().any(|message| message.content == "two"));
+        assert!(
+            retried.iter().any(|message| {
+                message.role == Role::System
+                    && message.content.starts_with(HARNESS_PREFIX)
+                    && message.content.contains("context edit reverted")
+                    && message.content.contains("invalid_request_error")
+            }),
+            "reverted request must carry the rejection reason: {retried:?}"
+        );
+
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::Done))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_))),
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    AgentEvent::AssistantComplete(text) if text == "second"
+                ))
+                .count(),
+            1,
+            "{events:?}"
+        );
+
+        let types = harness.transcript_types();
+        assert_eq!(
+            types,
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "context_edit_loaded",
+                "context_edit_reverted",
+                "context_restored",
+                "assistant_message",
+            ]
+        );
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(harness.decoded_last_good_context(), runtime.history());
+        let meter_notes = runtime
+            .history()
+            .into_iter()
+            .filter(|message| message.content.starts_with("[harness] turn "))
+            .collect::<Vec<_>>();
+        assert_eq!(meter_notes.len(), 2, "no duplicate/extra meter note");
+        assert!(meter_notes[1].content.starts_with("[harness] turn 2 | "));
+    }
+
+    #[tokio::test]
+    async fn repeated_provider_rejection_of_restored_context_surfaces_normal_failure() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Error(
+                "provider returned HTTP 400: invalid_request_error: bad role".to_string(),
+            ),
+            Script::Error(
+                "provider returned HTTP 400: invalid_request_error: still bad".to_string(),
+            ),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(r#"{"messages":[{"role":"user","content":"edited question"}]}"#);
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "a second rejection of the restored context must not loop"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::Done))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::Error(_)))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Error(message) if message.contains("still bad")
+        )));
+
+        let types = harness.transcript_types();
+        assert_eq!(types.iter().filter(|kind| *kind == "error").count(), 1);
+        assert!(types.iter().any(|kind| kind == "context_edit_reverted"));
+        assert!(types.iter().any(|kind| kind == "context_restored"));
+        assert_eq!(harness.decoded_context(), runtime.history());
+        let meter_notes = runtime
+            .history()
+            .into_iter()
+            .filter(|message| message.content.starts_with("[harness] turn "))
+            .collect::<Vec<_>>();
+        assert_eq!(meter_notes.len(), 2, "failed retry gets one meter note");
+    }
+
+    #[tokio::test]
+    async fn corrupted_working_context_on_load_falls_back_to_last_good() {
+        let harness = Harness::new(Posture::Unsafe);
+        let first_provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("first"),
+            StreamEvent::Done,
+        ])]);
+        let first_runtime = harness.runtime(first_provider.clone());
+        let mut first = first_runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+        let initial_context = first_provider.requests()[0].messages[0].clone();
+
+        harness.write_context("not json at all");
+        let second_provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("second"),
+            StreamEvent::Done,
+        ])]);
+        let second_runtime = harness.runtime(second_provider.clone());
+        let mut second = second_runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = second_provider.requests();
+        assert_eq!(requests.len(), 1);
+        let messages = &requests[0].messages;
+        assert!(messages.iter().any(|message| message.content == "one"));
+        assert!(messages.iter().any(|message| message.content == "first"));
+        assert!(messages.iter().any(|message| message.content == "two"));
+        assert!(
+            messages.iter().any(|message| {
+                message.role == Role::System
+                    && message.content.starts_with(HARNESS_PREFIX)
+                    && message.content.contains("restored")
+            }),
+            "{messages:?}"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| **message == initial_context)
+                .count(),
+            1,
+            "restored last-good context must not duplicate the initial context: {messages:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_))),
+            "{events:?}"
+        );
+        assert_eq!(second_runtime.history(), harness.decoded_context());
+        let types = harness.transcript_types();
+        assert!(
+            types.iter().any(|kind| kind == "context_restored"),
+            "{types:?}"
+        );
+        assert!(types.iter().any(|kind| kind == "assistant_message"));
+    }
+
+    #[test]
+    fn provider_rejection_classifier_is_conservative() {
+        for message in [
+            "provider error: provider returned HTTP 400: bad body",
+            "provider error: invalid_request_error: invalid role sequence",
+            "provider returned HTTP 422: unprocessable entity",
+            "provider error: bad request: invalid tool_call_id",
+        ] {
+            assert!(
+                is_provider_context_rejection(message),
+                "expected rejection: {message}"
+            );
+        }
+        for message in [
+            "network is down",
+            "provider returned HTTP 500: upstream overloaded",
+            "provider returned HTTP 429: rate limit exceeded",
+            "provider error: model exploded",
+            "provider stream error: stream exploded",
+        ] {
+            assert!(
+                !is_provider_context_rejection(message),
+                "must not be treated as context rejection: {message}"
             );
         }
     }
