@@ -11,9 +11,7 @@ pub enum Error {
     /// The configuration file could not be read.
     #[error("failed to read config at {path}: {source}")]
     ConfigRead {
-        /// Path that was being read.
         path: PathBuf,
-        /// Underlying I/O error.
         #[source]
         source: std::io::Error,
     },
@@ -21,9 +19,7 @@ pub enum Error {
     /// The configuration file is not valid TOML or has the wrong shape.
     #[error("invalid config at {path}: {source}")]
     ConfigParse {
-        /// Path that was being parsed.
         path: PathBuf,
-        /// Underlying TOML error.
         #[source]
         source: toml::de::Error,
     },
@@ -35,9 +31,7 @@ pub enum Error {
     /// Writing the configuration file failed.
     #[error("failed to write config at {path}: {source}")]
     ConfigWrite {
-        /// Path that was being written.
         path: PathBuf,
-        /// Underlying I/O error.
         #[source]
         source: std::io::Error,
     },
@@ -52,7 +46,6 @@ pub enum Error {
 }
 
 impl Error {
-    /// Convenience constructor for [`Error::Other`].
     pub fn other(message: impl Into<String>) -> Self {
         Self::Other(message.into())
     }

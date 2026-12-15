@@ -87,21 +87,14 @@ impl JobState {
 pub struct JobStatus {
     /// Stable job id returned by `spawn`.
     pub id: String,
-    /// Derived name shown in the TUI tab.
     pub name: String,
-    /// Short role shown next to the tab name.
     pub role: String,
-    /// The prompt the job was spawned with.
     pub prompt: String,
-    /// Current lifecycle state.
     pub state: JobState,
     /// Seconds spent running (or total runtime once finished).
     pub elapsed_secs: u64,
-    /// Final answer, once the job finished.
     pub answer: Option<String>,
-    /// Error message, when the job failed.
     pub error: Option<String>,
-    /// The job's own session directory.
     pub session_dir: PathBuf,
 }
 
@@ -110,22 +103,16 @@ pub struct JobStatus {
 pub struct SpawnedSubagent {
     /// Job id used by wait/status.
     pub id: String,
-    /// Derived tab name.
     pub name: String,
-    /// Short role description.
     pub role: String,
-    /// The job's own session directory.
     pub session_dir: PathBuf,
 }
 
 /// A spawn notification handed to the TUI so it can create a tab and hook the
 /// job's event stream into the existing per-tab UI bridge.
 pub struct SubagentTabInfo {
-    /// Job id.
     pub id: String,
-    /// Derived tab name.
     pub name: String,
-    /// Short role description.
     pub role: String,
     /// Original prompt (shown as the first user block).
     pub prompt: String,
@@ -134,15 +121,10 @@ pub struct SubagentTabInfo {
     pub runtime: AgentRuntime,
     /// Cancels this job's turn (Esc on the tab).
     pub cancel: CancellationToken,
-    /// The job's own session GUID.
     pub session_id: String,
-    /// The job's own session temp directory.
     pub session_dir: PathBuf,
-    /// Model from the job's spawn-frozen config.
     pub model: String,
-    /// Context window from the job's spawn-frozen config.
     pub context_window: usize,
-    /// Agent-turn cap from the job's spawn-frozen config.
     pub turn_cap: u32,
 }
 
@@ -150,18 +132,13 @@ pub struct SubagentTabInfo {
 pub enum SubagentUiEvent {
     /// A job was spawned; create its tab and keep the runtime.
     Spawned(SubagentTabInfo),
-    /// One event from the job's agent turn.
     Event {
-        /// Job id.
         id: String,
-        /// The agent event.
         event: AgentEvent,
     },
     /// The job finished; update its tab marker.
     Finished {
-        /// Job id.
         id: String,
-        /// Final state.
         state: JobState,
     },
 }
@@ -172,7 +149,6 @@ pub struct SubagentManagerParams {
     pub provider_factory: ProviderFactory,
     /// Shared configuration (provider/model, turn cap, sandbox extras).
     pub config: Arc<std::sync::RwLock<Config>>,
-    /// Workspace shared with the main agent.
     pub workspace: PathBuf,
     /// Session-wide sandbox posture.
     pub posture: Posture,
@@ -181,13 +157,10 @@ pub struct SubagentManagerParams {
     /// Shared skill loader; each spawn reads the current catalog so newly
     /// spawned subagents see rescans without restarting.
     pub skills: Arc<std::sync::RwLock<SkillLoader>>,
-    /// Builds the base handler for a subagent socket.
-    ///
     /// Called with the subagent's own [`Session`] so `brokk ctl skill` records
     /// into that subagent's transcript, never the main one. The result is
     /// wrapped in [`DepthLimited`] before serving.
     pub handler_factory: CtlHandlerFactory,
-    /// Optional bridge into the TUI.
     pub event_tx: Option<mpsc::UnboundedSender<SubagentUiEvent>>,
     /// Optional sessions root (tests); defaults to [`Session::create`].
     pub session_root: Option<PathBuf>,

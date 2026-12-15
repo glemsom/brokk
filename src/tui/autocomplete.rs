@@ -35,16 +35,13 @@ pub const MAX_ENTRIES: usize = 50_000;
 pub struct FileEntry {
     /// Path relative to the workspace root, always `/`-separated.
     pub path: String,
-    /// Whether this entry is a directory.
     pub is_dir: bool,
 }
 
 /// One fuzzy match returned by [`FileIndex::rank`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
-    /// Relative path.
     pub path: String,
-    /// Whether the match is a directory.
     pub is_dir: bool,
     /// Nucleo score (higher is better).
     pub score: u32,
@@ -137,23 +134,20 @@ impl FileIndex {
         Self { entries }
     }
 
-    /// Builds an index directly (tests and future in-memory sources).
+    /// Builds an index directly (tests).
     pub fn from_entries(mut entries: Vec<FileEntry>) -> Self {
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         Self { entries }
     }
 
-    /// All cached entries.
     pub fn entries(&self) -> &[FileEntry] {
         &self.entries
     }
 
-    /// Number of cached entries.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Whether the workspace yielded no paths.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -217,7 +211,6 @@ pub struct Autocomplete {
 }
 
 impl Autocomplete {
-    /// Creates a closed picker rooted at the workspace.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -231,17 +224,14 @@ impl Autocomplete {
         }
     }
 
-    /// Workspace root.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Whether the popup is showing.
     pub fn is_open(&self) -> bool {
         self.open
     }
 
-    /// Current query text (without the `@`).
     pub fn query(&self) -> &str {
         &self.query
     }
@@ -256,12 +246,10 @@ impl Autocomplete {
         &self.matches
     }
 
-    /// Index of the highlighted match.
     pub fn selected_index(&self) -> usize {
         self.selected
     }
 
-    /// The highlighted match, if any.
     pub fn selected_match(&self) -> Option<&Match> {
         self.matches.get(self.selected)
     }

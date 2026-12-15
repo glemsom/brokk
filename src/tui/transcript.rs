@@ -2,7 +2,7 @@
 //!
 //! Rendering the transcript produces a [`TranscriptArtifact`]: the exact plain
 //! text of every visible row, the styled spans used to draw it, and the
-//! interactive hitboxes attached to rows. Copy, selection, links, and future
+//! interactive hitboxes attached to rows. Copy, selection, links, and
 //! transcript controls all read from that one artifact, so they can never
 //! disagree about what is on screen.
 //!
@@ -127,18 +127,15 @@ impl ToolCard {
         self.outcome = Some(outcome);
     }
 
-    /// The elapsed time shown on the card.
     pub fn elapsed(&self, now: Instant) -> Duration {
         self.fixed_elapsed
             .unwrap_or_else(|| now.saturating_duration_since(self.started))
     }
 
-    /// Whether the call is still running.
     pub fn is_running(&self) -> bool {
         self.outcome.is_none()
     }
 
-    /// The stable expansion key for this call.
     pub fn key(&self) -> &str {
         &self.call_id
     }
@@ -189,7 +186,6 @@ fn is_quiet_success_outcome(outcome: &BashOutcome) -> bool {
 /// agent turn through [`crate::tui::App::start_turn_in`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryCall {
-    /// Provider call id the failed card used.
     pub call_id: String,
     /// Exact command the model originally asked to run.
     pub command: String,
@@ -198,7 +194,6 @@ pub struct RetryCall {
 }
 
 impl RetryCall {
-    /// Captures retry data for a failed card.
     pub fn new(
         call_id: impl Into<String>,
         command: impl Into<String>,
@@ -451,9 +446,8 @@ pub const PRIORITY_OVERLAY: u8 = 3;
 pub struct TranscriptRow {
     /// Exact plain copy text for this row.
     pub text: String,
-    /// Styled spans used to render the row.
     pub spans: Vec<Span<'static>>,
-    /// Optional rich metadata (links and future inline controls).
+    /// Optional rich metadata (links and inline controls).
     pub links: Vec<LinkRange>,
 }
 
@@ -486,9 +480,7 @@ pub struct LinkRange {
 /// Where a link points.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkTarget {
-    /// An `http(s)` URL.
     Url(String),
-    /// A local file path.
     File(PathBuf),
 }
 
@@ -497,7 +489,6 @@ pub enum LinkTarget {
 pub enum HitboxAction {
     /// Copy already-rendered plain text.
     Copy(String),
-    /// Open a link target.
     OpenLink(LinkTarget),
     /// Expand a collapsible region keyed by stable identity.
     Expand {
@@ -516,7 +507,6 @@ pub enum HitboxAction {
     },
     /// Switch to a tab with this stable identity.
     ActivateTab(super::TabId),
-    /// Focus a toast.
     FocusToast(super::mission::ToastId),
     /// Focus a mission-control card with this stable tab identity.
     MissionCard(super::TabId),
@@ -532,9 +522,7 @@ pub enum HitboxAction {
 /// A clickable rectangle in either transcript or screen space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hitbox {
-    /// Covered rectangle.
     pub rect: Rect,
-    /// What a click does.
     pub action: HitboxAction,
     /// Precedence; higher wins. See [`PRIORITY_OVERLAY`] and friends.
     pub priority: u8,
@@ -545,7 +533,6 @@ pub struct Hitbox {
 /// The structured result of rendering one transcript.
 #[derive(Debug, Clone, Default)]
 pub struct TranscriptArtifact {
-    /// Every display row, in order.
     pub rows: Vec<TranscriptRow>,
     /// Hitboxes in transcript row/column space (`rect.y` is the row index).
     pub hitboxes: Vec<Hitbox>,
@@ -554,7 +541,6 @@ pub struct TranscriptArtifact {
 }
 
 impl TranscriptArtifact {
-    /// An artifact containing just the rows.
     pub fn from_rows(rows: Vec<TranscriptRow>) -> Self {
         Self {
             rows,
@@ -608,13 +594,11 @@ impl TranscriptArtifact {
 /// Screen-space hitboxes for the current frame, rebuilt during rendering.
 #[derive(Debug, Clone, Default)]
 pub struct InteractionRegistry {
-    /// Screen-space hitboxes.
     pub hitboxes: Vec<Hitbox>,
     frame: Rect,
 }
 
 impl InteractionRegistry {
-    /// Creates an empty registry.
     pub fn new() -> Self {
         Self::default()
     }
@@ -628,17 +612,14 @@ impl InteractionRegistry {
         self.frame = frame;
     }
 
-    /// Removes every hitbox.
     pub fn clear(&mut self) {
         self.hitboxes.clear();
     }
 
-    /// Adds one hitbox.
     pub fn push(&mut self, hitbox: Hitbox) {
         self.hitboxes.push(hitbox);
     }
 
-    /// Adds a batch of hitboxes.
     pub fn extend(&mut self, hitboxes: impl IntoIterator<Item = Hitbox>) {
         self.hitboxes.extend(hitboxes);
     }

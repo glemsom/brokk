@@ -35,7 +35,6 @@ pub const KEY_SKILLS: &str = "rail:skills";
 /// The provenance values with a copy affordance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyField {
-    /// Full session GUID.
     SessionGuid,
     /// Full session temp directory (absolute).
     SessionTemp,
@@ -54,7 +53,6 @@ impl CopyField {
 /// A clickable `[copy]` affordance produced while rendering the rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyHitbox {
-    /// Which value the hitbox copies.
     pub field: CopyField,
     /// The cell range covered by `[copy]`.
     pub rect: Rect,
@@ -114,7 +112,6 @@ pub struct TrustInfo {
     /// Active tab name, shown in the telemetry header so the rail's scope is
     /// explicit even when the tab bar is crowded.
     pub agent_name: String,
-    /// Active agent's model identifier.
     pub model: String,
     /// Sandbox posture string (`bubblewrap` or `unsafe`).
     pub posture: String,
@@ -122,28 +119,20 @@ pub struct TrustInfo {
     /// running [`crate::sandbox::Sandbox`] seed and refreshed on every sandbox
     /// rebuild, so the rail cannot disagree with bwrap's argv.
     pub ssh_forwarding: bool,
-    /// Workspace path.
     pub workspace: PathBuf,
     /// Git branch, or `—` when unavailable.
     pub git_branch: String,
-    /// Active agent's own session GUID string.
     pub session_id: String,
-    /// Active agent's own session temp directory.
     pub session_dir: PathBuf,
-    /// Active agent's provider context window in tokens.
     pub context_window: usize,
     /// Tokens currently in the active agent's context (last reported input +
     /// output).
     pub context_used: usize,
-    /// Cumulative input tokens reported by the active agent.
     pub tokens_in: u64,
-    /// Cumulative output tokens reported by the active agent.
     pub tokens_out: u64,
-    /// Cumulative cached tokens reported by the active agent, when available.
     pub cached_tokens: Option<u64>,
     /// Agent turns (provider round trips) used by the active agent.
     pub turns_used: u32,
-    /// Agent-turn cap governing the active agent.
     pub turn_cap: u32,
     /// `AGENTS.md` files loaded for this session:
     /// `(file name, source, truncated)`.
@@ -206,7 +195,6 @@ impl TrustInfo {
         record_skill(&mut self.skills, name, source);
     }
 
-    /// Whether the session is running sandboxed.
     pub fn is_sandboxed(&self) -> bool {
         self.posture.eq_ignore_ascii_case("bubblewrap")
     }
@@ -235,12 +223,10 @@ impl TrustInfo {
         }
     }
 
-    /// Short network line for compact rails.
     pub fn network_line(&self) -> &'static str {
         "Network: shared / unfiltered"
     }
 
-    /// Compact writable-path summary for the posture card.
     pub fn writable_summary(&self) -> String {
         match self.writable_paths.len() {
             0 => "—".to_string(),
@@ -528,8 +514,8 @@ fn rail_size(height: u16) -> RailSize {
     }
 }
 
-/// Desired face height for a rail inner height: double the previous 3/4/7
-/// values. Kept separate so the doubling is testable.
+/// Desired face height for a rail inner height. Kept separate so the size
+/// policy is testable.
 fn desired_face_height(height: u16) -> u16 {
     match rail_size(height) {
         RailSize::Compact => 6,
@@ -539,7 +525,7 @@ fn desired_face_height(height: u16) -> u16 {
 }
 
 /// Reserves at least three rows for posture and five for telemetry. On a rail
-/// too short for the doubled face, the face shrinks rather than starving the
+/// too short for the desired face, the face shrinks rather than starving the
 /// sections the rail must keep.
 fn face_height_for(height: u16) -> u16 {
     const MIN_POSTURE: u16 = 3;
@@ -575,10 +561,10 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
     let size = rail_size(height);
     let compact = size == RailSize::Compact;
 
-    // Face: the portrait is the rail's identity, so every size class gets
-    // double its old height. Posture and telemetry are the rail's core, so on
-    // rails too short to fit a doubled face alongside them the face gives way
-    // first instead of pushing telemetry off the rail.
+    // Face: the portrait is the rail's identity, so every size class reserves
+    // a generous height. Posture and telemetry are the rail's core, so on rails
+    // too short to fit that face alongside them the face gives way first
+    // instead of pushing telemetry off the rail.
     let face_height = face_height_for(height);
     if remaining.height > 0 && face_height > 0 {
         let face = take(&mut remaining, face_height);
@@ -665,8 +651,8 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
         });
     }
 
-    // Skills last: useful, but the first card to drop when the doubled face
-    // uses the room.
+    // Skills last: useful, but the first card to drop when the face uses the
+    // room.
     let skills_height = if size == RailSize::Tall { 5 } else { 3 };
     let needed = skills_height + u16::from(remaining.height > 0);
     if remaining.height >= needed {

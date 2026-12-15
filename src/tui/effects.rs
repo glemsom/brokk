@@ -22,9 +22,7 @@ use super::terminal::{restore_color_sequence, set_color_sequence, ColorSlot, Rgb
 /// Pixel size of one terminal cell.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CellSize {
-    /// Cell width in pixels.
     pub width: u16,
-    /// Cell height in pixels.
     pub height: u16,
 }
 
@@ -37,9 +35,7 @@ pub struct Capabilities {
     pub kitty_graphics: bool,
     /// Unicode placeholder cells for scrolling images.
     pub unicode_placeholders: bool,
-    /// Animated image transmission.
     pub graphics_animation: bool,
-    /// Shared-memory image transmission.
     pub shared_memory: bool,
     /// Kitty clipboard paste events.
     pub clipboard_paste: bool,
@@ -51,7 +47,6 @@ pub struct Capabilities {
     pub hyperlinks: bool,
     /// Kitty pointer shapes (`OSC 22`).
     pub pointer_shapes: bool,
-    /// Text sizing protocol.
     pub text_sizing: bool,
     /// Focus in/out reporting (`CSI ? 1004`).
     pub focus_reporting: bool,
@@ -67,8 +62,8 @@ impl Capabilities {
         Self::default()
     }
 
-    /// Whether pixel graphics can be shown. A multiplexer always disables them
-    /// for this ticket; text remains the source of truth.
+    /// Whether pixel graphics can be shown. A multiplexer always disables them;
+    /// text remains the source of truth.
     pub fn is_graphics_usable(&self) -> bool {
         self.kitty_graphics && self.multiplexer.is_none()
     }
@@ -386,13 +381,9 @@ fn stdin_ready(deadline: Instant) -> bool {
 /// A source rectangle in image pixels for a sliced kitty placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageSourceRect {
-    /// Left edge in source pixels.
     pub x: u32,
-    /// Top edge in source pixels.
     pub y: u32,
-    /// Width in source pixels.
     pub w: u32,
-    /// Height in source pixels.
     pub h: u32,
 }
 
@@ -400,36 +391,17 @@ pub struct ImageSourceRect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsPlacement {
     /// A cell rectangle covering `w` columns by `h` rows.
-    Absolute {
-        /// Left column (zero-based).
-        x: u16,
-        /// Top row (zero-based).
-        y: u16,
-        /// Width in cells.
-        w: u16,
-        /// Height in cells.
-        h: u16,
-    },
+    Absolute { x: u16, y: u16, w: u16, h: u16 },
     /// A visible slice cropped from the source image.
     Sliced {
-        /// Left column (zero-based).
         x: u16,
-        /// Top row (zero-based).
         y: u16,
-        /// Width in cells.
         w: u16,
-        /// Height in cells.
         h: u16,
-        /// Pixels cropped from the source image.
         source: ImageSourceRect,
     },
     /// A unicode-placeholder placement that scrolls with text.
-    Placeholder {
-        /// Left column (zero-based).
-        x: u16,
-        /// Top row (zero-based).
-        y: u16,
-    },
+    Placeholder { x: u16, y: u16 },
 }
 
 /// A structured graphics operation. The effects seam, not the graphics
@@ -437,31 +409,17 @@ pub enum GraphicsPlacement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphicsEffect {
     /// Transmit a PNG asset under `id` (chunked by the effects seam).
-    Transmit {
-        /// Terminal image id.
-        id: u32,
-        /// PNG bytes.
-        png: Vec<u8>,
-    },
-    /// Place a previously transmitted image.
+    Transmit { id: u32, png: Vec<u8> },
     Place {
-        /// Terminal image id.
         id: u32,
         /// Stacking order; negative draws behind text.
         z: i32,
-        /// Placement geometry.
         mode: GraphicsPlacement,
     },
     /// Delete an image and all of its placements.
-    Delete {
-        /// Terminal image id.
-        id: u32,
-    },
+    Delete { id: u32 },
     /// Delete one placement but keep the image data cached in the terminal.
-    DeletePlacement {
-        /// Terminal image id.
-        id: u32,
-    },
+    DeletePlacement { id: u32 },
 }
 
 /// Maximum base64 payload per kitty graphics escape code.
@@ -474,9 +432,7 @@ pub enum ProgressState {
     Indeterminate,
     /// Percentage in `0..=100`.
     Normal(u8),
-    /// The task failed.
     Error,
-    /// Remove any progress indicator.
     Clear,
 }
 
@@ -532,9 +488,7 @@ impl ChromeState {
 pub struct ChromeSnapshot {
     /// Active tab name (never empty).
     pub tab: String,
-    /// Derived terminal state for that tab.
     pub state: ChromeState,
-    /// Whether the config allows desktop notifications.
     pub notifications_enabled: bool,
 }
 
@@ -564,7 +518,6 @@ pub struct TerminalChrome {
 }
 
 impl TerminalChrome {
-    /// Creates a chrome machine with the config's notification preference.
     pub fn new(notifications_enabled: bool) -> Self {
         Self {
             last_tab: None,
@@ -776,85 +729,52 @@ impl TerminalChrome {
 /// Mouse pointer shape (`OSC 22`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerShape {
-    /// Terminal default.
     Default,
-    /// Hand/pointer cursor.
     Pointer,
-    /// Text/I-beam cursor.
     Text,
 }
 
 /// One unit of terminal intent. Every non-cell escape the TUI needs is here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Start a synchronized-output frame.
     BeginSynchronizedOutput,
-    /// End a synchronized-output frame.
     EndSynchronizedOutput,
-    /// Set a terminal default color.
     SetDefaultColor {
-        /// Which default.
         slot: ColorSlot,
-        /// The new color.
         color: Rgb,
     },
     /// Restore a terminal default color (reset when `saved` is `None`).
     RestoreDefaultColor {
-        /// Which default.
         slot: ColorSlot,
-        /// Previously captured color.
         saved: Option<Rgb>,
     },
-    /// Set palette entry `index`.
     SetPaletteColor {
-        /// Palette index.
         index: u8,
-        /// The new color.
         color: Rgb,
     },
-    /// Restore palette entry `index`.
     RestorePaletteColor {
-        /// Palette index.
         index: u8,
-        /// Previously captured color.
         color: Option<Rgb>,
     },
-    /// Set the cursor color.
     SetCursorColor(Rgb),
-    /// Restore the cursor color.
     RestoreCursorColor(Option<Rgb>),
-    /// Set selection foreground/background.
     SetSelectionColors {
-        /// Selection foreground.
         fg: Rgb,
-        /// Selection background.
         bg: Rgb,
     },
-    /// Restore selection colors.
     RestoreSelectionColors {
-        /// Previously captured foreground.
         fg: Option<Rgb>,
-        /// Previously captured background.
         bg: Option<Rgb>,
     },
-    /// Set the window title.
     SetTitle(String),
-    /// Report progress.
     SetProgress(ProgressState),
-    /// A desktop notification.
     Notify {
-        /// Notification title.
         title: String,
-        /// Notification body.
         body: String,
     },
-    /// Set the mouse pointer shape.
     SetPointerShape(PointerShape),
-    /// Enable or disable focus reporting.
     SetFocusReporting(bool),
-    /// A structured kitty-graphics operation.
     Graphics(GraphicsEffect),
-    /// Delete all graphics placements.
     CleanupGraphics,
     /// Request clipboard data from the terminal through `OSC 5522`.
     ReadClipboard {
@@ -863,7 +783,6 @@ pub enum Effect {
     },
     /// Open an `OSC 8` hyperlink for the text written next.
     Hyperlink {
-        /// Link target.
         url: String,
     },
     /// Close any open `OSC 8` hyperlink.
@@ -872,20 +791,15 @@ pub enum Effect {
     /// afterwards. Ratatui's cell grid has no per-cell hyperlink attribute, so
     /// this is the feasible native-link surface (hovered/focused link preview).
     HyperlinkPreview {
-        /// Link target.
         url: String,
-        /// Visible label.
         label: String,
-        /// Zero-based column.
         x: u16,
-        /// Zero-based row.
         y: u16,
     },
 }
 
 /// Where effects are written. Tests supply a recording implementation.
 pub trait EffectSink: Send {
-    /// Writes one effect.
     fn emit(&mut self, effect: &Effect) -> io::Result<()>;
 
     /// Downcast hook used by test helpers; production sinks return `None`.
@@ -1183,7 +1097,6 @@ pub struct Effects {
 }
 
 impl Effects {
-    /// Creates an emitter for `sink`.
     pub fn new(sink: Box<dyn EffectSink>, caps: Capabilities, manage_colors: bool) -> Self {
         Self {
             sink,
@@ -1209,7 +1122,6 @@ impl Effects {
         }
     }
 
-    /// The current capability profile.
     pub fn capabilities(&self) -> &Capabilities {
         &self.caps
     }
@@ -1229,7 +1141,6 @@ impl Effects {
         self.graphics_enabled = enabled;
     }
 
-    /// Whether pixel graphics are currently allowed by policy.
     pub fn graphics_enabled(&self) -> bool {
         self.graphics_enabled
     }
@@ -1315,12 +1226,10 @@ impl Effects {
         }
     }
 
-    /// Starts a synchronized-output frame when supported.
     pub fn begin_frame(&mut self) {
         self.emit(Effect::BeginSynchronizedOutput);
     }
 
-    /// Ends a synchronized-output frame when supported.
     pub fn end_frame(&mut self) {
         self.emit(Effect::EndSynchronizedOutput);
     }

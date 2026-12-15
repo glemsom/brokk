@@ -38,7 +38,6 @@ pub struct SkillCtl<H: CtlHandler> {
 }
 
 impl<H: CtlHandler> SkillCtl<H> {
-    /// Composes the skill method around `inner`.
     pub fn new(inner: H, loader: Arc<RwLock<SkillLoader>>, session: Session) -> Self {
         Self {
             inner,
@@ -54,7 +53,6 @@ impl<H: CtlHandler> SkillCtl<H> {
         self
     }
 
-    /// The wrapped handler.
     pub fn inner(&self) -> &H {
         &self.inner
     }

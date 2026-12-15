@@ -1,7 +1,6 @@
 //! Inline transcript images and the zoom overlay.
 //!
-//! Ticket 41 stores validated attachments and records their metadata. This
-//! module turns that metadata into two views:
+//! This module turns validated attachment metadata into two views:
 //!
 //! - a stable text placeholder that the transcript renderer reserves rows for
 //!   (the readable fallback on terminals without graphics), and
@@ -61,12 +60,10 @@ impl InlineImage {
 /// The zoom overlay's source image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoomImage {
-    /// Attachment shown at a larger size.
     pub attachment: Attachment,
 }
 
 impl ZoomImage {
-    /// Creates a zoom source from an attachment.
     pub fn new(attachment: Attachment) -> Self {
         Self { attachment }
     }
@@ -168,7 +165,6 @@ impl InlineImageController {
         &self.layer
     }
 
-    /// The cell size used for placement math.
     pub fn cell_size(&self) -> CellSize {
         self.cell
     }
@@ -296,12 +292,10 @@ impl InlineImageController {
         self.layer.revalidate();
     }
 
-    /// Number of live placements.
     pub fn placement_count(&self) -> usize {
         self.layer.placement_count()
     }
 
-    /// Whether `key` currently has a placement.
     pub fn is_visible(&self, key: &GraphicKey) -> bool {
         self.visible_images.contains(key) || self.zoom_key.as_ref() == Some(key)
     }
@@ -424,7 +418,6 @@ pub fn display_name(attachment: &Attachment) -> String {
 /// A readable, deliberately non-pixel path for terminals without graphics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaceholderRows {
-    /// Left border line.
     pub top: String,
     /// First metadata line.
     pub name: String,
@@ -434,9 +427,7 @@ pub struct PlaceholderRows {
     pub note: Option<String>,
     /// Zoom/open/copy hint, if the block has room.
     pub hint: Option<String>,
-    /// Bottom border line.
     pub bottom: String,
-    /// Number of rows the block occupies.
     pub rows: u16,
 }
 

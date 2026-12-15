@@ -16,6 +16,14 @@ current output, rewrite them with
 `INSTA_UPDATE=always devbox run cargo test <filter>`, then commit the updated
 `.snap` files with the code change that caused them.
 
+## Comments
+
+Comment only what the code cannot show: invariants, safety/security
+constraints, non-obvious "why", ordering/failure modes, and external protocol
+details. Do not restate field/method names, write ticket history or "for
+now"/"future" notes, or duplicate another module's contract. Prefer one
+canonical place (`docs/`, module docs) and link to it.
+
 ## Agent skills
 
 ### Issue tracker

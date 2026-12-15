@@ -135,13 +135,10 @@ pub struct Session {
 }
 
 impl Session {
-    /// Creates a new session directory under the XDG state dir.
     pub fn create() -> Result<Self> {
         Self::create_in(&sessions_root())
     }
 
-    /// Creates a new session directory under an explicit sessions root.
-    ///
     /// The session lives at `<root>/<uuid-v7>/`; `output/` is created eagerly.
     pub fn create_in(root: &Path) -> Result<Self> {
         let id = Uuid::now_v7();
@@ -261,10 +258,14 @@ impl Session {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TranscriptEvent {
-    /// A message typed by the user.
-    UserMessage { ts: String, content: String },
-    /// A completed assistant message.
-    AssistantMessage { ts: String, content: String },
+    UserMessage {
+        ts: String,
+        content: String,
+    },
+    AssistantMessage {
+        ts: String,
+        content: String,
+    },
     /// A `bash` tool call issued by the model.
     ToolCall {
         ts: String,
@@ -272,7 +273,6 @@ pub enum TranscriptEvent {
         command: String,
         timeout_secs: u64,
     },
-    /// The exact result the model saw for a tool call.
     ToolResult {
         ts: String,
         call_id: String,
@@ -313,20 +313,38 @@ pub enum TranscriptEvent {
         origin: String,
     },
     /// A non-fatal harness/provider error.
-    Error { ts: String, message: String },
+    Error {
+        ts: String,
+        message: String,
+    },
     /// A non-fatal notice shown to the user.
-    Notice { ts: String, message: String },
+    Notice {
+        ts: String,
+        message: String,
+    },
     /// A valid model edit to the editable working context was loaded.
-    ContextEditLoaded { ts: String, messages: u64 },
+    ContextEditLoaded {
+        ts: String,
+        messages: u64,
+    },
     /// A model edit to the editable working context was rejected; the previous
     /// context was kept and the working file rewritten.
-    ContextEditRejected { ts: String, reason: String },
+    ContextEditRejected {
+        ts: String,
+        reason: String,
+    },
     /// The provider rejected an adopted context edit; the runtime reverted to
     /// the last-good snapshot and retried once.
-    ContextEditReverted { ts: String, reason: String },
+    ContextEditReverted {
+        ts: String,
+        reason: String,
+    },
     /// The runtime restored the working context from the last-good snapshot
     /// (provider rejection or a corrupted working file on load).
-    ContextRestored { ts: String, reason: String },
+    ContextRestored {
+        ts: String,
+        reason: String,
+    },
     /// The runtime compacted old context into a summary, archiving the original
     /// conversation before replacing the summarized prefix. Includes the
     /// summary call's provider-reported usage.
@@ -341,7 +359,6 @@ pub enum TranscriptEvent {
 }
 
 impl TranscriptEvent {
-    /// A user message stamped with the current UTC time.
     pub fn user_message(content: impl Into<String>) -> Self {
         Self::UserMessage {
             ts: now(),
@@ -349,7 +366,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// An assistant message stamped with the current UTC time.
     pub fn assistant_message(content: impl Into<String>) -> Self {
         Self::AssistantMessage {
             ts: now(),
@@ -357,7 +373,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// A `bash` tool call stamped with the current UTC time.
     pub fn tool_call(
         call_id: impl Into<String>,
         command: impl Into<String>,
@@ -371,7 +386,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// The exact result the model saw, stamped with the current UTC time.
     #[allow(clippy::too_many_arguments)]
     pub fn tool_result(
         call_id: impl Into<String>,
@@ -398,7 +412,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// A skill invocation, stamped with the current UTC time.
     pub fn skill_invoked(
         name: impl Into<String>,
         path: impl Into<String>,
@@ -414,7 +427,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// An image attachment, stamped with the current UTC time.
     #[allow(clippy::too_many_arguments)]
     pub fn attachment(
         id: impl Into<String>,
@@ -437,7 +449,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// An error event, stamped with the current UTC time.
     pub fn error(message: impl Into<String>) -> Self {
         Self::Error {
             ts: now(),
@@ -445,7 +456,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// A notice event, stamped with the current UTC time.
     pub fn notice(message: impl Into<String>) -> Self {
         Self::Notice {
             ts: now(),
@@ -453,7 +463,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// A loaded context-edit event, stamped with the current UTC time.
     pub fn context_edit_loaded(messages: usize) -> Self {
         Self::ContextEditLoaded {
             ts: now(),
@@ -461,7 +470,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// A rejected context-edit event, stamped with the current UTC time.
     pub fn context_edit_rejected(reason: impl Into<String>) -> Self {
         Self::ContextEditRejected {
             ts: now(),
@@ -469,7 +477,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// A provider-reverted context-edit event, stamped with the current UTC time.
     pub fn context_edit_reverted(reason: impl Into<String>) -> Self {
         Self::ContextEditReverted {
             ts: now(),
@@ -477,7 +484,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// A last-good context-restoration event, stamped with the current UTC time.
     pub fn context_restored(reason: impl Into<String>) -> Self {
         Self::ContextRestored {
             ts: now(),
@@ -485,7 +491,6 @@ impl TranscriptEvent {
         }
     }
 
-    /// A completed context-compaction event, stamped with the current UTC time.
     pub fn context_compacted(
         archive: impl Into<String>,
         summary_input_tokens: u64,

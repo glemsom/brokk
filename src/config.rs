@@ -18,17 +18,12 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Provider connection settings.
     pub provider: ProviderConfig,
     /// Maximum agent turns (provider round trips) before Brokk stops (runaway guard).
     pub session_turn_cap: u32,
-    /// Sandbox writable paths and extra environment variables.
     pub sandbox: SandboxConfig,
-    /// Terminal color management.
     pub terminal: TerminalConfig,
-    /// Skills loading.
     pub skills: SkillsConfig,
-    /// `AGENTS.md` project-instruction loading.
     pub instructions: InstructionsConfig,
     /// Automatic closing of finished subagent tabs.
     pub subagent_auto_close: AutoCloseMode,
@@ -54,11 +49,9 @@ pub enum PromptProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderConfig {
-    /// Human-readable provider name.
     pub name: String,
     /// API base URL, without a trailing slash.
     pub base_url: String,
-    /// Model identifier.
     pub model: String,
     /// Wire format spoken by the endpoint.
     pub wire_format: WireFormat,
@@ -94,7 +87,7 @@ pub struct SandboxConfig {
     pub forward_ssh_agent: bool,
     /// Explicit host agent socket to forward, bypassing the host
     /// `SSH_AUTH_SOCK`. When set, forwarding is enabled and this socket is
-    /// validated and bound. Let: [`SANDBOX_SSH_AGENT`].
+    /// validated and bound. See [`SANDBOX_SSH_AGENT`].
     pub ssh_agent_socket: Option<PathBuf>,
 }
 
@@ -104,9 +97,7 @@ pub struct SandboxConfig {
 pub struct TerminalConfig {
     /// Whether Brokk manages the terminal's default foreground/background.
     pub manage_colors: bool,
-    /// Pixel graphics policy.
     pub graphics: GraphicsMode,
-    /// Animation/motion policy.
     pub motion: MotionMode,
     /// Whether desktop notifications are allowed.
     pub notifications: bool,
@@ -127,7 +118,6 @@ pub enum GraphicsMode {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MotionMode {
-    /// Full animations.
     #[default]
     Full,
     /// Reduce or skip animations.
@@ -180,7 +170,6 @@ impl AutoCloseMode {
         }
     }
 
-    /// Short label used by the settings pane.
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -189,7 +178,6 @@ impl AutoCloseMode {
         }
     }
 
-    /// One-line behavior description used by the settings pane.
     pub fn description(self) -> &'static str {
         match self {
             Self::Off => "keep finished subagent tabs",
@@ -274,8 +262,6 @@ impl Config {
         Self::load_from(&Self::path())
     }
 
-    /// Loads configuration from an explicit path.
-    ///
     /// A missing file returns defaults; any other read failure or malformed
     /// TOML is an error.
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -298,7 +284,6 @@ impl Config {
         self.save_to(&Self::path())
     }
 
-    /// Saves the configuration to an explicit path.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         let text = toml::to_string_pretty(self)?;
         if let Some(parent) = path.parent() {
@@ -466,7 +451,7 @@ notifications = false
             assert_eq!(Config::load_from(&path).unwrap(), config);
         }
 
-        // Missing field keeps the serde default, so old configs stay valid.
+        // Missing field keeps the serde default, so existing configs stay valid.
         std::fs::write(&path, "[provider]\nmodel = \"m\"\n").unwrap();
         assert_eq!(
             Config::load_from(&path).unwrap().subagent_auto_close,
@@ -497,7 +482,7 @@ notifications = false
             assert_eq!(Config::load_from(&path).unwrap(), config);
         }
 
-        // Old configs without the field load as lean.
+        // Configs without the field load as lean.
         std::fs::write(&path, "[provider]\nmodel = \"m\"\n").unwrap();
         assert_eq!(
             Config::load_from(&path).unwrap().prompt_profile,

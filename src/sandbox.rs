@@ -370,7 +370,7 @@ impl Sandbox {
         self.writable.describe()
     }
 
-    /// Whether the sandbox shares the host network (currently always true).
+    /// Whether the sandbox shares the host network.
     pub fn share_net(&self) -> bool {
         self.share_net
     }

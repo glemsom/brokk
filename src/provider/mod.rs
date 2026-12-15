@@ -16,13 +16,9 @@ pub mod responses;
 /// The author of a chat message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// System instructions.
     System,
-    /// A user turn.
     User,
-    /// An assistant turn.
     Assistant,
-    /// The result of a tool call.
     Tool,
 }
 
@@ -41,9 +37,7 @@ impl Role {
 /// A complete tool call emitted by the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
-    /// Provider-assigned call identifier.
     pub id: String,
-    /// Name of the tool to invoke.
     pub name: String,
     /// Raw JSON arguments, as sent by the model.
     pub arguments: String,
@@ -57,17 +51,14 @@ pub struct ToolCall {
 pub struct ImagePart {
     /// MIME type, e.g. `image/png`.
     pub mime: String,
-    /// Standard base64 encoding of the image bytes.
     pub data_base64: String,
 }
 
 impl ImagePart {
-    /// Builds a `data:<mime>;base64,<data>` URL.
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.mime, self.data_base64)
     }
 
-    /// Parses a `data:<mime>;base64,<data>` URL into an image part.
     pub fn from_data_url(url: &str) -> Result<Self, String> {
         let rest = url
             .strip_prefix("data:")
@@ -102,14 +93,12 @@ pub struct ContextCodecError {
 }
 
 impl ContextCodecError {
-    /// Creates a codec error with a model-facing reason.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
     }
 
-    /// The human/model-facing reason.
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -147,9 +136,7 @@ pub(crate) fn decode_context_items(
 /// One message in the conversation history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
-    /// Message author.
     pub role: Role,
-    /// Text content.
     pub content: String,
     /// Tool calls made by an assistant message.
     pub tool_calls: Vec<ToolCall>,
@@ -160,7 +147,6 @@ pub struct ChatMessage {
 }
 
 impl ChatMessage {
-    /// Constructs a plain text message.
     pub fn text(role: Role, content: impl Into<String>) -> Self {
         Self {
             role,
@@ -171,7 +157,6 @@ impl ChatMessage {
         }
     }
 
-    /// Constructs a tool-result message.
     pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             role: Role::Tool,
@@ -182,7 +167,6 @@ impl ChatMessage {
         }
     }
 
-    /// Constructs a user message carrying text and image parts.
     pub fn user_with_images(content: impl Into<String>, attachments: Vec<ImagePart>) -> Self {
         Self {
             role: Role::User,
@@ -197,7 +181,6 @@ impl ChatMessage {
 /// Declaration of a tool exposed to the model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDefinition {
-    /// Tool name.
     pub name: String,
     /// Human/model-facing description.
     pub description: String,
@@ -208,11 +191,9 @@ pub struct ToolDefinition {
 /// One request to a provider.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderRequest {
-    /// Model identifier.
     pub model: String,
     /// System instructions, rendered as the first message.
     pub system: String,
-    /// Conversation history.
     pub messages: Vec<ChatMessage>,
     /// Tools available for this request.
     pub tools: Vec<ToolDefinition>,
@@ -221,9 +202,7 @@ pub struct ProviderRequest {
 /// Token usage reported by a provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// Prompt/input tokens.
     pub input_tokens: u64,
-    /// Completion/output tokens.
     pub output_tokens: u64,
     /// Tokens served from the provider's cache, when reported.
     pub cached_tokens: Option<u64>,
@@ -232,7 +211,6 @@ pub struct Usage {
 /// Which kind of provider call produced reported usage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsagePurpose {
-    /// An ordinary task turn.
     Normal,
     /// An isolated context-compaction summarization call.
     Compaction,
@@ -241,7 +219,6 @@ pub enum UsagePurpose {
 /// An event emitted while streaming a response.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
-    /// A fragment of assistant text.
     TextDelta(String),
     /// The provider declined to fulfill the request (refusal/refusal delta).
     Refusal(String),
@@ -256,9 +233,7 @@ pub enum StreamEvent {
 /// A streaming provider adapter.
 #[async_trait::async_trait]
 pub trait Provider: Send + Sync {
-    /// Human-readable provider name.
     fn name(&self) -> &str;
-    /// Context window in tokens.
     fn context_window(&self) -> usize;
     /// Native wire format spoken by this adapter (identifies its context codec).
     fn wire_format(&self) -> WireFormat {
@@ -275,7 +250,6 @@ pub trait Provider: Send + Sync {
     fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError> {
         chat::decode_context(bytes)
     }
-    /// Streams one request, sending events through `tx`.
     async fn stream(
         &self,
         request: ProviderRequest,

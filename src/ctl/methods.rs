@@ -46,7 +46,6 @@ use crate::ctl::proto::PROTOCOL_VERSION;
 pub struct CtlError(String);
 
 impl CtlError {
-    /// Builds a method error from a human-readable message.
     pub fn method(message: impl Into<String>) -> Self {
         Self(message.into())
     }

@@ -1,13 +1,9 @@
 //! TUI controller seams extracted from the shell.
 //!
-//! These are still `App` state transitions, but they are cohesive groups that
-//! do not belong in the render/event-loop shell: settings application and
-//! persistence, subagent bridge routing, and queued-message dispatch. Keeping
-//! them here narrows the surface of `tui/mod.rs` without changing behavior.
-//!
-//! Known debt: `tui/mod.rs` still owns layout, rendering, and input mapping.
-//! A larger split (transcript rendering, permissions) is intentionally out of
-//! scope for this correctness pass.
+//! These are `App` state transitions grouped out of the render/event-loop
+//! shell: settings application and persistence, subagent bridge routing, and
+//! queued-message dispatch. `tui/mod.rs` still owns layout, rendering, and
+//! input mapping.
 
 use super::*;
 use crate::subagent::JobState;
@@ -16,9 +12,7 @@ use crate::tui::settings::SettingsAction;
 /// A subagent that reached a terminal state, for out-of-band notifications.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinishedSubagent {
-    /// The subagent tab's name.
     pub name: String,
-    /// Whether the job failed.
     pub failed: bool,
 }
 
@@ -402,9 +396,8 @@ mod tests {
 
     /// Deps mirroring `src/tui/mod.rs`'s `fixed_deps`, with private roots so
     /// settings can be persisted, and extra writable paths kept tiny so the
-    /// Unix-socket path limits hold.
-    /// Deps plus the config path they persist to. The temp dir is kept alive
-    /// (leaked) so the paths inside it stay valid for the test body.
+    /// Unix-socket path limits hold. Returns the config path they persist to;
+    /// the temp dir is kept alive (leaked) so paths stay valid for the test.
     fn deps() -> (TuiDeps, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let kept = tmp.keep();
@@ -490,7 +483,7 @@ mod tests {
         );
     }
 
-    /// S5: `ssh_agent_socket` is as baked into the sandbox at construction as
+    /// `ssh_agent_socket` is as baked into the sandbox at construction as
     /// `forward_ssh_agent`, so editing it alone must also rebuild. Without a
     /// rebuild trigger, a settings save persists a socket the live session
     /// ignores and the trust rail disagrees with the mount.

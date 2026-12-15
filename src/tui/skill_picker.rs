@@ -32,11 +32,8 @@ pub enum PickerAction {
 
 /// The `/` skill picker state.
 pub struct SkillPicker {
-    /// Whether the picker is showing.
     pub open: bool,
-    /// Fuzzy query typed after `/`.
     pub query: String,
-    /// Index into [`matches`](Self::matches).
     pub selected: usize,
     /// Skills matching the query, best first.
     pub matches: Vec<Skill>,
@@ -47,7 +44,6 @@ pub struct SkillPicker {
 }
 
 impl SkillPicker {
-    /// Creates a closed picker.
     pub fn new() -> Self {
         Self {
             open: false,
@@ -88,7 +84,6 @@ impl SkillPicker {
         self.selected = 0;
     }
 
-    /// The selected skill, if any.
     pub fn selected_skill(&self) -> Option<&Skill> {
         self.matches.get(self.selected)
     }

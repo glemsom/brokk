@@ -1,8 +1,8 @@
 //! Wire protocol for the escape hatch: one newline-delimited JSON
 //! request/response pair per connection.
 //!
-//! The envelope carries a version (`"v": 1`) so future methods stay
-//! backward-compatible. Requests are
+//! The envelope carries a version (`"v": 1`); peers reject any other version.
+//! Requests are
 //! `{"v":1,"method":"...","params":{...}}`; replies are either
 //! `{"v":1,"ok":true,"result":...}` or `{"v":1,"ok":false,"error":"..."}`.
 
@@ -79,15 +79,10 @@ impl Response {
 /// plausibly want from the escape hatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
-    /// Open a file or URL in the user's browser.
     OpenInBrowser,
-    /// Show a desktop notification on the user's session bus.
     Notify,
-    /// Spawn a subagent job.
     SubagentSpawn,
-    /// Block until a subagent job finishes.
     SubagentWait,
-    /// Report one subagent job's status.
     SubagentStatus,
     /// Print a resolved skill, or its short already-active note.
     Skill,

@@ -1,7 +1,6 @@
 //! Fixed brand palette shared by every TUI surface.
 //!
-//! The palette is deliberately a plain set of constants: the brand look is
-//! fixed, and a `[theme]` config section may come later.
+//! The palette is deliberately a plain fixed set of constants.
 //! Brokk owns the terminal's default foreground/background through OSC 10/11
 //! (see [`crate::tui::terminal`]); these constants are the single source of
 //! truth for both that takeover and every widget.
@@ -43,9 +42,7 @@ pub const ACCENT_DIM: Color = Color::Rgb(0x22, 0x9d, 0xb5);
 pub const CONTEXT: Color = Color::Rgb(0xb1, 0x8c, 0xff);
 /// Healthy / sandboxed / success.
 pub const HEALTHY: Color = Color::Rgb(0x45, 0xd4, 0x83);
-/// Warning.
 pub const WARN: Color = Color::Rgb(0xf5, 0xb8, 0x4c);
-/// Error.
 pub const ERROR: Color = Color::Rgb(0xff, 0x5c, 0x5c);
 
 /// The default foreground/background pair applied through OSC 10/11.
@@ -163,12 +160,10 @@ pub fn muted() -> Style {
     Style::default().fg(MUTED)
 }
 
-/// Brand accent style.
 pub fn accent() -> Style {
     Style::default().fg(ACCENT)
 }
 
-/// Bold brand accent style.
 pub fn accent_bold() -> Style {
     accent().add_modifier(Modifier::BOLD)
 }
@@ -178,22 +173,18 @@ pub fn accent_dim() -> Style {
     Style::default().fg(ACCENT_DIM)
 }
 
-/// Healthy/success style.
 pub fn healthy() -> Style {
     Style::default().fg(HEALTHY)
 }
 
-/// Warning style.
 pub fn warn() -> Style {
     Style::default().fg(WARN)
 }
 
-/// Error style.
 pub fn error() -> Style {
     Style::default().fg(ERROR)
 }
 
-/// Violet context style.
 pub fn context() -> Style {
     Style::default().fg(CONTEXT)
 }
@@ -261,7 +252,6 @@ pub fn hover() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// A panel card surface.
 pub fn panel() -> Style {
     Style::default().bg(PANEL)
 }

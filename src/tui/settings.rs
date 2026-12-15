@@ -26,7 +26,6 @@ use crate::tui::theme;
 /// What the pane asks the TUI to do after a key or mouse event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
-    /// Stay open; nothing else to do.
     None,
     /// Close without saving (Esc, Cancel).
     Close,
@@ -37,11 +36,8 @@ pub enum SettingsAction {
 /// A selectable row in the pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// Provider display name.
     ProviderName,
-    /// Provider base URL.
     BaseUrl,
-    /// Model identifier.
     Model,
     /// `chat` / `responses` toggle.
     WireFormat,
@@ -49,13 +45,10 @@ pub enum Target {
     ContextWindow,
     /// Environment variable name that holds the key (read-only).
     ApiKeyEnv,
-    /// Session turn cap.
     SessionTurnCap,
     /// One extra writable sandbox path, by index.
     Extra(usize),
-    /// Add a new extra writable path.
     AddExtra,
-    /// Skills enabled toggle.
     SkillsEnabled,
     /// `AGENTS.md` project-instruction toggle.
     InstructionsEnabled,
@@ -65,7 +58,6 @@ pub enum Target {
     Graphics,
     /// Motion toggle (`Full` / `Reduced`).
     Motion,
-    /// Desktop notifications toggle.
     Notifications,
     /// Auto-close finished subagent tabs (`off` / `successful` / `all`).
     AutoClose,
@@ -125,7 +117,6 @@ impl SettingsPane {
         &self.config
     }
 
-    /// The current inline error, if any.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
@@ -135,12 +126,10 @@ impl SettingsPane {
         self.error = Some(message.into());
     }
 
-    /// Whether a text field is currently being edited.
     pub fn is_editing(&self) -> bool {
         self.edit.is_some()
     }
 
-    /// The currently selected row.
     pub fn selected_target(&self) -> Target {
         let targets = self.targets();
         targets

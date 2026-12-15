@@ -25,13 +25,9 @@ use crate::tui::theme;
 /// One thing the palette can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteAction {
-    /// Activate the next tab.
     NextTab,
-    /// Activate the previous tab.
     PreviousTab,
-    /// Activate the main agent tab.
     MainTab,
-    /// Open mission control (`F3`).
     MissionControl,
     /// Close the active subagent tab (`Ctrl+W`).
     CloseTab,
@@ -41,17 +37,11 @@ pub enum PaletteAction {
     CopySessionId,
     /// Copy the session temp directory.
     CopySessionTemp,
-    /// Scroll the transcript to the top.
     ScrollTop,
-    /// Scroll the transcript to the bottom.
     ScrollBottom,
-    /// Scroll one page up.
     PageUp,
-    /// Scroll one page down.
     PageDown,
-    /// Open the settings overlay.
     Settings,
-    /// Quit the TUI.
     Quit,
 }
 
@@ -64,7 +54,6 @@ pub struct PaletteEntry {
     pub label: &'static str,
     /// The direct shortcut this entry mirrors.
     pub shortcut: &'static str,
-    /// Dispatch target.
     pub action: PaletteAction,
 }
 
@@ -158,7 +147,6 @@ const ENTRIES: &[PaletteEntry] = &[
 /// A fuzzy match with the character positions to highlight in its label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteMatch {
-    /// Static entry that matched.
     pub entry: PaletteEntry,
     /// Character indices in [`PaletteEntry::label`] that matched the query.
     pub label_indices: Vec<usize>,
@@ -177,9 +165,7 @@ pub enum PaletteOutcome {
 
 /// The command palette state.
 pub struct CommandPalette {
-    /// Whether the palette is showing.
     pub open: bool,
-    /// Fuzzy query typed into the search field.
     pub query: String,
     /// Entries matching the query, grouped and best-scored first.
     pub matches: Vec<PaletteMatch>,
@@ -189,7 +175,6 @@ pub struct CommandPalette {
 }
 
 impl CommandPalette {
-    /// Creates a closed palette.
     pub fn new() -> Self {
         Self {
             open: false,
@@ -222,7 +207,6 @@ impl CommandPalette {
         self.selected = 0;
     }
 
-    /// The selected match, if any.
     pub fn selected_match(&self) -> Option<&PaletteMatch> {
         self.matches.get(self.selected)
     }

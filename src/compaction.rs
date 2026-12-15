@@ -173,7 +173,7 @@ fn is_safe_boundary(messages: &[ChatMessage], index: usize) -> bool {
 /// Tool results are individually truncated to [`SUMMARY_TOOL_RESULT_CHAR_LIMIT`]
 /// characters, image attachments are represented as placeholders (never base64
 /// payloads), and tool call names/ids/arguments plus user/assistant text are
-/// preserved. There is currently no separate reasoning field to omit.
+/// preserved.
 pub fn summary_input(messages: &[ChatMessage]) -> String {
     let mut out = String::new();
     for (index, message) in messages.iter().enumerate() {

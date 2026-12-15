@@ -62,12 +62,9 @@ impl InstructionSource {
     }
 }
 
-/// One loaded instruction file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instructions {
-    /// Absolute path the file was read from.
     pub path: PathBuf,
-    /// Which source root the file came from.
     pub source: InstructionSource,
     /// File contents as read, before capping.
     pub body: String,
@@ -88,7 +85,6 @@ impl Instructions {
         out
     }
 
-    /// Whether the file was capped.
     pub fn is_truncated(&self) -> bool {
         self.body.len() > MAX_FILE_BYTES
     }
@@ -125,7 +121,6 @@ impl InstructionSet {
         &self.files
     }
 
-    /// Whether any instruction file was loaded.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }

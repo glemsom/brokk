@@ -2,7 +2,8 @@
 //! packets.
 //!
 //! Attachments enter the app from a clipboard paste (a Kitty `OSC 5522`
-//! response) or, later, a drag/drop or markdown path. Everything is validated
+//! response), a terminal drag/drop payload, a markdown image reference, or a
+//! filesystem path. Everything is validated
 //! before it touches disk: the bytes must be a PNG/JPEG/GIF/WebP image, be at
 //! most [`MAX_ATTACHMENT_BYTES`], and decode. Images larger than
 //! [`MAX_DIMENSION`] on either axis are downscaled; animated GIFs are flattened
@@ -37,13 +38,9 @@ pub const LIMITS_HINT: &str = "up to 4 images per message, 10.0 MiB each, 2048 p
 /// Where an attachment came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentOrigin {
-    /// A clipboard paste.
     Paste,
-    /// A terminal drag/drop payload.
     DragDrop,
-    /// An image referenced from markdown.
     Markdown,
-    /// A filesystem path.
     Path,
 }
 
@@ -63,13 +60,10 @@ impl AttachmentOrigin {
 /// label, and support decision so matches cannot drift between call sites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mime {
-    /// `image/png`
     Png,
     /// `image/jpeg` (also accepts the `image/jpg` alias)
     Jpeg,
-    /// `image/gif`
     Gif,
-    /// `image/webp`
     WebP,
 }
 
@@ -92,7 +86,6 @@ impl Mime {
         }
     }
 
-    /// Maps a decoded image format.
     pub fn from_format(format: ImageFormat) -> Option<Self> {
         match format {
             ImageFormat::Png => Some(Self::Png),
@@ -103,7 +96,6 @@ impl Mime {
         }
     }
 
-    /// Infers the MIME type from a local file extension.
     pub fn from_path(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
         match extension.as_str() {
@@ -115,7 +107,6 @@ impl Mime {
         }
     }
 
-    /// The canonical MIME string.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Png => "image/png",
@@ -125,7 +116,6 @@ impl Mime {
         }
     }
 
-    /// The stored-file extension.
     pub fn extension(self) -> &'static str {
         match self {
             Self::Png => "png",
@@ -135,7 +125,6 @@ impl Mime {
         }
     }
 
-    /// The short label used by chips and placeholders.
     pub fn label(self) -> &'static str {
         match self {
             Self::Png => "PNG",
@@ -145,7 +134,6 @@ impl Mime {
         }
     }
 
-    /// Whether this value is one of the supported image types.
     pub fn is_supported(self) -> bool {
         true
     }
@@ -156,17 +144,12 @@ impl Mime {
 pub struct Attachment {
     /// Stable attachment identifier (also the file stem).
     pub id: String,
-    /// MIME type of the stored bytes.
     pub mime: String,
-    /// Size of the stored bytes.
     pub bytes: usize,
-    /// Pixel width after normalization.
     pub width: u32,
-    /// Pixel height after normalization.
     pub height: u32,
     /// Stored path: `<session>/attachments/<id>.<ext>`.
     pub path: PathBuf,
-    /// How the user supplied it.
     pub origin: AttachmentOrigin,
     /// Whether an animation was flattened to its first frame.
     pub animated: bool,
@@ -192,12 +175,10 @@ impl Attachment {
             .unwrap_or("PNG")
     }
 
-    /// The validated MIME value, if the stored type is supported.
     pub fn mime_value(&self) -> Option<Mime> {
         Mime::normalize(&self.mime)
     }
 
-    /// The stored-file extension for this attachment.
     pub fn extension(&self) -> &'static str {
         self.mime_value().map(Mime::extension).unwrap_or("png")
     }
@@ -456,7 +437,6 @@ fn mime_hint_for_path(path: &Path) -> Option<&'static str> {
 pub struct KittyClipboard {
     /// Decoded MIME type, when the terminal supplied one.
     pub mime: Option<String>,
-    /// Decoded chunk bytes.
     pub data: Vec<u8>,
 }
 
@@ -517,7 +497,6 @@ pub struct KittyClipboardAssembler {
 }
 
 impl KittyClipboardAssembler {
-    /// Creates an empty assembler.
     pub fn new() -> Self {
         Self::default()
     }

@@ -69,7 +69,6 @@ impl SkillSource {
     }
 }
 
-/// One loaded skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
     /// Frontmatter `name`.
@@ -80,7 +79,6 @@ pub struct Skill {
     pub dir: PathBuf,
     /// Markdown body with the frontmatter stripped.
     pub body: String,
-    /// Which root it came from.
     pub source: SkillSource,
     /// Body size in bytes (frontmatter excluded).
     pub bytes: u64,

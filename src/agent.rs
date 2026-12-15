@@ -83,16 +83,13 @@ pub enum AgentEvent {
     AssistantComplete(String),
     /// A `bash` call is starting.
     ToolCallStarted {
-        /// Provider-assigned call id.
         call_id: String,
-        /// Command about to run.
         command: String,
         /// Effective timeout in seconds.
         timeout_secs: u64,
     },
     /// A `bash` call finished.
     ToolCallFinished {
-        /// Provider-assigned call id.
         call_id: String,
         /// Result, including the exact text the model saw.
         outcome: BashOutcome,
@@ -264,7 +261,6 @@ impl AgentRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = prompt.into();
     }
 
-    /// The current system prompt.
     pub fn system_prompt(&self) -> String {
         self.system_prompt
             .lock()
@@ -355,7 +351,6 @@ impl AgentRuntime {
         self.params.sandbox = sandbox;
     }
 
-    /// The in-memory conversation history.
     pub fn history(&self) -> Vec<ChatMessage> {
         self.lock().history.clone()
     }
@@ -365,7 +360,6 @@ impl AgentRuntime {
         self.lock().turns_used
     }
 
-    /// Whether a turn is currently running.
     pub fn is_busy(&self) -> bool {
         self.lock().busy
     }
@@ -3217,8 +3211,8 @@ mod tests {
     /// The three ways a text segment ends — final answer, mid-stream interrupt,
     /// and a provider failure — must produce the same commitment shape: exactly
     /// one `AssistantComplete`, exactly one `assistant_message` in history, and
-    /// the interruption marker only on the interrupt path. Ticket 02 reuses this
-    /// step mid-turn, so the shape has to hold for callers added later.
+    /// the interruption marker only on the interrupt path. The same step also
+    /// runs mid-turn, so the shape holds for every caller.
     #[tokio::test]
     async fn every_path_that_ends_assistant_text_commits_it_once_and_only_once() {
         const EXPECTED_INTERRUPTED: &str = "partial answer\n\n[interrupted]";

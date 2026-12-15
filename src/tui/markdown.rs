@@ -378,9 +378,7 @@ pub fn render_with_width(markdown: &str, base: Style, width: u16) -> Vec<Line<'s
 /// wrapped by the transcript.
 #[derive(Debug, Clone)]
 pub struct MarkdownRow {
-    /// Styled spans making up the row.
     pub spans: Vec<Span<'static>>,
-    /// Optional exact-copy region on this row.
     pub copy: Option<CopyRegion>,
     /// Rich link metadata for safe inline links and bare URLs.
     pub links: Vec<LinkRange>,
@@ -394,7 +392,6 @@ pub struct MarkdownRow {
 pub struct CopyRegion {
     /// Starting display column (inclusive).
     pub start: usize,
-    /// Display width of the affordance.
     pub width: usize,
     /// Exact plain text copied by activating the affordance.
     pub text: String,
@@ -609,7 +606,6 @@ impl CardPiece {
 /// A tagged, clickable run inside a [`CardLine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CardSlot {
-    /// The piece's tag.
     pub tag: &'static str,
     /// Starting display column, measured from the row's first column.
     pub start: usize,
@@ -620,7 +616,6 @@ pub(crate) struct CardSlot {
 /// One rendered card row plus the column ranges of its tagged pieces.
 #[derive(Debug, Clone)]
 pub(crate) struct CardLine {
-    /// Styled spans making up the row.
     pub spans: Vec<Span<'static>>,
     /// Tagged runs, in render order.
     pub slots: Vec<CardSlot>,

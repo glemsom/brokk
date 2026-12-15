@@ -127,14 +127,12 @@ fn format_number_with_commas(value: u64) -> String {
 /// One model-issued `bash` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BashCall {
-    /// The bash command to run.
     pub command: String,
     /// Optional per-call timeout in seconds; clamped to `1..=86_400`.
     pub timeout: Option<u64>,
 }
 
 impl BashCall {
-    /// Builds a call from a command and optional timeout.
     pub fn new(command: impl Into<String>, timeout: Option<u64>) -> Self {
         Self {
             command: command.into(),
@@ -198,7 +196,6 @@ impl BashOutcome {
     }
 }
 
-/// Captured-file statistics.
 struct Capture {
     bytes: u64,
     lines: u64,

@@ -24,19 +24,16 @@ use crate::config::PromptProfile;
 use crate::instructions::InstructionSet;
 use crate::sandbox::{Posture, Sandbox};
 
-/// The embedded prompt template.
 pub const TEMPLATE: &str = include_str!("../templates/system_prompt.md");
 
 /// The values injected into [`TEMPLATE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptContext {
-    /// Absolute workspace path.
     pub workspace: String,
     /// Current git branch (or `—`).
     pub git_branch: String,
     /// Calendar date, `YYYY-MM-DD`.
     pub date: String,
-    /// Absolute path of the editable working-context file.
     pub context_path: String,
     /// Model-facing description of the writable set.
     pub writable_paths: String,

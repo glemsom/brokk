@@ -53,14 +53,12 @@ const TOAST_MAX_WIDTH: u16 = 38;
 /// Mission-control overlay state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MissionControl {
-    /// Whether the overlay is showing.
     pub open: bool,
     /// Index into the tab list (which is also the card order).
     pub selected: usize,
 }
 
 impl MissionControl {
-    /// Creates a closed overlay.
     pub fn new() -> Self {
         Self::default()
     }
@@ -104,13 +102,10 @@ pub struct MissionCard {
     pub role: String,
     /// Status label, identical to [`TabStatus::label`](super::TabStatus::label).
     pub status: String,
-    /// Status color used by the rail.
     pub status_style: Style,
     /// Runtime agent turns as `used / cap`.
     pub turns: String,
-    /// This tab's cumulative input tokens.
     pub tokens_in: String,
-    /// This tab's cumulative output tokens.
     pub tokens_out: String,
     /// This tab's measured elapsed time, or `—` before usage arrives.
     pub elapsed: String,
@@ -333,7 +328,6 @@ pub struct Toast {
     pub target_tab: super::TabId,
     /// Creation instant, pushed forward by hover time.
     pub created: Instant,
-    /// Whether the pointer is currently over this toast.
     pub hovered: bool,
     hovered_since: Option<Instant>,
 }
@@ -347,12 +341,11 @@ pub struct ToastStack {
 }
 
 impl ToastStack {
-    /// Creates an empty stack with [`TOAST_TTL`].
     pub fn new() -> Self {
         Self::with_ttl(TOAST_TTL)
     }
 
-    /// Creates an empty stack with an explicit TTL (tests, future config).
+    /// Creates an empty stack with an explicit TTL (tests).
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             toasts: Vec::new(),
@@ -361,17 +354,14 @@ impl ToastStack {
         }
     }
 
-    /// Auto-dismiss delay.
     pub fn ttl(&self) -> Duration {
         self.ttl
     }
 
-    /// Number of live toasts.
     pub fn len(&self) -> usize {
         self.toasts.len()
     }
 
-    /// Whether the stack is empty.
     pub fn is_empty(&self) -> bool {
         self.toasts.is_empty()
     }
@@ -381,7 +371,6 @@ impl ToastStack {
         self.toasts.iter()
     }
 
-    /// One toast by id.
     pub fn get(&self, id: ToastId) -> Option<&Toast> {
         self.toasts.iter().find(|toast| toast.id == id)
     }

@@ -39,7 +39,6 @@ pub enum ColorSlot {
 }
 
 impl ColorSlot {
-    /// The OSC number for this slot.
     pub fn number(self) -> u8 {
         match self {
             ColorSlot::Foreground => 10,
@@ -47,7 +46,6 @@ impl ColorSlot {
         }
     }
 
-    /// The reset-to-terminal-default OSC number for this slot.
     pub fn reset_number(self) -> u8 {
         match self {
             ColorSlot::Foreground => 110,
@@ -59,21 +57,16 @@ impl ColorSlot {
 /// A terminal color as eight-bit RGB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb {
-    /// Red channel.
     pub r: u8,
-    /// Green channel.
     pub g: u8,
-    /// Blue channel.
     pub b: u8,
 }
 
 impl Rgb {
-    /// Creates a new RGB color.
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
     }
 
-    /// Converts to a ratatui color.
     pub const fn color(self) -> Color {
         Color::Rgb(self.r, self.g, self.b)
     }
@@ -502,7 +495,7 @@ pub fn query_default_colors() -> SavedColors {
     parse_saved_colors(&String::from_utf8_lossy(&buffer))
 }
 
-/// Polls stdin for readability until `deadline` (bounded by 50 ms slices).
+/// Polls stdin for readability until `deadline` (bounded by 25 ms slices).
 fn stdin_ready(deadline: Instant) -> bool {
     use std::os::fd::AsRawFd;
     let fd = io::stdin().as_raw_fd();
@@ -610,7 +603,6 @@ impl TerminalGuard {
         }
     }
 
-    /// Stores the probed capability profile in the effects seam.
     pub fn set_capabilities(&mut self, caps: Capabilities) {
         self.effects.set_capabilities(caps.clone());
         if let Ok(mut shared) = PANIC_STATE.lock() {
@@ -620,12 +612,10 @@ impl TerminalGuard {
         }
     }
 
-    /// The effects seam used by the event loop.
     pub fn effects_mut(&mut self) -> &mut Effects {
         &mut self.effects
     }
 
-    /// The current effects seam state.
     pub fn effects(&self) -> &Effects {
         &self.effects
     }

@@ -132,7 +132,7 @@ impl Composer {
         &self.textarea
     }
 
-    /// Mutable access for the future autocomplete/skill-picker work.
+    /// Mutable access to the underlying textarea.
     pub fn textarea_mut(&mut self) -> &mut TextArea<'static> {
         &mut self.textarea
     }

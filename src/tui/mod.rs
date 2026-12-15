@@ -88,7 +88,6 @@ pub(crate) use crate::tui::transcript::{error_heading, plain_row, wrap_line_span
 pub struct SkillInvocation {
     /// Session id of the main agent or subagent that invoked the skill.
     pub session_id: String,
-    /// Skill name.
     pub name: String,
     /// Skill source (`user` or `workspace`).
     pub source: String,
@@ -111,7 +110,6 @@ pub struct TuiDeps {
     pub provider_factory: ProviderFactory,
     /// Sandbox used for every `bash` call.
     pub sandbox: Arc<Sandbox>,
-    /// Rendered system prompt for the agent.
     pub system_prompt: String,
     /// Optional bridge from the subagent manager into this UI. `None` in tests
     /// and when subagents are not wired.
@@ -132,17 +130,12 @@ pub struct TuiDeps {
 /// The type of a transcript block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockKind {
-    /// Placeholder/welcome content.
     Welcome,
-    /// User message.
     User,
-    /// Assistant message.
     Assistant,
     /// A `bash` tool run.
     Tool,
-    /// Non-fatal error block.
     Error,
-    /// Notice/status event.
     Notice,
     /// A skill invocation (slash command or model-initiated).
     Skill,
@@ -206,12 +199,10 @@ impl TabStatus {
 pub struct QueuedMessage {
     /// The typed text (may be empty for an image-only message).
     pub text: String,
-    /// Images attached when the message was queued.
     pub attachments: Vec<Attachment>,
 }
 
 impl QueuedMessage {
-    /// Constructs a text-only queued message.
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
@@ -276,7 +267,6 @@ pub struct AgentTab {
     pub role: String,
     /// Subtle busy/running/done/failed marker.
     pub status: TabStatus,
-    /// Transcript blocks for this agent.
     pub blocks: Vec<TranscriptBlock>,
     /// Accumulated assistant text while a response is streaming.
     pub streaming: Option<String>,
@@ -319,7 +309,6 @@ pub struct AgentTab {
     pub session_dir: PathBuf,
     /// Model configured for this tab (spawn-frozen for subagents).
     pub model: String,
-    /// Context window configured for this tab.
     pub context_window: usize,
     /// Tokens currently in this tab's context (last reported input + output).
     pub context_used: usize,
@@ -327,7 +316,6 @@ pub struct AgentTab {
     pub cached_tokens: Option<u64>,
     /// Agent turns (provider requests) used by this tab.
     pub turns_used: u32,
-    /// Agent-turn cap governing this tab.
     pub turn_cap: u32,
     /// Skills invoked by this tab, as `(name, source marker U/W)`.
     pub skills: Vec<(String, char)>,
@@ -359,7 +347,6 @@ impl std::fmt::Debug for AgentTab {
 }
 
 impl AgentTab {
-    /// Creates an empty agent tab.
     pub fn new(name: impl Into<String>, role: impl Into<String>) -> Self {
         Self {
             id: TabId::next(),
@@ -551,9 +538,7 @@ impl TranscriptCache {
 /// A transient status hint in the footer.
 #[derive(Debug, Clone)]
 pub struct StatusLine {
-    /// Text shown to the user.
     pub text: String,
-    /// When it should disappear.
     pub until: Instant,
 }
 
@@ -568,7 +553,6 @@ pub struct LayoutAreas {
     pub main: Rect,
     /// Inner area of the main window.
     pub main_inner: Rect,
-    /// Right trust rail.
     pub trust: Rect,
     /// Composer panel including its border.
     pub composer_input: Rect,
@@ -584,7 +568,7 @@ pub struct LayoutAreas {
 pub enum AppAction {
     /// Nothing beyond the state change.
     None,
-    /// Quit the TUI (Ctrl+C for now).
+    /// Quit the TUI.
     Quit,
     /// Copy this plain text with OSC 52.
     Copy(String),
@@ -592,7 +576,6 @@ pub enum AppAction {
     Submit(String),
     /// Invoke a slash-command skill, passing the trailing text.
     InvokeSkill {
-        /// Resolved skill.
         skill: Skill,
         /// Text typed after `/<name>`.
         args: String,
@@ -660,15 +643,12 @@ pub struct App {
     pub deps: TuiDeps,
     /// Open agent tabs; the main agent is always index 0.
     pub tabs: Vec<AgentTab>,
-    /// Active tab index.
     pub active_tab: usize,
-    /// Multiline composer.
     pub composer: Composer,
     /// Images attached to the next (not yet sent) composer message.
     pub attachments: Vec<Attachment>,
     /// Reassembles Kitty clipboard chunks across paste events.
     clipboard: KittyClipboardAssembler,
-    /// `/` skill picker.
     pub picker: SkillPicker,
     /// `Ctrl+K` command palette.
     pub palette: CommandPalette,
@@ -678,7 +658,6 @@ pub struct App {
     /// loop drains these and calls [`App::start_turn_in`]. Subagent tabs use the
     /// same seam. Targets are stable tab identities, never rail positions.
     pending_dispatches: Vec<(TabId, QueuedMessage)>,
-    /// Values shown in the trust rail.
     pub trust: TrustInfo,
     /// Copy affordances placed by the trust rail on the last frame.
     pub trust_copy_hitboxes: Vec<trust_panel::CopyHitbox>,
@@ -708,9 +687,7 @@ pub struct App {
     pub trust_copy_focus: Option<trust_panel::CopyField>,
     /// Rectangle reserved for the pixel face on the last frame.
     pub face_rect: Option<Rect>,
-    /// Drag-selection over the transcript.
     pub selection: Selection,
-    /// Transcript scroll offset in rows.
     pub scroll: usize,
     /// Whether new streaming text should keep the view pinned to the bottom.
     /// Scrolling up clears this so reading history is never yanked away.
@@ -721,7 +698,6 @@ pub struct App {
     transcript_cache: TranscriptCache,
     /// Exact plain rows rendered last frame (the copy source).
     pub rendered_rows: Vec<String>,
-    /// Last frame's layout.
     pub layout: LayoutAreas,
     /// Clickable tab rectangles with their stable tab identity.
     pub tab_hitboxes: Vec<(Rect, TabId)>,
@@ -734,7 +710,6 @@ pub struct App {
     /// Finished subagent tabs that were active when they settled. Auto-close is
     /// deferred until the user switches away; a follow-up cancels it.
     pending_auto_close: HashSet<TabId>,
-    /// Transient footer status.
     pub status: Option<StatusLine>,
     /// Open settings overlay, if any.
     pub settings: Option<SettingsPane>,
@@ -766,7 +741,6 @@ pub struct App {
     inline: InlineImageController,
     /// Image blocks reserved by the last rendered transcript.
     pub inline_images: Vec<InlineImage>,
-    /// Open zoom overlay, if any.
     pub zoom: Option<ZoomImage>,
     /// Screen rectangle of the zoom overlay from the last frame.
     pub zoom_rect: Option<Rect>,
@@ -782,7 +756,6 @@ pub struct App {
 }
 
 impl App {
-    /// Builds the shell from [`TuiDeps`].
     pub fn new(deps: TuiDeps) -> Self {
         let (model, context_window, turn_cap, notifications) = {
             let config = deps
@@ -900,7 +873,6 @@ impl App {
         }
     }
 
-    /// Stores the probed capability profile for pixel chrome.
     pub fn set_capabilities(&mut self, capabilities: effects::Capabilities) {
         self.capabilities = capabilities;
     }
@@ -1010,7 +982,6 @@ impl App {
         self.chrome.update_face(face_rect, &self.capabilities);
     }
 
-    /// Emits queued graphics effects through the effects seam.
     pub fn flush_graphics(&mut self, effects: &mut effects::Effects) {
         for effect in self.chrome.take_effects() {
             effects.emit(effect);
@@ -1091,7 +1062,6 @@ impl App {
         );
     }
 
-    /// Opens the zoom overlay for an attachment id in the active tab.
     pub fn open_zoom(&mut self, id: &str) -> bool {
         let attachment = self
             .active()
@@ -1121,7 +1091,6 @@ impl App {
         }
     }
 
-    /// Whether the zoom overlay is open.
     pub fn zoom_open(&self) -> bool {
         self.zoom.is_some()
     }
@@ -1178,17 +1147,14 @@ impl App {
             .map(|(rect, _)| *rect)
     }
 
-    /// The current rail position of a stable tab identity.
     pub fn tab_index(&self, id: TabId) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.id == id)
     }
 
-    /// The stable identity at a rail position.
     pub fn tab_id_at(&self, index: usize) -> Option<TabId> {
         self.tabs.get(index).map(|tab| tab.id)
     }
 
-    /// The mutable tab for a stable identity.
     pub(crate) fn tab_mut(&mut self, id: TabId) -> Option<&mut AgentTab> {
         self.tabs.iter_mut().find(|tab| tab.id == id)
     }
@@ -1214,7 +1180,6 @@ impl App {
         self.transcript_cache.parses
     }
 
-    /// Whether the view is pinned to the newest transcript rows.
     pub fn is_following_tail(&self) -> bool {
         self.follow_tail
     }
@@ -1255,7 +1220,6 @@ impl App {
         }
     }
 
-    /// Snapshots the inputs the chrome state machine needs.
     pub fn chrome_snapshot(&self) -> ChromeSnapshot {
         let notifications_enabled = self
             .deps
@@ -1288,12 +1252,10 @@ impl App {
         self.sync_chrome(effects, now);
     }
 
-    /// Records a terminal focus gained/lost event.
     pub fn note_focus(&mut self, focused: bool) {
         self.terminal_chrome.note_focus(focused);
     }
 
-    /// Whether the terminal has explicitly reported focus.
     pub fn chrome_focus(&self) -> Option<bool> {
         self.terminal_chrome.focus()
     }
@@ -1628,7 +1590,6 @@ impl App {
         self.set_status(text, Duration::from_secs(3));
     }
 
-    /// Handles one key press.
     pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
         if key.kind == crossterm::event::KeyEventKind::Release {
             return AppAction::None;
@@ -1974,7 +1935,6 @@ impl App {
         }
     }
 
-    /// Looks up a skill by name in the shared loader.
     pub fn resolve_skill(&self, name: &str) -> Option<Skill> {
         self.deps
             .skills
@@ -2187,7 +2147,6 @@ impl App {
         self.set_status(message, Duration::from_secs(5));
     }
 
-    /// Removes the attachment at `index`, if present.
     pub fn remove_attachment(&mut self, index: usize) -> Option<Attachment> {
         if index >= self.attachments.len() {
             return None;
@@ -2430,7 +2389,6 @@ impl App {
         AppAction::None
     }
 
-    /// Runs one resolved hitbox action.
     fn activate_hitbox(&mut self, hit: &Hitbox) -> AppAction {
         match &hit.action {
             HitboxAction::Copy(value) => {
@@ -2523,7 +2481,6 @@ impl App {
         }
     }
 
-    /// The trust-rail copy affordance under the pointer, if any.
     fn hovered_copy_field(&self) -> Option<trust_panel::CopyField> {
         let hit = self.hover_hitbox.as_ref()?;
         self.trust_copy_hitboxes
@@ -2532,12 +2489,10 @@ impl App {
             .map(|copy| copy.field)
     }
 
-    /// Transcript hitboxes that keyboard traversal can reach, ordered visually.
     fn transcript_focus_targets(&self) -> Vec<Hitbox> {
         transcript_focus_targets(&self.transcript_hitboxes)
     }
 
-    /// The currently focused transcript hitbox.
     fn focused_transcript_hitbox(&self) -> Option<Hitbox> {
         let targets = self.transcript_focus_targets();
         self.transcript_focus

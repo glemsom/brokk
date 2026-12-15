@@ -17,25 +17,18 @@ use crate::ctl::server::MAX_LINE_BYTES;
 /// opposed to a method error delivered by a reachable harness (exit 1).
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    /// Could not connect to the socket.
     #[error("cannot connect to {path}: {source}")]
     Connect {
-        /// Socket path that was tried.
         path: PathBuf,
-        /// Underlying I/O error.
         #[source]
         source: io::Error,
     },
-    /// The connection failed while sending.
     #[error("transport failure: {0}")]
     Transport(#[from] io::Error),
-    /// The connection failed while decoding a reply frame.
     #[error("transport failure: {0}")]
     Codec(#[from] tokio_util::codec::LinesCodecError),
-    /// The harness replied with something that is not a valid envelope.
     #[error("invalid response from harness: {0}")]
     Protocol(String),
-    /// The connection closed before a reply arrived.
     #[error("harness closed the connection without replying")]
     Closed,
 }

@@ -7,11 +7,9 @@
 //! render code still draws ordinary ratatui cells on top with `z < 0`
 //! placements behind them.
 //!
-//! Ticket 33 extends the spike to the whole shell: an ambient backdrop behind
-//! the work area, elevated cards for the top rail, main window, trust rail and
-//! composer, and dimmed/elevated overlay chrome. The data model
-//! remains a general list of surfaces so tickets 42+ can add more without
-//! changing the API.
+//! The shell is composed as a general list of surfaces: an ambient backdrop
+//! behind the work area, elevated cards for the top rail, main window, trust
+//! rail and composer, and dimmed/elevated overlay chrome.
 //!
 //! Safety rules:
 //! - Every sequence is built by a pure function, so tests assert exact bytes.
@@ -51,7 +49,6 @@ pub const DEFAULT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 pub struct GraphicKey(pub String);
 
 impl GraphicKey {
-    /// Creates a key from any stable string.
     pub fn new(key: impl Into<String>) -> Self {
         Self(key.into())
     }
@@ -99,14 +96,12 @@ impl Default for ImageIdAllocator {
 }
 
 impl ImageIdAllocator {
-    /// Starts a fresh id namespace at one.
     pub fn new() -> Self {
         Self {
             next: Arc::new(AtomicU32::new(1)),
         }
     }
 
-    /// Allocates the next non-zero image id.
     pub fn allocate(&self) -> ImageId {
         loop {
             // Fetch-and-increment is atomic across every layer sharing this
@@ -123,13 +118,9 @@ impl ImageIdAllocator {
 /// an inline image while it scrolls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceRect {
-    /// Left edge in source pixels.
     pub x: u32,
-    /// Top edge in source pixels.
     pub y: u32,
-    /// Width in source pixels.
     pub w: u32,
-    /// Height in source pixels.
     pub h: u32,
 }
 
@@ -138,39 +129,20 @@ pub struct SourceRect {
 pub enum PlacementMode {
     /// A cell rectangle. The image is positioned at the cursor and covers
     /// exactly `w` columns by `h` rows.
-    Absolute {
-        /// Left column (zero-based).
-        x: u16,
-        /// Top row (zero-based).
-        y: u16,
-        /// Width in cells.
-        w: u16,
-        /// Height in cells.
-        h: u16,
-    },
+    Absolute { x: u16, y: u16, w: u16, h: u16 },
     /// A visible slice of an image: the source rectangle is cropped out of the
     /// full image and drawn into the cell rectangle. Used by inline transcript
     /// images so partially visible images render correctly at any scroll
     /// offset.
     Sliced {
-        /// Left column (zero-based).
         x: u16,
-        /// Top row (zero-based).
         y: u16,
-        /// Width in cells.
         w: u16,
-        /// Height in cells.
         h: u16,
-        /// Pixels cropped from the source image.
         source: SourceRect,
     },
     /// A unicode-placeholder placement that scrolls with text.
-    Placeholder {
-        /// Left column (zero-based).
-        x: u16,
-        /// Top row (zero-based).
-        y: u16,
-    },
+    Placeholder { x: u16, y: u16 },
 }
 
 impl PlacementMode {
@@ -184,7 +156,6 @@ impl PlacementMode {
         }
     }
 
-    /// Converts to the structured intent the effects seam renders.
     pub fn to_graphics(self) -> GraphicsPlacement {
         match self {
             Self::Absolute { x, y, w, h } => GraphicsPlacement::Absolute { x, y, w, h },
@@ -208,15 +179,11 @@ impl PlacementMode {
 /// One live placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
-    /// Stable surface identity.
     pub key: GraphicKey,
-    /// The terminal image id.
     pub id: ImageId,
     /// Stacking order; negative draws behind text.
     pub z: i32,
-    /// How the image maps to cells.
     pub mode: PlacementMode,
-    /// Content hash used to detect changed assets.
     pub bytes_hash: u64,
 }
 
@@ -522,7 +489,6 @@ impl GraphicsLayer {
     }
 }
 
-/// Hashes asset bytes for cache/identity checks.
 fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
@@ -532,18 +498,13 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 /// An eight-bit RGBA color used by the chrome plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgba {
-    /// Red.
     pub r: u8,
-    /// Green.
     pub g: u8,
-    /// Blue.
     pub b: u8,
-    /// Alpha.
     pub a: u8,
 }
 
 impl Rgba {
-    /// Creates a new color.
     pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
@@ -579,11 +540,8 @@ fn tint(base: Rgba, tint: Rgba, amount: f64) -> Rgba {
 /// A soft drop shadow described declaratively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shadow {
-    /// Horizontal offset in pixels.
     pub dx: i32,
-    /// Vertical offset in pixels.
     pub dy: i32,
-    /// Fade distance in pixels.
     pub blur: u16,
     /// Shadow color; alpha is the peak opacity.
     pub color: Rgba,
@@ -599,7 +557,6 @@ pub struct Shadow {
 pub struct Glow {
     /// Glow colour; alpha is the peak opacity at the card edge.
     pub color: Rgba,
-    /// Fade distance in pixels.
     pub blur: u16,
 }
 
@@ -718,9 +675,7 @@ fn rail_pill(key: &'static str, rect: Rect, light_clip: Rect, style: PillStyle) 
 /// One declarative chrome surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChromeSurface {
-    /// Stable graphic identity.
     pub key: GraphicKey,
-    /// Cell rectangle the image covers.
     pub rect: Rect,
     /// Stacking order; negative draws behind text.
     pub z: i32,
@@ -732,11 +687,9 @@ pub struct ChromeSurface {
     pub bleed_x: u16,
     /// Extra cells reserved on the top and bottom for the shadow bleed.
     pub bleed_y: u16,
-    /// Card fill.
     pub fill: Rgba,
     /// Optional bottom color for a vertical fill gradient.
     pub gradient: Option<Rgba>,
-    /// Card border.
     pub border: Rgba,
     /// Optional bottom color for a vertical border gradient.
     pub border_gradient: Option<Rgba>,
@@ -847,8 +800,7 @@ pub struct ChromeSpec {
 /// The full shell chrome plan: ambient backdrop and elevated cards for every
 /// surface.
 ///
-/// Kept as the historical entry point; ticket 33 callers use
-/// [`plan_shell_chrome`] which carries the same behaviour.
+/// Equivalent to [`plan_shell_chrome`].
 pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec {
     plan_shell_chrome(layout, palette)
 }
@@ -1715,12 +1667,10 @@ impl Default for ChromeController {
 }
 
 impl ChromeController {
-    /// Creates a controller with a bounded cache and its own id namespace.
     pub fn new(budget_bytes: usize) -> Self {
         Self::with_allocator(budget_bytes, ImageIdAllocator::new())
     }
 
-    /// Creates a controller whose layer allocates from a shared id namespace.
     pub fn with_allocator(budget_bytes: usize, ids: ImageIdAllocator) -> Self {
         Self {
             layer: GraphicsLayer::with_allocator(budget_bytes, ids),
@@ -1737,7 +1687,6 @@ impl ChromeController {
         &self.layer
     }
 
-    /// The cell size used for rendering.
     pub fn cell_size(&self) -> CellSize {
         self.cell
     }
@@ -1867,7 +1816,6 @@ impl ChromeController {
         self.layer.revalidate();
     }
 
-    /// Drains queued graphics effects.
     pub fn take_effects(&mut self) -> Vec<Effect> {
         self.layer.take_effects()
     }

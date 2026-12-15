@@ -11,14 +11,11 @@ use unicode_width::UnicodeWidthChar;
 /// column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position {
-    /// Zero-based row in the rendered transcript.
     pub row: usize,
-    /// Zero-based terminal column.
     pub col: usize,
 }
 
 impl Position {
-    /// Creates a position.
     pub const fn new(row: usize, col: usize) -> Self {
         Self { row, col }
     }
@@ -27,16 +24,12 @@ impl Position {
 /// Drag-selection state, in absolute rendered-row coordinates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Selection {
-    /// Where the drag started.
     pub anchor: Option<Position>,
-    /// The current drag point.
     pub head: Option<Position>,
-    /// Whether the button is still held.
     pub dragging: bool,
 }
 
 impl Selection {
-    /// Starts a new selection at `pos`.
     pub fn start(&mut self, pos: Position) {
         self.anchor = Some(pos);
         self.head = Some(pos);
@@ -55,7 +48,6 @@ impl Selection {
         self.dragging = false;
     }
 
-    /// Clears the selection.
     pub fn clear(&mut self) {
         *self = Self::default();
     }
