@@ -2,9 +2,13 @@
 
 ## Trust rail
 
-The right-hand panel that shows the sandbox posture, live session telemetry,
-session/VCS provenance, loaded project instructions, and invoked skills. Its
-layout is decided from the rail rectangle and the current `TrustInfo`.
+The right-hand panel that shows the sandbox posture, live telemetry,
+session/VCS provenance, loaded project instructions, and invoked skills. It is
+an inspector for the active agent tab: telemetry (model, context window, turns,
+tokens, cache, elapsed), session GUID/temp, and invoked skills come from the
+active tab, while posture, workspace/branch, writable paths, and instructions
+are session-wide. Its layout is decided from the rail rectangle and the current
+`TrustInfo`.
 
 ## Rail plan
 

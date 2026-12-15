@@ -509,7 +509,7 @@ pub struct TuiDeps {
     pub sandbox: Arc<Sandbox>,             // used for every bash call
     pub system_prompt: String,             // rendered prompt for the main agent
     pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
-    pub skill_invocations: Option<mpsc::UnboundedReceiver<(String, String)>>,
+    pub skill_invocations: Option<mpsc::UnboundedReceiver<SkillInvocation>>,
     pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this
     pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
@@ -517,9 +517,20 @@ pub struct TuiDeps {
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
 ```
 
-`skill_invocations` carries main-session `brokk ctl skill` events (name,
-source) so the trust panel can show model-initiated use; subagent handlers do
-not report there.
+`skill_invocations` carries `SkillInvocation { session_id, name, source }`
+events for main-session and subagent `brokk ctl skill` calls. The shell routes
+each event to the tab whose `session_id` matches, so the rail records skills per
+agent and ignores events for removed tabs.
+
+`App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab:
+shared session fields (posture, SSH forwarding, workspace, branch, writable
+paths, instructions) come from the session-level `TrustInfo` base, while
+telemetry (model, context window/used, tokens in/out/cache, turns/cap, usage
+reported, elapsed), session GUID/temp, skills, and the telemetry header's agent
+name come from the active `AgentTab`. Each tab owns its own counters; `Usage`
+events update only that tab, so one agent can never overwrite another's context
+gauge. Subagent tabs capture their spawn-frozen model, context window, and turn
+cap along with their own session id/temp in `SubagentTabInfo`.
 
 The settings pane edits provider name, base URL, model, wire format, context
 window, session turn cap, the vision toggle, extra writable paths, the skills
@@ -566,12 +577,14 @@ The TUI owns:
   settled but never count as successful. Auto-close never touches main, keeps
   the completion toast alive, and leaves the manager's job and answer intact.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
-- right rail: trust panel with model and posture, context and turn budgets
-  rendered as gauges with headroom, token in/out plus cache hit and cached
-  tokens, tok/s and elapsed measured time when available, workspace name +
-  session GUID/temp with copy affordances, git branch, and skills invoked with
-  U/W. Wide rails place the two gauges side by side; short rails fall back to
-  inline meters.
+- right rail: trust panel scoped to the active agent tab. Telemetry shows that
+  tab's model (in a `TELEMETRY · <agent>` header), context and turn budgets as
+  gauges with headroom, token in/out plus cache hit and cached tokens, tok/s,
+  and elapsed measured time when available; provenance shows the tab's own
+  session GUID/temp with copy affordances alongside the shared workspace and git
+  branch; the skills card lists that tab's invocations with U/W. Posture,
+  writable paths, and project instructions stay session-wide. Wide rails place
+  the two gauges side by side; short rails fall back to inline meters.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
   busy queue chip; Enter sends. A row of image chips (type, size, remove with
   Ctrl+X) appears above the composer while attachments are pending; the busy
@@ -1220,15 +1233,14 @@ Cards are derived from the same state the rail and trust panel render:
 - name/role/status come from `AgentTab` (`status` is exactly
   `TabStatus::label` and uses the rail's status color);
 - turns come from each tab's own `AgentRuntime::turns_used()`, falling back to
-  `TrustInfo::turns_used` for the main tab before its runtime exists; the rail's
-  turn gauge tracks the main agent only, and `TurnStarted(count)` updates it
-  live during a run;
-- token totals and measured elapsed time come from each `AgentTab`'s own
-  counters (`tokens_in_line`, `tokens_out_line`, `elapsed_line`), updated in
-  `apply_agent_event` for that tab index. The main tab therefore agrees with
-  the rail when it is the only contributor, while two subagents can show
-  different values; `TrustInfo` remains the session-global aggregate for the
-  rail.
+  the tab's stored `turns_used` before its runtime exists; `TurnStarted(count)`
+  and `Done` update that tab's counter live, and the rail's turn gauge uses the
+  same value for the active tab;
+- token totals, cached tokens, context, and measured elapsed time come from
+  each `AgentTab`'s own counters (`tokens_in_line`, `tokens_out_line`,
+  `elapsed_line`), updated in `apply_agent_event` for that tab index. The rail
+  and the mission-control card for a tab show the same per-agent values; there
+  is no cross-tab aggregate in the rail.
 
 The overlay is a centered elevated card, dimmed through the existing overlay
 chrome plan when graphics are usable, and identical in text-only mode. Card
@@ -1279,9 +1291,10 @@ cannot cover it.
   builds a base handler bound to each subagent's own `Session` (so `brokk ctl
   skill` records in that subagent's transcript and uses that subagent's
   activation set); `DepthLimited` wraps it. The main handler is
-  `SubagentCtl::new(SkillCtl(HostCtl), manager)`, and the main `SkillCtl` may
-  carry a notifier into the TUI trust panel. Each subagent session has its own
-  activation set, so main and subagent activations never leak into each other.
+  `SubagentCtl::new(SkillCtl(HostCtl), manager)`. Main and subagent `SkillCtl`
+  handlers each carry a notifier tagged with their session id, feeding the
+  TUI's per-tab skills. Each subagent session has its own activation set, so
+  main and subagent activations never leak into each other.
 - Each subagent gets its own `Session` (own temp dir + socket) and a config
   snapshot taken at spawn time, so later main-agent settings changes do not
   leak into running or follow-up subagent turns. The server for a subagent's

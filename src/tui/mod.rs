@@ -82,6 +82,18 @@ pub use crate::tui::transcript::{build_transcript_rows, tool_block_body, wrap_te
 #[cfg(test)]
 pub(crate) use crate::tui::transcript::{error_heading, plain_row, wrap_line_spans};
 
+/// A model-initiated `brokk ctl skill` activation, tagged with the session
+/// that invoked it so the rail updates the owning agent tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillInvocation {
+    /// Session id of the main agent or subagent that invoked the skill.
+    pub session_id: String,
+    /// Skill name.
+    pub name: String,
+    /// Skill source (`user` or `workspace`).
+    pub source: String,
+}
+
 /// Everything the TUI needs from the rest of the program.
 ///
 /// Additive by design: settings and skill state live here rather than in a
@@ -104,10 +116,10 @@ pub struct TuiDeps {
     /// Optional bridge from the subagent manager into this UI. `None` in tests
     /// and when subagents are not wired.
     pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
-    /// Optional bridge for model-initiated `brokk ctl skill` calls in the main
-    /// session, so the trust panel can record them. Subagent calls never
-    /// report here. `None` in tests.
-    pub skill_invocations: Option<mpsc::UnboundedReceiver<(String, String)>>,
+    /// Optional bridge for model-initiated `brokk ctl skill` calls from the
+    /// main session and subagents, so the rail can record each invocation on
+    /// its owning tab. `None` in tests.
+    pub skill_invocations: Option<mpsc::UnboundedReceiver<SkillInvocation>>,
     /// Shared skill loader; the composer picker rescans it on open.
     pub skills: Arc<RwLock<SkillLoader>>,
     /// The session's `AGENTS.md` files, loaded once at startup.
@@ -301,6 +313,24 @@ pub struct AgentTab {
     /// render cache uses it to detect real changes instead of re-parsing the
     /// transcript on every frame.
     pub revision: u64,
+    /// Session GUID of this tab's own session.
+    pub session_id: String,
+    /// Session temp directory of this tab's own session.
+    pub session_dir: PathBuf,
+    /// Model configured for this tab (spawn-frozen for subagents).
+    pub model: String,
+    /// Context window configured for this tab.
+    pub context_window: usize,
+    /// Tokens currently in this tab's context (last reported input + output).
+    pub context_used: usize,
+    /// Cumulative cached tokens reported for this tab's own turns.
+    pub cached_tokens: Option<u64>,
+    /// Agent turns (provider requests) used by this tab.
+    pub turns_used: u32,
+    /// Agent-turn cap governing this tab.
+    pub turn_cap: u32,
+    /// Skills invoked by this tab, as `(name, source marker U/W)`.
+    pub skills: Vec<(String, char)>,
     /// Cumulative input tokens reported for this tab's own turns.
     pub tokens_in: u64,
     /// Cumulative output tokens reported for this tab's own turns.
@@ -349,6 +379,15 @@ impl AgentTab {
             job_finished: false,
             interrupted: false,
             revision: 0,
+            session_id: String::new(),
+            session_dir: PathBuf::new(),
+            model: String::new(),
+            context_window: 0,
+            context_used: 0,
+            cached_tokens: None,
+            turns_used: 0,
+            turn_cap: 0,
+            skills: Vec::new(),
             tokens_in: 0,
             tokens_out: 0,
             usage_reported: false,
@@ -424,6 +463,12 @@ impl AgentTab {
         self.elapsed
             .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
             .unwrap_or_else(|| "—".to_string())
+    }
+
+    /// Records a skill invocation on this tab; repeated invocations update the
+    /// source marker rather than duplicating the row.
+    pub fn note_skill(&mut self, name: impl Into<String>, source: &str) {
+        trust_panel::record_skill(&mut self.skills, name, source);
     }
 
     /// Records the first non-empty line of a block as this tab's activity.
@@ -725,8 +770,6 @@ pub struct App {
     pub zoom: Option<ZoomImage>,
     /// Screen rectangle of the zoom overlay from the last frame.
     pub zoom_rect: Option<Rect>,
-    /// First reported usage instant, for the measured tok/s window.
-    usage_started: Option<Instant>,
     /// Terminal chrome state machine (title, progress, notifications).
     pub terminal_chrome: TerminalChrome,
     /// Set when Esc interrupted the active turn; cleared by the next turn.
@@ -754,6 +797,7 @@ impl App {
             )
         };
         let mut trust = TrustInfo {
+            agent_name: "main".to_string(),
             model,
             posture: deps.sandbox_posture.clone(),
             ssh_forwarding: deps.sandbox.forwards_ssh_agent(),
@@ -782,7 +826,12 @@ impl App {
         };
         trust.set_session(&deps.session);
         trust.set_instructions(&deps.instructions);
-        let tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
+        let mut tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
+        tab.session_id = trust.session_id.clone();
+        tab.session_dir = trust.session_dir.clone();
+        tab.model = trust.model.clone();
+        tab.context_window = trust.context_window;
+        tab.turn_cap = trust.turn_cap;
         let autocomplete = Autocomplete::new(deps.workspace.clone());
         // Chrome, the trust face, inline images, and zoom share one terminal
         // image-id namespace so their placements can never collide.
@@ -844,7 +893,6 @@ impl App {
             inline_images: Vec::new(),
             zoom: None,
             zoom_rect: None,
-            usage_started: None,
             terminal_chrome: TerminalChrome::new(notifications),
             chrome_interrupted: false,
             link_preview: None,
@@ -1086,7 +1134,36 @@ impl App {
         self.close_zoom();
     }
 
-    /// The active tab.
+    /// The trust-rail snapshot for the active tab: shared trust sections come
+    /// from the session-level base, while telemetry, session provenance, and
+    /// skills come from the active agent tab.
+    pub fn active_trust(&self) -> TrustInfo {
+        let shared = &self.trust;
+        let tab = self.active();
+        TrustInfo {
+            agent_name: tab.name.clone(),
+            model: tab.model.clone(),
+            posture: shared.posture.clone(),
+            ssh_forwarding: shared.ssh_forwarding,
+            workspace: shared.workspace.clone(),
+            git_branch: shared.git_branch.clone(),
+            session_id: tab.session_id.clone(),
+            session_dir: tab.session_dir.clone(),
+            context_window: tab.context_window,
+            context_used: tab.context_used,
+            tokens_in: tab.tokens_in,
+            tokens_out: tab.tokens_out,
+            cached_tokens: tab.cached_tokens,
+            turns_used: tab.turns_used,
+            turn_cap: tab.turn_cap,
+            instructions: shared.instructions.clone(),
+            skills: tab.skills.clone(),
+            writable_paths: shared.writable_paths.clone(),
+            usage_reported: tab.usage_reported,
+            elapsed: tab.elapsed,
+        }
+    }
+
     pub fn active(&self) -> &AgentTab {
         &self.tabs[self.active_tab.min(self.tabs.len() - 1)]
     }
@@ -1332,7 +1409,7 @@ impl App {
     /// focus and status text cannot diverge.
     fn copy_trust_value(&mut self, field: trust_panel::CopyField) -> AppAction {
         self.trust_copy_focus = Some(field);
-        let value = self.trust.copy_value(field);
+        let value = self.active_trust().copy_value(field);
         self.set_status(
             format!("✔ copied {}", field.label()),
             Duration::from_millis(1500),
@@ -1508,12 +1585,32 @@ impl App {
         Some(removed)
     }
 
-    /// Records a skill invocation in the trust rail.
+    /// Records a main-agent skill invocation in its tab's rail data.
     ///
-    /// Slash-command and `brokk ctl skill` paths call this with `"user"` or
-    /// `"workspace"`; the rail renders the U/W marker.
+    /// Slash-command and main-session `brokk ctl skill` paths call this with
+    /// `"user"` or `"workspace"`; the rail renders the U/W marker on main.
     pub fn note_skill_invoked(&mut self, name: impl Into<String>, source: &str) {
-        self.trust.note_skill(name, source);
+        if let Some(main) = self.tabs.first_mut() {
+            main.note_skill(name, source);
+        }
+    }
+
+    /// Records a skill invocation on the tab that owns `session_id`.
+    ///
+    /// Events for a tab that has already been removed are ignored.
+    pub fn note_skill_for_session(
+        &mut self,
+        session_id: &str,
+        name: impl Into<String>,
+        source: &str,
+    ) {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| !tab.session_id.is_empty() && tab.session_id == session_id)
+        {
+            tab.note_skill(name, source);
+        }
     }
 
     /// Cycles keyboard copy focus through the provenance values (F6).
@@ -2837,7 +2934,6 @@ impl App {
             return;
         };
         let is_active = index == self.active_tab;
-        let is_main = self.tabs[index].is_main();
         let is_done = matches!(event, AgentEvent::Done);
         let mut scroll = false;
 
@@ -2848,9 +2944,7 @@ impl App {
                 }
             }
             AgentEvent::TurnStarted(turn) => {
-                if is_main {
-                    self.trust.turns_used = turn;
-                }
+                self.tabs[index].turns_used = turn;
             }
             AgentEvent::TextDelta(delta) => {
                 let tab = &mut self.tabs[index];
@@ -2919,27 +3013,20 @@ impl App {
                 scroll = true;
             }
             AgentEvent::Usage(usage) => {
+                // All usage metrics are per-tab. The rail, mission control, and
+                // the active-agent view read this same state, so one tab's
+                // report can never overwrite another's context gauge.
                 let now = Instant::now();
-                let started = *self.usage_started.get_or_insert(now);
-                self.trust.usage_reported = true;
-                self.trust.elapsed = Some(started.elapsed());
-                self.trust.tokens_in = self.trust.tokens_in.saturating_add(usage.input_tokens);
-                self.trust.tokens_out = self.trust.tokens_out.saturating_add(usage.output_tokens);
-                if let Some(cached) = usage.cached_tokens {
-                    self.trust.cached_tokens =
-                        Some(self.trust.cached_tokens.unwrap_or(0).saturating_add(cached));
-                }
-                self.trust.context_used =
-                    usage.input_tokens.saturating_add(usage.output_tokens) as usize;
-
-                // Per-tab metrics feed mission control and can never be the
-                // session-global aggregate by accident.
                 let tab = &mut self.tabs[index];
-                let tab_started = *tab.run_started.get_or_insert(now);
+                let started = *tab.run_started.get_or_insert(now);
                 tab.usage_reported = true;
-                tab.elapsed = Some(tab_started.elapsed());
+                tab.elapsed = Some(started.elapsed());
                 tab.tokens_in = tab.tokens_in.saturating_add(usage.input_tokens);
                 tab.tokens_out = tab.tokens_out.saturating_add(usage.output_tokens);
+                if let Some(cached) = usage.cached_tokens {
+                    tab.cached_tokens = Some(tab.cached_tokens.unwrap_or(0).saturating_add(cached));
+                }
+                tab.context_used = usage.input_tokens.saturating_add(usage.output_tokens) as usize;
             }
             AgentEvent::Error(message) => {
                 {
@@ -2995,13 +3082,8 @@ impl App {
                     }
                     (tab.runtime.as_ref().map(AgentRuntime::turns_used), queued)
                 };
-                if is_main {
-                    if let Some(turns_used) = turns_used {
-                        self.trust.turns_used = turns_used;
-                    }
-                }
-                if let Some(started) = self.usage_started {
-                    self.trust.elapsed = Some(started.elapsed());
+                if let Some(turns_used) = turns_used {
+                    self.tabs[index].turns_used = turns_used;
                 }
                 if let Some(message) = queued {
                     self.pending_dispatches.push((id, message));
@@ -3076,7 +3158,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
 
 type UiEvents = mpsc::UnboundedReceiver<(TabId, AgentEvent)>;
 type SubagentEvents = mpsc::UnboundedReceiver<SubagentUiEvent>;
-type SkillInvocations = mpsc::UnboundedReceiver<(String, String)>;
+type SkillInvocations = mpsc::UnboundedReceiver<SkillInvocation>;
 
 async fn next_subagent_event(rx: &mut Option<SubagentEvents>) -> Option<SubagentUiEvent> {
     match rx {
@@ -3085,7 +3167,7 @@ async fn next_subagent_event(rx: &mut Option<SubagentEvents>) -> Option<Subagent
     }
 }
 
-async fn next_skill_invocation(rx: &mut Option<SkillInvocations>) -> Option<(String, String)> {
+async fn next_skill_invocation(rx: &mut Option<SkillInvocations>) -> Option<SkillInvocation> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -3237,9 +3319,14 @@ async fn event_loop(
                 }
             }
             maybe = next_skill_invocation(skill_rx) => {
-                if let Some((name, source)) = maybe {
-                    // Model-initiated `brokk ctl skill` in the main session.
-                    app.note_skill_invoked(name, &source);
+                if let Some(invocation) = maybe {
+                    // Model-initiated `brokk ctl skill`; route to the tab whose
+                    // session invoked it (main or a subagent).
+                    app.note_skill_for_session(
+                        &invocation.session_id,
+                        invocation.name,
+                        &invocation.source,
+                    );
                 }
             }
             _ = tick.tick() => {}
@@ -3512,10 +3599,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // One overlay selection style: filled accent bar with chrome off, foreground
     // emphasis with it on (see `theme::selection`).
     let overlay_selection = theme::selection(pixel_chrome);
-    let rail_plan = trust_panel::plan(areas.trust, &app.trust);
+    let rail_info = app.active_trust();
+    let rail_plan = trust_panel::plan(areas.trust, &rail_info);
     app.face_rect = pixel_chrome.then_some(rail_plan.face).flatten();
     app.trust_copy_hitboxes =
-        trust_panel::render(frame, &rail_plan, &app.trust, trust_highlight, pixel_chrome);
+        trust_panel::render(frame, &rail_plan, &rail_info, trust_highlight, pixel_chrome);
     app.rail_cards = rail_plan.cards;
     render_composer(frame, &areas, app);
     render_tab_tooltip(frame, app);
@@ -4385,8 +4473,8 @@ mod tests {
         let mut app = App::new(fixed_deps());
         // Keep snapshots deterministic: a real session has a time-ordered id
         // and a temp path, so pin the displayed values.
-        app.trust.session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
-        app.trust.session_dir = PathBuf::from("/run/brokk/018f0a2c");
+        app.tabs[0].session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
+        app.tabs[0].session_dir = PathBuf::from("/run/brokk/018f0a2c");
         app.trust.git_branch = "main".to_string();
         app
     }
@@ -6485,12 +6573,17 @@ mod tests {
         let mut app = App::new(deps);
         let mut rx = app.deps.skill_invocations.take();
 
-        tx.send(("deploy".to_string(), "workspace".to_string()))
-            .unwrap();
-        let (name, source) = next_skill_invocation(&mut rx).await.expect("event");
-        app.note_skill_invoked(name, &source);
+        let session_id = app.tabs[0].session_id.clone();
+        tx.send(SkillInvocation {
+            session_id,
+            name: "deploy".to_string(),
+            source: "workspace".to_string(),
+        })
+        .unwrap();
+        let invocation = next_skill_invocation(&mut rx).await.expect("event");
+        app.note_skill_for_session(&invocation.session_id, invocation.name, &invocation.source);
 
-        assert_eq!(app.trust.skills, vec![("deploy".to_string(), 'W')]);
+        assert_eq!(app.active_trust().skills, vec![("deploy".to_string(), 'W')]);
     }
 
     #[test]
@@ -6555,7 +6648,7 @@ mod tests {
             transcript.contains("\"source\":\"workspace\""),
             "{transcript}"
         );
-        assert_eq!(app.trust.skills, vec![("deploy".to_string(), 'W')]);
+        assert_eq!(app.active_trust().skills, vec![("deploy".to_string(), 'W')]);
 
         let blocks = &app.tabs[0].blocks;
         assert!(blocks.iter().any(|block| block.kind == BlockKind::Skill
@@ -6724,7 +6817,7 @@ mod tests {
 
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert_eq!(action, AppAction::Copy(app.trust.session_id.clone()));
+        assert_eq!(action, AppAction::Copy(app.tabs[0].session_id.clone()));
         assert_eq!(
             app.trust_copy_focus,
             Some(crate::tui::trust_panel::CopyField::SessionGuid)
@@ -8189,11 +8282,12 @@ mod tests {
         );
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
-        assert_eq!(app.trust.tokens_in, 1_000);
-        assert_eq!(app.trust.tokens_out, 200);
-        assert_eq!(app.trust.cached_tokens, Some(250));
-        assert_eq!(app.trust.context_used, 1_200);
-        assert_eq!(app.trust.cache_line(), "25.0%");
+        let rail = app.active_trust();
+        assert_eq!(rail.tokens_in, 1_000);
+        assert_eq!(rail.tokens_out, 200);
+        assert_eq!(rail.cached_tokens, Some(250));
+        assert_eq!(rail.context_used, 1_200);
+        assert_eq!(rail.cache_line(), "25.0%");
         assert!(app.tabs[0]
             .blocks
             .iter()
@@ -8206,24 +8300,108 @@ mod tests {
     }
 
     #[test]
-    fn turn_started_updates_trust_for_main_and_subagents_cannot_overwrite_it() {
+    fn rail_telemetry_follows_the_active_tab_without_cross_tab_clobber() {
         let mut app = sample_app();
         let main_id = app.tabs[0].id;
-
-        app.apply_agent_event(main_id, AgentEvent::TurnStarted(3));
-        assert_eq!(app.trust.turns_used, 3);
+        app.tabs[0].model = "main-model".to_string();
+        app.tabs[0].context_window = 100_000;
+        app.tabs[0].turn_cap = 50;
+        app.tabs[0].session_id = "main-session".to_string();
 
         let info = subagent_info(&app, "job-turns", "do background work");
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
         let sub_id = app.tabs[1].id;
+        app.tabs[1].model = "worker-model".to_string();
+        app.tabs[1].context_window = 40_000;
+        app.tabs[1].turn_cap = 20;
+        app.tabs[1].session_id = "sub-session".to_string();
+        app.tabs[1].session_dir = PathBuf::from("/run/brokk/sub-session");
 
+        app.apply_agent_event(main_id, AgentEvent::TurnStarted(3));
+        app.apply_agent_event(
+            main_id,
+            AgentEvent::Usage(crate::provider::Usage {
+                input_tokens: 1_000,
+                output_tokens: 200,
+                cached_tokens: Some(250),
+            }),
+        );
         app.apply_agent_event(sub_id, AgentEvent::TurnStarted(1));
-        assert_eq!(app.trust.turns_used, 3);
-        app.apply_agent_event(sub_id, AgentEvent::Done);
-        assert_eq!(app.trust.turns_used, 3);
+        app.apply_agent_event(
+            sub_id,
+            AgentEvent::Usage(crate::provider::Usage {
+                input_tokens: 5_000,
+                output_tokens: 700,
+                cached_tokens: Some(1_000),
+            }),
+        );
+
+        // Main is active: the rail shows main's own metrics, untouched by the
+        // subagent's usage/context/turns.
+        let main = app.active_trust();
+        assert_eq!(main.agent_name, "main");
+        assert_eq!(main.model, "main-model");
+        assert_eq!(main.session_id, "main-session");
+        assert_eq!(main.tokens_in, 1_000);
+        assert_eq!(main.tokens_out, 200);
+        assert_eq!(main.cached_tokens, Some(250));
+        assert_eq!(main.context_used, 1_200);
+        assert_eq!(main.turns_used, 3);
+        assert_eq!(main.turn_cap, 50);
+
+        // Watching the subagent switches the rail to that agent's snapshot.
+        app.activate_tab(1);
+        let sub = app.active_trust();
+        assert_eq!(sub.agent_name, app.tabs[1].name);
+        assert_eq!(sub.model, "worker-model");
+        assert_eq!(sub.session_id, "sub-session");
+        assert_eq!(sub.session_dir, PathBuf::from("/run/brokk/sub-session"));
+        assert_eq!(sub.tokens_in, 5_000);
+        assert_eq!(sub.tokens_out, 700);
+        assert_eq!(sub.cached_tokens, Some(1_000));
+        assert_eq!(sub.context_used, 5_700);
+        assert_eq!(sub.turns_used, 1);
+        assert_eq!(sub.turn_cap, 20);
+        assert_eq!(sub.context_window, 40_000);
 
         app.apply_agent_event(main_id, AgentEvent::TurnStarted(4));
-        assert_eq!(app.trust.turns_used, 4);
+        assert_eq!(app.active_trust().turns_used, 1);
+        app.activate_tab(0);
+        assert_eq!(app.active_trust().turns_used, 4);
+        assert_eq!(app.active_trust().tokens_in, 1_000);
+    }
+
+    #[test]
+    fn rail_renders_the_active_subagents_identity_and_model() {
+        let mut app = sample_app();
+        let info = subagent_info(&app, "job-rail", "worker");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        app.tabs[1].model = "worker-model".to_string();
+        app.activate_tab(1);
+
+        let text = draw(&mut app, 120, 40);
+
+        assert!(text.contains("TELEMETRY · worker"), "{text}");
+        assert!(text.contains("worker-model"), "{text}");
+        assert!(!text.contains("gpt-5"), "{text}");
+    }
+
+    #[test]
+    fn subagent_skill_invocations_update_only_the_owning_tab() {
+        let mut app = sample_app();
+        let main_session = app.tabs[0].session_id.clone();
+        let info = subagent_info(&app, "job-skill", "use a skill");
+        let sub_session = info.session_id.clone();
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+
+        app.note_skill_for_session(&sub_session, "deploy", "workspace");
+        app.note_skill_for_session(&main_session, "review", "user");
+
+        assert_eq!(app.tabs[0].skills, vec![("review".to_string(), 'U')]);
+        assert_eq!(app.tabs[1].skills, vec![("deploy".to_string(), 'W')]);
+        assert_eq!(app.active_trust().skills, vec![("review".to_string(), 'U')]);
+        app.activate_tab(1);
+        assert_eq!(app.active_trust().skills, vec![("deploy".to_string(), 'W')]);
     }
 
     #[test]
@@ -9000,8 +9178,8 @@ mod tests {
     fn skill_picker_surface_snapshot() {
         let mut app = app_with_fixture_skill();
         app.deps.workspace = PathBuf::from("/work/project");
-        app.trust.session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
-        app.trust.session_dir = PathBuf::from("/run/brokk/018f0a2c");
+        app.tabs[0].session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
+        app.tabs[0].session_dir = PathBuf::from("/run/brokk/018f0a2c");
         app.trust.git_branch = "main".to_string();
         app.open_skill_picker();
         let text = draw(&mut app, 120, 40);
@@ -9187,14 +9365,14 @@ mod tests {
                 "$ rg --files\n  ✓ exit 0 · 812 bytes · 24 lines\n  src/main.rs\n  src/tui/mod.rs"
                     .to_string(),
         });
-        app.trust.tokens_in = 46_900;
-        app.trust.tokens_out = 8_200;
-        app.trust.cached_tokens = Some(40_600);
-        app.trust.context_used = 55_100;
-        app.trust.turns_used = 14;
-        app.trust.turn_cap = 50;
-        app.trust.usage_reported = true;
-        app.trust.elapsed = Some(Duration::from_secs(10));
+        app.tabs[0].tokens_in = 46_900;
+        app.tabs[0].tokens_out = 8_200;
+        app.tabs[0].cached_tokens = Some(40_600);
+        app.tabs[0].context_used = 55_100;
+        app.tabs[0].turns_used = 14;
+        app.tabs[0].turn_cap = 50;
+        app.tabs[0].usage_reported = true;
+        app.tabs[0].elapsed = Some(Duration::from_secs(10));
         app.tabs[0].revision = 10;
         app
     }
@@ -9771,7 +9949,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
 
-        assert_eq!(action, AppAction::Copy(app.trust.session_id.clone()));
+        assert_eq!(action, AppAction::Copy(app.tabs[0].session_id.clone()));
         assert_eq!(
             app.trust_copy_focus,
             Some(crate::tui::trust_panel::CopyField::SessionGuid)
@@ -9794,7 +9972,7 @@ mod tests {
         );
         assert_eq!(
             app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
-            AppAction::Copy(app.trust.session_id.clone())
+            AppAction::Copy(app.tabs[0].session_id.clone())
         );
 
         app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
@@ -9804,7 +9982,7 @@ mod tests {
         );
         assert_eq!(
             app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
-            AppAction::Copy(app.trust.session_dir.display().to_string())
+            AppAction::Copy(app.tabs[0].session_dir.display().to_string())
         );
 
         app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
@@ -9819,7 +9997,7 @@ mod tests {
         app.note_skill_invoked("deploy", "workspace");
 
         assert_eq!(
-            app.trust.skills,
+            app.active_trust().skills,
             vec![("deploy".to_string(), 'W'), ("review".to_string(), 'W')]
         );
     }
@@ -10013,6 +10191,20 @@ mod tests {
     fn subagent_info(app: &App, id: &str, prompt: &str) -> SubagentTabInfo {
         let root = app.deps.session.dir().join("subagent-tui-tests");
         let session = crate::session::Session::create_in(&root).unwrap();
+        let session_id = session.id().to_string();
+        let session_dir = session.dir().to_path_buf();
+        let (model, context_window, turn_cap) = {
+            let config = app
+                .deps
+                .config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                config.provider.model.clone(),
+                config.provider.context_window,
+                config.session_turn_cap,
+            )
+        };
         let runtime = AgentRuntime::new(AgentParams {
             provider_factory: app.deps.provider_factory.clone(),
             sandbox: app.deps.sandbox.clone(),
@@ -10027,6 +10219,11 @@ mod tests {
             prompt: prompt.to_string(),
             runtime,
             cancel: CancellationToken::new(),
+            session_id,
+            session_dir,
+            model,
+            context_window,
+            turn_cap,
         }
     }
 

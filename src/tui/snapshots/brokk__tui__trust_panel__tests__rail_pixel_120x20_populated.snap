@@ -10,7 +10,7 @@ expression: "draw_pixel(&populated(), 120, 20)"
                                                                                             ● SANDBOX POSTURE           
                                                                                             🛡 BUBBLEWRAP (isolated)     
                                                                                                                         
-                                                                                            ● TELEMETRY                 
+                                                                                            ● TELEMETRY · main          
                                                                                             Model  gpt-5     cache 84%  
                                                                                             Ctx 27.6% ▰▰▰▱▱▱▱▱▱▱        
                                                                                             Turns 14/50 · 36 left ▰▱▱▱

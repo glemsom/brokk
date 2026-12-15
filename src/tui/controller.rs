@@ -132,9 +132,13 @@ impl App {
             }
         }
 
-        self.trust.model = config.provider.model.clone();
-        self.trust.context_window = config.provider.context_window;
-        self.trust.turn_cap = config.session_turn_cap;
+        // Main's rail telemetry follows the saved config immediately (the next
+        // turn picks it up). Subagent tabs keep their spawn-frozen values.
+        if let Some(main) = self.tabs.first_mut() {
+            main.model = config.provider.model.clone();
+            main.context_window = config.provider.context_window;
+            main.turn_cap = config.session_turn_cap;
+        }
         self.settings = None;
         self.set_status(
             "✔ settings saved — provider/model apply to the next turn",
@@ -264,6 +268,11 @@ impl App {
         tab.status = TabStatus::Running;
         tab.runtime = Some(info.runtime);
         tab.cancel = Some(info.cancel);
+        tab.session_id = info.session_id;
+        tab.session_dir = info.session_dir;
+        tab.model = info.model;
+        tab.context_window = info.context_window;
+        tab.turn_cap = info.turn_cap;
         tab.blocks.push(TranscriptBlock {
             kind: BlockKind::User,
             body: info.prompt,

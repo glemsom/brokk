@@ -17,14 +17,14 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                           ││Writable  workspace + tmp ││
                                                                                           │╰──────────────────────────╯│
                                                                                           │                            │
-                                                                                          │╭ TELEMETRY ───────────────╮│
+                                                                                          │╭ TELEMETRY · main ────────╮│
                                                                                           ││Model  gpt-5              ││
                                                                                           ││CONTEXT                  —││
                                                                                           ││— / 200.0k                ││
                                                                                           ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
                                                                                           ││TURNS   0 / 250 · 250 left││
                                                                                           ││▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-                                                                                          ││session in — · out —      ││
+                                                                                          ││in — · out —              ││
                                                                                           ││                          ││
                                                                                           │╰──────────────────────────╯│
                                                                                           │╭ SESSION & VCS PROVENANCE ╮│

@@ -17,11 +17,11 @@ expression: text
 │       Enter send    @ files    / skills    ⇧Enter newline        │  ││Writable  workspace + tmp ││
 │                                                                  │  │╰──────────────────────────╯│
 │            workspace  /tmp/brokk-tui-tests/workspace             │  │                            │
-│                  sandbox  bubblewrap · isolated                  │  │╭ TELEMETRY ───────────────╮│
+│                  sandbox  bubblewrap · isolated                  │  │╭ TELEMETRY · main ────────╮│
 │                                                                  │  ││Model  gpt-5              ││
 │                                                                  │  ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
 │╭ @ files src/ · 3 matches ──────────────────────────────────────╮│  ││Turns 0/250 · 250 left ▱▱▱││
-││▸   📁  src/tui/                                                 ││  ││session in — · out —      ││
+││▸   📁  src/tui/                                                 ││  ││in — · out —              ││
 ││    📄  src/main.rs                                              ││  │╰──────────────────────────╯│
 ││    📄  src/tui/mod.rs                                           ││  │                            │
 │╰────────────────────────────────────────────────────────────────╯│  │                            │

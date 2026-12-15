@@ -15,7 +15,7 @@ use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
 use brokk::skills::SkillLoader;
 use brokk::subagent::{CtlHandlerFactory, SubagentCtl, SubagentManager, SubagentManagerParams};
-use brokk::tui::{self, TuiDeps};
+use brokk::tui::{self, SkillInvocation, TuiDeps};
 
 /// Brokk: a terminal-native AI assistant for GNU/Linux.
 #[derive(Debug, Parser)]
@@ -211,20 +211,36 @@ fn run(cli: Cli) -> ExitCode {
     //
     // Keeping the base separate from the manager's spawn methods is what
     // enforces the one-level depth cap and lets skills work underneath both.
-    let (skill_tx, skill_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+    let (skill_tx, skill_rx) = tokio::sync::mpsc::unbounded_channel::<SkillInvocation>();
+    let main_skill_tx = skill_tx.clone();
+    let main_session_id = session.id().to_string();
     let main_notifier = Arc::new(move |name: &str, source: &str| {
-        let _ = skill_tx.send((name.to_string(), source.to_string()));
+        let _ = main_skill_tx.send(SkillInvocation {
+            session_id: main_session_id.clone(),
+            name: name.to_string(),
+            source: source.to_string(),
+        });
     });
     let base: Arc<dyn CtlHandler> = Arc::new(
         SkillCtl::new(HostCtl::new(), skills.clone(), session.clone()).with_notifier(main_notifier),
     );
     let sub_skills = skills.clone();
+    let sub_skill_tx = skill_tx.clone();
     let handler_factory: CtlHandlerFactory = Arc::new(move |session| {
-        Arc::new(SkillCtl::new(
-            HostCtl::new(),
-            sub_skills.clone(),
-            session.clone(),
-        ))
+        let session_id = session.id().to_string();
+        let tx = sub_skill_tx.clone();
+        let notifier: brokk::ctl::skill::SkillNotifier =
+            Arc::new(move |name: &str, source: &str| {
+                let _ = tx.send(SkillInvocation {
+                    session_id: session_id.clone(),
+                    name: name.to_string(),
+                    source: source.to_string(),
+                });
+            });
+        Arc::new(
+            SkillCtl::new(HostCtl::new(), sub_skills.clone(), session.clone())
+                .with_notifier(notifier),
+        )
     });
     // `AGENTS.md` is read once here, like skills at startup: editing a file
     // applies to the next session, and the trust rail reports the same set the

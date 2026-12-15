@@ -25,14 +25,14 @@ expression: "draw_pixel(&populated(), 180, 50)"
                                                                                                                                          Network: shared / unfiltered               
                                                                                                                                                                                     
                                                                                                                                                                                     
-                                                                                                                                         ● TELEMETRY                                
+                                                                                                                                         ● TELEMETRY · main                         
                                                                                                                                          Model  gpt-5                               
-                                                                                                                                         CONTEXT              MAIN TURNS            
+                                                                                                                                         CONTEXT              TURNS                 
                                                                                                                                          55.1k / 200.0k       14 / 50               
                                                                                                                                          ▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱ ▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱  
                                                                                                                                          27.6% · 144.9k free  36 left · 820 tok/s   
                                                                                                                                                                                     
-                                                                                                                                         session in 48.2k · out 8.2k · cache 84%    
+                                                                                                                                         in 48.2k · out 8.2k · cache 84%            
                                                                                                                                                                                     
                                                                                                                                                                                     
                                                                                                                                                                                     

@@ -132,6 +132,16 @@ pub struct SubagentTabInfo {
     pub runtime: AgentRuntime,
     /// Cancels this job's turn (Esc on the tab).
     pub cancel: CancellationToken,
+    /// The job's own session GUID.
+    pub session_id: String,
+    /// The job's own session temp directory.
+    pub session_dir: PathBuf,
+    /// Model from the job's spawn-frozen config.
+    pub model: String,
+    /// Context window from the job's spawn-frozen config.
+    pub context_window: usize,
+    /// Agent-turn cap from the job's spawn-frozen config.
+    pub turn_cap: u32,
 }
 
 /// UI bridge events for spawned subagents.
@@ -343,6 +353,11 @@ impl SubagentManager {
                 prompt: job.prompt.clone(),
                 runtime: runtime.clone(),
                 cancel,
+                session_id: session.id().to_string(),
+                session_dir: session.dir().to_path_buf(),
+                model: config.provider.model.clone(),
+                context_window: config.provider.context_window,
+                turn_cap: config.session_turn_cap,
             }));
         }
 
@@ -895,6 +910,14 @@ mod tests {
         let tab = harness.drain_spawned().expect("spawned tab");
         assert_eq!(tab.id, spawned.id);
         assert_eq!(tab.role, "subagent");
+        assert_eq!(tab.session_dir, spawned.session_dir);
+        assert_eq!(
+            tab.session_id,
+            spawned.session_dir.file_name().unwrap().to_string_lossy()
+        );
+        assert_eq!(tab.model, "gpt-5");
+        assert_eq!(tab.context_window, 200_000);
+        assert_eq!(tab.turn_cap, Config::default().session_turn_cap);
 
         let status = harness.manager.status(&spawned.id).unwrap();
         assert_eq!(status.state, JobState::Running);

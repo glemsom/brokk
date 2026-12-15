@@ -17,14 +17,14 @@ expression: "draw_pixel(&ssh_forwarding_populated(), 120, 40)"
                                                                                             Writable  workspace + tmp   
                                                                                                                         
                                                                                                                         
-                                                                                            ● TELEMETRY                 
+                                                                                            ● TELEMETRY · main          
                                                                                             Model  gpt-5     820 tok/s  
                                                                                             CONTEXT              27.6%  
                                                                                             55.1k / 200.0k 144.9k free  
                                                                                             ▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱  
                                                                                             TURNS    14 / 50 · 36 left  
                                                                                             ▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱  
-                                                                                            sess in 48.2k · out 8.2k    
+                                                                                            in 48.2k · out 8.2k         
                                                                                             cache 84%                   
                                                                                                                         
                                                                                             ● SESSION & VCS PROVENANCE  

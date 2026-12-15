@@ -13,10 +13,10 @@ expression: "draw(&info(\"bubblewrap\"), 80, 24)"
                                                   │╭ SANDBOX POSTURE ─────────╮│
                                                   ││🛡 BUBBLEWRAP (isolated)   ││
                                                   │╰──────────────────────────╯│
-                                                  │╭ TELEMETRY ───────────────╮│
+                                                  │╭ TELEMETRY · main ────────╮│
                                                   ││Model  gpt-5              ││
                                                   ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
                                                   ││Turns 0/250 · 250 left ▱▱▱││
-                                                  ││session in — · out —      ││
+                                                  ││in — · out —              ││
                                                   │╰──────────────────────────╯│
                                                   ╰────────────────────────────╯

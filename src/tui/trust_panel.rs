@@ -1,5 +1,7 @@
 //! Right-rail trust panel: live telemetry, sandbox posture, session/VCS
-//! provenance, project instructions, skills, and the face image.
+//! provenance, project instructions, skills, and the face image. Telemetry,
+//! session provenance, and skills describe the active agent tab; posture,
+//! workspace/branch, writable paths, and instructions are session-wide.
 //!
 //! [`plan`] owns the rail's fit policy and computes every reserved rectangle
 //! (face, sections, pixel micro-cards) from [`TrustInfo`]; [`render`] is a text
@@ -106,10 +108,13 @@ fn provenance_accent(healthy: bool) -> Color {
     }
 }
 
-/// The values the trust panel displays.
+/// The values the trust panel displays for the active agent tab.
 #[derive(Debug, Clone)]
 pub struct TrustInfo {
-    /// Active model identifier.
+    /// Active tab name, shown in the telemetry header so the rail's scope is
+    /// explicit even when the tab bar is crowded.
+    pub agent_name: String,
+    /// Active agent's model identifier.
     pub model: String,
     /// Sandbox posture string (`bubblewrap` or `unsafe`).
     pub posture: String,
@@ -121,35 +126,36 @@ pub struct TrustInfo {
     pub workspace: PathBuf,
     /// Git branch, or `—` when unavailable.
     pub git_branch: String,
-    /// Session GUID string.
+    /// Active agent's own session GUID string.
     pub session_id: String,
-    /// Session temp directory.
+    /// Active agent's own session temp directory.
     pub session_dir: PathBuf,
-    /// Provider context window in tokens.
+    /// Active agent's provider context window in tokens.
     pub context_window: usize,
-    /// Tokens currently in context (last reported input + output).
+    /// Tokens currently in the active agent's context (last reported input +
+    /// output).
     pub context_used: usize,
-    /// Cumulative input tokens reported by the provider.
+    /// Cumulative input tokens reported by the active agent.
     pub tokens_in: u64,
-    /// Cumulative output tokens reported by the provider.
+    /// Cumulative output tokens reported by the active agent.
     pub tokens_out: u64,
-    /// Cumulative cached tokens, when the provider reports them.
+    /// Cumulative cached tokens reported by the active agent, when available.
     pub cached_tokens: Option<u64>,
-    /// Agent turns (provider round trips) used this session.
+    /// Agent turns (provider round trips) used by the active agent.
     pub turns_used: u32,
-    /// Configured session agent-turn cap.
+    /// Agent-turn cap governing the active agent.
     pub turn_cap: u32,
     /// `AGENTS.md` files loaded for this session:
     /// `(file name, source, truncated)`.
     pub instructions: Vec<(String, InstructionSource, bool)>,
-    /// Skills invoked this session: `(name, source marker U/W)`.
+    /// Skills invoked by the active agent: `(name, source marker U/W)`.
     pub skills: Vec<(String, char)>,
     /// Writable paths in effect for the sandbox (workspace, session temp,
     /// extras).
     pub writable_paths: Vec<PathBuf>,
-    /// Whether the provider has reported usage for this session.
+    /// Whether the provider has reported usage for the active agent.
     pub usage_reported: bool,
-    /// Measured elapsed time covered by the reported usage, for tok/s.
+    /// Measured elapsed time covered by the active agent's reported usage.
     pub elapsed: Option<Duration>,
 }
 
@@ -197,17 +203,7 @@ impl TrustInfo {
     /// Records a skill invocation; repeated invocations update the source
     /// marker rather than duplicating the row.
     pub fn note_skill(&mut self, name: impl Into<String>, source: &str) {
-        let name = name.into();
-        let marker = source_marker(source);
-        if let Some(existing) = self
-            .skills
-            .iter_mut()
-            .find(|(existing_name, _)| *existing_name == name)
-        {
-            existing.1 = marker;
-        } else {
-            self.skills.push((name, marker));
-        }
+        record_skill(&mut self.skills, name, source);
     }
 
     /// Whether the session is running sandboxed.
@@ -386,6 +382,23 @@ impl TrustInfo {
     }
 }
 
+/// Records a skill invocation in a `(name, source marker)` list in place.
+///
+/// Shared by the trust snapshot and each agent tab so repeated invocations
+/// update the source marker rather than duplicating a row.
+pub fn record_skill(skills: &mut Vec<(String, char)>, name: impl Into<String>, source: &str) {
+    let name = name.into();
+    let marker = source_marker(source);
+    if let Some(existing) = skills
+        .iter_mut()
+        .find(|(existing_name, _)| *existing_name == name)
+    {
+        existing.1 = marker;
+    } else {
+        skills.push((name, marker));
+    }
+}
+
 /// Normalizes a skill source to the panel's `U`/`W` marker.
 pub fn source_marker(source: &str) -> char {
     match source.trim().to_ascii_lowercase().as_str() {
@@ -432,7 +445,7 @@ pub fn read_git_branch(workspace: &Path) -> String {
     "—".to_string()
 }
 
-fn card(title: &'static str, color: Color) -> Block<'static> {
+fn card(title: &str, color: Color) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(color))
@@ -451,7 +464,7 @@ fn card(title: &'static str, color: Color) -> Block<'static> {
 fn section_header(
     frame: &mut Frame<'_>,
     area: Rect,
-    title: &'static str,
+    title: &str,
     accent: Color,
     pixel_chrome: bool,
 ) -> Rect {
@@ -470,7 +483,7 @@ fn section_header(
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("● ", Style::default().fg(accent)),
-            Span::styled(title, theme::muted()),
+            Span::styled(title.to_string(), theme::muted()),
         ])),
         header,
     );
@@ -478,7 +491,7 @@ fn section_header(
 }
 
 /// The telemetry hairline follows the budget closest to its limit: the context
-/// window (purple) or the session turn cap (cyan, amber, then red).
+/// window (purple) or the active agent's turn cap (cyan, amber, then red).
 fn telemetry_accent(info: &TrustInfo) -> Color {
     let context = info.context_fraction();
     let turns = info.turns_fraction();
@@ -951,43 +964,22 @@ fn cache_line(info: &TrustInfo, width: u16) -> Line<'static> {
     edge_line(cache_chip(info).unwrap_or_default(), Vec::new(), width)
 }
 
-/// Token totals are session-global (they include subagent usage); the `session`
-/// prefix makes that scope explicit next to the main-agent turn gauge.
-fn token_groups(info: &TrustInfo, width: u16, include_cache: bool) -> Vec<Vec<Span<'static>>> {
-    let in_value = info.tokens_in_line();
-    let out_value = info.tokens_out_line();
-    let out_width = 4 + out_value.width();
-    let full_in = format!("session in {in_value}");
-    let in_prefix = if full_in.width() + 3 + out_width <= width as usize {
-        "session in "
-    } else {
-        "sess in "
-    };
+/// Token totals for the active agent (never a global aggregate across tabs).
+fn token_groups(info: &TrustInfo, include_cache: bool) -> Vec<Vec<Span<'static>>> {
     let mut groups = vec![
         vec![
-            Span::styled(in_prefix, theme::muted()),
-            Span::styled(in_value, theme::accent_bold()),
+            Span::styled("in ", theme::muted()),
+            Span::styled(info.tokens_in_line(), theme::accent_bold()),
         ],
         vec![
             Span::styled("out ", theme::muted()),
-            Span::styled(out_value, theme::accent_bold()),
+            Span::styled(info.tokens_out_line(), theme::accent_bold()),
         ],
     ];
     if include_cache {
         groups.extend(cache_chip(info));
     }
     groups
-}
-
-/// Label for the turn gauge: its count tracks the main agent only. Use the
-/// explicit label when it fits beside the value, otherwise fall back.
-fn turns_label(width: u16, value: &str) -> &'static str {
-    let explicit = "MAIN TURNS";
-    if explicit.width() + 1 + value.width() <= width as usize {
-        explicit
-    } else {
-        "TURNS"
-    }
 }
 
 fn gauge_header(label: &str, value: &str, width: u16, color: Color) -> Line<'static> {
@@ -1013,7 +1005,7 @@ fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
         dual_text_line(
             "CONTEXT".to_string(),
             gauge_style(context_color),
-            "MAIN TURNS".to_string(),
+            "TURNS".to_string(),
             gauge_style(turns_color),
             width,
         ),
@@ -1039,7 +1031,7 @@ fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
             width,
         ),
         Line::from(""),
-        packed_line(&token_groups(info, width, true), width),
+        packed_line(&token_groups(info, true), width),
     ]
 }
 
@@ -1062,15 +1054,12 @@ fn layout_full(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
         ),
         bar_line(context_fraction, width, context_color),
         edge_line(
-            vec![Span::styled(
-                turns_label(width, &turns_header),
-                gauge_style(turns_color),
-            )],
+            vec![Span::styled("TURNS", gauge_style(turns_color))],
             vec![Span::styled(turns_header, theme::muted())],
             width,
         ),
         bar_line(turn_fraction, width, turns_color),
-        packed_line(&token_groups(info, width, false), width),
+        packed_line(&token_groups(info, false), width),
     ];
     if info.cache_hit_percent().is_some() {
         lines.push(cache_line(info, width));
@@ -1090,17 +1079,14 @@ fn layout_compact(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static
         gauge_header("CONTEXT", &percent_text(info), width, context_color),
         bar_line(context_fraction, width, context_color),
         edge_line(
-            vec![Span::styled(
-                turns_label(width, &turns_header),
-                gauge_style(turns_color),
-            )],
+            vec![Span::styled("TURNS", gauge_style(turns_color))],
             vec![Span::styled(turns_header, theme::muted())],
             width,
         ),
         bar_line(turn_fraction, width, turns_color),
     ];
     if height >= 6 {
-        lines.push(packed_line(&token_groups(info, width, false), width));
+        lines.push(packed_line(&token_groups(info, false), width));
     }
     if height >= 7 && info.cache_hit_percent().is_some() {
         lines.push(cache_line(info, width));
@@ -1162,7 +1148,7 @@ fn layout_tiny(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> 
         turns_color,
     ));
     if height >= 4 {
-        lines.push(packed_line(&token_groups(info, width, false), width));
+        lines.push(packed_line(&token_groups(info, false), width));
     }
     lines
 }
@@ -1238,13 +1224,12 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chr
     if area.height < 3 {
         return;
     }
-    let inner = section_header(
-        frame,
-        area,
-        "TELEMETRY",
-        telemetry_accent(info),
-        pixel_chrome,
-    );
+    let title = if info.agent_name.trim().is_empty() {
+        "TELEMETRY".to_string()
+    } else {
+        format!("TELEMETRY · {}", info.agent_name)
+    };
+    let inner = section_header(frame, area, &title, telemetry_accent(info), pixel_chrome);
 
     let width = inner.width;
     let lines = if inner.height >= 8 && width >= 38 {
@@ -1529,6 +1514,7 @@ mod tests {
 
     fn info(posture: &str) -> TrustInfo {
         TrustInfo {
+            agent_name: "main".to_string(),
             model: "gpt-5".to_string(),
             posture: posture.to_string(),
             ssh_forwarding: false,

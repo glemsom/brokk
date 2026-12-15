@@ -25,8 +25,8 @@ use crate::skills::SkillLoader;
 /// Notified after a model-initiated `skill` call resolves successfully.
 ///
 /// The arguments are the skill name and its source (`user`/`workspace`). The
-/// main TUI uses this to update the trust panel; subagent handlers deliberately
-/// leave it unset.
+/// TUI tags each handler's notifier with its session id so main and subagent
+/// invocations update the owning agent tab's trust rail.
 pub type SkillNotifier = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// A [`CtlHandler`] that adds skill resolution around an inner handler.

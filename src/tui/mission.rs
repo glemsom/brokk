@@ -1,16 +1,14 @@
 //! Mission control overlay and agent toasts.
 //!
 //! Pressing `F3` opens a centered overlay listing every agent tab (`main` and
-//! all subagents) as a card. Cards are built from the *same* state the top rail
-//! and the trust panel render: [`AgentTab::status`], the runtime's turn count,
-//! and the shared [`TrustInfo`] totals. There is deliberately no second counter
-//! that could drift from the rail.
+//! all subagents) as a card. Cards are built from the *same* per-tab state the
+//! top rail and the trust panel render: [`AgentTab::status`], the tab's turn
+//! count and cap, tokens, and elapsed time. There is deliberately no second
+//! counter that could drift from the rail.
 //!
-//! Token totals are session-global in [`TrustInfo`] (the trust rail reports one
-//! cumulative session total, not per-agent totals), so every card shows the
-//! shared session value rather than inventing a per-tab split. Turns come from
-//! each tab's own [`AgentRuntime`](crate::agent::AgentRuntime); the main tab
-//! falls back to [`TrustInfo::turns_used`] before its runtime exists.
+//! The rail is an inspector for the active tab. Each mission-control card
+//! shows that tab's own values; switching to a card makes the rail show the
+//! same values.
 //!
 //! Every non-main card carries a clickable close affordance. `x`/`Delete`
 //! closes the selected subagent, `X` closes every finished subagent, and the
@@ -34,7 +32,6 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::theme;
 use crate::tui::transcript::{Hitbox, HitboxAction, PRIORITY_OVERLAY};
-use crate::tui::trust_panel::TrustInfo;
 
 use super::{AgentTab, App, AppAction, BlockKind};
 
@@ -123,22 +120,24 @@ pub struct MissionCard {
     pub closable: bool,
 }
 
-/// Builds one card per agent tab from the shared rail/trust state.
-pub fn cards(tabs: &[AgentTab], trust: &TrustInfo) -> Vec<MissionCard> {
+/// Builds one card per agent tab from each tab's own metrics.
+pub fn cards(tabs: &[AgentTab]) -> Vec<MissionCard> {
     tabs.iter()
         .map(|tab| {
+            // Prefer the live runtime counter once it exists; fall back to the
+            // tab's last reported event before a turn has started.
             let turns = tab
                 .runtime
                 .as_ref()
                 .map(|runtime| runtime.turns_used())
-                .unwrap_or(if tab.is_main() { trust.turns_used } else { 0 });
+                .unwrap_or(tab.turns_used);
             MissionCard {
                 tab_id: tab.id,
                 name: tab.name.clone(),
                 role: tab.role.clone(),
                 status: tab.status.label().to_string(),
                 status_style: tab.status.style(),
-                turns: format!("{turns} / {}", trust.turn_cap),
+                turns: format!("{turns} / {}", tab.turn_cap),
                 tokens_in: tab.tokens_in_line(),
                 tokens_out: tab.tokens_out_line(),
                 elapsed: tab.elapsed_line(),
@@ -556,7 +555,7 @@ impl App {
 
     /// The card list for the current tabs/trust state.
     pub fn mission_cards(&self) -> Vec<MissionCard> {
-        cards(&self.tabs, &self.trust)
+        cards(&self.tabs)
     }
 
     /// Handles one key while mission control owns input.
@@ -738,8 +737,8 @@ mod tests {
     fn app() -> App {
         let mut app = App::new(fixed_deps());
         // Deterministic identity for snapshots.
-        app.trust.session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
-        app.trust.session_dir = PathBuf::from("/run/brokk/018f0a2c");
+        app.tabs[0].session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
+        app.tabs[0].session_dir = PathBuf::from("/run/brokk/018f0a2c");
         app.trust.git_branch = "main".to_string();
         app
     }
@@ -777,6 +776,7 @@ mod tests {
         for index in 1..count {
             let mut tab = AgentTab::new(format!("worker{index}"), "subagent");
             tab.status = super::super::TabStatus::Done;
+            tab.turn_cap = app.tabs[0].turn_cap;
             tab.blocks.push(super::super::TranscriptBlock {
                 kind: BlockKind::Assistant,
                 body: format!("worker {index} result line"),
@@ -801,24 +801,20 @@ mod tests {
     #[test]
     fn every_tab_appears_as_a_card_and_values_agree_with_the_rail() {
         let mut app = with_tabs(3);
-        // The main tab's own metrics also make up the current global aggregate
-        // while no other tab has reported usage yet.
         app.tabs[0].tokens_in = 12_345;
         app.tabs[0].tokens_out = 678;
+        app.tabs[0].turns_used = 4;
+        app.tabs[0].turn_cap = 100;
         app.tabs[0].usage_reported = true;
         app.tabs[0].elapsed = Some(Duration::from_millis(1500));
-        app.trust.tokens_in = 12_345;
-        app.trust.tokens_out = 678;
-        app.trust.turns_used = 4;
-        app.trust.turn_cap = 100;
-        app.trust.usage_reported = true;
-        app.trust.elapsed = Some(Duration::from_millis(1500));
         app.tabs[1].tokens_in = 2_000;
         app.tabs[1].tokens_out = 90;
+        app.tabs[1].turn_cap = 100;
         app.tabs[1].usage_reported = true;
         app.tabs[1].elapsed = Some(Duration::from_millis(2500));
         app.tabs[2].tokens_in = 4_000;
         app.tabs[2].tokens_out = 180;
+        app.tabs[2].turn_cap = 100;
         app.tabs[2].usage_reported = true;
         app.tabs[2].elapsed = Some(Duration::from_millis(3500));
 
@@ -833,8 +829,8 @@ mod tests {
             assert_eq!(card.tokens_out, app.tabs[index].tokens_out_line());
             assert_eq!(card.elapsed, app.tabs[index].elapsed_line());
         }
-        assert_eq!(cards[0].tokens_in, app.trust.tokens_in_line());
-        assert_eq!(cards[0].tokens_out, app.trust.tokens_out_line());
+        assert_eq!(cards[0].tokens_in, app.active_trust().tokens_in_line());
+        assert_eq!(cards[0].tokens_out, app.active_trust().tokens_out_line());
         assert_ne!(cards[1].tokens_in, cards[0].tokens_in);
         assert_ne!(cards[2].elapsed, cards[0].elapsed);
         assert_eq!(cards[0].turns, "4 / 100");
@@ -1080,6 +1076,7 @@ mod tests {
         let mut app = with_tabs(3);
         app.tabs[0].tokens_in = 22_000;
         app.tabs[0].tokens_out = 1_400;
+        app.tabs[0].turns_used = 2;
         app.tabs[0].usage_reported = true;
         app.tabs[0].elapsed = Some(Duration::from_millis(3400));
         app.tabs[1].tokens_in = 2_000;
@@ -1090,11 +1087,6 @@ mod tests {
         app.tabs[2].tokens_out = 180;
         app.tabs[2].usage_reported = true;
         app.tabs[2].elapsed = Some(Duration::from_millis(3500));
-        app.trust.tokens_in = 22_000;
-        app.trust.tokens_out = 1_400;
-        app.trust.turns_used = 2;
-        app.trust.usage_reported = true;
-        app.trust.elapsed = Some(Duration::from_millis(3400));
         app.handle_key(key(KeyCode::F(3)));
         let text = draw(&mut app, 120, 40);
         insta::assert_snapshot!("mission_overlay_120x40", text);
