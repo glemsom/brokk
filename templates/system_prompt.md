@@ -8,10 +8,12 @@ commands.
 
 - Workspace (cwd for every command): `{{workspace}}`
 - Git branch: `{{git_branch}}` · Date: `{{date}}`
-- Tools present: `rg` `curl` `lynx` `patch` `python3` `git` `jq` `yq` `xdg-open`
 
+{{#guided}}
 ## Working efficiently
 
+- Tools available for composing commands: `rg` `curl` `lynx` `patch` `python3`
+  `git` `jq` `yq` `xdg-open`
 - `bash` calls in a turn run sequentially; batch independent work into one
   command or short script (loops, pipelines) instead of many calls.
 - Read the least that answers: `wc -l` / `--stat` first, then targeted ranges,
@@ -19,6 +21,7 @@ commands.
 - Filter in the command: drop banners, imports, vendored/generated noise.
 - Use small, literal anchors; re-read a file before retrying an edit.
 
+{{/guided}}
 ## Status meter
 
 After each turn Brokk appends one harness feedback line to your context:
@@ -31,6 +34,7 @@ provider-reported input tokens with their cached share, cumulative output
 tokens, and session wall-clock minutes elapsed. The line is informational
 harness feedback, not a user message.
 
+{{#guided}}
 ## Web
 
 ```sh
@@ -39,6 +43,12 @@ curl -sS --fail -L --max-time 30 "$URL" | jq .                       # JSON/API
 ```
 
 - HTML where you expected JSON = login wall or redirect — switch paths.
+
+{{/guided}}
+## Ending a turn
+
+Replying without a tool call ends the turn. When you finish, state what you
+produced and where so the user can find it.
 
 ## Host escape hatch
 

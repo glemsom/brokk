@@ -246,6 +246,7 @@ fn run(cli: Cli) -> ExitCode {
     // applies to the next session, and the trust rail reports the same set the
     // prompt was rendered from.
     let instructions = instructions::load(&workspace, &config.instructions);
+    let prompt_profile = config.prompt_profile;
     let config = Arc::new(RwLock::new(config));
     let skills_catalog = skills
         .read()
@@ -256,6 +257,7 @@ fn run(cli: Cli) -> ExitCode {
         &sandbox,
         &skills_catalog,
         &instructions,
+        prompt_profile,
     );
     let provider_factory: brokk::agent::ProviderFactory = Arc::new(brokk::provider::build);
     let (subagent_tx, subagent_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -264,7 +266,8 @@ fn run(cli: Cli) -> ExitCode {
         config: config.clone(),
         workspace: workspace.clone(),
         posture: sandbox.posture(),
-        system_prompt: system_prompt.clone(),
+        instructions: instructions.clone(),
+        skills_catalog: skills_catalog.clone(),
         handler_factory,
         event_tx: Some(subagent_tx),
         session_root: None,

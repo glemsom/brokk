@@ -48,6 +48,7 @@ use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
 use crate::ctl::methods::delegate_ctl;
 use crate::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle};
+use crate::instructions::InstructionSet;
 use crate::sandbox::{Posture, Sandbox};
 use crate::session::Session;
 
@@ -174,8 +175,10 @@ pub struct SubagentManagerParams {
     pub workspace: PathBuf,
     /// Session-wide sandbox posture.
     pub posture: Posture,
-    /// System prompt used for subagent turns.
-    pub system_prompt: String,
+    /// `AGENTS.md` instruction set used when rendering subagent prompts.
+    pub instructions: InstructionSet,
+    /// Skills catalog used when rendering subagent prompts.
+    pub skills_catalog: String,
     /// Builds the base handler for a subagent socket.
     ///
     /// Called with the subagent's own [`Session`] so `brokk ctl skill` records
@@ -304,14 +307,22 @@ impl SubagentManager {
             .map_err(|error| CtlError::method(format!("cannot start subagent ctl: {error}")))?;
 
         // Snapshot the config at spawn time: a later settings change belongs to
-        // the main agent and must not leak into this job.
+        // the main agent and must not leak into this job. The prompt profile is
+        // inherited from this frozen config.
+        let system_prompt = crate::prompt::system_prompt_with_parts(
+            &self.params.workspace,
+            &sandbox,
+            &self.params.skills_catalog,
+            &self.params.instructions,
+            config.prompt_profile,
+        );
         let frozen_config = Arc::new(std::sync::RwLock::new(config.clone()));
         let runtime = AgentRuntime::new(AgentParams {
             provider_factory: self.params.provider_factory.clone(),
             sandbox: Arc::new(sandbox),
             session: session.clone(),
             config: frozen_config,
-            system_prompt: self.params.system_prompt.clone(),
+            system_prompt,
         });
         let handle = runtime
             .spawn_turn(prompt.clone())
@@ -686,7 +697,8 @@ mod tests {
                 config: config.clone(),
                 workspace: workspace.clone(),
                 posture: Posture::Unsafe,
-                system_prompt: "You are Brokk.".to_string(),
+                instructions: InstructionSet::default(),
+                skills_catalog: crate::prompt::empty_catalog(),
                 handler_factory,
                 event_tx: Some(event_tx),
                 session_root: Some(tmp.path().join("sessions")),
@@ -975,7 +987,8 @@ mod tests {
             config,
             workspace,
             posture: Posture::Unsafe,
-            system_prompt: "You are Brokk.".to_string(),
+            instructions: InstructionSet::default(),
+            skills_catalog: crate::prompt::empty_catalog(),
             handler_factory,
             event_tx: None,
             session_root: Some(session_root),
@@ -1045,7 +1058,8 @@ mod tests {
             config: config.clone(),
             workspace,
             posture: Posture::Unsafe,
-            system_prompt: "You are Brokk.".to_string(),
+            instructions: InstructionSet::default(),
+            skills_catalog: crate::prompt::empty_catalog(),
             handler_factory,
             event_tx: Some(event_tx),
             session_root: Some(tmp.path().join("sessions")),
@@ -1297,6 +1311,84 @@ mod tests {
         let elapsed_secs = result["elapsed_secs"].as_f64().expect("elapsed seconds");
         assert!(elapsed_secs >= 0.1, "elapsed_secs {elapsed_secs}");
         let _ = harness.drain_spawned();
+    }
+
+    struct RecordingProvider {
+        requests: Mutex<Vec<ProviderRequest>>,
+    }
+
+    impl RecordingProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Provider for RecordingProvider {
+        fn name(&self) -> &str {
+            "recording"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+            let _ = tx.send(Ok(StreamEvent::TextDelta("ok".to_string()))).await;
+            let _ = tx.send(Ok(StreamEvent::Done)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn subagents_inherit_the_configured_prompt_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = Arc::new(RwLock::new(Config {
+            prompt_profile: crate::config::PromptProfile::Guided,
+            ..Default::default()
+        }));
+        let provider = RecordingProvider::new();
+        let factory_provider = provider.clone();
+        let provider_factory: ProviderFactory =
+            Arc::new(move |_config, _session| Ok(factory_provider.clone()));
+        let base = MockBase::new();
+        let handler_factory: CtlHandlerFactory = Arc::new(move |_session| base.clone());
+        let manager = SubagentManager::new(SubagentManagerParams {
+            provider_factory,
+            config,
+            workspace,
+            posture: Posture::Unsafe,
+            instructions: InstructionSet::default(),
+            skills_catalog: crate::prompt::empty_catalog(),
+            handler_factory,
+            event_tx: None,
+            session_root: Some(tmp.path().join("sessions")),
+        });
+
+        let spawned = manager.spawn("check the profile".to_string()).unwrap();
+        manager.wait(&spawned.id).await.unwrap();
+
+        let requests = provider
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let system = &requests[0].system;
+        assert!(system.contains("## Working efficiently"), "{system}");
+        assert!(system.contains("## Web"), "{system}");
     }
 
     #[tokio::test]
