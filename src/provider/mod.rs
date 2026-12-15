@@ -228,6 +228,10 @@ pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     /// Context window in tokens.
     fn context_window(&self) -> usize;
+    /// Native wire format spoken by this adapter (identifies its context codec).
+    fn wire_format(&self) -> WireFormat {
+        WireFormat::Chat
+    }
     /// Serializes conversation messages in this adapter's native working-context
     /// schema (no system prompt or tool definitions). Defaults to the Chat wire
     /// format so test providers inherit the same editable-context codec.
