@@ -425,6 +425,8 @@ pub struct ContextCodecError { /* Display message */ }
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     fn context_window(&self) -> usize;
+    // Native wire format; identifies the working-context codec (defaults to Chat).
+    fn wire_format(&self) -> WireFormat;
     // Editable working-context codec, owned by the adapter boundary. Defaults
     // to the Chat native schema so test providers inherit it.
     fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value;
@@ -438,13 +440,20 @@ pub trait Provider: Send + Sync {
 }
 ```
 
-`encode_context` emits an envelope object with only `{"messages": [...]}` in the
-active wire format's native message schema (no system prompt, no tool
-definitions). `decode_context` structurally validates the shape before the
-runtime adopts it. The Chat codec is `provider::chat::{encode_context,
-decode_context}`: each item is the same native `role`/`content`/`tool_calls`/
-`tool_call_id` shape sent to `chat/completions`, with image content parts
-round-tripping as `data:` URLs.
+`encode_context` emits an envelope object with only the conversation items in
+the active wire format's native message schema (no system prompt, no tool
+definitions): `{"messages": [...]}` for Chat and `{"input": [...]}` for
+Responses. `decode_context` structurally validates the shape before the runtime
+adopts it. The Chat codec is `provider::chat::{encode_context, decode_context}`:
+each item is the same native `role`/`content`/`tool_calls`/`tool_call_id` shape
+sent to `chat/completions`, with image content parts round-tripping as `data:`
+URLs. The Responses codec is `provider::responses::{encode_context,
+decode_context}`: system/user/assistant role items with `input_text`/
+`output_text`/`input_image` parts plus flat `function_call` and
+`function_call_output` items; decoding regroups an assistant role item and its
+adjacent `function_call` items (or a run of call-only items) into one internal
+assistant message with `tool_calls`, and each `function_call_output` into a tool
+result, so re-encoding is stable and preserves call ids and pairing.
 
 `provider::build(&ProviderConfig, &Session) -> anyhow::Result<Arc<dyn Provider>>`
 picks the adapter from `wire_format`.
@@ -548,6 +557,12 @@ provider codec:
   `[harness]` rejection note with the reason is appended, `ContextEditRejected`
   is recorded, and the file is atomically rewritten from the previous history so
   the bad edit is not re-read in a loop.
+- Provider/wire-format switch: the runtime tracks the provider identity
+  (provider name, wire format, model, base URL) that last wrote the file. At the
+  next prompt after a change it re-serializes the current internal history into
+  the new native schema and atomically overwrites the working file before the
+  edit check, so a stale edit written for the previous schema is never
+  interpreted or adopted as the new format.
 
 The runtime atomically writes the current conversation (excluding system prompt
 and tool definitions) after each round so the file matches what will be sent
