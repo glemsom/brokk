@@ -36,8 +36,8 @@ use crate::meter::{
     context_percent, format_status_line, MeterSnapshot, UsageTotals, HARNESS_PREFIX,
 };
 use crate::provider::{
-    ChatMessage, Provider, ProviderRequest, Role, StreamEvent, ToolCall, ToolDefinition, Usage,
-    UsagePurpose,
+    is_provider_context_overflow, is_provider_context_rejection, ChatMessage, Provider,
+    ProviderRequest, Role, StreamEvent, ToolCall, ToolDefinition, Usage, UsagePurpose,
 };
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent};
@@ -149,31 +149,57 @@ struct AgentState {
     /// update this while idle or in flight; it is delivered at the next turn
     /// boundary so an in-flight prompt is never mutated.
     current_catalog: String,
+    /// Editable working-context bookkeeping and its provider codec identity.
+    working: WorkingContext,
+}
+
+/// All state that travels with the editable working-context file.
+#[derive(Debug)]
+struct WorkingContext {
     /// Content hash of the editable working-context bytes last written or
     /// loaded by the harness. Unchanged turns skip parsing.
-    context_file_hash: Option<u64>,
+    file_hash: Option<u64>,
     /// History length covered by the last working-context sync. Items appended
     /// since are preserved after an adopted model edit.
-    context_saved_len: usize,
+    saved_len: usize,
     /// True when the live history contains an adopted model edit that the
     /// provider has not yet accepted. Last-good is not advanced while pending.
-    context_edit_pending: bool,
+    edit_pending: bool,
     /// Current-turn items that were not in the last-good snapshot when an edit
     /// was adopted, preserved if the provider rejects the edit.
-    pending_preserved_tail: Vec<ChatMessage>,
+    preserved_tail: Vec<ChatMessage>,
     /// History length covered by the last-good snapshot last written.
-    last_good_history_len: usize,
+    last_good_len: usize,
     /// One retry after a provider rejection of an adopted edit has been spent.
-    context_rejection_retried: bool,
+    rejection_retried: bool,
     /// Provider/wire-format identity that last wrote the working-context file.
     /// A change forces re-serialization before any edit check.
     codec_identity: Option<CodecIdentity>,
     /// Monotonic counter bumped whenever `history` changes. Compaction compares
     /// this after its summary call so concurrent context mutations win.
-    history_generation: u64,
+    generation: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl WorkingContext {
+    fn new(saved_len: usize) -> Self {
+        Self {
+            file_hash: None,
+            saved_len,
+            edit_pending: false,
+            preserved_tail: Vec::new(),
+            last_good_len: 0,
+            rejection_retried: false,
+            codec_identity: None,
+            generation: 0,
+        }
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CodecIdentity {
     provider: String,
     wire_format: WireFormat,
@@ -220,14 +246,7 @@ impl AgentRuntime {
                 started: Instant::now(),
                 delivered_catalog: params.skills_catalog.clone(),
                 current_catalog: params.skills_catalog.clone(),
-                context_file_hash: None,
-                context_saved_len: saved_len,
-                context_edit_pending: false,
-                pending_preserved_tail: Vec::new(),
-                last_good_history_len: 0,
-                context_rejection_retried: false,
-                codec_identity: None,
-                history_generation: 0,
+                working: WorkingContext::new(saved_len),
             })),
             params: Box::new(params),
             system_prompt: Arc::new(Mutex::new(system_prompt)),
@@ -271,7 +290,7 @@ impl AgentRuntime {
     pub fn inject_user_message(&self, content: impl Into<String>) {
         let mut state = self.lock();
         state.history.push(ChatMessage::text(Role::User, content));
-        state.history_generation = state.history_generation.saturating_add(1);
+        state.working.bump_generation();
     }
 
     /// Starts one user turn.
@@ -371,7 +390,7 @@ impl AgentState {
         }
         let note = crate::prompt::catalog_update_note(&self.current_catalog);
         self.history.push(ChatMessage::text(Role::System, note));
-        self.history_generation = self.history_generation.saturating_add(1);
+        self.working.bump_generation();
         self.delivered_catalog = self.current_catalog.clone();
     }
 
@@ -409,14 +428,14 @@ impl AgentState {
             let next = base_estimate + estimate_messages_tokens(std::slice::from_ref(&note));
             if next == context_tokens {
                 self.history.push(note);
-                self.history_generation = self.history_generation.saturating_add(1);
+                self.working.bump_generation();
                 return;
             }
             context_tokens = next;
         }
         let line = self.render_status_line(context_tokens, context_window, elapsed);
         self.history.push(ChatMessage::text(Role::System, line));
-        self.history_generation = self.history_generation.saturating_add(1);
+        self.working.bump_generation();
     }
 
     fn render_status_line(
@@ -485,6 +504,40 @@ enum RoundDisposition {
     Done,
 }
 
+/// What the next loop iteration is doing relative to the provider turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopRetry {
+    /// A normal iteration: count a new agent turn and apply threshold gating.
+    None,
+    /// Retry the same provider turn after reverting a rejected context edit;
+    /// threshold gating stays active and no new turn slot is consumed.
+    EditReverted,
+    /// Retry the same provider turn after overflow-triggered compaction; the
+    /// threshold gate is bypassed for this retry and no new turn slot is used.
+    OverflowCompacted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnLoopState {
+    retry: LoopRetry,
+    /// A threshold-triggered compaction attempt has already run since the last
+    /// completed tool round.
+    threshold_compaction_tried: bool,
+}
+
+impl TurnLoopState {
+    fn new() -> Self {
+        Self {
+            retry: LoopRetry::None,
+            threshold_compaction_tried: false,
+        }
+    }
+
+    fn same_turn(&self) -> bool {
+        self.retry != LoopRetry::None
+    }
+}
+
 async fn drive_turn(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
@@ -528,7 +581,7 @@ async fn drive_turn(
                 .history
                 .push(ChatMessage::user_with_images(prompt, attachments.to_vec()));
         }
-        state.history_generation = state.history_generation.saturating_add(1);
+        state.working.bump_generation();
     }
     record_or_warn(&params.session, TranscriptEvent::user_message(prompt));
 
@@ -541,9 +594,7 @@ async fn drive_turn(
     // schema is never interpreted as the new format.
     reserialize_context_if_codec_changed(params, inner, provider.as_ref(), &provider_config);
 
-    let mut retrying_rejected_context = false;
-    let mut retrying_after_compaction = false;
-    let mut threshold_compaction_tried = false;
+    let mut loop_state = TurnLoopState::new();
     loop {
         if cancel.is_cancelled() {
             commit_assistant_segment(params, inner, tx, "", true, &[]);
@@ -564,17 +615,14 @@ async fn drive_turn(
 
         let system = lock_prompt(system_prompt);
         let estimate = context_estimate(&history, &system, usage_base);
-        let is_compaction_retry = retrying_after_compaction;
-        if is_compaction_retry {
-            // One retry after an overflow-triggered compaction proceeds even if
-            // the new estimate still sits above the trigger threshold.
-            retrying_after_compaction = false;
-        } else {
+        let iteration_retry = loop_state.retry;
+        let bypass_threshold_gate = iteration_retry == LoopRetry::OverflowCompacted;
+        if !bypass_threshold_gate {
             let stop_threshold = context_threshold(context_window);
             let trigger_threshold = compaction_threshold(context_window);
             if estimate >= trigger_threshold {
-                if !threshold_compaction_tried && compaction_eligible(context_window) {
-                    threshold_compaction_tried = true;
+                if !loop_state.threshold_compaction_tried && compaction_eligible(context_window) {
+                    loop_state.threshold_compaction_tried = true;
                     match attempt_compaction(params, inner, &provider, &provider_config, cancel, tx)
                         .await
                     {
@@ -600,10 +648,11 @@ async fn drive_turn(
             }
         }
 
-        if retrying_rejected_context {
+        let same_turn = loop_state.same_turn();
+        loop_state.retry = LoopRetry::None;
+        if same_turn {
             // The retried provider call belongs to the already-started turn; it
             // does not consume another turn slot or emit a duplicate TurnStarted.
-            retrying_rejected_context = false;
         } else {
             let turn = {
                 let mut state = lock_state(inner);
@@ -655,11 +704,11 @@ async fn drive_turn(
                             text.push_str(&delta);
                             let _ = tx.send(AgentEvent::TextDelta(delta));
                         }
-                        Some(Ok(StreamEvent::Refusal(reason))) => {
-                            if !reason.is_empty() {
-                                text.push_str(&reason);
-                                let _ = tx.send(AgentEvent::TextDelta(reason));
-                            }
+                        Some(Ok(StreamEvent::Refusal(_))) => {
+                            // Refusal events are consumed only by isolated
+                            // compaction-summary validation; normal turns keep
+                            // their prior behavior and do not surface refusal
+                            // text as assistant output.
                         }
                         Some(Ok(StreamEvent::ToolCall(call))) => calls.push(call),
                         Some(Ok(StreamEvent::Usage(reported))) => {
@@ -708,33 +757,37 @@ async fn drive_turn(
         };
 
         if let RoundEnd::Failed { message, .. } = &end {
-            if is_provider_context_overflow(message) && !is_compaction_retry {
+            let overflow = is_provider_context_overflow(message);
+            let mut compaction_retried = false;
+            if overflow && iteration_retry != LoopRetry::OverflowCompacted {
                 match attempt_compaction(params, inner, &provider, &provider_config, cancel, tx)
                     .await
                 {
                     CompactionOutcome::Compacted | CompactionOutcome::EditWon => {
-                        retrying_after_compaction = true;
-                        retrying_rejected_context = true;
-                        continue;
+                        loop_state.retry = LoopRetry::OverflowCompacted;
+                        compaction_retried = true;
                     }
                     CompactionOutcome::Failed(reason) => {
                         tracing::warn!(%reason, "overflow-triggered compaction failed; keeping original context");
                     }
                 }
             }
-            let should_revert = is_provider_context_rejection(message) && {
+            if compaction_retried {
+                continue;
+            }
+            let should_revert = !overflow && is_provider_context_rejection(message) && {
                 let state = lock_state(inner);
-                state.context_edit_pending && !state.context_rejection_retried
+                state.working.edit_pending && !state.working.rejection_retried
             };
             if should_revert
-                && revert_context_edit_after_provider_rejection(
+                && restore_last_good_context(
                     params,
                     inner,
                     provider.as_ref(),
-                    message,
+                    RestoreCause::ProviderRejectedEdit(message),
                 )
             {
-                retrying_rejected_context = true;
+                loop_state.retry = LoopRetry::EditReverted;
                 continue;
             }
         }
@@ -758,7 +811,7 @@ async fn drive_turn(
         .await
         {
             Ok(RoundDisposition::Continue) => {
-                threshold_compaction_tried = false;
+                loop_state.threshold_compaction_tried = false;
             }
             Ok(RoundDisposition::Done) => return Ok(()),
             Err(message) => return Err(message),
@@ -823,10 +876,10 @@ async fn finish_round(
     // adopt another unverified edit) and reset the rejection retry guard.
     let accepted_pending = if matches!(&end, RoundEnd::Completed) {
         let mut state = lock_state(inner);
-        state.context_rejection_retried = false;
-        if state.context_edit_pending {
-            state.context_edit_pending = false;
-            state.pending_preserved_tail.clear();
+        state.working.rejection_retried = false;
+        if state.working.edit_pending {
+            state.working.edit_pending = false;
+            state.working.preserved_tail.clear();
             true
         } else {
             false
@@ -906,16 +959,51 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 fn encode_context_bytes(provider: &dyn Provider, history: &[ChatMessage]) -> Vec<u8> {
     let value = provider.encode_context(history);
-    let mut bytes =
-        serde_json::to_vec_pretty(&value).unwrap_or_else(|_| br#"{"messages":[]}"#.to_vec());
+    let fallback = match provider.wire_format() {
+        WireFormat::Chat => br#"{"messages":[]}"#.as_slice(),
+        WireFormat::Responses => br#"{"input":[]}"#.as_slice(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&value).unwrap_or_else(|_| fallback.to_vec());
     bytes.push(b'\n');
     bytes
 }
 
-/// Detects a provider or wire-format change between prompts and, when one
-/// occurred, re-serializes the internal history into the new native schema,
-/// atomically overwriting the working file and resetting the edit hash so stale
-/// edits from the previous schema are ignored.
+fn read_codec_identity(path: &Path) -> Option<CodecIdentity> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<CodecIdentity>(&bytes) {
+            Ok(identity) => Some(identity),
+            Err(error) => {
+                tracing::warn!(%error, "malformed context codec metadata; treating as stale");
+                None
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(%error, "failed to read context codec metadata");
+            None
+        }
+    }
+}
+
+fn write_codec_identity(session: &Session, identity: &CodecIdentity) {
+    let mut bytes = match serde_json::to_vec_pretty(identity) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(%error, "failed to serialize context codec metadata");
+            return;
+        }
+    };
+    bytes.push(b'\n');
+    if let Err(error) = atomic_write(&session.context_codec_path(), &bytes) {
+        tracing::warn!(%error, "failed to write context codec metadata");
+    }
+}
+
+/// Detects a provider or wire-format change between prompts (including after
+/// a crash/resume in a new runtime) and, when one occurred, re-serializes the
+/// internal history into the new native schema, atomically overwriting the
+/// working file and codec metadata so stale edits or old-schema files are
+/// never decoded as the new format.
 fn reserialize_context_if_codec_changed(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
@@ -928,21 +1016,26 @@ fn reserialize_context_if_codec_changed(
         model: provider_config.model.clone(),
         base_url: provider_config.base_url.clone(),
     };
-    let changed = {
+    let stored = {
         let mut state = lock_state(inner);
-        match &state.codec_identity {
+        match state.working.codec_identity.clone() {
+            Some(existing) => Some(existing),
             None => {
-                state.codec_identity = Some(identity);
-                false
-            }
-            Some(current) if *current == identity => false,
-            Some(_) => {
-                state.codec_identity = Some(identity);
-                true
+                let from_disk = read_codec_identity(&params.session.context_codec_path());
+                if let Some(existing) = &from_disk {
+                    state.working.codec_identity = Some(existing.clone());
+                }
+                from_disk
             }
         }
     };
+    let changed = stored.as_ref() != Some(&identity);
     if changed {
+        {
+            let mut state = lock_state(inner);
+            state.working.codec_identity = Some(identity.clone());
+        }
+        write_codec_identity(&params.session, &identity);
         sync_context_file(params, inner, provider);
     }
     changed
@@ -964,18 +1057,18 @@ fn sync_context_file(
     let hash = hash_bytes(&bytes);
     match atomic_write(&params.session.context_path(), &bytes) {
         Ok(()) => {
-            state.context_file_hash = Some(hash);
-            state.context_saved_len = state.history.len();
+            state.working.file_hash = Some(hash);
+            state.working.saved_len = state.history.len();
         }
         Err(error) => {
             tracing::warn!(%error, "failed to write editable context file");
             return;
         }
     }
-    if !state.context_edit_pending {
+    if !state.working.edit_pending {
         match atomic_write(&params.session.context_last_good_path(), &bytes) {
             Ok(()) => {
-                state.last_good_history_len = state.history.len();
+                state.working.last_good_len = state.history.len();
             }
             Err(error) => {
                 tracing::warn!(%error, "failed to write last-good context file");
@@ -995,53 +1088,12 @@ fn write_last_good_snapshot(
     let bytes = encode_context_bytes(provider, &state.history);
     match atomic_write(&params.session.context_last_good_path(), &bytes) {
         Ok(()) => {
-            state.last_good_history_len = state.history.len();
+            state.working.last_good_len = state.history.len();
         }
         Err(error) => {
             tracing::warn!(%error, "failed to write last-good context file");
         }
     }
-}
-
-/// Conservative classifier for provider API validation rejections of an edited
-/// context. Ordinary network/server/rate-limit/stream errors are not matched.
-fn is_provider_context_rejection(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    const MARKERS: &[&str] = &[
-        "invalid_request_error",
-        "invalid request",
-        "bad request",
-        "http 400",
-        "http 422",
-        "status 400",
-        "status 422",
-        "unprocessable entity",
-        "validation error",
-        "invalid message",
-        "invalid tool_call_id",
-    ];
-    MARKERS.iter().any(|marker| lower.contains(marker))
-}
-
-/// Conservative classifier for provider context-window overflow errors.
-/// Ordinary network/server/rate-limit/stream errors are not matched.
-fn is_provider_context_overflow(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    const MARKERS: &[&str] = &[
-        "context_length_exceeded",
-        "context length exceeded",
-        "maximum context length",
-        "context length",
-        "context window",
-        "too many tokens",
-        "token limit",
-        "maximum number of tokens",
-        "prompt is too long",
-        "input is too long",
-        "request too large",
-        "reduce the length of the messages",
-    ];
-    MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 /// Whether the context window is large enough for last-resort compaction.
@@ -1122,11 +1174,8 @@ async fn request_summary(
                 match item {
                     None => break,
                     Some(Ok(StreamEvent::TextDelta(delta))) => run.text.push_str(&delta),
-                    Some(Ok(StreamEvent::Refusal(reason))) => {
+                    Some(Ok(StreamEvent::Refusal(_))) => {
                         run.refused = true;
-                        if !reason.is_empty() {
-                            run.text.push_str(&reason);
-                        }
                     }
                     Some(Ok(StreamEvent::ToolCall(_))) => run.called_tools = true,
                     Some(Ok(StreamEvent::Usage(reported))) => run.usage = Some(reported),
@@ -1182,8 +1231,8 @@ async fn attempt_compaction(
         let state = lock_state(inner);
         (
             state.history.clone(),
-            state.history_generation,
-            state.context_file_hash,
+            state.working.generation,
+            state.working.file_hash,
         )
     };
     let file_hash_before = std::fs::read(&context_path)
@@ -1233,7 +1282,7 @@ async fn attempt_compaction(
     let file_hash_after = std::fs::read(&context_path)
         .ok()
         .map(|bytes| hash_bytes(&bytes));
-    let generation_after = lock_state(inner).history_generation;
+    let generation_after = lock_state(inner).working.generation;
     if file_hash_after != file_hash_before || generation_after != generation_before {
         return CompactionOutcome::EditWon;
     }
@@ -1262,17 +1311,17 @@ async fn attempt_compaction(
         let file_hash_now = std::fs::read(&context_path)
             .ok()
             .map(|bytes| hash_bytes(&bytes));
-        if state.history_generation != generation_before || file_hash_now != file_hash_before {
+        if state.working.generation != generation_before || file_hash_now != file_hash_before {
             drop(state);
             let _ = std::fs::remove_file(&archive_path);
             return CompactionOutcome::EditWon;
         }
         state.history = new_history;
-        state.history_generation = state.history_generation.saturating_add(1);
+        state.working.bump_generation();
         state.usage_base = None;
-        state.context_edit_pending = false;
-        state.pending_preserved_tail.clear();
-        state.context_rejection_retried = false;
+        state.working.edit_pending = false;
+        state.working.preserved_tail.clear();
+        state.working.rejection_retried = false;
     }
 
     let usage = summary.usage.unwrap_or_default();
@@ -1289,55 +1338,92 @@ async fn attempt_compaction(
     CompactionOutcome::Compacted
 }
 
-/// Restores the last-good snapshot after the provider rejected an adopted model
-/// edit, preserving current-turn items appended since that snapshot, adds a
-/// harness note with the rejection reason, records audit events, and rewrites
-/// the working file. Returns false if last-good cannot be read/decoded so the
-/// normal failure path can surface.
-fn revert_context_edit_after_provider_rejection(
+/// Which recovery path is restoring the last-good working-context snapshot.
+#[derive(Debug, Clone, Copy)]
+enum RestoreCause<'a> {
+    /// The provider rejected an adopted model edit; preserve the current turn
+    /// tail captured when that edit was adopted and record the retry guard.
+    ProviderRejectedEdit(&'a str),
+    /// The working file was corrupted while loading/resuming; preserve items
+    /// appended during this runtime's current turn.
+    CorruptedWorkingFile(&'a str),
+}
+
+/// Restores the last-good snapshot, appends the cause-specific harness note and
+/// audit events, and rewrites the working file. Returns false if last-good
+/// cannot be read/decoded so the caller can surface the normal failure.
+fn restore_last_good_context(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
     provider: &dyn Provider,
-    reason: &str,
+    cause: RestoreCause<'_>,
 ) -> bool {
     let baseline = match std::fs::read(params.session.context_last_good_path()) {
         Ok(bytes) => match provider.decode_context(&bytes) {
             Ok(messages) => messages,
             Err(error) => {
-                tracing::warn!(%error, "last-good context file is invalid; cannot revert edit");
+                tracing::warn!(%error, "last-good context file is invalid; cannot restore");
                 return false;
             }
         },
         Err(error) => {
-            tracing::warn!(%error, "cannot read last-good context file; cannot revert edit");
+            tracing::warn!(%error, "cannot read last-good context file; cannot restore");
             return false;
         }
     };
+    let note = match cause {
+        RestoreCause::ProviderRejectedEdit(reason) => format!(
+            "{HARNESS_PREFIX} context edit reverted: provider rejected edited context ({reason}); last-good context restored"
+        ),
+        RestoreCause::CorruptedWorkingFile(reason) => format!(
+            "{HARNESS_PREFIX} working context corrupted: {reason}; last-good context restored"
+        ),
+    };
     {
         let mut state = lock_state(inner);
-        let tail = std::mem::take(&mut state.pending_preserved_tail);
+        let tail = match cause {
+            RestoreCause::ProviderRejectedEdit(_) => {
+                let tail = std::mem::take(&mut state.working.preserved_tail);
+                state.working.edit_pending = false;
+                state.working.rejection_retried = true;
+                tail
+            }
+            RestoreCause::CorruptedWorkingFile(_) => {
+                let saved_len = state.working.saved_len.min(state.history.len());
+                let tail = state.history[saved_len..].to_vec();
+                state.working.edit_pending = false;
+                state.working.preserved_tail.clear();
+                state.working.rejection_retried = false;
+                tail
+            }
+        };
         let mut history = baseline;
         history.extend(tail);
-        history.push(ChatMessage::text(
-            Role::System,
-            format!(
-                "{HARNESS_PREFIX} context edit reverted: provider rejected edited context ({reason}); last-good context restored"
-            ),
-        ));
+        history.push(ChatMessage::text(Role::System, note));
         state.history = history;
-        state.history_generation = state.history_generation.saturating_add(1);
+        state.working.bump_generation();
         state.usage_base = None;
-        state.context_edit_pending = false;
-        state.context_rejection_retried = true;
     }
-    record_or_warn(
-        &params.session,
-        TranscriptEvent::context_edit_reverted(reason),
-    );
-    record_or_warn(
-        &params.session,
-        TranscriptEvent::context_restored(format!("provider rejected edited context: {reason}")),
-    );
+    match cause {
+        RestoreCause::ProviderRejectedEdit(reason) => {
+            record_or_warn(
+                &params.session,
+                TranscriptEvent::context_edit_reverted(reason),
+            );
+            record_or_warn(
+                &params.session,
+                TranscriptEvent::context_restored(format!(
+                    "provider rejected edited context: {reason}"
+                )),
+            );
+        }
+        RestoreCause::CorruptedWorkingFile(reason) => {
+            record_or_warn(
+                &params.session,
+                TranscriptEvent::context_restored(format!("corrupted working context: {reason}")),
+            );
+        }
+    }
     sync_context_file(params, inner, provider);
     true
 }
@@ -1363,10 +1449,10 @@ fn adopt_context_edit_if_changed(
     let hash = hash_bytes(&bytes);
     let initial_load = {
         let state = lock_state(inner);
-        if state.context_file_hash == Some(hash) {
+        if state.working.file_hash == Some(hash) {
             return false;
         }
-        state.context_file_hash.is_none()
+        state.working.file_hash.is_none()
     };
 
     match provider.decode_context(&bytes) {
@@ -1387,16 +1473,16 @@ fn adopt_context_edit_if_changed(
             let loaded = messages.len();
             {
                 let mut state = lock_state(inner);
-                let saved_len = state.context_saved_len.min(state.history.len());
+                let saved_len = state.working.saved_len.min(state.history.len());
                 let tail = state.history[saved_len..].to_vec();
-                let recovery_tail = if state.context_edit_pending {
-                    let mut combined = std::mem::take(&mut state.pending_preserved_tail);
+                let recovery_tail = if state.working.edit_pending {
+                    let mut combined = std::mem::take(&mut state.working.preserved_tail);
                     combined.extend(tail.iter().cloned());
                     combined
                 } else if initial_load {
                     tail.clone()
                 } else {
-                    let last_good_len = state.last_good_history_len.min(state.history.len());
+                    let last_good_len = state.working.last_good_len.min(state.history.len());
                     state.history[last_good_len..].to_vec()
                 };
                 let mut history = messages;
@@ -1408,11 +1494,11 @@ fn adopt_context_edit_if_changed(
                     ),
                 ));
                 state.history = history;
-                state.history_generation = state.history_generation.saturating_add(1);
+                state.working.bump_generation();
                 state.usage_base = None;
-                state.context_edit_pending = true;
-                state.pending_preserved_tail = recovery_tail;
-                state.context_rejection_retried = false;
+                state.working.edit_pending = true;
+                state.working.preserved_tail = recovery_tail;
+                state.working.rejection_retried = false;
             }
             record_or_warn(
                 &params.session,
@@ -1423,7 +1509,14 @@ fn adopt_context_edit_if_changed(
         }
         Err(error) => {
             let reason = error.message().to_string();
-            if initial_load && restore_corrupted_working_context(params, inner, provider, &reason) {
+            if initial_load
+                && restore_last_good_context(
+                    params,
+                    inner,
+                    provider,
+                    RestoreCause::CorruptedWorkingFile(&reason),
+                )
+            {
                 return true;
             }
             reject_context_edit(params, inner, provider, &reason);
@@ -1447,7 +1540,7 @@ fn reject_context_edit(
             Role::System,
             format!("{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"),
         ));
-        state.history_generation = state.history_generation.saturating_add(1);
+        state.working.bump_generation();
         state.usage_base = None;
     }
     record_or_warn(
@@ -1455,55 +1548,6 @@ fn reject_context_edit(
         TranscriptEvent::context_edit_rejected(reason),
     );
     sync_context_file(params, inner, provider);
-}
-
-/// Recovery for a corrupted working-context file encountered while loading a
-/// session/runtime: fall back to the last-good snapshot and preserve items
-/// appended during this runtime's current turn.
-fn restore_corrupted_working_context(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    provider: &dyn Provider,
-    reason: &str,
-) -> bool {
-    let baseline = match std::fs::read(params.session.context_last_good_path()) {
-        Ok(bytes) => match provider.decode_context(&bytes) {
-            Ok(messages) => messages,
-            Err(error) => {
-                tracing::warn!(%error, "last-good context file is invalid; cannot restore");
-                return false;
-            }
-        },
-        Err(error) => {
-            tracing::warn!(%error, "cannot read last-good context file; cannot restore");
-            return false;
-        }
-    };
-    {
-        let mut state = lock_state(inner);
-        let saved_len = state.context_saved_len.min(state.history.len());
-        let tail = state.history[saved_len..].to_vec();
-        let mut history = baseline;
-        history.extend(tail);
-        history.push(ChatMessage::text(
-            Role::System,
-            format!(
-                "{HARNESS_PREFIX} working context corrupted: {reason}; last-good context restored"
-            ),
-        ));
-        state.history = history;
-        state.history_generation = state.history_generation.saturating_add(1);
-        state.usage_base = None;
-        state.context_edit_pending = false;
-        state.pending_preserved_tail.clear();
-        state.context_rejection_retried = false;
-    }
-    record_or_warn(
-        &params.session,
-        TranscriptEvent::context_restored(format!("corrupted working context: {reason}")),
-    );
-    sync_context_file(params, inner, provider);
-    true
 }
 
 async fn run_tool_call(
@@ -1562,7 +1606,7 @@ async fn run_tool_call(
         state
             .history
             .push(ChatMessage::tool_result(&call_id, &outcome.output));
-        state.history_generation = state.history_generation.saturating_add(1);
+        state.working.bump_generation();
     }
     let _ = tx.send(AgentEvent::ToolCallFinished { call_id, outcome });
     Ok(())
@@ -1607,7 +1651,7 @@ fn invalid_tool_call(
         state
             .history
             .push(ChatMessage::tool_result(&call_id, &message));
-        state.history_generation = state.history_generation.saturating_add(1);
+        state.working.bump_generation();
     }
     let _ = tx.send(AgentEvent::ToolCallFinished { call_id, outcome });
     Ok(())
@@ -1655,7 +1699,7 @@ fn commit_assistant_segment(
             tool_call_id: None,
             attachments: Vec::new(),
         });
-        state.history_generation = state.history_generation.saturating_add(1);
+        state.working.bump_generation();
     }
     // The transcript records every committed segment, including an
     // interruption with no text (its marker is the whole record). The UI is
@@ -4377,7 +4421,8 @@ mod tests {
         let provider = MockProvider::new(vec![
             Script::Events(vec![text_delta("first"), StreamEvent::Done]),
             Script::Error(
-                "provider returned HTTP 400: invalid_request_error: bad role".to_string(),
+                "provider returned HTTP 400: invalid_request_error: invalid role sequence: still bad"
+                    .to_string(),
             ),
             Script::Error(
                 "provider returned HTTP 400: invalid_request_error: still bad".to_string(),
@@ -4435,6 +4480,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overflow_with_pending_context_edit_does_not_revert_the_edit() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Error(
+                "provider returned HTTP 400: context_length_exceeded: maximum context length exceeded"
+                    .to_string(),
+            ),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(r#"{"messages":[{"role":"user","content":"edited question"}]}"#);
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "short history has no compaction cut");
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .any(|message| message.content == "edited question"),
+            "{:?}",
+            requests[1].messages
+        );
+        let types = harness.transcript_types();
+        assert!(
+            !types.iter().any(|kind| kind == "context_edit_reverted"),
+            "overflow must not revert a pending edit: {types:?}"
+        );
+        assert!(
+            !types.iter().any(|kind| kind == "context_restored"),
+            "overflow must not restore last-good over a pending edit: {types:?}"
+        );
+        let history = runtime.history();
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content == "edited question"),
+            "{history:?}"
+        );
+        assert!(
+            !history.iter().any(|message| {
+                message.role == Role::System && message.content.contains("context edit reverted")
+            }),
+            "{history:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Error(message) if message.contains("context_length_exceeded")
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrelated_bad_request_does_not_revert_pending_context_edit() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Error(
+                "provider returned HTTP 400: invalid_request_error: model does not exist"
+                    .to_string(),
+            ),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(r#"{"messages":[{"role":"user","content":"edited question"}]}"#);
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .any(|message| message.content == "edited question"),
+            "{:?}",
+            requests[1].messages
+        );
+        let types = harness.transcript_types();
+        assert!(
+            !types.iter().any(|kind| kind == "context_edit_reverted"),
+            "unrelated 400 must not revert a pending edit: {types:?}"
+        );
+        assert!(
+            !types.iter().any(|kind| kind == "context_restored"),
+            "unrelated 400 must not restore last-good over a pending edit: {types:?}"
+        );
+        let history = runtime.history();
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content == "edited question"),
+            "the pending edit must remain live after an unrelated 400: {history:?}"
+        );
+        assert!(
+            !history.iter().any(|message| {
+                message.role == Role::System && message.content.contains("context edit reverted")
+            }),
+            "{history:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Error(message) if message.contains("model does not exist")
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn corrupted_working_context_on_load_falls_back_to_last_good() {
         let harness = Harness::new(Posture::Unsafe);
         let first_provider = MockProvider::new(vec![Script::Events(vec![
@@ -4446,6 +4615,10 @@ mod tests {
         drain(&mut first).await;
         first.join.await.unwrap();
         let initial_context = first_provider.requests()[0].messages[0].clone();
+        assert!(
+            harness.session.context_codec_path().exists(),
+            "the prior runtime must leave codec metadata beside the working file"
+        );
 
         harness.write_context("not json at all");
         let second_provider = MockProvider::new(vec![Script::Events(vec![
@@ -4492,33 +4665,6 @@ mod tests {
             "{types:?}"
         );
         assert!(types.iter().any(|kind| kind == "assistant_message"));
-    }
-
-    #[test]
-    fn provider_rejection_classifier_is_conservative() {
-        for message in [
-            "provider error: provider returned HTTP 400: bad body",
-            "provider error: invalid_request_error: invalid role sequence",
-            "provider returned HTTP 422: unprocessable entity",
-            "provider error: bad request: invalid tool_call_id",
-        ] {
-            assert!(
-                is_provider_context_rejection(message),
-                "expected rejection: {message}"
-            );
-        }
-        for message in [
-            "network is down",
-            "provider returned HTTP 500: upstream overloaded",
-            "provider returned HTTP 429: rate limit exceeded",
-            "provider error: model exploded",
-            "provider stream error: stream exploded",
-        ] {
-            assert!(
-                !is_provider_context_rejection(message),
-                "must not be treated as context rejection: {message}"
-            );
-        }
     }
 
     #[tokio::test]
@@ -4989,6 +5135,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn crash_resume_provider_switch_reserializes_stale_schema() {
+        for (label, first_wire, second_wire) in [
+            ("chat to responses", WireFormat::Chat, WireFormat::Responses),
+            ("responses to chat", WireFormat::Responses, WireFormat::Chat),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            let first_provider = MockProvider::named(
+                "first-provider",
+                first_wire,
+                vec![Script::Events(vec![text_delta("first"), StreamEvent::Done])],
+            );
+            let second_provider = MockProvider::named(
+                "second-provider",
+                second_wire,
+                vec![Script::Events(vec![
+                    text_delta("second"),
+                    StreamEvent::Done,
+                ])],
+            );
+            let first_dyn: Arc<dyn Provider> = first_provider.clone();
+            let second_dyn: Arc<dyn Provider> = second_provider.clone();
+            let factory: ProviderFactory = Arc::new(move |config, _session| {
+                Ok(if config.wire_format == first_wire {
+                    first_dyn.clone()
+                } else {
+                    second_dyn.clone()
+                })
+            });
+            harness.config.write().unwrap().provider.wire_format = first_wire;
+            let first_runtime = harness.runtime_factory(factory.clone());
+            let mut first = first_runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+            assert_eq!(second_provider.requests().len(), 0);
+            let stale = harness.context_bytes();
+            match first_wire {
+                WireFormat::Chat => {
+                    assert!(
+                        crate::provider::chat::decode_context(&stale).is_ok(),
+                        "{label}: first runtime persisted a Chat working file"
+                    );
+                }
+                WireFormat::Responses => {
+                    assert!(
+                        crate::provider::responses::decode_context(&stale).is_ok(),
+                        "{label}: first runtime persisted a Responses working file"
+                    );
+                }
+            }
+
+            // Simulate a crash/resume in a new runtime running the other wire
+            // format. The persisted file still uses the old schema and must be
+            // re-serialized instead of decoded with the new codec and rejected.
+            harness.config.write().unwrap().provider.wire_format = second_wire;
+            let second_runtime = harness.runtime_factory(factory);
+            let mut second = second_runtime.spawn_turn("two".to_string()).unwrap();
+            let events = drain(&mut second).await;
+            second.join.await.unwrap();
+
+            assert_eq!(second_provider.requests().len(), 1, "{label}");
+            let messages = &second_provider.requests()[0].messages;
+            assert!(
+                messages.iter().any(|message| message.content == "two"),
+                "{label}: current prompt sent: {messages:?}"
+            );
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| message.content.contains("context edit rejected")),
+                "{label}: stale schema must not be rejected: {messages:?}"
+            );
+            let types = harness.transcript_types();
+            assert!(
+                !types.iter().any(|kind| kind == "context_edit_rejected"),
+                "{label}: {types:?}"
+            );
+            assert!(
+                !types.iter().any(|kind| kind == "context_restored"),
+                "{label}: {types:?}"
+            );
+            assert!(
+                events.last() == Some(&AgentEvent::Done),
+                "{label}: {events:?}"
+            );
+            let bytes = harness.context_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            match second_wire {
+                WireFormat::Chat => {
+                    assert!(value.get("messages").is_some(), "{label}");
+                    assert!(value.get("input").is_none(), "{label}");
+                    assert_eq!(
+                        crate::provider::chat::decode_context(&bytes).unwrap(),
+                        second_runtime.history(),
+                        "{label}"
+                    );
+                }
+                WireFormat::Responses => {
+                    assert!(value.get("input").is_some(), "{label}");
+                    assert!(value.get("messages").is_none(), "{label}");
+                    assert_eq!(
+                        crate::provider::responses::decode_context(&bytes).unwrap(),
+                        second_runtime.history(),
+                        "{label}"
+                    );
+                }
+            }
+            let codec: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(harness.session.context_codec_path()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                codec["wire_format"],
+                match second_wire {
+                    WireFormat::Chat => "chat",
+                    WireFormat::Responses => "responses",
+                },
+                "{label}: sidecar codec updated to the active format"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn switching_wire_format_reserializes_context_and_ignores_stale_edit() {
         for (label, first_wire, second_wire, stale) in [
             (
@@ -5182,6 +5450,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn normal_turn_refusal_is_not_surfaced_as_assistant_output() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            StreamEvent::Refusal("I cannot help with that".to_string()),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider);
+
+        let mut handle = runtime.spawn_turn("hello".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert!(
+            !events.iter().any(|event| match event {
+                AgentEvent::TextDelta(text) => text.contains("cannot help"),
+                AgentEvent::AssistantComplete(text) => text.contains("cannot help"),
+                _ => false,
+            }),
+            "refusal text must not be UI-visible assistant output: {events:?}"
+        );
+        assert!(
+            !harness
+                .transcript_assistant_messages()
+                .iter()
+                .any(|text| text.contains("cannot help")),
+            "{:?}",
+            harness.transcript_assistant_messages()
+        );
+    }
+
+    #[tokio::test]
     async fn short_context_below_compaction_threshold_never_compacts() {
         let harness = Harness::new(Posture::Unsafe);
         set_context_window(&harness, 40_000);
@@ -5206,10 +5505,9 @@ mod tests {
             harness.transcript_types(),
             ["user_message", "assistant_message"]
         );
-        assert!(!runtime
-            .history()
-            .iter()
-            .any(|message| message.content.starts_with(compaction::SUMMARY_PREFIX)));
+        assert!(!runtime.history().iter().any(|message| message
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str())));
     }
 
     #[tokio::test]
@@ -5254,7 +5552,9 @@ mod tests {
         assert!(!normal.tools.is_empty());
         let messages = &normal.messages;
         assert_eq!(messages[0].role, Role::System);
-        assert!(messages[0].content.starts_with(compaction::SUMMARY_PREFIX));
+        assert!(messages[0]
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str()));
         assert!(messages[0].content.ends_with(compaction::SUMMARY_SUFFIX));
         assert!(messages[0].content.contains("Earlier work is summarized"));
         assert!(messages.iter().any(|message| {
@@ -5466,9 +5766,9 @@ mod tests {
                 history.iter().any(|message| message.content == "oversized"),
                 "{label}"
             );
-            assert!(!history
-                .iter()
-                .any(|message| message.content.starts_with(compaction::SUMMARY_PREFIX)));
+            assert!(!history.iter().any(|message| message
+                .content
+                .starts_with(compaction::SUMMARY_PREFIX.as_str())));
             assert_eq!(harness.decoded_context(), history, "{label}");
             assert_eq!(harness.decoded_last_good_context(), history, "{label}");
             let types = harness.transcript_types();
@@ -5520,7 +5820,7 @@ mod tests {
         assert_eq!(requests[2].messages[0].role, Role::System);
         assert!(requests[2].messages[0]
             .content
-            .starts_with(compaction::SUMMARY_PREFIX));
+            .starts_with(compaction::SUMMARY_PREFIX.as_str()));
         assert!(
             estimate_messages_tokens(&requests[2].messages)
                 < estimate_messages_tokens(&requests[0].messages)
@@ -5588,9 +5888,9 @@ mod tests {
         assert!(!requests[1].tools.is_empty());
         let messages = &requests[1].messages;
         assert_eq!(messages[0].content, "model curated context");
-        assert!(!messages
-            .iter()
-            .any(|message| message.content.starts_with(compaction::SUMMARY_PREFIX)));
+        assert!(!messages.iter().any(|message| message
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str())));
         assert_eq!(harness.decoded_context(), runtime.history());
         assert!(runtime
             .history()
@@ -5609,34 +5909,6 @@ mod tests {
         assert!(events.contains(&AgentEvent::AssistantComplete(
             "continued from edit".to_string()
         )));
-    }
-
-    #[test]
-    fn provider_overflow_classifier_is_conservative() {
-        for message in [
-            "provider returned HTTP 400: context_length_exceeded",
-            "provider error: maximum context length is 200000 tokens",
-            "provider error: prompt is too long",
-            "provider error: input is too long for this model",
-            "provider error: too many tokens requested",
-        ] {
-            assert!(
-                is_provider_context_overflow(message),
-                "expected overflow: {message}"
-            );
-        }
-        for message in [
-            "network is down",
-            "provider returned HTTP 500: upstream overloaded",
-            "provider returned HTTP 429: rate limit exceeded",
-            "provider error: model exploded",
-            "provider stream error: stream exploded",
-        ] {
-            assert!(
-                !is_provider_context_overflow(message),
-                "must not be treated as overflow: {message}"
-            );
-        }
     }
 
     fn wait_until_gone(pid: i32, limit: Duration) -> bool {

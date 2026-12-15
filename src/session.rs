@@ -10,6 +10,7 @@
 //! - `transcript.jsonl` — append-only, one self-describing JSON line per event
 //! - `context.json` — editable model working-context file (not the audit log)
 //! - `context.last-good.json` — recovery copy of the last accepted context
+//! - `context.codec.json` — sidecar metadata naming the codec that wrote it
 //! - `context.archive-<id>.json` — archived context snapshots (e.g. compaction)
 //! - `skills.json` — skill identities already activated in this session
 
@@ -32,6 +33,9 @@ pub const CONTEXT_FILE: &str = "context.json";
 
 /// File name of the last-good working-context recovery copy.
 pub const CONTEXT_LAST_GOOD_FILE: &str = "context.last-good.json";
+
+/// File name of the sidecar metadata recording the working-context codec.
+pub const CONTEXT_CODEC_FILE: &str = "context.codec.json";
 
 /// Per-session set of skill identities whose full activation body has been
 /// delivered.
@@ -185,6 +189,12 @@ impl Session {
     /// Path of the last-good working-context recovery copy.
     pub fn context_last_good_path(&self) -> PathBuf {
         self.dir.join(CONTEXT_LAST_GOOD_FILE)
+    }
+
+    /// Path of the sidecar metadata naming the codec that wrote the working
+    /// context (kept outside the context file's message envelope).
+    pub fn context_codec_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_CODEC_FILE)
     }
 
     /// Path of an archived working-context snapshot keyed by `id`.

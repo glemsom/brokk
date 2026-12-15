@@ -17,8 +17,8 @@ use url::Url;
 
 use crate::config::ProviderConfig;
 use crate::provider::{
-    auth, describe_stream_error, ChatMessage, ContextCodecError, ImagePart, Provider,
-    ProviderRequest, Role, StreamEvent, ToolCall, Usage,
+    auth, decode_context_items, describe_stream_error, ChatMessage, ContextCodecError, ImagePart,
+    Provider, ProviderRequest, Role, StreamEvent, ToolCall, Usage,
 };
 
 /// OpenAI-compatible chat/completions provider.
@@ -218,16 +218,7 @@ pub fn encode_context(messages: &[ChatMessage]) -> Value {
 
 /// Parses and structurally validates an edited Chat-native working context.
 pub fn decode_context(bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError> {
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|error| ContextCodecError::new(format!("invalid JSON: {error}")))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| ContextCodecError::new("context must be a JSON object"))?;
-    let items = object
-        .get("messages")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ContextCodecError::new("context must contain a 'messages' array"))?;
-    items
+    decode_context_items(bytes, "messages")?
         .iter()
         .enumerate()
         .map(|(index, item)| {
