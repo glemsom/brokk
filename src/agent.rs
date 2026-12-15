@@ -21,6 +21,7 @@
 //! recorded, emitted as [`AgentEvent::Error`], and followed by
 //! [`AgentEvent::Done`]. A new turn can start immediately afterwards.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::config::{Config, ProviderConfig};
-use crate::meter::{context_percent, format_status_line, MeterSnapshot, UsageTotals};
+use crate::meter::{
+    context_percent, format_status_line, MeterSnapshot, UsageTotals, HARNESS_PREFIX,
+};
 use crate::provider::{
     ChatMessage, Provider, ProviderRequest, Role, StreamEvent, ToolCall, ToolDefinition, Usage,
 };
@@ -141,6 +144,12 @@ struct AgentState {
     /// update this while idle or in flight; it is delivered at the next turn
     /// boundary so an in-flight prompt is never mutated.
     current_catalog: String,
+    /// Content hash of the editable working-context bytes last written or
+    /// loaded by the harness. Unchanged turns skip parsing.
+    context_file_hash: Option<u64>,
+    /// History length covered by the last working-context sync. Items appended
+    /// since are preserved after an adopted model edit.
+    context_saved_len: usize,
 }
 
 /// One agent's loop state.
@@ -181,6 +190,8 @@ impl AgentRuntime {
                 started: Instant::now(),
                 delivered_catalog: params.skills_catalog.clone(),
                 current_catalog: params.skills_catalog.clone(),
+                context_file_hash: None,
+                context_saved_len: 0,
             })),
             params: Box::new(params),
             system_prompt: Arc::new(Mutex::new(system_prompt)),
@@ -483,6 +494,12 @@ async fn drive_turn(
             return Ok(());
         }
 
+        // Detect and adopt a model edit before building the next request, then
+        // write the current conversation so the working file matches what will
+        // be sent (including any prompt/note appended since the last turn).
+        adopt_context_edit_if_changed(params, inner, provider.as_ref());
+        sync_context_file(params, inner, provider.as_ref());
+
         let model = provider_config.model.clone();
         let (history, usage_base) = {
             let state = lock_state(inner);
@@ -602,6 +619,7 @@ async fn drive_turn(
             params,
             inner,
             system_prompt,
+            provider.as_ref(),
             tx,
             cancel,
             RoundWork {
@@ -640,6 +658,7 @@ async fn finish_round(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
     system_prompt: &Arc<Mutex<String>>,
+    provider: &dyn Provider,
     tx: &mpsc::UnboundedSender<AgentEvent>,
     cancel: &CancellationToken,
     work: RoundWork<'_>,
@@ -696,12 +715,142 @@ async fn finish_round(
         }
     };
 
+    // A tool call may have edited the working-context file. Detect it before
+    // the harness rewrites the file with the meter note below.
+    adopt_context_edit_if_changed(params, inner, provider);
     {
         let system = lock_prompt(system_prompt);
         let mut state = lock_state(inner);
         state.append_meter_note(&system, context_window);
     }
+    sync_context_file(params, inner, provider);
     disposition
+}
+
+/// Content hash for working-context change detection.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// Writes `bytes` to `path` via a sibling temp file and atomic rename.
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("context");
+    let temp = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::now_v7()));
+    let result = (|| {
+        std::fs::write(&temp, bytes)?;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+fn encode_context_bytes(provider: &dyn Provider, history: &[ChatMessage]) -> Vec<u8> {
+    let value = provider.encode_context(history);
+    let mut bytes =
+        serde_json::to_vec_pretty(&value).unwrap_or_else(|_| br#"{"messages":[]}"#.to_vec());
+    bytes.push(b'\n');
+    bytes
+}
+
+/// Atomically writes the current conversation to the editable working-context
+/// file and records the hash/length used for edit detection.
+fn sync_context_file(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+) {
+    let mut state = lock_state(inner);
+    let bytes = encode_context_bytes(provider, &state.history);
+    let hash = hash_bytes(&bytes);
+    match atomic_write(&params.session.context_path(), &bytes) {
+        Ok(()) => {
+            state.context_file_hash = Some(hash);
+            state.context_saved_len = state.history.len();
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to write editable context file");
+        }
+    }
+}
+
+/// Detects a model edit to the working-context file by byte hash and either
+/// adopts it (preserving items appended during the current turn) or rejects it
+/// with a harness note and restores the previous context.
+fn adopt_context_edit_if_changed(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+) -> bool {
+    let path = params.session.context_path();
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            tracing::warn!(%error, "failed to read editable context file");
+            return false;
+        }
+    };
+    let hash = hash_bytes(&bytes);
+    if lock_state(inner).context_file_hash == Some(hash) {
+        return false;
+    }
+
+    match provider.decode_context(&bytes) {
+        Ok(messages) => {
+            let loaded = messages.len();
+            {
+                let mut state = lock_state(inner);
+                let saved_len = state.context_saved_len.min(state.history.len());
+                let tail = state.history[saved_len..].to_vec();
+                let mut history = messages;
+                history.extend(tail);
+                history.push(ChatMessage::text(
+                    Role::System,
+                    format!(
+                        "{HARNESS_PREFIX} context edit loaded ({loaded} messages); edited context adopted"
+                    ),
+                ));
+                state.history = history;
+                state.usage_base = None;
+            }
+            record_or_warn(
+                &params.session,
+                TranscriptEvent::context_edit_loaded(loaded),
+            );
+            sync_context_file(params, inner, provider);
+            true
+        }
+        Err(error) => {
+            let reason = error.message().to_string();
+            {
+                let mut state = lock_state(inner);
+                state.history.push(ChatMessage::text(
+                    Role::System,
+                    format!(
+                        "{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"
+                    ),
+                ));
+                state.usage_base = None;
+            }
+            record_or_warn(
+                &params.session,
+                TranscriptEvent::context_edit_rejected(&reason),
+            );
+            sync_context_file(params, inner, provider);
+            true
+        }
+    }
 }
 
 async fn run_tool_call(
@@ -1093,6 +1242,18 @@ mod tests {
                 },
                 system_prompt,
             )
+        }
+
+        fn context_bytes(&self) -> Vec<u8> {
+            std::fs::read(self.session.context_path()).unwrap()
+        }
+
+        fn decoded_context(&self) -> Vec<ChatMessage> {
+            crate::provider::chat::decode_context(&self.context_bytes()).unwrap()
+        }
+
+        fn write_context(&self, content: &str) {
+            std::fs::write(self.session.context_path(), content).unwrap();
         }
 
         fn transcript_types(&self) -> Vec<String> {
@@ -3083,6 +3244,262 @@ mod tests {
             after_second.contains("total in 300 (cached 30) out 30 | "),
             "timeout usage must not be lost or double-counted: {after_second}"
         );
+    }
+
+    #[tokio::test]
+    async fn working_context_file_is_written_after_each_turn_without_system_or_tools() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("Hello"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("hi".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert_ne!(
+            harness.session.context_path(),
+            harness.session.transcript_path()
+        );
+        let bytes = harness.context_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(
+            object.keys().collect::<Vec<_>>(),
+            vec!["messages"],
+            "the working file must not include system prompt or tools"
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("You are Brokk."));
+        assert_eq!(harness.decoded_context(), runtime.history());
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["content"], "hi");
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[2]["content"], "Hello");
+        assert_eq!(messages[3]["role"], "system");
+        assert!(messages[3]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(HARNESS_PREFIX));
+        assert_eq!(
+            harness.transcript_types(),
+            ["user_message", "assistant_message"]
+        );
+    }
+
+    #[tokio::test]
+    async fn valid_context_edit_is_adopted_on_the_next_provider_request() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(
+            r#"{"messages":[
+                {"role":"user","content":"curated question"},
+                {"role":"assistant","content":"curated answer"}
+            ]}"#,
+        );
+
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].messages;
+        assert_eq!(messages[0].content, "curated question");
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[1].content, "curated answer");
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[2].content, "two");
+        assert_eq!(messages[2].role, Role::User);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.starts_with(HARNESS_PREFIX)
+                    && message.content.contains("context edit loaded")),
+            "{messages:?}"
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TextDelta(text) | AgentEvent::AssistantComplete(text)
+                if text.contains("curated")
+        )));
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "context_edit_loaded",
+                "assistant_message",
+            ]
+        );
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(harness.decoded_context()[0].content, "curated question");
+    }
+
+    #[tokio::test]
+    async fn malformed_or_invalid_shape_context_edit_is_rejected_with_a_harness_note() {
+        for (label, bad) in [
+            ("malformed", "not json"),
+            ("invalid shape", r#"{"messages":[{"role":"nope"}]}"#),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            let provider = MockProvider::new(vec![
+                Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+                Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+            ]);
+            let runtime = harness.runtime(provider.clone());
+
+            let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+            harness.write_context(bad);
+
+            let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+            let events = drain(&mut second).await;
+            second.join.await.unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 2, "{label}");
+            let messages = &requests[1].messages;
+            assert!(
+                messages.iter().any(|message| message.content == "one"),
+                "{label}: previous context must be kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "first"),
+                "{label}: previous assistant reply must be kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "two"),
+                "{label}: current prompt must be sent: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| {
+                    message.role == Role::System
+                        && message.content.starts_with(HARNESS_PREFIX)
+                        && message.content.contains("context edit rejected")
+                }),
+                "{label}: rejected edit must add a harness note: {messages:?}"
+            );
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| message.content.contains("context edit loaded")),
+                "{label}: rejected edit must not load"
+            );
+            assert_eq!(events.last(), Some(&AgentEvent::Done), "{label}");
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::Error(_))),
+                "{label}: rejection must not crash/fail the turn: {events:?}"
+            );
+            let types = harness.transcript_types();
+            assert!(
+                types.iter().any(|kind| kind == "context_edit_rejected"),
+                "{label}: {types:?}"
+            );
+            assert!(!types.iter().any(|kind| kind == "context_edit_loaded"));
+            assert_eq!(
+                harness.decoded_context(),
+                runtime.history(),
+                "{label}: working file must be restored from previous context"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn current_turn_items_survive_a_model_edit_to_earlier_context() {
+        let harness = Harness::new(Posture::Unsafe);
+        let context_path = harness.session.context_path();
+        let command = format!(
+            "cat > '{}' <<'EOF'\n{{\"messages\":[{{\"role\":\"user\",\"content\":\"edited earlier\"}}]}}\nEOF",
+            context_path.display()
+        );
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                text_delta("running"),
+                tool_call("call_1", &command),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("done"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("run tool".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].messages;
+        assert_eq!(messages[0].content, "edited earlier");
+        assert_eq!(messages[0].role, Role::User);
+        let assistant = messages
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .unwrap_or_else(|| panic!("assistant tool-call message preserved: {messages:?}"));
+        assert_eq!(assistant.tool_calls.len(), 1);
+        assert_eq!(assistant.tool_calls[0].id, "call_1");
+        let result = messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool result preserved");
+        assert_eq!(result.tool_call_id.as_deref(), Some("call_1"));
+        assert!(messages
+            .iter()
+            .any(|message| message.content.contains("context edit loaded")));
+        assert_eq!(harness.decoded_context(), runtime.history());
+    }
+
+    #[tokio::test]
+    async fn unedited_turns_leave_the_working_file_matching_the_sent_context_without_reparsing() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+        assert_eq!(harness.decoded_context(), runtime.history());
+
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "assistant_message"
+            ]
+        );
+        for message in &runtime.history() {
+            assert!(
+                !message.content.contains("context edit"),
+                "unedited turns must not adopt or add edit notes: {message:?}"
+            );
+        }
     }
 
     fn wait_until_gone(pid: i32, limit: Duration) -> bool {

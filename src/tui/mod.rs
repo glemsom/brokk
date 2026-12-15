@@ -11593,6 +11593,7 @@ mod tests {
         app.deps.system_prompt = crate::prompt::system_prompt(
             &app.deps.workspace,
             &app.deps.sandbox,
+            &app.deps.session.context_path(),
             crate::config::PromptProfile::Lean,
         );
         let provider = RequestRecordingProvider::new();
@@ -11802,6 +11803,7 @@ mod tests {
         app.deps.system_prompt = crate::prompt::system_prompt(
             &app.deps.workspace,
             &app.deps.sandbox,
+            &app.deps.session.context_path(),
             crate::config::PromptProfile::Lean,
         );
         let provider = RequestRecordingProvider::new();
@@ -11903,6 +11905,7 @@ mod tests {
         app.deps.system_prompt = crate::prompt::system_prompt(
             &app.deps.workspace,
             &app.deps.sandbox,
+            &app.deps.session.context_path(),
             crate::config::PromptProfile::Lean,
         );
         let provider = RequestRecordingProvider::new();

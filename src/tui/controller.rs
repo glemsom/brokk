@@ -117,6 +117,7 @@ impl App {
         self.deps.system_prompt = crate::prompt::system_prompt(
             &self.deps.workspace,
             &self.deps.sandbox,
+            &self.deps.session.context_path(),
             config.prompt_profile,
         );
 
