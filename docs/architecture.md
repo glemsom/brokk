@@ -1033,9 +1033,9 @@ decoration).
 The one input an overlay does not own is the mouse wheel. A wheel reaches the
 active tab's transcript wherever the pointer lands, so it still scrolls with
 mission control, settings, or the palette open: an overlay owns presses, never the
-wheel, because a wheel moves the same transcript the page keys move. One notch is a
-keyboard page plus `WHEEL_SCROLL_ROWS`, so the wheel crosses both ends
-`PageUp`/`PageDown` reach, and `scroll_by` keeps its tail-following rule intact.
+wheel, because a wheel moves the same transcript the page keys move. One notch
+moves `WHEEL_SCROLL_ROWS` rows, and `scroll_by` keeps its tail-following rule
+intact.
 
 ### Hover, links, pointer shapes, and tooltips
 

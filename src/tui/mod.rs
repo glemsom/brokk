@@ -245,8 +245,7 @@ pub(crate) enum Dismiss {
 /// Role string that identifies the permanent main orchestrator tab.
 const MAIN_ROLE: &str = "main orchestrator";
 
-/// Rows the transcript moves per mouse-wheel notch on top of one keyboard page,
-/// so a wheel crosses the same two ends PageDown and PageUp reach.
+/// Rows the transcript moves per mouse-wheel notch.
 const WHEEL_SCROLL_ROWS: isize = 3;
 
 /// The main card's bottom-row scroll hint: one source for both the pixel card and
@@ -1120,7 +1119,8 @@ impl App {
     /// Scrolls by `delta` rows (positive scrolls down).
     pub fn scroll_by(&mut self, delta: isize) {
         let limit = self.max_scroll as isize;
-        let next = (self.scroll as isize + delta).clamp(0, limit.max(0));
+        let current = self.scroll.min(self.max_scroll) as isize;
+        let next = (current + delta).clamp(0, limit.max(0));
         self.scroll = next as usize;
         self.follow_tail = self.scroll >= self.max_scroll && self.max_scroll > 0;
     }
@@ -2230,14 +2230,11 @@ impl App {
         // overlay: it scrolls the active tab's transcript wherever the pointer
         // lands, so a wheel over mission control, settings, or the palette still
         // scrolls. It never starts a selection and never activates the control
-        // under the pointer. A notch covers a keyboard page plus
-        // [`WHEEL_SCROLL_ROWS`], so the wheel crosses the same two ends a page key
-        // crosses; scrolling away from the tail detaches the view and reaching the
-        // tail re-attaches it through [`App::scroll_by`], the rule PgUp/PgDn
-        // already follow.
+        // under the pointer. A notch moves [`WHEEL_SCROLL_ROWS`] rows; scrolling
+        // away from the tail detaches the view and reaching the tail re-attaches
+        // it through [`App::scroll_by`], the rule PgUp/PgDn already follow.
         if let Some(delta) = wheel_delta(mouse.kind) {
-            let step = self.layout.main_inner.height.max(1) as isize + WHEEL_SCROLL_ROWS;
-            self.scroll_by(delta * step);
+            self.scroll_by(delta * WHEEL_SCROLL_ROWS);
             return AppAction::None;
         }
         // The palette is modal for the keyboard; ignore pointer input so a
@@ -7447,21 +7444,22 @@ mod tests {
         }
     }
 
-    /// The wheel is the pointer form of PgUp/PgDn: whichever cell the pointer
-    /// it moves a keyboard page plus [`WHEEL_SCROLL_ROWS`], crosses the same ends
-    /// a page key crosses, reaches past an open overlay, and touches neither
-    /// selection nor the pointer state the drag-copy path owns.
+    /// The wheel moves the transcript [`WHEEL_SCROLL_ROWS`] rows per notch
+    /// wherever the pointer lands, reaches past an open overlay, and touches
+    /// neither selection nor the pointer state the drag-copy path owns.
     #[test]
     fn a_wheel_scrolls_the_transcript_wherever_the_pointer_lands() {
         let mut app = sample_app();
         let _ = draw(&mut app, 100, 24);
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: (0..60)
-                .map(|i| format!("line {i}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        });
+        for block in 0..10 {
+            app.tabs[0].blocks.push(TranscriptBlock {
+                kind: BlockKind::Tool,
+                body: (0..60)
+                    .map(|i| format!("line {block}-{i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            });
+        }
         let _ = draw(&mut app, 100, 24);
         let inner = app.layout.main_inner;
         let centre = (inner.x + inner.width / 2, inner.y + inner.height / 2);
@@ -7475,9 +7473,10 @@ mod tests {
         let before = app.scroll;
         app.handle_mouse(wheel(MouseEventKind::ScrollUp, centre.0, centre.1));
         let scrolled = app.scroll;
-        assert!(
-            scrolled < before,
-            "the wheel scrolls up: {before} -> {scrolled}"
+        assert_eq!(
+            scrolled,
+            before - WHEEL_SCROLL_ROWS as usize,
+            "one notch moves exactly one wheel step"
         );
         assert!(
             !app.is_following_tail(),
@@ -7491,8 +7490,8 @@ mod tests {
             "a wheel to the tail re-follows the newest rows"
         );
 
-        // The ends are the ends the page keys reach: the notch leaves the first
-        // row and stays clamped at the last.
+        // The wheel stays clamped at the first and last rows like the page
+        // keys do.
         app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
         app.handle_mouse(wheel(MouseEventKind::ScrollUp, centre.0, centre.1));
         assert_eq!(
