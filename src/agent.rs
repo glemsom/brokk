@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::bash::{self, BashCall, BashOutcome};
-use crate::config::{Config, ProviderConfig};
+use crate::config::{Config, ProviderConfig, WireFormat};
 use crate::meter::{
     context_percent, format_status_line, MeterSnapshot, UsageTotals, HARNESS_PREFIX,
 };
@@ -150,6 +150,17 @@ struct AgentState {
     /// History length covered by the last working-context sync. Items appended
     /// since are preserved after an adopted model edit.
     context_saved_len: usize,
+    /// Provider/wire-format identity that last wrote the working-context file.
+    /// A change forces re-serialization before any edit check.
+    codec_identity: Option<CodecIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodecIdentity {
+    provider: String,
+    wire_format: WireFormat,
+    model: String,
+    base_url: String,
 }
 
 /// One agent's loop state.
@@ -192,6 +203,7 @@ impl AgentRuntime {
                 current_catalog: params.skills_catalog.clone(),
                 context_file_hash: None,
                 context_saved_len: 0,
+                codec_identity: None,
             })),
             params: Box::new(params),
             system_prompt: Arc::new(Mutex::new(system_prompt)),
@@ -488,6 +500,12 @@ async fn drive_turn(
     let provider = (params.provider_factory)(&provider_config, &params.session)
         .map_err(|error| format!("failed to build provider: {error:#}"))?;
 
+    // A provider/wire-format switch invalidates the previous working file.
+    // Re-serialize the current internal context into the new native schema and
+    // overwrite the file before the edit check so a stale edit from the old
+    // schema is never interpreted as the new format.
+    reserialize_context_if_codec_changed(params, inner, provider.as_ref(), &provider_config);
+
     loop {
         if cancel.is_cancelled() {
             commit_assistant_segment(params, inner, tx, "", true, &[]);
@@ -761,6 +779,42 @@ fn encode_context_bytes(provider: &dyn Provider, history: &[ChatMessage]) -> Vec
         serde_json::to_vec_pretty(&value).unwrap_or_else(|_| br#"{"messages":[]}"#.to_vec());
     bytes.push(b'\n');
     bytes
+}
+
+/// Detects a provider or wire-format change between prompts and, when one
+/// occurred, re-serializes the internal history into the new native schema,
+/// atomically overwriting the working file and resetting the edit hash so stale
+/// edits from the previous schema are ignored.
+fn reserialize_context_if_codec_changed(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+    provider_config: &ProviderConfig,
+) -> bool {
+    let identity = CodecIdentity {
+        provider: provider.name().to_string(),
+        wire_format: provider.wire_format(),
+        model: provider_config.model.clone(),
+        base_url: provider_config.base_url.clone(),
+    };
+    let changed = {
+        let mut state = lock_state(inner);
+        match &state.codec_identity {
+            None => {
+                state.codec_identity = Some(identity);
+                false
+            }
+            Some(current) if *current == identity => false,
+            Some(_) => {
+                state.codec_identity = Some(identity);
+                true
+            }
+        }
+    };
+    if changed {
+        sync_context_file(params, inner, provider);
+    }
+    changed
 }
 
 /// Atomically writes the current conversation to the editable working-context
@@ -1174,7 +1228,7 @@ mod tests {
     use std::sync::RwLock;
     use std::time::Instant;
 
-    use crate::config::ProviderConfig;
+    use crate::config::{ProviderConfig, WireFormat};
     use crate::meter::HARNESS_PREFIX;
     use crate::sandbox::Posture;
 
@@ -1212,9 +1266,13 @@ mod tests {
         }
 
         fn runtime(&self, provider: Arc<dyn Provider>) -> AgentRuntime {
+            self.runtime_factory(Arc::new(move |_config, _session| Ok(provider.clone())))
+        }
+
+        fn runtime_factory(&self, provider_factory: ProviderFactory) -> AgentRuntime {
             let catalog = crate::prompt::empty_catalog();
-            self.runtime_with(
-                provider,
+            self.runtime_with_factory(
+                provider_factory,
                 "You are Brokk.",
                 crate::prompt::initial_context(
                     &crate::instructions::InstructionSet::default(),
@@ -1231,9 +1289,24 @@ mod tests {
             initial_context: String,
             skills_catalog: &str,
         ) -> AgentRuntime {
+            self.runtime_with_factory(
+                Arc::new(move |_config, _session| Ok(provider.clone())),
+                system_prompt,
+                initial_context,
+                skills_catalog,
+            )
+        }
+
+        fn runtime_with_factory(
+            &self,
+            provider_factory: ProviderFactory,
+            system_prompt: &str,
+            initial_context: String,
+            skills_catalog: &str,
+        ) -> AgentRuntime {
             AgentRuntime::new(
                 AgentParams {
-                    provider_factory: Arc::new(move |_config, _session| Ok(provider.clone())),
+                    provider_factory,
                     sandbox: Arc::new(self.sandbox.clone()),
                     session: self.session.clone(),
                     config: self.config.clone(),
@@ -1307,13 +1380,25 @@ mod tests {
     }
 
     struct MockProvider {
+        name: String,
+        wire_format: WireFormat,
         scripts: Mutex<VecDeque<Script>>,
         requests: Mutex<Vec<ProviderRequest>>,
     }
 
     impl MockProvider {
         fn new(scripts: Vec<Script>) -> Arc<Self> {
+            Self::named("mock", WireFormat::Chat, scripts)
+        }
+
+        fn responses(scripts: Vec<Script>) -> Arc<Self> {
+            Self::named("mock-responses", WireFormat::Responses, scripts)
+        }
+
+        fn named(name: &str, wire_format: WireFormat, scripts: Vec<Script>) -> Arc<Self> {
             Arc::new(Self {
+                name: name.to_string(),
+                wire_format,
                 scripts: Mutex::new(scripts.into()),
                 requests: Mutex::new(Vec::new()),
             })
@@ -1330,11 +1415,32 @@ mod tests {
     #[async_trait::async_trait]
     impl Provider for MockProvider {
         fn name(&self) -> &str {
-            "mock"
+            &self.name
         }
 
         fn context_window(&self) -> usize {
             200_000
+        }
+
+        fn wire_format(&self) -> WireFormat {
+            self.wire_format
+        }
+
+        fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value {
+            match self.wire_format {
+                WireFormat::Chat => crate::provider::chat::encode_context(messages),
+                WireFormat::Responses => crate::provider::responses::encode_context(messages),
+            }
+        }
+
+        fn decode_context(
+            &self,
+            bytes: &[u8],
+        ) -> Result<Vec<ChatMessage>, crate::provider::ContextCodecError> {
+            match self.wire_format {
+                WireFormat::Chat => crate::provider::chat::decode_context(bytes),
+                WireFormat::Responses => crate::provider::responses::decode_context(bytes),
+            }
         }
 
         async fn stream(
@@ -3500,6 +3606,404 @@ mod tests {
                 "unedited turns must not adopt or add edit notes: {message:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn responses_working_context_is_written_in_native_input_shape() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::responses(vec![Script::Events(vec![
+            text_delta("Hello"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("hi".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let bytes = harness.context_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(object.keys().collect::<Vec<_>>(), vec!["input"]);
+        assert!(value.get("messages").is_none());
+        let input = value["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "user");
+        assert!(input[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Harness-generated initial context"));
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(input[1]["content"][0]["type"], "input_text");
+        assert_eq!(input[1]["content"][0]["text"], "hi");
+        assert_eq!(input[2]["role"], "assistant");
+        assert_eq!(input[2]["content"][0]["type"], "output_text");
+        assert_eq!(input[2]["content"][0]["text"], "Hello");
+        assert_eq!(input[3]["role"], "system");
+        assert_eq!(input[3]["content"][0]["type"], "input_text");
+        assert!(input[3]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(HARNESS_PREFIX));
+        assert!(!String::from_utf8_lossy(&bytes).contains("You are Brokk."));
+        assert_eq!(
+            crate::provider::responses::decode_context(&bytes).unwrap(),
+            runtime.history()
+        );
+        assert_eq!(
+            harness.transcript_types(),
+            ["user_message", "assistant_message"]
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_valid_context_edit_is_adopted_on_next_request() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::responses(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(
+            r#"{"input":[
+                {"role":"user","content":[{"type":"input_text","text":"curated question"}]},
+                {"role":"assistant","content":[{"type":"output_text","text":"curated answer"}]}
+            ]}"#,
+        );
+
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].messages;
+        assert_eq!(messages[0].content, "curated question");
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[1].content, "curated answer");
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[2].content, "two");
+        assert_eq!(messages[2].role, Role::User);
+        assert!(messages.iter().any(|message| {
+            message.content.starts_with(HARNESS_PREFIX)
+                && message.content.contains("context edit loaded")
+        }));
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "context_edit_loaded",
+                "assistant_message",
+            ]
+        );
+        let bytes = harness.context_bytes();
+        assert_eq!(
+            crate::provider::responses::decode_context(&bytes).unwrap(),
+            runtime.history()
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_malformed_or_wrong_schema_edit_is_rejected_and_restored() {
+        for (label, bad) in [
+            ("malformed", "not json"),
+            (
+                "invalid shape",
+                r#"{"input":[{"role":"nope","content":[]}]}"#,
+            ),
+            (
+                "stale chat schema",
+                r#"{"messages":[{"role":"user","content":"old schema"}]}"#,
+            ),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            let provider = MockProvider::responses(vec![
+                Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+                Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+            ]);
+            let runtime = harness.runtime(provider.clone());
+
+            let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+            harness.write_context(bad);
+
+            let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+            let events = drain(&mut second).await;
+            second.join.await.unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 2, "{label}");
+            let messages = &requests[1].messages;
+            assert!(
+                messages.iter().any(|message| message.content == "one"),
+                "{label}: previous context must be kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "first"),
+                "{label}: previous assistant reply must be kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "two"),
+                "{label}: current prompt must be sent: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| {
+                    message.role == Role::System
+                        && message.content.starts_with(HARNESS_PREFIX)
+                        && message.content.contains("context edit rejected")
+                }),
+                "{label}: rejected edit must add a harness note: {messages:?}"
+            );
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| message.content.contains("context edit loaded")),
+                "{label}: rejected edit must not load"
+            );
+            assert_eq!(events.last(), Some(&AgentEvent::Done), "{label}");
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::Error(_))),
+                "{label}: rejection must not fail the turn: {events:?}"
+            );
+            let types = harness.transcript_types();
+            assert!(
+                types.iter().any(|kind| kind == "context_edit_rejected"),
+                "{label}: {types:?}"
+            );
+            let bytes = harness.context_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                value.get("input").is_some() && value.get("messages").is_none(),
+                "{label}: working file must be restored in the Responses schema"
+            );
+            assert_eq!(
+                crate::provider::responses::decode_context(&bytes).unwrap(),
+                runtime.history(),
+                "{label}: working file must match the kept history"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_current_turn_items_survive_a_model_edit_to_earlier_context() {
+        let harness = Harness::new(Posture::Unsafe);
+        let context_path = harness.session.context_path();
+        let command = format!(
+            "cat > '{}' <<'EOF'\n{{\"input\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"edited earlier\"}}]}}]}}\nEOF",
+            context_path.display()
+        );
+        let provider = MockProvider::responses(vec![
+            Script::Events(vec![
+                text_delta("running"),
+                tool_call("call_1", &command),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("done"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("run tool".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].messages;
+        assert_eq!(messages[0].content, "edited earlier");
+        assert_eq!(messages[0].role, Role::User);
+        let assistant = messages
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .unwrap_or_else(|| panic!("assistant tool-call message preserved: {messages:?}"));
+        assert_eq!(assistant.tool_calls.len(), 1);
+        assert_eq!(assistant.tool_calls[0].id, "call_1");
+        let result = messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool result preserved");
+        assert_eq!(result.tool_call_id.as_deref(), Some("call_1"));
+        assert!(messages
+            .iter()
+            .any(|message| message.content.contains("context edit loaded")));
+        let bytes = harness.context_bytes();
+        assert_eq!(
+            crate::provider::responses::decode_context(&bytes).unwrap(),
+            runtime.history()
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_wire_format_reserializes_context_and_ignores_stale_edit() {
+        for (label, first_wire, second_wire, stale) in [
+            (
+                "chat to responses",
+                WireFormat::Chat,
+                WireFormat::Responses,
+                r#"{"messages":[{"role":"user","content":"stale chat edit"}]}"#,
+            ),
+            (
+                "responses to chat",
+                WireFormat::Responses,
+                WireFormat::Chat,
+                r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"stale responses edit"}]}]}"#,
+            ),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            let first_provider = MockProvider::named(
+                "first-provider",
+                first_wire,
+                vec![Script::Events(vec![text_delta("first"), StreamEvent::Done])],
+            );
+            let second_provider = MockProvider::named(
+                "second-provider",
+                second_wire,
+                vec![Script::Events(vec![
+                    text_delta("second"),
+                    StreamEvent::Done,
+                ])],
+            );
+            let first_dyn: Arc<dyn Provider> = first_provider.clone();
+            let second_dyn: Arc<dyn Provider> = second_provider.clone();
+            let factory: ProviderFactory = Arc::new(move |config, _session| {
+                Ok(if config.wire_format == first_wire {
+                    first_dyn.clone()
+                } else {
+                    second_dyn.clone()
+                })
+            });
+            let runtime = harness.runtime_factory(factory);
+            harness.config.write().unwrap().provider.wire_format = first_wire;
+
+            let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+
+            harness.config.write().unwrap().provider.wire_format = second_wire;
+            harness.write_context(stale);
+
+            let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+            drain(&mut second).await;
+            second.join.await.unwrap();
+
+            assert_eq!(second_provider.requests().len(), 1, "{label}");
+            let messages = &second_provider.requests()[0].messages;
+            assert!(
+                messages.iter().any(|message| message.content == "one"),
+                "{label}: prior user context preserved: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "first"),
+                "{label}: prior assistant context preserved: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "two"),
+                "{label}: current prompt sent: {messages:?}"
+            );
+            assert!(
+                !messages.iter().any(|message| {
+                    message.content == "stale chat edit"
+                        || message.content == "stale responses edit"
+                        || message.content.contains("context edit")
+                }),
+                "{label}: stale edit must not be adopted: {messages:?}"
+            );
+            let bytes = harness.context_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            match second_wire {
+                WireFormat::Chat => {
+                    assert!(value.get("messages").is_some(), "{label}");
+                    assert!(value.get("input").is_none(), "{label}");
+                    assert_eq!(harness.decoded_context(), runtime.history(), "{label}");
+                }
+                WireFormat::Responses => {
+                    assert!(value.get("input").is_some(), "{label}");
+                    assert!(value.get("messages").is_none(), "{label}");
+                    assert_eq!(
+                        crate::provider::responses::decode_context(&bytes).unwrap(),
+                        runtime.history(),
+                        "{label}"
+                    );
+                }
+            }
+            assert_eq!(
+                harness.transcript_types(),
+                [
+                    "user_message",
+                    "assistant_message",
+                    "user_message",
+                    "assistant_message",
+                ],
+                "{label}: stale edit must not record edit audit events"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn switching_provider_reserializes_context_and_ignores_stale_edit() {
+        let harness = Harness::new(Posture::Unsafe);
+        let first_provider = MockProvider::named(
+            "provider-a",
+            WireFormat::Chat,
+            vec![Script::Events(vec![text_delta("first"), StreamEvent::Done])],
+        );
+        let second_provider = MockProvider::named(
+            "provider-b",
+            WireFormat::Chat,
+            vec![Script::Events(vec![
+                text_delta("second"),
+                StreamEvent::Done,
+            ])],
+        );
+        let first_dyn: Arc<dyn Provider> = first_provider.clone();
+        let second_dyn: Arc<dyn Provider> = second_provider.clone();
+        let factory: ProviderFactory = Arc::new(move |config, _session| {
+            Ok(if config.name == "provider-a" {
+                first_dyn.clone()
+            } else {
+                second_dyn.clone()
+            })
+        });
+        let runtime = harness.runtime_factory(factory);
+        harness.config.write().unwrap().provider.name = "provider-a".to_string();
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.config.write().unwrap().provider.name = "provider-b".to_string();
+        harness.write_context(r#"{"messages":[{"role":"user","content":"stale edit"}]}"#);
+
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        assert_eq!(second_provider.requests().len(), 1);
+        let messages = &second_provider.requests()[0].messages;
+        assert!(messages.iter().any(|message| message.content == "one"));
+        assert!(messages.iter().any(|message| message.content == "first"));
+        assert!(messages.iter().any(|message| message.content == "two"));
+        assert!(!messages.iter().any(|message| {
+            message.content == "stale edit" || message.content.contains("context edit")
+        }));
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "assistant_message",
+            ]
+        );
     }
 
     fn wait_until_gone(pid: i32, limit: Duration) -> bool {
