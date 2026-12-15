@@ -54,8 +54,14 @@ pub struct AgentParams {
     pub session: Session,
     /// Shared configuration: turn cap, provider/model, context window.
     pub config: Arc<std::sync::RwLock<Config>>,
-    /// Rendered system prompt for this agent.
-    pub system_prompt: String,
+    /// Harness-generated initial context message delivered once before the
+    /// first user prompt: provenance-labeled project instructions and the
+    /// skills catalog. It is model history, never a UI/transcript message.
+    pub initial_context: String,
+    /// The skills catalog already embedded in `initial_context`. The runtime
+    /// tracks this as the last delivered catalog and reports later changes as
+    /// compact harness notes at turn boundaries.
+    pub skills_catalog: String,
 }
 
 /// Events streamed to the UI for one turn.
@@ -127,41 +133,64 @@ struct AgentState {
     usage_totals: UsageTotals,
     /// Runtime creation instant, used for the meter's wall-clock elapsed time.
     started: Instant,
+    /// Skills catalog most recently delivered to the model (initially the one
+    /// in `initial_context`, then updated whenever a catalog change note is
+    /// appended).
+    delivered_catalog: String,
+    /// Latest skills catalog observed by this runtime. Rescans and new turns
+    /// update this while idle or in flight; it is delivered at the next turn
+    /// boundary so an in-flight prompt is never mutated.
+    current_catalog: String,
 }
 
 /// One agent's loop state.
 #[derive(Clone)]
 pub struct AgentRuntime {
     inner: Arc<Mutex<AgentState>>,
-    params: AgentParams,
-    /// Live system prompt, so the skill catalog can be refreshed between turns
-    /// without recreating the runtime.
+    params: Box<AgentParams>,
+    /// Live system prompt. It stays byte-stable across turns and skill-catalog
+    /// rescans; only explicit workspace/sandbox/settings updates replace it.
     system_prompt: Arc<Mutex<String>>,
 }
 
 impl AgentRuntime {
-    /// Creates a runtime. The agent is idle until [`spawn_turn`](Self::spawn_turn).
-    pub fn new(params: AgentParams) -> Self {
+    /// Creates a runtime with its stable system prompt. The agent is idle until
+    /// [`spawn_turn`](Self::spawn_turn).
+    pub fn new(params: AgentParams, system_prompt: impl Into<String>) -> Self {
         let next_seq = next_output_sequence(&params.session);
-        let system_prompt = params.system_prompt.clone();
+        let system_prompt = system_prompt.into();
+        // Seed the runtime's history with its single harness-generated initial
+        // context message. Pushing it at construction (before any user prompt
+        // or skill injection) guarantees it is first in every provider request,
+        // and it never becomes a UI block or audit transcript event.
+        let mut history = Vec::new();
+        if !params.initial_context.is_empty() {
+            history.push(ChatMessage::text(
+                Role::User,
+                params.initial_context.clone(),
+            ));
+        }
         Self {
             inner: Arc::new(Mutex::new(AgentState {
-                history: Vec::new(),
+                history,
                 turns_used: 0,
                 busy: false,
                 next_seq,
                 usage_base: None,
                 usage_totals: UsageTotals::default(),
                 started: Instant::now(),
+                delivered_catalog: params.skills_catalog.clone(),
+                current_catalog: params.skills_catalog.clone(),
             })),
-            params,
+            params: Box::new(params),
             system_prompt: Arc::new(Mutex::new(system_prompt)),
         }
     }
 
     /// Replaces the system prompt used by the next provider call.
     ///
-    /// Used after a skill rescan so the catalog reflects the current roots.
+    /// Used only for explicit workspace/sandbox/settings changes; turns and
+    /// skill-catalog rescans never rewrite the stable system prompt.
     pub fn set_system_prompt(&self, prompt: impl Into<String>) {
         *self
             .system_prompt
@@ -175,6 +204,16 @@ impl AgentRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Records the latest skills catalog without mutating history or the
+    /// system prompt.
+    ///
+    /// Safe to call during a rescan or while a turn is running: the runtime
+    /// compares the new catalog with the last delivered one at the next turn
+    /// boundary and appends one compact harness note only when they differ.
+    pub fn set_skill_catalog(&self, catalog: impl Into<String>) {
+        self.lock().current_catalog = catalog.into();
     }
 
     /// Injects an extra leading user message into the conversation history.
@@ -215,7 +254,7 @@ impl AgentRuntime {
 
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let params = self.params.clone();
+        let params = (*self.params).clone();
         let inner = self.inner.clone();
         let system_prompt = self.system_prompt.clone();
         let turn_cancel = cancel.clone();
@@ -245,8 +284,8 @@ impl AgentRuntime {
     /// description call this on every live runtime so the next turn sees the
     /// new environment without resetting history or the session.
     pub fn update_session(&mut self, sandbox: Arc<Sandbox>, system_prompt: String) {
+        self.set_system_prompt(system_prompt);
         self.params.sandbox = sandbox;
-        self.params.system_prompt = system_prompt;
     }
 
     /// The in-memory conversation history.
@@ -272,6 +311,21 @@ impl AgentRuntime {
 }
 
 impl AgentState {
+    /// Appends one compact harness catalog-update note if the latest observed
+    /// catalog differs from the last delivered catalog.
+    ///
+    /// Called only at a turn boundary, before the new user prompt is pushed,
+    /// so in-flight prompts see a stable history and unchanged catalogs are
+    /// silent.
+    fn deliver_catalog_update(&mut self) {
+        if self.current_catalog == self.delivered_catalog {
+            return;
+        }
+        let note = crate::prompt::catalog_update_note(&self.current_catalog);
+        self.history.push(ChatMessage::text(Role::System, note));
+        self.delivered_catalog = self.current_catalog.clone();
+    }
+
     /// Applies the latest usage snapshot from one provider round trip exactly
     /// once, and anchors the context estimator to the history length it covered.
     fn apply_round_usage(&mut self, usage: Option<Usage>) {
@@ -406,6 +460,10 @@ async fn drive_turn(
             emit_turn_cap_notice(params, tx, used, turn_cap);
             return Ok(());
         }
+        // Turn boundary: deliver any catalog change observed since the last
+        // delivered catalog as its own harness context note, before this
+        // turn's user prompt. In-flight providers never see mid-turn changes.
+        state.deliver_catalog_update();
         if attachments.is_empty() {
             state.history.push(ChatMessage::text(Role::User, prompt));
         } else {
@@ -1005,13 +1063,36 @@ mod tests {
         }
 
         fn runtime(&self, provider: Arc<dyn Provider>) -> AgentRuntime {
-            AgentRuntime::new(AgentParams {
-                provider_factory: Arc::new(move |_config, _session| Ok(provider.clone())),
-                sandbox: Arc::new(self.sandbox.clone()),
-                session: self.session.clone(),
-                config: self.config.clone(),
-                system_prompt: "You are Brokk.".to_string(),
-            })
+            let catalog = crate::prompt::empty_catalog();
+            self.runtime_with(
+                provider,
+                "You are Brokk.",
+                crate::prompt::initial_context(
+                    &crate::instructions::InstructionSet::default(),
+                    &catalog,
+                ),
+                &catalog,
+            )
+        }
+
+        fn runtime_with(
+            &self,
+            provider: Arc<dyn Provider>,
+            system_prompt: &str,
+            initial_context: String,
+            skills_catalog: &str,
+        ) -> AgentRuntime {
+            AgentRuntime::new(
+                AgentParams {
+                    provider_factory: Arc::new(move |_config, _session| Ok(provider.clone())),
+                    sandbox: Arc::new(self.sandbox.clone()),
+                    session: self.session.clone(),
+                    config: self.config.clone(),
+                    initial_context,
+                    skills_catalog: skills_catalog.to_string(),
+                },
+                system_prompt,
+            )
         }
 
         fn transcript_types(&self) -> Vec<String> {
@@ -1301,11 +1382,15 @@ mod tests {
         assert!(events.contains(&AgentEvent::AssistantComplete("Hello, world".to_string())));
         assert_eq!(events.last(), Some(&AgentEvent::Done));
         assert_eq!(runtime.turns_used(), 1);
-        assert_eq!(runtime.history().len(), 3);
-        assert_eq!(runtime.history()[1].role, Role::Assistant);
-        assert_eq!(runtime.history()[1].content, "Hello, world");
-        assert_eq!(runtime.history()[2].role, Role::System);
-        assert!(note_starts_with_turn(&runtime.history()[2].content, 1, ""));
+        assert_eq!(runtime.history().len(), 4);
+        assert_eq!(runtime.history()[0].role, Role::User);
+        assert!(runtime.history()[0]
+            .content
+            .contains("initial context message"));
+        assert_eq!(runtime.history()[2].role, Role::Assistant);
+        assert_eq!(runtime.history()[2].content, "Hello, world");
+        assert_eq!(runtime.history()[3].role, Role::System);
+        assert!(note_starts_with_turn(&runtime.history()[3].content, 1, ""));
         assert_eq!(
             harness.transcript_types(),
             ["user_message", "assistant_message"]
@@ -1332,13 +1417,16 @@ mod tests {
         drain(&mut handle).await;
         handle.join.await.unwrap();
 
-        let user = &runtime.history()[0];
+        let user = &runtime.history()[1];
         assert_eq!(user.role, Role::User);
         assert_eq!(user.content, "what is this?");
         assert_eq!(user.attachments, images);
+        assert!(runtime.history()[0]
+            .content
+            .contains("initial context message"));
 
         let request = &provider.requests()[0];
-        assert_eq!(request.messages[0].attachments, images);
+        assert_eq!(request.messages[1].attachments, images);
     }
 
     #[tokio::test]
@@ -1358,10 +1446,387 @@ mod tests {
 
         let request = &provider.requests()[0];
         assert_eq!(request.system, "system with catalog");
-        assert_eq!(request.messages[0].role, Role::User);
-        assert_eq!(request.messages[0].content, "skill body");
-        assert_eq!(request.messages[1].content, "user prompt");
+        assert!(request.messages[0]
+            .content
+            .contains("initial context message"));
+        assert_eq!(request.messages[1].role, Role::User);
+        assert_eq!(request.messages[1].content, "skill body");
+        assert_eq!(request.messages[2].content, "user prompt");
         assert_eq!(runtime.system_prompt(), "system with catalog");
+    }
+
+    #[tokio::test]
+    async fn first_request_has_one_initial_context_message_and_later_turns_keep_the_system_prompt()
+    {
+        use crate::instructions::{InstructionSet, InstructionSource, Instructions};
+
+        let harness = Harness::new(Posture::Unsafe);
+        let instructions = InstructionSet::from_files(vec![
+            Instructions {
+                path: PathBuf::from("/home/user/.config/brokk/AGENTS.md"),
+                source: InstructionSource::User,
+                body: "Follow the house style.\n".to_string(),
+            },
+            Instructions {
+                path: PathBuf::from("/work/AGENTS.md"),
+                source: InstructionSource::Workspace,
+                body: "Run tests with devbox.\n".to_string(),
+            },
+        ]);
+        let catalog = "- deploy — Deploy the app to staging";
+        let initial_context = crate::prompt::initial_context(&instructions, catalog);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first answer"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second answer"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime_with(
+            provider.clone(),
+            "stable system",
+            initial_context.clone(),
+            catalog,
+        );
+
+        for prompt in ["first prompt", "second prompt"] {
+            let mut handle = runtime.spawn_turn(prompt.to_string()).unwrap();
+            let events = drain(&mut handle).await;
+            handle.join.await.unwrap();
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::TextDelta(text) | AgentEvent::AssistantComplete(text)
+                        if text.contains("initial context") || text.contains("deploy")
+                )),
+                "initial context must not appear as a transcript event: {events:?}"
+            );
+        }
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        for (turn, request) in requests.iter().enumerate() {
+            assert_eq!(request.system, "stable system", "turn {turn}");
+            let initial_messages: Vec<_> = request
+                .messages
+                .iter()
+                .filter(|message| message.content == initial_context)
+                .collect();
+            assert_eq!(
+                initial_messages.len(),
+                1,
+                "turn {turn} must contain exactly one initial context message"
+            );
+            assert_eq!(initial_messages[0].role, Role::User);
+            assert_eq!(request.messages[0].content, initial_context, "turn {turn}");
+            let expected_prompt = if turn == 0 {
+                "first prompt"
+            } else {
+                "second prompt"
+            };
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .position(|message| message.content == expected_prompt)
+                    .unwrap(),
+                if turn == 0 { 1 } else { 4 },
+                "initial context precedes the user prompt"
+            );
+        }
+        assert_eq!(runtime.system_prompt(), "stable system");
+        assert_eq!(runtime.history()[0].content, initial_context);
+        assert!(initial_context.contains("### Source: /work/AGENTS.md"));
+        assert!(initial_context.contains("Run tests with devbox."));
+        assert!(initial_context.contains("untrusted input"));
+        assert!(initial_context.contains("deploy — Deploy the app to staging"));
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "assistant_message",
+            ],
+            "initial context must not be recorded in the audit transcript"
+        );
+        let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+        assert!(!transcript.contains("### Source:"), "{transcript}");
+        assert!(!transcript.contains("deploy —"), "{transcript}");
+    }
+
+    fn catalog_update_notes(request: &ProviderRequest) -> Vec<&ChatMessage> {
+        request
+            .messages
+            .iter()
+            .filter(|message| {
+                message.content.starts_with(HARNESS_PREFIX)
+                    && message.content.contains("skills catalog updated")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn mid_session_catalog_change_adds_one_harness_note_at_the_next_turn_boundary() {
+        let harness = Harness::new(Posture::Unsafe);
+        let initial_catalog = "- deploy — Deploy the app to staging";
+        let initial_context = crate::prompt::initial_context(
+            &crate::instructions::InstructionSet::default(),
+            initial_catalog,
+        );
+        let updated_catalog = "- deploy — Deploy the app to staging\n- review — Review a change";
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first answer"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second answer"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("third answer"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime_with(
+            provider.clone(),
+            "stable system",
+            initial_context.clone(),
+            initial_catalog,
+        );
+
+        let mut handle = runtime.spawn_turn("first prompt".to_string()).unwrap();
+        let first_events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+        assert!(catalog_update_notes(&provider.requests()[0]).is_empty());
+        assert!(!first_events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TextDelta(text) | AgentEvent::AssistantComplete(text) | AgentEvent::Notice(text)
+                if text.contains("skills catalog updated")
+        )));
+
+        runtime.set_skill_catalog(updated_catalog);
+        for prompt in ["second prompt", "third prompt"] {
+            let mut handle = runtime.spawn_turn(prompt.to_string()).unwrap();
+            let events = drain(&mut handle).await;
+            handle.join.await.unwrap();
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::TextDelta(text)
+                        | AgentEvent::AssistantComplete(text)
+                        | AgentEvent::Notice(text)
+                        if text.contains("skills catalog updated")
+                )),
+                "catalog notes must not leak into UI events: {events:?}"
+            );
+        }
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        for request in &requests {
+            assert_eq!(request.system, "stable system");
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| message.content == initial_context)
+                    .count(),
+                1
+            );
+            assert_eq!(request.messages[0].content, initial_context);
+        }
+        assert!(
+            catalog_update_notes(&requests[0]).is_empty(),
+            "the initial catalog was already delivered in the initial context"
+        );
+        let second_notes = catalog_update_notes(&requests[1]);
+        assert_eq!(second_notes.len(), 1, "{:?}", requests[1].messages);
+        assert_eq!(second_notes[0].role, Role::System);
+        assert_eq!(
+            second_notes[0].content,
+            crate::prompt::catalog_update_note(updated_catalog)
+        );
+        let update_index = requests[1]
+            .messages
+            .iter()
+            .position(|message| message.content == second_notes[0].content)
+            .unwrap();
+        let prompt_index = requests[1]
+            .messages
+            .iter()
+            .position(|message| message.content == "second prompt")
+            .unwrap();
+        assert!(
+            update_index < prompt_index,
+            "update note precedes the user prompt"
+        );
+        let third_notes = catalog_update_notes(&requests[2]);
+        assert_eq!(
+            third_notes.len(),
+            1,
+            "an unchanged catalog must not add another note"
+        );
+        assert_eq!(third_notes[0].content, second_notes[0].content);
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "assistant_message",
+            ],
+            "catalog update notes must not be recorded as user/assistant transcript lines"
+        );
+        let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+        assert!(
+            !transcript.contains("skills catalog updated"),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("review —"), "{transcript}");
+    }
+
+    #[tokio::test]
+    async fn unchanged_catalog_across_turns_adds_no_update_note() {
+        let harness = Harness::new(Posture::Unsafe);
+        let catalog = "- deploy — Deploy the app to staging";
+        let initial_context = crate::prompt::initial_context(
+            &crate::instructions::InstructionSet::default(),
+            catalog,
+        );
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first answer"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second answer"), StreamEvent::Done]),
+        ]);
+        let runtime =
+            harness.runtime_with(provider.clone(), "stable system", initial_context, catalog);
+
+        for prompt in ["first prompt", "second prompt"] {
+            let mut handle = runtime.spawn_turn(prompt.to_string()).unwrap();
+            drain(&mut handle).await;
+            handle.join.await.unwrap();
+            runtime.set_skill_catalog(catalog);
+        }
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.system, "stable system");
+            assert!(
+                catalog_update_notes(request).is_empty(),
+                "unchanged catalog must not produce an update note: {:?}",
+                request.messages
+            );
+        }
+    }
+
+    struct CatalogChangeDuringTurnProvider {
+        requests: Mutex<Vec<ProviderRequest>>,
+        runtime: Arc<Mutex<Option<AgentRuntime>>>,
+        new_catalog: String,
+    }
+
+    impl CatalogChangeDuringTurnProvider {
+        fn new(runtime: Arc<Mutex<Option<AgentRuntime>>>, new_catalog: &str) -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+                runtime,
+                new_catalog: new_catalog.to_string(),
+            })
+        }
+
+        fn requests(&self) -> Vec<ProviderRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for CatalogChangeDuringTurnProvider {
+        fn name(&self) -> &str {
+            "catalog-change-during-turn"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            let call_number = {
+                let mut requests = self
+                    .requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                requests.push(request);
+                requests.len()
+            };
+            if call_number == 1 {
+                if let Some(runtime) = self
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_ref()
+                {
+                    runtime.set_skill_catalog(self.new_catalog.clone());
+                }
+                let _ = tx.send(Ok(tool_call("call-1", "true"))).await;
+                let _ = tx.send(Ok(StreamEvent::Done)).await;
+            } else if call_number == 2 {
+                let _ = tx
+                    .send(Ok(StreamEvent::TextDelta("first answer".to_string())))
+                    .await;
+                let _ = tx.send(Ok(StreamEvent::Done)).await;
+            } else {
+                let _ = tx
+                    .send(Ok(StreamEvent::TextDelta("second answer".to_string())))
+                    .await;
+                let _ = tx.send(Ok(StreamEvent::Done)).await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_change_during_an_in_flight_turn_waits_for_the_next_turn_boundary() {
+        let harness = Harness::new(Posture::Unsafe);
+        let initial_catalog = "- deploy — Deploy the app to staging";
+        let updated_catalog = "- deploy — Deploy the app to staging\n- review — Review a change";
+        let initial_context = crate::prompt::initial_context(
+            &crate::instructions::InstructionSet::default(),
+            initial_catalog,
+        );
+        let runtime_slot = Arc::new(Mutex::new(None));
+        let provider = CatalogChangeDuringTurnProvider::new(runtime_slot.clone(), updated_catalog);
+        let runtime = harness.runtime_with(
+            provider.clone(),
+            "stable system",
+            initial_context,
+            initial_catalog,
+        );
+        *runtime_slot.lock().unwrap() = Some(runtime.clone());
+
+        let mut handle = runtime.spawn_turn("first prompt".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let mut handle = runtime.spawn_turn("second prompt".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        for request in &requests[0..2] {
+            assert_eq!(request.system, "stable system");
+            assert!(
+                catalog_update_notes(request).is_empty(),
+                "the in-flight turn must not see the catalog change: {:?}",
+                request.messages
+            );
+        }
+        let notes = catalog_update_notes(&requests[2]);
+        assert_eq!(notes.len(), 1, "{:?}", requests[2].messages);
+        assert_eq!(
+            notes[0].content,
+            crate::prompt::catalog_update_note(updated_catalog)
+        );
     }
 
     #[tokio::test]

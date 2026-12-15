@@ -1959,7 +1959,19 @@ impl App {
             self.picker.open(&mut loader);
             loader.catalog()
         };
-        self.refresh_system_prompt(&catalog);
+        self.broadcast_skill_catalog(catalog);
+    }
+
+    /// Records the current skills catalog on every live runtime (main and
+    /// subagent tabs alike) so each independently delivers a compact harness
+    /// catalog-update note at its next turn boundary if it changed. Never
+    /// rewrites the stable system prompt.
+    fn broadcast_skill_catalog(&mut self, catalog: String) {
+        for tab in &mut self.tabs {
+            if let Some(runtime) = &tab.runtime {
+                runtime.set_skill_catalog(catalog.clone());
+            }
+        }
     }
 
     /// Looks up a skill by name in the shared loader.
@@ -1970,24 +1982,6 @@ impl App {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(name)
             .cloned()
-    }
-
-    /// Rebuilds the system prompt with `catalog` and pushes it to live runtimes.
-    ///
-    /// The session's `AGENTS.md` files are re-applied from the startup set, so
-    /// a catalog rescan can never silently drop the project instructions.
-    pub fn refresh_system_prompt(&mut self, catalog: &str) {
-        let mut context =
-            crate::prompt::PromptContext::for_session(&self.deps.workspace, &self.deps.sandbox)
-                .with_instructions(&self.deps.instructions);
-        context.skills_catalog = catalog.to_string();
-        let prompt = crate::prompt::render(&context);
-        self.deps.system_prompt = prompt.clone();
-        for tab in &mut self.tabs {
-            if let Some(runtime) = &tab.runtime {
-                runtime.set_system_prompt(prompt.clone());
-            }
-        }
     }
 
     /// Invokes `skill`: records the event, shows a self-describing block,
@@ -2752,13 +2746,23 @@ impl App {
         if self.tabs[index].runtime.is_some() {
             return;
         }
-        let runtime = AgentRuntime::new(AgentParams {
-            provider_factory: self.deps.provider_factory.clone(),
-            sandbox: self.deps.sandbox.clone(),
-            session: self.deps.session.clone(),
-            config: self.deps.config.clone(),
-            system_prompt: self.deps.system_prompt.clone(),
-        });
+        let catalog = self
+            .deps
+            .skills
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .catalog();
+        let runtime = AgentRuntime::new(
+            AgentParams {
+                provider_factory: self.deps.provider_factory.clone(),
+                sandbox: self.deps.sandbox.clone(),
+                session: self.deps.session.clone(),
+                config: self.deps.config.clone(),
+                initial_context: crate::prompt::initial_context(&self.deps.instructions, &catalog),
+                skills_catalog: catalog,
+            },
+            self.deps.system_prompt.clone(),
+        );
         self.tabs[index].runtime = Some(runtime);
     }
 
@@ -2772,16 +2776,6 @@ impl App {
         prompt: String,
         ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
-        // A new turn uses the catalog as it stands now (including a rescan the
-        // picker just performed).
-        let catalog = self
-            .deps
-            .skills
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .catalog();
-        self.refresh_system_prompt(&catalog);
-
         let id = self.active().id;
         let attachments = std::mem::take(&mut self.attachments);
         let result = self.start_turn_in_with_attachments(id, prompt, attachments.clone(), ui_tx);
@@ -2853,11 +2847,21 @@ impl App {
             }
         }
         self.ensure_runtime(index);
+        let catalog = self
+            .deps
+            .skills
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .catalog();
         let runtime = self.tabs[index]
             .runtime
             .as_ref()
             .expect("runtime was just ensured")
             .clone();
+        // New-turn catalog check: record the current catalog so the runtime can
+        // emit a single harness update note at this turn boundary if it differs
+        // from what was last delivered. This never touches the system prompt.
+        runtime.set_skill_catalog(catalog);
         let handle = if parts.is_empty() {
             runtime.spawn_turn(prompt)?
         } else {
@@ -6660,18 +6664,23 @@ mod tests {
 
         let history = app.tabs[0].runtime.as_ref().unwrap().history();
         assert_eq!(history[0].role, crate::provider::Role::User);
-        assert_eq!(
-            history[0].content,
-            app.resolve_skill("deploy").unwrap().activation_payload()
-        );
+        assert!(history[0].content.contains("initial context message"));
         assert!(history[0]
             .content
+            .contains("deploy — Deploy the app to staging"));
+        assert_eq!(history[1].role, crate::provider::Role::User);
+        assert_eq!(
+            history[1].content,
+            app.resolve_skill("deploy").unwrap().activation_payload()
+        );
+        assert!(history[1]
+            .content
             .starts_with("<brokk-skill>\nname: deploy\n"));
-        assert!(history[0].content.contains("Run scripts/deploy.sh"));
+        assert!(history[1].content.contains("Run scripts/deploy.sh"));
 
         let event: serde_json::Value =
             serde_json::from_str(transcript.lines().next().unwrap()).unwrap();
-        assert_eq!(event["bytes"], history[0].content.len() as u64);
+        assert_eq!(event["bytes"], history[1].content.len() as u64);
     }
 
     #[tokio::test]
@@ -10207,13 +10216,20 @@ mod tests {
                 config.session_turn_cap,
             )
         };
-        let runtime = AgentRuntime::new(AgentParams {
-            provider_factory: app.deps.provider_factory.clone(),
-            sandbox: app.deps.sandbox.clone(),
-            session,
-            config: app.deps.config.clone(),
-            system_prompt: "You are Brokk.".to_string(),
-        });
+        let runtime = AgentRuntime::new(
+            AgentParams {
+                provider_factory: app.deps.provider_factory.clone(),
+                sandbox: app.deps.sandbox.clone(),
+                session,
+                config: app.deps.config.clone(),
+                initial_context: crate::prompt::initial_context(
+                    &app.deps.instructions,
+                    &crate::prompt::empty_catalog(),
+                ),
+                skills_catalog: crate::prompt::empty_catalog(),
+            },
+            "You are Brokk.",
+        );
         SubagentTabInfo {
             id: id.to_string(),
             name: crate::subagent::derive_name(prompt),
@@ -11267,13 +11283,18 @@ mod tests {
         let handler_factory: crate::subagent::CtlHandlerFactory =
             Arc::new(|_| Arc::new(crate::ctl::HostCtl::new()));
         let (event_tx, mut events) = mpsc::unbounded_channel();
+        let skills = Arc::new(RwLock::new(SkillLoader::with_roots(
+            root.path().join("user-skills"),
+            workspace.join(".agents/skills"),
+        )));
         let manager = Arc::new(crate::subagent::SubagentManager::new(
             crate::subagent::SubagentManagerParams {
                 provider_factory,
                 config: Arc::new(RwLock::new(Config::default())),
                 workspace,
                 posture: crate::sandbox::Posture::Unsafe,
-                system_prompt: "You are Brokk.".to_string(),
+                instructions: crate::instructions::InstructionSet::default(),
+                skills,
                 handler_factory,
                 event_tx: Some(event_tx),
                 session_root: Some(root.path().join("sessions")),
@@ -11416,7 +11437,7 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_rescan_never_drops_the_project_instructions() {
+    fn a_catalog_rescan_leaves_the_stable_system_prompt_untouched() {
         let mut app = sample_app();
         app.deps.instructions = crate::instructions::InstructionSet::from_files(vec![
             crate::instructions::Instructions {
@@ -11426,18 +11447,19 @@ mod tests {
             },
         ]);
         app.trust.set_instructions(&app.deps.instructions);
+        let before = app.deps.system_prompt.clone();
 
-        app.refresh_system_prompt(&crate::prompt::empty_catalog());
+        app.open_skill_picker();
 
-        assert!(
-            app.deps
-                .system_prompt
-                .contains("### Source: /work/AGENTS.md"),
-            "the prompt keeps the instruction provenance after a rescan"
+        assert_eq!(
+            app.deps.system_prompt, before,
+            "a catalog rescan must not rewrite the stable system prompt"
         );
         assert!(
-            app.deps.system_prompt.contains("Run tests with devbox."),
-            "the prompt keeps the instruction body after a rescan"
+            !app.deps
+                .system_prompt
+                .contains("### Source: /work/AGENTS.md"),
+            "the system prompt never embeds instruction provenance"
         );
         assert!(
             app.trust
@@ -11449,7 +11471,7 @@ mod tests {
     }
 
     #[test]
-    fn saving_settings_keeps_the_instructions_and_the_skill_catalog() {
+    fn saving_settings_keeps_the_stable_system_prompt_free_of_instructions_and_catalog() {
         let mut app = sample_app();
         app.deps.instructions = crate::instructions::InstructionSet::from_files(vec![
             crate::instructions::Instructions {
@@ -11465,12 +11487,16 @@ mod tests {
         app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
 
         assert!(
-            app.deps.system_prompt.contains("Run tests with devbox."),
-            "the instruction set survives a settings save"
+            app.deps.system_prompt.contains("initial context message"),
+            "the system prompt points to the initial context message"
         );
         assert!(
-            app.deps.system_prompt.contains("No skills are loaded"),
-            "the catalog is rebuilt too, not dropped: {}",
+            !app.deps.system_prompt.contains("Run tests with devbox."),
+            "the instruction body is not embedded in the system prompt"
+        );
+        assert!(
+            !app.deps.system_prompt.contains("No skills are loaded"),
+            "the skills catalog is not embedded in the system prompt: {}",
             app.deps.system_prompt
         );
     }
@@ -11517,6 +11543,177 @@ mod tests {
         );
     }
 
+    #[test]
+    fn saving_settings_updates_only_the_main_runtime_and_leaves_subagents_spawn_frozen() {
+        let mut app = sample_app();
+        let info = subagent_info(&app, "job-frozen", "stay frozen");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        app.ensure_runtime(0);
+        let dir = tempfile::tempdir().unwrap();
+        let extra = dir.path().join("extra-writable");
+        app.deps.config_path = Some(dir.path().join("config.toml"));
+
+        let mut config = app
+            .deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        config.sandbox.extra_writable_paths.push(extra.clone());
+        config.prompt_profile = crate::config::PromptProfile::Guided;
+        app.save_settings(config);
+
+        let main_prompt = app.tabs[0]
+            .runtime
+            .as_ref()
+            .expect("main runtime")
+            .system_prompt();
+        assert!(
+            main_prompt.contains(&extra.display().to_string()),
+            "main prompt follows saved sandbox: {main_prompt}"
+        );
+        assert!(
+            main_prompt.contains("## Working efficiently"),
+            "main prompt follows saved profile: {main_prompt}"
+        );
+        let subagent_prompt = app.tabs[1]
+            .runtime
+            .as_ref()
+            .expect("subagent runtime")
+            .system_prompt();
+        assert_eq!(
+            subagent_prompt, "You are Brokk.",
+            "subagent tabs keep their spawn-frozen system prompt and sandbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn rescan_updates_existing_subagent_runtimes_and_new_spawns_use_current_catalog() {
+        let mut app = app_with_fixture_skill();
+        app.deps.system_prompt = crate::prompt::system_prompt(
+            &app.deps.workspace,
+            &app.deps.sandbox,
+            crate::config::PromptProfile::Lean,
+        );
+        let provider = RequestRecordingProvider::new();
+        let factory_provider = provider.clone();
+        let provider_factory: ProviderFactory =
+            Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+        app.deps.provider_factory = provider_factory.clone();
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let handler_factory: crate::subagent::CtlHandlerFactory =
+            Arc::new(|_| Arc::new(crate::ctl::HostCtl::new()));
+        let session_root = app
+            .deps
+            .workspace
+            .parent()
+            .expect("fixture workspace has a parent")
+            .join("subagent-sessions");
+        let manager = Arc::new(crate::subagent::SubagentManager::new(
+            crate::subagent::SubagentManagerParams {
+                provider_factory,
+                config: app.deps.config.clone(),
+                workspace: app.deps.workspace.clone(),
+                posture: crate::sandbox::Posture::Unsafe,
+                instructions: app.deps.instructions.clone(),
+                skills: app.deps.skills.clone(),
+                handler_factory,
+                event_tx: Some(event_tx),
+                session_root: Some(session_root),
+            },
+        ));
+
+        let first = manager.spawn("first job".to_string()).unwrap();
+        let first_info = loop {
+            match events.recv().await.unwrap() {
+                SubagentUiEvent::Spawned(info) => break info,
+                _ => continue,
+            }
+        };
+        app.apply_subagent_event(SubagentUiEvent::Spawned(first_info));
+        let subagent_tab_id = app.tabs[1].id;
+        manager.wait(&first.id).await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].messages[0]
+            .content
+            .contains("deploy — Deploy the app to staging"));
+        assert!(!requests[0].messages[0]
+            .content
+            .contains("review — Review a change"));
+
+        let review = app.deps.workspace.join(".agents/skills/review");
+        std::fs::create_dir_all(&review).unwrap();
+        std::fs::write(
+            review.join(crate::skills::SKILL_FILE),
+            "---\nname: review\ndescription: Review a change\n---\n\nReview the diff.\n",
+        )
+        .unwrap();
+        app.open_skill_picker();
+
+        // The existing subagent runtime receives the new catalog as a note at
+        // its next turn boundary, without a system-prompt rewrite.
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+        app.start_turn_in(subagent_tab_id, "follow up".to_string(), &tx)
+            .unwrap();
+        while let Some((index, event)) = rx.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].system, requests[0].system);
+        let notes: Vec<_> = requests[1]
+            .messages
+            .iter()
+            .filter(|message| {
+                message.role == crate::provider::Role::System
+                    && message.content.contains("skills catalog updated")
+            })
+            .collect();
+        assert_eq!(notes.len(), 1, "{:?}", requests[1].messages);
+        assert!(notes[0].content.contains("review — Review a change"));
+
+        // A subagent spawned after the rescan starts with the updated catalog
+        // in its own initial context, not a stale startup snapshot.
+        let second = manager.spawn("second job".to_string()).unwrap();
+        let second_info = loop {
+            match events.recv().await.unwrap() {
+                SubagentUiEvent::Spawned(info) => break info,
+                _ => continue,
+            }
+        };
+        app.apply_subagent_event(SubagentUiEvent::Spawned(second_info));
+        manager.wait(&second.id).await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].system.contains("initial context message"));
+        assert!(!requests[2]
+            .system
+            .contains("deploy — Deploy the app to staging"));
+        let initial = &requests[2].messages[0];
+        assert!(initial
+            .content
+            .contains("deploy — Deploy the app to staging"));
+        assert!(
+            initial.content.contains("review — Review a change"),
+            "new subagent must start from the current catalog: {}",
+            initial.content
+        );
+        assert!(
+            !requests[2]
+                .messages
+                .iter()
+                .any(|message| message.content.contains("skills catalog updated")),
+            "the new subagent already delivered the current catalog in its initial context"
+        );
+    }
+
     struct ModelRecordingFactory {
         seen: std::sync::Mutex<Vec<crate::config::ProviderConfig>>,
     }
@@ -11542,6 +11739,297 @@ mod tests {
             let _ = tx.send(Ok(crate::provider::StreamEvent::Done)).await;
             Ok(())
         }
+    }
+
+    struct RequestRecordingProvider {
+        requests: Mutex<Vec<ProviderRequest>>,
+    }
+
+    impl RequestRecordingProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<ProviderRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for RequestRecordingProvider {
+        fn name(&self) -> &str {
+            "request-recording"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+            let _ = tx
+                .send(Ok(StreamEvent::TextDelta("answer".to_string())))
+                .await;
+            let _ = tx.send(Ok(StreamEvent::Done)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn first_tui_request_has_one_initial_context_message_and_rescan_keeps_system_stable() {
+        let mut app = app_with_fixture_skill();
+        app.deps.instructions = crate::instructions::InstructionSet::from_files(vec![
+            crate::instructions::Instructions {
+                path: app.deps.workspace.join("AGENTS.md"),
+                source: crate::instructions::InstructionSource::Workspace,
+                body: "Run tests with devbox.\n".to_string(),
+            },
+        ]);
+        app.trust.set_instructions(&app.deps.instructions);
+        app.deps.system_prompt = crate::prompt::system_prompt(
+            &app.deps.workspace,
+            &app.deps.sandbox,
+            crate::config::PromptProfile::Lean,
+        );
+        let provider = RequestRecordingProvider::new();
+        let factory_provider = provider.clone();
+        app.deps.provider_factory =
+            Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+        app.start_turn("first prompt".to_string(), &tx).unwrap();
+        while let Some((index, event)) = rx.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+        let first_system = provider.requests()[0].system.clone();
+
+        // A catalog rescan between turns must not rewrite the system prompt.
+        app.open_skill_picker();
+        app.start_turn("second prompt".to_string(), &tx).unwrap();
+        while let Some((index, event)) = rx.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.system, first_system);
+            assert!(request.system.contains("initial context message"));
+            assert!(!request.system.contains("Run tests with devbox."));
+            assert!(!request
+                .system
+                .contains("deploy — Deploy the app to staging"));
+            let initial = &request.messages[0];
+            assert_eq!(initial.role, crate::provider::Role::User);
+            assert!(
+                initial.content.contains("### Source:"),
+                "{}",
+                initial.content
+            );
+            assert!(initial.content.contains("Run tests with devbox."));
+            assert!(initial
+                .content
+                .contains("deploy — Deploy the app to staging"));
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| message.content == initial.content)
+                    .count(),
+                1,
+                "exactly one initial context message per request"
+            );
+        }
+        assert_eq!(requests[0].messages[1].content, "first prompt");
+        assert_eq!(
+            requests[1]
+                .messages
+                .iter()
+                .filter(|message| message.role == crate::provider::Role::User)
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>()
+                .iter()
+                .filter(|content| **content == "second prompt")
+                .count(),
+            1
+        );
+
+        let tab = &app.tabs[0];
+        assert!(
+            !tab.blocks.iter().any(|block| {
+                block.body.contains(crate::prompt::INITIAL_CONTEXT_HEADER)
+                    || block.body.contains("### Source:")
+                    || block.body.contains("Run tests with devbox.")
+            }),
+            "initial context must not be a visible transcript block"
+        );
+        let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
+        assert!(!transcript.contains("### Source:"), "{transcript}");
+        assert!(
+            !transcript.contains("Run tests with devbox."),
+            "{transcript}"
+        );
+        assert!(
+            !transcript.contains(crate::prompt::INITIAL_CONTEXT_HEADER),
+            "{transcript}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_session_catalog_update_note_is_delivered_at_the_next_turn_without_system_prompt_churn(
+    ) {
+        let mut app = app_with_fixture_skill();
+        app.deps.system_prompt = crate::prompt::system_prompt(
+            &app.deps.workspace,
+            &app.deps.sandbox,
+            crate::config::PromptProfile::Lean,
+        );
+        let provider = RequestRecordingProvider::new();
+        let factory_provider = provider.clone();
+        app.deps.provider_factory =
+            Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+        let mut run_turn = async |app: &mut App, prompt: &str| {
+            app.start_turn(prompt.to_string(), &tx).unwrap();
+            while let Some((index, event)) = rx.recv().await {
+                let done = matches!(event, AgentEvent::Done);
+                app.apply_agent_event(index, event);
+                if done {
+                    break;
+                }
+            }
+        };
+
+        // Turn 1 delivers the initial context with the deploy catalog.
+        run_turn(&mut app, "first prompt").await;
+
+        // An unchanged rescan adds no note on turn 2.
+        app.open_skill_picker();
+        run_turn(&mut app, "second prompt").await;
+
+        // Add a new skill, rescan via the picker, then start turn 3.
+        let review = app.deps.workspace.join(".agents/skills/review");
+        std::fs::create_dir_all(&review).unwrap();
+        std::fs::write(
+            review.join(crate::skills::SKILL_FILE),
+            "---\nname: review\ndescription: Review a change\n---\n\nReview the diff.\n",
+        )
+        .unwrap();
+        app.open_skill_picker();
+        run_turn(&mut app, "third prompt").await;
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        let stable_system = requests[0].system.clone();
+        assert!(stable_system.contains("initial context message"));
+        for request in &requests {
+            assert_eq!(
+                request.system, stable_system,
+                "the system prompt must stay byte-stable across catalog changes"
+            );
+            let initial = &request.messages[0];
+            assert_eq!(initial.role, crate::provider::Role::User);
+            assert!(
+                initial
+                    .content
+                    .contains("deploy — Deploy the app to staging"),
+                "{}",
+                initial.content
+            );
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| message.content == initial.content)
+                    .count(),
+                1,
+                "exactly one initial context message per request"
+            );
+        }
+
+        let catalog_notes = |request: &ProviderRequest| -> Vec<String> {
+            request
+                .messages
+                .iter()
+                .filter(|message| {
+                    message.content.starts_with(crate::meter::HARNESS_PREFIX)
+                        && message.content.contains("skills catalog updated")
+                })
+                .map(|message| message.content.clone())
+                .collect()
+        };
+        assert!(catalog_notes(&requests[0]).is_empty());
+        assert!(
+            catalog_notes(&requests[1]).is_empty(),
+            "an unchanged catalog must not add an update note"
+        );
+        let notes = catalog_notes(&requests[2]);
+        assert_eq!(notes.len(), 1, "{:?}", requests[2].messages);
+        let note_message = requests[2]
+            .messages
+            .iter()
+            .find(|message| message.content == notes[0])
+            .unwrap();
+        assert_eq!(note_message.role, crate::provider::Role::System);
+        assert!(
+            notes[0].contains("review — Review a change"),
+            "{}",
+            notes[0]
+        );
+        let update_index = requests[2]
+            .messages
+            .iter()
+            .position(|message| message.content == notes[0])
+            .unwrap();
+        let third_prompt_index = requests[2]
+            .messages
+            .iter()
+            .position(|message| message.content == "third prompt")
+            .unwrap();
+        assert!(update_index < third_prompt_index);
+        assert!(
+            !requests[0].messages[0]
+                .content
+                .contains("review — Review a change"),
+            "the initial context keeps the catalog delivered at runtime creation"
+        );
+
+        let tab = &app.tabs[0];
+        assert!(
+            !tab.blocks.iter().any(|block| {
+                block.body.contains("skills catalog updated")
+                    || block.body.contains("Review a change")
+            }),
+            "catalog update notes must not be visible transcript blocks"
+        );
+        let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
+        assert!(
+            !transcript.contains("skills catalog updated"),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("Review a change"), "{transcript}");
     }
 
     #[tokio::test]

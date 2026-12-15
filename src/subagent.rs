@@ -48,8 +48,10 @@ use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
 use crate::config::Config;
 use crate::ctl::methods::delegate_ctl;
 use crate::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle};
+use crate::instructions::InstructionSet;
 use crate::sandbox::{Posture, Sandbox};
 use crate::session::Session;
+use crate::skills::SkillLoader;
 
 /// Maximum number of concurrently running subagent jobs.
 pub const MAX_CONCURRENT_JOBS: usize = 4;
@@ -174,8 +176,11 @@ pub struct SubagentManagerParams {
     pub workspace: PathBuf,
     /// Session-wide sandbox posture.
     pub posture: Posture,
-    /// System prompt used for subagent turns.
-    pub system_prompt: String,
+    /// `AGENTS.md` instruction set used when rendering subagent prompts.
+    pub instructions: InstructionSet,
+    /// Shared skill loader; each spawn reads the current catalog so newly
+    /// spawned subagents see rescans without restarting.
+    pub skills: Arc<std::sync::RwLock<SkillLoader>>,
     /// Builds the base handler for a subagent socket.
     ///
     /// Called with the subagent's own [`Session`] so `brokk ctl skill` records
@@ -304,15 +309,33 @@ impl SubagentManager {
             .map_err(|error| CtlError::method(format!("cannot start subagent ctl: {error}")))?;
 
         // Snapshot the config at spawn time: a later settings change belongs to
-        // the main agent and must not leak into this job.
+        // the main agent and must not leak into this job. The prompt profile is
+        // inherited from this frozen config.
+        let system_prompt =
+            crate::prompt::system_prompt(&self.params.workspace, &sandbox, config.prompt_profile);
+        // Each subagent gets its own fresh initial context message built from
+        // the spawn-frozen instruction set and the current shared skills
+        // catalog; it never shares or mutates the parent runtime's history.
+        let skills_catalog = self
+            .params
+            .skills
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .catalog();
+        let initial_context =
+            crate::prompt::initial_context(&self.params.instructions, &skills_catalog);
         let frozen_config = Arc::new(std::sync::RwLock::new(config.clone()));
-        let runtime = AgentRuntime::new(AgentParams {
-            provider_factory: self.params.provider_factory.clone(),
-            sandbox: Arc::new(sandbox),
-            session: session.clone(),
-            config: frozen_config,
-            system_prompt: self.params.system_prompt.clone(),
-        });
+        let runtime = AgentRuntime::new(
+            AgentParams {
+                provider_factory: self.params.provider_factory.clone(),
+                sandbox: Arc::new(sandbox),
+                session: session.clone(),
+                config: frozen_config,
+                initial_context,
+                skills_catalog,
+            },
+            system_prompt,
+        );
         let handle = runtime
             .spawn_turn(prompt.clone())
             .map_err(|error| CtlError::method(format!("cannot start subagent turn: {error}")))?;
@@ -656,6 +679,13 @@ mod tests {
     use crate::skills::{SkillLoader, SKILL_FILE};
     use std::time::Duration;
 
+    fn empty_skill_loader(workspace: &std::path::Path) -> Arc<RwLock<SkillLoader>> {
+        Arc::new(RwLock::new(SkillLoader::with_roots(
+            workspace.join("user-skills"),
+            workspace.join(".agents/skills"),
+        )))
+    }
+
     struct Harness {
         _tmp: tempfile::TempDir,
         workspace: PathBuf,
@@ -686,7 +716,8 @@ mod tests {
                 config: config.clone(),
                 workspace: workspace.clone(),
                 posture: Posture::Unsafe,
-                system_prompt: "You are Brokk.".to_string(),
+                instructions: InstructionSet::default(),
+                skills: empty_skill_loader(&workspace),
                 handler_factory,
                 event_tx: Some(event_tx),
                 session_root: Some(tmp.path().join("sessions")),
@@ -973,9 +1004,10 @@ mod tests {
         let manager = SubagentManager::new(SubagentManagerParams {
             provider_factory,
             config,
-            workspace,
+            workspace: workspace.clone(),
             posture: Posture::Unsafe,
-            system_prompt: "You are Brokk.".to_string(),
+            instructions: InstructionSet::default(),
+            skills: empty_skill_loader(&workspace),
             handler_factory,
             event_tx: None,
             session_root: Some(session_root),
@@ -1043,9 +1075,10 @@ mod tests {
         let manager = SubagentManager::new(SubagentManagerParams {
             provider_factory,
             config: config.clone(),
-            workspace,
+            workspace: workspace.clone(),
             posture: Posture::Unsafe,
-            system_prompt: "You are Brokk.".to_string(),
+            instructions: InstructionSet::default(),
+            skills: empty_skill_loader(&workspace),
             handler_factory,
             event_tx: Some(event_tx),
             session_root: Some(tmp.path().join("sessions")),
@@ -1297,6 +1330,371 @@ mod tests {
         let elapsed_secs = result["elapsed_secs"].as_f64().expect("elapsed seconds");
         assert!(elapsed_secs >= 0.1, "elapsed_secs {elapsed_secs}");
         let _ = harness.drain_spawned();
+    }
+
+    struct RecordingProvider {
+        requests: Mutex<Vec<ProviderRequest>>,
+    }
+
+    impl RecordingProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Provider for RecordingProvider {
+        fn name(&self) -> &str {
+            "recording"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+            let _ = tx.send(Ok(StreamEvent::TextDelta("ok".to_string()))).await;
+            let _ = tx.send(Ok(StreamEvent::Done)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn subagents_inherit_the_configured_prompt_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = Arc::new(RwLock::new(Config {
+            prompt_profile: crate::config::PromptProfile::Guided,
+            ..Default::default()
+        }));
+        let provider = RecordingProvider::new();
+        let factory_provider = provider.clone();
+        let provider_factory: ProviderFactory =
+            Arc::new(move |_config, _session| Ok(factory_provider.clone()));
+        let base = MockBase::new();
+        let handler_factory: CtlHandlerFactory = Arc::new(move |_session| base.clone());
+        let manager = SubagentManager::new(SubagentManagerParams {
+            provider_factory,
+            config,
+            workspace: workspace.clone(),
+            posture: Posture::Unsafe,
+            instructions: InstructionSet::default(),
+            skills: empty_skill_loader(&workspace),
+            handler_factory,
+            event_tx: None,
+            session_root: Some(tmp.path().join("sessions")),
+        });
+
+        let spawned = manager.spawn("check the profile".to_string()).unwrap();
+        manager.wait(&spawned.id).await.unwrap();
+
+        let requests = provider
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let system = &requests[0].system;
+        assert!(system.contains("## Working efficiently"), "{system}");
+        assert!(system.contains("## Web"), "{system}");
+    }
+
+    #[tokio::test]
+    async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_history() {
+        use crate::instructions::{InstructionSource, Instructions};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let instructions = InstructionSet::from_files(vec![
+            Instructions {
+                path: PathBuf::from("/home/user/.config/brokk/AGENTS.md"),
+                source: InstructionSource::User,
+                body: "Follow the house style.\n".to_string(),
+            },
+            Instructions {
+                path: workspace.join("AGENTS.md"),
+                source: InstructionSource::Workspace,
+                body: "Run tests with devbox.\n".to_string(),
+            },
+        ]);
+        let deploy = workspace.join(".agents/skills/deploy");
+        std::fs::create_dir_all(&deploy).unwrap();
+        std::fs::write(
+            deploy.join(SKILL_FILE),
+            "---\nname: deploy\ndescription: Deploy the app to staging\n---\nDeploy it.\n",
+        )
+        .unwrap();
+        let catalog = "- deploy — Deploy the app to staging";
+        let expected_context = crate::prompt::initial_context(&instructions, catalog);
+        let config = Arc::new(RwLock::new(Config::default()));
+        let provider = RecordingProvider::new();
+        let factory_provider = provider.clone();
+        let provider_factory: ProviderFactory =
+            Arc::new(move |_config, _session| Ok(factory_provider.clone()));
+        let base = MockBase::new();
+        let handler_factory: CtlHandlerFactory = Arc::new(move |_session| base.clone());
+        let manager = SubagentManager::new(SubagentManagerParams {
+            provider_factory,
+            config,
+            workspace: workspace.clone(),
+            posture: Posture::Unsafe,
+            instructions: instructions.clone(),
+            skills: empty_skill_loader(&workspace),
+            handler_factory,
+            event_tx: None,
+            session_root: Some(tmp.path().join("sessions")),
+        });
+
+        // A parent runtime with a different context must stay untouched by
+        // subagent spawning.
+        let parent_provider = RecordingProvider::new();
+        let parent_factory_provider = parent_provider.clone();
+        let parent_provider_factory: ProviderFactory =
+            Arc::new(move |_config, _session| Ok(parent_factory_provider.clone()));
+        let parent_session = Session::create_in(&tmp.path().join("parent-sessions")).unwrap();
+        let parent_config = Config {
+            provider: crate::config::ProviderConfig {
+                context_window: 200_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let parent_sandbox = Sandbox::with_brokk_exe(
+            &parent_config,
+            &workspace,
+            parent_session.dir(),
+            Posture::Unsafe,
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let parent = AgentRuntime::new(
+            AgentParams {
+                provider_factory: parent_provider_factory,
+                sandbox: Arc::new(parent_sandbox),
+                session: parent_session,
+                config: Arc::new(RwLock::new(parent_config)),
+                initial_context: "parent-only context".to_string(),
+                skills_catalog: catalog.to_string(),
+            },
+            "parent stable system",
+        );
+        let parent_before = parent.history();
+
+        let first = manager.spawn("first child".to_string()).unwrap();
+        manager.wait(&first.id).await.unwrap();
+        let second = manager.spawn("second child".to_string()).unwrap();
+        manager.wait(&second.id).await.unwrap();
+
+        assert_eq!(
+            parent.history(),
+            parent_before,
+            "spawning subagents must not mutate the parent runtime's history"
+        );
+
+        let requests = provider
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            let matching: Vec<_> = request
+                .messages
+                .iter()
+                .filter(|message| message.content == expected_context)
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "each subagent gets exactly one own initial context message"
+            );
+            assert_eq!(request.messages[0].content, expected_context);
+            assert!(
+                request.system.contains("initial context message"),
+                "{}",
+                request.system
+            );
+            assert!(
+                !request.system.contains("Run tests with devbox."),
+                "{}",
+                request.system
+            );
+            assert!(
+                !request
+                    .system
+                    .contains("deploy — Deploy the app to staging"),
+                "{}",
+                request.system
+            );
+        }
+        for spawned in [&first, &second] {
+            let transcript =
+                std::fs::read_to_string(spawned.session_dir.join("transcript.jsonl")).unwrap();
+            assert!(!transcript.contains("### Source:"), "{transcript}");
+            assert!(
+                !transcript.contains("Run tests with devbox."),
+                "{transcript}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_runtimes_track_catalog_changes_independently() {
+        let provider = RecordingProvider::new();
+        let mut harness = Harness::new(provider.clone());
+
+        let first = harness.manager.spawn("first job".to_string()).unwrap();
+        let first_info = harness.drain_spawned().expect("first spawned tab");
+        harness.manager.wait(&first.id).await.unwrap();
+
+        let second = harness.manager.spawn("second job".to_string()).unwrap();
+        let second_info = harness.drain_spawned().expect("second spawned tab");
+        harness.manager.wait(&second.id).await.unwrap();
+
+        let updated_catalog = "- deploy — Deploy the app to staging\n- review — Review a change";
+        first_info
+            .runtime
+            .set_skill_catalog(updated_catalog.to_string());
+
+        for (runtime, prompt) in [
+            (&first_info.runtime, "first follow up"),
+            (&second_info.runtime, "second follow up"),
+        ] {
+            let mut handle = runtime.spawn_turn(prompt.to_string()).unwrap();
+            while let Some(event) = handle.events.recv().await {
+                if matches!(event, AgentEvent::Done) {
+                    break;
+                }
+            }
+            handle.join.await.unwrap();
+        }
+
+        let requests = provider
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(requests.len(), 4);
+        let catalog_notes = |request: &ProviderRequest| -> Vec<String> {
+            request
+                .messages
+                .iter()
+                .filter(|message| {
+                    message.content.starts_with(crate::meter::HARNESS_PREFIX)
+                        && message.content.contains("skills catalog updated")
+                })
+                .map(|message| message.content.clone())
+                .collect()
+        };
+        assert!(catalog_notes(&requests[0]).is_empty());
+        assert!(catalog_notes(&requests[1]).is_empty());
+        let first_notes = catalog_notes(&requests[2]);
+        assert_eq!(first_notes.len(), 1, "{:?}", requests[2].messages);
+        assert_eq!(
+            first_notes[0],
+            crate::prompt::catalog_update_note(updated_catalog)
+        );
+        assert!(
+            catalog_notes(&requests[3]).is_empty(),
+            "a sibling subagent runtime must not inherit another runtime's catalog change: {:?}",
+            requests[3].messages
+        );
+        for request in &requests {
+            assert!(request.system.contains("initial context message"));
+            assert!(!request.system.contains("review — Review a change"));
+            assert!(!request
+                .system
+                .contains("deploy — Deploy the app to staging"));
+        }
+    }
+
+    #[tokio::test]
+    async fn newly_spawned_subagents_use_the_current_shared_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let deploy = workspace.join(".agents/skills/deploy");
+        std::fs::create_dir_all(&deploy).unwrap();
+        std::fs::write(
+            deploy.join(SKILL_FILE),
+            "---\nname: deploy\ndescription: Deploy the app to staging\n---\nDeploy it.\n",
+        )
+        .unwrap();
+        let skills = Arc::new(RwLock::new(SkillLoader::with_roots(
+            tmp.path().join("user-skills"),
+            workspace.join(".agents/skills"),
+        )));
+        let config = Arc::new(RwLock::new(Config::default()));
+        let provider = RecordingProvider::new();
+        let factory_provider = provider.clone();
+        let provider_factory: ProviderFactory =
+            Arc::new(move |_config, _session| Ok(factory_provider.clone()));
+        let base = MockBase::new();
+        let handler_factory: CtlHandlerFactory = Arc::new(move |_session| base.clone());
+        let manager = SubagentManager::new(SubagentManagerParams {
+            provider_factory,
+            config,
+            workspace,
+            posture: Posture::Unsafe,
+            instructions: InstructionSet::default(),
+            skills: skills.clone(),
+            handler_factory,
+            event_tx: None,
+            session_root: Some(tmp.path().join("sessions")),
+        });
+
+        let first = manager.spawn("first job".to_string()).unwrap();
+        manager.wait(&first.id).await.unwrap();
+
+        // Rescan after adding a skill; the next spawn must use the updated
+        // shared catalog rather than the startup snapshot.
+        let review = tmp.path().join("workspace/.agents/skills/review");
+        std::fs::create_dir_all(&review).unwrap();
+        std::fs::write(
+            review.join(SKILL_FILE),
+            "---\nname: review\ndescription: Review a change\n---\nReview it.\n",
+        )
+        .unwrap();
+        skills
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .scan();
+        let second = manager.spawn("second job".to_string()).unwrap();
+        manager.wait(&second.id).await.unwrap();
+
+        let requests = provider
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].messages[0]
+            .content
+            .contains("deploy — Deploy the app to staging"));
+        assert!(!requests[0].messages[0]
+            .content
+            .contains("review — Review a change"));
+        assert!(requests[1].messages[0]
+            .content
+            .contains("deploy — Deploy the app to staging"));
+        assert!(
+            requests[1].messages[0]
+                .content
+                .contains("review — Review a change"),
+            "a newly spawned subagent must use the current catalog: {}",
+            requests[1].messages[0].content
+        );
     }
 
     #[tokio::test]

@@ -40,11 +40,13 @@ impl App {
     /// Persists and applies a settings config without resetting the session.
     ///
     /// The sandbox is rebuilt only when a field baked into it at
-    /// construction changed (writable paths, forwarding, agent socket), the
-    /// system prompt is re-rendered, and every live runtime is pointed at the
-    /// new environment for its next turn. Provider/model/context settings are
-    /// read from the shared config at each turn start, so only the shared
-    /// `Arc<RwLock<Config>>` needs updating for them to take effect.
+    /// construction changed (writable paths, forwarding, agent socket), and
+    /// the main runtime's stable system prompt and sandbox are pointed at the
+    /// new environment for its next turn. Subagent tabs are spawn-frozen: they
+    /// keep the sandbox and system prompt they were created with. Provider,
+    /// model, and context settings are read from the shared config at each
+    /// turn start, so only the shared `Arc<RwLock<Config>>` needs updating for
+    /// them to take effect.
     pub(crate) fn save_settings(&mut self, config: Config) {
         let extras_changed = {
             let current = self
@@ -110,25 +112,20 @@ impl App {
         // the rail can never disagree with the mount and environment passed to
         // bwrap.
         self.trust.ssh_forwarding = self.deps.sandbox.forwards_ssh_agent();
-        // Rebuild from the session's own parts: the instruction set and the
-        // skill catalog both survive a settings save, exactly as they do for a
-        // catalog rescan.
-        let catalog = self
-            .deps
-            .skills
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .catalog();
-        self.deps.system_prompt = crate::prompt::system_prompt_with_parts(
+        // Rebuild only from workspace/sandbox/profile: the stable system
+        // prompt never embeds project instructions or the skills catalog.
+        self.deps.system_prompt = crate::prompt::system_prompt(
             &self.deps.workspace,
             &self.deps.sandbox,
-            &catalog,
-            &self.deps.instructions,
+            config.prompt_profile,
         );
 
         for tab in &mut self.tabs {
-            if let Some(runtime) = tab.runtime.as_mut() {
-                runtime.update_session(self.deps.sandbox.clone(), self.deps.system_prompt.clone());
+            if tab.is_main() {
+                if let Some(runtime) = tab.runtime.as_mut() {
+                    runtime
+                        .update_session(self.deps.sandbox.clone(), self.deps.system_prompt.clone());
+                }
             }
         }
 
