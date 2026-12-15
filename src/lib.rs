@@ -9,6 +9,7 @@ pub mod ctl;
 pub mod error;
 pub mod instructions;
 pub mod logging;
+pub mod meter;
 pub mod prompt;
 pub mod provider;
 pub mod sandbox;
