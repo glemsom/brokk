@@ -531,7 +531,7 @@ async fn drive_turn(
         // Detect and adopt a model edit before building the next request, then
         // write the current conversation so the working file matches what will
         // be sent (including any prompt/note appended since the last turn).
-        adopt_context_edit_if_changed(params, inner, provider.as_ref());
+        adopt_context_edit_if_changed(params, inner, provider.as_ref(), provider_config.vision);
         sync_context_file(params, inner, provider.as_ref());
 
         let model = provider_config.model.clone();
@@ -686,6 +686,7 @@ async fn drive_turn(
                 usage,
                 end,
                 context_window,
+                vision: provider_config.vision,
             },
         )
         .await
@@ -704,6 +705,7 @@ struct RoundWork<'a> {
     usage: Option<Usage>,
     end: RoundEnd,
     context_window: usize,
+    vision: bool,
 }
 
 /// The single post-round bookkeeping point for every provider round trip.
@@ -727,6 +729,7 @@ async fn finish_round(
         usage,
         end,
         context_window,
+        vision,
     } = work;
     let has_calls = !calls.is_empty();
     match &end {
@@ -795,7 +798,7 @@ async fn finish_round(
 
     // A tool call may have edited the working-context file. Detect it before
     // the harness rewrites the file with the meter note below.
-    adopt_context_edit_if_changed(params, inner, provider);
+    adopt_context_edit_if_changed(params, inner, provider, vision);
     {
         let system = lock_prompt(system_prompt);
         let mut state = lock_state(inner);
@@ -1011,6 +1014,7 @@ fn adopt_context_edit_if_changed(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
     provider: &dyn Provider,
+    vision: bool,
 ) -> bool {
     let path = params.session.context_path();
     let bytes = match std::fs::read(&path) {
@@ -1032,6 +1036,19 @@ fn adopt_context_edit_if_changed(
 
     match provider.decode_context(&bytes) {
         Ok(messages) => {
+            if !vision
+                && messages
+                    .iter()
+                    .any(|message| !message.attachments.is_empty())
+            {
+                reject_context_edit(
+                    params,
+                    inner,
+                    provider,
+                    "vision is disabled for this provider; image parts are not allowed",
+                );
+                return true;
+            }
             let loaded = messages.len();
             {
                 let mut state = lock_state(inner);
@@ -1073,24 +1090,34 @@ fn adopt_context_edit_if_changed(
             if initial_load && restore_corrupted_working_context(params, inner, provider, &reason) {
                 return true;
             }
-            {
-                let mut state = lock_state(inner);
-                state.history.push(ChatMessage::text(
-                    Role::System,
-                    format!(
-                        "{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"
-                    ),
-                ));
-                state.usage_base = None;
-            }
-            record_or_warn(
-                &params.session,
-                TranscriptEvent::context_edit_rejected(&reason),
-            );
-            sync_context_file(params, inner, provider);
+            reject_context_edit(params, inner, provider, &reason);
             true
         }
     }
+}
+
+/// Rejects an edit while keeping the previous context: appends an explanatory
+/// harness note, records the rejection event, and rewrites the working file so
+/// the same bad edit is not rejected again in a loop.
+fn reject_context_edit(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+    reason: &str,
+) {
+    {
+        let mut state = lock_state(inner);
+        state.history.push(ChatMessage::text(
+            Role::System,
+            format!("{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"),
+        ));
+        state.usage_base = None;
+    }
+    record_or_warn(
+        &params.session,
+        TranscriptEvent::context_edit_rejected(reason),
+    );
+    sync_context_file(params, inner, provider);
 }
 
 /// Recovery for a corrupted working-context file encountered while loading a
@@ -4357,6 +4384,240 @@ mod tests {
             crate::provider::responses::decode_context(&bytes).unwrap(),
             runtime.history()
         );
+    }
+
+    #[tokio::test]
+    async fn context_edit_inserting_and_removing_an_image_is_adopted_when_vision_enabled() {
+        for (label, wire_format, with_image, without_image) in [
+            (
+                "chat",
+                WireFormat::Chat,
+                r#"{"messages":[{"role":"user","content":[
+                    {"type":"text","text":"look"},
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}
+                ]}]}"#,
+                r#"{"messages":[{"role":"user","content":"look"}]}"#,
+            ),
+            (
+                "responses",
+                WireFormat::Responses,
+                r#"{"input":[{"role":"user","content":[
+                    {"type":"input_text","text":"look"},
+                    {"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}
+                ]}]}"#,
+                r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"look"}]}]}"#,
+            ),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            let provider = match wire_format {
+                WireFormat::Chat => MockProvider::new(vec![
+                    Script::Events(vec![text_delta("one reply"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("image seen"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("image removed"), StreamEvent::Done]),
+                ]),
+                WireFormat::Responses => MockProvider::responses(vec![
+                    Script::Events(vec![text_delta("one reply"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("image seen"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("image removed"), StreamEvent::Done]),
+                ]),
+            };
+            let runtime = harness.runtime(provider.clone());
+            harness.config.write().unwrap().provider.wire_format = wire_format;
+
+            let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+
+            harness.write_context(with_image);
+            let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+            drain(&mut second).await;
+            second.join.await.unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 2, "{label}");
+            let inserted = requests[1]
+                .messages
+                .iter()
+                .find(|message| message.content == "look")
+                .unwrap_or_else(|| panic!("{label}: edited message adopted: {requests:?}"));
+            assert_eq!(
+                inserted.attachments,
+                vec![crate::provider::ImagePart {
+                    mime: "image/png".to_string(),
+                    data_base64: "aGVsbG8=".to_string(),
+                }],
+                "{label}"
+            );
+            let bytes = harness.context_bytes();
+            assert!(
+                String::from_utf8_lossy(&bytes).contains("data:image/png;base64,aGVsbG8="),
+                "{label}: native working file carries the image part"
+            );
+            assert!(harness
+                .transcript_types()
+                .iter()
+                .any(|kind| kind == "context_edit_loaded"));
+
+            harness.write_context(without_image);
+            let mut third = runtime.spawn_turn("three".to_string()).unwrap();
+            drain(&mut third).await;
+            third.join.await.unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 3, "{label}");
+            assert!(
+                requests[2]
+                    .messages
+                    .iter()
+                    .all(|message| message.attachments.is_empty()),
+                "{label}: removed image must not appear in the next request: {:?}",
+                requests[2].messages
+            );
+            assert!(
+                requests[2]
+                    .messages
+                    .iter()
+                    .any(|message| message.content == "look"),
+                "{label}: edited text kept after removal"
+            );
+            assert_eq!(
+                harness
+                    .transcript_types()
+                    .iter()
+                    .filter(|kind| kind.as_str() == "context_edit_loaded")
+                    .count(),
+                2,
+                "{label}"
+            );
+            let bytes = harness.context_bytes();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("data:image/"),
+                "{label}: image removed from working file"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn context_edit_containing_an_image_is_rejected_when_vision_is_disabled() {
+        for (label, wire_format, payload) in [
+            (
+                "chat",
+                WireFormat::Chat,
+                r#"{"messages":[{"role":"user","content":[
+                    {"type":"text","text":"look"},
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}
+                ]}]}"#,
+            ),
+            (
+                "responses",
+                WireFormat::Responses,
+                r#"{"input":[{"role":"user","content":[
+                    {"type":"input_text","text":"look"},
+                    {"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}
+                ]}]}"#,
+            ),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            harness.config.write().unwrap().provider.vision = false;
+            let provider = match wire_format {
+                WireFormat::Chat => MockProvider::new(vec![
+                    Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("third"), StreamEvent::Done]),
+                ]),
+                WireFormat::Responses => MockProvider::responses(vec![
+                    Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("third"), StreamEvent::Done]),
+                ]),
+            };
+            let runtime = harness.runtime(provider.clone());
+            harness.config.write().unwrap().provider.wire_format = wire_format;
+
+            let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+            harness.write_context(payload);
+
+            let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+            let events = drain(&mut second).await;
+            second.join.await.unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 2, "{label}");
+            let messages = &requests[1].messages;
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| message.attachments.is_empty()),
+                "{label}: rejected image edit must not send images: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "one"),
+                "{label}: previous context kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "first"),
+                "{label}: previous assistant reply kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| {
+                    message.role == Role::System
+                        && message.content.starts_with(HARNESS_PREFIX)
+                        && message.content.contains("context edit rejected")
+                        && message.content.contains("vision")
+                }),
+                "{label}: rejection note explains vision is disabled: {messages:?}"
+            );
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| message.content.contains("context edit loaded")),
+                "{label}"
+            );
+            assert_eq!(events.last(), Some(&AgentEvent::Done), "{label}");
+            assert_eq!(
+                harness
+                    .transcript_types()
+                    .iter()
+                    .filter(|kind| kind.as_str() == "context_edit_rejected")
+                    .count(),
+                1,
+                "{label}: rejected edit recorded once"
+            );
+            let bytes = harness.context_bytes();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("data:image/"),
+                "{label}: working file restored without image"
+            );
+
+            // The restored working file must not trigger the rejection again.
+            let mut third = runtime.spawn_turn("three".to_string()).unwrap();
+            drain(&mut third).await;
+            third.join.await.unwrap();
+            assert_eq!(provider.requests().len(), 3, "{label}");
+            assert_eq!(
+                harness
+                    .transcript_types()
+                    .iter()
+                    .filter(|kind| kind.as_str() == "context_edit_rejected")
+                    .count(),
+                1,
+                "{label}: no repeated rejection loop"
+            );
+            let third_messages = &provider.requests()[2].messages;
+            assert_eq!(
+                third_messages
+                    .iter()
+                    .filter(|message| {
+                        message.role == Role::System
+                            && message.content.contains("context edit rejected")
+                    })
+                    .count(),
+                1,
+                "{label}: only one rejection note accumulated"
+            );
+        }
     }
 
     #[tokio::test]
