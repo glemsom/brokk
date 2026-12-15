@@ -66,7 +66,62 @@ impl ImagePart {
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.mime, self.data_base64)
     }
+
+    /// Parses a `data:<mime>;base64,<data>` URL into an image part.
+    pub fn from_data_url(url: &str) -> Result<Self, String> {
+        let rest = url
+            .strip_prefix("data:")
+            .ok_or_else(|| "image URL must be a data: URL".to_string())?;
+        let (meta, data) = rest
+            .split_once(',')
+            .ok_or_else(|| "data URL is missing ','".to_string())?;
+        let mime = meta
+            .strip_suffix(";base64")
+            .ok_or_else(|| "data URL must be base64-encoded".to_string())?;
+        if mime.is_empty() {
+            return Err("data URL is missing a MIME type".to_string());
+        }
+        if data.is_empty() {
+            return Err("data URL is missing image data".to_string());
+        }
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|error| format!("invalid base64 image data: {error}"))?;
+        Ok(Self {
+            mime: mime.to_string(),
+            data_base64: data.to_string(),
+        })
+    }
 }
+
+/// A structural validation failure decoding an editable working context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextCodecError {
+    message: String,
+}
+
+impl ContextCodecError {
+    /// Creates a codec error with a model-facing reason.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    /// The human/model-facing reason.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for ContextCodecError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ContextCodecError {}
 
 /// One message in the conversation history.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +228,17 @@ pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     /// Context window in tokens.
     fn context_window(&self) -> usize;
+    /// Serializes conversation messages in this adapter's native working-context
+    /// schema (no system prompt or tool definitions). Defaults to the Chat wire
+    /// format so test providers inherit the same editable-context codec.
+    fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value {
+        chat::encode_context(messages)
+    }
+    /// Parses an edited working-context file in this adapter's native schema.
+    /// Defaults to the Chat wire format.
+    fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError> {
+        chat::decode_context(bytes)
+    }
     /// Streams one request, sending events through `tx`.
     async fn stream(
         &self,
@@ -267,6 +333,28 @@ mod tests {
 
         std::env::remove_var(env_name);
         assert!(result.is_ok(), "expected a chat provider");
+    }
+
+    #[test]
+    fn image_part_data_url_round_trips_and_rejects_non_data_urls() {
+        let part = ImagePart {
+            mime: "image/png".to_string(),
+            data_base64: "aGVsbG8=".to_string(),
+        };
+        assert_eq!(ImagePart::from_data_url(&part.data_url()).unwrap(), part);
+
+        for bad in [
+            "https://example.com/x.png",
+            "data:image/png,plain",
+            "data:;base64,aGVsbG8=",
+            "data:image/png;base64,",
+            "data:image/png;base64,!!!",
+        ] {
+            assert!(
+                ImagePart::from_data_url(bad).is_err(),
+                "should reject {bad:?}"
+            );
+        }
     }
 
     #[test]

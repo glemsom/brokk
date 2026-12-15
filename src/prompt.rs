@@ -36,6 +36,8 @@ pub struct PromptContext {
     pub git_branch: String,
     /// Calendar date, `YYYY-MM-DD`.
     pub date: String,
+    /// Absolute path of the editable working-context file.
+    pub context_path: String,
     /// Model-facing description of the writable set.
     pub writable_paths: String,
     /// Sandbox posture label (`bubblewrap` or `unsafe`).
@@ -49,10 +51,11 @@ pub struct PromptContext {
 impl PromptContext {
     /// Builds the context from the live workspace and sandbox, using today's
     /// date and the workspace's current git branch.
-    pub fn for_session(workspace: &Path, sandbox: &Sandbox) -> Self {
+    pub fn for_session(workspace: &Path, sandbox: &Sandbox, context_path: &Path) -> Self {
         Self::new(
             workspace,
             sandbox,
+            context_path,
             Utc::now().format("%Y-%m-%d").to_string(),
             crate::tui::trust_panel::read_git_branch(workspace),
         )
@@ -65,6 +68,7 @@ impl PromptContext {
     pub fn new(
         workspace: &Path,
         sandbox: &Sandbox,
+        context_path: &Path,
         date: impl Into<String>,
         git_branch: impl Into<String>,
     ) -> Self {
@@ -87,6 +91,7 @@ impl PromptContext {
             workspace: workspace.display().to_string(),
             git_branch: git_branch.into(),
             date: date.into(),
+            context_path: context_path.display().to_string(),
             writable_paths: sandbox.describe_paths(),
             posture,
             network,
@@ -129,6 +134,7 @@ pub fn render(context: &PromptContext, profile: PromptProfile) -> String {
         ("workspace", context.workspace.as_str()),
         ("git_branch", context.git_branch.as_str()),
         ("date", context.date.as_str()),
+        ("context_path", context.context_path.as_str()),
         ("writable_paths", context.writable_paths.as_str()),
         ("posture", context.posture.as_str()),
         ("network", context.network.as_str()),
@@ -160,8 +166,16 @@ fn apply_profile(template: &str, profile: PromptProfile) -> String {
 /// are delivered in the runtime's single initial context message built by
 /// [`initial_context`], so this prompt stays byte-stable across turns and
 /// skill-catalog rescans.
-pub fn system_prompt(workspace: &Path, sandbox: &Sandbox, profile: PromptProfile) -> String {
-    render(&PromptContext::for_session(workspace, sandbox), profile)
+pub fn system_prompt(
+    workspace: &Path,
+    sandbox: &Sandbox,
+    context_path: &Path,
+    profile: PromptProfile,
+) -> String {
+    render(
+        &PromptContext::for_session(workspace, sandbox, context_path),
+        profile,
+    )
 }
 
 /// Builds the harness-generated initial context message for one runtime.
@@ -244,6 +258,8 @@ mod tests {
             workspace: "/home/user/project".to_string(),
             git_branch: "feature/skills".to_string(),
             date: "2026-12-12".to_string(),
+            context_path: "/home/user/.local/state/brokk/sessions/0193b0c4/context.json"
+                .to_string(),
             writable_paths: "Writable paths:\n\
                  - workspace: /home/user/project\n\
                  - session temp: /home/user/.local/state/brokk/sessions/0193b0c4\n\
@@ -628,6 +644,29 @@ mod tests {
             assert!(text.contains("cached"), "{profile:?}: {text}");
             assert!(text.contains("min elapsed"), "{profile:?}: {text}");
             assert!(text.contains("harness feedback"), "{profile:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn documents_the_editable_context_file_as_a_mechanism_without_pruning_advice() {
+        let path = "/home/user/.local/state/brokk/sessions/0193b0c4/context.json";
+        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
+            let text = render(&fixture(), profile);
+            assert!(
+                text.contains("## Working context file"),
+                "{profile:?}: {text}"
+            );
+            assert!(text.contains(path), "{profile:?}: {text}");
+            assert!(text.contains("adopted"), "{profile:?}: {text}");
+            assert!(text.contains("malformed"), "{profile:?}: {text}");
+            assert!(text.contains("reverted"), "{profile:?}: {text}");
+            let lower = text.to_lowercase();
+            for advice in ["prune", "condense", "delete old", "summarize", "shorten"] {
+                assert!(
+                    !lower.contains(advice),
+                    "{profile:?}: prompt must not give prescriptive pruning advice ({advice}): {text}"
+                );
+            }
         }
     }
 

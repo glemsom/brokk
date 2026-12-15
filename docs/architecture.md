@@ -144,6 +144,9 @@ impl Session {
     pub fn output_dir(&self) -> PathBuf;              // <dir>/output
     pub fn transcript_path(&self) -> PathBuf;         // <dir>/transcript.jsonl
     pub fn socket_path(&self) -> PathBuf;             // <dir>/brokk.sock
+    pub fn context_path(&self) -> PathBuf;            // <dir>/context.json (editable working context)
+    pub fn context_last_good_path(&self) -> PathBuf;  // <dir>/context.last-good.json
+    pub fn context_archive_path(&self, id: &str) -> PathBuf; // <dir>/context.archive-<id>.json
     pub fn skill_activations(&self) -> &SkillActivations;
     pub fn record(&self, event: &TranscriptEvent) -> Result<()>; // one JSONL line
 }
@@ -168,8 +171,17 @@ pub enum TranscriptEvent {
                  height: u32, path: String, origin: String },
     Error { ts: String, message: String },
     Notice { ts: String, message: String },
+    ContextEditLoaded { ts: String, messages: u64 },
+    ContextEditRejected { ts: String, reason: String },
 }
 ```
+
+The editable working-context file is separate from the append-only audit
+transcript: the transcript records what actually happened, while
+`context.json` is the model's working memory. `ContextEditLoaded` and
+`ContextEditRejected` are additive events emitted only when a model edit is
+detected; old transcripts without them remain readable. `context.last-good.json`
+and archive snapshots are session-scoped recovery artifacts.
 
 `Attachment` records metadata and the stored path only; image bytes are never
 embedded in the transcript.
@@ -407,10 +419,16 @@ pub enum StreamEvent {
     Done,
 }
 
+pub struct ContextCodecError { /* Display message */ }
+
 #[async_trait::async_trait]
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     fn context_window(&self) -> usize;
+    // Editable working-context codec, owned by the adapter boundary. Defaults
+    // to the Chat native schema so test providers inherit it.
+    fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value;
+    fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError>;
     async fn stream(
         &self,
         request: ProviderRequest,
@@ -419,6 +437,14 @@ pub trait Provider: Send + Sync {
     ) -> anyhow::Result<()>;
 }
 ```
+
+`encode_context` emits an envelope object with only `{"messages": [...]}` in the
+active wire format's native message schema (no system prompt, no tool
+definitions). `decode_context` structurally validates the shape before the
+runtime adopts it. The Chat codec is `provider::chat::{encode_context,
+decode_context}`: each item is the same native `role`/`content`/`tool_calls`/
+`tool_call_id` shape sent to `chat/completions`, with image content parts
+round-tripping as `data:` URLs.
 
 `provider::build(&ProviderConfig, &Session) -> anyhow::Result<Arc<dyn Provider>>`
 picks the adapter from `wire_format`.
@@ -504,7 +530,31 @@ harness note via `prompt::catalog_update_note` only if the catalog differs from
 the last delivered one. The note is model context only, never a UI block or
 audit transcript event; an in-flight prompt is never mutated, unchanged
 catalogs produce no note, and each runtime (main or subagent) has independent
-delivered/current catalog state. Multiple `bash` calls in one response run
+delivered/current catalog state.
+
+Each runtime owns its session's editable working context at
+`Session::context_path()`. At every provider-call boundary and after each round
+(including after tool calls, before the meter note is appended) the runtime
+compares the file's byte hash with the hash of the bytes it last wrote/loaded.
+Unchanged files are not parsed. A changed file is decoded with the active
+provider codec:
+- Valid edit: the decoded array replaces the earlier history, while items
+  appended since the last sync (`history[context_saved_len..]`, e.g. the current
+  prompt, assistant narration, and tool results) are preserved after it. A short
+  `Role::System` `[harness]` loaded note is appended, `ContextEditLoaded` is
+  recorded, `usage_base` is invalidated, and the file is atomically rewritten to
+  the new history.
+- Malformed or structurally invalid edit: the previous context is kept, a
+  `[harness]` rejection note with the reason is appended, `ContextEditRejected`
+  is recorded, and the file is atomically rewritten from the previous history so
+  the bad edit is not re-read in a loop.
+
+The runtime atomically writes the current conversation (excluding system prompt
+and tool definitions) after each round so the file matches what will be sent
+next. Harness edit notes are model context only: they are never UI transcript
+blocks or fake user/assistant audit lines. Each subagent runtime has its own
+session and therefore its own independent working-context file and prompt path.
+Multiple `bash` calls in one response run
 sequentially. Each call's `BashOutcome` is
 recorded and fed back as a `Tool` message. The loop enforces the session
 agent-turn cap before every provider request (notice, no provider call) and the
@@ -1362,8 +1412,11 @@ cannot cover it.
 ### prompt and skills
 
 - `templates/system_prompt.md` is versioned and rendered with workspace,
-  branch, date, escape-hatch docs, sandbox writable paths, posture, network
-  description, write scope, trust boundaries, and turn-termination wording.
+  branch, date, the session's absolute editable context-file path, escape-hatch
+  docs, sandbox writable paths, posture, network description, write scope, trust
+  boundaries, and turn-termination wording. The working-context section states
+  the mechanism only (valid edits adopted next call, malformed edits rejected)
+  and gives no prescriptive pruning advice.
   Project instructions and the skill catalog are intentionally not embedded in
   the system prompt. Both prompt profiles come from the same template via
   `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the mechanism
@@ -1374,7 +1427,7 @@ cannot cover it.
   prompt is deliberately byte-stable and free of instructions/catalog, those
   profile snapshots compose the stable system prompt with the matching initial
   context message so full and empty fixtures reflect real rendered output and
-  visibly differ. `prompt::system_prompt(workspace, sandbox, profile)` renders
+  visibly differ. `prompt::system_prompt(workspace, sandbox, context_path, profile)` renders
   the stable system prompt at startup and on explicit workspace/sandbox/profile
   changes; `PromptContext` + `render(context, profile)` expose the same
   renderer to tests. `prompt::initial_context(instructions, catalog)` is the

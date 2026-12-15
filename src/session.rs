@@ -8,6 +8,9 @@
 //! - `output/<n>.log` — captured command output
 //! - `brokk.sock` — escape-hatch socket
 //! - `transcript.jsonl` — append-only, one self-describing JSON line per event
+//! - `context.json` — editable model working-context file (not the audit log)
+//! - `context.last-good.json` — recovery copy of the last accepted context
+//! - `context.archive-<id>.json` — archived context snapshots (e.g. compaction)
 //! - `skills.json` — skill identities already activated in this session
 
 use std::collections::BTreeSet;
@@ -23,6 +26,12 @@ use crate::error::{Error, Result};
 
 /// File name that persists a session's active skill identities.
 pub const SKILL_ACTIVATIONS_FILE: &str = "skills.json";
+
+/// File name of the model-editable working context.
+pub const CONTEXT_FILE: &str = "context.json";
+
+/// File name of the last-good working-context recovery copy.
+pub const CONTEXT_LAST_GOOD_FILE: &str = "context.last-good.json";
 
 /// Per-session set of skill identities whose full activation body has been
 /// delivered.
@@ -167,6 +176,22 @@ impl Session {
         self.dir.join("brokk.sock")
     }
 
+    /// Path of the model-editable working-context file, inside the session
+    /// directory and separate from the append-only audit transcript.
+    pub fn context_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_FILE)
+    }
+
+    /// Path of the last-good working-context recovery copy.
+    pub fn context_last_good_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_LAST_GOOD_FILE)
+    }
+
+    /// Path of an archived working-context snapshot keyed by `id`.
+    pub fn context_archive_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("context.archive-{id}.json"))
+    }
+
     /// The session's activation set, shared with every clone.
     pub fn skill_activations(&self) -> &SkillActivations {
         &self.skill_activations
@@ -281,6 +306,11 @@ pub enum TranscriptEvent {
     Error { ts: String, message: String },
     /// A non-fatal notice shown to the user.
     Notice { ts: String, message: String },
+    /// A valid model edit to the editable working context was loaded.
+    ContextEditLoaded { ts: String, messages: u64 },
+    /// A model edit to the editable working context was rejected; the previous
+    /// context was kept and the working file rewritten.
+    ContextEditRejected { ts: String, reason: String },
 }
 
 impl TranscriptEvent {
@@ -395,6 +425,22 @@ impl TranscriptEvent {
             message: message.into(),
         }
     }
+
+    /// A loaded context-edit event, stamped with the current UTC time.
+    pub fn context_edit_loaded(messages: usize) -> Self {
+        Self::ContextEditLoaded {
+            ts: now(),
+            messages: messages as u64,
+        }
+    }
+
+    /// A rejected context-edit event, stamped with the current UTC time.
+    pub fn context_edit_rejected(reason: impl Into<String>) -> Self {
+        Self::ContextEditRejected {
+            ts: now(),
+            reason: reason.into(),
+        }
+    }
 }
 
 /// Current UTC time as RFC3339 with millisecond precision.
@@ -442,6 +488,17 @@ mod tests {
         );
         assert_eq!(session.socket_path(), session.dir().join("brokk.sock"));
         assert!(!session.socket_path().exists());
+        assert_eq!(session.context_path(), session.dir().join("context.json"));
+        assert_eq!(
+            session.context_last_good_path(),
+            session.dir().join("context.last-good.json")
+        );
+        assert_eq!(
+            session.context_archive_path("snap-1"),
+            session.dir().join("context.archive-snap-1.json")
+        );
+        assert_ne!(session.context_path(), session.transcript_path());
+        assert!(!session.context_path().exists());
     }
 
     #[test]
@@ -578,6 +635,14 @@ mod tests {
             ),
             ("error", TranscriptEvent::error("network down")),
             ("notice", TranscriptEvent::notice("turn cap reached")),
+            (
+                "context_edit_loaded",
+                TranscriptEvent::context_edit_loaded(4),
+            ),
+            (
+                "context_edit_rejected",
+                TranscriptEvent::context_edit_rejected("invalid JSON"),
+            ),
         ];
 
         for (tag, event) in events {
@@ -601,6 +666,8 @@ mod tests {
             TranscriptEvent::attachment("id", "image/png", 1, 2, 3, "/p", "paste"),
             TranscriptEvent::error("e"),
             TranscriptEvent::notice("n"),
+            TranscriptEvent::context_edit_loaded(2),
+            TranscriptEvent::context_edit_rejected("bad shape"),
         ];
 
         for event in events {
@@ -643,6 +710,42 @@ mod tests {
         assert_eq!(value["lines"], 4);
         assert_eq!(value["truncated"], true);
         assert_eq!(value["elapsed_secs"], 7.25);
+    }
+
+    #[test]
+    fn old_and_new_transcript_lines_stay_readable_together() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let old_line = r#"{"type":"notice","ts":"2026-12-12T10:00:00.000Z","message":"old"}"#;
+        let new_line =
+            r#"{"type":"context_edit_loaded","ts":"2026-12-12T10:01:00.000Z","messages":3}"#;
+        std::fs::write(
+            session.transcript_path(),
+            format!("{old_line}\n{new_line}\n"),
+        )
+        .unwrap();
+
+        let lines = read_lines(&session.transcript_path());
+        let events: Vec<TranscriptEvent> = lines
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            TranscriptEvent::Notice {
+                ts: "2026-12-12T10:00:00.000Z".to_string(),
+                message: "old".to_string(),
+            }
+        );
+        assert_eq!(
+            events[1],
+            TranscriptEvent::ContextEditLoaded {
+                ts: "2026-12-12T10:01:00.000Z".to_string(),
+                messages: 3,
+            }
+        );
     }
 
     #[test]

@@ -34,6 +34,15 @@ provider-reported input tokens with their cached share, cumulative output
 tokens, and session wall-clock minutes elapsed. The line is informational
 harness feedback, not a user message.
 
+## Working context file
+
+Your conversation messages are stored as a JSON file at `{{context_path}}`.
+After each turn Brokk rewrites it to match what will be sent next. Valid edits
+to the message array in that file are adopted on the next provider call;
+malformed edits are rejected and reverted to the previous context. The system
+prompt and tool definitions are not part of the file and cannot be changed
+through it.
+
 {{#guided}}
 ## Web
 
