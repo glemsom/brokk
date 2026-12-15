@@ -332,9 +332,22 @@ impl SkillFixture {
         let skill = app.resolve_skill("deploy").expect("deploy skill");
         let (tx, _rx) = mpsc::unbounded_channel();
         app.invoke_skill(skill, String::new(), &tx).unwrap();
-        app.tabs[0].runtime.as_ref().unwrap().history()[0]
+        // The runtime history starts with its harness initial context message;
+        // the skill activation is the separate context message after it.
+        app.tabs[0]
+            .runtime
+            .as_ref()
+            .unwrap()
+            .history()
+            .into_iter()
+            .find(|message| {
+                message.role == brokk::provider::Role::User
+                    && !message
+                        .content
+                        .starts_with("# Harness-generated initial context")
+            })
+            .expect("injected skill message")
             .content
-            .clone()
     }
 
     fn command(&self) -> Command {

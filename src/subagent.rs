@@ -309,13 +309,13 @@ impl SubagentManager {
         // Snapshot the config at spawn time: a later settings change belongs to
         // the main agent and must not leak into this job. The prompt profile is
         // inherited from this frozen config.
-        let system_prompt = crate::prompt::system_prompt_with_parts(
-            &self.params.workspace,
-            &sandbox,
-            &self.params.skills_catalog,
-            &self.params.instructions,
-            config.prompt_profile,
-        );
+        let system_prompt =
+            crate::prompt::system_prompt(&self.params.workspace, &sandbox, config.prompt_profile);
+        // Each subagent gets its own fresh initial context message built from
+        // the spawn-frozen instruction set and catalog; it never shares or
+        // mutates the parent runtime's history.
+        let initial_context =
+            crate::prompt::initial_context(&self.params.instructions, &self.params.skills_catalog);
         let frozen_config = Arc::new(std::sync::RwLock::new(config.clone()));
         let runtime = AgentRuntime::new(AgentParams {
             provider_factory: self.params.provider_factory.clone(),
@@ -323,6 +323,7 @@ impl SubagentManager {
             session: session.clone(),
             config: frozen_config,
             system_prompt,
+            initial_context,
         });
         let handle = runtime
             .spawn_turn(prompt.clone())
@@ -1389,6 +1390,136 @@ mod tests {
         let system = &requests[0].system;
         assert!(system.contains("## Working efficiently"), "{system}");
         assert!(system.contains("## Web"), "{system}");
+    }
+
+    #[tokio::test]
+    async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_history() {
+        use crate::instructions::{InstructionSource, Instructions};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let instructions = InstructionSet::from_files(vec![
+            Instructions {
+                path: PathBuf::from("/home/user/.config/brokk/AGENTS.md"),
+                source: InstructionSource::User,
+                body: "Follow the house style.\n".to_string(),
+            },
+            Instructions {
+                path: workspace.join("AGENTS.md"),
+                source: InstructionSource::Workspace,
+                body: "Run tests with devbox.\n".to_string(),
+            },
+        ]);
+        let catalog = "- deploy — Deploy the app to staging";
+        let expected_context = crate::prompt::initial_context(&instructions, catalog);
+        let config = Arc::new(RwLock::new(Config::default()));
+        let provider = RecordingProvider::new();
+        let factory_provider = provider.clone();
+        let provider_factory: ProviderFactory =
+            Arc::new(move |_config, _session| Ok(factory_provider.clone()));
+        let base = MockBase::new();
+        let handler_factory: CtlHandlerFactory = Arc::new(move |_session| base.clone());
+        let manager = SubagentManager::new(SubagentManagerParams {
+            provider_factory,
+            config,
+            workspace: workspace.clone(),
+            posture: Posture::Unsafe,
+            instructions: instructions.clone(),
+            skills_catalog: catalog.to_string(),
+            handler_factory,
+            event_tx: None,
+            session_root: Some(tmp.path().join("sessions")),
+        });
+
+        // A parent runtime with a different context must stay untouched by
+        // subagent spawning.
+        let parent_provider = RecordingProvider::new();
+        let parent_factory_provider = parent_provider.clone();
+        let parent_provider_factory: ProviderFactory =
+            Arc::new(move |_config, _session| Ok(parent_factory_provider.clone()));
+        let parent_session = Session::create_in(&tmp.path().join("parent-sessions")).unwrap();
+        let parent_config = Config {
+            provider: crate::config::ProviderConfig {
+                context_window: 200_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let parent_sandbox = Sandbox::with_brokk_exe(
+            &parent_config,
+            &workspace,
+            parent_session.dir(),
+            Posture::Unsafe,
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let parent = AgentRuntime::new(AgentParams {
+            provider_factory: parent_provider_factory,
+            sandbox: Arc::new(parent_sandbox),
+            session: parent_session,
+            config: Arc::new(RwLock::new(parent_config)),
+            system_prompt: "parent stable system".to_string(),
+            initial_context: "parent-only context".to_string(),
+        });
+        let parent_before = parent.history();
+
+        let first = manager.spawn("first child".to_string()).unwrap();
+        manager.wait(&first.id).await.unwrap();
+        let second = manager.spawn("second child".to_string()).unwrap();
+        manager.wait(&second.id).await.unwrap();
+
+        assert_eq!(
+            parent.history(),
+            parent_before,
+            "spawning subagents must not mutate the parent runtime's history"
+        );
+
+        let requests = provider
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            let matching: Vec<_> = request
+                .messages
+                .iter()
+                .filter(|message| message.content == expected_context)
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "each subagent gets exactly one own initial context message"
+            );
+            assert_eq!(request.messages[0].content, expected_context);
+            assert!(
+                request.system.contains("initial context message"),
+                "{}",
+                request.system
+            );
+            assert!(
+                !request.system.contains("Run tests with devbox."),
+                "{}",
+                request.system
+            );
+            assert!(
+                !request
+                    .system
+                    .contains("deploy — Deploy the app to staging"),
+                "{}",
+                request.system
+            );
+        }
+        for spawned in [&first, &second] {
+            let transcript =
+                std::fs::read_to_string(spawned.session_dir.join("transcript.jsonl")).unwrap();
+            assert!(!transcript.contains("### Source:"), "{transcript}");
+            assert!(
+                !transcript.contains("Run tests with devbox."),
+                "{transcript}"
+            );
+        }
     }
 
     #[tokio::test]

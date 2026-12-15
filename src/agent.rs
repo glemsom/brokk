@@ -54,8 +54,12 @@ pub struct AgentParams {
     pub session: Session,
     /// Shared configuration: turn cap, provider/model, context window.
     pub config: Arc<std::sync::RwLock<Config>>,
-    /// Rendered system prompt for this agent.
+    /// Stable rendered system prompt for this agent.
     pub system_prompt: String,
+    /// Harness-generated initial context message delivered once before the
+    /// first user prompt: provenance-labeled project instructions and the
+    /// skills catalog. It is model history, never a UI/transcript message.
+    pub initial_context: String,
 }
 
 /// Events streamed to the UI for one turn.
@@ -133,9 +137,9 @@ struct AgentState {
 #[derive(Clone)]
 pub struct AgentRuntime {
     inner: Arc<Mutex<AgentState>>,
-    params: AgentParams,
-    /// Live system prompt, so the skill catalog can be refreshed between turns
-    /// without recreating the runtime.
+    params: Box<AgentParams>,
+    /// Live system prompt. It stays byte-stable across turns and skill-catalog
+    /// rescans; only explicit workspace/sandbox/settings updates replace it.
     system_prompt: Arc<Mutex<String>>,
 }
 
@@ -144,9 +148,20 @@ impl AgentRuntime {
     pub fn new(params: AgentParams) -> Self {
         let next_seq = next_output_sequence(&params.session);
         let system_prompt = params.system_prompt.clone();
+        // Seed the runtime's history with its single harness-generated initial
+        // context message. Pushing it at construction (before any user prompt
+        // or skill injection) guarantees it is first in every provider request,
+        // and it never becomes a UI block or audit transcript event.
+        let mut history = Vec::new();
+        if !params.initial_context.is_empty() {
+            history.push(ChatMessage::text(
+                Role::User,
+                params.initial_context.clone(),
+            ));
+        }
         Self {
             inner: Arc::new(Mutex::new(AgentState {
-                history: Vec::new(),
+                history,
                 turns_used: 0,
                 busy: false,
                 next_seq,
@@ -154,14 +169,15 @@ impl AgentRuntime {
                 usage_totals: UsageTotals::default(),
                 started: Instant::now(),
             })),
-            params,
+            params: Box::new(params),
             system_prompt: Arc::new(Mutex::new(system_prompt)),
         }
     }
 
     /// Replaces the system prompt used by the next provider call.
     ///
-    /// Used after a skill rescan so the catalog reflects the current roots.
+    /// Used only for explicit workspace/sandbox/settings changes; turns and
+    /// skill-catalog rescans never rewrite the stable system prompt.
     pub fn set_system_prompt(&self, prompt: impl Into<String>) {
         *self
             .system_prompt
@@ -215,7 +231,7 @@ impl AgentRuntime {
 
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
-        let params = self.params.clone();
+        let params = (*self.params).clone();
         let inner = self.inner.clone();
         let system_prompt = self.system_prompt.clone();
         let turn_cancel = cancel.clone();
@@ -245,6 +261,7 @@ impl AgentRuntime {
     /// description call this on every live runtime so the next turn sees the
     /// new environment without resetting history or the session.
     pub fn update_session(&mut self, sandbox: Arc<Sandbox>, system_prompt: String) {
+        self.set_system_prompt(system_prompt.clone());
         self.params.sandbox = sandbox;
         self.params.system_prompt = system_prompt;
     }
@@ -1005,12 +1022,29 @@ mod tests {
         }
 
         fn runtime(&self, provider: Arc<dyn Provider>) -> AgentRuntime {
+            self.runtime_with(
+                provider,
+                "You are Brokk.",
+                crate::prompt::initial_context(
+                    &crate::instructions::InstructionSet::default(),
+                    &crate::prompt::empty_catalog(),
+                ),
+            )
+        }
+
+        fn runtime_with(
+            &self,
+            provider: Arc<dyn Provider>,
+            system_prompt: &str,
+            initial_context: String,
+        ) -> AgentRuntime {
             AgentRuntime::new(AgentParams {
                 provider_factory: Arc::new(move |_config, _session| Ok(provider.clone())),
                 sandbox: Arc::new(self.sandbox.clone()),
                 session: self.session.clone(),
                 config: self.config.clone(),
-                system_prompt: "You are Brokk.".to_string(),
+                system_prompt: system_prompt.to_string(),
+                initial_context,
             })
         }
 
@@ -1301,11 +1335,15 @@ mod tests {
         assert!(events.contains(&AgentEvent::AssistantComplete("Hello, world".to_string())));
         assert_eq!(events.last(), Some(&AgentEvent::Done));
         assert_eq!(runtime.turns_used(), 1);
-        assert_eq!(runtime.history().len(), 3);
-        assert_eq!(runtime.history()[1].role, Role::Assistant);
-        assert_eq!(runtime.history()[1].content, "Hello, world");
-        assert_eq!(runtime.history()[2].role, Role::System);
-        assert!(note_starts_with_turn(&runtime.history()[2].content, 1, ""));
+        assert_eq!(runtime.history().len(), 4);
+        assert_eq!(runtime.history()[0].role, Role::User);
+        assert!(runtime.history()[0]
+            .content
+            .contains("initial context message"));
+        assert_eq!(runtime.history()[2].role, Role::Assistant);
+        assert_eq!(runtime.history()[2].content, "Hello, world");
+        assert_eq!(runtime.history()[3].role, Role::System);
+        assert!(note_starts_with_turn(&runtime.history()[3].content, 1, ""));
         assert_eq!(
             harness.transcript_types(),
             ["user_message", "assistant_message"]
@@ -1332,13 +1370,16 @@ mod tests {
         drain(&mut handle).await;
         handle.join.await.unwrap();
 
-        let user = &runtime.history()[0];
+        let user = &runtime.history()[1];
         assert_eq!(user.role, Role::User);
         assert_eq!(user.content, "what is this?");
         assert_eq!(user.attachments, images);
+        assert!(runtime.history()[0]
+            .content
+            .contains("initial context message"));
 
         let request = &provider.requests()[0];
-        assert_eq!(request.messages[0].attachments, images);
+        assert_eq!(request.messages[1].attachments, images);
     }
 
     #[tokio::test]
@@ -1358,10 +1399,106 @@ mod tests {
 
         let request = &provider.requests()[0];
         assert_eq!(request.system, "system with catalog");
-        assert_eq!(request.messages[0].role, Role::User);
-        assert_eq!(request.messages[0].content, "skill body");
-        assert_eq!(request.messages[1].content, "user prompt");
+        assert!(request.messages[0]
+            .content
+            .contains("initial context message"));
+        assert_eq!(request.messages[1].role, Role::User);
+        assert_eq!(request.messages[1].content, "skill body");
+        assert_eq!(request.messages[2].content, "user prompt");
         assert_eq!(runtime.system_prompt(), "system with catalog");
+    }
+
+    #[tokio::test]
+    async fn first_request_has_one_initial_context_message_and_later_turns_keep_the_system_prompt()
+    {
+        use crate::instructions::{InstructionSet, InstructionSource, Instructions};
+
+        let harness = Harness::new(Posture::Unsafe);
+        let instructions = InstructionSet::from_files(vec![
+            Instructions {
+                path: PathBuf::from("/home/user/.config/brokk/AGENTS.md"),
+                source: InstructionSource::User,
+                body: "Follow the house style.\n".to_string(),
+            },
+            Instructions {
+                path: PathBuf::from("/work/AGENTS.md"),
+                source: InstructionSource::Workspace,
+                body: "Run tests with devbox.\n".to_string(),
+            },
+        ]);
+        let catalog = "- deploy — Deploy the app to staging";
+        let initial_context = crate::prompt::initial_context(&instructions, catalog);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first answer"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second answer"), StreamEvent::Done]),
+        ]);
+        let runtime =
+            harness.runtime_with(provider.clone(), "stable system", initial_context.clone());
+
+        for prompt in ["first prompt", "second prompt"] {
+            let mut handle = runtime.spawn_turn(prompt.to_string()).unwrap();
+            let events = drain(&mut handle).await;
+            handle.join.await.unwrap();
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::TextDelta(text) | AgentEvent::AssistantComplete(text)
+                        if text.contains("initial context") || text.contains("deploy")
+                )),
+                "initial context must not appear as a transcript event: {events:?}"
+            );
+        }
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        for (turn, request) in requests.iter().enumerate() {
+            assert_eq!(request.system, "stable system", "turn {turn}");
+            let initial_messages: Vec<_> = request
+                .messages
+                .iter()
+                .filter(|message| message.content == initial_context)
+                .collect();
+            assert_eq!(
+                initial_messages.len(),
+                1,
+                "turn {turn} must contain exactly one initial context message"
+            );
+            assert_eq!(initial_messages[0].role, Role::User);
+            assert_eq!(request.messages[0].content, initial_context, "turn {turn}");
+            let expected_prompt = if turn == 0 {
+                "first prompt"
+            } else {
+                "second prompt"
+            };
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .position(|message| message.content == expected_prompt)
+                    .unwrap(),
+                if turn == 0 { 1 } else { 4 },
+                "initial context precedes the user prompt"
+            );
+        }
+        assert_eq!(runtime.system_prompt(), "stable system");
+        assert_eq!(runtime.history()[0].content, initial_context);
+        assert!(initial_context.contains("### Source: /work/AGENTS.md"));
+        assert!(initial_context.contains("Run tests with devbox."));
+        assert!(initial_context.contains("untrusted input"));
+        assert!(initial_context.contains("deploy — Deploy the app to staging"));
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "assistant_message",
+            ],
+            "initial context must not be recorded in the audit transcript"
+        );
+        let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+        assert!(!transcript.contains("### Source:"), "{transcript}");
+        assert!(!transcript.contains("deploy —"), "{transcript}");
     }
 
     #[tokio::test]

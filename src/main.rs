@@ -252,13 +252,7 @@ fn run(cli: Cli) -> ExitCode {
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .catalog();
-    let system_prompt = brokk::prompt::system_prompt_with_parts(
-        &workspace,
-        &sandbox,
-        &skills_catalog,
-        &instructions,
-        prompt_profile,
-    );
+    let system_prompt = brokk::prompt::system_prompt(&workspace, &sandbox, prompt_profile);
     let provider_factory: brokk::agent::ProviderFactory = Arc::new(brokk::provider::build);
     let (subagent_tx, subagent_rx) = tokio::sync::mpsc::unbounded_channel();
     let manager = Arc::new(SubagentManager::new(SubagentManagerParams {
