@@ -21,6 +21,7 @@
 //! recorded, emitted as [`AgentEvent::Error`], and followed by
 //! [`AgentEvent::Done`]. A new turn can start immediately afterwards.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -29,10 +30,14 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::bash::{self, BashCall, BashOutcome};
-use crate::config::{Config, ProviderConfig};
-use crate::meter::{context_percent, format_status_line, MeterSnapshot, UsageTotals};
+use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS, COMPACTION_RESERVE_TOKENS};
+use crate::config::{Config, ProviderConfig, WireFormat};
+use crate::meter::{
+    context_percent, format_status_line, MeterSnapshot, UsageTotals, HARNESS_PREFIX,
+};
 use crate::provider::{
-    ChatMessage, Provider, ProviderRequest, Role, StreamEvent, ToolCall, ToolDefinition, Usage,
+    is_provider_context_overflow, is_provider_context_rejection, ChatMessage, Provider,
+    ProviderRequest, Role, StreamEvent, ToolCall, ToolDefinition, Usage, UsagePurpose,
 };
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent};
@@ -94,6 +99,9 @@ pub enum AgentEvent {
     },
     /// Provider-reported token usage.
     Usage(Usage),
+    /// Provider-reported token usage with its call purpose (e.g. an isolated
+    /// context-compaction summarization call).
+    UsageWithPurpose { usage: Usage, purpose: UsagePurpose },
     /// A non-fatal error.
     Error(String),
     /// A non-fatal notice (turn cap, context stop, interrupt).
@@ -141,6 +149,62 @@ struct AgentState {
     /// update this while idle or in flight; it is delivered at the next turn
     /// boundary so an in-flight prompt is never mutated.
     current_catalog: String,
+    /// Editable working-context bookkeeping and its provider codec identity.
+    working: WorkingContext,
+}
+
+/// All state that travels with the editable working-context file.
+#[derive(Debug)]
+struct WorkingContext {
+    /// Content hash of the editable working-context bytes last written or
+    /// loaded by the harness. Unchanged turns skip parsing.
+    file_hash: Option<u64>,
+    /// History length covered by the last working-context sync. Items appended
+    /// since are preserved after an adopted model edit.
+    saved_len: usize,
+    /// True when the live history contains an adopted model edit that the
+    /// provider has not yet accepted. Last-good is not advanced while pending.
+    edit_pending: bool,
+    /// Current-turn items that were not in the last-good snapshot when an edit
+    /// was adopted, preserved if the provider rejects the edit.
+    preserved_tail: Vec<ChatMessage>,
+    /// History length covered by the last-good snapshot last written.
+    last_good_len: usize,
+    /// One retry after a provider rejection of an adopted edit has been spent.
+    rejection_retried: bool,
+    /// Provider/wire-format identity that last wrote the working-context file.
+    /// A change forces re-serialization before any edit check.
+    codec_identity: Option<CodecIdentity>,
+    /// Monotonic counter bumped whenever `history` changes. Compaction compares
+    /// this after its summary call so concurrent context mutations win.
+    generation: u64,
+}
+
+impl WorkingContext {
+    fn new(saved_len: usize) -> Self {
+        Self {
+            file_hash: None,
+            saved_len,
+            edit_pending: false,
+            preserved_tail: Vec::new(),
+            last_good_len: 0,
+            rejection_retried: false,
+            codec_identity: None,
+            generation: 0,
+        }
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CodecIdentity {
+    provider: String,
+    wire_format: WireFormat,
+    model: String,
+    base_url: String,
 }
 
 /// One agent's loop state.
@@ -170,6 +234,7 @@ impl AgentRuntime {
                 params.initial_context.clone(),
             ));
         }
+        let saved_len = history.len();
         Self {
             inner: Arc::new(Mutex::new(AgentState {
                 history,
@@ -181,6 +246,7 @@ impl AgentRuntime {
                 started: Instant::now(),
                 delivered_catalog: params.skills_catalog.clone(),
                 current_catalog: params.skills_catalog.clone(),
+                working: WorkingContext::new(saved_len),
             })),
             params: Box::new(params),
             system_prompt: Arc::new(Mutex::new(system_prompt)),
@@ -224,6 +290,7 @@ impl AgentRuntime {
     pub fn inject_user_message(&self, content: impl Into<String>) {
         let mut state = self.lock();
         state.history.push(ChatMessage::text(Role::User, content));
+        state.working.bump_generation();
     }
 
     /// Starts one user turn.
@@ -323,6 +390,7 @@ impl AgentState {
         }
         let note = crate::prompt::catalog_update_note(&self.current_catalog);
         self.history.push(ChatMessage::text(Role::System, note));
+        self.working.bump_generation();
         self.delivered_catalog = self.current_catalog.clone();
     }
 
@@ -334,6 +402,12 @@ impl AgentState {
             let total = usage.input_tokens.saturating_add(usage.output_tokens);
             self.usage_base = Some((total, self.history.len()));
         }
+    }
+
+    /// Applies usage from an isolated compaction summary call to the runtime's
+    /// cumulative spend without anchoring the next-request context estimate.
+    fn apply_compaction_usage(&mut self, usage: Usage) {
+        self.usage_totals.apply(&usage);
     }
 
     /// Appends one harness-owned status note to the model context.
@@ -354,12 +428,14 @@ impl AgentState {
             let next = base_estimate + estimate_messages_tokens(std::slice::from_ref(&note));
             if next == context_tokens {
                 self.history.push(note);
+                self.working.bump_generation();
                 return;
             }
             context_tokens = next;
         }
         let line = self.render_status_line(context_tokens, context_window, elapsed);
         self.history.push(ChatMessage::text(Role::System, line));
+        self.working.bump_generation();
     }
 
     fn render_status_line(
@@ -428,6 +504,40 @@ enum RoundDisposition {
     Done,
 }
 
+/// What the next loop iteration is doing relative to the provider turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopRetry {
+    /// A normal iteration: count a new agent turn and apply threshold gating.
+    None,
+    /// Retry the same provider turn after reverting a rejected context edit;
+    /// threshold gating stays active and no new turn slot is consumed.
+    EditReverted,
+    /// Retry the same provider turn after overflow-triggered compaction; the
+    /// threshold gate is bypassed for this retry and no new turn slot is used.
+    OverflowCompacted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TurnLoopState {
+    retry: LoopRetry,
+    /// A threshold-triggered compaction attempt has already run since the last
+    /// completed tool round.
+    threshold_compaction_tried: bool,
+}
+
+impl TurnLoopState {
+    fn new() -> Self {
+        Self {
+            retry: LoopRetry::None,
+            threshold_compaction_tried: false,
+        }
+    }
+
+    fn same_turn(&self) -> bool {
+        self.retry != LoopRetry::None
+    }
+}
+
 async fn drive_turn(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
@@ -471,17 +581,31 @@ async fn drive_turn(
                 .history
                 .push(ChatMessage::user_with_images(prompt, attachments.to_vec()));
         }
+        state.working.bump_generation();
     }
     record_or_warn(&params.session, TranscriptEvent::user_message(prompt));
 
     let provider = (params.provider_factory)(&provider_config, &params.session)
         .map_err(|error| format!("failed to build provider: {error:#}"))?;
 
+    // A provider/wire-format switch invalidates the previous working file.
+    // Re-serialize the current internal context into the new native schema and
+    // overwrite the file before the edit check so a stale edit from the old
+    // schema is never interpreted as the new format.
+    reserialize_context_if_codec_changed(params, inner, provider.as_ref(), &provider_config);
+
+    let mut loop_state = TurnLoopState::new();
     loop {
         if cancel.is_cancelled() {
             commit_assistant_segment(params, inner, tx, "", true, &[]);
             return Ok(());
         }
+
+        // Detect and adopt a model edit before building the next request, then
+        // write the current conversation so the working file matches what will
+        // be sent (including any prompt/note appended since the last turn).
+        adopt_context_edit_if_changed(params, inner, provider.as_ref(), provider_config.vision);
+        sync_context_file(params, inner, provider.as_ref());
 
         let model = provider_config.model.clone();
         let (history, usage_base) = {
@@ -491,30 +615,58 @@ async fn drive_turn(
 
         let system = lock_prompt(system_prompt);
         let estimate = context_estimate(&history, &system, usage_base);
-        if estimate >= context_threshold(context_window) {
-            let message = format!(
-                "context window nearly full ({} / {} tokens, {}%) — start a new session",
-                estimate,
-                context_window,
-                percent(estimate, context_window)
-            );
-            record_notice(params, &message);
-            let _ = tx.send(AgentEvent::Notice(message));
-            return Ok(());
+        let iteration_retry = loop_state.retry;
+        let bypass_threshold_gate = iteration_retry == LoopRetry::OverflowCompacted;
+        if !bypass_threshold_gate {
+            let stop_threshold = context_threshold(context_window);
+            let trigger_threshold = compaction_threshold(context_window);
+            if estimate >= trigger_threshold {
+                if !loop_state.threshold_compaction_tried && compaction_eligible(context_window) {
+                    loop_state.threshold_compaction_tried = true;
+                    match attempt_compaction(params, inner, &provider, &provider_config, cancel, tx)
+                        .await
+                    {
+                        CompactionOutcome::Compacted | CompactionOutcome::EditWon => {
+                            continue;
+                        }
+                        CompactionOutcome::Failed(reason) => {
+                            tracing::warn!(%reason, "context compaction failed; keeping original context");
+                        }
+                    }
+                }
+                if estimate >= stop_threshold {
+                    let message = format!(
+                        "context window nearly full ({} / {} tokens, {}%) — start a new session",
+                        estimate,
+                        context_window,
+                        percent(estimate, context_window)
+                    );
+                    record_notice(params, &message);
+                    let _ = tx.send(AgentEvent::Notice(message));
+                    return Ok(());
+                }
+            }
         }
 
-        let turn = {
-            let mut state = lock_state(inner);
-            if state.turns_used >= turn_cap {
-                let used = state.turns_used;
-                drop(state);
-                emit_turn_cap_notice(params, tx, used, turn_cap);
-                return Ok(());
-            }
-            state.turns_used += 1;
-            state.turns_used
-        };
-        let _ = tx.send(AgentEvent::TurnStarted(turn));
+        let same_turn = loop_state.same_turn();
+        loop_state.retry = LoopRetry::None;
+        if same_turn {
+            // The retried provider call belongs to the already-started turn; it
+            // does not consume another turn slot or emit a duplicate TurnStarted.
+        } else {
+            let turn = {
+                let mut state = lock_state(inner);
+                if state.turns_used >= turn_cap {
+                    let used = state.turns_used;
+                    drop(state);
+                    emit_turn_cap_notice(params, tx, used, turn_cap);
+                    return Ok(());
+                }
+                state.turns_used += 1;
+                state.turns_used
+            };
+            let _ = tx.send(AgentEvent::TurnStarted(turn));
+        }
 
         let request = ProviderRequest {
             model,
@@ -551,6 +703,12 @@ async fn drive_turn(
                         Some(Ok(StreamEvent::TextDelta(delta))) => {
                             text.push_str(&delta);
                             let _ = tx.send(AgentEvent::TextDelta(delta));
+                        }
+                        Some(Ok(StreamEvent::Refusal(_))) => {
+                            // Refusal events are consumed only by isolated
+                            // compaction-summary validation; normal turns keep
+                            // their prior behavior and do not surface refusal
+                            // text as assistant output.
                         }
                         Some(Ok(StreamEvent::ToolCall(call))) => calls.push(call),
                         Some(Ok(StreamEvent::Usage(reported))) => {
@@ -598,10 +756,47 @@ async fn drive_turn(
             },
         };
 
+        if let RoundEnd::Failed { message, .. } = &end {
+            let overflow = is_provider_context_overflow(message);
+            let mut compaction_retried = false;
+            if overflow && iteration_retry != LoopRetry::OverflowCompacted {
+                match attempt_compaction(params, inner, &provider, &provider_config, cancel, tx)
+                    .await
+                {
+                    CompactionOutcome::Compacted | CompactionOutcome::EditWon => {
+                        loop_state.retry = LoopRetry::OverflowCompacted;
+                        compaction_retried = true;
+                    }
+                    CompactionOutcome::Failed(reason) => {
+                        tracing::warn!(%reason, "overflow-triggered compaction failed; keeping original context");
+                    }
+                }
+            }
+            if compaction_retried {
+                continue;
+            }
+            let should_revert = !overflow && is_provider_context_rejection(message) && {
+                let state = lock_state(inner);
+                state.working.edit_pending && !state.working.rejection_retried
+            };
+            if should_revert
+                && restore_last_good_context(
+                    params,
+                    inner,
+                    provider.as_ref(),
+                    RestoreCause::ProviderRejectedEdit(message),
+                )
+            {
+                loop_state.retry = LoopRetry::EditReverted;
+                continue;
+            }
+        }
+
         match finish_round(
             params,
             inner,
             system_prompt,
+            provider.as_ref(),
             tx,
             cancel,
             RoundWork {
@@ -610,11 +805,14 @@ async fn drive_turn(
                 usage,
                 end,
                 context_window,
+                vision: provider_config.vision,
             },
         )
         .await
         {
-            Ok(RoundDisposition::Continue) => {}
+            Ok(RoundDisposition::Continue) => {
+                loop_state.threshold_compaction_tried = false;
+            }
             Ok(RoundDisposition::Done) => return Ok(()),
             Err(message) => return Err(message),
         }
@@ -628,6 +826,7 @@ struct RoundWork<'a> {
     usage: Option<Usage>,
     end: RoundEnd,
     context_window: usize,
+    vision: bool,
 }
 
 /// The single post-round bookkeeping point for every provider round trip.
@@ -640,6 +839,7 @@ async fn finish_round(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
     system_prompt: &Arc<Mutex<String>>,
+    provider: &dyn Provider,
     tx: &mpsc::UnboundedSender<AgentEvent>,
     cancel: &CancellationToken,
     work: RoundWork<'_>,
@@ -650,6 +850,7 @@ async fn finish_round(
         usage,
         end,
         context_window,
+        vision,
     } = work;
     let has_calls = !calls.is_empty();
     match &end {
@@ -668,6 +869,26 @@ async fn finish_round(
     {
         let mut state = lock_state(inner);
         state.apply_round_usage(usage);
+    }
+
+    // A provider that completed accepted whatever context was sent, including
+    // a pending model edit. Advance last-good now (before any tool call can
+    // adopt another unverified edit) and reset the rejection retry guard.
+    let accepted_pending = if matches!(&end, RoundEnd::Completed) {
+        let mut state = lock_state(inner);
+        state.working.rejection_retried = false;
+        if state.working.edit_pending {
+            state.working.edit_pending = false;
+            state.working.preserved_tail.clear();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if accepted_pending {
+        write_last_good_snapshot(params, inner, provider);
     }
 
     let disposition = match end {
@@ -696,12 +917,637 @@ async fn finish_round(
         }
     };
 
+    // A tool call may have edited the working-context file. Detect it before
+    // the harness rewrites the file with the meter note below.
+    adopt_context_edit_if_changed(params, inner, provider, vision);
     {
         let system = lock_prompt(system_prompt);
         let mut state = lock_state(inner);
         state.append_meter_note(&system, context_window);
     }
+    sync_context_file(params, inner, provider);
     disposition
+}
+
+/// Content hash for working-context change detection.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// Writes `bytes` to `path` via a sibling temp file and atomic rename.
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("context");
+    let temp = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::now_v7()));
+    let result = (|| {
+        std::fs::write(&temp, bytes)?;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+fn encode_context_bytes(provider: &dyn Provider, history: &[ChatMessage]) -> Vec<u8> {
+    let value = provider.encode_context(history);
+    let fallback = match provider.wire_format() {
+        WireFormat::Chat => br#"{"messages":[]}"#.as_slice(),
+        WireFormat::Responses => br#"{"input":[]}"#.as_slice(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&value).unwrap_or_else(|_| fallback.to_vec());
+    bytes.push(b'\n');
+    bytes
+}
+
+fn read_codec_identity(path: &Path) -> Option<CodecIdentity> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<CodecIdentity>(&bytes) {
+            Ok(identity) => Some(identity),
+            Err(error) => {
+                tracing::warn!(%error, "malformed context codec metadata; treating as stale");
+                None
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(%error, "failed to read context codec metadata");
+            None
+        }
+    }
+}
+
+fn write_codec_identity(session: &Session, identity: &CodecIdentity) {
+    let mut bytes = match serde_json::to_vec_pretty(identity) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(%error, "failed to serialize context codec metadata");
+            return;
+        }
+    };
+    bytes.push(b'\n');
+    if let Err(error) = atomic_write(&session.context_codec_path(), &bytes) {
+        tracing::warn!(%error, "failed to write context codec metadata");
+    }
+}
+
+/// Detects a provider or wire-format change between prompts (including after
+/// a crash/resume in a new runtime) and, when one occurred, re-serializes the
+/// internal history into the new native schema, atomically overwriting the
+/// working file and codec metadata so stale edits or old-schema files are
+/// never decoded as the new format.
+fn reserialize_context_if_codec_changed(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+    provider_config: &ProviderConfig,
+) -> bool {
+    let identity = CodecIdentity {
+        provider: provider.name().to_string(),
+        wire_format: provider.wire_format(),
+        model: provider_config.model.clone(),
+        base_url: provider_config.base_url.clone(),
+    };
+    let stored = {
+        let mut state = lock_state(inner);
+        match state.working.codec_identity.clone() {
+            Some(existing) => Some(existing),
+            None => {
+                let from_disk = read_codec_identity(&params.session.context_codec_path());
+                if let Some(existing) = &from_disk {
+                    state.working.codec_identity = Some(existing.clone());
+                }
+                from_disk
+            }
+        }
+    };
+    let changed = stored.as_ref() != Some(&identity);
+    if changed {
+        {
+            let mut state = lock_state(inner);
+            state.working.codec_identity = Some(identity.clone());
+        }
+        write_codec_identity(&params.session, &identity);
+        sync_context_file(params, inner, provider);
+    }
+    changed
+}
+
+/// Atomically writes the current conversation to the editable working-context
+/// file and records the hash/length used for edit detection.
+///
+/// The separate last-good recovery copy is advanced only when the history
+/// contains no unverified model edit; an adopted edit must first be accepted by
+/// the provider before it becomes last-good.
+fn sync_context_file(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+) {
+    let mut state = lock_state(inner);
+    let bytes = encode_context_bytes(provider, &state.history);
+    let hash = hash_bytes(&bytes);
+    match atomic_write(&params.session.context_path(), &bytes) {
+        Ok(()) => {
+            state.working.file_hash = Some(hash);
+            state.working.saved_len = state.history.len();
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to write editable context file");
+            return;
+        }
+    }
+    if !state.working.edit_pending {
+        match atomic_write(&params.session.context_last_good_path(), &bytes) {
+            Ok(()) => {
+                state.working.last_good_len = state.history.len();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to write last-good context file");
+            }
+        }
+    }
+}
+
+/// Writes the current history to the last-good snapshot without touching the
+/// live working-file hash/length bookkeeping.
+fn write_last_good_snapshot(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+) {
+    let mut state = lock_state(inner);
+    let bytes = encode_context_bytes(provider, &state.history);
+    match atomic_write(&params.session.context_last_good_path(), &bytes) {
+        Ok(()) => {
+            state.working.last_good_len = state.history.len();
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to write last-good context file");
+        }
+    }
+}
+
+/// Whether the context window is large enough for last-resort compaction.
+/// Tiny windows fall straight through to the existing stop/overflow backstop.
+pub fn compaction_eligible(context_window: usize) -> bool {
+    context_window > COMPACTION_RESERVE_TOKENS
+}
+
+/// Estimate threshold at which last-resort compaction is attempted.
+///
+/// For large windows this is the smaller of the existing ~90% stop threshold
+/// and the reserve threshold (`window - 16K`). Ineligible windows keep the
+/// existing stop threshold and never compact.
+pub fn compaction_threshold(context_window: usize) -> usize {
+    if compaction_eligible(context_window) {
+        context_window
+            .saturating_sub(COMPACTION_RESERVE_TOKENS)
+            .min(context_threshold(context_window))
+    } else {
+        context_threshold(context_window)
+    }
+}
+
+enum CompactionOutcome {
+    Compacted,
+    EditWon,
+    Failed(String),
+}
+
+struct SummaryRun {
+    text: String,
+    usage: Option<Usage>,
+    completed: bool,
+    called_tools: bool,
+    refused: bool,
+    interrupted: bool,
+    error: Option<String>,
+}
+
+async fn request_summary(
+    provider: &Arc<dyn Provider>,
+    provider_config: &ProviderConfig,
+    input: String,
+    cancel: &CancellationToken,
+) -> SummaryRun {
+    let request = ProviderRequest {
+        model: provider_config.model.clone(),
+        system: compaction::SUMMARY_SYSTEM_PROMPT.to_string(),
+        messages: vec![ChatMessage::text(Role::User, input)],
+        tools: Vec::new(),
+    };
+    let (stream_tx, mut stream_rx) = mpsc::channel::<anyhow::Result<StreamEvent>>(64);
+    let provider_for_task = provider.clone();
+    let cancel_for_task = cancel.clone();
+    let mut task = tokio::spawn(async move {
+        provider_for_task
+            .stream(request, stream_tx, cancel_for_task)
+            .await
+    });
+
+    let mut run = SummaryRun {
+        text: String::new(),
+        usage: None,
+        completed: false,
+        called_tools: false,
+        refused: false,
+        interrupted: false,
+        error: None,
+    };
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                run.interrupted = true;
+                break;
+            }
+            item = stream_rx.recv() => {
+                match item {
+                    None => break,
+                    Some(Ok(StreamEvent::TextDelta(delta))) => run.text.push_str(&delta),
+                    Some(Ok(StreamEvent::Refusal(_))) => {
+                        run.refused = true;
+                    }
+                    Some(Ok(StreamEvent::ToolCall(_))) => run.called_tools = true,
+                    Some(Ok(StreamEvent::Usage(reported))) => run.usage = Some(reported),
+                    Some(Ok(StreamEvent::Done)) => run.completed = true,
+                    Some(Err(error)) => {
+                        run.error = Some(format!("summary provider stream error: {error:#}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let task_result = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
+    match task_result {
+        Err(_) => {
+            task.abort();
+            if run.error.is_none() && !run.interrupted {
+                run.error =
+                    Some("summary provider stream did not stop after cancellation".to_string());
+            }
+        }
+        Ok(Err(join_error)) => {
+            run.error = Some(format!("summary provider task failed: {join_error}"));
+        }
+        Ok(Ok(Err(error))) => {
+            run.error = Some(format!("summary provider error: {error:#}"));
+        }
+        Ok(Ok(Ok(()))) => {}
+    }
+    if cancel.is_cancelled() {
+        run.interrupted = true;
+    }
+    run
+}
+
+/// Attempts last-resort compaction of the current history.
+///
+/// Failure or a concurrent model edit leaves the original context, working
+/// file, last-good snapshot, and audit transcript untouched (no archive or
+/// compaction event). Summary usage, when reported, is still accounted to the
+/// runtime and emitted with `UsagePurpose::Compaction`.
+async fn attempt_compaction(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &Arc<dyn Provider>,
+    provider_config: &ProviderConfig,
+    cancel: &CancellationToken,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> CompactionOutcome {
+    let context_path = params.session.context_path();
+    let (old_history, generation_before, expected_file_hash) = {
+        let state = lock_state(inner);
+        (
+            state.history.clone(),
+            state.working.generation,
+            state.working.file_hash,
+        )
+    };
+    let file_hash_before = std::fs::read(&context_path)
+        .ok()
+        .map(|bytes| hash_bytes(&bytes));
+    if file_hash_before != expected_file_hash {
+        // A model edit is already waiting in the working file; let the next
+        // loop iteration adopt it instead of compacting over it.
+        return CompactionOutcome::EditWon;
+    }
+
+    let plan = match compaction::plan_compaction(&old_history, COMPACTION_KEEP_RECENT_TOKENS) {
+        Some(plan) => plan,
+        None => return CompactionOutcome::Failed("no safe compaction cut point".to_string()),
+    };
+    let input = compaction::summary_input(&old_history[..plan.cut_index]);
+    let summary = request_summary(provider, provider_config, input, cancel).await;
+
+    if let Some(usage) = summary.usage {
+        {
+            let mut state = lock_state(inner);
+            state.apply_compaction_usage(usage);
+        }
+        let _ = tx.send(AgentEvent::UsageWithPurpose {
+            usage,
+            purpose: UsagePurpose::Compaction,
+        });
+    }
+
+    if summary.interrupted || cancel.is_cancelled() {
+        return CompactionOutcome::Failed("compaction interrupted".to_string());
+    }
+    if let Some(error) = summary.error {
+        return CompactionOutcome::Failed(error);
+    }
+    if let Err(reason) = compaction::validate_summary(
+        &summary.text,
+        summary.completed,
+        summary.refused,
+        summary.called_tools,
+    ) {
+        return CompactionOutcome::Failed(reason);
+    }
+
+    // A concurrent model edit to the working context (or any in-memory history
+    // mutation) wins over the automatic summary.
+    let file_hash_after = std::fs::read(&context_path)
+        .ok()
+        .map(|bytes| hash_bytes(&bytes));
+    let generation_after = lock_state(inner).working.generation;
+    if file_hash_after != file_hash_before || generation_after != generation_before {
+        return CompactionOutcome::EditWon;
+    }
+
+    let mut new_history = Vec::with_capacity(1 + old_history.len() - plan.cut_index);
+    new_history.push(compaction::format_summary_message(&summary.text));
+    new_history.extend_from_slice(&old_history[plan.cut_index..]);
+
+    let old_tokens = estimate_messages_tokens(&old_history);
+    let new_tokens = estimate_messages_tokens(&new_history);
+    if new_tokens >= old_tokens {
+        return CompactionOutcome::Failed(format!(
+            "compaction did not shrink context ({new_tokens} >= {old_tokens} tokens)"
+        ));
+    }
+
+    let archive_id = uuid::Uuid::now_v7().to_string();
+    let archive_path = params.session.context_archive_path(&archive_id);
+    let archive_bytes = encode_context_bytes(provider.as_ref(), &old_history);
+    if let Err(error) = atomic_write(&archive_path, &archive_bytes) {
+        return CompactionOutcome::Failed(format!("failed to archive original context: {error}"));
+    }
+
+    {
+        let mut state = lock_state(inner);
+        let file_hash_now = std::fs::read(&context_path)
+            .ok()
+            .map(|bytes| hash_bytes(&bytes));
+        if state.working.generation != generation_before || file_hash_now != file_hash_before {
+            drop(state);
+            let _ = std::fs::remove_file(&archive_path);
+            return CompactionOutcome::EditWon;
+        }
+        state.history = new_history;
+        state.working.bump_generation();
+        state.usage_base = None;
+        state.working.edit_pending = false;
+        state.working.preserved_tail.clear();
+        state.working.rejection_retried = false;
+    }
+
+    let usage = summary.usage.unwrap_or_default();
+    record_or_warn(
+        &params.session,
+        TranscriptEvent::context_compacted(
+            archive_path.display().to_string(),
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cached_tokens,
+        ),
+    );
+    sync_context_file(params, inner, provider.as_ref());
+    CompactionOutcome::Compacted
+}
+
+/// Which recovery path is restoring the last-good working-context snapshot.
+#[derive(Debug, Clone, Copy)]
+enum RestoreCause<'a> {
+    /// The provider rejected an adopted model edit; preserve the current turn
+    /// tail captured when that edit was adopted and record the retry guard.
+    ProviderRejectedEdit(&'a str),
+    /// The working file was corrupted while loading/resuming; preserve items
+    /// appended during this runtime's current turn.
+    CorruptedWorkingFile(&'a str),
+}
+
+/// Restores the last-good snapshot, appends the cause-specific harness note and
+/// audit events, and rewrites the working file. Returns false if last-good
+/// cannot be read/decoded so the caller can surface the normal failure.
+fn restore_last_good_context(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+    cause: RestoreCause<'_>,
+) -> bool {
+    let baseline = match std::fs::read(params.session.context_last_good_path()) {
+        Ok(bytes) => match provider.decode_context(&bytes) {
+            Ok(messages) => messages,
+            Err(error) => {
+                tracing::warn!(%error, "last-good context file is invalid; cannot restore");
+                return false;
+            }
+        },
+        Err(error) => {
+            tracing::warn!(%error, "cannot read last-good context file; cannot restore");
+            return false;
+        }
+    };
+    let note = match cause {
+        RestoreCause::ProviderRejectedEdit(reason) => format!(
+            "{HARNESS_PREFIX} context edit reverted: provider rejected edited context ({reason}); last-good context restored"
+        ),
+        RestoreCause::CorruptedWorkingFile(reason) => format!(
+            "{HARNESS_PREFIX} working context corrupted: {reason}; last-good context restored"
+        ),
+    };
+    {
+        let mut state = lock_state(inner);
+        let tail = match cause {
+            RestoreCause::ProviderRejectedEdit(_) => {
+                let tail = std::mem::take(&mut state.working.preserved_tail);
+                state.working.edit_pending = false;
+                state.working.rejection_retried = true;
+                tail
+            }
+            RestoreCause::CorruptedWorkingFile(_) => {
+                let saved_len = state.working.saved_len.min(state.history.len());
+                let tail = state.history[saved_len..].to_vec();
+                state.working.edit_pending = false;
+                state.working.preserved_tail.clear();
+                state.working.rejection_retried = false;
+                tail
+            }
+        };
+        let mut history = baseline;
+        history.extend(tail);
+        history.push(ChatMessage::text(Role::System, note));
+        state.history = history;
+        state.working.bump_generation();
+        state.usage_base = None;
+    }
+    match cause {
+        RestoreCause::ProviderRejectedEdit(reason) => {
+            record_or_warn(
+                &params.session,
+                TranscriptEvent::context_edit_reverted(reason),
+            );
+            record_or_warn(
+                &params.session,
+                TranscriptEvent::context_restored(format!(
+                    "provider rejected edited context: {reason}"
+                )),
+            );
+        }
+        RestoreCause::CorruptedWorkingFile(reason) => {
+            record_or_warn(
+                &params.session,
+                TranscriptEvent::context_restored(format!("corrupted working context: {reason}")),
+            );
+        }
+    }
+    sync_context_file(params, inner, provider);
+    true
+}
+
+/// Detects a model edit to the working-context file by byte hash and either
+/// adopts it (preserving items appended during the current turn) or rejects it
+/// with a harness note and restores the previous context.
+fn adopt_context_edit_if_changed(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+    vision: bool,
+) -> bool {
+    let path = params.session.context_path();
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            tracing::warn!(%error, "failed to read editable context file");
+            return false;
+        }
+    };
+    let hash = hash_bytes(&bytes);
+    let initial_load = {
+        let state = lock_state(inner);
+        if state.working.file_hash == Some(hash) {
+            return false;
+        }
+        state.working.file_hash.is_none()
+    };
+
+    match provider.decode_context(&bytes) {
+        Ok(messages) => {
+            if !vision
+                && messages
+                    .iter()
+                    .any(|message| !message.attachments.is_empty())
+            {
+                reject_context_edit(
+                    params,
+                    inner,
+                    provider,
+                    "vision is disabled for this provider; image parts are not allowed",
+                );
+                return true;
+            }
+            let loaded = messages.len();
+            {
+                let mut state = lock_state(inner);
+                let saved_len = state.working.saved_len.min(state.history.len());
+                let tail = state.history[saved_len..].to_vec();
+                let recovery_tail = if state.working.edit_pending {
+                    let mut combined = std::mem::take(&mut state.working.preserved_tail);
+                    combined.extend(tail.iter().cloned());
+                    combined
+                } else if initial_load {
+                    tail.clone()
+                } else {
+                    let last_good_len = state.working.last_good_len.min(state.history.len());
+                    state.history[last_good_len..].to_vec()
+                };
+                let mut history = messages;
+                history.extend(tail);
+                history.push(ChatMessage::text(
+                    Role::System,
+                    format!(
+                        "{HARNESS_PREFIX} context edit loaded ({loaded} messages); edited context adopted"
+                    ),
+                ));
+                state.history = history;
+                state.working.bump_generation();
+                state.usage_base = None;
+                state.working.edit_pending = true;
+                state.working.preserved_tail = recovery_tail;
+                state.working.rejection_retried = false;
+            }
+            record_or_warn(
+                &params.session,
+                TranscriptEvent::context_edit_loaded(loaded),
+            );
+            sync_context_file(params, inner, provider);
+            true
+        }
+        Err(error) => {
+            let reason = error.message().to_string();
+            if initial_load
+                && restore_last_good_context(
+                    params,
+                    inner,
+                    provider,
+                    RestoreCause::CorruptedWorkingFile(&reason),
+                )
+            {
+                return true;
+            }
+            reject_context_edit(params, inner, provider, &reason);
+            true
+        }
+    }
+}
+
+/// Rejects an edit while keeping the previous context: appends an explanatory
+/// harness note, records the rejection event, and rewrites the working file so
+/// the same bad edit is not rejected again in a loop.
+fn reject_context_edit(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    provider: &dyn Provider,
+    reason: &str,
+) {
+    {
+        let mut state = lock_state(inner);
+        state.history.push(ChatMessage::text(
+            Role::System,
+            format!("{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"),
+        ));
+        state.working.bump_generation();
+        state.usage_base = None;
+    }
+    record_or_warn(
+        &params.session,
+        TranscriptEvent::context_edit_rejected(reason),
+    );
+    sync_context_file(params, inner, provider);
 }
 
 async fn run_tool_call(
@@ -760,6 +1606,7 @@ async fn run_tool_call(
         state
             .history
             .push(ChatMessage::tool_result(&call_id, &outcome.output));
+        state.working.bump_generation();
     }
     let _ = tx.send(AgentEvent::ToolCallFinished { call_id, outcome });
     Ok(())
@@ -804,6 +1651,7 @@ fn invalid_tool_call(
         state
             .history
             .push(ChatMessage::tool_result(&call_id, &message));
+        state.working.bump_generation();
     }
     let _ = tx.send(AgentEvent::ToolCallFinished { call_id, outcome });
     Ok(())
@@ -851,6 +1699,7 @@ fn commit_assistant_segment(
             tool_call_id: None,
             attachments: Vec::new(),
         });
+        state.working.bump_generation();
     }
     // The transcript records every committed segment, including an
     // interruption with no text (its marker is the whole record). The UI is
@@ -1025,7 +1874,7 @@ mod tests {
     use std::sync::RwLock;
     use std::time::Instant;
 
-    use crate::config::ProviderConfig;
+    use crate::config::{ProviderConfig, WireFormat};
     use crate::meter::HARNESS_PREFIX;
     use crate::sandbox::Posture;
 
@@ -1063,9 +1912,13 @@ mod tests {
         }
 
         fn runtime(&self, provider: Arc<dyn Provider>) -> AgentRuntime {
+            self.runtime_factory(Arc::new(move |_config, _session| Ok(provider.clone())))
+        }
+
+        fn runtime_factory(&self, provider_factory: ProviderFactory) -> AgentRuntime {
             let catalog = crate::prompt::empty_catalog();
-            self.runtime_with(
-                provider,
+            self.runtime_with_factory(
+                provider_factory,
                 "You are Brokk.",
                 crate::prompt::initial_context(
                     &crate::instructions::InstructionSet::default(),
@@ -1082,9 +1935,24 @@ mod tests {
             initial_context: String,
             skills_catalog: &str,
         ) -> AgentRuntime {
+            self.runtime_with_factory(
+                Arc::new(move |_config, _session| Ok(provider.clone())),
+                system_prompt,
+                initial_context,
+                skills_catalog,
+            )
+        }
+
+        fn runtime_with_factory(
+            &self,
+            provider_factory: ProviderFactory,
+            system_prompt: &str,
+            initial_context: String,
+            skills_catalog: &str,
+        ) -> AgentRuntime {
             AgentRuntime::new(
                 AgentParams {
-                    provider_factory: Arc::new(move |_config, _session| Ok(provider.clone())),
+                    provider_factory,
                     sandbox: Arc::new(self.sandbox.clone()),
                     session: self.session.clone(),
                     config: self.config.clone(),
@@ -1093,6 +1961,23 @@ mod tests {
                 },
                 system_prompt,
             )
+        }
+
+        fn context_bytes(&self) -> Vec<u8> {
+            std::fs::read(self.session.context_path()).unwrap()
+        }
+
+        fn decoded_context(&self) -> Vec<ChatMessage> {
+            crate::provider::chat::decode_context(&self.context_bytes()).unwrap()
+        }
+
+        fn decoded_last_good_context(&self) -> Vec<ChatMessage> {
+            let bytes = std::fs::read(self.session.context_last_good_path()).unwrap();
+            crate::provider::chat::decode_context(&bytes).unwrap()
+        }
+
+        fn write_context(&self, content: &str) {
+            std::fs::write(self.session.context_path(), content).unwrap();
         }
 
         fn transcript_types(&self) -> Vec<String> {
@@ -1120,6 +2005,8 @@ mod tests {
 
     enum Script {
         Events(Vec<StreamEvent>),
+        /// Sends events and closes the stream without a `Done` event.
+        EventsWithoutDone(Vec<StreamEvent>),
         Error(String),
         ErrorAfter(Vec<StreamEvent>, String),
         Hang(Vec<StreamEvent>),
@@ -1146,15 +2033,39 @@ mod tests {
     }
 
     struct MockProvider {
+        name: String,
+        wire_format: WireFormat,
         scripts: Mutex<VecDeque<Script>>,
         requests: Mutex<Vec<ProviderRequest>>,
+        edit_file_on_summary: Option<(PathBuf, String)>,
     }
 
     impl MockProvider {
         fn new(scripts: Vec<Script>) -> Arc<Self> {
+            Self::named("mock", WireFormat::Chat, scripts)
+        }
+
+        fn responses(scripts: Vec<Script>) -> Arc<Self> {
+            Self::named("mock-responses", WireFormat::Responses, scripts)
+        }
+
+        fn editing_summary(scripts: Vec<Script>, path: PathBuf, content: String) -> Arc<Self> {
             Arc::new(Self {
+                name: "mock".to_string(),
+                wire_format: WireFormat::Chat,
                 scripts: Mutex::new(scripts.into()),
                 requests: Mutex::new(Vec::new()),
+                edit_file_on_summary: Some((path, content)),
+            })
+        }
+
+        fn named(name: &str, wire_format: WireFormat, scripts: Vec<Script>) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.to_string(),
+                wire_format,
+                scripts: Mutex::new(scripts.into()),
+                requests: Mutex::new(Vec::new()),
+                edit_file_on_summary: None,
             })
         }
 
@@ -1169,11 +2080,32 @@ mod tests {
     #[async_trait::async_trait]
     impl Provider for MockProvider {
         fn name(&self) -> &str {
-            "mock"
+            &self.name
         }
 
         fn context_window(&self) -> usize {
             200_000
+        }
+
+        fn wire_format(&self) -> WireFormat {
+            self.wire_format
+        }
+
+        fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value {
+            match self.wire_format {
+                WireFormat::Chat => crate::provider::chat::encode_context(messages),
+                WireFormat::Responses => crate::provider::responses::encode_context(messages),
+            }
+        }
+
+        fn decode_context(
+            &self,
+            bytes: &[u8],
+        ) -> Result<Vec<ChatMessage>, crate::provider::ContextCodecError> {
+            match self.wire_format {
+                WireFormat::Chat => crate::provider::chat::decode_context(bytes),
+                WireFormat::Responses => crate::provider::responses::decode_context(bytes),
+            }
         }
 
         async fn stream(
@@ -1185,13 +2117,22 @@ mod tests {
             self.requests
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(request);
+                .push(request.clone());
+            if request.tools.is_empty() {
+                if let Some((path, content)) = &self.edit_file_on_summary {
+                    std::fs::write(path, content).unwrap();
+                }
+            }
             let script = self
                 .scripts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .pop_front();
             match script {
+                Some(Script::EventsWithoutDone(events)) => {
+                    let _ = send_events(&tx, events, false).await;
+                    Ok(())
+                }
                 Some(Script::Error(message)) => Err(anyhow!(message)),
                 Some(Script::ErrorAfter(events, message)) => {
                     if !send_events(&tx, events, false).await {
@@ -1285,6 +2226,10 @@ mod tests {
             match script {
                 Some(Script::Events(events)) => {
                     let _ = send_events(&tx, events, true).await;
+                    Ok(())
+                }
+                Some(Script::EventsWithoutDone(events)) => {
+                    let _ = send_events(&tx, events, false).await;
                     Ok(())
                 }
                 Some(Script::ErrorAfter(events, message)) => {
@@ -3083,6 +4028,1887 @@ mod tests {
             after_second.contains("total in 300 (cached 30) out 30 | "),
             "timeout usage must not be lost or double-counted: {after_second}"
         );
+    }
+
+    #[tokio::test]
+    async fn working_context_file_is_written_after_each_turn_without_system_or_tools() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("Hello"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("hi".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert_ne!(
+            harness.session.context_path(),
+            harness.session.transcript_path()
+        );
+        let bytes = harness.context_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(
+            object.keys().collect::<Vec<_>>(),
+            vec!["messages"],
+            "the working file must not include system prompt or tools"
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("You are Brokk."));
+        assert_eq!(harness.decoded_context(), runtime.history());
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[1]["content"], "hi");
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[2]["content"], "Hello");
+        assert_eq!(messages[3]["role"], "system");
+        assert!(messages[3]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(HARNESS_PREFIX));
+        assert_eq!(
+            harness.transcript_types(),
+            ["user_message", "assistant_message"]
+        );
+    }
+
+    #[tokio::test]
+    async fn valid_context_edit_is_adopted_on_the_next_provider_request() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(
+            r#"{"messages":[
+                {"role":"user","content":"curated question"},
+                {"role":"assistant","content":"curated answer"}
+            ]}"#,
+        );
+
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].messages;
+        assert_eq!(messages[0].content, "curated question");
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[1].content, "curated answer");
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[2].content, "two");
+        assert_eq!(messages[2].role, Role::User);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.starts_with(HARNESS_PREFIX)
+                    && message.content.contains("context edit loaded")),
+            "{messages:?}"
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TextDelta(text) | AgentEvent::AssistantComplete(text)
+                if text.contains("curated")
+        )));
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "context_edit_loaded",
+                "assistant_message",
+            ]
+        );
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(harness.decoded_context()[0].content, "curated question");
+    }
+
+    #[tokio::test]
+    async fn malformed_or_invalid_shape_context_edit_is_rejected_with_a_harness_note() {
+        for (label, bad) in [
+            ("malformed", "not json"),
+            ("invalid shape", r#"{"messages":[{"role":"nope"}]}"#),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            let provider = MockProvider::new(vec![
+                Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+                Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+            ]);
+            let runtime = harness.runtime(provider.clone());
+
+            let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+            harness.write_context(bad);
+
+            let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+            let events = drain(&mut second).await;
+            second.join.await.unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 2, "{label}");
+            let messages = &requests[1].messages;
+            assert!(
+                messages.iter().any(|message| message.content == "one"),
+                "{label}: previous context must be kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "first"),
+                "{label}: previous assistant reply must be kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "two"),
+                "{label}: current prompt must be sent: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| {
+                    message.role == Role::System
+                        && message.content.starts_with(HARNESS_PREFIX)
+                        && message.content.contains("context edit rejected")
+                }),
+                "{label}: rejected edit must add a harness note: {messages:?}"
+            );
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| message.content.contains("context edit loaded")),
+                "{label}: rejected edit must not load"
+            );
+            assert_eq!(events.last(), Some(&AgentEvent::Done), "{label}");
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::Error(_))),
+                "{label}: rejection must not crash/fail the turn: {events:?}"
+            );
+            let types = harness.transcript_types();
+            assert!(
+                types.iter().any(|kind| kind == "context_edit_rejected"),
+                "{label}: {types:?}"
+            );
+            assert!(!types.iter().any(|kind| kind == "context_edit_loaded"));
+            assert_eq!(
+                harness.decoded_context(),
+                runtime.history(),
+                "{label}: working file must be restored from previous context"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn current_turn_items_survive_a_model_edit_to_earlier_context() {
+        let harness = Harness::new(Posture::Unsafe);
+        let context_path = harness.session.context_path();
+        let command = format!(
+            "cat > '{}' <<'EOF'\n{{\"messages\":[{{\"role\":\"user\",\"content\":\"edited earlier\"}}]}}\nEOF",
+            context_path.display()
+        );
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                text_delta("running"),
+                tool_call("call_1", &command),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("done"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("run tool".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].messages;
+        assert_eq!(messages[0].content, "edited earlier");
+        assert_eq!(messages[0].role, Role::User);
+        let assistant = messages
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .unwrap_or_else(|| panic!("assistant tool-call message preserved: {messages:?}"));
+        assert_eq!(assistant.tool_calls.len(), 1);
+        assert_eq!(assistant.tool_calls[0].id, "call_1");
+        let result = messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool result preserved");
+        assert_eq!(result.tool_call_id.as_deref(), Some("call_1"));
+        assert!(messages
+            .iter()
+            .any(|message| message.content.contains("context edit loaded")));
+        assert_eq!(harness.decoded_context(), runtime.history());
+    }
+
+    #[tokio::test]
+    async fn unedited_turns_leave_the_working_file_matching_the_sent_context_without_reparsing() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+        assert_eq!(harness.decoded_context(), runtime.history());
+
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "assistant_message"
+            ]
+        );
+        for message in &runtime.history() {
+            assert!(
+                !message.content.contains("context edit"),
+                "unedited turns must not adopt or add edit notes: {message:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_context_edit_advances_last_good_snapshot() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+        assert_eq!(harness.decoded_last_good_context(), runtime.history());
+
+        harness.write_context(r#"{"messages":[{"role":"user","content":"curated question"}]}"#);
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(harness.decoded_last_good_context(), runtime.history());
+        let last_good = harness.decoded_last_good_context();
+        assert_eq!(last_good[0].content, "curated question");
+        assert!(last_good.iter().any(|message| message.content == "two"));
+    }
+
+    #[tokio::test]
+    async fn provider_rejected_context_edit_is_reverted_to_last_good_and_retried_once() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Error(
+                "provider returned HTTP 400: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid role sequence\"}}"
+                    .to_string(),
+            ),
+            Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(r#"{"messages":[{"role":"user","content":"edited question"}]}"#);
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3, "one rejected attempt plus one retry");
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content == "edited question"));
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("context edit loaded")));
+
+        let retried = &requests[2].messages;
+        assert!(
+            !retried
+                .iter()
+                .any(|message| message.content == "edited question"),
+            "provider-rejected edit must be reverted: {retried:?}"
+        );
+        assert!(retried.iter().any(|message| message.content == "one"));
+        assert!(retried.iter().any(|message| message.content == "first"));
+        assert!(retried.iter().any(|message| message.content == "two"));
+        assert!(
+            retried.iter().any(|message| {
+                message.role == Role::System
+                    && message.content.starts_with(HARNESS_PREFIX)
+                    && message.content.contains("context edit reverted")
+                    && message.content.contains("invalid_request_error")
+            }),
+            "reverted request must carry the rejection reason: {retried:?}"
+        );
+
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::Done))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_))),
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    AgentEvent::AssistantComplete(text) if text == "second"
+                ))
+                .count(),
+            1,
+            "{events:?}"
+        );
+
+        let types = harness.transcript_types();
+        assert_eq!(
+            types,
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "context_edit_loaded",
+                "context_edit_reverted",
+                "context_restored",
+                "assistant_message",
+            ]
+        );
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(harness.decoded_last_good_context(), runtime.history());
+        let meter_notes = runtime
+            .history()
+            .into_iter()
+            .filter(|message| message.content.starts_with("[harness] turn "))
+            .collect::<Vec<_>>();
+        assert_eq!(meter_notes.len(), 2, "no duplicate/extra meter note");
+        assert!(meter_notes[1].content.starts_with("[harness] turn 2 | "));
+    }
+
+    #[tokio::test]
+    async fn repeated_provider_rejection_of_restored_context_surfaces_normal_failure() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Error(
+                "provider returned HTTP 400: invalid_request_error: invalid role sequence: still bad"
+                    .to_string(),
+            ),
+            Script::Error(
+                "provider returned HTTP 400: invalid_request_error: still bad".to_string(),
+            ),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(r#"{"messages":[{"role":"user","content":"edited question"}]}"#);
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "a second rejection of the restored context must not loop"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::Done))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::Error(_)))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Error(message) if message.contains("still bad")
+        )));
+
+        let types = harness.transcript_types();
+        assert_eq!(types.iter().filter(|kind| *kind == "error").count(), 1);
+        assert!(types.iter().any(|kind| kind == "context_edit_reverted"));
+        assert!(types.iter().any(|kind| kind == "context_restored"));
+        assert_eq!(harness.decoded_context(), runtime.history());
+        let meter_notes = runtime
+            .history()
+            .into_iter()
+            .filter(|message| message.content.starts_with("[harness] turn "))
+            .collect::<Vec<_>>();
+        assert_eq!(meter_notes.len(), 2, "failed retry gets one meter note");
+    }
+
+    #[tokio::test]
+    async fn overflow_with_pending_context_edit_does_not_revert_the_edit() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Error(
+                "provider returned HTTP 400: context_length_exceeded: maximum context length exceeded"
+                    .to_string(),
+            ),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(r#"{"messages":[{"role":"user","content":"edited question"}]}"#);
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "short history has no compaction cut");
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .any(|message| message.content == "edited question"),
+            "{:?}",
+            requests[1].messages
+        );
+        let types = harness.transcript_types();
+        assert!(
+            !types.iter().any(|kind| kind == "context_edit_reverted"),
+            "overflow must not revert a pending edit: {types:?}"
+        );
+        assert!(
+            !types.iter().any(|kind| kind == "context_restored"),
+            "overflow must not restore last-good over a pending edit: {types:?}"
+        );
+        let history = runtime.history();
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content == "edited question"),
+            "{history:?}"
+        );
+        assert!(
+            !history.iter().any(|message| {
+                message.role == Role::System && message.content.contains("context edit reverted")
+            }),
+            "{history:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Error(message) if message.contains("context_length_exceeded")
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrelated_bad_request_does_not_revert_pending_context_edit() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Error(
+                "provider returned HTTP 400: invalid_request_error: model does not exist"
+                    .to_string(),
+            ),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(r#"{"messages":[{"role":"user","content":"edited question"}]}"#);
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .any(|message| message.content == "edited question"),
+            "{:?}",
+            requests[1].messages
+        );
+        let types = harness.transcript_types();
+        assert!(
+            !types.iter().any(|kind| kind == "context_edit_reverted"),
+            "unrelated 400 must not revert a pending edit: {types:?}"
+        );
+        assert!(
+            !types.iter().any(|kind| kind == "context_restored"),
+            "unrelated 400 must not restore last-good over a pending edit: {types:?}"
+        );
+        let history = runtime.history();
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content == "edited question"),
+            "the pending edit must remain live after an unrelated 400: {history:?}"
+        );
+        assert!(
+            !history.iter().any(|message| {
+                message.role == Role::System && message.content.contains("context edit reverted")
+            }),
+            "{history:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Error(message) if message.contains("model does not exist")
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupted_working_context_on_load_falls_back_to_last_good() {
+        let harness = Harness::new(Posture::Unsafe);
+        let first_provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("first"),
+            StreamEvent::Done,
+        ])]);
+        let first_runtime = harness.runtime(first_provider.clone());
+        let mut first = first_runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+        let initial_context = first_provider.requests()[0].messages[0].clone();
+        assert!(
+            harness.session.context_codec_path().exists(),
+            "the prior runtime must leave codec metadata beside the working file"
+        );
+
+        harness.write_context("not json at all");
+        let second_provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("second"),
+            StreamEvent::Done,
+        ])]);
+        let second_runtime = harness.runtime(second_provider.clone());
+        let mut second = second_runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = second_provider.requests();
+        assert_eq!(requests.len(), 1);
+        let messages = &requests[0].messages;
+        assert!(messages.iter().any(|message| message.content == "one"));
+        assert!(messages.iter().any(|message| message.content == "first"));
+        assert!(messages.iter().any(|message| message.content == "two"));
+        assert!(
+            messages.iter().any(|message| {
+                message.role == Role::System
+                    && message.content.starts_with(HARNESS_PREFIX)
+                    && message.content.contains("restored")
+            }),
+            "{messages:?}"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| **message == initial_context)
+                .count(),
+            1,
+            "restored last-good context must not duplicate the initial context: {messages:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_))),
+            "{events:?}"
+        );
+        assert_eq!(second_runtime.history(), harness.decoded_context());
+        let types = harness.transcript_types();
+        assert!(
+            types.iter().any(|kind| kind == "context_restored"),
+            "{types:?}"
+        );
+        assert!(types.iter().any(|kind| kind == "assistant_message"));
+    }
+
+    #[tokio::test]
+    async fn responses_working_context_is_written_in_native_input_shape() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::responses(vec![Script::Events(vec![
+            text_delta("Hello"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("hi".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let bytes = harness.context_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(object.keys().collect::<Vec<_>>(), vec!["input"]);
+        assert!(value.get("messages").is_none());
+        let input = value["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "user");
+        assert!(input[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Harness-generated initial context"));
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(input[1]["content"][0]["type"], "input_text");
+        assert_eq!(input[1]["content"][0]["text"], "hi");
+        assert_eq!(input[2]["role"], "assistant");
+        assert_eq!(input[2]["content"][0]["type"], "output_text");
+        assert_eq!(input[2]["content"][0]["text"], "Hello");
+        assert_eq!(input[3]["role"], "system");
+        assert_eq!(input[3]["content"][0]["type"], "input_text");
+        assert!(input[3]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(HARNESS_PREFIX));
+        assert!(!String::from_utf8_lossy(&bytes).contains("You are Brokk."));
+        assert_eq!(
+            crate::provider::responses::decode_context(&bytes).unwrap(),
+            runtime.history()
+        );
+        assert_eq!(
+            harness.transcript_types(),
+            ["user_message", "assistant_message"]
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_valid_context_edit_is_adopted_on_next_request() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::responses(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.write_context(
+            r#"{"input":[
+                {"role":"user","content":[{"type":"input_text","text":"curated question"}]},
+                {"role":"assistant","content":[{"type":"output_text","text":"curated answer"}]}
+            ]}"#,
+        );
+
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].messages;
+        assert_eq!(messages[0].content, "curated question");
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[1].content, "curated answer");
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[2].content, "two");
+        assert_eq!(messages[2].role, Role::User);
+        assert!(messages.iter().any(|message| {
+            message.content.starts_with(HARNESS_PREFIX)
+                && message.content.contains("context edit loaded")
+        }));
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "context_edit_loaded",
+                "assistant_message",
+            ]
+        );
+        let bytes = harness.context_bytes();
+        assert_eq!(
+            crate::provider::responses::decode_context(&bytes).unwrap(),
+            runtime.history()
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_malformed_or_wrong_schema_edit_is_rejected_and_restored() {
+        for (label, bad) in [
+            ("malformed", "not json"),
+            (
+                "invalid shape",
+                r#"{"input":[{"role":"nope","content":[]}]}"#,
+            ),
+            (
+                "stale chat schema",
+                r#"{"messages":[{"role":"user","content":"old schema"}]}"#,
+            ),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            let provider = MockProvider::responses(vec![
+                Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+                Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+            ]);
+            let runtime = harness.runtime(provider.clone());
+
+            let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+            harness.write_context(bad);
+
+            let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+            let events = drain(&mut second).await;
+            second.join.await.unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 2, "{label}");
+            let messages = &requests[1].messages;
+            assert!(
+                messages.iter().any(|message| message.content == "one"),
+                "{label}: previous context must be kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "first"),
+                "{label}: previous assistant reply must be kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "two"),
+                "{label}: current prompt must be sent: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| {
+                    message.role == Role::System
+                        && message.content.starts_with(HARNESS_PREFIX)
+                        && message.content.contains("context edit rejected")
+                }),
+                "{label}: rejected edit must add a harness note: {messages:?}"
+            );
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| message.content.contains("context edit loaded")),
+                "{label}: rejected edit must not load"
+            );
+            assert_eq!(events.last(), Some(&AgentEvent::Done), "{label}");
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::Error(_))),
+                "{label}: rejection must not fail the turn: {events:?}"
+            );
+            let types = harness.transcript_types();
+            assert!(
+                types.iter().any(|kind| kind == "context_edit_rejected"),
+                "{label}: {types:?}"
+            );
+            let bytes = harness.context_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                value.get("input").is_some() && value.get("messages").is_none(),
+                "{label}: working file must be restored in the Responses schema"
+            );
+            assert_eq!(
+                crate::provider::responses::decode_context(&bytes).unwrap(),
+                runtime.history(),
+                "{label}: working file must match the kept history"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_current_turn_items_survive_a_model_edit_to_earlier_context() {
+        let harness = Harness::new(Posture::Unsafe);
+        let context_path = harness.session.context_path();
+        let command = format!(
+            "cat > '{}' <<'EOF'\n{{\"input\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"edited earlier\"}}]}}]}}\nEOF",
+            context_path.display()
+        );
+        let provider = MockProvider::responses(vec![
+            Script::Events(vec![
+                text_delta("running"),
+                tool_call("call_1", &command),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("done"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("run tool".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].messages;
+        assert_eq!(messages[0].content, "edited earlier");
+        assert_eq!(messages[0].role, Role::User);
+        let assistant = messages
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .unwrap_or_else(|| panic!("assistant tool-call message preserved: {messages:?}"));
+        assert_eq!(assistant.tool_calls.len(), 1);
+        assert_eq!(assistant.tool_calls[0].id, "call_1");
+        let result = messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool result preserved");
+        assert_eq!(result.tool_call_id.as_deref(), Some("call_1"));
+        assert!(messages
+            .iter()
+            .any(|message| message.content.contains("context edit loaded")));
+        let bytes = harness.context_bytes();
+        assert_eq!(
+            crate::provider::responses::decode_context(&bytes).unwrap(),
+            runtime.history()
+        );
+    }
+
+    #[tokio::test]
+    async fn context_edit_inserting_and_removing_an_image_is_adopted_when_vision_enabled() {
+        for (label, wire_format, with_image, without_image) in [
+            (
+                "chat",
+                WireFormat::Chat,
+                r#"{"messages":[{"role":"user","content":[
+                    {"type":"text","text":"look"},
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}
+                ]}]}"#,
+                r#"{"messages":[{"role":"user","content":"look"}]}"#,
+            ),
+            (
+                "responses",
+                WireFormat::Responses,
+                r#"{"input":[{"role":"user","content":[
+                    {"type":"input_text","text":"look"},
+                    {"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}
+                ]}]}"#,
+                r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"look"}]}]}"#,
+            ),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            let provider = match wire_format {
+                WireFormat::Chat => MockProvider::new(vec![
+                    Script::Events(vec![text_delta("one reply"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("image seen"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("image removed"), StreamEvent::Done]),
+                ]),
+                WireFormat::Responses => MockProvider::responses(vec![
+                    Script::Events(vec![text_delta("one reply"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("image seen"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("image removed"), StreamEvent::Done]),
+                ]),
+            };
+            let runtime = harness.runtime(provider.clone());
+            harness.config.write().unwrap().provider.wire_format = wire_format;
+
+            let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+
+            harness.write_context(with_image);
+            let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+            drain(&mut second).await;
+            second.join.await.unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 2, "{label}");
+            let inserted = requests[1]
+                .messages
+                .iter()
+                .find(|message| message.content == "look")
+                .unwrap_or_else(|| panic!("{label}: edited message adopted: {requests:?}"));
+            assert_eq!(
+                inserted.attachments,
+                vec![crate::provider::ImagePart {
+                    mime: "image/png".to_string(),
+                    data_base64: "aGVsbG8=".to_string(),
+                }],
+                "{label}"
+            );
+            let bytes = harness.context_bytes();
+            assert!(
+                String::from_utf8_lossy(&bytes).contains("data:image/png;base64,aGVsbG8="),
+                "{label}: native working file carries the image part"
+            );
+            assert!(harness
+                .transcript_types()
+                .iter()
+                .any(|kind| kind == "context_edit_loaded"));
+
+            harness.write_context(without_image);
+            let mut third = runtime.spawn_turn("three".to_string()).unwrap();
+            drain(&mut third).await;
+            third.join.await.unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 3, "{label}");
+            assert!(
+                requests[2]
+                    .messages
+                    .iter()
+                    .all(|message| message.attachments.is_empty()),
+                "{label}: removed image must not appear in the next request: {:?}",
+                requests[2].messages
+            );
+            assert!(
+                requests[2]
+                    .messages
+                    .iter()
+                    .any(|message| message.content == "look"),
+                "{label}: edited text kept after removal"
+            );
+            assert_eq!(
+                harness
+                    .transcript_types()
+                    .iter()
+                    .filter(|kind| kind.as_str() == "context_edit_loaded")
+                    .count(),
+                2,
+                "{label}"
+            );
+            let bytes = harness.context_bytes();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("data:image/"),
+                "{label}: image removed from working file"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn context_edit_containing_an_image_is_rejected_when_vision_is_disabled() {
+        for (label, wire_format, payload) in [
+            (
+                "chat",
+                WireFormat::Chat,
+                r#"{"messages":[{"role":"user","content":[
+                    {"type":"text","text":"look"},
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}
+                ]}]}"#,
+            ),
+            (
+                "responses",
+                WireFormat::Responses,
+                r#"{"input":[{"role":"user","content":[
+                    {"type":"input_text","text":"look"},
+                    {"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}
+                ]}]}"#,
+            ),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            harness.config.write().unwrap().provider.vision = false;
+            let provider = match wire_format {
+                WireFormat::Chat => MockProvider::new(vec![
+                    Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("third"), StreamEvent::Done]),
+                ]),
+                WireFormat::Responses => MockProvider::responses(vec![
+                    Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+                    Script::Events(vec![text_delta("third"), StreamEvent::Done]),
+                ]),
+            };
+            let runtime = harness.runtime(provider.clone());
+            harness.config.write().unwrap().provider.wire_format = wire_format;
+
+            let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+            harness.write_context(payload);
+
+            let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+            let events = drain(&mut second).await;
+            second.join.await.unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 2, "{label}");
+            let messages = &requests[1].messages;
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| message.attachments.is_empty()),
+                "{label}: rejected image edit must not send images: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "one"),
+                "{label}: previous context kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "first"),
+                "{label}: previous assistant reply kept: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| {
+                    message.role == Role::System
+                        && message.content.starts_with(HARNESS_PREFIX)
+                        && message.content.contains("context edit rejected")
+                        && message.content.contains("vision")
+                }),
+                "{label}: rejection note explains vision is disabled: {messages:?}"
+            );
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| message.content.contains("context edit loaded")),
+                "{label}"
+            );
+            assert_eq!(events.last(), Some(&AgentEvent::Done), "{label}");
+            assert_eq!(
+                harness
+                    .transcript_types()
+                    .iter()
+                    .filter(|kind| kind.as_str() == "context_edit_rejected")
+                    .count(),
+                1,
+                "{label}: rejected edit recorded once"
+            );
+            let bytes = harness.context_bytes();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("data:image/"),
+                "{label}: working file restored without image"
+            );
+
+            // The restored working file must not trigger the rejection again.
+            let mut third = runtime.spawn_turn("three".to_string()).unwrap();
+            drain(&mut third).await;
+            third.join.await.unwrap();
+            assert_eq!(provider.requests().len(), 3, "{label}");
+            assert_eq!(
+                harness
+                    .transcript_types()
+                    .iter()
+                    .filter(|kind| kind.as_str() == "context_edit_rejected")
+                    .count(),
+                1,
+                "{label}: no repeated rejection loop"
+            );
+            let third_messages = &provider.requests()[2].messages;
+            assert_eq!(
+                third_messages
+                    .iter()
+                    .filter(|message| {
+                        message.role == Role::System
+                            && message.content.contains("context edit rejected")
+                    })
+                    .count(),
+                1,
+                "{label}: only one rejection note accumulated"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn crash_resume_provider_switch_reserializes_stale_schema() {
+        for (label, first_wire, second_wire) in [
+            ("chat to responses", WireFormat::Chat, WireFormat::Responses),
+            ("responses to chat", WireFormat::Responses, WireFormat::Chat),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            let first_provider = MockProvider::named(
+                "first-provider",
+                first_wire,
+                vec![Script::Events(vec![text_delta("first"), StreamEvent::Done])],
+            );
+            let second_provider = MockProvider::named(
+                "second-provider",
+                second_wire,
+                vec![Script::Events(vec![
+                    text_delta("second"),
+                    StreamEvent::Done,
+                ])],
+            );
+            let first_dyn: Arc<dyn Provider> = first_provider.clone();
+            let second_dyn: Arc<dyn Provider> = second_provider.clone();
+            let factory: ProviderFactory = Arc::new(move |config, _session| {
+                Ok(if config.wire_format == first_wire {
+                    first_dyn.clone()
+                } else {
+                    second_dyn.clone()
+                })
+            });
+            harness.config.write().unwrap().provider.wire_format = first_wire;
+            let first_runtime = harness.runtime_factory(factory.clone());
+            let mut first = first_runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+            assert_eq!(second_provider.requests().len(), 0);
+            let stale = harness.context_bytes();
+            match first_wire {
+                WireFormat::Chat => {
+                    assert!(
+                        crate::provider::chat::decode_context(&stale).is_ok(),
+                        "{label}: first runtime persisted a Chat working file"
+                    );
+                }
+                WireFormat::Responses => {
+                    assert!(
+                        crate::provider::responses::decode_context(&stale).is_ok(),
+                        "{label}: first runtime persisted a Responses working file"
+                    );
+                }
+            }
+
+            // Simulate a crash/resume in a new runtime running the other wire
+            // format. The persisted file still uses the old schema and must be
+            // re-serialized instead of decoded with the new codec and rejected.
+            harness.config.write().unwrap().provider.wire_format = second_wire;
+            let second_runtime = harness.runtime_factory(factory);
+            let mut second = second_runtime.spawn_turn("two".to_string()).unwrap();
+            let events = drain(&mut second).await;
+            second.join.await.unwrap();
+
+            assert_eq!(second_provider.requests().len(), 1, "{label}");
+            let messages = &second_provider.requests()[0].messages;
+            assert!(
+                messages.iter().any(|message| message.content == "two"),
+                "{label}: current prompt sent: {messages:?}"
+            );
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| message.content.contains("context edit rejected")),
+                "{label}: stale schema must not be rejected: {messages:?}"
+            );
+            let types = harness.transcript_types();
+            assert!(
+                !types.iter().any(|kind| kind == "context_edit_rejected"),
+                "{label}: {types:?}"
+            );
+            assert!(
+                !types.iter().any(|kind| kind == "context_restored"),
+                "{label}: {types:?}"
+            );
+            assert!(
+                events.last() == Some(&AgentEvent::Done),
+                "{label}: {events:?}"
+            );
+            let bytes = harness.context_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            match second_wire {
+                WireFormat::Chat => {
+                    assert!(value.get("messages").is_some(), "{label}");
+                    assert!(value.get("input").is_none(), "{label}");
+                    assert_eq!(
+                        crate::provider::chat::decode_context(&bytes).unwrap(),
+                        second_runtime.history(),
+                        "{label}"
+                    );
+                }
+                WireFormat::Responses => {
+                    assert!(value.get("input").is_some(), "{label}");
+                    assert!(value.get("messages").is_none(), "{label}");
+                    assert_eq!(
+                        crate::provider::responses::decode_context(&bytes).unwrap(),
+                        second_runtime.history(),
+                        "{label}"
+                    );
+                }
+            }
+            let codec: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(harness.session.context_codec_path()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                codec["wire_format"],
+                match second_wire {
+                    WireFormat::Chat => "chat",
+                    WireFormat::Responses => "responses",
+                },
+                "{label}: sidecar codec updated to the active format"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn switching_wire_format_reserializes_context_and_ignores_stale_edit() {
+        for (label, first_wire, second_wire, stale) in [
+            (
+                "chat to responses",
+                WireFormat::Chat,
+                WireFormat::Responses,
+                r#"{"messages":[{"role":"user","content":"stale chat edit"}]}"#,
+            ),
+            (
+                "responses to chat",
+                WireFormat::Responses,
+                WireFormat::Chat,
+                r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"stale responses edit"}]}]}"#,
+            ),
+        ] {
+            let harness = Harness::new(Posture::Unsafe);
+            let first_provider = MockProvider::named(
+                "first-provider",
+                first_wire,
+                vec![Script::Events(vec![text_delta("first"), StreamEvent::Done])],
+            );
+            let second_provider = MockProvider::named(
+                "second-provider",
+                second_wire,
+                vec![Script::Events(vec![
+                    text_delta("second"),
+                    StreamEvent::Done,
+                ])],
+            );
+            let first_dyn: Arc<dyn Provider> = first_provider.clone();
+            let second_dyn: Arc<dyn Provider> = second_provider.clone();
+            let factory: ProviderFactory = Arc::new(move |config, _session| {
+                Ok(if config.wire_format == first_wire {
+                    first_dyn.clone()
+                } else {
+                    second_dyn.clone()
+                })
+            });
+            let runtime = harness.runtime_factory(factory);
+            harness.config.write().unwrap().provider.wire_format = first_wire;
+
+            let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+            drain(&mut first).await;
+            first.join.await.unwrap();
+
+            harness.config.write().unwrap().provider.wire_format = second_wire;
+            harness.write_context(stale);
+
+            let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+            drain(&mut second).await;
+            second.join.await.unwrap();
+
+            assert_eq!(second_provider.requests().len(), 1, "{label}");
+            let messages = &second_provider.requests()[0].messages;
+            assert!(
+                messages.iter().any(|message| message.content == "one"),
+                "{label}: prior user context preserved: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "first"),
+                "{label}: prior assistant context preserved: {messages:?}"
+            );
+            assert!(
+                messages.iter().any(|message| message.content == "two"),
+                "{label}: current prompt sent: {messages:?}"
+            );
+            assert!(
+                !messages.iter().any(|message| {
+                    message.content == "stale chat edit"
+                        || message.content == "stale responses edit"
+                        || message.content.contains("context edit")
+                }),
+                "{label}: stale edit must not be adopted: {messages:?}"
+            );
+            let bytes = harness.context_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            match second_wire {
+                WireFormat::Chat => {
+                    assert!(value.get("messages").is_some(), "{label}");
+                    assert!(value.get("input").is_none(), "{label}");
+                    assert_eq!(harness.decoded_context(), runtime.history(), "{label}");
+                }
+                WireFormat::Responses => {
+                    assert!(value.get("input").is_some(), "{label}");
+                    assert!(value.get("messages").is_none(), "{label}");
+                    assert_eq!(
+                        crate::provider::responses::decode_context(&bytes).unwrap(),
+                        runtime.history(),
+                        "{label}"
+                    );
+                }
+            }
+            assert_eq!(
+                harness.transcript_types(),
+                [
+                    "user_message",
+                    "assistant_message",
+                    "user_message",
+                    "assistant_message",
+                ],
+                "{label}: stale edit must not record edit audit events"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn switching_provider_reserializes_context_and_ignores_stale_edit() {
+        let harness = Harness::new(Posture::Unsafe);
+        let first_provider = MockProvider::named(
+            "provider-a",
+            WireFormat::Chat,
+            vec![Script::Events(vec![text_delta("first"), StreamEvent::Done])],
+        );
+        let second_provider = MockProvider::named(
+            "provider-b",
+            WireFormat::Chat,
+            vec![Script::Events(vec![
+                text_delta("second"),
+                StreamEvent::Done,
+            ])],
+        );
+        let first_dyn: Arc<dyn Provider> = first_provider.clone();
+        let second_dyn: Arc<dyn Provider> = second_provider.clone();
+        let factory: ProviderFactory = Arc::new(move |config, _session| {
+            Ok(if config.name == "provider-a" {
+                first_dyn.clone()
+            } else {
+                second_dyn.clone()
+            })
+        });
+        let runtime = harness.runtime_factory(factory);
+        harness.config.write().unwrap().provider.name = "provider-a".to_string();
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        harness.config.write().unwrap().provider.name = "provider-b".to_string();
+        harness.write_context(r#"{"messages":[{"role":"user","content":"stale edit"}]}"#);
+
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        assert_eq!(second_provider.requests().len(), 1);
+        let messages = &second_provider.requests()[0].messages;
+        assert!(messages.iter().any(|message| message.content == "one"));
+        assert!(messages.iter().any(|message| message.content == "first"));
+        assert!(messages.iter().any(|message| message.content == "two"));
+        assert!(!messages.iter().any(|message| {
+            message.content == "stale edit" || message.content.contains("context edit")
+        }));
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "assistant_message",
+            ]
+        );
+    }
+
+    fn set_context_window(harness: &Harness, window: usize) {
+        harness.config.write().unwrap().provider.context_window = window;
+    }
+
+    fn text_with_tokens(tokens: usize) -> String {
+        let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
+        let per_line = estimate_text_tokens(line).max(1);
+        line.repeat(tokens.div_ceil(per_line))
+    }
+
+    fn archive_files(harness: &Harness) -> Vec<PathBuf> {
+        let mut files = std::fs::read_dir(harness.session.dir())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("context.archive-"))
+            })
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    }
+
+    fn summary_text() -> String {
+        "## Task state\nContinue the long task.\n\n## Findings\nEarlier work is summarized.\n\n## Artifacts and checkpoints\nNo new artifacts.\n\n## Next steps\nFinish the task.".to_string()
+    }
+
+    #[tokio::test]
+    async fn normal_turn_refusal_is_not_surfaced_as_assistant_output() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            StreamEvent::Refusal("I cannot help with that".to_string()),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider);
+
+        let mut handle = runtime.spawn_turn("hello".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert!(
+            !events.iter().any(|event| match event {
+                AgentEvent::TextDelta(text) => text.contains("cannot help"),
+                AgentEvent::AssistantComplete(text) => text.contains("cannot help"),
+                _ => false,
+            }),
+            "refusal text must not be UI-visible assistant output: {events:?}"
+        );
+        assert!(
+            !harness
+                .transcript_assistant_messages()
+                .iter()
+                .any(|text| text.contains("cannot help")),
+            "{:?}",
+            harness.transcript_assistant_messages()
+        );
+    }
+
+    #[tokio::test]
+    async fn short_context_below_compaction_threshold_never_compacts() {
+        let harness = Harness::new(Posture::Unsafe);
+        set_context_window(&harness, 40_000);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("short answer"),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("hello".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].tools.is_empty());
+        assert!(archive_files(&harness).is_empty());
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::UsageWithPurpose { .. })));
+        assert_eq!(
+            harness.transcript_types(),
+            ["user_message", "assistant_message"]
+        );
+        assert!(!runtime.history().iter().any(|message| message
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str())));
+    }
+
+    #[tokio::test]
+    async fn threshold_compaction_archives_replaces_and_keeps_recent_tail() {
+        let harness = Harness::new(Posture::Unsafe);
+        set_context_window(&harness, 40_000);
+        let summary = summary_text();
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                text_delta(&summary),
+                usage(700, 50),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("continued"),
+                usage(100, 10),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+        let old_heading = format!("old section {}", text_with_tokens(14_000));
+        let recent_heading = format!("recent section {}", text_with_tokens(12_000));
+        runtime.inject_user_message(old_heading.clone());
+        runtime.inject_user_message(recent_heading.clone());
+
+        let mut handle = runtime.spawn_turn("finish task".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "summary call plus normal task call");
+        let summary_request = &requests[0];
+        assert!(summary_request.tools.is_empty());
+        assert_eq!(summary_request.system, compaction::SUMMARY_SYSTEM_PROMPT);
+        assert_eq!(summary_request.messages.len(), 1);
+        assert!(summary_request.messages[0].content.contains("old section"));
+        assert!(!summary_request.messages[0]
+            .content
+            .contains("recent section"));
+
+        let normal = &requests[1];
+        assert!(!normal.tools.is_empty());
+        let messages = &normal.messages;
+        assert_eq!(messages[0].role, Role::System);
+        assert!(messages[0]
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str()));
+        assert!(messages[0].content.ends_with(compaction::SUMMARY_SUFFIX));
+        assert!(messages[0].content.contains("Earlier work is summarized"));
+        assert!(messages.iter().any(|message| {
+            message.role == Role::User && message.content.starts_with("recent section")
+        }));
+        assert_eq!(messages.last().unwrap().content, "finish task");
+        assert!(!messages
+            .iter()
+            .any(|message| message.content.starts_with("old section")));
+
+        let archives = archive_files(&harness);
+        assert_eq!(archives.len(), 1);
+        let archived_bytes = std::fs::read(&archives[0]).unwrap();
+        let archived = crate::provider::chat::decode_context(&archived_bytes).unwrap();
+        assert!(archived
+            .iter()
+            .any(|message| message.content.starts_with("old section")));
+        assert!(archived
+            .iter()
+            .any(|message| message.content.starts_with("recent section")));
+        assert!(archived
+            .iter()
+            .any(|message| message.content == "finish task"));
+        assert!(
+            estimate_messages_tokens(&archived) > estimate_messages_tokens(&runtime.history()),
+            "compacted request must be strictly smaller"
+        );
+
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(harness.decoded_last_good_context(), runtime.history());
+        assert_eq!(runtime.turns_used(), 1, "summary call is not a task turn");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::UsageWithPurpose {
+                usage: Usage {
+                    input_tokens: 700,
+                    output_tokens: 50,
+                    ..
+                },
+                purpose: UsagePurpose::Compaction,
+            }
+        )));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::TurnStarted(_)))
+                .count(),
+            1
+        );
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::AssistantComplete(text) if text == &summary)));
+        assert!(events.contains(&AgentEvent::AssistantComplete("continued".to_string())));
+
+        let types = harness.transcript_types();
+        assert_eq!(
+            types,
+            ["user_message", "context_compacted", "assistant_message"]
+        );
+        let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+        let compacted = transcript
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|line| line["type"] == "context_compacted")
+            .unwrap();
+        assert_eq!(compacted["archive"], archives[0].display().to_string());
+        assert_eq!(compacted["summary_input_tokens"], 700);
+        assert_eq!(compacted["summary_output_tokens"], 50);
+        let meter_note = runtime
+            .history()
+            .last()
+            .expect("meter note appended after the round")
+            .content
+            .clone();
+        assert!(meter_note.contains("total in 800"), "{meter_note}");
+        assert!(meter_note.contains(HARNESS_PREFIX), "{meter_note}");
+    }
+
+    #[tokio::test]
+    async fn threshold_compaction_usage_reaches_trust_telemetry_with_compaction_purpose() {
+        let harness = Harness::new(Posture::Unsafe);
+        set_context_window(&harness, 40_000);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                text_delta(&summary_text()),
+                cached_usage(600, 40, Some(100)),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("done"),
+                cached_usage(80, 8, Some(20)),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let runtime = harness.runtime(provider);
+        runtime.inject_user_message(format!("old {}", text_with_tokens(14_000)));
+        runtime.inject_user_message(format!("recent {}", text_with_tokens(12_000)));
+
+        let mut handle = runtime.spawn_turn("finish".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let compaction_usage = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::UsageWithPurpose {
+                    usage,
+                    purpose: UsagePurpose::Compaction,
+                } => Some(*usage),
+                _ => None,
+            })
+            .expect("compaction usage event");
+        assert_eq!(
+            compaction_usage,
+            Usage {
+                input_tokens: 600,
+                output_tokens: 40,
+                cached_tokens: Some(100),
+            }
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::Usage(_)))
+                .count(),
+            1,
+            "normal round usage remains a separate event"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_compaction_summaries_leave_original_context_and_stop_notice_fires() {
+        let cases: Vec<(&str, Script)> = vec![
+            (
+                "empty",
+                Script::Events(vec![text_delta("   \n"), StreamEvent::Done]),
+            ),
+            (
+                "incomplete",
+                Script::EventsWithoutDone(vec![text_delta("## Task state\npartial")]),
+            ),
+            (
+                "refused",
+                Script::Events(vec![
+                    StreamEvent::Refusal("I cannot help with that".to_string()),
+                    StreamEvent::Done,
+                ]),
+            ),
+            (
+                "tool-calling",
+                Script::Events(vec![
+                    text_delta("## Task state\nsummary"),
+                    tool_call("summary-call", "echo no"),
+                    StreamEvent::Done,
+                ]),
+            ),
+            (
+                "non-shrinking",
+                Script::Events(vec![
+                    text_delta(&text_with_tokens(24_000)),
+                    StreamEvent::Done,
+                ]),
+            ),
+        ];
+
+        for (label, script) in cases {
+            let harness = Harness::new(Posture::Unsafe);
+            set_context_window(&harness, 40_000);
+            let provider = MockProvider::new(vec![script]);
+            let runtime = harness.runtime(provider.clone());
+            let old_a = format!("old a {}", text_with_tokens(19_000));
+            let old_b = format!("old b {}", text_with_tokens(19_000));
+            runtime.inject_user_message(old_a.clone());
+            runtime.inject_user_message(old_b.clone());
+
+            let mut handle = runtime.spawn_turn("oversized".to_string()).unwrap();
+            let events = drain(&mut handle).await;
+            handle.join.await.unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1, "{label}: only the summary call runs");
+            assert!(requests[0].tools.is_empty(), "{label}");
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::Notice(message) if message.contains("context window nearly full")
+                )),
+                "{label}: stop notice must fire as backstop: {events:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::Error(_))),
+                "{label}: summary failure is not a turn error: {events:?}"
+            );
+            assert_eq!(events.last(), Some(&AgentEvent::Done), "{label}");
+            assert_eq!(runtime.turns_used(), 0, "{label}");
+            assert!(archive_files(&harness).is_empty(), "{label}: no archive");
+            let history = runtime.history();
+            assert!(
+                history.iter().any(|message| message.content == old_a),
+                "{label}"
+            );
+            assert!(
+                history.iter().any(|message| message.content == old_b),
+                "{label}"
+            );
+            assert!(
+                history.iter().any(|message| message.content == "oversized"),
+                "{label}"
+            );
+            assert!(!history.iter().any(|message| message
+                .content
+                .starts_with(compaction::SUMMARY_PREFIX.as_str())));
+            assert_eq!(harness.decoded_context(), history, "{label}");
+            assert_eq!(harness.decoded_last_good_context(), history, "{label}");
+            let types = harness.transcript_types();
+            assert!(
+                !types.iter().any(|kind| kind == "context_compacted"),
+                "{label}: {types:?}"
+            );
+            assert!(
+                types.iter().any(|kind| kind == "notice"),
+                "{label}: stop notice recorded"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_overflow_triggers_compaction_and_retries_once() {
+        let harness = Harness::new(Posture::Unsafe);
+        let summary = summary_text();
+        let provider = MockProvider::new(vec![
+            Script::Error(
+                "provider returned HTTP 400: context_length_exceeded: maximum context length exceeded"
+                    .to_string(),
+            ),
+            Script::Events(vec![
+                text_delta(&summary),
+                usage(500, 40),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("recovered after overflow"),
+                usage(120, 12),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+        runtime.inject_user_message(format!("old a {}", text_with_tokens(15_000)));
+        runtime.inject_user_message(format!("old b {}", text_with_tokens(15_000)));
+
+        let mut handle = runtime.spawn_turn("overflow task".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3, "failed call, summary call, retried call");
+        assert!(!requests[0].tools.is_empty());
+        assert!(requests[1].tools.is_empty());
+        assert_eq!(requests[1].system, compaction::SUMMARY_SYSTEM_PROMPT);
+        assert!(!requests[2].tools.is_empty());
+        assert_eq!(requests[2].messages[0].role, Role::System);
+        assert!(requests[2].messages[0]
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str()));
+        assert!(
+            estimate_messages_tokens(&requests[2].messages)
+                < estimate_messages_tokens(&requests[0].messages)
+        );
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Error(_))));
+        assert!(events.contains(&AgentEvent::AssistantComplete(
+            "recovered after overflow".to_string()
+        )));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::TurnStarted(_)))
+                .count(),
+            1
+        );
+        assert_eq!(runtime.turns_used(), 1);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::UsageWithPurpose {
+                purpose: UsagePurpose::Compaction,
+                ..
+            }
+        )));
+        assert_eq!(
+            harness.transcript_types(),
+            ["user_message", "context_compacted", "assistant_message"]
+        );
+        assert_eq!(archive_files(&harness).len(), 1);
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert_eq!(harness.decoded_last_good_context(), runtime.history());
+    }
+
+    #[tokio::test]
+    async fn concurrent_model_edit_during_compaction_wins_and_is_adopted_next() {
+        let harness = Harness::new(Posture::Unsafe);
+        set_context_window(&harness, 40_000);
+        let edited = r#"{"messages":[{"role":"user","content":"model curated context"}]}"#;
+        let provider = MockProvider::editing_summary(
+            vec![
+                Script::Events(vec![
+                    text_delta(&summary_text()),
+                    usage(300, 20),
+                    StreamEvent::Done,
+                ]),
+                Script::Events(vec![text_delta("continued from edit"), StreamEvent::Done]),
+            ],
+            harness.session.context_path(),
+            edited.to_string(),
+        );
+        let runtime = harness.runtime(provider.clone());
+        runtime.inject_user_message(format!("old a {}", text_with_tokens(13_000)));
+        runtime.inject_user_message(format!("old b {}", text_with_tokens(13_000)));
+
+        let mut handle = runtime
+            .spawn_turn("trigger compaction".to_string())
+            .unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "summary call then normal request");
+        assert!(requests[0].tools.is_empty());
+        assert!(!requests[1].tools.is_empty());
+        let messages = &requests[1].messages;
+        assert_eq!(messages[0].content, "model curated context");
+        assert!(!messages.iter().any(|message| message
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str())));
+        assert_eq!(harness.decoded_context(), runtime.history());
+        assert!(runtime
+            .history()
+            .iter()
+            .any(|message| message.content == "model curated context"));
+        assert!(archive_files(&harness).is_empty());
+        let types = harness.transcript_types();
+        assert!(
+            types.iter().any(|kind| kind == "context_edit_loaded"),
+            "{types:?}"
+        );
+        assert!(
+            !types.iter().any(|kind| kind == "context_compacted"),
+            "{types:?}"
+        );
+        assert!(events.contains(&AgentEvent::AssistantComplete(
+            "continued from edit".to_string()
+        )));
     }
 
     fn wait_until_gone(pid: i32, limit: Duration) -> bool {

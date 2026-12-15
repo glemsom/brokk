@@ -20,10 +20,10 @@ use reqwest_eventsource::retry::Never;
 use reqwest_eventsource::{Event, RequestBuilderExt};
 use serde_json::{json, Value};
 
-use crate::config::ProviderConfig;
+use crate::config::{ProviderConfig, WireFormat};
 use crate::provider::{
-    auth, describe_stream_error, ChatMessage, Provider, ProviderRequest, Role, StreamEvent,
-    ToolCall, Usage,
+    auth, decode_context_items, describe_stream_error, ChatMessage, ContextCodecError, ImagePart,
+    Provider, ProviderRequest, Role, StreamEvent, ToolCall, Usage,
 };
 
 /// Integration id Copilot's gateway requires. `copilot-developer-cli` is
@@ -97,6 +97,18 @@ impl Provider for ResponsesProvider {
 
     fn context_window(&self) -> usize {
         self.context_window
+    }
+
+    fn wire_format(&self) -> WireFormat {
+        WireFormat::Responses
+    }
+
+    fn encode_context(&self, messages: &[ChatMessage]) -> Value {
+        encode_context(messages)
+    }
+
+    fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError> {
+        decode_context(bytes)
     }
 
     async fn stream(
@@ -223,6 +235,172 @@ pub fn build_request_body(model: &str, request: &ProviderRequest) -> Value {
     body
 }
 
+/// Encodes conversation messages as the editable Responses-native working
+/// context.
+///
+/// The envelope holds only the flat `input` item array; the system prompt and
+/// tool definitions are deliberately excluded.
+pub fn encode_context(messages: &[ChatMessage]) -> Value {
+    let mut input = Vec::new();
+    for message in messages {
+        push_message(&mut input, message);
+    }
+    json!({ "input": input })
+}
+
+/// Parses and structurally validates an edited Responses-native working
+/// context, regrouping flat assistant/function-call items back into internal
+/// [`ChatMessage`] grouping.
+pub fn decode_context(bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError> {
+    let items = decode_context_items(bytes, "input")?;
+    let mut messages = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        decode_item(&mut messages, item)
+            .map_err(|reason| ContextCodecError::new(format!("input item {index}: {reason}")))?;
+    }
+    Ok(messages)
+}
+
+fn decode_item(messages: &mut Vec<ChatMessage>, value: &Value) -> Result<(), String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "input item must be an object".to_string())?;
+    let item_type = match object.get("type") {
+        Some(Value::String(kind)) if !kind.is_empty() => Some(kind.as_str()),
+        Some(Value::String(_)) => return Err("'type' must be a non-empty string".to_string()),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err("'type' must be a string".to_string()),
+    };
+    match item_type {
+        Some("function_call") => decode_function_call(messages, object),
+        Some("function_call_output") => decode_function_call_output(messages, object),
+        Some("message") | None => decode_role_item(messages, object),
+        Some(other) => Err(format!("unknown input item type {other:?}")),
+    }
+}
+
+fn decode_role_item(
+    messages: &mut Vec<ChatMessage>,
+    object: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let role =
+        match object.get("role").and_then(Value::as_str).ok_or_else(|| {
+            "input item must have a string 'role' or recognized 'type'".to_string()
+        })? {
+            "system" => Role::System,
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            other => return Err(format!("unknown role {other:?}")),
+        };
+    let parts = object
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "role item requires a 'content' array".to_string())?;
+    if parts.is_empty() {
+        return Err("role item 'content' array must not be empty".to_string());
+    }
+    let mut content = String::new();
+    let mut attachments = Vec::new();
+    for part in parts {
+        let part = part
+            .as_object()
+            .ok_or_else(|| "content part must be an object".to_string())?;
+        let kind = part
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "content part requires a string 'type'".to_string())?;
+        match (role, kind) {
+            (Role::System | Role::User, "input_text") | (Role::Assistant, "output_text") => {
+                let text = part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{kind} part requires a string 'text'"))?;
+                content.push_str(text);
+            }
+            (Role::User, "input_image") => {
+                let url = part
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "input_image part requires a string 'image_url'".to_string())?;
+                attachments.push(ImagePart::from_data_url(url)?);
+            }
+            (_, other) => {
+                return Err(format!(
+                    "unsupported content part type {other:?} for role {:?}",
+                    role.as_str()
+                ))
+            }
+        }
+    }
+    messages.push(ChatMessage {
+        role,
+        content,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        attachments,
+    });
+    Ok(())
+}
+
+fn decode_function_call(
+    messages: &mut Vec<ChatMessage>,
+    object: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    if object.contains_key("role") {
+        return Err("function_call item must not have a 'role'".to_string());
+    }
+    let call_id = required_string(object, "call_id", "function_call")?;
+    let name = required_string(object, "name", "function_call")?;
+    let arguments = object
+        .get("arguments")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "function_call requires string 'arguments'".to_string())?;
+    let call = ToolCall {
+        id: call_id.to_string(),
+        name: name.to_string(),
+        arguments: arguments.to_string(),
+    };
+    match messages.last_mut() {
+        Some(last) if last.role == Role::Assistant => last.tool_calls.push(call),
+        _ => messages.push(ChatMessage {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: vec![call],
+            tool_call_id: None,
+            attachments: Vec::new(),
+        }),
+    }
+    Ok(())
+}
+
+fn decode_function_call_output(
+    messages: &mut Vec<ChatMessage>,
+    object: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    if object.contains_key("role") {
+        return Err("function_call_output item must not have a 'role'".to_string());
+    }
+    let call_id = required_string(object, "call_id", "function_call_output")?;
+    let output = object
+        .get("output")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "function_call_output requires string 'output'".to_string())?;
+    messages.push(ChatMessage::tool_result(call_id, output));
+    Ok(())
+}
+
+fn required_string<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    field: &str,
+    item: &str,
+) -> Result<&'a str, String> {
+    object
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{item} requires a non-empty string '{field}'"))
+}
+
 fn push_message(input: &mut Vec<Value>, message: &ChatMessage) {
     match message.role {
         Role::System => {
@@ -339,6 +517,13 @@ impl ResponsesAccumulator {
                     }
                 }
             }
+            "response.refusal.delta" => {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
+                        events.push(StreamEvent::Refusal(delta.to_string()));
+                    }
+                }
+            }
             "response.output_item.added" => self.register_item(&value),
             "response.function_call_arguments.delta" => {
                 if let (Some(item_id), Some(delta)) = (
@@ -360,6 +545,16 @@ impl ResponsesAccumulator {
                 }
             }
             "response.completed" => {
+                if let Some(refusal) = value
+                    .get("response")
+                    .and_then(|response| response.get("refusal"))
+                    .or_else(|| value.get("refusal"))
+                    .and_then(Value::as_str)
+                {
+                    if !refusal.is_empty() {
+                        events.push(StreamEvent::Refusal(refusal.to_string()));
+                    }
+                }
                 events.extend(self.take_unemitted());
                 if let Some(usage) = value
                     .get("response")
@@ -744,6 +939,182 @@ mod tests {
         assert_eq!(input[2]["call_id"], "call_b");
         assert_eq!(input[3]["type"], "function_call_output");
         assert_eq!(input[4]["type"], "function_call_output");
+    }
+
+    fn context_messages() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::text(Role::System, "[harness] note"),
+            ChatMessage::text(Role::User, "hello"),
+            ChatMessage::user_with_images(
+                "what is this?",
+                vec![crate::provider::ImagePart {
+                    mime: "image/png".to_string(),
+                    data_base64: "aGVsbG8=".to_string(),
+                }],
+            ),
+            ChatMessage {
+                role: Role::Assistant,
+                content: "checking".to_string(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "call_1".to_string(),
+                        name: "bash".to_string(),
+                        arguments: r#"{"command":"ls"}"#.to_string(),
+                    },
+                    ToolCall {
+                        id: "call_2".to_string(),
+                        name: "bash".to_string(),
+                        arguments: r#"{"command":"pwd"}"#.to_string(),
+                    },
+                ],
+                tool_call_id: None,
+                attachments: Vec::new(),
+            },
+            ChatMessage::tool_result("call_1", "file.txt"),
+            ChatMessage::tool_result("call_2", "/work"),
+            ChatMessage {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_3".to_string(),
+                    name: "bash".to_string(),
+                    arguments: r#"{"command":"id"}"#.to_string(),
+                }],
+                tool_call_id: None,
+                attachments: Vec::new(),
+            },
+            ChatMessage::tool_result("call_3", "uid=1"),
+        ]
+    }
+
+    #[test]
+    fn context_codec_round_trips_messages_in_native_responses_shape() {
+        let messages = context_messages();
+        let encoded = encode_context(&messages);
+        let items = encoded["input"].as_array().unwrap();
+        assert!(encoded.get("messages").is_none());
+        assert!(encoded.get("instructions").is_none());
+        assert!(encoded.get("tools").is_none());
+
+        assert_eq!(items[0]["role"], "system");
+        assert_eq!(items[0]["content"][0]["type"], "input_text");
+        assert_eq!(items[0]["content"][0]["text"], "[harness] note");
+        assert_eq!(items[1]["role"], "user");
+        assert_eq!(items[1]["content"][0]["type"], "input_text");
+        assert_eq!(items[1]["content"][0]["text"], "hello");
+        assert_eq!(items[2]["role"], "user");
+        assert_eq!(items[2]["content"][1]["type"], "input_image");
+        assert_eq!(
+            items[2]["content"][1]["image_url"],
+            "data:image/png;base64,aGVsbG8="
+        );
+        assert_eq!(items[3]["role"], "assistant");
+        assert_eq!(items[3]["content"][0]["type"], "output_text");
+        assert_eq!(items[3]["content"][0]["text"], "checking");
+        assert_eq!(items[4]["type"], "function_call");
+        assert_eq!(items[4]["call_id"], "call_1");
+        assert_eq!(items[5]["type"], "function_call");
+        assert_eq!(items[5]["call_id"], "call_2");
+        assert_eq!(items[6]["type"], "function_call_output");
+        assert_eq!(items[6]["call_id"], "call_1");
+        assert_eq!(items[6]["output"], "file.txt");
+        assert_eq!(items[7]["type"], "function_call_output");
+        assert_eq!(items[7]["call_id"], "call_2");
+        assert_eq!(items[8]["type"], "function_call");
+        assert_eq!(items[8]["call_id"], "call_3");
+        assert_eq!(items[9]["type"], "function_call_output");
+        assert_eq!(items[9]["call_id"], "call_3");
+
+        let bytes = serde_json::to_vec(&encoded).unwrap();
+        let decoded = decode_context(&bytes).unwrap();
+        assert_eq!(decoded, messages);
+
+        // Re-encoding a decoded context is stable and byte-identical.
+        let reencoded = encode_context(&decoded);
+        assert_eq!(reencoded, encoded);
+        let reencoded_bytes = serde_json::to_vec(&reencoded).unwrap();
+        assert_eq!(decode_context(&reencoded_bytes).unwrap(), messages);
+    }
+
+    #[test]
+    fn context_decode_regroups_flat_assistant_calls_and_accepts_message_type() {
+        let bytes = br#"{"input":[
+            {"type":"message","role":"system","content":[{"type":"input_text","text":"note"}]},
+            {"role":"user","content":[{"type":"input_text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"output_text","text":"working"}]},
+            {"type":"function_call","call_id":"call_a","name":"bash","arguments":"{}"},
+            {"type":"function_call","call_id":"call_b","name":"bash","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_a","output":"a"},
+            {"type":"function_call_output","call_id":"call_b","output":"b"}
+        ]}"#;
+        let messages = decode_context(bytes).unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0], ChatMessage::text(Role::System, "note"));
+        assert_eq!(messages[1], ChatMessage::text(Role::User, "go"));
+        assert_eq!(messages[2].role, Role::Assistant);
+        assert_eq!(messages[2].content, "working");
+        assert_eq!(
+            messages[2]
+                .tool_calls
+                .iter()
+                .map(|call| call.id.as_str())
+                .collect::<Vec<_>>(),
+            ["call_a", "call_b"]
+        );
+        assert_eq!(messages[3], ChatMessage::tool_result("call_a", "a"));
+        assert_eq!(messages[4], ChatMessage::tool_result("call_b", "b"));
+    }
+
+    #[test]
+    fn context_decode_rejects_malformed_json_and_invalid_shapes() {
+        let cases: &[&[u8]] = &[
+            b"not json",
+            b"[]",
+            b"{}",
+            br#"{"messages":[]}"#,
+            br#"{"input":{}}"#,
+            br#"{"input":["x"]}"#,
+            br#"{"input":[{"role":"bogus","content":[{"type":"input_text","text":"x"}]}]}"#,
+            br#"{"input":[{"role":"user","content":"x"}]}"#,
+            br#"{"input":[{"role":"user","content":[]}]}"#,
+            br#"{"input":[{"role":"user","content":[{"type":"output_text","text":"x"}]}]}"#,
+            br#"{"input":[{"role":"assistant","content":[{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}]}]}"#,
+            br#"{"input":[{"role":"user","content":[{"type":"input_text"}]}]}"#,
+            br#"{"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/x.png"}]}]}"#,
+            br#"{"input":[{"type":"function_call","call_id":"","name":"bash","arguments":"{}"}]}"#,
+            br#"{"input":[{"type":"function_call","call_id":"call_1","arguments":"{}"}]}"#,
+            br#"{"input":[{"type":"function_call","call_id":"call_1","name":"bash","arguments":5}]}"#,
+            br#"{"input":[{"type":"function_call_output","call_id":"","output":"x"}]}"#,
+            br#"{"input":[{"type":"function_call_output","call_id":"call_1"}]}"#,
+            br#"{"input":[{"type":"unknown","role":"user"}]}"#,
+            br#"{"input":[{"type":"function_call","role":"user","call_id":"call_1","name":"bash","arguments":"{}"}]}"#,
+        ];
+        for bytes in cases {
+            assert!(
+                decode_context(bytes).is_err(),
+                "should reject {}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn responses_provider_advertises_and_uses_the_responses_codec() {
+        let env_name = "BROKK_TEST_RESPONSES_CODEC_KEY";
+        std::env::set_var(env_name, "test-key");
+        let config = ProviderConfig {
+            wire_format: WireFormat::Responses,
+            api_key_env: env_name.to_string(),
+            ..Default::default()
+        };
+        let provider = ResponsesProvider::new(&config).unwrap();
+        assert_eq!(provider.wire_format(), WireFormat::Responses);
+        let messages = context_messages();
+        let encoded = provider.encode_context(&messages);
+        assert!(encoded.get("input").is_some());
+        assert!(encoded.get("messages").is_none());
+        let bytes = serde_json::to_vec(&encoded).unwrap();
+        assert_eq!(provider.decode_context(&bytes).unwrap(), messages);
     }
 
     #[test]

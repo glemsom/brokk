@@ -17,8 +17,8 @@ use url::Url;
 
 use crate::config::ProviderConfig;
 use crate::provider::{
-    auth, describe_stream_error, ChatMessage, Provider, ProviderRequest, Role, StreamEvent,
-    ToolCall, Usage,
+    auth, decode_context_items, describe_stream_error, ChatMessage, ContextCodecError, ImagePart,
+    Provider, ProviderRequest, Role, StreamEvent, ToolCall, Usage,
 };
 
 /// OpenAI-compatible chat/completions provider.
@@ -206,6 +206,142 @@ pub fn build_request_body(model: &str, request: &ProviderRequest) -> Value {
     body
 }
 
+/// Encodes conversation messages as the editable Chat-native working context.
+///
+/// The envelope holds only the message array; the system prompt and tool
+/// definitions are deliberately excluded.
+pub fn encode_context(messages: &[ChatMessage]) -> Value {
+    json!({
+        "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
+    })
+}
+
+/// Parses and structurally validates an edited Chat-native working context.
+pub fn decode_context(bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError> {
+    decode_context_items(bytes, "messages")?
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            decode_message(item)
+                .map_err(|reason| ContextCodecError::new(format!("message {index}: {reason}")))
+        })
+        .collect()
+}
+
+fn decode_message(value: &Value) -> Result<ChatMessage, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "message item must be an object".to_string())?;
+    let role = match object
+        .get("role")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "message item must have a string 'role'".to_string())?
+    {
+        "system" => Role::System,
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
+        "tool" => Role::Tool,
+        other => return Err(format!("unknown role {other:?}")),
+    };
+
+    let mut content = String::new();
+    let mut attachments = Vec::new();
+    match object.get("content") {
+        Some(Value::String(text)) => content = text.clone(),
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                let part = part
+                    .as_object()
+                    .ok_or_else(|| "content part must be an object".to_string())?;
+                match part.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        let text = part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "text part requires a string 'text'".to_string())?;
+                        content.push_str(text);
+                    }
+                    Some("image_url") => {
+                        let url = part
+                            .get("image_url")
+                            .and_then(|image| image.get("url"))
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                "image_url part requires a string 'image_url.url'".to_string()
+                            })?;
+                        attachments.push(ImagePart::from_data_url(url)?);
+                    }
+                    Some(other) => return Err(format!("unknown content part type {other:?}")),
+                    None => return Err("content part requires a string 'type'".to_string()),
+                }
+            }
+        }
+        Some(_) => return Err("'content' must be a string or an array of parts".to_string()),
+        None => {}
+    }
+
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = object.get("tool_calls") {
+        let calls = calls
+            .as_array()
+            .ok_or_else(|| "'tool_calls' must be an array".to_string())?;
+        for call in calls {
+            let call = call
+                .as_object()
+                .ok_or_else(|| "tool call must be an object".to_string())?;
+            if let Some(kind) = call.get("type").and_then(Value::as_str) {
+                if kind != "function" {
+                    return Err(format!("unsupported tool call type {kind:?}"));
+                }
+            }
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "tool call requires a non-empty string 'id'".to_string())?;
+            let function = call
+                .get("function")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "tool call requires a 'function' object".to_string())?;
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| "tool call function requires a non-empty 'name'".to_string())?;
+            let arguments = function
+                .get("arguments")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "tool call function requires string 'arguments'".to_string())?;
+            tool_calls.push(ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: arguments.to_string(),
+            });
+        }
+    }
+
+    if object.get("content").is_none() && tool_calls.is_empty() {
+        return Err("message must have 'content' or 'tool_calls'".to_string());
+    }
+
+    let tool_call_id = match object.get("tool_call_id") {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err("'tool_call_id' must be a non-empty string".to_string()),
+    };
+    if role == Role::Tool && tool_call_id.is_none() {
+        return Err("tool message requires 'tool_call_id'".to_string());
+    }
+
+    Ok(ChatMessage {
+        role,
+        content,
+        tool_calls,
+        tool_call_id,
+        attachments,
+    })
+}
+
 fn message_json(message: &ChatMessage) -> Value {
     let mut object = Map::new();
     object.insert("role".to_string(), json!(message.role.as_str()));
@@ -315,6 +451,11 @@ impl ChatAccumulator {
                         events.push(StreamEvent::TextDelta(content.to_string()));
                     }
                 }
+                if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+                    if !refusal.is_empty() {
+                        events.push(StreamEvent::Refusal(refusal.to_string()));
+                    }
+                }
                 if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for call in tool_calls {
                         self.push_tool_call(call);
@@ -322,6 +463,10 @@ impl ChatAccumulator {
                 }
             }
 
+            let finish_reason = first.get("finish_reason").and_then(Value::as_str);
+            if finish_reason == Some("content_filter") {
+                events.push(StreamEvent::Refusal("content_filter".to_string()));
+            }
             let finished = first
                 .get("finish_reason")
                 .map(|reason| !reason.is_null())
@@ -594,6 +739,113 @@ mod tests {
         let body = build_request_body("gpt-test", &request());
         assert_eq!(body["messages"][1]["content"], "hello");
         assert!(body["messages"][1]["content"].is_string());
+    }
+
+    fn context_messages() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::text(Role::User, "hello"),
+            ChatMessage::text(Role::System, "[harness] note"),
+            ChatMessage::user_with_images(
+                "what is this?",
+                vec![crate::provider::ImagePart {
+                    mime: "image/png".to_string(),
+                    data_base64: "aGVsbG8=".to_string(),
+                }],
+            ),
+            ChatMessage {
+                role: Role::Assistant,
+                content: "checking".to_string(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "call_1".to_string(),
+                        name: "bash".to_string(),
+                        arguments: r#"{"command":"ls"}"#.to_string(),
+                    },
+                    ToolCall {
+                        id: "call_2".to_string(),
+                        name: "bash".to_string(),
+                        arguments: r#"{"command":"pwd"}"#.to_string(),
+                    },
+                ],
+                tool_call_id: None,
+                attachments: Vec::new(),
+            },
+            ChatMessage::tool_result("call_1", "file.txt"),
+            ChatMessage::tool_result("call_2", "/work"),
+        ]
+    }
+
+    #[test]
+    fn context_codec_round_trips_messages_in_native_chat_shape() {
+        let messages = context_messages();
+        let encoded = encode_context(&messages);
+        let items = encoded["messages"].as_array().unwrap();
+        assert_eq!(items.len(), messages.len());
+        assert!(encoded.get("system").is_none());
+        assert!(encoded.get("tools").is_none());
+        assert_eq!(items[0]["role"], "user");
+        assert_eq!(items[0]["content"], "hello");
+        assert!(items[0]["content"].is_string());
+        assert_eq!(items[1]["role"], "system");
+        assert_eq!(items[1]["content"], "[harness] note");
+        assert_eq!(items[2]["content"][0]["type"], "text");
+        assert_eq!(items[2]["content"][1]["type"], "image_url");
+        assert_eq!(
+            items[2]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,aGVsbG8="
+        );
+        assert_eq!(items[3]["role"], "assistant");
+        assert_eq!(items[3]["content"], "checking");
+        assert_eq!(items[3]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(items[3]["tool_calls"][1]["id"], "call_2");
+        assert_eq!(items[4]["role"], "tool");
+        assert_eq!(items[4]["tool_call_id"], "call_1");
+        assert_eq!(items[5]["tool_call_id"], "call_2");
+
+        let bytes = serde_json::to_vec(&encoded).unwrap();
+        assert_eq!(decode_context(&bytes).unwrap(), messages);
+    }
+
+    #[test]
+    fn context_codec_round_trips_tool_call_only_assistant_message() {
+        let messages = vec![ChatMessage {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "call_1".to_string(),
+                name: "bash".to_string(),
+                arguments: "{}".to_string(),
+            }],
+            tool_call_id: None,
+            attachments: Vec::new(),
+        }];
+        let bytes = serde_json::to_vec(&encode_context(&messages)).unwrap();
+        assert_eq!(decode_context(&bytes).unwrap(), messages);
+    }
+
+    #[test]
+    fn context_decode_rejects_malformed_json_and_invalid_shapes() {
+        let cases: &[&[u8]] = &[
+            b"not json",
+            b"[]",
+            b"{}",
+            br#"{"messages":{}}"#,
+            br#"{"messages":[{"role":"bogus","content":"x"}]}"#,
+            br#"{"messages":[{"role":"user","content":42}]}"#,
+            br#"{"messages":[{"role":"tool","content":"x"}]}"#,
+            br#"{"messages":[{"role":"assistant","tool_calls":[{"id":"","type":"function","function":{"name":"bash","arguments":"{}"}}]}]}"#,
+            br#"{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":5}}]}]}"#,
+            br#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/x.png"}}]}]}"#,
+            br#"{"messages":[{"role":"user","content":[{"type":"unknown","text":"x"}]}]}"#,
+            br#"{"messages":[{"role":"user","content":[{"type":"text"}]}]}"#,
+        ];
+        for bytes in cases {
+            assert!(
+                decode_context(bytes).is_err(),
+                "should reject {}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
     }
 
     #[test]

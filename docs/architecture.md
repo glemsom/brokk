@@ -36,7 +36,8 @@ architecture as implemented; product behavior lives in
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
-| `src/agent.rs` | agent loop, turn state, streaming, interrupt |
+| `src/agent.rs` | agent loop, turn state, streaming, interrupt, compaction orchestration |
+| `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
 | `src/prompt.rs`, `templates/` | versioned system prompt template |
 | `src/skills.rs` | skill loader, frontmatter, catalog, activation payload |
@@ -144,6 +145,10 @@ impl Session {
     pub fn output_dir(&self) -> PathBuf;              // <dir>/output
     pub fn transcript_path(&self) -> PathBuf;         // <dir>/transcript.jsonl
     pub fn socket_path(&self) -> PathBuf;             // <dir>/brokk.sock
+    pub fn context_path(&self) -> PathBuf;            // <dir>/context.json (editable working context)
+    pub fn context_last_good_path(&self) -> PathBuf;  // <dir>/context.last-good.json
+    pub fn context_codec_path(&self) -> PathBuf;      // <dir>/context.codec.json (codec sidecar)
+    pub fn context_archive_path(&self, id: &str) -> PathBuf; // <dir>/context.archive-<id>.json
     pub fn skill_activations(&self) -> &SkillActivations;
     pub fn record(&self, event: &TranscriptEvent) -> Result<()>; // one JSONL line
 }
@@ -168,8 +173,26 @@ pub enum TranscriptEvent {
                  height: u32, path: String, origin: String },
     Error { ts: String, message: String },
     Notice { ts: String, message: String },
+    ContextEditLoaded { ts: String, messages: u64 },
+    ContextEditRejected { ts: String, reason: String },
+    ContextEditReverted { ts: String, reason: String },
+    ContextRestored { ts: String, reason: String },
+    ContextCompacted { ts: String, archive: String, summary_input_tokens: u64,
+                       summary_output_tokens: u64,
+                       summary_cached_tokens: Option<u64> /* serde default None */ },
 }
 ```
+
+The editable working-context file is separate from the append-only audit
+transcript: the transcript records what actually happened, while
+`context.json` is the model's working memory. `ContextEditLoaded`,
+`ContextEditRejected`, `ContextEditReverted`, `ContextRestored`, and
+`ContextCompacted` are additive events emitted only when a model edit is
+detected, rejected/reverted, the runtime restores last-good, or last-resort
+compaction succeeds; old transcripts without them remain readable.
+`ContextCompacted` records the original-context archive reference and the
+summary call's provider-reported usage. `context.last-good.json` and archive
+snapshots are session-scoped recovery artifacts.
 
 `Attachment` records metadata and the stored path only; image bytes are never
 embedded in the transcript.
@@ -400,17 +423,28 @@ pub struct Usage {
     pub cached_tokens: Option<u64>,
 }
 
+pub enum UsagePurpose { Normal, Compaction }
+
 pub enum StreamEvent {
     TextDelta(String),
+    Refusal(String),           // provider refusal / content filter
     ToolCall(ToolCall),        // complete call, emitted once
     Usage(Usage),
     Done,
 }
 
+pub struct ContextCodecError { /* Display message */ }
+
 #[async_trait::async_trait]
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     fn context_window(&self) -> usize;
+    // Native wire format; identifies the working-context codec (defaults to Chat).
+    fn wire_format(&self) -> WireFormat;
+    // Editable working-context codec, owned by the adapter boundary. Defaults
+    // to the Chat native schema so test providers inherit it.
+    fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value;
+    fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError>;
     async fn stream(
         &self,
         request: ProviderRequest,
@@ -419,6 +453,21 @@ pub trait Provider: Send + Sync {
     ) -> anyhow::Result<()>;
 }
 ```
+
+`encode_context` emits an envelope object with only the conversation items in
+the active wire format's native message schema (no system prompt, no tool
+definitions): `{"messages": [...]}` for Chat and `{"input": [...]}` for
+Responses. `decode_context` structurally validates the shape before the runtime
+adopts it. The Chat codec is `provider::chat::{encode_context, decode_context}`:
+each item is the same native `role`/`content`/`tool_calls`/`tool_call_id` shape
+sent to `chat/completions`, with image content parts round-tripping as `data:`
+URLs. The Responses codec is `provider::responses::{encode_context,
+decode_context}`: system/user/assistant role items with `input_text`/
+`output_text`/`input_image` parts plus flat `function_call` and
+`function_call_output` items; decoding regroups an assistant role item and its
+adjacent `function_call` items (or a run of call-only items) into one internal
+assistant message with `tool_calls`, and each `function_call_output` into a tool
+result, so re-encoding is stable and preserves call ids and pairing.
 
 `provider::build(&ProviderConfig, &Session) -> anyhow::Result<Arc<dyn Provider>>`
 picks the adapter from `wire_format`.
@@ -455,6 +504,7 @@ pub enum AgentEvent {
     ToolCallStarted { call_id: String, command: String, timeout_secs: u64 },
     ToolCallFinished { call_id: String, outcome: BashOutcome },
     Usage(Usage),
+    UsageWithPurpose { usage: Usage, purpose: UsagePurpose },
     Error(String),
     Notice(String),
     Done,
@@ -504,7 +554,96 @@ harness note via `prompt::catalog_update_note` only if the catalog differs from
 the last delivered one. The note is model context only, never a UI block or
 audit transcript event; an in-flight prompt is never mutated, unchanged
 catalogs produce no note, and each runtime (main or subagent) has independent
-delivered/current catalog state. Multiple `bash` calls in one response run
+delivered/current catalog state.
+
+Each runtime owns its session's editable working context at
+`Session::context_path()`. At every provider-call boundary and after each round
+(including after tool calls, before the meter note is appended) the runtime
+compares the file's byte hash with the hash of the bytes it last wrote/loaded.
+Unchanged files are not parsed. A changed file is decoded with the active
+provider codec:
+- Valid edit: the decoded array replaces the earlier history, while items
+  appended since the last sync (`history[context_saved_len..]`, e.g. the current
+  prompt, assistant narration, and tool results) are preserved after it. Native
+  image parts inserted into the file are decoded into `ChatMessage::attachments`
+  and appear as native image parts in the next request; a later edit removing
+  them removes them from the next request. A short `Role::System` `[harness]`
+  loaded note is appended, `ContextEditLoaded` is recorded, `usage_base` is
+  invalidated, and the file is atomically rewritten to the new history.
+- Vision gate: when the active provider's frozen `provider_config.vision` is
+  false, an edit whose decoded messages contain any image attachments is
+  rejected at adoption (same path as a malformed edit) with a `[harness]` note
+  explaining that vision is disabled, previous context kept, `ContextEditRejected`
+  recorded, and the working file restored so the edit is not re-read in a loop.
+- Malformed or structurally invalid edit: the previous context is kept, a
+  `[harness]` rejection note with the reason is appended, `ContextEditRejected`
+  is recorded, and the file is atomically rewritten from the previous history so
+  the bad edit is not re-read in a loop.
+- Provider/wire-format switch: the runtime tracks the provider identity
+  (provider name, wire format, model, base URL) that last wrote the file in a
+  sibling codec sidecar (`Session::context_codec_path()`), outside the context
+  message envelope. At the next prompt after a change (including after a
+  crash/resume in a new runtime) it re-serializes the current internal history
+  into the new native schema and atomically overwrites the working file before
+  the edit check, so a stale edit or old-schema working file written for the
+  previous format is never interpreted or adopted as the new format.
+
+The harness also keeps a separate last accepted context snapshot at
+`Session::context_last_good_path()`, written atomically alongside the working
+file whenever the live history contains no unverified model edit. Adopting a
+valid edit does not advance last-good until the provider completes a call with
+that context; only then does the edit become last-good. If the provider rejects
+an adopted edit with an API validation failure (conservative, mutually
+exclusive classifier over provider error text: message/tool-shape validation
+wording such as invalid role, message, content, or tool call; generic HTTP
+400/422 errors and context-overflow errors are excluded), the runtime
+restores last-good while preserving the current turn's appended items, appends a
+`Role::System` `[harness]` note containing the rejection reason, records
+`ContextEditReverted` and `ContextRestored`, rewrites the working file, and
+retries the provider call once within the same turn (no extra `TurnStarted`,
+turn slot, assistant commit, usage application, or meter note). A rejection of
+the restored context is not retried again and surfaces through the normal
+`Error` + `Done` path. Context-overflow errors take precedence over edit
+rejection: they drive compaction/stop and never revert a pending edit. If the
+working file is corrupted when loading/resuming a runtime (and the codec sidecar
+still matches), the runtime falls back to last-good (preserving items appended
+during the current turn) and records `ContextRestored`.
+
+The runtime atomically writes the current conversation (excluding system prompt
+and tool definitions) after each round so the file matches what will be sent
+next. Harness edit notes are model context only: they are never UI transcript
+blocks or fake user/assistant audit lines. Each subagent runtime has its own
+session and therefore its own independent working-context file and prompt path.
+
+Last-resort compaction is a fallback, not a default threshold policy. It is
+attempted only when the next request estimate reaches the compaction threshold
+(`min(~90% stop threshold, window - 16K reserve)` when the window is larger than
+the 16K reserve) or when the provider reports a context-overflow error, and is
+skipped for tiny windows so the existing ~90% stop notice remains the backstop.
+`src/compaction.rs` owns the pure planner (`plan_compaction`), summary-input
+serializer (`summary_input`), summary-message formatter (`format_summary_message`),
+and summary validation (`validate_summary`). Cuts never split a tool call from
+its result, prefer user-message boundaries, keep a recent verbatim tail within
+the ~20K budget, and leave a non-empty summarizable prefix. The summary call is
+an isolated tool-free provider request with its own system prompt; its text is
+not emitted as UI/audit assistant messages, it does not consume a turn slot or
+increment `turns_used`, and its usage is added to the runtime's cumulative spend
+and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
+(without anchoring `usage_base` or overwriting the task context gauge). Empty,
+incomplete (no `Done`), refused, tool-calling, or non-shrinking summaries are
+rejected and leave the original context untouched. On success the original
+context is archived atomically at `Session::context_archive_path`, the
+summarized prefix is replaced by one `Role::System` summary message with
+prefix/suffix markers followed by the kept recent native messages, `usage_base`
+is reset, the working file and last-good snapshot are rewritten, and a
+`ContextCompacted` audit event records the archive reference and summary usage.
+A concurrent model edit to the working file (or any in-memory history mutation)
+during the summary call wins: compaction discards its result without archiving
+or replacing, and the next loop iteration adopts the edit. A provider overflow
+error triggers the same compaction path and retries the provider call once on
+success; failure keeps the original context and surfaces the normal stop/error
+backstop.
+Multiple `bash` calls in one response run
 sequentially. Each call's `BashOutcome` is
 recorded and fed back as a `Tool` message. The loop enforces the session
 agent-turn cap before every provider request (notice, no provider call) and the
@@ -1362,8 +1501,11 @@ cannot cover it.
 ### prompt and skills
 
 - `templates/system_prompt.md` is versioned and rendered with workspace,
-  branch, date, escape-hatch docs, sandbox writable paths, posture, network
-  description, write scope, trust boundaries, and turn-termination wording.
+  branch, date, the session's absolute editable context-file path, escape-hatch
+  docs, sandbox writable paths, posture, network description, write scope, trust
+  boundaries, and turn-termination wording. The working-context section states
+  the mechanism only (valid edits adopted next call, malformed edits rejected)
+  and gives no prescriptive pruning advice.
   Project instructions and the skill catalog are intentionally not embedded in
   the system prompt. Both prompt profiles come from the same template via
   `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the mechanism
@@ -1374,7 +1516,7 @@ cannot cover it.
   prompt is deliberately byte-stable and free of instructions/catalog, those
   profile snapshots compose the stable system prompt with the matching initial
   context message so full and empty fixtures reflect real rendered output and
-  visibly differ. `prompt::system_prompt(workspace, sandbox, profile)` renders
+  visibly differ. `prompt::system_prompt(workspace, sandbox, context_path, profile)` renders
   the stable system prompt at startup and on explicit workspace/sandbox/profile
   changes; `PromptContext` + `render(context, profile)` expose the same
   renderer to tests. `prompt::initial_context(instructions, catalog)` is the

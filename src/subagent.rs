@@ -311,8 +311,12 @@ impl SubagentManager {
         // Snapshot the config at spawn time: a later settings change belongs to
         // the main agent and must not leak into this job. The prompt profile is
         // inherited from this frozen config.
-        let system_prompt =
-            crate::prompt::system_prompt(&self.params.workspace, &sandbox, config.prompt_profile);
+        let system_prompt = crate::prompt::system_prompt(
+            &self.params.workspace,
+            &sandbox,
+            &session.context_path(),
+            config.prompt_profile,
+        );
         // Each subagent gets its own fresh initial context message built from
         // the spawn-frozen instruction set and the current shared skills
         // catalog; it never shares or mutates the parent runtime's history.
@@ -1548,6 +1552,111 @@ mod tests {
                 "{transcript}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn each_subagent_runtime_has_its_own_editable_context_file() {
+        let provider = RecordingProvider::new();
+        let harness = Harness::new(provider.clone());
+
+        let parent_session =
+            Session::create_in(&harness._tmp.path().join("parent-sessions")).unwrap();
+        let parent_dir = parent_session.dir().to_path_buf();
+        let parent_config = Config {
+            provider: crate::config::ProviderConfig {
+                context_window: 200_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let parent_sandbox = Sandbox::with_brokk_exe(
+            &parent_config,
+            &harness.workspace,
+            parent_session.dir(),
+            Posture::Unsafe,
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let factory_provider = provider.clone();
+        let parent_system_prompt = crate::prompt::system_prompt(
+            &harness.workspace,
+            &parent_sandbox,
+            &parent_session.context_path(),
+            crate::config::PromptProfile::Lean,
+        );
+        let parent = AgentRuntime::new(
+            AgentParams {
+                provider_factory: Arc::new(move |_config, _session| Ok(factory_provider.clone())),
+                sandbox: Arc::new(parent_sandbox),
+                session: parent_session,
+                config: Arc::new(RwLock::new(parent_config)),
+                initial_context: "parent context".to_string(),
+                skills_catalog: crate::prompt::empty_catalog(),
+            },
+            parent_system_prompt,
+        );
+        let mut handle = parent.spawn_turn("parent prompt".to_string()).unwrap();
+        while let Some(event) = handle.events.recv().await {
+            if matches!(event, AgentEvent::Done) {
+                break;
+            }
+        }
+        handle.join.await.unwrap();
+
+        let parent_context_path = parent_dir.join("context.json");
+        let parent_context_before = std::fs::read_to_string(&parent_context_path).unwrap();
+        assert!(parent_context_before.contains("parent prompt"));
+        assert!(parent
+            .system_prompt()
+            .contains(&parent_context_path.display().to_string()));
+
+        let first = harness.manager.spawn("first child".to_string()).unwrap();
+        harness.manager.wait(&first.id).await.unwrap();
+        let second = harness.manager.spawn("second child".to_string()).unwrap();
+        harness.manager.wait(&second.id).await.unwrap();
+
+        assert_ne!(first.session_dir, second.session_dir);
+        assert_ne!(first.session_dir, parent_dir);
+        assert_ne!(second.session_dir, parent_dir);
+        let first_context =
+            std::fs::read_to_string(first.session_dir.join("context.json")).unwrap();
+        let second_context =
+            std::fs::read_to_string(second.session_dir.join("context.json")).unwrap();
+        assert!(first_context.contains("first child"), "{first_context}");
+        assert!(
+            !first_context.contains("parent prompt") && !first_context.contains("second child"),
+            "{first_context}"
+        );
+        assert!(second_context.contains("second child"), "{second_context}");
+        assert!(
+            !second_context.contains("parent prompt") && !second_context.contains("first child"),
+            "{second_context}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&parent_context_path).unwrap(),
+            parent_context_before,
+            "subagents must not mutate the parent working context"
+        );
+
+        let requests = provider
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0]
+            .system
+            .contains(&parent_context_path.display().to_string()));
+        assert!(requests[1]
+            .system
+            .contains(&first.session_dir.join("context.json").display().to_string()));
+        assert!(requests[2].system.contains(
+            &second
+                .session_dir
+                .join("context.json")
+                .display()
+                .to_string()
+        ));
     }
 
     #[tokio::test]
