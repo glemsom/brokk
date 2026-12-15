@@ -223,7 +223,7 @@ impl Session {
 }
 
 /// One self-describing transcript line, tagged with `"type"`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TranscriptEvent {
     /// A message typed by the user.
@@ -249,7 +249,7 @@ pub enum TranscriptEvent {
         lines: u64,
         truncated: bool,
         #[serde(default)]
-        elapsed_secs: u64,
+        elapsed_secs: f64,
     },
     /// A skill invocation (`/name` or `brokk ctl skill`).
     ///
@@ -325,7 +325,7 @@ impl TranscriptEvent {
         bytes: u64,
         lines: u64,
         truncated: bool,
-        elapsed_secs: u64,
+        elapsed_secs: f64,
     ) -> Self {
         Self::ToolResult {
             ts: now(),
@@ -543,7 +543,17 @@ mod tests {
             ),
             (
                 "tool_result",
-                TranscriptEvent::tool_result("call-1", Some(0), "hi\n", true, None, 3, 1, false, 2),
+                TranscriptEvent::tool_result(
+                    "call-1",
+                    Some(0),
+                    "hi\n",
+                    true,
+                    None,
+                    3,
+                    1,
+                    false,
+                    2.0,
+                ),
             ),
             (
                 "skill_invoked",
@@ -586,7 +596,7 @@ mod tests {
             TranscriptEvent::user_message("u"),
             TranscriptEvent::assistant_message("a"),
             TranscriptEvent::tool_call("id", "true", 1),
-            TranscriptEvent::tool_result("id", None, "", false, None, 0, 0, false, 0),
+            TranscriptEvent::tool_result("id", None, "", false, None, 0, 0, false, 0.0),
             TranscriptEvent::skill_invoked("s", "/p", "workspace", 0),
             TranscriptEvent::attachment("id", "image/png", 1, 2, 3, "/p", "paste"),
             TranscriptEvent::error("e"),
@@ -616,7 +626,7 @@ mod tests {
             52,
             4,
             true,
-            7,
+            7.25,
         );
         session.record(&event).unwrap();
 
@@ -632,7 +642,7 @@ mod tests {
         assert_eq!(value["bytes"], 52);
         assert_eq!(value["lines"], 4);
         assert_eq!(value["truncated"], true);
-        assert_eq!(value["elapsed_secs"], 7);
+        assert_eq!(value["elapsed_secs"], 7.25);
     }
 
     #[test]
@@ -653,7 +663,7 @@ mod tests {
                 bytes: 3,
                 lines: 1,
                 truncated: false,
-                elapsed_secs: 0,
+                elapsed_secs: 0.0,
             }
         );
     }

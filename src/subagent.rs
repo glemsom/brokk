@@ -1249,6 +1249,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subagent_bash_uses_shared_timeout_clamp_and_elapsed_reporting() {
+        let provider = ScriptedProvider::new(vec![
+            Script::Events(vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call-1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: json!({
+                        "command": "sleep 0.1; echo ok",
+                        "timeout": 99_999
+                    })
+                    .to_string(),
+                }),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text("done"), StreamEvent::Done]),
+        ]);
+        let mut harness = Harness::new(provider);
+        let spawned = harness
+            .manager
+            .spawn("run a long-timeout bash call".to_string())
+            .unwrap();
+        let answer = harness.manager.wait(&spawned.id).await.unwrap();
+        assert_eq!(answer, "done");
+
+        let transcript =
+            std::fs::read_to_string(spawned.session_dir.join("transcript.jsonl")).unwrap();
+        let events: Vec<Value> = transcript
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let call = events
+            .iter()
+            .find(|event| event["type"] == "tool_call")
+            .expect("tool_call event");
+        assert_eq!(
+            call["timeout_secs"],
+            json!(crate::sandbox::MAX_TIMEOUT_SECS)
+        );
+        let result = events
+            .iter()
+            .find(|event| event["type"] == "tool_result")
+            .expect("tool_result event");
+        let output = result["output"].as_str().expect("tool output");
+        assert!(output.starts_with("exit code: 0 · elapsed "), "{output}");
+        assert!(output.contains("\n\nok\n"), "{output}");
+        let elapsed_secs = result["elapsed_secs"].as_f64().expect("elapsed seconds");
+        assert!(elapsed_secs >= 0.1, "elapsed_secs {elapsed_secs}");
+        let _ = harness.drain_spawned();
+    }
+
+    #[tokio::test]
     async fn unknown_job_ids_are_method_errors() {
         let harness = Harness::new(Arc::new(HangingProvider));
         assert!(harness.manager.status("nope").is_err());

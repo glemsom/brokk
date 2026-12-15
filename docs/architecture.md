@@ -154,7 +154,7 @@ pub enum TranscriptEvent {
     ToolCall { ts: String, call_id: String, command: String, timeout_secs: u64 },
     ToolResult { ts: String, call_id: String, exit_code: Option<i32>, output: String,
                  inline: bool, path: Option<String>, bytes: u64, lines: u64, truncated: bool,
-                 elapsed_secs: u64 /* serde default 0 for old transcripts */ },
+                 elapsed_secs: f64 /* fractional seconds; serde default 0.0 */ },
     // bytes = delivered text size (canonical payload or already-active note)
     SkillInvoked { ts: String, name: String, path: String, source: String, bytes: u64 },
     Attachment { ts: String, id: String, mime: String, bytes: u64, width: u32,
@@ -341,6 +341,9 @@ pub async fn execute(
     seq: usize,
     cancel: tokio_util::sync::CancellationToken,
 ) -> crate::error::Result<BashOutcome>;
+
+/// Formats a wall-clock duration for model-facing results, e.g. "0.25s".
+pub fn format_elapsed(elapsed: Duration) -> String;
 
 pub const INLINE_CAP_BYTES: usize = 32 * 1024;
 pub const CAPTURE_CAP_BYTES: u64 = 64 * 1024 * 1024;
