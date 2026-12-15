@@ -549,10 +549,17 @@ Unchanged files are not parsed. A changed file is decoded with the active
 provider codec:
 - Valid edit: the decoded array replaces the earlier history, while items
   appended since the last sync (`history[context_saved_len..]`, e.g. the current
-  prompt, assistant narration, and tool results) are preserved after it. A short
-  `Role::System` `[harness]` loaded note is appended, `ContextEditLoaded` is
-  recorded, `usage_base` is invalidated, and the file is atomically rewritten to
-  the new history.
+  prompt, assistant narration, and tool results) are preserved after it. Native
+  image parts inserted into the file are decoded into `ChatMessage::attachments`
+  and appear as native image parts in the next request; a later edit removing
+  them removes them from the next request. A short `Role::System` `[harness]`
+  loaded note is appended, `ContextEditLoaded` is recorded, `usage_base` is
+  invalidated, and the file is atomically rewritten to the new history.
+- Vision gate: when the active provider's frozen `provider_config.vision` is
+  false, an edit whose decoded messages contain any image attachments is
+  rejected at adoption (same path as a malformed edit) with a `[harness]` note
+  explaining that vision is disabled, previous context kept, `ContextEditRejected`
+  recorded, and the working file restored so the edit is not re-read in a loop.
 - Malformed or structurally invalid edit: the previous context is kept, a
   `[harness]` rejection note with the reason is appended, `ContextEditRejected`
   is recorded, and the file is atomically rewritten from the previous history so
