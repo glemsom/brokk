@@ -443,7 +443,6 @@ pub struct AgentParams {
     pub sandbox: Arc<Sandbox>,
     pub session: Session,
     pub config: Arc<RwLock<Config>>,       // turn cap + provider/model/context_window
-    pub system_prompt: String,             // stable for the runtime (except explicit env/profile updates)
     pub initial_context: String,           // one harness-generated message: instructions + catalog
     pub skills_catalog: String,            // catalog already delivered in initial_context
 }
@@ -470,7 +469,7 @@ pub struct AgentHandle {
 pub struct AgentRuntime { /* Arc<Mutex<state>>, params */ }
 
 impl AgentRuntime {
-    pub fn new(params: AgentParams) -> Self;
+    pub fn new(params: AgentParams, system_prompt: impl Into<String>) -> Self;
     pub fn spawn_turn(&self, prompt: String) -> anyhow::Result<AgentHandle>; // Err if busy
     pub fn spawn_turn_with_attachments(&self, prompt: String,
         attachments: Vec<ImagePart>) -> anyhow::Result<AgentHandle>;
@@ -560,7 +559,7 @@ pub struct TuiDeps {
     pub system_prompt: String,             // rendered prompt for the main agent
     pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
     pub skill_invocations: Option<mpsc::UnboundedReceiver<SkillInvocation>>,
-    pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this
+    pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this; subagent manager shares it
     pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
 }
@@ -582,6 +581,8 @@ events update only that tab, so one agent can never overwrite another's context
 gauge. Subagent tabs capture their spawn-frozen model, context window, and turn
 cap along with their own session id/temp in `SubagentTabInfo`.
 
+Saving settings updates the main runtime's sandbox/system prompt; subagent
+tabs are spawn-frozen and keep their original system prompt and sandbox.
 The settings pane edits provider name, base URL, model, wire format, context
 window, session turn cap, the vision toggle, extra writable paths, the skills
 toggle, the `AGENTS.md` toggle, terminal color takeover, graphics (`auto`/`off`), motion
@@ -1345,10 +1346,15 @@ cannot cover it.
   handlers each carry a notifier tagged with their session id, feeding the
   TUI's per-tab skills. Each subagent session has its own activation set, so
   main and subagent activations never leak into each other.
-- Each subagent gets its own `Session` (own temp dir + socket) and a config
-  snapshot taken at spawn time, so later main-agent settings changes do not
-  leak into running or follow-up subagent turns. The server for a subagent's
-  socket rejects `subagent` (depth 1). Max 4 concurrent jobs.
+- Each subagent gets its own `Session` (own temp dir + socket), a config
+  snapshot, and a rendered system prompt/sandbox taken at spawn time, so later
+  main-agent settings changes do not leak into running or follow-up subagent
+  turns. `SubagentManagerParams.skills` shares the TUI's live `SkillLoader`:
+  each spawn reads the current catalog for its initial context, while existing
+  subagent runtimes in TUI tabs receive the rescan catalog through
+  `set_skill_catalog` and deliver an independent update note at their next turn
+  boundary. The server for a subagent's socket rejects `subagent` (depth 1).
+  Max 4 concurrent jobs.
 - `subagent --wait` blocks up to the bash call timeout; Esc kills the wait,
   not the job. A failed job's wait is a method error (exit 1) carrying the
   failure message, never a successful empty answer.
@@ -1363,22 +1369,28 @@ cannot cover it.
   `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the mechanism
   and security/trust boundaries, while `guided` adds the working-efficiency
   guidance (including the composable tools list) and the web-access recipes.
-  Snapshot tests cover both profiles with fixed workspace/branch/date values.
-  `prompt::system_prompt(workspace, sandbox, profile)` renders the stable
-  system prompt at startup and on explicit workspace/sandbox/profile changes;
-  `prompt::system_prompt_with_parts`/`system_prompt_with_catalog` remain
-  compatibility wrappers that ignore catalog/instructions. `PromptContext` +
-  `render(context, profile)` expose the same renderer to tests.
-  `prompt::initial_context(instructions, catalog)` is the single renderer for
-  the one harness-generated `Role::User` initial context message delivered
-  before the first user prompt; it reuses `InstructionSet::render` and the
-  catalog and makes empty instructions/catalog explicit. It is model history
-  only (never a visible transcript block or audit transcript line).
+  Snapshot tests cover both profiles with fixed workspace/branch/date values
+  and both full and empty instructions/skills fixtures. Because the system
+  prompt is deliberately byte-stable and free of instructions/catalog, those
+  profile snapshots compose the stable system prompt with the matching initial
+  context message so full and empty fixtures reflect real rendered output and
+  visibly differ. `prompt::system_prompt(workspace, sandbox, profile)` renders
+  the stable system prompt at startup and on explicit workspace/sandbox/profile
+  changes; `PromptContext` + `render(context, profile)` expose the same
+  renderer to tests. `prompt::initial_context(instructions, catalog)` is the
+  single renderer for the one harness-generated `Role::User` initial context
+  message delivered before the first user prompt; it reuses
+  `InstructionSet::render` and the catalog and makes empty instructions/catalog
+  explicit through the shared catalog normalizer. `prompt::INITIAL_CONTEXT_HEADER`
+  is the shared marker for its first line (used by production and absence
+  assertions). It is model history only (never a visible transcript block or
+  audit transcript line).
   `prompt::catalog_update_note(catalog)` renders the compact `[harness]` catalog
   change note appended at turn boundaries without rewriting the system prompt.
-  A catalog rescan updates live runtimes' pending catalog via
-  `set_skill_catalog` and never rewrites or pushes the system prompt; new turns
-  check the current catalog at the boundary, and unchanged catalogs stay quiet.
+  A catalog rescan updates every live runtime's (main and subagent) pending
+  catalog via `set_skill_catalog` and never rewrites or pushes the system
+  prompt; new turns check the current catalog at the boundary, newly spawned
+  subagents read the current shared catalog, and unchanged catalogs stay quiet.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to

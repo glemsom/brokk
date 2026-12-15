@@ -344,7 +344,7 @@ impl SkillFixture {
                 message.role == brokk::provider::Role::User
                     && !message
                         .content
-                        .starts_with("# Harness-generated initial context")
+                        .starts_with(brokk::prompt::INITIAL_CONTEXT_HEADER)
             })
             .expect("injected skill message")
             .content

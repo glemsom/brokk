@@ -248,10 +248,6 @@ fn run(cli: Cli) -> ExitCode {
     let instructions = instructions::load(&workspace, &config.instructions);
     let prompt_profile = config.prompt_profile;
     let config = Arc::new(RwLock::new(config));
-    let skills_catalog = skills
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .catalog();
     let system_prompt = brokk::prompt::system_prompt(&workspace, &sandbox, prompt_profile);
     let provider_factory: brokk::agent::ProviderFactory = Arc::new(brokk::provider::build);
     let (subagent_tx, subagent_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -261,7 +257,7 @@ fn run(cli: Cli) -> ExitCode {
         workspace: workspace.clone(),
         posture: sandbox.posture(),
         instructions: instructions.clone(),
-        skills_catalog: skills_catalog.clone(),
+        skills: skills.clone(),
         handler_factory,
         event_tx: Some(subagent_tx),
         session_root: None,

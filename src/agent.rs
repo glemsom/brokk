@@ -54,8 +54,6 @@ pub struct AgentParams {
     pub session: Session,
     /// Shared configuration: turn cap, provider/model, context window.
     pub config: Arc<std::sync::RwLock<Config>>,
-    /// Stable rendered system prompt for this agent.
-    pub system_prompt: String,
     /// Harness-generated initial context message delivered once before the
     /// first user prompt: provenance-labeled project instructions and the
     /// skills catalog. It is model history, never a UI/transcript message.
@@ -156,10 +154,11 @@ pub struct AgentRuntime {
 }
 
 impl AgentRuntime {
-    /// Creates a runtime. The agent is idle until [`spawn_turn`](Self::spawn_turn).
-    pub fn new(params: AgentParams) -> Self {
+    /// Creates a runtime with its stable system prompt. The agent is idle until
+    /// [`spawn_turn`](Self::spawn_turn).
+    pub fn new(params: AgentParams, system_prompt: impl Into<String>) -> Self {
         let next_seq = next_output_sequence(&params.session);
-        let system_prompt = params.system_prompt.clone();
+        let system_prompt = system_prompt.into();
         // Seed the runtime's history with its single harness-generated initial
         // context message. Pushing it at construction (before any user prompt
         // or skill injection) guarantees it is first in every provider request,
@@ -285,9 +284,8 @@ impl AgentRuntime {
     /// description call this on every live runtime so the next turn sees the
     /// new environment without resetting history or the session.
     pub fn update_session(&mut self, sandbox: Arc<Sandbox>, system_prompt: String) {
-        self.set_system_prompt(system_prompt.clone());
+        self.set_system_prompt(system_prompt);
         self.params.sandbox = sandbox;
-        self.params.system_prompt = system_prompt;
     }
 
     /// The in-memory conversation history.
@@ -1084,15 +1082,17 @@ mod tests {
             initial_context: String,
             skills_catalog: &str,
         ) -> AgentRuntime {
-            AgentRuntime::new(AgentParams {
-                provider_factory: Arc::new(move |_config, _session| Ok(provider.clone())),
-                sandbox: Arc::new(self.sandbox.clone()),
-                session: self.session.clone(),
-                config: self.config.clone(),
-                system_prompt: system_prompt.to_string(),
-                initial_context,
-                skills_catalog: skills_catalog.to_string(),
-            })
+            AgentRuntime::new(
+                AgentParams {
+                    provider_factory: Arc::new(move |_config, _session| Ok(provider.clone())),
+                    sandbox: Arc::new(self.sandbox.clone()),
+                    session: self.session.clone(),
+                    config: self.config.clone(),
+                    initial_context,
+                    skills_catalog: skills_catalog.to_string(),
+                },
+                system_prompt,
+            )
         }
 
         fn transcript_types(&self) -> Vec<String> {
