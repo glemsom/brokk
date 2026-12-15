@@ -311,6 +311,12 @@ pub enum TranscriptEvent {
     /// A model edit to the editable working context was rejected; the previous
     /// context was kept and the working file rewritten.
     ContextEditRejected { ts: String, reason: String },
+    /// The provider rejected an adopted context edit; the runtime reverted to
+    /// the last-good snapshot and retried once.
+    ContextEditReverted { ts: String, reason: String },
+    /// The runtime restored the working context from the last-good snapshot
+    /// (provider rejection or a corrupted working file on load).
+    ContextRestored { ts: String, reason: String },
 }
 
 impl TranscriptEvent {
@@ -437,6 +443,22 @@ impl TranscriptEvent {
     /// A rejected context-edit event, stamped with the current UTC time.
     pub fn context_edit_rejected(reason: impl Into<String>) -> Self {
         Self::ContextEditRejected {
+            ts: now(),
+            reason: reason.into(),
+        }
+    }
+
+    /// A provider-reverted context-edit event, stamped with the current UTC time.
+    pub fn context_edit_reverted(reason: impl Into<String>) -> Self {
+        Self::ContextEditReverted {
+            ts: now(),
+            reason: reason.into(),
+        }
+    }
+
+    /// A last-good context-restoration event, stamped with the current UTC time.
+    pub fn context_restored(reason: impl Into<String>) -> Self {
+        Self::ContextRestored {
             ts: now(),
             reason: reason.into(),
         }
@@ -643,6 +665,14 @@ mod tests {
                 "context_edit_rejected",
                 TranscriptEvent::context_edit_rejected("invalid JSON"),
             ),
+            (
+                "context_edit_reverted",
+                TranscriptEvent::context_edit_reverted("provider rejected messages"),
+            ),
+            (
+                "context_restored",
+                TranscriptEvent::context_restored("corrupted working context"),
+            ),
         ];
 
         for (tag, event) in events {
@@ -668,6 +698,8 @@ mod tests {
             TranscriptEvent::notice("n"),
             TranscriptEvent::context_edit_loaded(2),
             TranscriptEvent::context_edit_rejected("bad shape"),
+            TranscriptEvent::context_edit_reverted("provider rejected messages"),
+            TranscriptEvent::context_restored("corrupted working context"),
         ];
 
         for event in events {
@@ -719,9 +751,11 @@ mod tests {
         let old_line = r#"{"type":"notice","ts":"2026-12-12T10:00:00.000Z","message":"old"}"#;
         let new_line =
             r#"{"type":"context_edit_loaded","ts":"2026-12-12T10:01:00.000Z","messages":3}"#;
+        let reverted_line = r#"{"type":"context_edit_reverted","ts":"2026-12-12T10:02:00.000Z","reason":"bad role"}"#;
+        let restored_line = r#"{"type":"context_restored","ts":"2026-12-12T10:03:00.000Z","reason":"corrupt working file"}"#;
         std::fs::write(
             session.transcript_path(),
-            format!("{old_line}\n{new_line}\n"),
+            format!("{old_line}\n{new_line}\n{reverted_line}\n{restored_line}\n"),
         )
         .unwrap();
 
@@ -731,7 +765,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
 
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 4);
         assert_eq!(
             events[0],
             TranscriptEvent::Notice {
@@ -744,6 +778,20 @@ mod tests {
             TranscriptEvent::ContextEditLoaded {
                 ts: "2026-12-12T10:01:00.000Z".to_string(),
                 messages: 3,
+            }
+        );
+        assert_eq!(
+            events[2],
+            TranscriptEvent::ContextEditReverted {
+                ts: "2026-12-12T10:02:00.000Z".to_string(),
+                reason: "bad role".to_string(),
+            }
+        );
+        assert_eq!(
+            events[3],
+            TranscriptEvent::ContextRestored {
+                ts: "2026-12-12T10:03:00.000Z".to_string(),
+                reason: "corrupt working file".to_string(),
             }
         );
     }

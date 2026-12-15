@@ -173,15 +173,19 @@ pub enum TranscriptEvent {
     Notice { ts: String, message: String },
     ContextEditLoaded { ts: String, messages: u64 },
     ContextEditRejected { ts: String, reason: String },
+    ContextEditReverted { ts: String, reason: String },
+    ContextRestored { ts: String, reason: String },
 }
 ```
 
 The editable working-context file is separate from the append-only audit
 transcript: the transcript records what actually happened, while
-`context.json` is the model's working memory. `ContextEditLoaded` and
-`ContextEditRejected` are additive events emitted only when a model edit is
-detected; old transcripts without them remain readable. `context.last-good.json`
-and archive snapshots are session-scoped recovery artifacts.
+`context.json` is the model's working memory. `ContextEditLoaded`,
+`ContextEditRejected`, `ContextEditReverted`, and `ContextRestored` are additive
+events emitted only when a model edit is detected, rejected/reverted, or the
+runtime restores last-good; old transcripts without them remain readable.
+`context.last-good.json` and archive snapshots are session-scoped recovery
+artifacts.
 
 `Attachment` records metadata and the stored path only; image bytes are never
 embedded in the transcript.
@@ -548,6 +552,23 @@ provider codec:
   `[harness]` rejection note with the reason is appended, `ContextEditRejected`
   is recorded, and the file is atomically rewritten from the previous history so
   the bad edit is not re-read in a loop.
+
+The harness also keeps a separate last accepted context snapshot at
+`Session::context_last_good_path()`, written atomically alongside the working
+file whenever the live history contains no unverified model edit. Adopting a
+valid edit does not advance last-good until the provider completes a call with
+that context; only then does the edit become last-good. If the provider rejects
+an adopted edit with an API validation failure (conservative classifier over
+provider error text, e.g. `invalid_request_error`, HTTP 400/422), the runtime
+restores last-good while preserving the current turn's appended items, appends a
+`Role::System` `[harness]` note containing the rejection reason, records
+`ContextEditReverted` and `ContextRestored`, rewrites the working file, and
+retries the provider call once within the same turn (no extra `TurnStarted`,
+turn slot, assistant commit, usage application, or meter note). A rejection of
+the restored context is not retried again and surfaces through the normal
+`Error` + `Done` path. If the working file is corrupted when loading/resuming a
+runtime, the runtime falls back to last-good (preserving items appended during
+the current turn) and records `ContextRestored`.
 
 The runtime atomically writes the current conversation (excluding system prompt
 and tool definitions) after each round so the file matches what will be sent
