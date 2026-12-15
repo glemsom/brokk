@@ -1959,9 +1959,14 @@ impl App {
             self.picker.open(&mut loader);
             loader.catalog()
         };
-        // A catalog rescan never edits the stable system prompt. Each live
-        // runtime records the new catalog and delivers one compact harness
-        // note at its next turn boundary only if it changed.
+        self.broadcast_skill_catalog(catalog);
+    }
+
+    /// Records the current skills catalog on every live runtime (main and
+    /// subagent tabs alike) so each independently delivers a compact harness
+    /// catalog-update note at its next turn boundary if it changed. Never
+    /// rewrites the stable system prompt.
+    fn broadcast_skill_catalog(&mut self, catalog: String) {
         for tab in &mut self.tabs {
             if let Some(runtime) = &tab.runtime {
                 runtime.set_skill_catalog(catalog.clone());
@@ -1977,28 +1982,6 @@ impl App {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(name)
             .cloned()
-    }
-
-    /// Rebuilds the stable system prompt from workspace/sandbox/profile and
-    /// pushes it to live runtimes.
-    ///
-    /// Project instructions and the skills catalog are not part of this prompt;
-    /// a catalog rescan never calls this.
-    pub fn refresh_system_prompt(&mut self) {
-        let profile = self
-            .deps
-            .config
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .prompt_profile;
-        let prompt =
-            crate::prompt::system_prompt(&self.deps.workspace, &self.deps.sandbox, profile);
-        self.deps.system_prompt = prompt.clone();
-        for tab in &mut self.tabs {
-            if let Some(runtime) = &tab.runtime {
-                runtime.set_system_prompt(prompt.clone());
-            }
-        }
     }
 
     /// Invokes `skill`: records the event, shows a self-describing block,
@@ -2769,15 +2752,17 @@ impl App {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .catalog();
-        let runtime = AgentRuntime::new(AgentParams {
-            provider_factory: self.deps.provider_factory.clone(),
-            sandbox: self.deps.sandbox.clone(),
-            session: self.deps.session.clone(),
-            config: self.deps.config.clone(),
-            system_prompt: self.deps.system_prompt.clone(),
-            initial_context: crate::prompt::initial_context(&self.deps.instructions, &catalog),
-            skills_catalog: catalog,
-        });
+        let runtime = AgentRuntime::new(
+            AgentParams {
+                provider_factory: self.deps.provider_factory.clone(),
+                sandbox: self.deps.sandbox.clone(),
+                session: self.deps.session.clone(),
+                config: self.deps.config.clone(),
+                initial_context: crate::prompt::initial_context(&self.deps.instructions, &catalog),
+                skills_catalog: catalog,
+            },
+            self.deps.system_prompt.clone(),
+        );
         self.tabs[index].runtime = Some(runtime);
     }
 
@@ -10231,18 +10216,20 @@ mod tests {
                 config.session_turn_cap,
             )
         };
-        let runtime = AgentRuntime::new(AgentParams {
-            provider_factory: app.deps.provider_factory.clone(),
-            sandbox: app.deps.sandbox.clone(),
-            session,
-            config: app.deps.config.clone(),
-            system_prompt: "You are Brokk.".to_string(),
-            initial_context: crate::prompt::initial_context(
-                &app.deps.instructions,
-                &crate::prompt::empty_catalog(),
-            ),
-            skills_catalog: crate::prompt::empty_catalog(),
-        });
+        let runtime = AgentRuntime::new(
+            AgentParams {
+                provider_factory: app.deps.provider_factory.clone(),
+                sandbox: app.deps.sandbox.clone(),
+                session,
+                config: app.deps.config.clone(),
+                initial_context: crate::prompt::initial_context(
+                    &app.deps.instructions,
+                    &crate::prompt::empty_catalog(),
+                ),
+                skills_catalog: crate::prompt::empty_catalog(),
+            },
+            "You are Brokk.",
+        );
         SubagentTabInfo {
             id: id.to_string(),
             name: crate::subagent::derive_name(prompt),
@@ -11296,6 +11283,10 @@ mod tests {
         let handler_factory: crate::subagent::CtlHandlerFactory =
             Arc::new(|_| Arc::new(crate::ctl::HostCtl::new()));
         let (event_tx, mut events) = mpsc::unbounded_channel();
+        let skills = Arc::new(RwLock::new(SkillLoader::with_roots(
+            root.path().join("user-skills"),
+            workspace.join(".agents/skills"),
+        )));
         let manager = Arc::new(crate::subagent::SubagentManager::new(
             crate::subagent::SubagentManagerParams {
                 provider_factory,
@@ -11303,7 +11294,7 @@ mod tests {
                 workspace,
                 posture: crate::sandbox::Posture::Unsafe,
                 instructions: crate::instructions::InstructionSet::default(),
-                skills_catalog: crate::prompt::empty_catalog(),
+                skills,
                 handler_factory,
                 event_tx: Some(event_tx),
                 session_root: Some(root.path().join("sessions")),
@@ -11552,6 +11543,177 @@ mod tests {
         );
     }
 
+    #[test]
+    fn saving_settings_updates_only_the_main_runtime_and_leaves_subagents_spawn_frozen() {
+        let mut app = sample_app();
+        let info = subagent_info(&app, "job-frozen", "stay frozen");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        app.ensure_runtime(0);
+        let dir = tempfile::tempdir().unwrap();
+        let extra = dir.path().join("extra-writable");
+        app.deps.config_path = Some(dir.path().join("config.toml"));
+
+        let mut config = app
+            .deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        config.sandbox.extra_writable_paths.push(extra.clone());
+        config.prompt_profile = crate::config::PromptProfile::Guided;
+        app.save_settings(config);
+
+        let main_prompt = app.tabs[0]
+            .runtime
+            .as_ref()
+            .expect("main runtime")
+            .system_prompt();
+        assert!(
+            main_prompt.contains(&extra.display().to_string()),
+            "main prompt follows saved sandbox: {main_prompt}"
+        );
+        assert!(
+            main_prompt.contains("## Working efficiently"),
+            "main prompt follows saved profile: {main_prompt}"
+        );
+        let subagent_prompt = app.tabs[1]
+            .runtime
+            .as_ref()
+            .expect("subagent runtime")
+            .system_prompt();
+        assert_eq!(
+            subagent_prompt, "You are Brokk.",
+            "subagent tabs keep their spawn-frozen system prompt and sandbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn rescan_updates_existing_subagent_runtimes_and_new_spawns_use_current_catalog() {
+        let mut app = app_with_fixture_skill();
+        app.deps.system_prompt = crate::prompt::system_prompt(
+            &app.deps.workspace,
+            &app.deps.sandbox,
+            crate::config::PromptProfile::Lean,
+        );
+        let provider = RequestRecordingProvider::new();
+        let factory_provider = provider.clone();
+        let provider_factory: ProviderFactory =
+            Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+        app.deps.provider_factory = provider_factory.clone();
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let handler_factory: crate::subagent::CtlHandlerFactory =
+            Arc::new(|_| Arc::new(crate::ctl::HostCtl::new()));
+        let session_root = app
+            .deps
+            .workspace
+            .parent()
+            .expect("fixture workspace has a parent")
+            .join("subagent-sessions");
+        let manager = Arc::new(crate::subagent::SubagentManager::new(
+            crate::subagent::SubagentManagerParams {
+                provider_factory,
+                config: app.deps.config.clone(),
+                workspace: app.deps.workspace.clone(),
+                posture: crate::sandbox::Posture::Unsafe,
+                instructions: app.deps.instructions.clone(),
+                skills: app.deps.skills.clone(),
+                handler_factory,
+                event_tx: Some(event_tx),
+                session_root: Some(session_root),
+            },
+        ));
+
+        let first = manager.spawn("first job".to_string()).unwrap();
+        let first_info = loop {
+            match events.recv().await.unwrap() {
+                SubagentUiEvent::Spawned(info) => break info,
+                _ => continue,
+            }
+        };
+        app.apply_subagent_event(SubagentUiEvent::Spawned(first_info));
+        let subagent_tab_id = app.tabs[1].id;
+        manager.wait(&first.id).await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].messages[0]
+            .content
+            .contains("deploy — Deploy the app to staging"));
+        assert!(!requests[0].messages[0]
+            .content
+            .contains("review — Review a change"));
+
+        let review = app.deps.workspace.join(".agents/skills/review");
+        std::fs::create_dir_all(&review).unwrap();
+        std::fs::write(
+            review.join(crate::skills::SKILL_FILE),
+            "---\nname: review\ndescription: Review a change\n---\n\nReview the diff.\n",
+        )
+        .unwrap();
+        app.open_skill_picker();
+
+        // The existing subagent runtime receives the new catalog as a note at
+        // its next turn boundary, without a system-prompt rewrite.
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+        app.start_turn_in(subagent_tab_id, "follow up".to_string(), &tx)
+            .unwrap();
+        while let Some((index, event)) = rx.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].system, requests[0].system);
+        let notes: Vec<_> = requests[1]
+            .messages
+            .iter()
+            .filter(|message| {
+                message.role == crate::provider::Role::System
+                    && message.content.contains("skills catalog updated")
+            })
+            .collect();
+        assert_eq!(notes.len(), 1, "{:?}", requests[1].messages);
+        assert!(notes[0].content.contains("review — Review a change"));
+
+        // A subagent spawned after the rescan starts with the updated catalog
+        // in its own initial context, not a stale startup snapshot.
+        let second = manager.spawn("second job".to_string()).unwrap();
+        let second_info = loop {
+            match events.recv().await.unwrap() {
+                SubagentUiEvent::Spawned(info) => break info,
+                _ => continue,
+            }
+        };
+        app.apply_subagent_event(SubagentUiEvent::Spawned(second_info));
+        manager.wait(&second.id).await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].system.contains("initial context message"));
+        assert!(!requests[2]
+            .system
+            .contains("deploy — Deploy the app to staging"));
+        let initial = &requests[2].messages[0];
+        assert!(initial
+            .content
+            .contains("deploy — Deploy the app to staging"));
+        assert!(
+            initial.content.contains("review — Review a change"),
+            "new subagent must start from the current catalog: {}",
+            initial.content
+        );
+        assert!(
+            !requests[2]
+                .messages
+                .iter()
+                .any(|message| message.content.contains("skills catalog updated")),
+            "the new subagent already delivered the current catalog in its initial context"
+        );
+    }
+
     struct ModelRecordingFactory {
         seen: std::sync::Mutex<Vec<crate::config::ProviderConfig>>,
     }
@@ -11716,7 +11878,7 @@ mod tests {
         let tab = &app.tabs[0];
         assert!(
             !tab.blocks.iter().any(|block| {
-                block.body.contains("Harness-generated initial context")
+                block.body.contains(crate::prompt::INITIAL_CONTEXT_HEADER)
                     || block.body.contains("### Source:")
                     || block.body.contains("Run tests with devbox.")
             }),
@@ -11729,7 +11891,7 @@ mod tests {
             "{transcript}"
         );
         assert!(
-            !transcript.contains("Harness-generated initial context"),
+            !transcript.contains(crate::prompt::INITIAL_CONTEXT_HEADER),
             "{transcript}"
         );
     }
