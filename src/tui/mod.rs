@@ -2795,7 +2795,6 @@ impl App {
         self.tabs[index].status = TabStatus::Running;
         self.tabs[index].run_started = Some(Instant::now());
         self.chrome_interrupted = false;
-        self.trust.turns_used = runtime.turns_used();
         if index == self.active_tab {
             self.set_status("thinking…", Duration::from_secs(2));
         }
@@ -2841,6 +2840,7 @@ impl App {
             return;
         };
         let is_active = index == self.active_tab;
+        let is_main = self.tabs[index].is_main();
         let is_done = matches!(event, AgentEvent::Done);
         let mut scroll = false;
 
@@ -2848,6 +2848,11 @@ impl App {
             AgentEvent::Status(text) => {
                 if is_active {
                     self.set_status(text, Duration::from_secs(2));
+                }
+            }
+            AgentEvent::TurnStarted(turn) => {
+                if is_main {
+                    self.trust.turns_used = turn;
                 }
             }
             AgentEvent::TextDelta(delta) => {
@@ -2993,8 +2998,10 @@ impl App {
                     }
                     (tab.runtime.as_ref().map(AgentRuntime::turns_used), queued)
                 };
-                if let Some(turns_used) = turns_used {
-                    self.trust.turns_used = turns_used;
+                if is_main {
+                    if let Some(turns_used) = turns_used {
+                        self.trust.turns_used = turns_used;
+                    }
                 }
                 if let Some(started) = self.usage_started {
                     self.trust.elapsed = Some(started.elapsed());
@@ -8197,6 +8204,27 @@ mod tests {
             .iter()
             .any(|block| block.kind == BlockKind::Notice && block.body == "interrupted"));
         assert!(app.tabs[0].cancel.is_none());
+    }
+
+    #[test]
+    fn turn_started_updates_trust_for_main_and_subagents_cannot_overwrite_it() {
+        let mut app = sample_app();
+        let main_id = app.tabs[0].id;
+
+        app.apply_agent_event(main_id, AgentEvent::TurnStarted(3));
+        assert_eq!(app.trust.turns_used, 3);
+
+        let info = subagent_info(&app, "job-turns", "do background work");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        let sub_id = app.tabs[1].id;
+
+        app.apply_agent_event(sub_id, AgentEvent::TurnStarted(1));
+        assert_eq!(app.trust.turns_used, 3);
+        app.apply_agent_event(sub_id, AgentEvent::Done);
+        assert_eq!(app.trust.turns_used, 3);
+
+        app.apply_agent_event(main_id, AgentEvent::TurnStarted(4));
+        assert_eq!(app.trust.turns_used, 4);
     }
 
     #[test]

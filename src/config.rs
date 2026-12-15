@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 pub struct Config {
     /// Provider connection settings.
     pub provider: ProviderConfig,
-    /// Maximum user turns per session before Brokk stops (runaway guard).
+    /// Maximum agent turns (provider round trips) before Brokk stops (runaway guard).
     pub session_turn_cap: u32,
     /// Sandbox writable paths and extra environment variables.
     pub sandbox: SandboxConfig,

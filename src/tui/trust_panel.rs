@@ -135,9 +135,9 @@ pub struct TrustInfo {
     pub tokens_out: u64,
     /// Cumulative cached tokens, when the provider reports them.
     pub cached_tokens: Option<u64>,
-    /// Turns used this session.
+    /// Agent turns (provider round trips) used this session.
     pub turns_used: u32,
-    /// Configured session turn cap.
+    /// Configured session agent-turn cap.
     pub turn_cap: u32,
     /// `AGENTS.md` files loaded for this session:
     /// `(file name, source, truncated)`.
@@ -368,7 +368,7 @@ impl TrustInfo {
         self.cached_tokens.map(format_token_count)
     }
 
-    /// Average tokens per turn (input + output), once turns exist.
+    /// Average tokens per agent turn (input + output), once turns exist.
     pub fn tokens_per_turn_line(&self) -> Option<String> {
         if !self.has_usage() || self.turns_used == 0 {
             return None;

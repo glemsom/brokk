@@ -344,8 +344,9 @@ pub const CAPTURE_CAP_BYTES: u64 = 64 * 1024 * 1024;
 pub const TIMEOUT_EXIT_CODE: i32 = 124;
 ```
 
-Multiple calls in one turn are executed sequentially by `agent.rs`. The
-transcript records the exact `BashOutcome` content returned to the model.
+Multiple calls in one model response (one agent turn) are executed
+sequentially by `agent.rs`. The transcript records the exact `BashOutcome`
+content returned to the model.
 
 ### provider
 
@@ -423,7 +424,7 @@ pub type ProviderFactory =
     Arc<dyn Fn(&ProviderConfig, &Session) -> anyhow::Result<Arc<dyn Provider>> + Send + Sync>;
 
 pub struct AgentParams {
-    pub provider_factory: ProviderFactory, // called once at the start of every turn
+    pub provider_factory: ProviderFactory, // called once at the start of every user prompt
     pub sandbox: Arc<Sandbox>,
     pub session: Session,
     pub config: Arc<RwLock<Config>>,       // turn cap + provider/model/context_window
@@ -432,6 +433,7 @@ pub struct AgentParams {
 
 pub enum AgentEvent {
     Status(String),
+    TurnStarted(u32), // cumulative agent turns in this runtime
     TextDelta(String),
     AssistantComplete(String),
     ToolCallStarted { call_id: String, command: String, timeout_secs: u64 },
@@ -460,23 +462,28 @@ impl AgentRuntime {
     pub fn system_prompt(&self) -> String;
     pub fn inject_user_message(&self, content: impl Into<String>);
     pub fn history(&self) -> Vec<ChatMessage>;
+    /// Agent turns (provider requests) started by this runtime.
     pub fn turns_used(&self) -> u32;
     pub fn is_busy(&self) -> bool;
 }
 ```
 
-One `AgentRuntime` represents one agent (main or subagent). A turn appends the
-user message, then loops until the model returns text with no tool calls. The
-turn snapshots the provider config, turn cap, and context window once at turn
-start and builds the provider once (so a settings change applies only to the
-next turn, never between tool calls in the current one). `set_system_prompt` and
-`inject_user_message` let the TUI refresh the skill catalog and add a skill body
-without recreating the runtime. Multiple `bash` calls in one response
-run sequentially. Each call's `BashOutcome` is recorded and fed back as a
-`Tool` message. The loop enforces the session turn cap (notice, no provider
-call) and the ~90% context estimate (API usage base + tiktoken for messages
-added since, or a full tiktoken estimate). Provider/harness errors are recorded
-and emitted as `Error` followed by `Done`; the runtime stays usable.
+One `AgentRuntime` represents one agent (main or subagent). A user prompt
+appends the user message, then loops until the model returns text with no tool
+calls. Each iteration of that loop — one provider request followed by any
+returned `bash` calls — is one counted *agent turn*: a prompt with one tool
+round trip consumes two turns. `AgentEvent::TurnStarted(count)` carries each
+new count live. The prompt snapshots the provider config, turn cap, and context
+window once at user-prompt start and builds the provider once (so a settings
+change applies only to the next prompt, never between agent turns in the
+current one). `set_system_prompt` and `inject_user_message` let the TUI refresh
+the skill catalog and add a skill body without recreating the runtime. Multiple
+`bash` calls in one response run sequentially. Each call's `BashOutcome` is
+recorded and fed back as a `Tool` message. The loop enforces the session
+agent-turn cap before every provider request (notice, no provider call) and the
+~90% context estimate (API usage base + tiktoken for messages added since, or a
+full tiktoken estimate). Provider/harness errors are recorded and emitted as
+`Error` followed by `Done`; the runtime stays usable.
 
 Interrupt is cooperative through the same cancellation token passed to the
 provider stream and every `bash::execute`. On cancel the partial assistant text
@@ -1213,7 +1220,9 @@ Cards are derived from the same state the rail and trust panel render:
 - name/role/status come from `AgentTab` (`status` is exactly
   `TabStatus::label` and uses the rail's status color);
 - turns come from each tab's own `AgentRuntime::turns_used()`, falling back to
-  `TrustInfo::turns_used` for the main tab before its runtime exists;
+  `TrustInfo::turns_used` for the main tab before its runtime exists; the rail's
+  turn gauge tracks the main agent only, and `TurnStarted(count)` updates it
+  live during a run;
 - token totals and measured elapsed time come from each `AgentTab`'s own
   counters (`tokens_in_line`, `tokens_out_line`, `elapsed_line`), updated in
   `apply_agent_event` for that tab index. The main tab therefore agrees with

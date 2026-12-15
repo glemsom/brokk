@@ -109,7 +109,7 @@ pub struct MissionCard {
     pub status: String,
     /// Status color used by the rail.
     pub status_style: Style,
-    /// Runtime turns as `used / cap`.
+    /// Runtime agent turns as `used / cap`.
     pub turns: String,
     /// This tab's cumulative input tokens.
     pub tokens_in: String,

@@ -1,15 +1,19 @@
 //! Agent loop, turn state, streaming, and interrupt.
 //!
-//! One [`AgentRuntime`] represents one agent. A turn appends the user message,
-//! streams a provider response, runs any `bash` tool calls sequentially, and
-//! continues until the model produces a final answer with no tool calls. There
-//! is deliberately no per-turn cap on tool calls: the session turn cap and the
-//! context-window estimate are the runaway guards.
+//! One [`AgentRuntime`] represents one agent. A user prompt appends the user
+//! message, then loops: each iteration streams one provider response, runs any
+//! `bash` tool calls sequentially, and continues until the model produces a
+//! final answer with no tool calls. Each provider response is one *agent turn*
+//! for the session turn counter and cap; a prompt with tool round trips
+//! consumes one agent turn per round trip. There is deliberately no separate
+//! per-turn cap on tool calls: the session turn cap and the context-window
+//! estimate are the runaway guards.
 //!
 //! The provider config, turn cap, and context window are snapshotted once at
-//! the start of every turn and the provider is built once, so changing the
-//! model in the settings pane applies to the next turn (never mid-turn). The
-//! same cancellation token reaches the provider stream and every `bash` child;
+//! the start of every user prompt and the provider is built once, so changing
+//! the model in the settings pane applies to the next prompt (never
+//! mid-prompt). The same cancellation token reaches the provider stream and
+//! every `bash` child;
 //! Esc therefore stops the stream and kills the whole process group, keeping
 //! partial output on screen and in the transcript.
 //!
@@ -58,6 +62,9 @@ pub struct AgentParams {
 pub enum AgentEvent {
     /// A short status update.
     Status(String),
+    /// An agent turn (one provider request) started; carries the runtime's
+    /// cumulative agent-turn count.
+    TurnStarted(u32),
     /// A fragment of assistant text.
     TextDelta(String),
     /// The complete assistant text for one response.
@@ -108,6 +115,7 @@ pub struct AgentHandle {
 #[derive(Debug)]
 struct AgentState {
     history: Vec<ChatMessage>,
+    /// Agent turns (provider requests) started by this runtime.
     turns_used: u32,
     busy: bool,
     next_seq: usize,
@@ -239,7 +247,7 @@ impl AgentRuntime {
         self.lock().history.clone()
     }
 
-    /// User turns started this session.
+    /// Agent turns (provider requests) started this session.
     pub fn turns_used(&self) -> u32 {
         self.lock().turns_used
     }
@@ -315,14 +323,11 @@ async fn drive_turn(
     {
         let mut state = lock_state(inner);
         if state.turns_used >= turn_cap {
+            let used = state.turns_used;
             drop(state);
-            let message =
-                format!("session turn cap reached ({turn_cap}/{turn_cap}) — start a new session");
-            record_notice(params, &message);
-            let _ = tx.send(AgentEvent::Notice(message));
+            emit_turn_cap_notice(params, tx, used, turn_cap);
             return Ok(());
         }
-        state.turns_used += 1;
         if attachments.is_empty() {
             state.history.push(ChatMessage::text(Role::User, prompt));
         } else {
@@ -361,6 +366,19 @@ async fn drive_turn(
             let _ = tx.send(AgentEvent::Notice(message));
             return Ok(());
         }
+
+        let turn = {
+            let mut state = lock_state(inner);
+            if state.turns_used >= turn_cap {
+                let used = state.turns_used;
+                drop(state);
+                emit_turn_cap_notice(params, tx, used, turn_cap);
+                return Ok(());
+            }
+            state.turns_used += 1;
+            state.turns_used
+        };
+        let _ = tx.send(AgentEvent::TurnStarted(turn));
 
         let request = ProviderRequest {
             model,
@@ -668,6 +686,17 @@ fn record_or_warn(session: &Session, event: TranscriptEvent) {
 
 fn record_notice(params: &AgentParams, message: &str) {
     record_or_warn(&params.session, TranscriptEvent::notice(message));
+}
+
+fn emit_turn_cap_notice(
+    params: &AgentParams,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    used: u32,
+    cap: u32,
+) {
+    let message = format!("session turn cap reached ({used}/{cap}) — start a new session");
+    record_notice(params, &message);
+    let _ = tx.send(AgentEvent::Notice(message));
 }
 
 #[derive(serde::Deserialize)]
@@ -1174,6 +1203,9 @@ mod tests {
 
         let requests = provider.requests();
         assert_eq!(requests.len(), 2);
+        assert_eq!(runtime.turns_used(), 2);
+        assert!(events.contains(&AgentEvent::TurnStarted(1)));
+        assert!(events.contains(&AgentEvent::TurnStarted(2)));
         let tool_message = requests[1]
             .messages
             .iter()
@@ -1335,6 +1367,42 @@ mod tests {
         let events = drain(&mut second).await;
         second.join.await.unwrap();
 
+        assert!(
+            events.iter().any(
+                |event| matches!(event, AgentEvent::Notice(message) if message.contains("turn cap"))
+            ),
+            "{events:?}"
+        );
+        assert_eq!(events.last(), Some(&AgentEvent::Done));
+        assert_eq!(provider.requests().len(), 1);
+        assert_eq!(runtime.turns_used(), 1);
+    }
+
+    #[tokio::test]
+    async fn agent_turn_cap_stops_the_loop_between_provider_calls() {
+        let harness = Harness::new(Posture::Unsafe);
+        {
+            let mut config = harness.config.write().unwrap();
+            config.session_turn_cap = 1;
+        }
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![tool_call("call-1", "echo counted"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("should not run"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("run it".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::TurnStarted(_)))
+                .count(),
+            1,
+            "{events:?}"
+        );
         assert!(
             events.iter().any(
                 |event| matches!(event, AgentEvent::Notice(message) if message.contains("turn cap"))
