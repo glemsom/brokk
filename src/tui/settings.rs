@@ -31,7 +31,7 @@ pub enum SettingsAction {
     /// Close without saving (Esc, Cancel).
     Close,
     /// Validate, persist, and apply this config.
-    Save(Config),
+    Save(Box<Config>),
 }
 
 /// A selectable row in the pane.
@@ -505,7 +505,7 @@ impl SettingsPane {
 
     fn save(&mut self) -> SettingsAction {
         match self.validated() {
-            Ok(config) => SettingsAction::Save(config),
+            Ok(config) => SettingsAction::Save(Box::new(config)),
             Err(message) => {
                 self.error = Some(message);
                 SettingsAction::None
@@ -1204,7 +1204,7 @@ mod tests {
         let mut pane = SettingsPane::new(&Config::default());
         assert_eq!(
             pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
-            SettingsAction::Save(Config::default())
+            SettingsAction::Save(Box::default())
         );
 
         navigate_to(&mut pane, Target::Cancel);

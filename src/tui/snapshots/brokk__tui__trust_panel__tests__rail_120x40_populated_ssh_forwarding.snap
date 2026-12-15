@@ -1,0 +1,38 @@
+---
+source: src/tui/trust_panel.rs
+expression: "draw(&ssh_forwarding_populated(), 120, 40)"
+---
+                                                                                                                        
+                                                                                          ╭────────────────────────────╮
+                                                                                          │                            │
+                                                                                          │                            │
+                                                                                          │                            │
+                                                                                          │          ◈ BROKK ◈         │
+                                                                                          │                            │
+                                                                                          │                            │
+                                                                                          │                            │
+                                                                                          │                            │
+                                                                                          │╭ SANDBOX POSTURE ─────────╮│
+                                                                                          ││🛡 BUBBLEWRAP + SSH AGENT  ││
+                                                                                          ││Writable  workspace + tmp ││
+                                                                                          │╰──────────────────────────╯│
+                                                                                          │                            │
+                                                                                          │╭ TELEMETRY ───────────────╮│
+                                                                                          ││Model  gpt-5     820 tok/s││
+                                                                                          ││CONTEXT              27.6%││
+                                                                                          ││55.1k / 200.0k 144.9k free││
+                                                                                          ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+                                                                                          ││TURNS    14 / 50 · 36 left││
+                                                                                          ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+                                                                                          ││in 48.2k · out 8.2k · 84%c││
+                                                                                          ││elapsed 10s · 4.0k/turn   ││
+                                                                                          │╰──────────────────────────╯│
+                                                                                          │╭ SESSION & VCS PROVENANCE ╮│
+                                                                                          ││Git Branch  ⑂ feat/trust-p││
+                                                                                          ││Workspace   ⌂ project     ││
+                                                                                          ││Session GUID        [copy]││
+                                                                                          ││0192c1c4-407a-7d91-a3e8-7…││
+                                                                                          ││Temp Path           [copy]││
+                                                                                          ││/home/user/.local/state/b…││
+                                                                                          │╰──────────────────────────╯│
+                                                                                          ╰────────────────────────────╯

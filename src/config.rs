@@ -73,6 +73,13 @@ pub struct SandboxConfig {
     pub extra_writable_paths: Vec<PathBuf>,
     /// Additional environment variable names passed into the sandbox.
     pub env_allowlist: Vec<String>,
+    /// Whether the host SSH agent socket is forwarded into the sandbox at the
+    /// fixed path [`SANDBOX_SSH_AGENT`]. Opt-in; off by default.
+    pub forward_ssh_agent: bool,
+    /// Explicit host agent socket to forward, bypassing the host
+    /// `SSH_AUTH_SOCK`. When set, forwarding is enabled and this socket is
+    /// validated and bound. Let: [`SANDBOX_SSH_AGENT`].
+    pub ssh_agent_socket: Option<PathBuf>,
 }
 
 /// Terminal behavior settings.
@@ -309,6 +316,8 @@ mod tests {
         assert!(config.provider.vision);
         assert!(config.sandbox.extra_writable_paths.is_empty());
         assert!(config.sandbox.env_allowlist.is_empty());
+        assert!(!config.sandbox.forward_ssh_agent);
+        assert!(config.sandbox.ssh_agent_socket.is_none());
         assert!(!config.provider.api_key_env.is_empty());
     }
 
@@ -395,6 +404,7 @@ notifications = false
             sandbox: SandboxConfig {
                 extra_writable_paths: vec![PathBuf::from("/tmp/extra")],
                 env_allowlist: vec!["CARGO_HOME".to_string()],
+                ..Default::default()
             },
             terminal: TerminalConfig {
                 manage_colors: false,

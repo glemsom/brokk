@@ -113,6 +113,10 @@ pub struct TrustInfo {
     pub model: String,
     /// Sandbox posture string (`bubblewrap` or `unsafe`).
     pub posture: String,
+    /// Whether the live sandbox exposes a host SSH agent. Derived from the
+    /// running [`crate::sandbox::Sandbox`] seed and refreshed on every sandbox
+    /// rebuild, so the rail cannot disagree with bwrap's argv.
+    pub ssh_forwarding: bool,
     /// Workspace path.
     pub workspace: PathBuf,
     /// Git branch, or `—` when unavailable.
@@ -211,10 +215,15 @@ impl TrustInfo {
         self.posture.eq_ignore_ascii_case("bubblewrap")
     }
 
-    /// The posture line shown in the card.
+    /// The posture line shown in the card. SSH agent forwarding is named
+    /// plainly when the sandbox can reach host SSH keys.
     pub fn posture_line(&self) -> String {
         if self.is_sandboxed() {
-            "🛡 BUBBLEWRAP (isolated)".to_string()
+            if self.ssh_forwarding {
+                "🛡 BUBBLEWRAP + SSH AGENT".to_string()
+            } else {
+                "🛡 BUBBLEWRAP (isolated)".to_string()
+            }
         } else {
             "⚠ UNSAFE (no sandbox)".to_string()
         }
@@ -1535,6 +1544,7 @@ mod tests {
         TrustInfo {
             model: "gpt-5".to_string(),
             posture: posture.to_string(),
+            ssh_forwarding: false,
             workspace: PathBuf::from("/work"),
             git_branch: "main".to_string(),
             session_id: "018f0a2c-1234-7abc-9def-0123456789ab".to_string(),
@@ -1649,6 +1659,19 @@ mod tests {
         assert!(info("unsafe").posture_line().contains("UNSAFE"));
         assert!(info("bubblewrap").is_sandboxed());
         assert!(!info("unsafe").is_sandboxed());
+    }
+
+    #[test]
+    fn posture_line_names_ssh_agent_only_when_forwarding_is_active() {
+        let mut forwarded = populated();
+        forwarded.ssh_forwarding = true;
+        // Off stays byte-identical to the plain posture line.
+        assert_eq!(populated().posture_line(), "🛡 BUBBLEWRAP (isolated)");
+        assert_eq!(forwarded.posture_line(), "🛡 BUBBLEWRAP + SSH AGENT");
+        // The unsafe posture never claims forwarding.
+        let mut unsafe_posture = info("unsafe");
+        unsafe_posture.ssh_forwarding = false;
+        assert!(unsafe_posture.posture_line().contains("UNSAFE"));
     }
 
     #[test]
@@ -2230,6 +2253,44 @@ mod tests {
         insta::assert_snapshot!(
             "rail_pixel_180x50_populated",
             draw_pixel(&populated(), 180, 50)
+        );
+    }
+
+    fn ssh_forwarding_populated() -> TrustInfo {
+        let mut info = populated();
+        info.ssh_forwarding = true;
+        info
+    }
+
+    #[test]
+    fn rail_snapshot_80x24_populated_ssh_forwarding() {
+        insta::assert_snapshot!(
+            "rail_80x24_populated_ssh_forwarding",
+            draw(&ssh_forwarding_populated(), 80, 24)
+        );
+    }
+
+    #[test]
+    fn rail_snapshot_120x40_populated_ssh_forwarding() {
+        insta::assert_snapshot!(
+            "rail_120x40_populated_ssh_forwarding",
+            draw(&ssh_forwarding_populated(), 120, 40)
+        );
+    }
+
+    #[test]
+    fn rail_pixel_snapshot_80x24_populated_ssh_forwarding() {
+        insta::assert_snapshot!(
+            "rail_pixel_80x24_populated_ssh_forwarding",
+            draw_pixel(&ssh_forwarding_populated(), 80, 24)
+        );
+    }
+
+    #[test]
+    fn rail_pixel_snapshot_120x40_populated_ssh_forwarding() {
+        insta::assert_snapshot!(
+            "rail_pixel_120x40_populated_ssh_forwarding",
+            draw_pixel(&ssh_forwarding_populated(), 120, 40)
         );
     }
 

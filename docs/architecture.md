@@ -90,6 +90,8 @@ pub struct ProviderConfig {
 pub struct SandboxConfig {
     pub extra_writable_paths: Vec<PathBuf>,
     pub env_allowlist: Vec<String>,     // extra vars; base set fixed
+    pub forward_ssh_agent: bool,        // opt-in; default false
+    pub ssh_agent_socket: Option<PathBuf>,  // explicit agent socket; wins over SSH_AUTH_SOCK
 }
 
 pub struct TerminalConfig {
@@ -244,6 +246,7 @@ impl Sandbox {
         brokk_exe: &Path,
     ) -> Result<Self>;
     pub fn with_socket_override(&self, socket: &Path) -> Result<Self>;
+    pub fn forwards_ssh_agent(&self) -> bool;
     pub fn posture(&self) -> Posture;
     pub fn writable(&self) -> &WritablePaths;
     pub fn describe_paths(&self) -> String;
@@ -257,12 +260,52 @@ impl Sandbox {
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
+pub const SANDBOX_BROKK_BIN_DIR: &str = "/run/brokk/bin";
+pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
+pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
 ```
 
 The writable-path set is constructed once and feeds both bwrap argv and the
 model-facing description. Posture is session-wide. `with_socket_override` gives
 each subagent its own `BROKK_SOCK` while preserving the same confinement and
 writable set.
+
+### SSH agent forwarding (opt-in)
+
+- `sandbox.forward_ssh_agent` (default `false`) or the session's `--ssh-agent`
+  CLI flag opts in. The flag is a per-session alternative to the config key;
+  forwarding is on when either is set. Both surface as build errors when the
+  host agent is unusable.
+- `sandbox.ssh_agent_socket` (default `none`) selects a dedicated agent socket
+  instead of the host `SSH_AUTH_SOCK`. Setting it enables forwarding even when
+  `forward_ssh_agent` is false: the explicit socket takes precedence and the
+  host environment variable is never consulted, so an explicit path can never
+  silently fall back to the host agent. This is the least-privilege lever:
+  point it at a dedicated (or filtered) agent that holds only the keys Brokk
+  should be able to use, leaving the user's full desktop agent untouched.
+- When opted in for the bubblewrap posture, the host `SSH_AUTH_SOCK` is
+  validated, then bound read-only into the sandbox at the fixed path
+  `/run/brokk/ssh_agent.sock` — a shadow mount on the `/run` tmpfs inside the
+  existing `/run/brokk` directory, created before the read-only remount — and
+  `SSH_AUTH_SOCK` is set to that path inside the sandbox. The host socket path
+  is never exposed as an env value, regardless of where the host agent lives.
+- Validation is fail-closed: a missing host `SSH_AUTH_SOCK`, a relative
+  resolved path, or a path that exists but is not a Unix socket each abort
+  with an actionable error naming the config key and remedies. The same
+  checks apply to `sandbox.ssh_agent_socket`; its errors additionally name
+  `sandbox.ssh_agent_socket` itself, so an invalid, missing, or non-socket
+  explicit path never degrades to automatic `SSH_AUTH_SOCK` forwarding.
+- `SSH_AUTH_SOCK` rule: when forwarding is on, an allowlisted host
+  `SSH_AUTH_SOCK` cannot override the forwarded fixed path — the allowlist
+  entry is dropped before the base environment is assembled. When forwarding
+  is off, no `SSH_AUTH_SOCK` is forced in either direction, so the allowlist
+  may carry it as it carries any other allowlisted name.
+- The unsafe posture ignores the setting: host environment, including any host
+  `SSH_AUTH_SOCK`, is inherited naturally.
+- Settings saves rebuild the sandbox when `forward_ssh_agent`,
+  `ssh_agent_socket`, or the writable-path set changes — each is baked in at
+  construction — so a live config reload can never leave an obsolete sandbox
+  behind.
 
 ### bash.rs
 

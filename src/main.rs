@@ -30,6 +30,11 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
+    /// Forward the host SSH agent into the sandbox for this session (in
+    /// addition to `sandbox.forward_ssh_agent`). Off by default.
+    #[arg(long)]
+    ssh_agent: bool,
+
     /// Escape-hatch client for the running session.
     #[command(subcommand)]
     command: Option<Command>,
@@ -158,6 +163,11 @@ fn run(cli: Cli) -> ExitCode {
     // Set the socket path before building the sandbox: the sandbox takes its
     // environment snapshot now, and every `bash` call must receive BROKK_SOCK.
     std::env::set_var("BROKK_SOCK", &socket_path);
+    // The CLI flag and the config field are alternatives; either opts in.
+    let mut config = config;
+    if cli.ssh_agent {
+        config.sandbox.forward_ssh_agent = true;
+    }
     let posture = if cli.yolo_unsafe {
         Posture::Unsafe
     } else {

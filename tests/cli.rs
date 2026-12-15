@@ -21,6 +21,7 @@ fn help_lists_the_launch_flags() {
         .assert()
         .success()
         .stdout(predicate::str::contains("--yolo-unsafe"))
+        .stdout(predicate::str::contains("--ssh-agent"))
         .stdout(predicate::str::contains("--config"));
 }
 

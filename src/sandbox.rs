@@ -12,6 +12,17 @@
 //! exist on the host, but it cannot remove or override the base set. Provider
 //! keys therefore stay out of the sandbox.
 //!
+//! SSH agent forwarding is opt-in (`config.sandbox.forward_ssh_agent` or the
+//! session's `--ssh-agent` flag). When enabled for the bubblewrap posture,
+//! Brokk validates the host `SSH_AUTH_SOCK` (absolute, existing Unix socket),
+//! read-only-binds it at the fixed path [`SANDBOX_SSH_AGENT`], and sets
+//! `SSH_AUTH_SOCK` to that path inside the sandbox. The host socket path is
+//! never exposed: a host value allowlisted via `env_allowlist` cannot
+//! override the forwarded fixed path. When forwarding is off, no mount is
+//! added and `SSH_AUTH_SOCK` is not forced in either direction. The
+//! [`Posture::Unsafe`] posture ignores the setting: the host environment,
+//! including any host `SSH_AUTH_SOCK`, is inherited naturally.
+//!
 //! `--yolo-unsafe` selects [`Posture::Unsafe`] for the whole session: commands
 //! run as the user with the user's environment, still with `TMPDIR`/`TEMP`/`TMP`
 //! pointed at the session temp dir. Only the *sandbox* environment is
@@ -28,7 +39,7 @@ use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
-use crate::config::Config;
+use crate::config::{Config, SandboxConfig};
 use crate::error::{Error, Result};
 
 /// Default per-`bash`-call timeout, in seconds.
@@ -47,6 +58,14 @@ pub const SANDBOX_BROKK_BIN_DIR: &str = "/run/brokk/bin";
 
 /// Fixed in-sandbox path where Brokk's own executable is bound.
 pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
+
+/// Fixed in-sandbox path where the host SSH agent socket is bound read-only.
+///
+/// `/run` is a read-only tmpfs inside the sandbox; the socket gets its own
+/// subdirectory (created with `--dir` before the read-only remount) and a
+/// fixed short path, so `SSH_AUTH_SOCK` is stable regardless of where the
+/// host agent lives.
+pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
 
 /// Host tools verified at startup, in the order the system prompt lists them.
 pub const REQUIRED_HOST_TOOLS: &[&str] = &[
@@ -155,6 +174,8 @@ pub struct Sandbox {
     env: Vec<(OsString, OsString)>,
     /// Per-sandbox `BROKK_SOCK` override, if any.
     socket_override: Option<PathBuf>,
+    /// Host SSH agent to expose inside the sandbox, when forwarding is enabled.
+    ssh_forward: Option<SshForward>,
 }
 
 impl Sandbox {
@@ -257,11 +278,29 @@ impl Sandbox {
             session_tmp: session_tmp.to_path_buf(),
             extras,
         };
-        let env = sandbox_env(&config.sandbox.env_allowlist, &writable, host);
+        // The unsafe posture inherits the host environment naturally; SSH
+        // agent forwarding is a sandbox feature and never applies there.
+        let ssh_forward = match posture {
+            Posture::Bubblewrap => resolve_ssh_forward(&config.sandbox, host)?,
+            Posture::Unsafe => None,
+        };
+        let env = sandbox_env(
+            &config.sandbox.env_allowlist,
+            &writable,
+            host,
+            ssh_forward.as_ref(),
+        );
         let share_net = true;
 
         let prefix = match posture {
-            Posture::Bubblewrap => bubblewrap_prefix(&writable, &bash, brokk_exe, share_net, &env)?,
+            Posture::Bubblewrap => bubblewrap_prefix(
+                &writable,
+                &bash,
+                brokk_exe,
+                share_net,
+                &env,
+                ssh_forward.as_ref(),
+            )?,
             Posture::Unsafe => vec!["-lc".into()],
         };
 
@@ -276,6 +315,7 @@ impl Sandbox {
             host_path,
             env,
             socket_override: None,
+            ssh_forward,
         })
     }
 
@@ -304,9 +344,15 @@ impl Sandbox {
                 &sandbox.brokk_exe,
                 sandbox.share_net,
                 &sandbox.env,
+                sandbox.ssh_forward.as_ref(),
             )?;
         }
         Ok(sandbox)
+    }
+
+    /// Whether the sandbox exposes a host SSH agent at [`SANDBOX_SSH_AGENT`].
+    pub fn forwards_ssh_agent(&self) -> bool {
+        self.ssh_forward.is_some()
     }
 
     /// Session-wide posture.
@@ -443,10 +489,91 @@ fn validate_path(path: &Path, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// A validated host SSH agent to forward into the bubblewrap sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshForward {
+    host_socket: PathBuf,
+}
+
+/// Resolves the host SSH agent to forward into the sandbox.
+///
+/// Returns `None` when forwarding is off: no `ssh_agent_socket` and no
+/// `forward_ssh_agent`, so no mount, no forced variable. An explicit
+/// [`SandboxConfig::ssh_agent_socket`] takes precedence and wins outright —
+/// it is the only socket considered, so a host `SSH_AUTH_SOCK` is never a
+/// source or fallback for it. When unset, behavior is exactly the automatic
+/// `SSH_AUTH_SOCK` path: validated, with fail-closed errors that name
+/// `sandbox.forward_ssh_agent`.
+fn resolve_ssh_forward(
+    sandbox: &SandboxConfig,
+    host: &HashMap<OsString, OsString>,
+) -> Result<Option<SshForward>> {
+    // Explicit socket: always validated; never falls back to the host env.
+    if let Some(explicit) = &sandbox.ssh_agent_socket {
+        validate_explicit_agent_socket(explicit)?;
+        return Ok(Some(SshForward {
+            host_socket: explicit.clone(),
+        }));
+    }
+    if !sandbox.forward_ssh_agent {
+        return Ok(None);
+    }
+    let key = OsStr::new("SSH_AUTH_SOCK");
+    let value = host.get(key).cloned().ok_or_else(|| {
+        Error::other(
+            "SSH agent forwarding is enabled but SSH_AUTH_SOCK is not set on the host; \
+             start an agent (e.g. ssh-add or your desktop keychain), unset \
+             sandbox.forward_ssh_agent, or launch with the --yolo-unsafe posture",
+        )
+    })?;
+    let path = PathBuf::from(&value);
+    validate_path(&path, "host SSH_AUTH_SOCK")?;
+    let metadata = std::fs::metadata(&path).map_err(|source| {
+        Error::other(format!(
+            "SSH agent forwarding is enabled but the SSH_AUTH_SOCK path does not exist: {} ({source}); \
+             start your agent or disable sandbox.forward_ssh_agent",
+            path.display()
+        ))
+    })?;
+    use std::os::unix::fs::FileTypeExt;
+    if !metadata.file_type().is_socket() {
+        return Err(Error::other(format!(
+            "SSH agent forwarding is enabled but SSH_AUTH_SOCK is not a Unix socket: {} ({})",
+            path.display(),
+            value.to_string_lossy()
+        )));
+    }
+    Ok(Some(SshForward { host_socket: path }))
+}
+
+/// Validates an explicit [`SandboxConfig::ssh_agent_socket`] path. Every
+/// failure mode names the setting so the user knows exactly what to fix; no
+/// failure falls back to the host `SSH_AUTH_SOCK`.
+fn validate_explicit_agent_socket(path: &Path) -> Result<()> {
+    validate_path(path, "sandbox.ssh_agent_socket")?;
+    let metadata = std::fs::metadata(path).map_err(|source| {
+        Error::other(format!(
+            "sandbox.ssh_agent_socket does not exist: {} ({source}); \
+             start the agent that owns the socket or unset sandbox.ssh_agent_socket",
+            path.display()
+        ))
+    })?;
+    use std::os::unix::fs::FileTypeExt;
+    if !metadata.file_type().is_socket() {
+        return Err(Error::other(format!(
+            "sandbox.ssh_agent_socket is not a Unix socket: {} (forwarding requires a \
+             live agent socket, not a regular file)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn sandbox_env(
     allowlist: &[String],
     writable: &WritablePaths,
     host: &HashMap<OsString, OsString>,
+    ssh_forward: Option<&SshForward>,
 ) -> Vec<(OsString, OsString)> {
     let mut env = Vec::new();
     let mut seen: Vec<OsString> = Vec::new();
@@ -475,12 +602,25 @@ fn sandbox_env(
         ));
         seen.push(key.to_os_string());
     }
+    // Forwarding pins SSH_AUTH_SOCK to the fixed sandbox path, ahead of the
+    // allowlist so an allowlisted host value can never override it.
+    if ssh_forward.is_some() {
+        let key = OsStr::new("SSH_AUTH_SOCK");
+        env.push((key.to_os_string(), OsString::from(SANDBOX_SSH_AGENT)));
+        seen.push(key.to_os_string());
+    }
     for name in allowlist {
         if name.is_empty() || name.contains('\0') {
             continue;
         }
         let key = OsStr::new(name);
         if seen.iter().any(|existing| existing == key) {
+            continue;
+        }
+        // A forwarded SSH agent is never overridden by an allowlisted host
+        // value: the fixed sandbox path wins, and the host socket path must
+        // not leak into the sandbox.
+        if ssh_forward.is_some() && *name == "SSH_AUTH_SOCK" {
             continue;
         }
         if let Some(value) = host.get(key) {
@@ -497,6 +637,7 @@ fn bubblewrap_prefix(
     brokk_exe: &Path,
     share_net: bool,
     env: &[(OsString, OsString)],
+    ssh_forward: Option<&SshForward>,
 ) -> Result<Vec<OsString>> {
     let mut args: Vec<OsString> = Vec::new();
 
@@ -518,6 +659,15 @@ fn bubblewrap_prefix(
     push(&mut args, "--ro-bind");
     push(&mut args, brokk_exe);
     push(&mut args, SANDBOX_BROKK_EXE);
+    // The host agent socket is bound read-only onto the tmpfs inside
+    // /run/brokk (already created above), before the read-only remount, so
+    // SSH_AUTH_SOCK can point at a real Unix socket regardless of where the
+    // host agent lives.
+    if let Some(forward) = ssh_forward {
+        push(&mut args, "--ro-bind");
+        push(&mut args, &forward.host_socket);
+        push(&mut args, SANDBOX_SSH_AGENT);
+    }
     push(&mut args, "--remount-ro");
     push(&mut args, "/run");
 
@@ -585,6 +735,7 @@ mod tests {
     use crate::config::SandboxConfig;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
 
     struct Fixture {
         _tmp: tempfile::TempDir,
@@ -617,6 +768,7 @@ mod tests {
                 sandbox: SandboxConfig {
                     extra_writable_paths: vec![extras.clone()],
                     env_allowlist: vec!["ALLOWED_ENV".to_string(), "ABSENT_ENV".to_string()],
+                    ..Default::default()
                 },
                 ..Default::default()
             };
@@ -923,6 +1075,88 @@ mod tests {
     }
 
     #[test]
+    fn socket_override_retains_ssh_agent_forwarding() {
+        let fixture = Fixture::new();
+        let host_sock = fixture._tmp.path().join("agent.sock");
+        let listener = unix_listener_at(&host_sock);
+
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_ssh_agent = true;
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("SSH_AUTH_SOCK"),
+            host_sock.as_os_str().to_os_string(),
+        );
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap();
+        assert!(sandbox.forwards_ssh_agent());
+
+        let overridden = sandbox
+            .with_socket_override(&fixture.session_tmp.join("sub.sock"))
+            .unwrap();
+        let argv = overridden.argv("true");
+
+        assert_eq!(env_value(&argv, "SSH_AUTH_SOCK"), Some(SANDBOX_SSH_AGENT));
+        assert!(
+            window_contains(
+                &argv,
+                &["--ro-bind", &host_sock.to_string_lossy(), SANDBOX_SSH_AGENT]
+            ),
+            "socket override lost the ssh bind: {argv:?}"
+        );
+        assert_eq!(
+            env_value(&argv, "BROKK_SOCK"),
+            Some(
+                fixture
+                    .session_tmp
+                    .join("sub.sock")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        drop(listener);
+    }
+
+    #[test]
+    fn unsafe_posture_ignores_forwarding_and_inherits_the_host_agent() {
+        let fixture = Fixture::new();
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_ssh_agent = true;
+        // No SSH_AUTH_SOCK on the host: unsafe must not fail on it.
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Unsafe,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap();
+
+        assert!(!sandbox.forwards_ssh_agent());
+        let command = sandbox.command("env");
+        // Unsafe inherits the host environment; nothing is forced.
+        let env: HashMap<_, _> = command.as_std().get_envs().collect();
+        assert_eq!(
+            env.get(OsStr::new("SSH_AUTH_SOCK"))
+                .and_then(|value| *value),
+            None
+        );
+        let std_command = command.as_std();
+        assert_eq!(
+            std_command.get_current_dir(),
+            Some(fixture.workspace.as_path())
+        );
+    }
+
+    #[test]
     fn non_absolute_extras_are_rejected() {
         let fixture = Fixture::new();
         let mut config = fixture.config.clone();
@@ -1011,6 +1245,386 @@ mod tests {
         assert!(error.to_string().contains("brokk"), "{error}");
     }
 
+    /// Creates a real listening Unix socket at `path` and returns the listener.
+    fn unix_listener_at(path: &Path) -> std::os::unix::net::UnixListener {
+        std::os::unix::net::UnixListener::bind(path).unwrap()
+    }
+
+    #[test]
+    fn ssh_forwarding_without_a_host_agent_fails_actionably() {
+        let fixture = Fixture::new();
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_ssh_agent = true;
+        // fixture.host() carries no SSH_AUTH_SOCK.
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("SSH_AUTH_SOCK"), "{message}");
+        assert!(message.contains("forward_ssh_agent"), "{message}");
+    }
+
+    #[test]
+    fn ssh_forwarding_rejects_a_relative_host_socket() {
+        let fixture = Fixture::new();
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_ssh_agent = true;
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("SSH_AUTH_SOCK"),
+            OsString::from("relative/agent.sock"),
+        );
+
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("absolute"), "{error}");
+    }
+
+    #[test]
+    fn ssh_forwarding_rejects_a_missing_socket() {
+        let fixture = Fixture::new();
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_ssh_agent = true;
+        let missing = fixture._tmp.path().join("gone.sock");
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("SSH_AUTH_SOCK"),
+            missing.as_os_str().to_os_string(),
+        );
+
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("does not exist"), "{message}");
+    }
+
+    #[test]
+    fn ssh_forwarding_rejects_a_non_socket_file() {
+        let fixture = Fixture::new();
+        let plain = fixture._tmp.path().join("plain.txt");
+        fs::write(&plain, b"not an agent").unwrap();
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_ssh_agent = true;
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("SSH_AUTH_SOCK"),
+            plain.as_os_str().to_os_string(),
+        );
+
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("not a Unix socket"), "{error}");
+    }
+
+    #[test]
+    fn ssh_forwarding_prevents_an_allowlisted_host_sock_from_leaking() {
+        let fixture = Fixture::new();
+        let host_sock = fixture._tmp.path().join("agent.sock");
+        let listener = unix_listener_at(&host_sock);
+
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_ssh_agent = true;
+        config
+            .sandbox
+            .env_allowlist
+            .push("SSH_AUTH_SOCK".to_string());
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("SSH_AUTH_SOCK"),
+            host_sock.as_os_str().to_os_string(),
+        );
+
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap();
+        let argv = sandbox.argv("true");
+
+        assert_eq!(
+            env_value(&argv, "SSH_AUTH_SOCK"),
+            Some(SANDBOX_SSH_AGENT),
+            "the allowlisted host path must not override the forwarded fixed path"
+        );
+        // The host socket path may appear only as the ro-bind source, never
+        // as a value; exactly one occurrence in the whole argv.
+        let host_str = host_sock.to_string_lossy().into_owned();
+        assert_eq!(
+            argv.iter().filter(|arg| *arg == &host_str).count(),
+            1,
+            "host socket path leaked into an env value: {argv:?}"
+        );
+        drop(listener);
+    }
+
+    #[test]
+    fn ssh_forwarding_off_by_default_adds_no_mount_and_no_ssh_auth_sock() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let argv = sandbox.argv("true");
+
+        assert_eq!(env_value(&argv, "SSH_AUTH_SOCK"), None);
+        assert!(
+            !argv.iter().any(|arg| arg == SANDBOX_SSH_AGENT),
+            "default-off run still mentions the ssh agent path: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg.contains("ssh_agent")),
+            "default-off run still mentions a ssh agent mount: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn ssh_forwarding_opt_in_binds_the_host_socket_at_the_fixed_path() {
+        let fixture = Fixture::new();
+        let host_sock = fixture._tmp.path().join("agent.sock");
+        let listener = unix_listener_at(&host_sock);
+
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_ssh_agent = true;
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("SSH_AUTH_SOCK"),
+            host_sock.as_os_str().to_os_string(),
+        );
+
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap();
+        let argv = sandbox.argv("true");
+
+        // The fixed sandbox path, independent of where the host socket lives.
+        assert_eq!(
+            env_value(&argv, "SSH_AUTH_SOCK"),
+            Some(SANDBOX_SSH_AGENT),
+            "{argv:?}"
+        );
+        assert!(
+            window_contains(
+                &argv,
+                &["--ro-bind", &host_sock.to_string_lossy(), SANDBOX_SSH_AGENT]
+            ),
+            "host socket is not ro-bound at the fixed path: {argv:?}"
+        );
+        // The host socket path must not itself appear as an env value.
+        assert_eq!(
+            env_value(&argv, "SSH_AUTH_SOCK").unwrap(),
+            SANDBOX_SSH_AGENT
+        );
+        drop(listener);
+    }
+
+    #[test]
+    fn ssh_agent_socket_selects_an_explicit_agent_socket() {
+        let fixture = Fixture::new();
+        let explicit = fixture.workspace.join("d.sock");
+        let listener = unix_listener_at(&explicit);
+        // No SSH_AUTH_SOCK on the host: the explicit socket alone opts in.
+        let mut config = fixture.config.clone();
+        config.sandbox.ssh_agent_socket = Some(explicit.clone());
+
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap();
+        assert!(sandbox.forwards_ssh_agent());
+        let argv = sandbox.argv("true");
+
+        assert_eq!(
+            env_value(&argv, "SSH_AUTH_SOCK"),
+            Some(SANDBOX_SSH_AGENT),
+            "{argv:?}"
+        );
+        assert!(
+            window_contains(
+                &argv,
+                &["--ro-bind", &explicit.to_string_lossy(), SANDBOX_SSH_AGENT]
+            ),
+            "explicit socket is not ro-bound at the fixed path: {argv:?}"
+        );
+        drop(listener);
+    }
+
+    #[test]
+    fn ssh_agent_socket_rejects_a_missing_path_naming_the_setting() {
+        let fixture = Fixture::new();
+        let missing = fixture.workspace.join("gone.sock");
+        let mut config = fixture.config.clone();
+        config.sandbox.ssh_agent_socket = Some(missing);
+
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("sandbox.ssh_agent_socket"),
+            "error must name the setting: {message}"
+        );
+        assert!(
+            message.contains("does not exist"),
+            "error must explain the problem: {message}"
+        );
+    }
+
+    #[test]
+    fn ssh_agent_socket_rejects_a_non_socket_path_naming_the_setting() {
+        let fixture = Fixture::new();
+        let plain = fixture.workspace.join("plain.txt");
+        fs::write(&plain, b"not an agent").unwrap();
+        let mut config = fixture.config.clone();
+        config.sandbox.ssh_agent_socket = Some(plain);
+
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("sandbox.ssh_agent_socket"),
+            "error must name the setting: {message}"
+        );
+        assert!(
+            message.contains("not a Unix socket"),
+            "error must explain the problem: {message}"
+        );
+    }
+
+    #[test]
+    fn ssh_agent_socket_rejects_a_relative_path_naming_the_setting() {
+        let fixture = Fixture::new();
+        let mut config = fixture.config.clone();
+        config.sandbox.ssh_agent_socket = Some(PathBuf::from("relative/agent.sock"));
+
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("sandbox.ssh_agent_socket"),
+            "error must name the setting: {message}"
+        );
+        assert!(
+            message.contains("absolute"),
+            "error must explain the problem: {message}"
+        );
+    }
+
+    #[test]
+    fn ssh_agent_socket_takes_precedence_over_the_host_env() {
+        let fixture = Fixture::new();
+        let explicit = fixture.workspace.join("e.sock");
+        let listener = unix_listener_at(&explicit);
+        // A perfectly healthy host agent exists — it must lose to the explicit
+        // socket without being consulted.
+        let host_sock = fixture._tmp.path().join("agent.sock");
+        let host_listener = unix_listener_at(&host_sock);
+
+        let mut config = fixture.config.clone();
+        config.sandbox.ssh_agent_socket = Some(explicit.clone());
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("SSH_AUTH_SOCK"),
+            host_sock.as_os_str().to_os_string(),
+        );
+
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap();
+        let argv = sandbox.argv("true");
+
+        assert_eq!(
+            env_value(&argv, "SSH_AUTH_SOCK"),
+            Some(SANDBOX_SSH_AGENT),
+            "{argv:?}"
+        );
+        assert!(
+            window_contains(
+                &argv,
+                &["--ro-bind", &explicit.to_string_lossy(), SANDBOX_SSH_AGENT]
+            ),
+            "the explicit socket must be the bound source: {argv:?}"
+        );
+        // The host agent path is never the mount source and never leaks.
+        assert!(
+            !argv.iter().any(|arg| *arg == *host_sock.to_string_lossy()),
+            "the host SSH_AUTH_SOCK path leaked into argv: {argv:?}"
+        );
+        drop(listener);
+        drop(host_listener);
+    }
+
     fn userns_unavailable(stderr: &str) -> bool {
         let stderr = stderr.to_ascii_lowercase();
         stderr.contains("namespace")
@@ -1032,6 +1646,7 @@ mod tests {
             sandbox: SandboxConfig {
                 extra_writable_paths: vec![extras.clone()],
                 env_allowlist: Vec::new(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1105,5 +1720,93 @@ mod tests {
         assert!(workspace.join("inside.txt").is_file());
         assert!(extras.join("extra.txt").is_file());
         assert!(!outside.exists(), "outside path was writable: {outside:?}");
+    }
+
+    #[tokio::test]
+    async fn real_bwrap_forwarded_ssh_agent_socket_accepts_a_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let session_tmp = tmp.path().join("session");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&session_tmp).unwrap();
+
+        let host_sock = tmp.path().join("agent.sock");
+        let listener = unix_listener_at(&host_sock);
+        // Tiny listener: the first accepted connection proves the forwarded
+        // socket really reaches the host agent. Accepts once, then exits.
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accept_flag = accepted.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                accept_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let mut host = HashMap::new();
+        host.insert(OsString::from("PATH"), OsString::from("/usr/bin:/bin"));
+        host.insert(
+            OsString::from("SSH_AUTH_SOCK"),
+            host_sock.as_os_str().to_os_string(),
+        );
+
+        let config = Config {
+            sandbox: SandboxConfig {
+                forward_ssh_agent: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let brokk_exe = std::env::current_exe().unwrap();
+        let sandbox = Sandbox::build(
+            &config,
+            &workspace,
+            &session_tmp,
+            Posture::Bubblewrap,
+            &brokk_exe,
+            &host,
+        )
+        .unwrap();
+        assert!(sandbox.forwards_ssh_agent());
+
+        // Inside the sandbox: open SSH_AUTH_SOCK (fixed path), verify it is
+        // the in-sandbox path, then connect through it to the host listener.
+        let script = format!(
+            "test \"$SSH_AUTH_SOCK\" = '{SANDBOX_SSH_AGENT}' && echo fixed-path;\n\
+             python3 -c \"import socket, os; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(os.environ['SSH_AUTH_SOCK']); s.sendall(b'x'); s.close(); print('connected')\"\n"
+        );
+
+        let output = match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            sandbox.command(&script).output(),
+        )
+        .await
+        {
+            Ok(output) => output.unwrap_or_else(|error| panic!("failed to spawn bwrap: {error}")),
+            Err(_) => panic!("bwrap ssh-forward smoke test timed out"),
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() && userns_unavailable(&stderr) {
+            eprintln!("skipping real bwrap ssh test: user namespaces unavailable: {stderr}");
+            return;
+        }
+
+        assert!(
+            output.status.success(),
+            "ssh forward smoke failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+            output.status
+        );
+        assert!(stdout.contains("fixed-path"), "{stdout}");
+        assert!(
+            stdout.contains("fixed-path") && stdout.contains("connected"),
+            "sandboxed connect did not run: {stdout}"
+        );
+        assert!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            "the host listener never accepted the forwarded connection"
+        );
     }
 }

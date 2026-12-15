@@ -757,6 +757,7 @@ impl App {
         let mut trust = TrustInfo {
             model,
             posture: deps.sandbox_posture.clone(),
+            ssh_forwarding: deps.sandbox.forwards_ssh_agent(),
             workspace: deps.workspace.clone(),
             git_branch: crate::tui::trust_panel::read_git_branch(&deps.workspace),
             session_id: String::new(),

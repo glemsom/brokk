@@ -30,7 +30,7 @@ impl App {
                 AppAction::None
             }
             Some(SettingsAction::Save(config)) => {
-                self.save_settings(config);
+                self.save_settings(*config);
                 AppAction::None
             }
             Some(SettingsAction::None) | None => AppAction::None,
@@ -39,7 +39,8 @@ impl App {
 
     /// Persists and applies a settings config without resetting the session.
     ///
-    /// The sandbox is rebuilt only when the writable-path set changed, the
+    /// The sandbox is rebuilt only when a field baked into it at
+    /// construction changed (writable paths, forwarding, agent socket), the
     /// system prompt is re-rendered, and every live runtime is pointed at the
     /// new environment for its next turn. Provider/model/context settings are
     /// read from the shared config at each turn start, so only the shared
@@ -51,7 +52,11 @@ impl App {
                 .config
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Every field is baked into the sandbox at construction, so a
+            // change to any of them requires a rebuild.
             current.sandbox.extra_writable_paths != config.sandbox.extra_writable_paths
+                || current.sandbox.forward_ssh_agent != config.sandbox.forward_ssh_agent
+                || current.sandbox.ssh_agent_socket != config.sandbox.ssh_agent_socket
         };
 
         let new_sandbox = if extras_changed {
@@ -68,7 +73,7 @@ impl App {
             ) {
                 Ok(sandbox) => Some(sandbox),
                 Err(error) => {
-                    let message = format!("cannot apply sandbox extras: {error:#}");
+                    let message = format!("cannot apply sandbox settings: {error:#}");
                     if let Some(settings) = self.settings.as_mut() {
                         settings.set_error(message.clone());
                     }
@@ -100,6 +105,11 @@ impl App {
         if let Some(sandbox) = new_sandbox {
             self.deps.sandbox = Arc::new(sandbox);
         }
+        // Re-derive the rail's ssh indicator from the sandbox that now governs
+        // execution: the same rebuilt sandbox the agent runs bash through, so
+        // the rail can never disagree with the mount and environment passed to
+        // bwrap.
+        self.trust.ssh_forwarding = self.deps.sandbox.forwards_ssh_agent();
         // Rebuild from the session's own parts: the instruction set and the
         // skill catalog both survive a settings save, exactly as they do for a
         // catalog rescan.
@@ -375,5 +385,149 @@ fn persist_config(config: &Config, path: Option<&PathBuf>) -> crate::error::Resu
             tokio::task::block_in_place(save)
         }
         _ => save(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::ProviderFactory;
+
+    /// Deps mirroring `src/tui/mod.rs`'s `fixed_deps`, with private roots so
+    /// settings can be persisted, and extra writable paths kept tiny so the
+    /// Unix-socket path limits hold.
+    /// Deps plus the config path they persist to. The temp dir is kept alive
+    /// (leaked) so the paths inside it stay valid for the test body.
+    fn deps() -> (TuiDeps, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = tmp.keep();
+        let config_path = kept.join("config.toml");
+        let workspace = kept.join("w");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let session = crate::session::Session::create_in(&kept.join("s")).unwrap();
+        let config = Config::default();
+        let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
+            &config,
+            &workspace,
+            session.dir(),
+            crate::sandbox::Posture::Bubblewrap,
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let provider_factory: ProviderFactory =
+            Arc::new(|_, _| Err(anyhow::anyhow!("no provider in controller tests")));
+        let skills = Arc::new(RwLock::new(crate::skills::SkillLoader::with_roots(
+            kept.join("u"),
+            workspace.join(".agents/skills"),
+        )));
+        let deps = TuiDeps {
+            config: Arc::new(RwLock::new(config)),
+            session,
+            workspace,
+            sandbox_posture: "bubblewrap".to_string(),
+            provider_factory,
+            sandbox: Arc::new(sandbox),
+            system_prompt: "You are Brokk.".to_string(),
+            subagent_events: None,
+            skill_invocations: None,
+            skills,
+            instructions: crate::instructions::InstructionSet::default(),
+            config_path: Some(config_path.clone()),
+        };
+        (deps, config_path)
+    }
+
+    #[test]
+    fn settings_save_rebuilds_the_sandbox_when_forwarding_changes() {
+        let (deps, config_path) = deps();
+        // A live host agent for the bubblewrap rebuild to validate against.
+        let tmp = tempfile::tempdir().unwrap();
+        let host_sock = tmp.path().join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&host_sock).unwrap();
+        std::env::set_var("SSH_AUTH_SOCK", &host_sock);
+
+        let mut app = App::new(deps);
+        assert!(!app.deps.sandbox.forwards_ssh_agent());
+
+        let mut config = Config::default();
+        config.sandbox.forward_ssh_agent = true;
+        app.save_settings(config);
+
+        std::env::remove_var("SSH_AUTH_SOCK");
+        drop(listener);
+
+        let status = app
+            .status
+            .as_ref()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        assert!(
+            status.contains("settings saved"),
+            "settings save failed: {status:?}"
+        );
+        // The persisted config carries the toggle.
+        let saved = Config::load_from(&config_path).unwrap();
+        assert!(saved.sandbox.forward_ssh_agent);
+        // The rebuilt sandbox forwards at the fixed path.
+        assert!(app.deps.sandbox.forwards_ssh_agent());
+        let argv = app.deps.sandbox.argv("true");
+        assert!(
+            argv.iter()
+                .any(|arg| arg == crate::sandbox::SANDBOX_SSH_AGENT),
+            "rebuilt argv lost the ssh mount: {argv:?}"
+        );
+        // The trust rail's indicator is derived from the live rebuilt sandbox.
+        assert!(
+            app.trust.ssh_forwarding,
+            "the trust rail must reflect the rebuilt sandbox, not a stale flag"
+        );
+    }
+
+    /// S5: `ssh_agent_socket` is as baked into the sandbox at construction as
+    /// `forward_ssh_agent`, so editing it alone must also rebuild. Without a
+    /// rebuild trigger, a settings save persists a socket the live session
+    /// ignores and the trust rail disagrees with the mount.
+    #[test]
+    fn settings_save_rebuilds_the_sandbox_when_ssh_agent_socket_changes() {
+        let (deps, config_path) = deps();
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let mut app = App::new(deps);
+        // A socket change alone, with forwarding left off, must still rebuild.
+        let mut config = Config::default();
+        config.sandbox.ssh_agent_socket = Some(socket.clone());
+        app.save_settings(config);
+
+        let status = app
+            .status
+            .as_ref()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        assert!(
+            status.contains("settings saved"),
+            "settings save failed: {status:?}"
+        );
+        // The persisted config carries the explicit socket.
+        let saved = Config::load_from(&config_path).unwrap();
+        assert_eq!(saved.sandbox.ssh_agent_socket, Some(socket.clone()));
+        // The rebuilt sandbox forwards at the fixed path.
+        assert!(
+            app.deps.sandbox.forwards_ssh_agent(),
+            "a changed ssh_agent_socket must rebuild the sandbox"
+        );
+        let argv = app.deps.sandbox.argv("true");
+        assert!(
+            argv.iter()
+                .any(|arg| arg == socket.to_string_lossy().as_ref()),
+            "rebuilt argv did not pick up the explicit socket: {argv:?}"
+        );
+        // The trust rail's indicator is derived from the live rebuilt sandbox.
+        assert!(
+            app.trust.ssh_forwarding,
+            "the trust rail must reflect the rebuilt sandbox, not a stale flag"
+        );
+        drop(listener);
     }
 }
