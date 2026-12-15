@@ -22,7 +22,7 @@
 //! [`AgentEvent::Done`]. A new turn can start immediately afterwards.
 
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use tokio::sync::mpsc;
@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::config::{Config, ProviderConfig};
+use crate::meter::{context_percent, format_status_line, MeterSnapshot, UsageTotals};
 use crate::provider::{
     ChatMessage, Provider, ProviderRequest, Role, StreamEvent, ToolCall, ToolDefinition, Usage,
 };
@@ -122,6 +123,10 @@ struct AgentState {
     /// Authoritative token base from the last API usage plus the history
     /// length it covered.
     usage_base: Option<(u64, usize)>,
+    /// Cumulative provider-reported token totals for this runtime.
+    usage_totals: UsageTotals,
+    /// Runtime creation instant, used for the meter's wall-clock elapsed time.
+    started: Instant,
 }
 
 /// One agent's loop state.
@@ -146,6 +151,8 @@ impl AgentRuntime {
                 busy: false,
                 next_seq,
                 usage_base: None,
+                usage_totals: UsageTotals::default(),
+                started: Instant::now(),
             })),
             params,
             system_prompt: Arc::new(Mutex::new(system_prompt)),
@@ -264,6 +271,61 @@ impl AgentRuntime {
     }
 }
 
+impl AgentState {
+    /// Applies the latest usage snapshot from one provider round trip exactly
+    /// once, and anchors the context estimator to the history length it covered.
+    fn apply_round_usage(&mut self, usage: Option<Usage>) {
+        if let Some(usage) = usage {
+            self.usage_totals.apply(&usage);
+            let total = usage.input_tokens.saturating_add(usage.output_tokens);
+            self.usage_base = Some((total, self.history.len()));
+        }
+    }
+
+    /// Appends one harness-owned status note to the model context.
+    ///
+    /// The note is a `System` message so it is rendered in a non-user position
+    /// by the provider adapters, never emitted as a UI transcript block, and
+    /// never written to the audit transcript. The context figure estimates the
+    /// next provider request, including the note being appended; because the
+    /// formatted number depends on its own token count, it iterates until the
+    /// rendered line and estimate agree.
+    fn append_meter_note(&mut self, system: &str, context_window: usize) {
+        let base_estimate = context_estimate(&self.history, system, self.usage_base);
+        let elapsed = self.started.elapsed();
+        let mut context_tokens = base_estimate;
+        for _ in 0..8 {
+            let line = self.render_status_line(context_tokens, context_window, elapsed);
+            let note = ChatMessage::text(Role::System, line);
+            let next = base_estimate + estimate_messages_tokens(std::slice::from_ref(&note));
+            if next == context_tokens {
+                self.history.push(note);
+                return;
+            }
+            context_tokens = next;
+        }
+        let line = self.render_status_line(context_tokens, context_window, elapsed);
+        self.history.push(ChatMessage::text(Role::System, line));
+    }
+
+    fn render_status_line(
+        &self,
+        context_tokens: usize,
+        context_window: usize,
+        elapsed: Duration,
+    ) -> String {
+        format_status_line(&MeterSnapshot {
+            turn: self.turns_used,
+            context_tokens,
+            context_window,
+            input_tokens: self.usage_totals.input_tokens,
+            cached_input_tokens: self.usage_totals.cached_input_tokens,
+            output_tokens: self.usage_totals.output_tokens,
+            elapsed,
+        })
+    }
+}
+
 async fn run_turn(
     params: AgentParams,
     inner: Arc<Mutex<AgentState>>,
@@ -294,6 +356,22 @@ async fn run_turn(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     state.busy = false;
+}
+
+/// How one provider round trip ended, before post-round bookkeeping.
+enum RoundEnd {
+    /// The stream and provider task completed normally.
+    Completed,
+    /// The user cancelled the turn.
+    Interrupted,
+    /// The round failed; `interrupted` distinguishes a failed cancellation
+    /// timeout from an ordinary provider/stream failure.
+    Failed { interrupted: bool, message: String },
+}
+
+enum RoundDisposition {
+    Continue,
+    Done,
 }
 
 async fn drive_turn(
@@ -418,6 +496,9 @@ async fn drive_turn(
                         }
                         Some(Ok(StreamEvent::ToolCall(call))) => calls.push(call),
                         Some(Ok(StreamEvent::Usage(reported))) => {
+                            // Gateways may repeat cumulative usage per chunk;
+                            // keep only the latest snapshot for this round and
+                            // apply it once after the round finishes.
                             usage = Some(reported);
                             let _ = tx.send(AgentEvent::Usage(reported));
                         }
@@ -431,63 +512,138 @@ async fn drive_turn(
             }
         }
 
-        let task_result = match tokio::time::timeout(Duration::from_secs(5), &mut task).await {
-            Ok(result) => result,
-            Err(_) => {
-                task.abort();
-                return Err("provider stream did not stop after cancellation".to_string());
-            }
-        };
-
+        let task_result = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
         // The stream may end (its sender drops) in the same tick the token
         // fires. Treat an already-cancelled turn as interrupted either way.
         let interrupted = interrupted || cancel.is_cancelled();
-
-        if interrupted {
-            commit_assistant_segment(params, inner, tx, &text, true, &[]);
-            return Ok(());
-        }
-
-        if let Some(message) = stream_error {
-            commit_assistant_segment(params, inner, tx, &text, false, &[]);
-            return Err(message);
-        }
-
-        match task_result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                commit_assistant_segment(params, inner, tx, &text, false, &[]);
-                return Err(format!("provider error: {error:#}"));
+        let end = match task_result {
+            Err(_) => {
+                task.abort();
+                RoundEnd::Failed {
+                    interrupted,
+                    message: "provider stream did not stop after cancellation".to_string(),
+                }
             }
-            Err(join_error) => {
-                commit_assistant_segment(params, inner, tx, &text, false, &[]);
-                return Err(format!("provider task failed: {join_error}"));
-            }
-        }
+            Ok(_) if interrupted => RoundEnd::Interrupted,
+            Ok(_) if stream_error.is_some() => RoundEnd::Failed {
+                interrupted: false,
+                message: stream_error.expect("checked above"),
+            },
+            Ok(Ok(Ok(()))) => RoundEnd::Completed,
+            Ok(Ok(Err(error))) => RoundEnd::Failed {
+                interrupted: false,
+                message: format!("provider error: {error:#}"),
+            },
+            Ok(Err(join_error)) => RoundEnd::Failed {
+                interrupted: false,
+                message: format!("provider task failed: {join_error}"),
+            },
+        };
 
-        if calls.is_empty() {
-            commit_assistant_segment(params, inner, tx, &text, false, &[]);
-            record_usage_base(inner, usage);
-            return Ok(());
-        }
-
-        // Commit the narration now, not at end of turn, so it stays above the
-        // tool rows it preceded instead of being painted under all of them.
-        commit_assistant_segment(params, inner, tx, &text, false, &calls);
-        record_usage_base(inner, usage);
-
-        for call in calls {
-            if cancel.is_cancelled() {
-                break;
-            }
-            run_tool_call(params, inner, tx, call, cancel).await?;
-        }
-
-        if cancel.is_cancelled() {
-            commit_assistant_segment(params, inner, tx, "", true, &[]);
-            return Ok(());
+        match finish_round(
+            params,
+            inner,
+            system_prompt,
+            tx,
+            cancel,
+            RoundWork {
+                text: &text,
+                calls,
+                usage,
+                end,
+                context_window,
+            },
+        )
+        .await
+        {
+            Ok(RoundDisposition::Continue) => {}
+            Ok(RoundDisposition::Done) => return Ok(()),
+            Err(message) => return Err(message),
         }
     }
+}
+
+/// One provider round trip's results awaiting post-round bookkeeping.
+struct RoundWork<'a> {
+    text: &'a str,
+    calls: Vec<ToolCall>,
+    usage: Option<Usage>,
+    end: RoundEnd,
+    context_window: usize,
+}
+
+/// The single post-round bookkeeping point for every provider round trip.
+///
+/// Every path that completed (or failed, or was interrupted, or timed out)
+/// after a provider request reaches this function exactly once. It commits the
+/// assistant segment, applies the round's latest usage snapshot once, runs any
+/// tool calls, and appends exactly one harness meter note before returning.
+async fn finish_round(
+    params: &AgentParams,
+    inner: &Arc<Mutex<AgentState>>,
+    system_prompt: &Arc<Mutex<String>>,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    cancel: &CancellationToken,
+    work: RoundWork<'_>,
+) -> Result<RoundDisposition, String> {
+    let RoundWork {
+        text,
+        calls,
+        usage,
+        end,
+        context_window,
+    } = work;
+    let has_calls = !calls.is_empty();
+    match &end {
+        RoundEnd::Completed if has_calls => {
+            // Commit the narration now, not at end of turn, so it stays above
+            // the tool rows it preceded instead of being painted under them.
+            commit_assistant_segment(params, inner, tx, text, false, &calls);
+        }
+        RoundEnd::Completed => commit_assistant_segment(params, inner, tx, text, false, &[]),
+        RoundEnd::Interrupted => commit_assistant_segment(params, inner, tx, text, true, &[]),
+        RoundEnd::Failed { interrupted, .. } => {
+            commit_assistant_segment(params, inner, tx, text, *interrupted, &[]);
+        }
+    }
+
+    {
+        let mut state = lock_state(inner);
+        state.apply_round_usage(usage);
+    }
+
+    let disposition = match end {
+        RoundEnd::Failed { message, .. } => Err(message),
+        RoundEnd::Interrupted => Ok(RoundDisposition::Done),
+        RoundEnd::Completed if calls.is_empty() => Ok(RoundDisposition::Done),
+        RoundEnd::Completed => {
+            let mut tool_error = None;
+            for call in calls {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if let Err(error) = run_tool_call(params, inner, tx, call, cancel).await {
+                    tool_error = Some(error);
+                    break;
+                }
+            }
+            if let Some(error) = tool_error {
+                Err(error)
+            } else if cancel.is_cancelled() {
+                commit_assistant_segment(params, inner, tx, "", true, &[]);
+                Ok(RoundDisposition::Done)
+            } else {
+                Ok(RoundDisposition::Continue)
+            }
+        }
+    };
+
+    {
+        let system = lock_prompt(system_prompt);
+        let mut state = lock_state(inner);
+        state.append_meter_note(&system, context_window);
+    }
+    disposition
 }
 
 async fn run_tool_call(
@@ -652,14 +808,6 @@ fn commit_assistant_segment(
     }
 }
 
-fn record_usage_base(inner: &Arc<Mutex<AgentState>>, usage: Option<Usage>) {
-    if let Some(usage) = usage {
-        let mut state = lock_state(inner);
-        let total = usage.input_tokens.saturating_add(usage.output_tokens);
-        state.usage_base = Some((total, state.history.len()));
-    }
-}
-
 fn lock_prompt(system_prompt: &Arc<Mutex<String>>) -> String {
     system_prompt
         .lock()
@@ -793,10 +941,7 @@ pub fn context_threshold(context_window: usize) -> usize {
 }
 
 fn percent(used: usize, window: usize) -> usize {
-    if window == 0 {
-        return 100;
-    }
-    (used.saturating_mul(100) / window).min(100)
+    context_percent(used, window)
 }
 
 /// Convenience for tests and tooling: drains a handle until `Done`.
@@ -822,6 +967,7 @@ mod tests {
     use std::time::Instant;
 
     use crate::config::ProviderConfig;
+    use crate::meter::HARNESS_PREFIX;
     use crate::sandbox::Posture;
 
     struct Harness {
@@ -893,6 +1039,28 @@ mod tests {
     enum Script {
         Events(Vec<StreamEvent>),
         Error(String),
+        ErrorAfter(Vec<StreamEvent>, String),
+        Hang(Vec<StreamEvent>),
+        /// Sends events, then ignores cancellation and never returns.
+        HangPastCancel(Vec<StreamEvent>),
+    }
+
+    async fn send_events(
+        tx: &mpsc::Sender<anyhow::Result<StreamEvent>>,
+        events: Vec<StreamEvent>,
+        ensure_done: bool,
+    ) -> bool {
+        let mut done = false;
+        for event in events {
+            done |= matches!(event, StreamEvent::Done);
+            if tx.send(Ok(event)).await.is_err() {
+                return false;
+            }
+        }
+        if ensure_done && !done {
+            let _ = tx.send(Ok(StreamEvent::Done)).await;
+        }
+        true
     }
 
     struct MockProvider {
@@ -930,7 +1098,7 @@ mod tests {
             &self,
             request: ProviderRequest,
             tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
-            _cancel: CancellationToken,
+            cancel: CancellationToken,
         ) -> anyhow::Result<()> {
             self.requests
                 .lock()
@@ -943,17 +1111,28 @@ mod tests {
                 .pop_front();
             match script {
                 Some(Script::Error(message)) => Err(anyhow!(message)),
+                Some(Script::ErrorAfter(events, message)) => {
+                    if !send_events(&tx, events, false).await {
+                        return Ok(());
+                    }
+                    Err(anyhow!(message))
+                }
+                Some(Script::Hang(events)) => {
+                    if !send_events(&tx, events, false).await {
+                        return Ok(());
+                    }
+                    cancel.cancelled().await;
+                    Ok(())
+                }
+                Some(Script::HangPastCancel(events)) => {
+                    if !send_events(&tx, events, false).await {
+                        return Ok(());
+                    }
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
                 Some(Script::Events(events)) => {
-                    let mut done = false;
-                    for event in events {
-                        done |= matches!(event, StreamEvent::Done);
-                        if tx.send(Ok(event)).await.is_err() {
-                            return Ok(());
-                        }
-                    }
-                    if !done {
-                        let _ = tx.send(Ok(StreamEvent::Done)).await;
-                    }
+                    let _ = send_events(&tx, events, true).await;
                     Ok(())
                 }
                 None => {
@@ -1023,16 +1202,27 @@ mod tests {
                 .pop_front();
             match script {
                 Some(Script::Events(events)) => {
-                    let mut done = false;
-                    for event in events {
-                        done |= matches!(event, StreamEvent::Done);
-                        if tx.send(Ok(event)).await.is_err() {
-                            return Ok(());
-                        }
+                    let _ = send_events(&tx, events, true).await;
+                    Ok(())
+                }
+                Some(Script::ErrorAfter(events, message)) => {
+                    if !send_events(&tx, events, false).await {
+                        return Ok(());
                     }
-                    if !done {
-                        let _ = tx.send(Ok(StreamEvent::Done)).await;
+                    Err(anyhow!(message))
+                }
+                Some(Script::Hang(events)) => {
+                    if !send_events(&tx, events, false).await {
+                        return Ok(());
                     }
+                    _cancel.cancelled().await;
+                    Ok(())
+                }
+                Some(Script::HangPastCancel(events)) => {
+                    if !send_events(&tx, events, false).await {
+                        return Ok(());
+                    }
+                    std::future::pending::<()>().await;
                     Ok(())
                 }
                 Some(Script::Error(message)) => Err(anyhow!(message)),
@@ -1110,9 +1300,11 @@ mod tests {
         assert!(events.contains(&AgentEvent::AssistantComplete("Hello, world".to_string())));
         assert_eq!(events.last(), Some(&AgentEvent::Done));
         assert_eq!(runtime.turns_used(), 1);
-        assert_eq!(runtime.history().len(), 2);
+        assert_eq!(runtime.history().len(), 3);
         assert_eq!(runtime.history()[1].role, Role::Assistant);
         assert_eq!(runtime.history()[1].content, "Hello, world");
+        assert_eq!(runtime.history()[2].role, Role::System);
+        assert!(note_starts_with_turn(&runtime.history()[2].content, 1, ""));
         assert_eq!(
             harness.transcript_types(),
             ["user_message", "assistant_message"]
@@ -1747,6 +1939,684 @@ mod tests {
             AgentEvent::Notice(message) if message == "interrupted" => Some(message.clone()),
             _ => None,
         })
+    }
+
+    fn harness_notes(request: &ProviderRequest) -> Vec<&ChatMessage> {
+        request
+            .messages
+            .iter()
+            .filter(|message| message.content.starts_with(HARNESS_PREFIX))
+            .collect()
+    }
+
+    fn note_starts_with_turn(note: &str, turn: u32, rest: &str) -> bool {
+        note.starts_with(&format!("{HARNESS_PREFIX} turn {turn} | {rest}"))
+    }
+
+    fn latest_harness_note(request: &ProviderRequest) -> &str {
+        let notes = harness_notes(request);
+        notes
+            .last()
+            .unwrap_or_else(|| panic!("no harness note in {request:?}"))
+            .content
+            .as_str()
+    }
+
+    fn note_context_tokens(note: &str) -> usize {
+        note.split("context ")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .map(|number| number.replace(',', ""))
+            .and_then(|number| number.parse().ok())
+            .unwrap_or_else(|| panic!("no context figure in note: {note}"))
+    }
+
+    fn cached_usage(input: u64, output: u64, cached: Option<u64>) -> StreamEvent {
+        StreamEvent::Usage(Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: cached,
+        })
+    }
+
+    #[tokio::test]
+    async fn meter_note_after_final_reply_carries_usage_and_persists_to_the_next_prompt() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                text_delta("first answer"),
+                cached_usage(1000, 100, None),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("second answer"),
+                cached_usage(2000, 300, Some(200)),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("third answer"),
+                cached_usage(3000, 400, Some(50)),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        for prompt in ["first", "second", "third"] {
+            let mut handle = runtime.spawn_turn(prompt.to_string()).unwrap();
+            let events = drain(&mut handle).await;
+            handle.join.await.unwrap();
+            assert!(
+                !events.iter().any(|event| match event {
+                    AgentEvent::TextDelta(text)
+                    | AgentEvent::AssistantComplete(text)
+                    | AgentEvent::Notice(text) => text.starts_with(HARNESS_PREFIX),
+                    AgentEvent::Error(text) | AgentEvent::Status(text) => {
+                        text.starts_with(HARNESS_PREFIX)
+                    }
+                    _ => false,
+                }),
+                "harness note leaked into UI events: {events:?}"
+            );
+        }
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(harness_notes(&requests[0]).is_empty());
+
+        let first_notes = harness_notes(&requests[1]);
+        assert_eq!(first_notes.len(), 1, "first prompt's next request");
+        assert_eq!(first_notes[0].role, Role::System);
+        let first_note = latest_harness_note(&requests[1]);
+        assert!(
+            note_starts_with_turn(first_note, 1, "context "),
+            "{first_note}"
+        );
+        assert!(first_note.contains("/200,000 tokens ("), "{first_note}");
+        assert!(
+            first_note.contains("total in 1,000 (cached 0) out 100 | "),
+            "missing cache detail must count as zero: {first_note}"
+        );
+        assert!(first_note.ends_with(" min elapsed"), "{first_note}");
+
+        let second_notes = harness_notes(&requests[2]);
+        assert_eq!(second_notes.len(), 2, "each round appends one note");
+        assert_eq!(second_notes[1].role, Role::System);
+        let second_note = latest_harness_note(&requests[2]);
+        assert!(
+            note_starts_with_turn(second_note, 2, "context "),
+            "{second_note}"
+        );
+        assert!(
+            second_note.contains("total in 3,000 (cached 200) out 400 | "),
+            "totals must accumulate across prompts: {second_note}"
+        );
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "assistant_message",
+                "user_message",
+                "assistant_message",
+            ],
+            "harness notes must not be written as user/assistant transcript lines"
+        );
+        for message in runtime.history() {
+            if message.content.starts_with(HARNESS_PREFIX) {
+                assert_eq!(message.role, Role::System);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn meter_note_follows_tool_rounds_and_final_replies() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                tool_call("call-1", "echo tool-output"),
+                cached_usage(500, 50, Some(100)),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("finished"),
+                cached_usage(700, 70, Some(150)),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("next prompt"),
+                cached_usage(100, 10, Some(5)),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("run it".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+        assert!(events.contains(&AgentEvent::AssistantComplete("finished".to_string())));
+
+        let mut next = runtime.spawn_turn("again".to_string()).unwrap();
+        drain(&mut next).await;
+        next.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(harness_notes(&requests[0]).is_empty());
+
+        let after_tool = harness_notes(&requests[1]);
+        assert_eq!(after_tool.len(), 1, "tool round appends exactly one note");
+        assert_eq!(after_tool[0].role, Role::System);
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .position(|message| message.role == Role::Tool)
+                .unwrap()
+                < requests[1]
+                    .messages
+                    .iter()
+                    .position(|message| message.content.starts_with(HARNESS_PREFIX))
+                    .unwrap(),
+            "note should follow the tool result"
+        );
+        let after_tool_note = latest_harness_note(&requests[1]);
+        assert!(
+            note_starts_with_turn(after_tool_note, 1, "context "),
+            "{after_tool_note}"
+        );
+        assert!(
+            after_tool_note.contains("total in 500 (cached 100) out 50 | "),
+            "{after_tool_note}"
+        );
+
+        let after_final = harness_notes(&requests[2]);
+        assert_eq!(after_final.len(), 2, "final reply also appends one note");
+        let final_note = latest_harness_note(&requests[2]);
+        assert!(
+            note_starts_with_turn(final_note, 2, "context "),
+            "{final_note}"
+        );
+        assert!(
+            final_note.contains("total in 1,200 (cached 250) out 120 | "),
+            "{final_note}"
+        );
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "tool_call",
+                "tool_result",
+                "assistant_message",
+                "user_message",
+                "assistant_message",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn meter_note_does_not_consume_turns_or_change_the_turn_cap() {
+        let harness = Harness::new(Posture::Unsafe);
+        {
+            let mut config = harness.config.write().unwrap();
+            config.session_turn_cap = 2;
+        }
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                tool_call("call-1", "echo counted"),
+                cached_usage(100, 10, None),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("finished"),
+                cached_usage(200, 20, None),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut handle = runtime.spawn_turn("run it".to_string()).unwrap();
+        let events = drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert_eq!(runtime.turns_used(), 2);
+        assert_eq!(provider.requests().len(), 2);
+        assert!(
+            !events.iter().any(
+                |event| matches!(event, AgentEvent::Notice(message) if message.contains("turn cap"))
+            ),
+            "meter notes must not consume the turn cap: {events:?}"
+        );
+        assert!(events.contains(&AgentEvent::TurnStarted(1)));
+        assert!(events.contains(&AgentEvent::TurnStarted(2)));
+    }
+
+    #[tokio::test]
+    async fn meter_totals_are_owned_per_runtime() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider_a = MockProvider::new(vec![
+            Script::Events(vec![
+                text_delta("a1"),
+                cached_usage(100, 10, Some(20)),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("a2"),
+                cached_usage(100, 10, None),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let provider_b = MockProvider::new(vec![Script::Events(vec![
+            text_delta("b1"),
+            cached_usage(500, 50, Some(30)),
+            StreamEvent::Done,
+        ])]);
+        let runtime_a = harness.runtime(provider_a.clone());
+        let runtime_b = harness.runtime(provider_b.clone());
+
+        for (runtime, prompt) in [(&runtime_a, "a1"), (&runtime_a, "a2")] {
+            let mut handle = runtime.spawn_turn(prompt.to_string()).unwrap();
+            drain(&mut handle).await;
+            handle.join.await.unwrap();
+        }
+        let mut handle = runtime_b.spawn_turn("b1".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests_a = provider_a.requests();
+        assert_eq!(requests_a.len(), 2);
+        let first_note_a = latest_harness_note(&requests_a[1]);
+        assert!(
+            first_note_a.contains("total in 100 (cached 20) out 10 | "),
+            "{first_note_a}"
+        );
+        let history_a = runtime_a.history();
+        let note_a = history_a.last().expect("note after a2").content.as_str();
+        assert!(note_starts_with_turn(note_a, 2, ""), "{note_a}");
+        assert!(
+            note_a.contains("total in 200 (cached 20) out 20 | "),
+            "{note_a}"
+        );
+
+        let requests_b = provider_b.requests();
+        assert_eq!(requests_b.len(), 1);
+        let history_b = runtime_b.history();
+        let note_b = history_b.last().expect("note after b1").content.as_str();
+        assert!(note_starts_with_turn(note_b, 1, ""), "{note_b}");
+        assert!(
+            note_b.contains("total in 500 (cached 30) out 50 | "),
+            "runtime b must not inherit runtime a totals: {note_b}"
+        );
+    }
+
+    #[tokio::test]
+    async fn meter_note_survives_provider_errors_without_corrupting_totals() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Error("network is down".to_string()),
+            Script::Events(vec![
+                text_delta("recovered"),
+                cached_usage(300, 30, Some(10)),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("next"),
+                cached_usage(100, 10, None),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("first".to_string()).unwrap();
+        let events = drain(&mut first).await;
+        first.join.await.unwrap();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Error(_))));
+
+        let mut second = runtime.spawn_turn("second".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let mut third = runtime.spawn_turn("third".to_string()).unwrap();
+        drain(&mut third).await;
+        third.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        let after_error = latest_harness_note(&requests[1]);
+        assert!(note_starts_with_turn(after_error, 1, ""), "{after_error}");
+        assert!(
+            after_error.contains("total in 0 (cached 0) out 0 | "),
+            "{after_error}"
+        );
+
+        let after_second = harness_notes(&requests[2]);
+        assert_eq!(after_second.len(), 2);
+        let note = latest_harness_note(&requests[2]);
+        assert!(note_starts_with_turn(note, 2, ""), "{note}");
+        assert!(
+            note.contains("total in 300 (cached 10) out 30 | "),
+            "{note}"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_before_a_provider_error_is_counted_once_and_metered() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::ErrorAfter(
+                vec![text_delta("partial"), cached_usage(400, 40, Some(25))],
+                "stream exploded".to_string(),
+            ),
+            Script::Events(vec![
+                text_delta("ok"),
+                cached_usage(100, 10, None),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("again"),
+                cached_usage(50, 5, None),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("first".to_string()).unwrap();
+        let events = drain(&mut first).await;
+        first.join.await.unwrap();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Error(_))));
+
+        let mut second = runtime.spawn_turn("second".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let mut third = runtime.spawn_turn("third".to_string()).unwrap();
+        drain(&mut third).await;
+        third.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        let after_error = latest_harness_note(&requests[1]);
+        assert!(note_starts_with_turn(after_error, 1, ""), "{after_error}");
+        assert!(
+            after_error.contains("total in 400 (cached 25) out 40 | "),
+            "usage reported before the error must be counted once: {after_error}"
+        );
+
+        let after_second = latest_harness_note(&requests[2]);
+        assert!(note_starts_with_turn(after_second, 2, ""), "{after_second}");
+        assert!(
+            after_second.contains("total in 500 (cached 25) out 50 | "),
+            "subsequent turns must not double-count the errored turn: {after_second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn meter_note_survives_interrupts_without_corrupting_totals() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Hang(vec![
+                text_delta("partial answer"),
+                cached_usage(200, 20, Some(30)),
+            ]),
+            Script::Events(vec![
+                text_delta("after interrupt"),
+                cached_usage(100, 10, None),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("next"),
+                cached_usage(50, 5, None),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("first".to_string()).unwrap();
+        let mut events = Vec::new();
+        let mut cancelled = false;
+        while let Some(event) = first.events.recv().await {
+            if matches!(event, AgentEvent::Usage(_)) {
+                first.cancel.cancel();
+                cancelled = true;
+            }
+            let done = matches!(event, AgentEvent::Done);
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        first.join.await.unwrap();
+        assert!(cancelled);
+        assert!(events.contains(&AgentEvent::Notice("interrupted".to_string())));
+
+        let mut second = runtime.spawn_turn("second".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+        let mut third = runtime.spawn_turn("third".to_string()).unwrap();
+        drain(&mut third).await;
+        third.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        let after_interrupt = latest_harness_note(&requests[1]);
+        assert!(
+            note_starts_with_turn(after_interrupt, 1, ""),
+            "{after_interrupt}"
+        );
+        assert!(
+            after_interrupt.contains("total in 200 (cached 30) out 20 | "),
+            "{after_interrupt}"
+        );
+
+        let after_second = latest_harness_note(&requests[2]);
+        assert!(note_starts_with_turn(after_second, 2, ""), "{after_second}");
+        assert!(
+            after_second.contains("total in 300 (cached 30) out 30 | "),
+            "interrupted usage must not be lost or double-counted: {after_second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn meter_context_figure_includes_the_appended_status_note() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta("answer"),
+            cached_usage(1000, 100, None),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider);
+
+        let mut handle = runtime.spawn_turn("hello".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let history = runtime.history();
+        let note = history.last().expect("status note");
+        assert_eq!(note.role, Role::System);
+        assert!(note.content.starts_with(HARNESS_PREFIX), "{}", note.content);
+
+        let expected = 1100 + estimate_messages_tokens(std::slice::from_ref(note));
+        let reported = note_context_tokens(&note.content);
+        assert_eq!(
+            reported, expected,
+            "context figure must include the note being appended: {}",
+            note.content
+        );
+        assert!(
+            reported > 1100,
+            "context figure must exceed the previous usage base: {}",
+            note.content
+        );
+    }
+
+    #[tokio::test]
+    async fn meter_context_figure_is_calibrated_by_provider_usage() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                tool_call("call-1", "echo calibrated"),
+                cached_usage(123_456, 789, Some(1000)),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("done"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider);
+
+        let mut handle = runtime.spawn_turn("go".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let history = runtime.history();
+        let first_note_index = history
+            .iter()
+            .position(|message| message.content.starts_with(HARNESS_PREFIX))
+            .expect("first status note");
+        let first_note = &history[first_note_index];
+        // The provider's reported input+output is the authoritative base at
+        // the history length where the tool round's assistant segment ended;
+        // only the tool result and this note came after it.
+        let after_base = &history[first_note_index - 1..=first_note_index];
+        assert_eq!(after_base[0].role, Role::Tool);
+        let expected = 123_456 + 789 + estimate_messages_tokens(after_base);
+        let reported = note_context_tokens(&first_note.content);
+        assert_eq!(
+            reported, expected,
+            "context figure must be usage base plus post-base messages: {}",
+            first_note.content
+        );
+        assert!(
+            reported > 124_000,
+            "context figure must be calibrated by provider usage, not naive estimation: {}",
+            first_note.content
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_usage_events_in_one_round_count_once_with_the_latest_snapshot() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                text_delta("first"),
+                cached_usage(100, 10, Some(20)),
+                cached_usage(250, 25, Some(40)),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("second"),
+                cached_usage(50, 5, None),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("first".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+        let mut second = runtime.spawn_turn("second".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let after_first = latest_harness_note(&requests[1]);
+        assert!(
+            after_first.contains("total in 250 (cached 40) out 25 | "),
+            "repeated usage events must count the latest once, not sum: {after_first}"
+        );
+        let history = runtime.history();
+        let last_note = history.last().expect("second note");
+        assert!(
+            last_note
+                .content
+                .contains("total in 300 (cached 40) out 30 | "),
+            "subsequent usage must add onto the single latest snapshot: {}",
+            last_note.content
+        );
+    }
+
+    #[tokio::test]
+    async fn meter_note_is_appended_when_a_provider_hangs_past_cancellation() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::HangPastCancel(vec![
+                text_delta("partial answer"),
+                cached_usage(200, 20, Some(30)),
+            ]),
+            Script::Events(vec![
+                text_delta("after timeout"),
+                cached_usage(100, 10, None),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                text_delta("next"),
+                cached_usage(50, 5, None),
+                StreamEvent::Done,
+            ]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("first".to_string()).unwrap();
+        let mut events = Vec::new();
+        let mut cancelled = false;
+        while let Some(event) = first.events.recv().await {
+            if matches!(event, AgentEvent::Usage(_)) {
+                first.cancel.cancel();
+                cancelled = true;
+            }
+            let done = matches!(event, AgentEvent::Done);
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        first.join.await.unwrap();
+        assert!(cancelled);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Error(message)
+                    if message == "provider stream did not stop after cancellation"
+            )),
+            "{events:?}"
+        );
+
+        let mut second = runtime.spawn_turn("second".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+        let mut third = runtime.spawn_turn("third".to_string()).unwrap();
+        drain(&mut third).await;
+        third.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            harness_notes(&requests[1]).len(),
+            1,
+            "timeout path must append exactly one note"
+        );
+        let after_timeout = latest_harness_note(&requests[1]);
+        assert!(
+            note_starts_with_turn(after_timeout, 1, ""),
+            "{after_timeout}"
+        );
+        assert!(
+            after_timeout.contains("total in 200 (cached 30) out 20 | "),
+            "timeout after cancel must still record usage once: {after_timeout}"
+        );
+        assert_eq!(
+            harness_notes(&requests[2]).len(),
+            2,
+            "each subsequent round appends one more note"
+        );
+        let after_second = latest_harness_note(&requests[2]);
+        assert!(
+            after_second.contains("total in 300 (cached 30) out 30 | "),
+            "timeout usage must not be lost or double-counted: {after_second}"
+        );
     }
 
     fn wait_until_gone(pid: i32, limit: Duration) -> bool {

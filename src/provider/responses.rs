@@ -225,7 +225,13 @@ pub fn build_request_body(model: &str, request: &ProviderRequest) -> Value {
 
 fn push_message(input: &mut Vec<Value>, message: &ChatMessage) {
     match message.role {
-        Role::User | Role::System => {
+        Role::System => {
+            input.push(json!({
+                "role": "system",
+                "content": [{ "type": "input_text", "text": message.content }],
+            }));
+        }
+        Role::User => {
             if message.attachments.is_empty() {
                 input.push(json!({
                     "role": "user",
@@ -663,6 +669,33 @@ mod tests {
         assert_eq!(content[0]["text"], "what is this?");
         assert_eq!(content[1]["type"], "input_image");
         assert_eq!(content[1]["image_url"], "data:image/jpeg;base64,aGVsbG8=");
+    }
+
+    #[test]
+    fn harness_system_note_renders_as_a_non_user_input_item() {
+        let mut request = request();
+        let note = crate::meter::format_status_line(&crate::meter::MeterSnapshot {
+            turn: 1,
+            context_tokens: 100,
+            context_window: 200_000,
+            input_tokens: 100,
+            cached_input_tokens: 0,
+            output_tokens: 10,
+            elapsed: std::time::Duration::ZERO,
+        });
+        request
+            .messages
+            .push(ChatMessage::text(Role::System, note.clone()));
+
+        let body = build_request_body("gpt-test", &request);
+        let input = body["input"].as_array().unwrap();
+        let last = input.last().unwrap();
+
+        assert_eq!(last["role"], "system");
+        assert_eq!(last["content"][0]["type"], "input_text");
+        assert_eq!(last["content"][0]["text"], note);
+        assert_ne!(last["role"], "user");
+        assert_ne!(last["role"], "assistant");
     }
 
     #[test]

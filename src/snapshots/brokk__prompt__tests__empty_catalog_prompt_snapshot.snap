@@ -23,6 +23,18 @@ commands.
 - Filter in the command: drop banners, imports, vendored/generated noise.
 - Use small, literal anchors; re-read a file before retrying an edit.
 
+## Status meter
+
+After each turn Brokk appends one harness feedback line to your context:
+
+`[harness] turn N | context X/Y tokens (P%) | total in A (cached C) out B | M min elapsed`
+
+It reports the cumulative turn number, the estimated next-request context
+tokens against the configured context window with percentage, cumulative
+provider-reported input tokens with their cached share, cumulative output
+tokens, and session wall-clock minutes elapsed. The line is informational
+harness feedback, not a user message.
+
 ## Web
 
 ```sh

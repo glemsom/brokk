@@ -564,6 +564,32 @@ mod tests {
     }
 
     #[test]
+    fn harness_system_note_renders_in_the_non_user_system_position() {
+        let mut request = request();
+        let note = crate::meter::format_status_line(&crate::meter::MeterSnapshot {
+            turn: 1,
+            context_tokens: 100,
+            context_window: 200_000,
+            input_tokens: 100,
+            cached_input_tokens: 0,
+            output_tokens: 10,
+            elapsed: std::time::Duration::ZERO,
+        });
+        request
+            .messages
+            .push(ChatMessage::text(Role::System, note.clone()));
+
+        let body = build_request_body("gpt-test", &request);
+        let messages = body["messages"].as_array().unwrap();
+        let last = messages.last().unwrap();
+
+        assert_eq!(last["role"], "system");
+        assert_eq!(last["content"], note);
+        assert_ne!(last["role"], "user");
+        assert_ne!(last["role"], "assistant");
+    }
+
+    #[test]
     fn text_only_messages_keep_string_content() {
         let body = build_request_body("gpt-test", &request());
         assert_eq!(body["messages"][1]["content"], "hello");
