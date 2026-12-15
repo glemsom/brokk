@@ -208,11 +208,22 @@ pub struct Usage {
     pub cached_tokens: Option<u64>,
 }
 
+/// Which kind of provider call produced reported usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsagePurpose {
+    /// An ordinary task turn.
+    Normal,
+    /// An isolated context-compaction summarization call.
+    Compaction,
+}
+
 /// An event emitted while streaming a response.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
     /// A fragment of assistant text.
     TextDelta(String),
+    /// The provider declined to fulfill the request (refusal/refusal delta).
+    Refusal(String),
     /// A complete tool call, emitted once.
     ToolCall(ToolCall),
     /// Token usage for the turn.

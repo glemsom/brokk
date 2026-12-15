@@ -3032,6 +3032,25 @@ impl App {
                 }
                 tab.context_used = usage.input_tokens.saturating_add(usage.output_tokens) as usize;
             }
+            AgentEvent::UsageWithPurpose { usage, purpose } => {
+                // Compaction summary calls are real spend and must reach the
+                // trust rail, but their request size must not overwrite the
+                // task's context gauge.
+                let now = Instant::now();
+                let tab = &mut self.tabs[index];
+                let started = *tab.run_started.get_or_insert(now);
+                tab.usage_reported = true;
+                tab.elapsed = Some(started.elapsed());
+                tab.tokens_in = tab.tokens_in.saturating_add(usage.input_tokens);
+                tab.tokens_out = tab.tokens_out.saturating_add(usage.output_tokens);
+                if let Some(cached) = usage.cached_tokens {
+                    tab.cached_tokens = Some(tab.cached_tokens.unwrap_or(0).saturating_add(cached));
+                }
+                if purpose == crate::provider::UsagePurpose::Normal {
+                    tab.context_used =
+                        usage.input_tokens.saturating_add(usage.output_tokens) as usize;
+                }
+            }
             AgentEvent::Error(message) => {
                 {
                     let tab = &mut self.tabs[index];
@@ -8308,6 +8327,40 @@ mod tests {
             .iter()
             .any(|block| block.kind == BlockKind::Notice && block.body == "interrupted"));
         assert!(app.tabs[0].cancel.is_none());
+    }
+
+    #[test]
+    fn compaction_usage_adds_trust_spend_without_overwriting_the_context_gauge() {
+        let mut app = sample_app();
+        let id = app.tabs[0].id;
+        app.apply_agent_event(
+            id,
+            AgentEvent::Usage(crate::provider::Usage {
+                input_tokens: 1_000,
+                output_tokens: 200,
+                cached_tokens: Some(100),
+            }),
+        );
+        app.apply_agent_event(
+            id,
+            AgentEvent::UsageWithPurpose {
+                usage: crate::provider::Usage {
+                    input_tokens: 600,
+                    output_tokens: 40,
+                    cached_tokens: Some(50),
+                },
+                purpose: crate::provider::UsagePurpose::Compaction,
+            },
+        );
+
+        let rail = app.active_trust();
+        assert_eq!(rail.tokens_in, 1_600);
+        assert_eq!(rail.tokens_out, 240);
+        assert_eq!(rail.cached_tokens, Some(150));
+        assert_eq!(
+            rail.context_used, 1_200,
+            "compaction request size must not overwrite the task context gauge"
+        );
     }
 
     #[test]

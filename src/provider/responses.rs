@@ -525,6 +525,13 @@ impl ResponsesAccumulator {
                     }
                 }
             }
+            "response.refusal.delta" => {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
+                        events.push(StreamEvent::Refusal(delta.to_string()));
+                    }
+                }
+            }
             "response.output_item.added" => self.register_item(&value),
             "response.function_call_arguments.delta" => {
                 if let (Some(item_id), Some(delta)) = (
@@ -546,6 +553,16 @@ impl ResponsesAccumulator {
                 }
             }
             "response.completed" => {
+                if let Some(refusal) = value
+                    .get("response")
+                    .and_then(|response| response.get("refusal"))
+                    .or_else(|| value.get("refusal"))
+                    .and_then(Value::as_str)
+                {
+                    if !refusal.is_empty() {
+                        events.push(StreamEvent::Refusal(refusal.to_string()));
+                    }
+                }
                 events.extend(self.take_unemitted());
                 if let Some(usage) = value
                     .get("response")

@@ -317,6 +317,17 @@ pub enum TranscriptEvent {
     /// The runtime restored the working context from the last-good snapshot
     /// (provider rejection or a corrupted working file on load).
     ContextRestored { ts: String, reason: String },
+    /// The runtime compacted old context into a summary, archiving the original
+    /// conversation before replacing the summarized prefix. Includes the
+    /// summary call's provider-reported usage.
+    ContextCompacted {
+        ts: String,
+        archive: String,
+        summary_input_tokens: u64,
+        summary_output_tokens: u64,
+        #[serde(default)]
+        summary_cached_tokens: Option<u64>,
+    },
 }
 
 impl TranscriptEvent {
@@ -461,6 +472,22 @@ impl TranscriptEvent {
         Self::ContextRestored {
             ts: now(),
             reason: reason.into(),
+        }
+    }
+
+    /// A completed context-compaction event, stamped with the current UTC time.
+    pub fn context_compacted(
+        archive: impl Into<String>,
+        summary_input_tokens: u64,
+        summary_output_tokens: u64,
+        summary_cached_tokens: Option<u64>,
+    ) -> Self {
+        Self::ContextCompacted {
+            ts: now(),
+            archive: archive.into(),
+            summary_input_tokens,
+            summary_output_tokens,
+            summary_cached_tokens,
         }
     }
 }
@@ -673,6 +700,15 @@ mod tests {
                 "context_restored",
                 TranscriptEvent::context_restored("corrupted working context"),
             ),
+            (
+                "context_compacted",
+                TranscriptEvent::context_compacted(
+                    "/tmp/session/context.archive-1.json",
+                    1200,
+                    300,
+                    Some(100),
+                ),
+            ),
         ];
 
         for (tag, event) in events {
@@ -700,6 +736,7 @@ mod tests {
             TranscriptEvent::context_edit_rejected("bad shape"),
             TranscriptEvent::context_edit_reverted("provider rejected messages"),
             TranscriptEvent::context_restored("corrupted working context"),
+            TranscriptEvent::context_compacted("/tmp/a.json", 10, 5, Some(2)),
         ];
 
         for event in events {
@@ -753,9 +790,10 @@ mod tests {
             r#"{"type":"context_edit_loaded","ts":"2026-12-12T10:01:00.000Z","messages":3}"#;
         let reverted_line = r#"{"type":"context_edit_reverted","ts":"2026-12-12T10:02:00.000Z","reason":"bad role"}"#;
         let restored_line = r#"{"type":"context_restored","ts":"2026-12-12T10:03:00.000Z","reason":"corrupt working file"}"#;
+        let compacted_line = r#"{"type":"context_compacted","ts":"2026-12-12T10:04:00.000Z","archive":"/tmp/s/context.archive-1.json","summary_input_tokens":120,"summary_output_tokens":30}"#;
         std::fs::write(
             session.transcript_path(),
-            format!("{old_line}\n{new_line}\n{reverted_line}\n{restored_line}\n"),
+            format!("{old_line}\n{new_line}\n{reverted_line}\n{restored_line}\n{compacted_line}\n"),
         )
         .unwrap();
 
@@ -765,7 +803,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
 
-        assert_eq!(events.len(), 4);
+        assert_eq!(events.len(), 5);
         assert_eq!(
             events[0],
             TranscriptEvent::Notice {
@@ -792,6 +830,16 @@ mod tests {
             TranscriptEvent::ContextRestored {
                 ts: "2026-12-12T10:03:00.000Z".to_string(),
                 reason: "corrupt working file".to_string(),
+            }
+        );
+        assert_eq!(
+            events[4],
+            TranscriptEvent::ContextCompacted {
+                ts: "2026-12-12T10:04:00.000Z".to_string(),
+                archive: "/tmp/s/context.archive-1.json".to_string(),
+                summary_input_tokens: 120,
+                summary_output_tokens: 30,
+                summary_cached_tokens: None,
             }
         );
     }

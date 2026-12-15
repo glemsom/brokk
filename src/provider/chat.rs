@@ -460,6 +460,11 @@ impl ChatAccumulator {
                         events.push(StreamEvent::TextDelta(content.to_string()));
                     }
                 }
+                if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+                    if !refusal.is_empty() {
+                        events.push(StreamEvent::Refusal(refusal.to_string()));
+                    }
+                }
                 if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for call in tool_calls {
                         self.push_tool_call(call);
@@ -467,6 +472,10 @@ impl ChatAccumulator {
                 }
             }
 
+            let finish_reason = first.get("finish_reason").and_then(Value::as_str);
+            if finish_reason == Some("content_filter") {
+                events.push(StreamEvent::Refusal("content_filter".to_string()));
+            }
             let finished = first
                 .get("finish_reason")
                 .map(|reason| !reason.is_null())
