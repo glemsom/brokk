@@ -1,0 +1,5 @@
+---
+source: src/meter.rs
+expression: format_status_line(&snapshot)
+---
+[harness] turn 4 | context 18,240/200,000 tokens (9%) | total in 42,100 (cached 12,000) out 3,820 | 2.4 min elapsed

@@ -37,6 +37,7 @@ architecture as implemented; product behavior lives in
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/agent.rs` | agent loop, turn state, streaming, interrupt |
+| `src/meter.rs` | model-facing per-turn status meter formatting |
 | `src/prompt.rs`, `templates/` | versioned system prompt template |
 | `src/skills.rs` | skill loader, frontmatter, catalog, activation payload |
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
@@ -352,6 +353,8 @@ content returned to the model.
 
 ```rust
 pub enum Role { System, User, Assistant, Tool }
+// Role::System in history renders in a non-user provider position (chat:
+// "system"; Responses: "system" input message) and carries harness meter notes.
 
 pub struct ToolCall { pub id: String, pub name: String, pub arguments: String }
 
@@ -494,6 +497,16 @@ is kept (marked interrupted) on screen and in the transcript, a
 Token estimates live beside the loop as `estimate_text_tokens`,
 `estimate_messages_tokens`, `context_estimate`, and `context_threshold` (public
 so the TUI/tests can reason about them).
+
+After every provider round trip (tool-call round, final reply, interrupt, or
+provider error) the runtime appends one harness-owned `Role::System` status
+note in the shape `[harness] turn N | context X/Y tokens (P%) | total in A
+(cached C) out B | M min elapsed`. The note uses the context estimator
+calibrated by the last reported usage, cumulative provider-reported token totals
+(the runtime owns these counters; child/subagent runtimes start at zero), and
+wall-clock elapsed time from runtime creation. Notes are model context only:
+they are not UI events and are not written to the audit transcript. Formatting
+lives in `meter::format_status_line`.
 
 ### tui
 

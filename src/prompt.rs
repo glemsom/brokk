@@ -277,7 +277,9 @@ mod tests {
     fn documents_the_composable_tools_and_lynx_web_path() {
         let text = render(&fixture());
 
-        for tool in ["rg", "curl", "lynx", "patch", "python3", "git", "jq", "yq", "xdg-open"] {
+        for tool in [
+            "rg", "curl", "lynx", "patch", "python3", "git", "jq", "yq", "xdg-open",
+        ] {
             assert!(
                 text.contains(&format!("`{tool}`")),
                 "prompt does not list composable tool {tool}: {text}"
@@ -341,6 +343,17 @@ mod tests {
             text.contains(crate::instructions::empty_section()),
             "no files must say so explicitly: {text}"
         );
+    }
+
+    #[test]
+    fn documents_the_harness_status_meter() {
+        let text = render(&fixture());
+
+        assert!(text.contains("[harness] turn"), "{text}");
+        assert!(text.contains("context"), "{text}");
+        assert!(text.contains("cached"), "{text}");
+        assert!(text.contains("min elapsed"), "{text}");
+        assert!(text.contains("harness feedback"), "{text}");
     }
 
     #[test]

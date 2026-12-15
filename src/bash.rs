@@ -481,7 +481,10 @@ mod tests {
         assert!(description.contains("120"), "{description}");
         assert!(description.contains("3600"), "{description}");
         assert!(description.contains("124"), "{description}");
-        assert!(description.contains("killed by signal <n>"), "{description}");
+        assert!(
+            description.contains("killed by signal <n>"),
+            "{description}"
+        );
     }
 
     #[tokio::test]
