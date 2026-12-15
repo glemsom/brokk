@@ -36,7 +36,8 @@ architecture as implemented; product behavior lives in
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
-| `src/agent.rs` | agent loop, turn state, streaming, interrupt |
+| `src/agent.rs` | agent loop, turn state, streaming, interrupt, compaction orchestration |
+| `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
 | `src/prompt.rs`, `templates/` | versioned system prompt template |
 | `src/skills.rs` | skill loader, frontmatter, catalog, activation payload |
@@ -175,17 +176,22 @@ pub enum TranscriptEvent {
     ContextEditRejected { ts: String, reason: String },
     ContextEditReverted { ts: String, reason: String },
     ContextRestored { ts: String, reason: String },
+    ContextCompacted { ts: String, archive: String, summary_input_tokens: u64,
+                       summary_output_tokens: u64,
+                       summary_cached_tokens: Option<u64> /* serde default None */ },
 }
 ```
 
 The editable working-context file is separate from the append-only audit
 transcript: the transcript records what actually happened, while
 `context.json` is the model's working memory. `ContextEditLoaded`,
-`ContextEditRejected`, `ContextEditReverted`, and `ContextRestored` are additive
-events emitted only when a model edit is detected, rejected/reverted, or the
-runtime restores last-good; old transcripts without them remain readable.
-`context.last-good.json` and archive snapshots are session-scoped recovery
-artifacts.
+`ContextEditRejected`, `ContextEditReverted`, `ContextRestored`, and
+`ContextCompacted` are additive events emitted only when a model edit is
+detected, rejected/reverted, the runtime restores last-good, or last-resort
+compaction succeeds; old transcripts without them remain readable.
+`ContextCompacted` records the original-context archive reference and the
+summary call's provider-reported usage. `context.last-good.json` and archive
+snapshots are session-scoped recovery artifacts.
 
 `Attachment` records metadata and the stored path only; image bytes are never
 embedded in the transcript.
@@ -416,8 +422,11 @@ pub struct Usage {
     pub cached_tokens: Option<u64>,
 }
 
+pub enum UsagePurpose { Normal, Compaction }
+
 pub enum StreamEvent {
     TextDelta(String),
+    Refusal(String),           // provider refusal / content filter
     ToolCall(ToolCall),        // complete call, emitted once
     Usage(Usage),
     Done,
@@ -494,6 +503,7 @@ pub enum AgentEvent {
     ToolCallStarted { call_id: String, command: String, timeout_secs: u64 },
     ToolCallFinished { call_id: String, outcome: BashOutcome },
     Usage(Usage),
+    UsageWithPurpose { usage: Usage, purpose: UsagePurpose },
     Error(String),
     Notice(String),
     Done,
@@ -597,6 +607,35 @@ and tool definitions) after each round so the file matches what will be sent
 next. Harness edit notes are model context only: they are never UI transcript
 blocks or fake user/assistant audit lines. Each subagent runtime has its own
 session and therefore its own independent working-context file and prompt path.
+
+Last-resort compaction is a fallback, not a default threshold policy. It is
+attempted only when the next request estimate reaches the compaction threshold
+(`min(~90% stop threshold, window - 16K reserve)` when the window is larger than
+the 16K reserve) or when the provider reports a context-overflow error, and is
+skipped for tiny windows so the existing ~90% stop notice remains the backstop.
+`src/compaction.rs` owns the pure planner (`plan_compaction`), summary-input
+serializer (`summary_input`), summary-message formatter (`format_summary_message`),
+and summary validation (`validate_summary`). Cuts never split a tool call from
+its result, prefer user-message boundaries, keep a recent verbatim tail within
+the ~20K budget, and leave a non-empty summarizable prefix. The summary call is
+an isolated tool-free provider request with its own system prompt; its text is
+not emitted as UI/audit assistant messages, it does not consume a turn slot or
+increment `turns_used`, and its usage is added to the runtime's cumulative spend
+and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
+(without anchoring `usage_base` or overwriting the task context gauge). Empty,
+incomplete (no `Done`), refused, tool-calling, or non-shrinking summaries are
+rejected and leave the original context untouched. On success the original
+context is archived atomically at `Session::context_archive_path`, the
+summarized prefix is replaced by one `Role::System` summary message with
+prefix/suffix markers followed by the kept recent native messages, `usage_base`
+is reset, the working file and last-good snapshot are rewritten, and a
+`ContextCompacted` audit event records the archive reference and summary usage.
+A concurrent model edit to the working file (or any in-memory history mutation)
+during the summary call wins: compaction discards its result without archiving
+or replacing, and the next loop iteration adopts the edit. A provider overflow
+error triggers the same compaction path and retries the provider call once on
+success; failure keeps the original context and surfaces the normal stop/error
+backstop.
 Multiple `bash` calls in one response run
 sequentially. Each call's `BashOutcome` is
 recorded and fed back as a `Tool` message. The loop enforces the session

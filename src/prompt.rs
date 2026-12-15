@@ -660,6 +660,10 @@ mod tests {
             assert!(text.contains("adopted"), "{profile:?}: {text}");
             assert!(text.contains("malformed"), "{profile:?}: {text}");
             assert!(text.contains("reverted"), "{profile:?}: {text}");
+            assert!(
+                text.contains("last-resort compaction"),
+                "{profile:?}: {text}"
+            );
             let lower = text.to_lowercase();
             for advice in ["prune", "condense", "delete old", "summarize", "shorten"] {
                 assert!(

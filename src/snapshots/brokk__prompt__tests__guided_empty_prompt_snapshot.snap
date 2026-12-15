@@ -44,7 +44,11 @@ After each turn Brokk rewrites it to match what will be sent next. Valid edits
 to the message array in that file are adopted on the next provider call;
 malformed edits are rejected and reverted to the previous context. The system
 prompt and tool definitions are not part of the file and cannot be changed
-through it.
+through it. When the conversation no longer fits the context window, Brokk may
+perform a last-resort compaction: earlier messages are reduced to a summary by
+an isolated tool-free call, the original context is archived in the session
+directory, and that earlier prefix is replaced with one summary message while
+recent messages are kept verbatim.
 
 ## Web
 
