@@ -45,8 +45,8 @@ use crate::error::{Error, Result};
 /// Default per-`bash`-call timeout, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
-/// Hard cap for a model-supplied per-call timeout, in seconds.
-pub const MAX_TIMEOUT_SECS: u64 = 3600;
+/// Hard cap for a model-supplied per-call timeout, in seconds (24 hours).
+pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 
 /// Fixed in-sandbox directory holding Brokk's own executable.
 ///
