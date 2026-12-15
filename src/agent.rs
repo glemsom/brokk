@@ -738,6 +738,7 @@ fn invalid_tool_call(
         truncated: false,
         timed_out: false,
         interrupted: false,
+        elapsed: Duration::ZERO,
     };
     record_or_warn(&params.session, outcome.transcript_event(&call_id));
     {
