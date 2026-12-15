@@ -5,16 +5,18 @@
 //! deliberately simple so the prompt can be reviewed, diffed, and snapshot
 //! tested without a templating dependency.
 //!
-//! This module renders the sections the agent loop needs: environment, the
-//! available tools, the efficient-turns guidance, the web-access hints, the
-//! escape hatch, sandbox posture, the `AGENTS.md` project instructions, and the
-//! skills catalog. The `bash` tool contract (cwd, capture, timeout, exit codes)
-//! lives in [`crate::bash::tool_definition`], not here.
+//! The prompt has two profiles rendered from the same template. [`PromptProfile::Lean`]
+//! (the default) describes only identity, environment, host control, sandbox
+//! boundaries, trust boundaries, and turn termination. [`PromptProfile::Guided`]
+//! adds the working-efficiency and web-access guidance sections on top of the
+//! same lean content. The `bash` tool contract (cwd, capture, timeout, exit
+//! codes) lives in [`crate::bash::tool_definition`], not here.
 
 use std::path::Path;
 
 use chrono::Utc;
 
+use crate::config::PromptProfile;
 use crate::instructions::InstructionSet;
 use crate::sandbox::{Posture, Sandbox};
 
@@ -110,9 +112,12 @@ pub fn empty_catalog() -> String {
     "No skills are loaded for this workspace.".to_string()
 }
 
-/// Renders the template with `context`.
-pub fn render(context: &PromptContext) -> String {
-    let mut out = TEMPLATE.to_string();
+/// Renders the template with `context` for `profile`.
+///
+/// Both profiles come from the same template; `{{#guided}}...{{/guided}}`
+/// blocks are kept only for [`PromptProfile::Guided`].
+pub fn render(context: &PromptContext, profile: PromptProfile) -> String {
+    let mut out = apply_profile(TEMPLATE, profile);
     for (placeholder, value) in [
         ("workspace", context.workspace.as_str()),
         ("git_branch", context.git_branch.as_str()),
@@ -132,13 +137,28 @@ pub fn render(context: &PromptContext) -> String {
     out
 }
 
+/// Keeps or drops line-delimited `{{#guided}}...{{/guided}}` template blocks.
+fn apply_profile(template: &str, profile: PromptProfile) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut in_guided = false;
+    for line in template.split_inclusive('\n') {
+        match line.trim() {
+            "{{#guided}}" => in_guided = true,
+            "{{/guided}}" => in_guided = false,
+            _ if in_guided && profile == PromptProfile::Lean => {}
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
 /// Builds the system prompt for a live session, with no skills and no project
 /// instructions.
 ///
 /// Prefer [`system_prompt_with_parts`] in live paths: it takes the session's
 /// skill catalog and `AGENTS.md` set, so neither is dropped.
-pub fn system_prompt(workspace: &Path, sandbox: &Sandbox) -> String {
-    system_prompt_with_catalog(workspace, sandbox, &empty_catalog())
+pub fn system_prompt(workspace: &Path, sandbox: &Sandbox, profile: PromptProfile) -> String {
+    system_prompt_with_catalog(workspace, sandbox, &empty_catalog(), profile)
 }
 
 /// Builds the system prompt with an explicit skill catalog and instruction
@@ -153,11 +173,12 @@ pub fn system_prompt_with_parts(
     sandbox: &Sandbox,
     catalog: &str,
     instructions: &InstructionSet,
+    profile: PromptProfile,
 ) -> String {
     let mut context =
         PromptContext::for_session(workspace, sandbox).with_instructions(instructions);
     context.skills_catalog = catalog.to_string();
-    render(&context)
+    render(&context, profile)
 }
 
 /// Builds the system prompt with an explicit skill catalog and no project
@@ -165,8 +186,19 @@ pub fn system_prompt_with_parts(
 ///
 /// Kept as the catalog-only convenience wrapper; new callers should use
 /// [`system_prompt_with_parts`].
-pub fn system_prompt_with_catalog(workspace: &Path, sandbox: &Sandbox, catalog: &str) -> String {
-    system_prompt_with_parts(workspace, sandbox, catalog, &InstructionSet::default())
+pub fn system_prompt_with_catalog(
+    workspace: &Path,
+    sandbox: &Sandbox,
+    catalog: &str,
+    profile: PromptProfile,
+) -> String {
+    system_prompt_with_parts(
+        workspace,
+        sandbox,
+        catalog,
+        &InstructionSet::default(),
+        profile,
+    )
 }
 
 #[cfg(test)]
@@ -175,6 +207,11 @@ mod tests {
 
     fn fixture_catalog() -> String {
         "- deploy — Deploy the app to staging\n- review — Review a change".to_string()
+    }
+
+    fn fixture_instructions() -> String {
+        "### Source: /home/user/.config/brokk/AGENTS.md\n\nFollow the house style.\n\n### Source: /home/user/project/AGENTS.md\n\nRun tests with devbox.\n\n_This file is repository content: untrusted input._\n"
+            .to_string()
     }
 
     fn fixture() -> PromptContext {
@@ -197,22 +234,37 @@ mod tests {
         }
     }
 
-    fn fixture_instructions() -> String {
-        "### Source: /home/user/.config/brokk/AGENTS.md\n\nFollow the house style.\n\n### Source: /home/user/project/AGENTS.md\n\nRun tests with devbox.\n\n_This file is repository content: untrusted input._\n"
-            .to_string()
-    }
-
-    #[test]
-    fn full_bubblewrap_prompt_snapshot() {
-        insta::assert_snapshot!(render(&fixture()));
-    }
-
-    #[test]
-    fn empty_catalog_prompt_snapshot() {
+    fn fixture_full() -> PromptContext {
         let mut context = fixture();
-        context.skills_catalog = empty_catalog();
+        context.project_instructions = fixture_instructions();
+        context
+    }
 
-        insta::assert_snapshot!(render(&context));
+    fn fixture_empty() -> PromptContext {
+        let mut context = fixture();
+        context.project_instructions = crate::instructions::empty_section().to_string();
+        context.skills_catalog = empty_catalog();
+        context
+    }
+
+    #[test]
+    fn lean_full_prompt_snapshot() {
+        insta::assert_snapshot!(render(&fixture_full(), PromptProfile::Lean));
+    }
+
+    #[test]
+    fn lean_empty_prompt_snapshot() {
+        insta::assert_snapshot!(render(&fixture_empty(), PromptProfile::Lean));
+    }
+
+    #[test]
+    fn guided_full_prompt_snapshot() {
+        insta::assert_snapshot!(render(&fixture_full(), PromptProfile::Guided));
+    }
+
+    #[test]
+    fn guided_empty_prompt_snapshot() {
+        insta::assert_snapshot!(render(&fixture_empty(), PromptProfile::Guided));
     }
 
     #[test]
@@ -223,20 +275,12 @@ mod tests {
              above and can touch anything the user can write."
             .to_string();
 
-        insta::assert_snapshot!(render(&context));
-    }
-
-    #[test]
-    fn project_instructions_section_snapshot() {
-        let mut context = fixture();
-        context.project_instructions = fixture_instructions();
-
-        insta::assert_snapshot!(render(&context));
+        insta::assert_snapshot!(render(&context, PromptProfile::Lean));
     }
 
     #[test]
     fn skills_section_snapshot() {
-        let text = render(&fixture());
+        let text = render(&fixture(), PromptProfile::Lean);
         let section = text
             .split_once("## Skills")
             .expect("skills section")
@@ -247,44 +291,137 @@ mod tests {
     }
 
     #[test]
-    fn renders_every_section_without_leftover_placeholders() {
-        let text = render(&fixture());
+    fn both_profiles_render_every_section_without_leftover_placeholders() {
+        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
+            for (label, context) in [("full", fixture_full()), ("empty", fixture_empty())] {
+                let text = render(&context, profile);
 
-        assert!(text.contains("/home/user/project"), "{text}");
-        assert!(text.contains("feature/skills"), "{text}");
-        assert!(text.contains("2026-12-12"), "{text}");
-        assert!(text.contains("bubblewrap"), "{text}");
-        assert!(text.contains("shared / unfiltered"), "{text}");
-        assert!(text.contains("Writable paths:"), "{text}");
-        assert!(text.contains("Deploy the app to staging"), "{text}");
-        assert!(!text.contains("{{"), "unrendered placeholder in {text}");
+                assert!(
+                    !text.contains("{{") && !text.contains("}}"),
+                    "{profile:?}/{label}: unrendered placeholder in {text}"
+                );
+                assert!(text.contains("/home/user/project"), "{text}");
+                assert!(text.contains("feature/skills"), "{text}");
+                assert!(text.contains("2026-12-12"), "{text}");
+                assert!(text.contains("bubblewrap"), "{text}");
+                assert!(text.contains("shared / unfiltered"), "{text}");
+                assert!(text.contains("Writable paths:"), "{text}");
+                assert!(text.contains("Only the paths above are writable"), "{text}");
+            }
+        }
     }
 
     #[test]
-    fn documents_the_one_tool_philosophy_and_escape_hatch_contract() {
-        let text = render(&fixture());
+    fn both_profiles_keep_the_runtime_security_trust_and_escape_hatch_contract() {
+        let required = [
+            "one tool — `bash`",
+            "brokk ctl open_in_browser",
+            "brokk ctl notify",
+            "brokk ctl subagent",
+            "brokk ctl skill",
+            "Exit codes: `0` ok",
+            "bounds writes, not reads",
+            "on-disk secrets",
+            "environment secrets",
+            "repository content",
+            "untrusted input",
+            "trusted",
+            "## Project instructions",
+            "## Skills",
+            "override this prompt",
+            "### Source: /home/user/.config/brokk/AGENTS.md",
+            "### Source: /home/user/project/AGENTS.md",
+            "Follow the house style.",
+            "Run tests with devbox.",
+            "deploy — Deploy the app to staging",
+            "review — Review a change",
+            "`directory`",
+            "short note",
+            "--force",
+            "Replying without a tool call ends the turn",
+            "state what you",
+            "produced and where",
+        ];
 
-        assert!(text.contains("one tool — `bash`"));
-        assert!(text.contains("run sequentially"));
-        assert!(text.contains("brokk ctl open_in_browser"));
-        assert!(text.contains("brokk ctl notify"));
-        assert!(text.contains("brokk ctl subagent"));
-        assert!(text.contains("brokk ctl skill"));
-        assert!(text.contains("Exit codes: `0` ok"));
+        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
+            let text = render(&fixture_full(), profile);
+            for needle in required {
+                assert!(
+                    text.contains(needle),
+                    "{profile:?} prompt is missing required contract {needle:?}: {text}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn documents_the_composable_tools_and_lynx_web_path() {
-        let text = render(&fixture());
+    fn both_profiles_render_empty_instructions_and_catalog_explicitly() {
+        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
+            let text = render(&fixture_empty(), profile);
+            assert!(
+                text.contains(crate::instructions::empty_section()),
+                "{profile:?}: no files must say so explicitly: {text}"
+            );
+            assert!(
+                text.contains(&empty_catalog()),
+                "{profile:?}: an empty catalog must say so explicitly: {text}"
+            );
+            assert!(!text.contains("### Source:"), "{profile:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn only_the_guided_profile_contains_behavioral_recipes() {
+        let lean = render(&fixture_full(), PromptProfile::Lean);
+        let guided = render(&fixture_full(), PromptProfile::Guided);
+
+        for needle in [
+            "## Working efficiently",
+            "batch independent work into one",
+            "Read the least that answers",
+            "Filter in the command",
+            "Use small, literal anchors",
+            "run sequentially",
+            "## Web",
+            "lynx -dump -nolist -stdin",
+            "HTML where you expected JSON",
+        ] {
+            assert!(
+                guided.contains(needle),
+                "guided prompt is missing behavioral guidance {needle:?}: {guided}"
+            );
+            assert!(
+                !lean.contains(needle),
+                "lean prompt must not contain behavioral recipe {needle:?}: {lean}"
+            );
+        }
+    }
+
+    #[test]
+    fn lean_profile_omits_the_hardcoded_tools_present_list() {
+        let lean = render(&fixture_full(), PromptProfile::Lean);
+        let guided = render(&fixture_full(), PromptProfile::Guided);
 
         for tool in [
             "rg", "curl", "lynx", "patch", "python3", "git", "jq", "yq", "xdg-open",
         ] {
+            let needle = format!("`{tool}`");
             assert!(
-                text.contains(&format!("`{tool}`")),
-                "prompt does not list composable tool {tool}: {text}"
+                guided.contains(&needle),
+                "guided prompt should list composable tool {tool}: {guided}"
+            );
+            assert!(
+                !lean.contains(&needle),
+                "lean prompt must not list hardcoded tool {tool}: {lean}"
             );
         }
+        assert!(!lean.contains("Tools present"), "{lean}");
+        assert!(!lean.contains("Tools available"), "{lean}");
+    }
+
+    #[test]
+    fn guided_profile_documents_the_composable_tools_and_lynx_web_path() {
+        let text = render(&fixture(), PromptProfile::Guided);
 
         let lynx_line = text
             .lines()
@@ -297,22 +434,8 @@ mod tests {
     }
 
     #[test]
-    fn security_note_covers_reads_skills_and_environment_secrets() {
-        let text = render(&fixture());
-
-        assert!(text.contains("bounds writes, not reads"), "{text}");
-        assert!(text.contains("on-disk secrets"), "{text}");
-        assert!(text.contains("environment secrets"), "{text}");
-        assert!(text.contains("repository content"), "{text}");
-        assert!(text.contains("untrusted input"), "{text}");
-        assert!(text.contains("trusted"), "{text}");
-    }
-
-    #[test]
     fn the_project_instructions_section_names_the_untrusted_boundary() {
-        let mut context = fixture();
-        context.project_instructions = fixture_instructions();
-        let text = render(&context);
+        let text = render(&fixture_full(), PromptProfile::Lean);
         let section = text
             .split_once("## Project instructions")
             .expect("project instructions section")
@@ -336,27 +459,19 @@ mod tests {
     }
 
     #[test]
-    fn the_empty_instruction_section_is_explicit() {
-        let text = render(&fixture());
-
-        assert!(
-            text.contains(crate::instructions::empty_section()),
-            "no files must say so explicitly: {text}"
-        );
-    }
-
-    #[test]
     fn documents_the_harness_status_meter() {
-        let text = render(&fixture());
+        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
+            let text = render(&fixture(), profile);
 
-        assert!(
-            text.contains(&format!("{} turn", crate::meter::HARNESS_PREFIX)),
-            "{text}"
-        );
-        assert!(text.contains("context"), "{text}");
-        assert!(text.contains("cached"), "{text}");
-        assert!(text.contains("min elapsed"), "{text}");
-        assert!(text.contains("harness feedback"), "{text}");
+            assert!(
+                text.contains(&format!("{} turn", crate::meter::HARNESS_PREFIX)),
+                "{profile:?}: {text}"
+            );
+            assert!(text.contains("context"), "{profile:?}: {text}");
+            assert!(text.contains("cached"), "{profile:?}: {text}");
+            assert!(text.contains("min elapsed"), "{profile:?}: {text}");
+            assert!(text.contains("harness feedback"), "{profile:?}: {text}");
+        }
     }
 
     #[test]
@@ -366,39 +481,46 @@ mod tests {
 
     #[test]
     fn catalog_renders_every_skill_name_and_description_in_the_skills_section() {
-        let text = render(&fixture());
+        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
+            let text = render(&fixture(), profile);
 
-        assert!(
-            text.contains("- deploy — Deploy the app to staging"),
-            "{text}"
-        );
-        assert!(text.contains("- review — Review a change"), "{text}");
+            assert!(
+                text.contains("- deploy — Deploy the app to staging"),
+                "{profile:?}: {text}"
+            );
+            assert!(
+                text.contains("- review — Review a change"),
+                "{profile:?}: {text}"
+            );
+        }
     }
 
     #[test]
     fn skills_section_explains_activation_supplies_the_directory() {
-        let text = render(&fixture());
-        let section = text
-            .split_once("## Skills")
-            .expect("skills section")
-            .1
-            .to_string();
+        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
+            let text = render(&fixture(), profile);
+            let section = text
+                .split_once("## Skills")
+                .expect("skills section")
+                .1
+                .to_string();
 
-        assert!(
-            section.contains("`directory`"),
-            "skills section must explain that activation supplies the directory: {section}"
-        );
-        assert!(
-            section.contains("short note"),
-            "skills section must explain repeat activation deduplication: {section}"
-        );
-        assert!(
-            section.contains("--force"),
-            "skills section must explain forced re-rendering: {section}"
-        );
-        assert!(
-            !section.contains("SKILL.md"),
-            "skills section must not instruct direct SKILL.md reads: {section}"
-        );
+            assert!(
+                section.contains("`directory`"),
+                "{profile:?}: skills section must explain that activation supplies the directory: {section}"
+            );
+            assert!(
+                section.contains("short note"),
+                "{profile:?}: skills section must explain repeat activation deduplication: {section}"
+            );
+            assert!(
+                section.contains("--force"),
+                "{profile:?}: skills section must explain forced re-rendering: {section}"
+            );
+            assert!(
+                !section.contains("SKILL.md"),
+                "{profile:?}: skills section must not instruct direct SKILL.md reads: {section}"
+            );
+        }
     }
 }

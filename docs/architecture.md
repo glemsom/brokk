@@ -74,9 +74,11 @@ pub struct Config {
     pub skills: SkillsConfig,
     pub instructions: InstructionsConfig,
     pub subagent_auto_close: AutoCloseMode, // Off | Successful | All
+    pub prompt_profile: PromptProfile,      // Lean | Guided, default Lean
 }
 
 pub enum AutoCloseMode { Off, Successful, All } // serde snake_case, default Off
+pub enum PromptProfile { Lean, Guided } // serde snake_case, default Lean
 
 pub struct ProviderConfig {
     pub name: String,
@@ -116,6 +118,11 @@ files keep loading.
 subagent tabs whose turn completed without error or interruption; `all` also
 closes failed and cancelled tabs. The main tab is never eligible, and this is a
 UI-only policy: the `SubagentManager` keeps every job and answer.
+
+`prompt_profile` selects the system-prompt variant. `lean` is the default and
+old config files without the field load as `lean`; `guided` is opt-in. Unknown
+values are rejected as config parse errors. Subagents render their prompt from
+the spawn-frozen config, so they inherit the configured profile.
 
 `Config::load()` reads `~/.config/brokk/config.toml` (respecting the
 `BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
@@ -1336,17 +1343,21 @@ cannot cover it.
 ### prompt and skills
 
 - `templates/system_prompt.md` is versioned and rendered with workspace,
-  branch, date, tool docs, escape-hatch docs, sandbox writable paths, posture,
-  network description, write scope, the `AGENTS.md` project instructions, and
-  the skill catalog. Snapshot tests use a fixture catalog, a fixture
-  instruction set, and fixed workspace/branch/date values.
-  `prompt::system_prompt_with_parts(workspace, sandbox, catalog, instructions)`
-  renders explicit parts and is used at startup, at every catalog rescan, and
-  after a settings save; `prompt::system_prompt(workspace, sandbox)` is the
-  no-catalog, no-instructions convenience wrapper. `PromptContext` + `render`
-  expose the same renderer to tests. Every live rebuild path passes the
-  session's instruction set, so no rebuild can silently drop the project
-  instructions or the catalog.
+  branch, date, escape-hatch docs, sandbox writable paths, posture, network
+  description, write scope, turn-termination wording, the `AGENTS.md` project
+  instructions, and the skill catalog. Both prompt profiles come from the same
+  template via `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only
+  the mechanism and security/trust boundaries, while `guided` adds the
+  working-efficiency guidance (including the composable tools list) and the
+  web-access recipes. Snapshot tests cover both profiles with full and empty
+  instruction/skill fixtures using fixed workspace/branch/date values.
+  `prompt::system_prompt_with_parts(workspace, sandbox, catalog, instructions,
+  profile)` renders explicit parts and is used at startup, at every catalog
+  rescan, and after a settings save; `prompt::system_prompt(workspace, sandbox,
+  profile)` is the no-catalog, no-instructions convenience wrapper.
+  `PromptContext` + `render(context, profile)` expose the same renderer to
+  tests. Every live rebuild path passes the session's instruction set, so no
+  rebuild can silently drop the project instructions or the catalog.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to

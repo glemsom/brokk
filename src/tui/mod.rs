@@ -1981,7 +1981,13 @@ impl App {
             crate::prompt::PromptContext::for_session(&self.deps.workspace, &self.deps.sandbox)
                 .with_instructions(&self.deps.instructions);
         context.skills_catalog = catalog.to_string();
-        let prompt = crate::prompt::render(&context);
+        let profile = self
+            .deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .prompt_profile;
+        let prompt = crate::prompt::render(&context, profile);
         self.deps.system_prompt = prompt.clone();
         for tab in &mut self.tabs {
             if let Some(runtime) = &tab.runtime {
@@ -11273,7 +11279,8 @@ mod tests {
                 config: Arc::new(RwLock::new(Config::default())),
                 workspace,
                 posture: crate::sandbox::Posture::Unsafe,
-                system_prompt: "You are Brokk.".to_string(),
+                instructions: crate::instructions::InstructionSet::default(),
+                skills_catalog: crate::prompt::empty_catalog(),
                 handler_factory,
                 event_tx: Some(event_tx),
                 session_root: Some(root.path().join("sessions")),

@@ -32,6 +32,22 @@ pub struct Config {
     pub instructions: InstructionsConfig,
     /// Automatic closing of finished subagent tabs.
     pub subagent_auto_close: AutoCloseMode,
+    /// System-prompt profile: mechanism-only `lean` (default) or `guided`.
+    pub prompt_profile: PromptProfile,
+}
+
+/// System-prompt profile.
+///
+/// Both profiles retain every runtime and security boundary; `guided` adds
+/// the working-efficiency and web guidance sections on top of `lean`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptProfile {
+    /// Mechanism and boundaries only (default).
+    #[default]
+    Lean,
+    /// Lean plus working-efficiency and web-access guidance.
+    Guided,
 }
 
 /// Provider connection settings.
@@ -204,6 +220,7 @@ impl Default for Config {
             skills: SkillsConfig::default(),
             instructions: InstructionsConfig::default(),
             subagent_auto_close: AutoCloseMode::default(),
+            prompt_profile: PromptProfile::default(),
         }
     }
 }
@@ -313,6 +330,7 @@ mod tests {
         assert!(config.terminal.notifications);
         assert!(config.skills.enabled);
         assert!(config.instructions.enabled);
+        assert_eq!(config.prompt_profile, PromptProfile::Lean);
         assert!(config.provider.vision);
         assert!(config.sandbox.extra_writable_paths.is_empty());
         assert!(config.sandbox.env_allowlist.is_empty());
@@ -415,6 +433,7 @@ notifications = false
             skills: SkillsConfig { enabled: false },
             instructions: InstructionsConfig { enabled: false },
             subagent_auto_close: AutoCloseMode::All,
+            prompt_profile: PromptProfile::Guided,
         };
 
         config.save_to(&path).unwrap();
@@ -453,6 +472,48 @@ notifications = false
             Config::load_from(&path).unwrap().subagent_auto_close,
             AutoCloseMode::Off
         );
+    }
+
+    #[test]
+    fn prompt_profile_defaults_to_lean_and_round_trips_both_values() {
+        assert_eq!(Config::default().prompt_profile, PromptProfile::Lean);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prompt-profile.toml");
+        for (profile, text) in [
+            (PromptProfile::Lean, "\"lean\""),
+            (PromptProfile::Guided, "\"guided\""),
+        ] {
+            let config = Config {
+                prompt_profile: profile,
+                ..Default::default()
+            };
+            config.save_to(&path).unwrap();
+            let serialized = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                serialized.contains(&format!("prompt_profile = {text}")),
+                "{serialized}"
+            );
+            assert_eq!(Config::load_from(&path).unwrap(), config);
+        }
+
+        // Old configs without the field load as lean.
+        std::fs::write(&path, "[provider]\nmodel = \"m\"\n").unwrap();
+        assert_eq!(
+            Config::load_from(&path).unwrap().prompt_profile,
+            PromptProfile::Lean
+        );
+    }
+
+    #[test]
+    fn unknown_prompt_profile_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad-profile.toml");
+        std::fs::write(&path, "prompt_profile = \"verbose\"\n").unwrap();
+
+        let error = Config::load_from(&path).unwrap_err();
+
+        assert!(matches!(error, Error::ConfigParse { .. }), "{error:?}");
     }
 
     #[test]

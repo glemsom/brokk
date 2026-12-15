@@ -124,6 +124,7 @@ impl App {
             &self.deps.sandbox,
             &catalog,
             &self.deps.instructions,
+            config.prompt_profile,
         );
 
         for tab in &mut self.tabs {
