@@ -8,7 +8,10 @@
 
 use std::collections::HashSet;
 
+use std::sync::LazyLock;
+
 use crate::agent::estimate_messages_tokens;
+use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, Role};
 
 /// Tokens held back from the context window as last-resort compaction reserve.
@@ -45,8 +48,9 @@ Preserve concrete identifiers, paths, and decisions. Omit speculation and \
 redundant detail.";
 
 /// Marker at the start of the single replacement summary message.
-pub const SUMMARY_PREFIX: &str =
-    "[harness] compacted context summary — earlier messages summarized:";
+pub static SUMMARY_PREFIX: LazyLock<String> = LazyLock::new(|| {
+    format!("{HARNESS_PREFIX} compacted context summary — earlier messages summarized:")
+});
 
 /// Marker at the end of the single replacement summary message.
 pub const SUMMARY_SUFFIX: &str = "[end of compacted context summary]";
@@ -102,19 +106,19 @@ pub fn plan_compaction(
     }
 
     // Prefer the earliest user-turn boundary at or after the budget boundary;
-    // fall back to the earliest otherwise-valid boundary. `len` is a valid
-    // boundary (summarize everything) when no message fits the kept budget.
+    // fall back to the earliest otherwise-valid boundary. `messages.len()` is
+    // never a cut: compaction must keep a non-empty recent verbatim tail, so a
+    // newest message that alone exceeds the keep budget yields no plan.
     let mut first_valid = None;
     let mut first_user = None;
-    for index in earliest..=messages.len() {
-        let valid = index == messages.len() || is_safe_boundary(messages, index);
-        if !valid {
+    for index in earliest..messages.len() {
+        if !is_safe_boundary(messages, index) {
             continue;
         }
         if first_valid.is_none() {
             first_valid = Some(index);
         }
-        if index < messages.len() && messages[index].role == Role::User && first_user.is_none() {
+        if messages[index].role == Role::User && first_user.is_none() {
             first_user = Some(index);
         }
     }
@@ -222,7 +226,11 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 pub fn format_summary_message(summary: &str) -> ChatMessage {
     ChatMessage::text(
         Role::System,
-        format!("{SUMMARY_PREFIX}\n{}\n{SUMMARY_SUFFIX}", summary.trim()),
+        format!(
+            "{}\n{}\n{SUMMARY_SUFFIX}",
+            SUMMARY_PREFIX.as_str(),
+            summary.trim()
+        ),
     )
 }
 
@@ -394,9 +402,44 @@ mod tests {
     fn summary_message_has_clear_prefix_and_suffix_markers() {
         let message = format_summary_message("  ## Task state\nwork  ");
         assert_eq!(message.role, Role::System);
-        assert!(message.content.starts_with(SUMMARY_PREFIX));
+        assert!(message.content.starts_with(SUMMARY_PREFIX.as_str()));
+        assert!(SUMMARY_PREFIX.starts_with(HARNESS_PREFIX));
         assert!(message.content.ends_with(SUMMARY_SUFFIX));
         assert!(message.content.contains("## Task state"));
+    }
+
+    #[test]
+    fn oversized_newest_message_with_tight_keep_budget_returns_no_plan() {
+        let messages = vec![
+            user("old context ".repeat(1_000).as_str()),
+            assistant(&"x ".repeat(5_000)),
+        ];
+        let newest_tokens = estimate_messages_tokens(std::slice::from_ref(&messages[1]));
+        assert_eq!(
+            plan_compaction(&messages, newest_tokens.saturating_sub(1)),
+            None,
+            "no plan may summarize the newest message away leaving an empty tail"
+        );
+
+        let plan = plan_compaction(&messages, newest_tokens).expect("tail fits exactly");
+        assert_eq!(plan.cut_index, 1);
+        assert_eq!(plan.kept_messages, 1);
+        assert_eq!(plan.kept_tail_tokens, newest_tokens);
+    }
+
+    #[test]
+    fn tight_budget_that_cannot_keep_a_tool_result_returns_no_plan() {
+        let messages = vec![
+            user("old context ".repeat(1_000).as_str()),
+            tool_call_message("call-1"),
+            ChatMessage::tool_result("call-1", "tool output"),
+        ];
+        let result_tokens = estimate_messages_tokens(std::slice::from_ref(&messages[2]));
+        assert_eq!(
+            plan_compaction(&messages, result_tokens),
+            None,
+            "a lone tool result cannot be kept without splitting the call pair"
+        );
     }
 
     #[test]

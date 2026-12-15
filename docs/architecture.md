@@ -147,6 +147,7 @@ impl Session {
     pub fn socket_path(&self) -> PathBuf;             // <dir>/brokk.sock
     pub fn context_path(&self) -> PathBuf;            // <dir>/context.json (editable working context)
     pub fn context_last_good_path(&self) -> PathBuf;  // <dir>/context.last-good.json
+    pub fn context_codec_path(&self) -> PathBuf;      // <dir>/context.codec.json (codec sidecar)
     pub fn context_archive_path(&self, id: &str) -> PathBuf; // <dir>/context.archive-<id>.json
     pub fn skill_activations(&self) -> &SkillActivations;
     pub fn record(&self, event: &TranscriptEvent) -> Result<()>; // one JSONL line
@@ -579,28 +580,34 @@ provider codec:
   is recorded, and the file is atomically rewritten from the previous history so
   the bad edit is not re-read in a loop.
 - Provider/wire-format switch: the runtime tracks the provider identity
-  (provider name, wire format, model, base URL) that last wrote the file. At the
-  next prompt after a change it re-serializes the current internal history into
-  the new native schema and atomically overwrites the working file before the
-  edit check, so a stale edit written for the previous schema is never
-  interpreted or adopted as the new format.
+  (provider name, wire format, model, base URL) that last wrote the file in a
+  sibling codec sidecar (`Session::context_codec_path()`), outside the context
+  message envelope. At the next prompt after a change (including after a
+  crash/resume in a new runtime) it re-serializes the current internal history
+  into the new native schema and atomically overwrites the working file before
+  the edit check, so a stale edit or old-schema working file written for the
+  previous format is never interpreted or adopted as the new format.
 
 The harness also keeps a separate last accepted context snapshot at
 `Session::context_last_good_path()`, written atomically alongside the working
 file whenever the live history contains no unverified model edit. Adopting a
 valid edit does not advance last-good until the provider completes a call with
 that context; only then does the edit become last-good. If the provider rejects
-an adopted edit with an API validation failure (conservative classifier over
-provider error text, e.g. `invalid_request_error`, HTTP 400/422), the runtime
+an adopted edit with an API validation failure (conservative, mutually
+exclusive classifier over provider error text: message/tool-shape validation
+wording such as invalid role, message, content, or tool call; generic HTTP
+400/422 errors and context-overflow errors are excluded), the runtime
 restores last-good while preserving the current turn's appended items, appends a
 `Role::System` `[harness]` note containing the rejection reason, records
 `ContextEditReverted` and `ContextRestored`, rewrites the working file, and
 retries the provider call once within the same turn (no extra `TurnStarted`,
 turn slot, assistant commit, usage application, or meter note). A rejection of
 the restored context is not retried again and surfaces through the normal
-`Error` + `Done` path. If the working file is corrupted when loading/resuming a
-runtime, the runtime falls back to last-good (preserving items appended during
-the current turn) and records `ContextRestored`.
+`Error` + `Done` path. Context-overflow errors take precedence over edit
+rejection: they drive compaction/stop and never revert a pending edit. If the
+working file is corrupted when loading/resuming a runtime (and the codec sidecar
+still matches), the runtime falls back to last-good (preserving items appended
+during the current turn) and records `ContextRestored`.
 
 The runtime atomically writes the current conversation (excluding system prompt
 and tool definitions) after each round so the file matches what will be sent

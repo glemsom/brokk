@@ -123,6 +123,27 @@ impl std::fmt::Display for ContextCodecError {
 
 impl std::error::Error for ContextCodecError {}
 
+/// Parses a working-context JSON envelope and extracts its top-level array.
+///
+/// Shared by the wire-format codecs so envelope validation and error wording
+/// stay identical: the JSON must be an object containing a top-level array
+/// under `key` (`messages` for Chat, `input` for Responses).
+pub(crate) fn decode_context_items(
+    bytes: &[u8],
+    key: &str,
+) -> Result<Vec<serde_json::Value>, ContextCodecError> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| ContextCodecError::new(format!("invalid JSON: {error}")))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| ContextCodecError::new("context must be a JSON object"))?;
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .ok_or_else(|| ContextCodecError::new(format!("context must contain a '{key}' array")))
+}
+
 /// One message in the conversation history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -318,6 +339,51 @@ pub(crate) fn snippet(body: &str) -> String {
     snippet
 }
 
+/// Conservative classifier for provider API validation rejections of an edited
+/// context. Only message/tool-shape validation failures match; generic HTTP
+/// 400/422 errors and context-window overflow errors do not.
+pub(crate) fn is_provider_context_rejection(message: &str) -> bool {
+    if is_provider_context_overflow(message) {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "invalid role",
+        "unknown role",
+        "bad role",
+        "role sequence",
+        "invalid message",
+        "invalid content",
+        "invalid tool_call",
+        "invalid tool call",
+        "invalid type for 'messages",
+        "invalid value for 'messages",
+        "messages[",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// Conservative classifier for provider context-window overflow errors.
+/// Ordinary network/server/rate-limit/stream errors are not matched.
+pub(crate) fn is_provider_context_overflow(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "context_length_exceeded",
+        "context length exceeded",
+        "maximum context length",
+        "context length",
+        "context window",
+        "too many tokens",
+        "token limit",
+        "maximum number of tokens",
+        "prompt is too long",
+        "input is too long",
+        "request too large",
+        "reduce the length of the messages",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,5 +452,65 @@ mod tests {
         std::env::remove_var(env_name);
         let provider = result.expect("expected a Responses provider");
         assert_eq!(provider.name(), "test");
+    }
+
+    #[test]
+    fn context_rejection_classifier_matches_only_message_validation_failures() {
+        for message in [
+            "provider error: invalid_request_error: invalid role sequence",
+            "provider returned HTTP 400: invalid message: missing role",
+            "provider error: invalid tool_call_id",
+            "provider returned HTTP 400: messages[1].content: invalid type",
+        ] {
+            assert!(
+                is_provider_context_rejection(message),
+                "expected rejection: {message}"
+            );
+        }
+        for message in [
+            "provider error: provider returned HTTP 400: bad body",
+            "provider returned HTTP 400: invalid_request_error: model does not exist",
+            "provider returned HTTP 422: unprocessable entity",
+            "provider error: bad request",
+            "provider returned HTTP 400: context_length_exceeded",
+            "provider error: maximum context length is 200000 tokens",
+            "network is down",
+            "provider returned HTTP 500: upstream overloaded",
+            "provider returned HTTP 429: rate limit exceeded",
+            "provider stream error: stream exploded",
+        ] {
+            assert!(
+                !is_provider_context_rejection(message),
+                "must not be treated as context rejection: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_overflow_classifier_is_conservative() {
+        for message in [
+            "provider returned HTTP 400: context_length_exceeded",
+            "provider error: maximum context length is 200000 tokens",
+            "provider error: prompt is too long",
+            "provider error: input is too long for this model",
+            "provider error: too many tokens requested",
+        ] {
+            assert!(
+                is_provider_context_overflow(message),
+                "expected overflow: {message}"
+            );
+        }
+        for message in [
+            "network is down",
+            "provider returned HTTP 500: upstream overloaded",
+            "provider returned HTTP 429: rate limit exceeded",
+            "provider error: model exploded",
+            "provider stream error: stream exploded",
+        ] {
+            assert!(
+                !is_provider_context_overflow(message),
+                "must not be treated as overflow: {message}"
+            );
+        }
     }
 }
