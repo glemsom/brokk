@@ -56,13 +56,8 @@ impl StyleSheet for BrandStyleSheet {
         theme::context()
     }
 
-    fn heading_marker(&self, level: u8) -> &str {
-        match level {
-            1 => "▍",
-            2 => "▎",
-            3 => "▏",
-            _ => "",
-        }
+    fn heading_marker(&self, _level: u8) -> &str {
+        ""
     }
 
     fn code_block_fence(&self) -> &str {
@@ -219,15 +214,122 @@ fn rewrite_images_with_alt(source: &str) -> String {
     out
 }
 
-/// Renders markdown at the default width with `base` as the underlying style.
-pub fn render(markdown: &str, base: Style) -> Vec<Line<'static>> {
-    render_with_width(markdown, base, DEFAULT_WIDTH)
+/// Private-use sentinel used internally to identify heading rows after
+/// rendering without exposing a visible marker.
+const HEADING_SENTINEL: char = '\u{f8ff}';
+
+/// Internal style sheet that mirrors [`BrandStyleSheet`] but tags heading rows
+/// with [`HEADING_SENTINEL`] so spacing logic can recognize them reliably.
+#[derive(Debug, Clone, Copy, Default)]
+struct HeadingTaggingStyleSheet;
+
+impl StyleSheet for HeadingTaggingStyleSheet {
+    fn heading(&self, level: u8) -> Style {
+        BrandStyleSheet.heading(level)
+    }
+
+    fn code(&self) -> Style {
+        BrandStyleSheet.code()
+    }
+
+    fn link(&self) -> Style {
+        BrandStyleSheet.link()
+    }
+
+    fn blockquote(&self) -> Style {
+        BrandStyleSheet.blockquote()
+    }
+
+    fn heading_meta(&self) -> Style {
+        BrandStyleSheet.heading_meta()
+    }
+
+    fn metadata_block(&self) -> Style {
+        BrandStyleSheet.metadata_block()
+    }
+
+    fn heading_marker(&self, _level: u8) -> &str {
+        const SENTINEL: &str = "\u{f8ff}";
+        SENTINEL
+    }
+
+    fn code_block_fence(&self) -> &str {
+        BrandStyleSheet.code_block_fence()
+    }
+
+    fn html(&self) -> Style {
+        BrandStyleSheet.html()
+    }
+
+    fn math_inline(&self) -> Style {
+        BrandStyleSheet.math_inline()
+    }
+
+    fn math_display(&self) -> Style {
+        BrandStyleSheet.math_display()
+    }
+
+    fn footnote_ref(&self) -> Style {
+        BrandStyleSheet.footnote_ref()
+    }
+
+    fn footnote_def(&self) -> Style {
+        BrandStyleSheet.footnote_def()
+    }
+
+    fn definition_term(&self) -> Style {
+        BrandStyleSheet.definition_term()
+    }
+
+    fn definition_description(&self) -> Style {
+        BrandStyleSheet.definition_description()
+    }
+
+    fn table_header(&self) -> Style {
+        BrandStyleSheet.table_header()
+    }
+
+    fn table_cell(&self) -> Style {
+        BrandStyleSheet.table_cell()
+    }
+
+    fn table_border(&self) -> Style {
+        BrandStyleSheet.table_border()
+    }
+
+    fn list_marker(&self) -> Style {
+        BrandStyleSheet.list_marker()
+    }
+
+    fn image_alt(&self) -> Style {
+        BrandStyleSheet.image_alt()
+    }
 }
 
-/// Renders markdown into owned ratatui lines with `base` as the underlying
-/// style, wrapping tables to `width` columns.
-pub fn render_with_width(markdown: &str, base: Style, width: u16) -> Vec<Line<'static>> {
-    let options = Options::new(BrandStyleSheet)
+/// Removes the internal heading sentinel from a rendered span's content.
+fn strip_heading_sentinel(content: &str) -> (String, bool) {
+    if !content.contains(HEADING_SENTINEL) {
+        return (content.to_string(), false);
+    }
+    let mut out = String::with_capacity(content.len());
+    let mut chars = content.chars().peekable();
+    let mut found = false;
+    while let Some(ch) = chars.next() {
+        if ch == HEADING_SENTINEL {
+            found = true;
+            // The renderer adds one separating space after a non-empty marker.
+            if chars.peek() == Some(&' ') {
+                chars.next();
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    (out, found)
+}
+
+fn render_tagged_lines(markdown: &str, base: Style, width: u16) -> Vec<(Line<'static>, bool)> {
+    let options = Options::new(HeadingTaggingStyleSheet)
         .table_width(width.max(1))
         .table_row_dividers(true)
         .code_theme(BuiltinCodeTheme::Base16OceanDark);
@@ -238,16 +340,33 @@ pub fn render_with_width(markdown: &str, base: Style, width: u16) -> Vec<Line<'s
             // `tui-markdown` sets heading/table/quote styles on the line; fold
             // that into the span base so the brand palette wins everywhere.
             let line_base = base.patch(line.style);
+            let mut heading = false;
             let spans: Vec<Span<'static>> = line
                 .spans
                 .into_iter()
                 .map(|span| {
                     let style = line_base.patch(span.style);
-                    Span::styled(span.content.into_owned(), style)
+                    let (content, had_sentinel) = strip_heading_sentinel(&span.content);
+                    heading |= had_sentinel;
+                    Span::styled(content, style)
                 })
                 .collect();
-            Line::from(spans)
+            (Line::from(spans), heading)
         })
+        .collect()
+}
+
+/// Renders markdown at the default width with `base` as the underlying style.
+pub fn render(markdown: &str, base: Style) -> Vec<Line<'static>> {
+    render_with_width(markdown, base, DEFAULT_WIDTH)
+}
+
+/// Renders markdown into owned ratatui lines with `base` as the underlying
+/// style, wrapping tables to `width` columns.
+pub fn render_with_width(markdown: &str, base: Style, width: u16) -> Vec<Line<'static>> {
+    render_tagged_lines(markdown, base, width)
+        .into_iter()
+        .map(|(line, _)| line)
         .collect()
 }
 
@@ -1039,7 +1158,7 @@ fn attach_links(rows: &mut [MarkdownRow], descriptors: Vec<(String, LinkTarget)>
 /// wrappable by the transcript.
 pub fn render_code_aware(markdown: &str, base: Style, width: u16) -> Vec<MarkdownRow> {
     let width = width.max(1) as usize;
-    let mut rows: Vec<MarkdownRow> = Vec::new();
+    let mut rows: Vec<(MarkdownRow, bool)> = Vec::new();
     let mut after_card = false;
 
     for segment in split_segments(markdown) {
@@ -1050,58 +1169,95 @@ pub fn render_code_aware(markdown: &str, base: Style, width: u16) -> Vec<Markdow
                 if text.trim().is_empty() {
                     continue;
                 }
-                let mut segment_rows: Vec<MarkdownRow> =
-                    render_with_width(text, base, width as u16)
-                        .into_iter()
-                        .map(|line| MarkdownRow {
-                            spans: line.spans,
-                            copy: None,
-                            links: Vec::new(),
-                            wrappable: true,
-                        })
-                        .collect();
-                attach_links(&mut segment_rows, extract_inline_links(text));
-                for row in segment_rows {
-                    // `tui-markdown` may emit its own surrounding blank line;
-                    // keep exactly one between a card and the next block.
-                    let blank = row.spans.iter().all(|span| span.content.is_empty());
-                    if blank
-                        && (after_card
-                            || rows
-                                .last()
-                                .is_some_and(|row| row.spans.iter().all(|s| s.content.is_empty())))
-                    {
-                        continue;
-                    }
-                    rows.push(row);
-                }
-                after_card = false;
-            }
-            Segment::Code(block) => {
-                if !rows.is_empty()
-                    && !rows
-                        .last()
-                        .is_some_and(|row| row.spans.iter().all(|span| span.content.is_empty()))
-                {
-                    rows.push(MarkdownRow {
-                        spans: vec![Span::styled(String::new(), base)],
+                let mut headings = Vec::new();
+                let mut segment_rows: Vec<MarkdownRow> = Vec::new();
+                for (line, heading) in render_tagged_lines(text, base, width as u16) {
+                    headings.push(heading);
+                    segment_rows.push(MarkdownRow {
+                        spans: line.spans,
                         copy: None,
                         links: Vec::new(),
                         wrappable: true,
                     });
                 }
-                rows.extend(code_card_rows(&block, width));
-                rows.push(MarkdownRow {
-                    spans: vec![Span::styled(String::new(), base)],
-                    copy: None,
-                    links: Vec::new(),
-                    wrappable: true,
-                });
+                attach_links(&mut segment_rows, extract_inline_links(text));
+                for (row, heading) in segment_rows.into_iter().zip(headings) {
+                    // `tui-markdown` may emit its own surrounding blank line;
+                    // keep exactly one between a card and the next block.
+                    let blank = is_blank_row(&row);
+                    if blank
+                        && (after_card || rows.last().is_some_and(|(row, _)| is_blank_row(row)))
+                    {
+                        continue;
+                    }
+                    rows.push((row, heading));
+                }
+                after_card = false;
+            }
+            Segment::Code(block) => {
+                if !rows.is_empty() && !rows.last().is_some_and(|(row, _)| is_blank_row(row)) {
+                    rows.push((blank_markdown_row(base), false));
+                }
+                rows.extend(
+                    code_card_rows(&block, width)
+                        .into_iter()
+                        .map(|row| (row, false)),
+                );
+                rows.push((blank_markdown_row(base), false));
                 after_card = true;
             }
         }
     }
-    rows
+    normalize_heading_spacing(rows, base)
+}
+
+fn is_blank_row(row: &MarkdownRow) -> bool {
+    row.spans.iter().all(|span| span.content.is_empty())
+}
+
+fn blank_markdown_row(base: Style) -> MarkdownRow {
+    MarkdownRow {
+        spans: vec![Span::styled(String::new(), base)],
+        copy: None,
+        links: Vec::new(),
+        wrappable: true,
+    }
+}
+
+/// Ensures every heading is surrounded by exactly one blank row, with no
+/// doubled blanks, while preserving the existing spacing around code cards.
+fn normalize_heading_spacing(rows: Vec<(MarkdownRow, bool)>, base: Style) -> Vec<MarkdownRow> {
+    let mut out: Vec<MarkdownRow> = Vec::new();
+    let mut after_heading = false;
+
+    for (row, heading) in rows {
+        let blank = is_blank_row(&row);
+        if heading {
+            if !out.last().is_some_and(is_blank_row) {
+                out.push(blank_markdown_row(base));
+            }
+            out.push(row);
+            after_heading = true;
+            continue;
+        }
+        if after_heading {
+            if !blank {
+                out.push(blank_markdown_row(base));
+            }
+            out.push(row);
+            after_heading = false;
+            continue;
+        }
+        if blank && out.last().is_some_and(is_blank_row) {
+            continue;
+        }
+        out.push(row);
+    }
+
+    if after_heading {
+        out.push(blank_markdown_row(base));
+    }
+    out
 }
 
 /// The brand markdown surface: body text on the panel background.
@@ -1178,6 +1334,87 @@ mod tests {
             .find(|span| span.content.contains("Release notes"))
             .expect("heading span");
         assert_eq!(heading.style.fg, Some(theme::ACCENT));
+    }
+
+    #[test]
+    fn heading_markers_are_empty_for_every_level() {
+        for level in 1..=6 {
+            assert_eq!(BrandStyleSheet.heading_marker(level), "");
+            let markdown = format!("{} Heading {level}", "#".repeat(level as usize));
+            let lines = render(&markdown, panel_style());
+            let text = plain_text(&lines);
+            assert_eq!(text.trim(), format!("Heading {level}"));
+            for glyph in ["▍", "▎", "▏", "#"] {
+                assert!(!text.contains(glyph), "unexpected marker {glyph}: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn heading_levels_keep_typography_hierarchy_without_glyphs() {
+        let lines = render("# One\n\n## Two\n\n### Three\n\n#### Four", panel_style());
+        let heading_span = |label: &str| {
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .find(|span| span.content.contains(label))
+                .unwrap_or_else(|| panic!("missing heading {label}"))
+        };
+
+        let h1 = heading_span("One");
+        assert_eq!(h1.style.fg, Some(theme::ACCENT));
+        assert!(h1.style.add_modifier.contains(Modifier::BOLD));
+        assert!(!h1.style.add_modifier.contains(Modifier::ITALIC));
+
+        let h2 = heading_span("Two");
+        assert_eq!(h2.style.fg, Some(theme::ACCENT));
+
+        for label in ["Three", "Four"] {
+            let span = heading_span(label);
+            assert_eq!(span.style.fg, Some(theme::ACCENT));
+            assert!(span.style.add_modifier.contains(Modifier::BOLD));
+            assert!(span.style.add_modifier.contains(Modifier::ITALIC));
+        }
+    }
+
+    #[test]
+    fn headings_have_exactly_one_blank_row_before_and_after() {
+        let rows = render_code_aware(
+            "# Title\n\nBody\n\n## Next\n### Nested\n\nTail",
+            panel_style(),
+            80,
+        );
+        let texts: Vec<String> = rows.iter().map(row_plain_text).collect();
+        assert_eq!(
+            texts,
+            vec!["", "Title", "", "Body", "", "Next", "", "Nested", "", "Tail"]
+        );
+
+        let trailing = render_code_aware("Intro\n\n# End", panel_style(), 80);
+        let trailing_texts: Vec<String> = trailing.iter().map(row_plain_text).collect();
+        assert_eq!(trailing_texts, vec!["Intro", "", "End", ""]);
+    }
+
+    #[test]
+    fn headings_around_code_cards_keep_single_blank_rows() {
+        let markdown = "# Before\n```rust\nfn main() {}\n```\n## After\nBody";
+        let rows = render_code_aware(markdown, panel_style(), 80);
+        let texts: Vec<String> = rows.iter().map(row_plain_text).collect();
+
+        assert!(
+            !texts
+                .windows(2)
+                .any(|pair| pair[0].is_empty() && pair[1].is_empty()),
+            "double blank row found: {texts:#?}"
+        );
+        let before = texts.iter().position(|row| row == "Before").unwrap();
+        assert_eq!(texts[before - 1], "");
+        assert_eq!(texts[before + 1], "");
+
+        let after = texts.iter().position(|row| row == "After").unwrap();
+        assert_eq!(texts[after - 1], "");
+        assert_eq!(texts[after + 1], "");
+        assert_eq!(texts[after + 2], "Body");
     }
 
     #[test]

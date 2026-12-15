@@ -8,31 +8,31 @@ expression: text
 ││ Summarise the repo and show a table                                                 │  │                            │
 │                                                                                      │  │                            │
 │◆ brokk                                                                               │  │          ◈ BROKK ◈         │
-│▍ Ship report 🚀                                                                       │  │                            │
+│                                                                                      │  │                            │
+│Ship report 🚀                                                                         │  │                            │
 │                                                                                      │  │                            │
 │Brokk streams answers and renders inline code.                                        │  │                            │
-│                                                                                      │  │                            │
-│- fast sandboxed bash                                                                 │  │╭ SANDBOX POSTURE ─────────╮│
-│- docs (https://example.com)                                                          │  ││🛡 BUBBLEWRAP (isolated)   ││
-│                                                                                      │  ││Writable  workspace + tmp ││
-│┌──────────┬──────────┐                                                               │  │╰──────────────────────────╯│
-││ Surface  │ State    │                                                               │  │                            │
-│├──────────┼──────────┤                                                               │  │╭ TELEMETRY · main ────────╮│
-││ trust    │ ✅  live  │                                                               │  ││Model  gpt-5     820 tok/s││
-│├──────────┼──────────┤                                                               │  ││CONTEXT              27.6%││
-││ composer │ ✅  ready │                                                               │  ││55.1k / 200.0k 144.9k free││
-│└──────────┴──────────┘                                                               │  ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│                                                                                      │  ││TURNS    14 / 50 · 36 left││
-│  ╭─ rust · 3 lines ────────────────────────────────────────────────────── [copy] ─╮  │  ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│  │ fn main() {                                                                    │  │  ││in 46.9k · out 8.2k       ││
-│  │     println!("hello");                                                         │  │  ││cache 87%                 ││
-│  │ }                                                                              │  │  │╰──────────────────────────╯│
-│  ╰────────────────────────────────────────────────────────────────────────────────╯  │  │╭ SESSION & VCS PROVENANCE ╮│
-│                                                                                      │  ││Git Branch  ⑂ main        ││
-│> Everything stays calm under pressure.                                               │  ││Workspace   ⌂ workspace   ││
-│                                                                                      │  ││Session GUID        [copy]││
-│⌘ rg --files · ✓ exit 0 · 812 bytes · 24 lines                                        │  ││018f0a2c-1234-7abc-9def-0…││
-│                                                                                      │  ││Temp Path           [copy]││
+│                                                                                      │  │╭ SANDBOX POSTURE ─────────╮│
+│- fast sandboxed bash                                                                 │  ││🛡 BUBBLEWRAP (isolated)   ││
+│- docs (https://example.com)                                                          │  ││Writable  workspace + tmp ││
+│                                                                                      │  │╰──────────────────────────╯│
+│┌──────────┬──────────┐                                                               │  │                            │
+││ Surface  │ State    │                                                               │  │╭ TELEMETRY · main ────────╮│
+│├──────────┼──────────┤                                                               │  ││Model  gpt-5     820 tok/s││
+││ trust    │ ✅  live  │                                                               │  ││CONTEXT              27.6%││
+│├──────────┼──────────┤                                                               │  ││55.1k / 200.0k 144.9k free││
+││ composer │ ✅  ready │                                                               │  ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│└──────────┴──────────┘                                                               │  ││TURNS    14 / 50 · 36 left││
+│                                                                                      │  ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+│  ╭─ rust · 3 lines ────────────────────────────────────────────────────── [copy] ─╮  │  ││in 46.9k · out 8.2k       ││
+│  │ fn main() {                                                                    │  │  ││cache 87%                 ││
+│  │     println!("hello");                                                         │  │  │╰──────────────────────────╯│
+│  │ }                                                                              │  │  │╭ SESSION & VCS PROVENANCE ╮│
+│  ╰────────────────────────────────────────────────────────────────────────────────╯  │  ││Git Branch  ⑂ main        ││
+│                                                                                      │  ││Workspace   ⌂ workspace   ││
+│> Everything stays calm under pressure.                                               │  ││Session GUID        [copy]││
+│                                                                                      │  ││018f0a2c-1234-7abc-9def-0…││
+│⌘ rg --files · ✓ exit 0 · 812 bytes · 24 lines                                        │  ││Temp Path           [copy]││
 │                                                                                      │  ││/run/brokk/018f0a2c       ││
 │                                                                                      │  │╰──────────────────────────╯│
 ╰ drag to copy · wheel/PgDn scroll ────────────────────────────────────────────────────╯  ╰────────────────────────────╯
