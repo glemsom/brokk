@@ -11,6 +11,6 @@ expression: "draw_pixel(&populated(), 120, 20)"
                                                                                             🛡 BUBBLEWRAP (isolated)     
                                                                                                                         
                                                                                             ● TELEMETRY                 
-                                                                                            Model  gpt-5          84%c  
+                                                                                            Model  gpt-5     cache 84%  
                                                                                             Ctx 27.6% ▰▰▰▱▱▱▱▱▱▱        
                                                                                             Turns 14/50 · 36 left ▰▱▱▱

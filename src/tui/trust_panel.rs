@@ -363,33 +363,6 @@ impl TrustInfo {
             .then(|| format_tokens(self.context_window.saturating_sub(self.context_used)))
     }
 
-    /// Cached tokens reported by the provider, when any.
-    pub fn cache_saved_line(&self) -> Option<String> {
-        self.cached_tokens.map(format_token_count)
-    }
-
-    /// Average tokens per agent turn (input + output), once turns exist.
-    pub fn tokens_per_turn_line(&self) -> Option<String> {
-        if !self.has_usage() || self.turns_used == 0 {
-            return None;
-        }
-        let total = self.tokens_in.saturating_add(self.tokens_out) as f64;
-        let per_turn = (total / self.turns_used as f64).round() as usize;
-        Some(format!("{}/turn", format_tokens(per_turn)))
-    }
-
-    /// The measured usage window, as a compact duration.
-    pub fn elapsed_line(&self) -> Option<String> {
-        self.elapsed.map(|elapsed| {
-            let seconds = elapsed.as_secs();
-            if seconds >= 60 {
-                format!("{}m {:02}s", seconds / 60, seconds % 60)
-            } else {
-                format!("{seconds}s")
-            }
-        })
-    }
-
     /// Output tokens per second over the measured usage window.
     ///
     /// Only available once the provider reports usage and time has elapsed;
@@ -966,47 +939,55 @@ fn model_speed_line(info: &TrustInfo, width: u16) -> Line<'static> {
 }
 
 fn cache_chip(info: &TrustInfo) -> Option<Vec<Span<'static>>> {
-    info.cache_hit_percent()
-        .map(|percent| vec![Span::styled(format!("{percent:.0}%c"), theme::accent())])
+    info.cache_hit_percent().map(|percent| {
+        vec![
+            Span::styled("cache ", theme::muted()),
+            Span::styled(format!("{percent:.0}%"), theme::accent()),
+        ]
+    })
 }
 
+fn cache_line(info: &TrustInfo, width: u16) -> Line<'static> {
+    edge_line(cache_chip(info).unwrap_or_default(), Vec::new(), width)
+}
+
+/// Token totals are session-global (they include subagent usage); the `session`
+/// prefix makes that scope explicit next to the main-agent turn gauge.
 fn token_groups(info: &TrustInfo, width: u16, include_cache: bool) -> Vec<Vec<Span<'static>>> {
+    let in_value = info.tokens_in_line();
+    let out_value = info.tokens_out_line();
+    let out_width = 4 + out_value.width();
+    let full_in = format!("session in {in_value}");
+    let in_prefix = if full_in.width() + 3 + out_width <= width as usize {
+        "session in "
+    } else {
+        "sess in "
+    };
     let mut groups = vec![
         vec![
-            Span::styled("in ", theme::muted()),
-            Span::styled(info.tokens_in_line(), theme::accent_bold()),
+            Span::styled(in_prefix, theme::muted()),
+            Span::styled(in_value, theme::accent_bold()),
         ],
         vec![
             Span::styled("out ", theme::muted()),
-            Span::styled(info.tokens_out_line(), theme::accent_bold()),
+            Span::styled(out_value, theme::accent_bold()),
         ],
     ];
     if include_cache {
         groups.extend(cache_chip(info));
     }
-    if width >= 41 {
-        if let Some(saved) = info.cache_saved_line() {
-            groups.push(vec![Span::styled(format!("saved {saved}"), theme::muted())]);
-        }
-    }
     groups
 }
 
-fn derived_groups(info: &TrustInfo, include_speed: bool) -> Vec<Vec<Span<'static>>> {
-    let mut groups = Vec::new();
-    if include_speed {
-        groups.extend(speed_right(info).into_iter().map(|span| vec![span]));
+/// Label for the turn gauge: its count tracks the main agent only. Use the
+/// explicit label when it fits beside the value, otherwise fall back.
+fn turns_label(width: u16, value: &str) -> &'static str {
+    let explicit = "MAIN TURNS";
+    if explicit.width() + 1 + value.width() <= width as usize {
+        explicit
+    } else {
+        "TURNS"
     }
-    if let Some(elapsed) = info.elapsed_line() {
-        groups.push(vec![
-            Span::styled("elapsed ", theme::muted()),
-            Span::styled(elapsed, theme::text()),
-        ]);
-    }
-    if let Some(per_turn) = info.tokens_per_turn_line() {
-        groups.push(vec![Span::styled(per_turn, theme::muted())]);
-    }
-    groups
 }
 
 fn gauge_header(label: &str, value: &str, width: u16, color: Color) -> Line<'static> {
@@ -1032,7 +1013,7 @@ fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
         dual_text_line(
             "CONTEXT".to_string(),
             gauge_style(context_color),
-            "TURNS".to_string(),
+            "MAIN TURNS".to_string(),
             gauge_style(turns_color),
             width,
         ),
@@ -1059,7 +1040,6 @@ fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
         ),
         Line::from(""),
         packed_line(&token_groups(info, width, true), width),
-        packed_line(&derived_groups(info, false), width),
     ]
 }
 
@@ -1070,7 +1050,7 @@ fn layout_full(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
     let context_color = context_color(context_fraction);
     let turns_color = turns_color(turn_fraction);
     let turns_header = format!("{} · {}", turns_ratio_text(info), turns_left_text(info));
-    vec![
+    let mut lines = vec![
         model_speed_line(info, width),
         gauge_header("CONTEXT", &percent_text(info), width, context_color),
         edge_line(
@@ -1082,14 +1062,20 @@ fn layout_full(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
         ),
         bar_line(context_fraction, width, context_color),
         edge_line(
-            vec![Span::styled("TURNS", gauge_style(turns_color))],
+            vec![Span::styled(
+                turns_label(width, &turns_header),
+                gauge_style(turns_color),
+            )],
             vec![Span::styled(turns_header, theme::muted())],
             width,
         ),
         bar_line(turn_fraction, width, turns_color),
-        packed_line(&token_groups(info, width, true), width),
-        packed_line(&derived_groups(info, false), width),
-    ]
+        packed_line(&token_groups(info, width, false), width),
+    ];
+    if info.cache_hit_percent().is_some() {
+        lines.push(cache_line(info, width));
+    }
+    lines
 }
 
 /// Compact gauges with a header and bar per budget.
@@ -1104,17 +1090,20 @@ fn layout_compact(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static
         gauge_header("CONTEXT", &percent_text(info), width, context_color),
         bar_line(context_fraction, width, context_color),
         edge_line(
-            vec![Span::styled("TURNS", gauge_style(turns_color))],
+            vec![Span::styled(
+                turns_label(width, &turns_header),
+                gauge_style(turns_color),
+            )],
             vec![Span::styled(turns_header, theme::muted())],
             width,
         ),
         bar_line(turn_fraction, width, turns_color),
     ];
     if height >= 6 {
-        lines.push(packed_line(&token_groups(info, width, true), width));
+        lines.push(packed_line(&token_groups(info, width, false), width));
     }
-    if height >= 7 {
-        lines.push(packed_line(&derived_groups(info, true), width));
+    if height >= 7 && info.cache_hit_percent().is_some() {
+        lines.push(cache_line(info, width));
     }
     lines
 }
@@ -1173,9 +1162,7 @@ fn layout_tiny(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> 
         turns_color,
     ));
     if height >= 4 {
-        let mut groups = token_groups(info, width, false);
-        groups.extend(derived_groups(info, false));
-        lines.push(packed_line(&groups, width));
+        lines.push(packed_line(&token_groups(info, width, false), width));
     }
     lines
 }
@@ -1990,7 +1977,10 @@ mod tests {
                 .is_some_and(|line| line.contains("gpt-5")),
             "model leads telemetry: {text}"
         );
-        assert!(text.contains("84%c"), "cache chip stays visible: {text}");
+        assert!(
+            text.contains("cache 84%"),
+            "cache chip stays visible: {text}"
+        );
         assert!(text.contains("Ctx"), "context meter stays visible: {text}");
         assert!(text.contains("Turns"), "turn meter stays visible: {text}");
     }
@@ -2014,16 +2004,9 @@ mod tests {
         sample.context_used = 55_100;
         assert_eq!(sample.context_left_line().as_deref(), Some("144.9k"));
         assert_eq!(sample.turns_left(), 36);
-        assert_eq!(sample.tokens_per_turn_line().as_deref(), Some("4.0k/turn"));
-        assert_eq!(sample.cache_saved_line().as_deref(), Some("40.6k"));
-        assert_eq!(sample.elapsed_line().as_deref(), Some("10s"));
-
         let empty = info("bubblewrap");
         assert_eq!(empty.context_left_line(), None);
         assert_eq!(empty.turns_left(), 250);
-        assert_eq!(empty.tokens_per_turn_line(), None);
-        assert_eq!(empty.cache_saved_line(), None);
-        assert_eq!(empty.elapsed_line(), None);
     }
 
     fn draw_pixel(info: &TrustInfo, width: u16, height: u16) -> String {
