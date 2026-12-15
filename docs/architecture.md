@@ -443,7 +443,9 @@ pub struct AgentParams {
     pub sandbox: Arc<Sandbox>,
     pub session: Session,
     pub config: Arc<RwLock<Config>>,       // turn cap + provider/model/context_window
-    pub system_prompt: String,
+    pub system_prompt: String,             // stable for the runtime (except explicit env/profile updates)
+    pub initial_context: String,           // one harness-generated message: instructions + catalog
+    pub skills_catalog: String,            // catalog already delivered in initial_context
 }
 
 pub enum AgentEvent {
@@ -475,6 +477,7 @@ impl AgentRuntime {
     pub fn update_session(&mut self, sandbox: Arc<Sandbox>, system_prompt: String);
     pub fn set_system_prompt(&self, prompt: impl Into<String>);
     pub fn system_prompt(&self) -> String;
+    pub fn set_skill_catalog(&self, catalog: impl Into<String>);
     pub fn inject_user_message(&self, content: impl Into<String>);
     pub fn history(&self) -> Vec<ChatMessage>;
     /// Agent turns (provider requests) started by this runtime.
@@ -491,9 +494,19 @@ round trip consumes two turns. `AgentEvent::TurnStarted(count)` carries each
 new count live. The prompt snapshots the provider config, turn cap, and context
 window once at user-prompt start and builds the provider once (so a settings
 change applies only to the next prompt, never between agent turns in the
-current one). `set_system_prompt` and `inject_user_message` let the TUI refresh
-the skill catalog and add a skill body without recreating the runtime. Multiple
-`bash` calls in one response run sequentially. Each call's `BashOutcome` is
+current one). `inject_user_message` adds a skill body as its own context
+message without recreating the runtime. `set_system_prompt` is reserved for
+explicit workspace/sandbox/profile changes; skill catalog changes never rewrite
+the stable system prompt. Each runtime tracks the catalog delivered in its
+initial context and the latest catalog observed via `set_skill_catalog` (called
+by the TUI after a rescan and at each new turn). At the next turn boundary,
+before the new user prompt, the runtime appends one compact `Role::System`
+harness note via `prompt::catalog_update_note` only if the catalog differs from
+the last delivered one. The note is model context only, never a UI block or
+audit transcript event; an in-flight prompt is never mutated, unchanged
+catalogs produce no note, and each runtime (main or subagent) has independent
+delivered/current catalog state. Multiple `bash` calls in one response run
+sequentially. Each call's `BashOutcome` is
 recorded and fed back as a `Tool` message. The loop enforces the session
 agent-turn cap before every provider request (notice, no provider call) and the
 ~90% context estimate (API usage base + tiktoken for messages added since, or a
@@ -1344,20 +1357,28 @@ cannot cover it.
 
 - `templates/system_prompt.md` is versioned and rendered with workspace,
   branch, date, escape-hatch docs, sandbox writable paths, posture, network
-  description, write scope, turn-termination wording, the `AGENTS.md` project
-  instructions, and the skill catalog. Both prompt profiles come from the same
-  template via `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only
-  the mechanism and security/trust boundaries, while `guided` adds the
-  working-efficiency guidance (including the composable tools list) and the
-  web-access recipes. Snapshot tests cover both profiles with full and empty
-  instruction/skill fixtures using fixed workspace/branch/date values.
-  `prompt::system_prompt_with_parts(workspace, sandbox, catalog, instructions,
-  profile)` renders explicit parts and is used at startup, at every catalog
-  rescan, and after a settings save; `prompt::system_prompt(workspace, sandbox,
-  profile)` is the no-catalog, no-instructions convenience wrapper.
-  `PromptContext` + `render(context, profile)` expose the same renderer to
-  tests. Every live rebuild path passes the session's instruction set, so no
-  rebuild can silently drop the project instructions or the catalog.
+  description, write scope, trust boundaries, and turn-termination wording.
+  Project instructions and the skill catalog are intentionally not embedded in
+  the system prompt. Both prompt profiles come from the same template via
+  `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the mechanism
+  and security/trust boundaries, while `guided` adds the working-efficiency
+  guidance (including the composable tools list) and the web-access recipes.
+  Snapshot tests cover both profiles with fixed workspace/branch/date values.
+  `prompt::system_prompt(workspace, sandbox, profile)` renders the stable
+  system prompt at startup and on explicit workspace/sandbox/profile changes;
+  `prompt::system_prompt_with_parts`/`system_prompt_with_catalog` remain
+  compatibility wrappers that ignore catalog/instructions. `PromptContext` +
+  `render(context, profile)` expose the same renderer to tests.
+  `prompt::initial_context(instructions, catalog)` is the single renderer for
+  the one harness-generated `Role::User` initial context message delivered
+  before the first user prompt; it reuses `InstructionSet::render` and the
+  catalog and makes empty instructions/catalog explicit. It is model history
+  only (never a visible transcript block or audit transcript line).
+  `prompt::catalog_update_note(catalog)` renders the compact `[harness]` catalog
+  change note appended at turn boundaries without rewriting the system prompt.
+  A catalog rescan updates live runtimes' pending catalog via
+  `set_skill_catalog` and never rewrites or pushes the system prompt; new turns
+  check the current catalog at the boundary, and unchanged catalogs stay quiet.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to
@@ -1373,10 +1394,11 @@ cannot cover it.
   loads, so skills authored for other clients remain usable; only a missing,
   empty, or whitespace-only `name`/`description` skips the skill. Skill
   directories may be symlinks; the name/directory check uses the scanned entry
-  name rather than the canonical target. The system-prompt catalog lists each
-  resolved skill as `- <name> — <description>`
-  with no path or provenance; the prompt tells the model that the activation
-  payload supplies the skill directory for supporting files. Slash invocation
+  name rather than the canonical target. The initial-context catalog (and any
+  mid-session catalog-update note) lists each resolved skill as
+  `- <name> — <description>` with no path or provenance; the prompt tells the
+  model that the activation payload supplies the skill directory for supporting
+  files. Slash invocation
   and model-initiated
   `brokk ctl skill` share one canonical activation payload from
   `Skill::activation_payload`: a stable `<brokk-skill>` wrapper carrying name,

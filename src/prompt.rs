@@ -228,6 +228,26 @@ session, with their provenance and trust labels.
     )
 }
 
+/// Builds the compact harness context note delivered when the skills catalog
+/// changes mid-session.
+///
+/// The note names the changed catalog only; project instructions and the
+/// system prompt are not re-rendered. An empty catalog is made explicit just
+/// like in [`initial_context`].
+pub fn catalog_update_note(catalog: &str) -> String {
+    let catalog = catalog.trim();
+    let catalog = if catalog.is_empty() {
+        empty_catalog()
+    } else {
+        catalog.to_string()
+    };
+    format!(
+        "{} skills catalog updated — the system prompt and project instructions are unchanged. Current catalog:\n{}",
+        crate::meter::HARNESS_PREFIX,
+        catalog
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +608,34 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("- review — Review a change"), "{text}");
+    }
+
+    #[test]
+    fn catalog_update_note_is_a_compact_harness_note_with_the_current_catalog() {
+        let note = catalog_update_note(&fixture_catalog());
+
+        assert!(note.starts_with(crate::meter::HARNESS_PREFIX), "{note}");
+        assert!(note.contains("skills catalog"), "{note}");
+        assert!(
+            note.contains("- deploy — Deploy the app to staging"),
+            "{note}"
+        );
+        assert!(note.contains("- review — Review a change"), "{note}");
+        assert!(
+            !note.contains("## Project instructions"),
+            "the update note describes the catalog only: {note}"
+        );
+        assert!(
+            !note.contains("Harness-generated initial context"),
+            "the update note is not a second initial context message: {note}"
+        );
+    }
+
+    #[test]
+    fn catalog_update_note_renders_an_empty_catalog_explicitly() {
+        let note = catalog_update_note("   ");
+
+        assert!(note.contains(&empty_catalog()), "{note}");
     }
 
     #[test]
