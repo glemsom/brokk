@@ -153,7 +153,8 @@ pub enum TranscriptEvent {
     AssistantMessage { ts: String, content: String },
     ToolCall { ts: String, call_id: String, command: String, timeout_secs: u64 },
     ToolResult { ts: String, call_id: String, exit_code: Option<i32>, output: String,
-                 inline: bool, path: Option<String>, bytes: u64, lines: u64, truncated: bool },
+                 inline: bool, path: Option<String>, bytes: u64, lines: u64, truncated: bool,
+                 elapsed_secs: u64 /* serde default 0 for old transcripts */ },
     // bytes = delivered text size (canonical payload or already-active note)
     SkillInvoked { ts: String, name: String, path: String, source: String, bytes: u64 },
     Attachment { ts: String, id: String, mime: String, bytes: u64, width: u32,
@@ -260,7 +261,7 @@ impl Sandbox {
 }
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
-pub const MAX_TIMEOUT_SECS: u64 = 3600;
+pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 pub const SANDBOX_BROKK_BIN_DIR: &str = "/run/brokk/bin";
 pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
 pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
@@ -316,7 +317,7 @@ pub fn tool_definition() -> serde_json::Value; // { command: string, timeout?: i
 pub struct BashCall { pub command: String, pub timeout: Option<u64> }
 impl BashCall {
     pub fn new(command: impl Into<String>, timeout: Option<u64>) -> Self;
-    pub fn effective_timeout_secs(&self) -> u64; // default 120, clamp 1..=3600
+    pub fn effective_timeout_secs(&self) -> u64; // default 120, clamp 1..=86_400
 }
 
 pub struct BashOutcome {
@@ -330,6 +331,7 @@ pub struct BashOutcome {
     pub truncated: bool,          // 64 MiB capture cap hit
     pub timed_out: bool,          // killed at its timeout; exit_code is Some(124)
     pub interrupted: bool,        // killed by Esc; exit_code is Some(124)
+    pub elapsed: Duration,        // wall-clock spawn-to-status/capture duration
 }
 
 pub async fn execute(

@@ -2034,6 +2034,7 @@ mod tests {
             truncated: false,
             timed_out: false,
             interrupted: false,
+            elapsed: Duration::ZERO,
         }
     }
 

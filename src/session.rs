@@ -248,6 +248,8 @@ pub enum TranscriptEvent {
         bytes: u64,
         lines: u64,
         truncated: bool,
+        #[serde(default)]
+        elapsed_secs: u64,
     },
     /// A skill invocation (`/name` or `brokk ctl skill`).
     ///
@@ -323,6 +325,7 @@ impl TranscriptEvent {
         bytes: u64,
         lines: u64,
         truncated: bool,
+        elapsed_secs: u64,
     ) -> Self {
         Self::ToolResult {
             ts: now(),
@@ -334,6 +337,7 @@ impl TranscriptEvent {
             bytes,
             lines,
             truncated,
+            elapsed_secs,
         }
     }
 
@@ -539,7 +543,7 @@ mod tests {
             ),
             (
                 "tool_result",
-                TranscriptEvent::tool_result("call-1", Some(0), "hi\n", true, None, 3, 1, false),
+                TranscriptEvent::tool_result("call-1", Some(0), "hi\n", true, None, 3, 1, false, 2),
             ),
             (
                 "skill_invoked",
@@ -582,7 +586,7 @@ mod tests {
             TranscriptEvent::user_message("u"),
             TranscriptEvent::assistant_message("a"),
             TranscriptEvent::tool_call("id", "true", 1),
-            TranscriptEvent::tool_result("id", None, "", false, None, 0, 0, false),
+            TranscriptEvent::tool_result("id", None, "", false, None, 0, 0, false, 0),
             TranscriptEvent::skill_invoked("s", "/p", "workspace", 0),
             TranscriptEvent::attachment("id", "image/png", 1, 2, 3, "/p", "paste"),
             TranscriptEvent::error("e"),
@@ -612,6 +616,7 @@ mod tests {
             52,
             4,
             true,
+            7,
         );
         session.record(&event).unwrap();
 
@@ -627,6 +632,30 @@ mod tests {
         assert_eq!(value["bytes"], 52);
         assert_eq!(value["lines"], 4);
         assert_eq!(value["truncated"], true);
+        assert_eq!(value["elapsed_secs"], 7);
+    }
+
+    #[test]
+    fn old_tool_result_without_elapsed_secs_deserializes_with_zero_default() {
+        let line = r#"{"type":"tool_result","ts":"2026-12-12T10:00:00.000Z","call_id":"call-old","exit_code":0,"output":"hi\n","inline":true,"path":null,"bytes":3,"lines":1,"truncated":false}"#;
+
+        let event: TranscriptEvent = serde_json::from_str(line).unwrap();
+
+        assert_eq!(
+            event,
+            TranscriptEvent::ToolResult {
+                ts: "2026-12-12T10:00:00.000Z".to_string(),
+                call_id: "call-old".to_string(),
+                exit_code: Some(0),
+                output: "hi\n".to_string(),
+                inline: true,
+                path: None,
+                bytes: 3,
+                lines: 1,
+                truncated: false,
+                elapsed_secs: 0,
+            }
+        );
     }
 
     #[test]

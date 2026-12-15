@@ -17,7 +17,7 @@
 //! - Under [`INLINE_CAP_BYTES`] (32 KiB) the captured text is returned inline:
 //!
 //!   ```text
-//!   exit code: 0
+//!   exit code: 0 · elapsed 0.01s
 //!
 //!   hello
 //!   ```
@@ -25,7 +25,7 @@
 //! - At or over 32 KiB the model gets a pointer instead of the bytes:
 //!
 //!   ```text
-//!   exit code: 0
+//!   exit code: 0 · elapsed 0.12s
 //!   output: /home/u/.local/state/brokk/sessions/<id>/output/3.log
 //!   bytes: 40000
 //!   lines: 120
@@ -70,18 +70,26 @@ const READ_CHUNK: usize = 64 * 1024;
 /// optional per-call `timeout` in seconds. The description is the model's only
 /// documentation of cwd, capture, timeouts, and exit codes.
 pub fn tool_definition() -> serde_json::Value {
+    let description = format!(
+        "Run a bash command. The working directory is the workspace. \
+    stdout and stderr are captured together; output under 32 KiB is returned inline, \
+    larger output is saved to a file and returned as a path plus metadata (inspect it \
+    with head/grep/sed/wc). Output capture is hard-capped at 64 MiB; beyond that the \
+    result is marked truncated. The default timeout is {DEFAULT_TIMEOUT_SECS} seconds \
+    and the maximum is 86,400 seconds ({MAX_TIMEOUT_SECS}); choose a timeout that fits \
+    the workload, and a timeout kills the whole process group and reports exit code 124. \
+    Exit codes are reported to you (0 success, non-zero failure); a process killed by \
+    a signal is reported as 'killed by signal <n>'."
+    );
+    let timeout_description = format!(
+        "Per-call timeout in seconds (1-{MAX_TIMEOUT_SECS}, up to 86,400). \
+    Defaults to {DEFAULT_TIMEOUT_SECS}. Choose only what the workload needs."
+    );
     serde_json::json!({
         "type": "function",
         "function": {
             "name": "bash",
-            "description": "Run a bash command. The working directory is the workspace. \
-    stdout and stderr are captured together; output under 32 KiB is returned inline, \
-    larger output is saved to a file and returned as a path plus metadata (inspect it \
-    with head/grep/sed/wc). Output capture is hard-capped at 64 MiB; beyond that the \
-    result is marked truncated. The default timeout is 120 seconds and the maximum is \
-    3600 seconds; a timeout kills the whole process group and reports exit code 124. \
-    Exit codes are reported to you (0 success, non-zero failure); a process killed by \
-    a signal is reported as 'killed by signal <n>'.",
+            "description": description,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -91,7 +99,7 @@ pub fn tool_definition() -> serde_json::Value {
                     },
                     "timeout": {
                         "type": "integer",
-                        "description": "Per-call timeout in seconds (1-3600). Defaults to 120.",
+                        "description": timeout_description,
                         "minimum": 1,
                         "maximum": MAX_TIMEOUT_SECS
                     }
@@ -108,7 +116,7 @@ pub fn tool_definition() -> serde_json::Value {
 pub struct BashCall {
     /// The bash command to run.
     pub command: String,
-    /// Optional per-call timeout in seconds; clamped to `1..=3600`.
+    /// Optional per-call timeout in seconds; clamped to `1..=86_400`.
     pub timeout: Option<u64>,
 }
 
@@ -153,6 +161,9 @@ pub struct BashOutcome {
     pub timed_out: bool,
     /// Whether the call was killed because the turn was cancelled (Esc).
     pub interrupted: bool,
+    /// Wall-clock duration from spawn until the child status and output capture
+    /// were collected.
+    pub elapsed: Duration,
 }
 
 impl BashOutcome {
@@ -169,6 +180,7 @@ impl BashOutcome {
             self.bytes,
             self.lines,
             self.truncated,
+            self.elapsed.as_secs(),
         )
     }
 }
@@ -219,6 +231,7 @@ pub async fn execute(
         });
     }
 
+    let started = tokio::time::Instant::now();
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to spawn bash command: {}", call.command))?;
@@ -255,6 +268,7 @@ pub async fn execute(
         .await
         .context("output capture task panicked")?
         .context("failed to capture command output")?;
+    let elapsed = started.elapsed();
 
     let signal = exit_status_signal(&status);
     let exit_code = if timed_out || interrupted {
@@ -264,7 +278,14 @@ pub async fn execute(
     };
 
     let inline = capture.bytes < INLINE_CAP_BYTES as u64;
-    let status_line = status_line(exit_code, signal, timed_out, interrupted, timeout_secs);
+    let status_line = status_line(
+        exit_code,
+        signal,
+        timed_out,
+        interrupted,
+        timeout_secs,
+        elapsed,
+    );
     let output = if inline {
         let content = std::fs::read(&path)
             .with_context(|| format!("failed to read capture file {}", path.display()))?;
@@ -291,7 +312,16 @@ pub async fn execute(
         truncated: capture.truncated,
         timed_out,
         interrupted,
+        elapsed,
     })
+}
+
+/// Formats a wall-clock duration for model-facing tool results.
+///
+/// Always uses seconds with two decimal places so short and long commands are
+/// easy to compare and multi-hour runs stay readable.
+pub fn format_elapsed(elapsed: Duration) -> String {
+    format!("{:.2}s", elapsed.as_secs_f64())
 }
 
 /// Reads the shared stdout/stderr pipe into the capture file until EOF.
@@ -341,8 +371,9 @@ fn status_line(
     timed_out: bool,
     interrupted: bool,
     timeout_secs: u64,
+    elapsed: Duration,
 ) -> String {
-    if interrupted {
+    let status = if interrupted {
         format!("exit code: {TIMEOUT_EXIT_CODE} (interrupted)")
     } else if timed_out {
         format!("exit code: {TIMEOUT_EXIT_CODE} (timed out after {timeout_secs}s)")
@@ -352,7 +383,8 @@ fn status_line(
         format!("exit code: {code}")
     } else {
         "exit code: unknown".to_string()
-    }
+    };
+    format!("{status} · elapsed {}", format_elapsed(elapsed))
 }
 
 fn pointer_text(
@@ -472,6 +504,9 @@ mod tests {
         assert_eq!(parameters["required"], serde_json::json!(["command"]));
         assert_eq!(parameters["additionalProperties"], false);
 
+        assert_eq!(parameters["properties"]["timeout"]["minimum"], 1);
+        assert_eq!(parameters["properties"]["timeout"]["maximum"], 86_400);
+
         let description = definition["function"]["description"]
             .as_str()
             .expect("description string");
@@ -479,11 +514,23 @@ mod tests {
         assert!(description.contains("32 KiB"), "{description}");
         assert!(description.contains("64 MiB"), "{description}");
         assert!(description.contains("120"), "{description}");
-        assert!(description.contains("3600"), "{description}");
+        assert!(
+            description.contains("86,400") || description.contains("86400"),
+            "{description}"
+        );
         assert!(description.contains("124"), "{description}");
         assert!(
             description.contains("killed by signal <n>"),
             "{description}"
+        );
+
+        let timeout_description = parameters["properties"]["timeout"]["description"]
+            .as_str()
+            .expect("timeout description string");
+        assert!(timeout_description.contains("120"), "{timeout_description}");
+        assert!(
+            timeout_description.contains("86,400") || timeout_description.contains("86400"),
+            "{timeout_description}"
         );
     }
 
@@ -500,17 +547,58 @@ mod tests {
         assert!(!outcome.interrupted);
         assert!(!outcome.truncated);
         assert!(
-            outcome.output.starts_with("exit code: 0\n\n"),
+            outcome.output.starts_with("exit code: 0 · elapsed "),
             "{:?}",
             outcome.output
         );
-        assert!(outcome.output.contains("hello"), "{:?}", outcome.output);
+        assert!(
+            outcome.output.contains("\n\nhello\n"),
+            "{:?}",
+            outcome.output
+        );
         assert_eq!(outcome.bytes, 6);
         assert_eq!(outcome.lines, 1);
         let path = outcome.path.as_ref().expect("capture path");
         assert!(path.is_absolute());
         assert!(path.is_file());
         assert_eq!(std::fs::read(path).unwrap(), b"hello\n");
+    }
+
+    #[tokio::test]
+    async fn elapsed_is_measured_from_spawn_to_exit_and_shown_in_status_line() {
+        let fixture = Fixture::new(Posture::Unsafe);
+
+        let started = Instant::now();
+        let outcome = fixture.run("sleep 0.25; echo done", None, 0).await;
+        let wall = started.elapsed();
+
+        assert!(
+            outcome.elapsed >= Duration::from_millis(200),
+            "elapsed {:?}",
+            outcome.elapsed
+        );
+        assert!(
+            outcome.elapsed <= wall,
+            "elapsed {:?} exceeded wall clock {:?}",
+            outcome.elapsed,
+            wall
+        );
+        let status = outcome.output.lines().next().expect("status line");
+        assert_eq!(
+            status,
+            format!("exit code: 0 · elapsed {}", format_elapsed(outcome.elapsed))
+        );
+        assert!(outcome.output.contains("\n\ndone\n"));
+    }
+
+    #[tokio::test]
+    async fn format_elapsed_is_consistent_across_scales() {
+        assert_eq!(format_elapsed(Duration::ZERO), "0.00s");
+        assert_eq!(format_elapsed(Duration::from_millis(250)), "0.25s");
+        assert_eq!(format_elapsed(Duration::from_millis(1500)), "1.50s");
+        assert_eq!(format_elapsed(Duration::from_secs(90)), "90.00s");
+        assert_eq!(format_elapsed(Duration::from_secs(3600)), "3600.00s");
+        assert_eq!(format_elapsed(Duration::from_secs(86_400)), "86400.00s");
     }
 
     #[tokio::test]
@@ -522,7 +610,7 @@ mod tests {
         assert_eq!(outcome.exit_code, Some(3));
         assert!(!outcome.timed_out);
         assert!(
-            outcome.output.starts_with("exit code: 3\n\n"),
+            outcome.output.starts_with("exit code: 3 · elapsed "),
             "{:?}",
             outcome.output
         );
@@ -557,6 +645,8 @@ mod tests {
         assert!(!outcome.inline);
         assert_eq!(outcome.bytes, INLINE_CAP_BYTES as u64);
         assert_eq!(outcome.exit_code, Some(0));
+        let status = outcome.output.lines().next().expect("status line");
+        assert!(status.starts_with("exit code: 0 · elapsed "), "{status:?}");
         assert!(outcome.output.contains("output: "), "{:?}", outcome.output);
         assert!(
             outcome.output.contains("bytes: 32768"),
@@ -644,9 +734,19 @@ mod tests {
         assert!(!outcome.interrupted);
         assert_eq!(outcome.exit_code, Some(124));
         assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}");
+        assert!(
+            outcome.elapsed >= Duration::from_millis(900),
+            "elapsed {:?}",
+            outcome.elapsed
+        );
         assert!(outcome.output.contains("before"), "{:?}", outcome.output);
         assert!(outcome.output.contains("started"), "{:?}", outcome.output);
         assert!(outcome.output.contains("timed out"), "{:?}", outcome.output);
+        let status = outcome.output.lines().next().expect("status line");
+        assert!(
+            status.starts_with("exit code: 124 (timed out after 1s) · elapsed "),
+            "{status:?}"
+        );
 
         let pid: i32 = std::fs::read_to_string(&pid_file)
             .expect("pid file written before timeout")
@@ -693,6 +793,11 @@ mod tests {
             outcome.output.contains("interrupted"),
             "{:?}",
             outcome.output
+        );
+        let status = outcome.output.lines().next().expect("status line");
+        assert!(
+            status.starts_with("exit code: 124 (interrupted) · elapsed "),
+            "{status:?}"
         );
     }
 
@@ -758,7 +863,9 @@ mod tests {
         assert_eq!(outcome.exit_code, None);
         assert_eq!(outcome.signal, Some(9));
         assert!(
-            outcome.output.starts_with("exit code: killed by signal 9"),
+            outcome
+                .output
+                .starts_with("exit code: killed by signal 9 · elapsed "),
             "{:?}",
             outcome.output
         );
@@ -781,6 +888,7 @@ mod tests {
             value["path"],
             outcome.path.unwrap().to_string_lossy().as_ref()
         );
+        assert_eq!(value["elapsed_secs"], outcome.elapsed.as_secs());
     }
 
     fn wait_until_gone(pid: i32, limit: Duration) -> bool {
@@ -879,8 +987,16 @@ mod tests {
         assert_eq!(BashCall::new("true", Some(0)).effective_timeout_secs(), 1);
         assert_eq!(BashCall::new("true", Some(7)).effective_timeout_secs(), 7);
         assert_eq!(
+            BashCall::new("true", Some(86_400)).effective_timeout_secs(),
+            86_400
+        );
+        assert_eq!(
+            BashCall::new("true", Some(86_401)).effective_timeout_secs(),
+            86_400
+        );
+        assert_eq!(
             BashCall::new("true", Some(99_999)).effective_timeout_secs(),
-            3600
+            86_400
         );
     }
 
