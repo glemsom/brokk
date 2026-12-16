@@ -1,14 +1,17 @@
-//! Editable working-context storage and bookkeeping.
+//! Editable working-context storage, bookkeeping, and compaction orchestration.
 //!
 //! Owns the session-scoped working file, last-good recovery snapshot, codec
-//! identity sidecar, and archive snapshots. The agent loop syncs live history
-//! through this module at each turn boundary; see `docs/architecture.md`.
+//! identity sidecar, archive snapshots, and compaction state transitions. The
+//! agent loop syncs live history through this module at each turn boundary and
+//! supplies the isolated summary call result; see `docs/architecture.md`.
 
+use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{ProviderConfig, WireFormat};
+use crate::estimator::estimate_messages_tokens;
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{
     is_provider_context_overflow, is_provider_context_rejection, ChatMessage, ContextCodecError,
-    Provider, Role,
+    Provider, Role, Usage,
 };
 use crate::session::{Session, TranscriptEvent};
 
@@ -59,6 +62,68 @@ pub enum EditOutcome {
     Corrupted {
         reason: String,
     },
+}
+
+/// Result of one isolated compaction summary call, supplied by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionSummary {
+    pub text: String,
+    pub usage: Option<Usage>,
+    pub completed: bool,
+    pub called_tools: bool,
+    pub refused: bool,
+    pub interrupted: bool,
+    pub error: Option<String>,
+}
+
+/// Outcome of the pre-summary race check and cut planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactionBegin {
+    Ready(CompactionJob),
+    EditWon,
+    Failed(String),
+}
+
+/// A planned compaction waiting for its injected summary result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionJob {
+    old_history: Vec<ChatMessage>,
+    plan: compaction::CompactionPlan,
+    summary_input: String,
+    generation_before: u64,
+    file_hash_before: Option<u64>,
+}
+
+impl CompactionJob {
+    pub fn summary_input(&self) -> &str {
+        &self.summary_input
+    }
+}
+
+/// Final compaction disposition, carrying reported summary usage for accounting
+/// and emission on every path where a summary call ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactionOutcome {
+    Compacted {
+        usage: Option<Usage>,
+    },
+    EditWon {
+        usage: Option<Usage>,
+    },
+    Failed {
+        reason: String,
+        usage: Option<Usage>,
+    },
+}
+
+impl CompactionOutcome {
+    pub fn usage(&self) -> Option<Usage> {
+        match self {
+            Self::Compacted { usage } | Self::EditWon { usage } | Self::Failed { usage, .. } => {
+                *usage
+            }
+        }
+    }
 }
 
 /// Bookkeeping that travels with the editable working-context files.
@@ -459,6 +524,131 @@ impl WorkingContext {
                 }
             }
         }
+    }
+
+    /// An already-waiting model edit wins before any summary call.
+    pub fn begin_compaction(&self, session: &Session, history: &[ChatMessage]) -> CompactionBegin {
+        let file_hash_before = working_file_hash(session);
+        if file_hash_before != self.file_hash {
+            // A model edit is already waiting in the working file; let the
+            // next loop iteration adopt it instead of compacting over it.
+            return CompactionBegin::EditWon;
+        }
+        let plan = match compaction::plan_compaction(history, COMPACTION_KEEP_RECENT_TOKENS) {
+            Some(plan) => plan,
+            None => return CompactionBegin::Failed("no safe compaction cut point".to_string()),
+        };
+        let old_history = history.to_vec();
+        let summary_input = compaction::summary_input(&old_history[..plan.cut_index]);
+        CompactionBegin::Ready(CompactionJob {
+            old_history,
+            plan,
+            summary_input,
+            generation_before: self.generation,
+            file_hash_before,
+        })
+    }
+
+    /// See `docs/architecture.md` for the compaction ownership contract.
+    pub fn finish_compaction<C: ContextCodec + ?Sized>(
+        &mut self,
+        session: &Session,
+        history: &mut Vec<ChatMessage>,
+        usage_base: &mut Option<(u64, usize)>,
+        codec: &C,
+        job: CompactionJob,
+        summary: CompactionSummary,
+    ) -> CompactionOutcome {
+        self.finish_compaction_with(session, history, usage_base, codec, job, summary, |_| {})
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_compaction_with<C: ContextCodec + ?Sized, F: FnOnce(&Session)>(
+        &mut self,
+        session: &Session,
+        history: &mut Vec<ChatMessage>,
+        usage_base: &mut Option<(u64, usize)>,
+        codec: &C,
+        job: CompactionJob,
+        summary: CompactionSummary,
+        after_archive: F,
+    ) -> CompactionOutcome {
+        let usage = summary.usage;
+        if summary.interrupted {
+            return CompactionOutcome::Failed {
+                reason: "compaction interrupted".to_string(),
+                usage,
+            };
+        }
+        if let Some(error) = summary.error {
+            return CompactionOutcome::Failed {
+                reason: error,
+                usage,
+            };
+        }
+        if let Err(reason) = compaction::validate_summary(
+            &summary.text,
+            summary.completed,
+            summary.refused,
+            summary.called_tools,
+        ) {
+            return CompactionOutcome::Failed { reason, usage };
+        }
+
+        // A concurrent model edit to the working file (or any in-memory
+        // history mutation) wins over the automatic summary.
+        if self.edit_won(session, &job) {
+            return CompactionOutcome::EditWon { usage };
+        }
+
+        let mut new_history = Vec::with_capacity(1 + job.old_history.len() - job.plan.cut_index);
+        new_history.push(compaction::format_summary_message(&summary.text));
+        new_history.extend_from_slice(&job.old_history[job.plan.cut_index..]);
+
+        let old_tokens = estimate_messages_tokens(&job.old_history);
+        let new_tokens = estimate_messages_tokens(&new_history);
+        if new_tokens >= old_tokens {
+            return CompactionOutcome::Failed {
+                reason: format!(
+                    "compaction did not shrink context ({new_tokens} >= {old_tokens} tokens)"
+                ),
+                usage,
+            };
+        }
+
+        let archive_path = match write_archive(session, &job.old_history, codec) {
+            Ok(path) => path,
+            Err(error) => {
+                return CompactionOutcome::Failed {
+                    reason: format!("failed to archive original context: {error}"),
+                    usage,
+                };
+            }
+        };
+        after_archive(session);
+        if self.edit_won(session, &job) {
+            let _ = remove_archive(&archive_path);
+            return CompactionOutcome::EditWon { usage };
+        }
+
+        *history = new_history;
+        self.bump_generation();
+        *usage_base = None;
+        self.clear_edit_pending();
+        let reported = usage.unwrap_or_default();
+        session.record_or_warn(&TranscriptEvent::context_compacted(
+            archive_path.display().to_string(),
+            reported.input_tokens,
+            reported.output_tokens,
+            reported.cached_tokens,
+        ));
+        self.sync(session, history, codec);
+        CompactionOutcome::Compacted { usage }
+    }
+
+    fn edit_won(&self, session: &Session, job: &CompactionJob) -> bool {
+        working_file_hash(session) != job.file_hash_before
+            || self.generation != job.generation_before
     }
 }
 
@@ -1329,5 +1519,516 @@ mod tests {
         assert_eq!(codec.decode_context(&working).unwrap(), history);
         let last_good = std::fs::read(session.context_last_good_path()).unwrap();
         assert_eq!(codec.decode_context(&last_good).unwrap(), history);
+    }
+
+    fn text_with_tokens(tokens: usize) -> String {
+        let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
+        let per_line = crate::estimator::estimate_text_tokens(line).max(1);
+        line.repeat(tokens.div_ceil(per_line))
+    }
+
+    fn summary_text() -> String {
+        "## Task state\nContinue the long task.\n\n## Findings\nEarlier work is summarized."
+            .to_string()
+    }
+
+    fn compaction_summary(text: &str, usage: Option<crate::provider::Usage>) -> CompactionSummary {
+        CompactionSummary {
+            text: text.to_string(),
+            usage,
+            completed: true,
+            called_tools: false,
+            refused: false,
+            interrupted: false,
+            error: None,
+        }
+    }
+
+    fn archive_files(session: &Session) -> Vec<std::path::PathBuf> {
+        let mut files: Vec<_> = std::fs::read_dir(session.dir())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("context.archive-"))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn transcript_types(session: &Session) -> Vec<String> {
+        std::fs::read_to_string(session.transcript_path())
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn compaction_history() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::text(
+                Role::User,
+                format!("old section {}", text_with_tokens(14_000)),
+            ),
+            ChatMessage::text(
+                Role::Assistant,
+                format!("old reply {}", text_with_tokens(12_000)),
+            ),
+            ChatMessage::text(
+                Role::User,
+                format!("recent section {}", text_with_tokens(12_000)),
+            ),
+            ChatMessage::text(Role::Assistant, "recent answer"),
+        ]
+    }
+
+    #[test]
+    fn compaction_success_archives_replaces_resets_and_rewrites_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let old_history = compaction_history();
+        let mut context = WorkingContext::new(0);
+        context.sync(&session, &old_history, &codec);
+
+        let job = match context.begin_compaction(&session, &old_history) {
+            CompactionBegin::Ready(job) => job,
+            other => panic!("expected compaction job, got {other:?}"),
+        };
+        assert!(job.summary_input().contains("old section"));
+        assert!(!job.summary_input().contains("recent section"));
+
+        let usage = crate::provider::Usage {
+            input_tokens: 700,
+            output_tokens: 50,
+            cached_tokens: Some(100),
+        };
+        let mut history = old_history.clone();
+        let mut usage_base = Some((1234, 2));
+        let outcome = context.finish_compaction(
+            &session,
+            &mut history,
+            &mut usage_base,
+            &codec,
+            job,
+            compaction_summary(&summary_text(), Some(usage)),
+        );
+
+        assert_eq!(outcome, CompactionOutcome::Compacted { usage: Some(usage) });
+        assert_eq!(usage_base, None);
+        assert_eq!(history[0].role, Role::System);
+        assert!(history[0]
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str()));
+        assert!(history[0].content.ends_with(compaction::SUMMARY_SUFFIX));
+        assert!(history[0].content.contains("Earlier work is summarized"));
+        assert_eq!(
+            history[1].content,
+            "recent section ".to_owned() + &text_with_tokens(12_000)
+        );
+        assert_eq!(history.last().unwrap().content, "recent answer");
+        assert!(!history
+            .iter()
+            .any(|message| message.content.starts_with("old section")));
+
+        let archives = archive_files(&session);
+        assert_eq!(archives.len(), 1);
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(&archives[0]).unwrap())
+                .unwrap(),
+            old_history
+        );
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_path()).unwrap())
+                .unwrap(),
+            history
+        );
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+                .unwrap(),
+            history
+        );
+        assert_eq!(transcript_types(&session), ["context_compacted"]);
+        let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
+        assert!(transcript.contains(&archives[0].display().to_string()));
+        assert!(transcript.contains("\"summary_input_tokens\":700"));
+        assert!(transcript.contains("\"summary_output_tokens\":50"));
+        assert!(transcript.contains("\"summary_cached_tokens\":100"));
+    }
+
+    #[test]
+    fn concurrent_model_edit_between_begin_and_finish_wins_without_archive_or_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let old_history = compaction_history();
+        let mut context = WorkingContext::new(0);
+        context.sync(&session, &old_history, &codec);
+        let generation_before = context.generation();
+
+        let job = match context.begin_compaction(&session, &old_history) {
+            CompactionBegin::Ready(job) => job,
+            other => panic!("expected compaction job, got {other:?}"),
+        };
+        let edited_bytes = serde_json::to_vec(
+            &codec.encode_context(&[ChatMessage::text(Role::User, "model curated context")]),
+        )
+        .unwrap();
+        std::fs::write(session.context_path(), &edited_bytes).unwrap();
+
+        let usage = crate::provider::Usage {
+            input_tokens: 300,
+            output_tokens: 20,
+            cached_tokens: None,
+        };
+        let mut history = old_history.clone();
+        let mut usage_base = Some((900, 2));
+        let outcome = context.finish_compaction(
+            &session,
+            &mut history,
+            &mut usage_base,
+            &codec,
+            job,
+            compaction_summary(&summary_text(), Some(usage)),
+        );
+
+        assert_eq!(outcome, CompactionOutcome::EditWon { usage: Some(usage) });
+        assert_eq!(history, old_history);
+        assert_eq!(usage_base, Some((900, 2)));
+        assert_eq!(context.generation(), generation_before);
+        assert_eq!(std::fs::read(session.context_path()).unwrap(), edited_bytes);
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+                .unwrap(),
+            old_history
+        );
+        assert!(archive_files(&session).is_empty());
+        assert!(!transcript_types(&session)
+            .iter()
+            .any(|kind| kind == "context_compacted"));
+    }
+
+    #[test]
+    fn in_memory_history_mutation_between_begin_and_finish_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let old_history = compaction_history();
+        let mut context = WorkingContext::new(0);
+        context.sync(&session, &old_history, &codec);
+        let working_bytes = std::fs::read(session.context_path()).unwrap();
+
+        let job = match context.begin_compaction(&session, &old_history) {
+            CompactionBegin::Ready(job) => job,
+            other => panic!("expected compaction job, got {other:?}"),
+        };
+        context.bump_generation();
+
+        let mut history = old_history.clone();
+        let mut usage_base = None;
+        let outcome = context.finish_compaction(
+            &session,
+            &mut history,
+            &mut usage_base,
+            &codec,
+            job,
+            compaction_summary(&summary_text(), None),
+        );
+
+        assert_eq!(outcome, CompactionOutcome::EditWon { usage: None });
+        assert_eq!(history, old_history);
+        assert_eq!(context.generation(), 1);
+        assert_eq!(
+            std::fs::read(session.context_path()).unwrap(),
+            working_bytes
+        );
+        assert!(archive_files(&session).is_empty());
+        assert!(!transcript_types(&session)
+            .iter()
+            .any(|kind| kind == "context_compacted"));
+    }
+
+    #[test]
+    fn concurrent_model_edit_after_archive_rolls_back_the_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let old_history = compaction_history();
+        let mut context = WorkingContext::new(0);
+        context.sync(&session, &old_history, &codec);
+
+        let job = match context.begin_compaction(&session, &old_history) {
+            CompactionBegin::Ready(job) => job,
+            other => panic!("expected compaction job, got {other:?}"),
+        };
+        let edited_bytes = serde_json::to_vec(
+            &codec.encode_context(&[ChatMessage::text(Role::User, "concurrent edit")]),
+        )
+        .unwrap();
+        let usage = crate::provider::Usage {
+            input_tokens: 250,
+            output_tokens: 15,
+            cached_tokens: None,
+        };
+        let mut history = old_history.clone();
+        let mut usage_base = Some((500, 1));
+        let outcome = context.finish_compaction_with(
+            &session,
+            &mut history,
+            &mut usage_base,
+            &codec,
+            job,
+            compaction_summary(&summary_text(), Some(usage)),
+            |session| {
+                std::fs::write(session.context_path(), &edited_bytes).unwrap();
+            },
+        );
+
+        assert_eq!(outcome, CompactionOutcome::EditWon { usage: Some(usage) });
+        assert!(archive_files(&session).is_empty());
+        assert_eq!(history, old_history);
+        assert_eq!(usage_base, Some((500, 1)));
+        assert_eq!(context.generation(), 0);
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+                .unwrap(),
+            old_history
+        );
+        assert!(!transcript_types(&session)
+            .iter()
+            .any(|kind| kind == "context_compacted"));
+    }
+
+    #[test]
+    fn non_shrinking_summary_is_rejected_preserving_context_files_and_usage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let old_history = vec![
+            ChatMessage::text(Role::User, format!("old a {}", text_with_tokens(19_000))),
+            ChatMessage::text(Role::User, format!("old b {}", text_with_tokens(19_000))),
+            ChatMessage::text(Role::User, "trigger compaction"),
+        ];
+        let mut context = WorkingContext::new(0);
+        context.sync(&session, &old_history, &codec);
+        let working_bytes = std::fs::read(session.context_path()).unwrap();
+        let last_good_bytes = std::fs::read(session.context_last_good_path()).unwrap();
+
+        let job = match context.begin_compaction(&session, &old_history) {
+            CompactionBegin::Ready(job) => job,
+            other => panic!("expected compaction job, got {other:?}"),
+        };
+        let usage = crate::provider::Usage {
+            input_tokens: 400,
+            output_tokens: 30,
+            cached_tokens: None,
+        };
+        let oversized_summary = format!("## Task state\n{}", text_with_tokens(24_000));
+        let mut history = old_history.clone();
+        let mut usage_base = Some((1000, 3));
+        let outcome = context.finish_compaction(
+            &session,
+            &mut history,
+            &mut usage_base,
+            &codec,
+            job,
+            compaction_summary(&oversized_summary, Some(usage)),
+        );
+
+        match outcome {
+            CompactionOutcome::Failed {
+                reason,
+                usage: reported,
+            } => {
+                assert!(reason.contains("did not shrink context"), "{reason}");
+                assert_eq!(reported, Some(usage));
+            }
+            other => panic!("expected non-shrinking failure, got {other:?}"),
+        }
+        assert_eq!(history, old_history);
+        assert_eq!(usage_base, Some((1000, 3)));
+        assert_eq!(context.generation(), 0);
+        assert_eq!(
+            std::fs::read(session.context_path()).unwrap(),
+            working_bytes
+        );
+        assert_eq!(
+            std::fs::read(session.context_last_good_path()).unwrap(),
+            last_good_bytes
+        );
+        assert!(archive_files(&session).is_empty());
+        assert!(!transcript_types(&session)
+            .iter()
+            .any(|kind| kind == "context_compacted"));
+    }
+
+    #[test]
+    fn failed_refused_empty_tool_calling_and_interrupted_summaries_keep_usage_and_context() {
+        let long_summary = text_with_tokens(1_000);
+        let cases: Vec<(&str, CompactionSummary)> = vec![
+            (
+                "interrupted",
+                CompactionSummary {
+                    interrupted: true,
+                    ..compaction_summary("## Task state\nok", None)
+                },
+            ),
+            (
+                "error",
+                CompactionSummary {
+                    error: Some("summary provider error: connection reset".to_string()),
+                    ..compaction_summary("## Task state\nok", None)
+                },
+            ),
+            (
+                "incomplete",
+                CompactionSummary {
+                    completed: false,
+                    ..compaction_summary("## Task state\npartial", None)
+                },
+            ),
+            (
+                "refused",
+                CompactionSummary {
+                    refused: true,
+                    ..compaction_summary("## Task state\nok", None)
+                },
+            ),
+            (
+                "tool-calling",
+                CompactionSummary {
+                    called_tools: true,
+                    ..compaction_summary(&long_summary, None)
+                },
+            ),
+            ("empty", compaction_summary("   \n", None)),
+        ];
+        for (label, mut summary) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let session = Session::create_in(tmp.path()).unwrap();
+            let codec = FakeCodec::chat();
+            let old_history = compaction_history();
+            let mut context = WorkingContext::new(0);
+            context.sync(&session, &old_history, &codec);
+            let working_bytes = std::fs::read(session.context_path()).unwrap();
+            let job = match context.begin_compaction(&session, &old_history) {
+                CompactionBegin::Ready(job) => job,
+                other => panic!("{label}: expected compaction job, got {other:?}"),
+            };
+            let usage = crate::provider::Usage {
+                input_tokens: 111,
+                output_tokens: 22,
+                cached_tokens: Some(3),
+            };
+            summary.usage = Some(usage);
+            let mut history = old_history.clone();
+            let mut usage_base = Some((777, 2));
+            let outcome = context.finish_compaction(
+                &session,
+                &mut history,
+                &mut usage_base,
+                &codec,
+                job,
+                summary,
+            );
+
+            match outcome {
+                CompactionOutcome::Failed {
+                    usage: reported, ..
+                } => {
+                    assert_eq!(reported, Some(usage), "{label}");
+                }
+                other => panic!("{label}: expected failure, got {other:?}"),
+            }
+            assert_eq!(history, old_history, "{label}");
+            assert_eq!(usage_base, Some((777, 2)), "{label}");
+            assert_eq!(
+                std::fs::read(session.context_path()).unwrap(),
+                working_bytes,
+                "{label}"
+            );
+            assert!(archive_files(&session).is_empty(), "{label}");
+            assert!(
+                !transcript_types(&session)
+                    .iter()
+                    .any(|kind| kind == "context_compacted"),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn successful_compaction_clears_pending_edit_state_and_promotes_last_good() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let baseline = vec![ChatMessage::text(Role::User, "baseline")];
+        let mut context = WorkingContext::new(baseline.len());
+        context.sync(&session, &baseline, &codec);
+
+        let edited = compaction_history();
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
+        )
+        .unwrap();
+        let mut history = baseline.clone();
+        assert_eq!(
+            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            EditOutcome::Adopted
+        );
+        assert!(context.edit_pending());
+        assert_eq!(context.generation(), 1);
+
+        let job = match context.begin_compaction(&session, &history) {
+            CompactionBegin::Ready(job) => job,
+            other => panic!("expected compaction job, got {other:?}"),
+        };
+        let mut usage_base = Some((5000, 1));
+        let outcome = context.finish_compaction(
+            &session,
+            &mut history,
+            &mut usage_base,
+            &codec,
+            job,
+            compaction_summary(&summary_text(), Some(Default::default())),
+        );
+
+        assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
+        assert!(!context.edit_pending());
+        assert!(!context.rejection_retried());
+        assert_eq!(usage_base, None);
+        assert_eq!(context.generation(), 2);
+        assert_eq!(context.saved_len(), history.len());
+        assert_eq!(context.last_good_len(), history.len());
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_path()).unwrap())
+                .unwrap(),
+            history
+        );
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+                .unwrap(),
+            history
+        );
+        assert_eq!(
+            transcript_types(&session),
+            ["context_edit_loaded", "context_compacted"]
+        );
+        assert!(!context.accept_provider_result(&session, &history, &codec));
     }
 }

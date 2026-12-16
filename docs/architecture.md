@@ -32,12 +32,12 @@ architecture as implemented; product behavior lives in
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
-| `src/working_context.rs` | editable working-context files, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, model-edit adoption/rejection, and last-good recovery including provider-rejection retry |
+| `src/working_context.rs` | editable working-context files, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
 | `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
-| `src/agent.rs` | agent loop, turn state, streaming, interrupt, compaction orchestration |
+| `src/agent.rs` | agent loop, turn state, streaming, interrupt, isolated compaction summary call and retry disposition |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
@@ -213,10 +213,11 @@ start empty. No activation state is global.
 named by `Session` (`context.json`, `context.last-good.json`,
 `context.codec.json`, and `context.archive-<id>.json`): atomic writes, byte
 hashing, sync bookkeeping, snapshot gating, archive writes, codec identity
-sidecars, model-edit adoption/rejection, and last-good recovery including the
-provider-rejection retry decision and guard. Wire-format encoding/decoding
-stays at the provider boundary through the narrow `ContextCodec` seam, which
-every `Provider` satisfies via its `encode_context`/`decode_context` methods.
+sidecars, model-edit adoption/rejection, last-good recovery including the
+provider-rejection retry decision and guard, and compaction orchestration.
+Wire-format encoding/decoding stays at the provider boundary through the narrow
+`ContextCodec` seam, which every `Provider` satisfies via its
+`encode_context`/`decode_context` methods.
 
 ```rust
 pub trait ContextCodec {
@@ -236,6 +237,36 @@ pub enum EditOutcome {
     Adopted,
     Rejected,
     Corrupted { reason: String }, // initial load failed to decode; try last-good
+}
+
+pub struct CompactionSummary {
+    pub text: String,
+    pub usage: Option<Usage>,
+    pub completed: bool,
+    pub called_tools: bool,
+    pub refused: bool,
+    pub interrupted: bool,
+    pub error: Option<String>,
+}
+
+pub enum CompactionBegin {
+    Ready(CompactionJob),
+    EditWon,
+    Failed(String), // no safe cut point
+}
+
+pub struct CompactionJob { /* old history, cut plan, summary input, pre-summary race snapshot */ }
+impl CompactionJob {
+    pub fn summary_input(&self) -> &str;
+}
+
+pub enum CompactionOutcome {
+    Compacted { usage: Option<Usage> },
+    EditWon { usage: Option<Usage> },
+    Failed { reason: String, usage: Option<Usage> },
+}
+impl CompactionOutcome {
+    pub fn usage(&self) -> Option<Usage>;
 }
 
 pub struct WorkingContext { /* opaque file/snapshot/codec/rejection bookkeeping */ }
@@ -277,6 +308,14 @@ impl WorkingContext {
         &mut self, session: &Session, history: &[ChatMessage], codec: &C,
         provider_config: &ProviderConfig,
     ) -> bool;
+    pub fn begin_compaction(
+        &self, session: &Session, history: &[ChatMessage],
+    ) -> CompactionBegin;
+    pub fn finish_compaction<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, history: &mut Vec<ChatMessage>,
+        usage_base: &mut Option<(u64, usize)>, codec: &C,
+        job: CompactionJob, summary: CompactionSummary,
+    ) -> CompactionOutcome;
 }
 
 pub fn working_file_hash(session: &Session) -> Option<u64>;
@@ -328,6 +367,25 @@ cause-specific `[harness]` note, bumps generation, records
 (and last-good) through `sync`. The agent clears `usage_base` whenever edit
 state or history changed and remains the owner of live history and loop retry
 mechanics.
+
+Compaction orchestration is a two-step seam so the agent supplies the isolated
+provider summary call without owning context files or race checks.
+`begin_compaction` verifies the working file still matches the recorded hash
+(otherwise a pending model edit wins), plans a safe cut, and returns a
+`CompactionJob` carrying the serialized summary input and pre-summary
+generation/file-hash snapshot. `finish_compaction` consumes the injected
+`CompactionSummary`: interrupted, errored, refused, tool-calling, empty,
+incomplete, or non-shrinking summaries fail without touching history, files,
+or the transcript, while the outcome still carries reported usage for the
+agent to account and emit as `UsageWithPurpose { purpose: Compaction }`. A
+working-file hash mismatch or in-memory generation change before the archive is
+written returns `EditWon`; a concurrent edit after the archive is written rolls
+back by removing the archive. On success it archives the original context
+atomically, replaces the summarized prefix with the formatted summary message
+plus the kept recent tail, bumps generation, clears `usage_base` and pending
+edit bookkeeping, records `ContextCompacted`, and rewrites the working and
+last-good files through `sync`. The pure planner/serializer/validator/formatter
+stay in `src/compaction.rs`.
 
 ### attachment.rs
 
@@ -758,17 +816,13 @@ an isolated tool-free provider request with its own system prompt; its text is
 not emitted as UI/audit assistant messages, it does not consume a turn slot or
 increment `turns_used`, and its usage is added to the runtime's cumulative spend
 and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
-(without anchoring `usage_base` or overwriting the task context gauge). Empty,
-incomplete (no `Done`), refused, tool-calling, or non-shrinking summaries are
-rejected and leave the original context untouched. On success the original
-context is archived atomically at `Session::context_archive_path`, the
-summarized prefix is replaced by one `Role::System` summary message with
-prefix/suffix markers followed by the kept recent native messages, `usage_base`
-is reset, the working file and last-good snapshot are rewritten, and a
-`ContextCompacted` audit event records the archive reference and summary usage.
-A concurrent model edit to the working file (or any in-memory history mutation)
-during the summary call wins: compaction discards its result without archiving
-or replacing, and the next loop iteration adopts the edit. A provider overflow
+(without anchoring `usage_base` or overwriting the task context gauge).
+`WorkingContext::begin_compaction`/`finish_compaction` own validation, race
+checks, archive and file effects, state reset, and the `ContextCompacted` audit
+event; the agent only supplies the isolated summary result and handles its
+retry/disposition. Concurrent model edits or in-memory history mutations during
+the summary call win: compaction discards its result without archiving or
+replacing, and the next loop iteration adopts the edit. A provider overflow
 error triggers the same compaction path and retries the provider call once on
 success; failure keeps the original context and surfaces the normal stop/error
 backstop.

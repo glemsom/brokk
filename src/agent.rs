@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::bash::{self, BashCall, BashOutcome};
-use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
+use crate::compaction;
 use crate::config::{Config, ProviderConfig};
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
 
@@ -43,7 +43,9 @@ use crate::provider::{
 };
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent};
-use crate::working_context::{self, EditOutcome, WorkingContext};
+use crate::working_context::{
+    CompactionBegin, CompactionOutcome, CompactionSummary, EditOutcome, WorkingContext,
+};
 
 /// Builds a provider from the current configuration and session.
 pub type ProviderFactory =
@@ -637,10 +639,10 @@ async fn drive_turn(
                     match attempt_compaction(params, inner, &provider, &provider_config, cancel, tx)
                         .await
                     {
-                        CompactionOutcome::Compacted | CompactionOutcome::EditWon => {
+                        CompactionOutcome::Compacted { .. } | CompactionOutcome::EditWon { .. } => {
                             continue;
                         }
-                        CompactionOutcome::Failed(reason) => {
+                        CompactionOutcome::Failed { reason, .. } => {
                             tracing::warn!(%reason, "context compaction failed; keeping original context");
                         }
                     }
@@ -774,11 +776,11 @@ async fn drive_turn(
                 match attempt_compaction(params, inner, &provider, &provider_config, cancel, tx)
                     .await
                 {
-                    CompactionOutcome::Compacted | CompactionOutcome::EditWon => {
+                    CompactionOutcome::Compacted { .. } | CompactionOutcome::EditWon { .. } => {
                         loop_state.retry = LoopRetry::OverflowCompacted;
                         compaction_retried = true;
                     }
-                    CompactionOutcome::Failed(reason) => {
+                    CompactionOutcome::Failed { reason, .. } => {
                         tracing::warn!(%reason, "overflow-triggered compaction failed; keeping original context");
                     }
                 }
@@ -918,28 +920,12 @@ async fn finish_round(
     disposition
 }
 
-enum CompactionOutcome {
-    Compacted,
-    EditWon,
-    Failed(String),
-}
-
-struct SummaryRun {
-    text: String,
-    usage: Option<Usage>,
-    completed: bool,
-    called_tools: bool,
-    refused: bool,
-    interrupted: bool,
-    error: Option<String>,
-}
-
 async fn request_summary(
     provider: &Arc<dyn Provider>,
     provider_config: &ProviderConfig,
     input: String,
     cancel: &CancellationToken,
-) -> SummaryRun {
+) -> CompactionSummary {
     let request = ProviderRequest {
         model: provider_config.model.clone(),
         system: compaction::SUMMARY_SYSTEM_PROMPT.to_string(),
@@ -955,7 +941,7 @@ async fn request_summary(
             .await
     });
 
-    let mut run = SummaryRun {
+    let mut run = CompactionSummary {
         text: String::new(),
         usage: None,
         completed: false,
@@ -1013,12 +999,9 @@ async fn request_summary(
     run
 }
 
-/// Attempts last-resort compaction of the current history.
+/// Attempts last-resort compaction through the working-context module.
 ///
-/// Failure or a concurrent model edit leaves the original context, working
-/// file, last-good snapshot, and audit transcript untouched (no archive or
-/// compaction event). Summary usage, when reported, is still accounted to the
-/// runtime and emitted with `UsagePurpose::Compaction`.
+/// Supplies the isolated summary call and emits reported summary usage.
 async fn attempt_compaction(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
@@ -1027,29 +1010,47 @@ async fn attempt_compaction(
     cancel: &CancellationToken,
     tx: &mpsc::UnboundedSender<AgentEvent>,
 ) -> CompactionOutcome {
-    let (old_history, generation_before, expected_file_hash) = {
+    let begin = {
         let state = lock_state(inner);
-        (
-            state.history.clone(),
-            state.working.generation(),
-            state.working.file_hash(),
+        state
+            .working
+            .begin_compaction(&params.session, &state.history)
+    };
+    let job = match begin {
+        CompactionBegin::Ready(job) => job,
+        CompactionBegin::EditWon => return CompactionOutcome::EditWon { usage: None },
+        CompactionBegin::Failed(reason) => {
+            return CompactionOutcome::Failed {
+                reason,
+                usage: None,
+            };
+        }
+    };
+    let summary = request_summary(
+        provider,
+        provider_config,
+        job.summary_input().to_string(),
+        cancel,
+    )
+    .await;
+    let outcome = {
+        let mut state = lock_state(inner);
+        let AgentState {
+            working,
+            history,
+            usage_base,
+            ..
+        } = &mut *state;
+        working.finish_compaction(
+            &params.session,
+            history,
+            usage_base,
+            provider.as_ref(),
+            job,
+            summary,
         )
     };
-    let file_hash_before = working_context::working_file_hash(&params.session);
-    if file_hash_before != expected_file_hash {
-        // A model edit is already waiting in the working file; let the next
-        // loop iteration adopt it instead of compacting over it.
-        return CompactionOutcome::EditWon;
-    }
-
-    let plan = match compaction::plan_compaction(&old_history, COMPACTION_KEEP_RECENT_TOKENS) {
-        Some(plan) => plan,
-        None => return CompactionOutcome::Failed("no safe compaction cut point".to_string()),
-    };
-    let input = compaction::summary_input(&old_history[..plan.cut_index]);
-    let summary = request_summary(provider, provider_config, input, cancel).await;
-
-    if let Some(usage) = summary.usage {
+    if let Some(usage) = outcome.usage() {
         {
             let mut state = lock_state(inner);
             state.apply_compaction_usage(usage);
@@ -1059,77 +1060,7 @@ async fn attempt_compaction(
             purpose: UsagePurpose::Compaction,
         });
     }
-
-    if summary.interrupted || cancel.is_cancelled() {
-        return CompactionOutcome::Failed("compaction interrupted".to_string());
-    }
-    if let Some(error) = summary.error {
-        return CompactionOutcome::Failed(error);
-    }
-    if let Err(reason) = compaction::validate_summary(
-        &summary.text,
-        summary.completed,
-        summary.refused,
-        summary.called_tools,
-    ) {
-        return CompactionOutcome::Failed(reason);
-    }
-
-    // A concurrent model edit to the working context (or any in-memory history
-    // mutation) wins over the automatic summary.
-    let file_hash_after = working_context::working_file_hash(&params.session);
-    let generation_after = lock_state(inner).working.generation();
-    if file_hash_after != file_hash_before || generation_after != generation_before {
-        return CompactionOutcome::EditWon;
-    }
-
-    let mut new_history = Vec::with_capacity(1 + old_history.len() - plan.cut_index);
-    new_history.push(compaction::format_summary_message(&summary.text));
-    new_history.extend_from_slice(&old_history[plan.cut_index..]);
-
-    let old_tokens = estimate_messages_tokens(&old_history);
-    let new_tokens = estimate_messages_tokens(&new_history);
-    if new_tokens >= old_tokens {
-        return CompactionOutcome::Failed(format!(
-            "compaction did not shrink context ({new_tokens} >= {old_tokens} tokens)"
-        ));
-    }
-
-    let archive_path =
-        match working_context::write_archive(&params.session, &old_history, provider.as_ref()) {
-            Ok(path) => path,
-            Err(error) => {
-                return CompactionOutcome::Failed(format!(
-                    "failed to archive original context: {error}"
-                ));
-            }
-        };
-
-    {
-        let mut state = lock_state(inner);
-        let file_hash_now = working_context::working_file_hash(&params.session);
-        if state.working.generation() != generation_before || file_hash_now != file_hash_before {
-            drop(state);
-            let _ = working_context::remove_archive(&archive_path);
-            return CompactionOutcome::EditWon;
-        }
-        state.history = new_history;
-        state.working.bump_generation();
-        state.usage_base = None;
-        state.working.clear_edit_pending();
-    }
-
-    let usage = summary.usage.unwrap_or_default();
-    params
-        .session
-        .record_or_warn(&TranscriptEvent::context_compacted(
-            archive_path.display().to_string(),
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cached_tokens,
-        ));
-    lock_state(inner).sync_context(&params.session, provider.as_ref());
-    CompactionOutcome::Compacted
+    outcome
 }
 
 /// Detects a model edit to the working-context file by byte hash and delegates
