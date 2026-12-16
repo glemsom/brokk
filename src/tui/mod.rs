@@ -284,12 +284,6 @@ impl AgentTab {
             .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
             .unwrap_or_else(|| "—".to_string())
     }
-
-    /// Records a skill invocation on this tab; repeated invocations update the
-    /// source marker rather than duplicating the row.
-    pub fn note_skill(&mut self, name: impl Into<String>, source: &str) {
-        self.session.note_skill(name, source);
-    }
 }
 
 /// How often a changed transcript may re-parse its markdown while streaming.
@@ -1370,7 +1364,7 @@ impl App {
     /// `"user"` or `"workspace"`; the rail renders the U/W marker on main.
     pub fn note_skill_invoked(&mut self, name: impl Into<String>, source: &str) {
         if let Some(main) = self.tabs.first_mut() {
-            main.note_skill(name, source);
+            main.session_mut().note_skill(name, source);
         }
     }
 
@@ -2669,6 +2663,7 @@ impl App {
             self.chrome_interrupted = true;
         }
         if let Some(message) = outcome.queued {
+            self.tabs[index].session_mut().set_dispatch_pending(true);
             self.pending_dispatches.push((id, message));
         }
         if outcome.scroll && is_active && self.follow_tail {
@@ -10538,6 +10533,10 @@ mod tests {
         assert_eq!(app.pending_dispatches.len(), 1);
         assert_eq!(app.pending_dispatches[0].0, id);
         assert_eq!(app.pending_dispatches[0].1.text, "queued follow-up");
+        assert!(
+            app.tabs[1].transcript_snapshot().has_pending_dispatch(),
+            "drained queued work is marked pending in the tab session"
+        );
 
         let (tx, _rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         app.dispatch_pending(&tx);
@@ -10550,6 +10549,10 @@ mod tests {
         assert_eq!(provider.count(), 1, "the queued turn actually started");
         assert!(app.tabs[1].is_running());
         assert!(app.pending_dispatches.is_empty());
+        assert!(
+            !app.tabs[1].transcript_snapshot().has_pending_dispatch(),
+            "accepted dispatch clears the pending marker"
+        );
         provider.release.notify_one();
     }
 

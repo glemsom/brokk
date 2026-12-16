@@ -184,7 +184,7 @@ pub enum AutoCloseDisposition {
     /// Main, running, or non-terminal tabs keep any existing deferral state.
     Inapplicable,
     /// Policy/queue state disqualifies the tab; clear any deferral.
-    Cancelled,
+    Disqualified,
     /// Eligible, but the tab is active: defer until the user switches away.
     Deferred,
     /// Eligible and inactive: remove the tab now.
@@ -227,9 +227,11 @@ pub struct TabSessionSnapshot<'a> {
     pub turn_cap: u32,
     pub skills: &'a [(String, char)],
     kind: TabKind,
+    job_id: Option<&'a str>,
     runtime: Option<&'a AgentRuntime>,
     job_finished: bool,
     auto_close_deferred: bool,
+    pending_dispatch: bool,
     queue: &'a VecDeque<QueuedMessage>,
     cancel: Option<&'a CancellationToken>,
 }
@@ -296,20 +298,27 @@ impl<'a> TabSessionSnapshot<'a> {
         !self.is_main()
     }
 
+    #[cfg(test)]
     pub fn is_settled(&self) -> bool {
         !self.is_running() && matches!(self.status, TabStatus::Done | TabStatus::Failed)
     }
 
+    #[cfg(test)]
     pub fn is_done(&self) -> bool {
         self.status == TabStatus::Done
     }
 
+    #[cfg(test)]
     pub fn is_failed(&self) -> bool {
         self.status == TabStatus::Failed
     }
 
     pub fn is_interrupted(&self) -> bool {
         self.interrupted
+    }
+
+    pub fn job_id(&self) -> Option<&'a str> {
+        self.job_id
     }
 
     pub fn job_finished(&self) -> bool {
@@ -320,6 +329,10 @@ impl<'a> TabSessionSnapshot<'a> {
         self.auto_close_deferred
     }
 
+    pub fn has_pending_dispatch(&self) -> bool {
+        self.pending_dispatch
+    }
+
     pub fn runtime(&self) -> Option<&'a AgentRuntime> {
         self.runtime
     }
@@ -328,10 +341,9 @@ impl<'a> TabSessionSnapshot<'a> {
         &self,
         mode: AutoCloseMode,
         active: bool,
-        has_pending_dispatch: bool,
     ) -> AutoCloseDisposition {
         if mode == AutoCloseMode::Off {
-            return AutoCloseDisposition::Cancelled;
+            return AutoCloseDisposition::Disqualified;
         }
         if self.is_main() || self.is_running() {
             return AutoCloseDisposition::Inapplicable;
@@ -339,12 +351,12 @@ impl<'a> TabSessionSnapshot<'a> {
         if !matches!(self.status, TabStatus::Done | TabStatus::Failed) {
             return AutoCloseDisposition::Inapplicable;
         }
-        if self.has_queued_messages() || has_pending_dispatch {
-            return AutoCloseDisposition::Cancelled;
+        if self.has_queued_messages() || self.pending_dispatch {
+            return AutoCloseDisposition::Disqualified;
         }
-        let successful = self.is_done() && !self.is_interrupted();
+        let successful = self.status == TabStatus::Done && !self.interrupted;
         if !mode.should_close(successful) {
-            return AutoCloseDisposition::Cancelled;
+            return AutoCloseDisposition::Disqualified;
         }
         if active {
             AutoCloseDisposition::Deferred
@@ -412,6 +424,7 @@ pub(crate) struct TelemetrySeed {
 #[derive(Clone)]
 pub struct TabSession {
     kind: TabKind,
+    job_id: Option<String>,
     name: String,
     role: String,
     session_id: String,
@@ -422,7 +435,9 @@ pub struct TabSession {
     skills: Vec<(String, char)>,
     runtime: Option<AgentRuntime>,
     job_finished: bool,
+    followup_started: bool,
     auto_close_deferred: bool,
+    pending_dispatch: bool,
     blocks: Vec<TranscriptBlock>,
     streaming: Option<String>,
     tool_blocks: HashMap<String, usize>,
@@ -469,6 +484,7 @@ impl TabSession {
     pub fn new() -> Self {
         Self {
             kind: TabKind::Subagent,
+            job_id: None,
             name: String::new(),
             role: String::new(),
             session_id: String::new(),
@@ -479,7 +495,9 @@ impl TabSession {
             skills: Vec::new(),
             runtime: None,
             job_finished: false,
+            followup_started: false,
             auto_close_deferred: false,
+            pending_dispatch: false,
             blocks: Vec::new(),
             streaming: None,
             tool_blocks: HashMap::new(),
@@ -519,6 +537,7 @@ impl TabSession {
 
     pub fn from_subagent(info: SubagentTabInfo) -> Self {
         let mut session = Self::with_identity(info.name, info.role);
+        session.job_id = Some(info.id);
         session.session_id = info.session_id;
         session.session_dir = info.session_dir;
         session.model = info.model;
@@ -561,9 +580,11 @@ impl TabSession {
             turn_cap: self.turn_cap,
             skills: &self.skills,
             kind: self.kind,
+            job_id: self.job_id.as_deref(),
             runtime: self.runtime.as_ref(),
             job_finished: self.job_finished,
             auto_close_deferred: self.auto_close_deferred,
+            pending_dispatch: self.pending_dispatch,
             queue: &self.queue,
             cancel: self.cancel.as_ref(),
         }
@@ -618,13 +639,12 @@ impl TabSession {
     }
 
     pub fn note_job_state(&mut self, state: JobState) -> bool {
-        let terminal = !matches!(state, JobState::Running);
-        if !self.is_running() {
-            let status = match state {
-                JobState::Running => TabStatus::Running,
-                JobState::Done => TabStatus::Done,
-                JobState::Failed => TabStatus::Failed,
-            };
+        let (status, terminal) = match state {
+            JobState::Running => (TabStatus::Running, false),
+            JobState::Done => (TabStatus::Done, true),
+            JobState::Failed => (TabStatus::Failed, true),
+        };
+        if !self.job_finished && !self.followup_started && !self.is_running() {
             self.set_status(status);
         }
         self.job_finished |= terminal;
@@ -644,6 +664,10 @@ impl TabSession {
         self.auto_close_deferred = false;
     }
 
+    pub fn set_dispatch_pending(&mut self, pending: bool) {
+        self.pending_dispatch = pending;
+    }
+
     fn is_running(&self) -> bool {
         self.cancel.is_some()
     }
@@ -657,6 +681,7 @@ impl TabSession {
 
     pub fn admit_turn(&mut self, cancel: CancellationToken, now: Instant) {
         self.interrupted = false;
+        self.followup_started = true;
         self.cancel = Some(cancel);
         self.begin_turn(now);
     }
@@ -682,6 +707,7 @@ impl TabSession {
         };
         cancel.cancel();
         self.queue.clear();
+        self.pending_dispatch = false;
         true
     }
 
@@ -1976,6 +2002,7 @@ mod tests {
         assert_eq!(snapshot.model, "worker-model");
         assert_eq!(snapshot.context_window, 64_000);
         assert_eq!(snapshot.turn_cap, 12);
+        assert_eq!(snapshot.job_id(), Some("job-1"));
         assert!(!snapshot.session_id.is_empty());
         assert_eq!(snapshot.status, TabStatus::Running);
         assert!(snapshot.is_running());
@@ -2018,6 +2045,52 @@ mod tests {
     }
 
     #[test]
+    fn late_original_job_finish_does_not_overwrite_settled_followup_status() {
+        let (mut session, _cancel) = spawned_subagent_session();
+        let start = Instant::now();
+        session.queue_message(QueuedMessage::text("follow up"));
+        session.apply_event(AgentEvent::Done, start, None);
+        session.admit_turn(CancellationToken::new(), start);
+        session.apply_event(
+            AgentEvent::Error("follow-up failed".to_string()),
+            start,
+            None,
+        );
+        session.apply_event(AgentEvent::Done, start, None);
+        assert_eq!(session.snapshot().status, TabStatus::Failed);
+        assert!(session.snapshot().is_failed());
+
+        assert!(session.note_job_state(JobState::Done));
+        let snapshot = session.snapshot();
+        assert_eq!(
+            snapshot.status,
+            TabStatus::Failed,
+            "late original job finish must not overwrite a settled follow-up"
+        );
+        assert!(snapshot.job_finished());
+    }
+
+    #[test]
+    fn terminal_job_latch_ignores_later_running_and_finished_states() {
+        let mut session = TabSession::new();
+        assert!(session.note_job_state(JobState::Done));
+        assert_eq!(session.snapshot().status, TabStatus::Done);
+        assert!(session.snapshot().job_finished());
+
+        assert!(!session.note_job_state(JobState::Running));
+        assert_eq!(session.snapshot().status, TabStatus::Done);
+        assert!(session.snapshot().job_finished());
+
+        assert!(session.note_job_state(JobState::Failed));
+        assert_eq!(session.snapshot().status, TabStatus::Done);
+        assert!(session.snapshot().job_finished());
+
+        assert!(session.note_job_state(JobState::Done));
+        assert_eq!(session.snapshot().status, TabStatus::Done);
+        assert!(session.snapshot().job_finished());
+    }
+
+    #[test]
     fn auto_close_disposition_covers_main_running_terminal_queue_and_deferral() {
         let mode_all = AutoCloseMode::All;
         let mode_success = AutoCloseMode::Successful;
@@ -2025,49 +2098,45 @@ mod tests {
         assert!(main.snapshot().is_main());
         main.set_status(TabStatus::Done);
         assert_eq!(
-            main.snapshot()
-                .auto_close_disposition(mode_all, false, false),
+            main.snapshot().auto_close_disposition(mode_all, false),
             AutoCloseDisposition::Inapplicable
         );
 
         let (mut running, _cancel) = spawned_subagent_session();
         assert_eq!(
-            running
-                .snapshot()
-                .auto_close_disposition(mode_all, false, false),
+            running.snapshot().auto_close_disposition(mode_all, false),
             AutoCloseDisposition::Inapplicable
         );
         running.apply_event(AgentEvent::Done, Instant::now(), None);
         assert_eq!(
-            running
-                .snapshot()
-                .auto_close_disposition(mode_all, false, false),
+            running.snapshot().auto_close_disposition(mode_all, false),
+            AutoCloseDisposition::CloseNow
+        );
+        assert_eq!(
+            running.snapshot().auto_close_disposition(mode_all, true),
+            AutoCloseDisposition::Deferred
+        );
+        running.set_dispatch_pending(true);
+        assert!(running.snapshot().has_pending_dispatch());
+        assert_eq!(
+            running.snapshot().auto_close_disposition(mode_all, false),
+            AutoCloseDisposition::Disqualified
+        );
+        running.set_dispatch_pending(false);
+        assert_eq!(
+            running.snapshot().auto_close_disposition(mode_all, false),
             AutoCloseDisposition::CloseNow
         );
         assert_eq!(
             running
                 .snapshot()
-                .auto_close_disposition(mode_all, true, false),
-            AutoCloseDisposition::Deferred
-        );
-        assert_eq!(
-            running
-                .snapshot()
-                .auto_close_disposition(mode_all, false, true),
-            AutoCloseDisposition::Cancelled
-        );
-        assert_eq!(
-            running
-                .snapshot()
-                .auto_close_disposition(AutoCloseMode::Off, false, false),
-            AutoCloseDisposition::Cancelled
+                .auto_close_disposition(AutoCloseMode::Off, false),
+            AutoCloseDisposition::Disqualified
         );
         running.queue_message(QueuedMessage::text("queued"));
         assert_eq!(
-            running
-                .snapshot()
-                .auto_close_disposition(mode_all, false, false),
-            AutoCloseDisposition::Cancelled
+            running.snapshot().auto_close_disposition(mode_all, false),
+            AutoCloseDisposition::Disqualified
         );
 
         let mut failed = TabSession::new();
@@ -2077,13 +2146,11 @@ mod tests {
         assert_eq!(
             failed
                 .snapshot()
-                .auto_close_disposition(mode_success, false, false),
-            AutoCloseDisposition::Cancelled
+                .auto_close_disposition(mode_success, false),
+            AutoCloseDisposition::Disqualified
         );
         assert_eq!(
-            failed
-                .snapshot()
-                .auto_close_disposition(mode_all, false, false),
+            failed.snapshot().auto_close_disposition(mode_all, false),
             AutoCloseDisposition::CloseNow
         );
 
@@ -2095,11 +2162,11 @@ mod tests {
         assert!(snap.is_interrupted());
         assert!(snap.is_done());
         assert_eq!(
-            snap.auto_close_disposition(mode_success, false, false),
-            AutoCloseDisposition::Cancelled
+            snap.auto_close_disposition(mode_success, false),
+            AutoCloseDisposition::Disqualified
         );
         assert_eq!(
-            snap.auto_close_disposition(mode_all, false, false),
+            snap.auto_close_disposition(mode_all, false),
             AutoCloseDisposition::CloseNow
         );
 

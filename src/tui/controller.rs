@@ -145,7 +145,13 @@ impl App {
 
     /// Takes the prompts whose turns became due, for the event loop to start.
     pub fn drain_pending_dispatches(&mut self) -> Vec<(TabId, QueuedMessage)> {
-        std::mem::take(&mut self.pending_dispatches)
+        let pending = std::mem::take(&mut self.pending_dispatches);
+        for (id, _) in &pending {
+            if let Some(index) = self.tab_index(*id) {
+                self.tabs[index].session_mut().set_dispatch_pending(false);
+            }
+        }
+        pending
     }
 
     /// Starts every due queued turn, restoring the queue entry on failure.
@@ -248,9 +254,13 @@ impl App {
     }
 
     fn add_subagent_tab(&mut self, info: SubagentTabInfo) {
-        let job_id = info.id.clone();
         let tab = AgentTab::from_subagent(info);
         let tab_id = tab.id;
+        let job_id = tab
+            .transcript_snapshot()
+            .job_id()
+            .expect("subagent spawn carries job identity")
+            .to_string();
         self.tabs.push(tab);
         self.subagent_tabs.insert(job_id.clone(), tab_id);
         self.set_status(
@@ -275,16 +285,12 @@ impl App {
         let Some(index) = self.tab_index(id) else {
             return;
         };
-        let has_pending_dispatch = self
-            .pending_dispatches
-            .iter()
-            .any(|(target, _)| *target == id);
         let disposition = self.tabs[index]
             .transcript_snapshot()
-            .auto_close_disposition(mode, index == self.active_tab, has_pending_dispatch);
+            .auto_close_disposition(mode, index == self.active_tab);
         match disposition {
             AutoCloseDisposition::Inapplicable => {}
-            AutoCloseDisposition::Cancelled => {
+            AutoCloseDisposition::Disqualified => {
                 self.tabs[index].session_mut().clear_auto_close_deferral();
             }
             AutoCloseDisposition::Deferred => {

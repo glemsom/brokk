@@ -940,7 +940,8 @@ cache, queued follow-up messages, cancellation/interruption state, per-tab
 usage counters (`tokens_in`, `tokens_out`, `cached_tokens`, `turns_used`,
 `context_used`, `usage_reported`, and elapsed time), name/role, session
 identity, spawn-frozen model/context-window/turn-cap, skills, runtime, the
-job-finished marker, and auto-close deferral. The shell, controller, transcript
+spawn job id, the job-finished terminal latch, per-tab pending-dispatch marker,
+and auto-close deferral. The shell, controller, transcript
 renderer, mission control, and overlays mutate state only through `TabSession`
 and read it only through `TabSessionSnapshot`; the raw fields stay private.
 
@@ -968,6 +969,7 @@ impl TabSession {
     pub fn note_job_state(&mut self, state: JobState) -> bool;
     pub fn defer_auto_close(&mut self) -> bool;
     pub fn clear_auto_close_deferral(&mut self);
+    pub fn set_dispatch_pending(&mut self, pending: bool);
     pub fn begin_turn(&mut self, now: Instant);
     pub fn admit_turn(&mut self, cancel: CancellationToken, now: Instant);
     pub fn adopt_running_turn(&mut self, cancel: CancellationToken);
@@ -1006,7 +1008,7 @@ impl TabSession {
     pub fn finish_turn(&mut self);
 }
 
-pub enum AutoCloseDisposition { Inapplicable, Cancelled, Deferred, CloseNow }
+pub enum AutoCloseDisposition { Inapplicable, Disqualified, Deferred, CloseNow }
 pub enum TabEventStatus { Info(String), Error(String), Notice(String) }
 pub struct CompletedAssistant { pub block_index: usize, pub text: String }
 pub struct TabEventOutcome {
@@ -1060,18 +1062,16 @@ impl<'a> TabSessionSnapshot<'a> {
     pub fn is_running(&self) -> bool;
     pub fn is_main(&self) -> bool;
     pub fn is_subagent(&self) -> bool;
-    pub fn is_settled(&self) -> bool;
-    pub fn is_done(&self) -> bool;
-    pub fn is_failed(&self) -> bool;
     pub fn is_interrupted(&self) -> bool;
+    pub fn job_id(&self) -> Option<&'a str>;
     pub fn job_finished(&self) -> bool;
     pub fn auto_close_deferred(&self) -> bool;
+    pub fn has_pending_dispatch(&self) -> bool;
     pub fn runtime(&self) -> Option<&'a AgentRuntime>;
     pub fn auto_close_disposition(
         &self,
         mode: AutoCloseMode,
         active: bool,
-        has_pending_dispatch: bool,
     ) -> AutoCloseDisposition;
     pub fn activity_line(&self) -> Option<&'a str>;
 }
@@ -1104,25 +1104,28 @@ in `TabSession`.
 
 Queue ownership, turn admission, and subagent lifecycle stay deep in the
 tab-session interface: `from_subagent` is the single spawn constructor that
-installs identity, session, runtime, model/context/turn-cap, the running job's
-cancellation token, and the initial prompt block; `submit_message` clears the
-welcome block and appends the user block with attachments;
-`queue_message`/`requeue_front` maintain per-tab FIFO order (including
-image-only messages) and return the pending/image counts for the busy chip;
-`admit_turn` installs the cancellation token, clears interruption, and anchors
-running status/elapsed time; `adopt_running_turn` attaches a subagent job token
-without resetting its elapsed anchor; `interrupt_turn` cancels and marks
-interrupted until the next admitted turn; `cancel_for_close` cancels a live
-turn and drops queued follow-ups for removal. `note_job_state` records the
-manager's finished marker idempotently and updates status only when no queued
-follow-up turn is running. Auto-close policy asks the snapshot
-`auto_close_disposition`, which covers main vs subagent, running vs settled,
-done/failed/interrupted, queued or pending dispatch, policy mode, and whether
-the active tab defers until switch; deferral state lives in the session. The
-shell still validates vision/attachments, builds main-tab runtimes, and
-forwards events. `AgentTab` holds only the stable `TabId` and its `TabSession`
-and exposes `session_mut()` for mutations and `transcript_snapshot()` for
-reads.
+installs the spawn-frozen job id, name/role, session identity, runtime,
+model/context/turn-cap, the running job's cancellation token, and the initial
+prompt block; `submit_message` clears the welcome block and appends the user
+block with attachments; `queue_message`/`requeue_front` maintain per-tab FIFO
+order (including image-only messages) and return the pending/image counts for
+the busy chip; `admit_turn` installs the cancellation token, clears
+interruption, marks that a follow-up turn has started, and anchors running
+status/elapsed time; `adopt_running_turn` attaches a subagent job token without
+resetting its elapsed anchor; `interrupt_turn` cancels and marks interrupted
+until the next admitted turn; `cancel_for_close` cancels a live turn and drops
+queued follow-ups for removal. `note_job_state` latches terminal job completion
+idempotently and updates status only for the original job turn before any
+follow-up starts; late running or finished updates never overwrite a started or
+settled follow-up. Per-tab pending-dispatch state is marked when a completed
+turn drains a queued message and cleared when the shell takes or cancels that
+dispatch. Auto-close policy asks the snapshot `auto_close_disposition`, which
+covers main vs subagent, running vs settled, done/failed/interrupted, queued or
+pending dispatch, policy mode, and whether the active tab defers until switch;
+deferral state lives in the session. The shell still validates
+vision/attachments, builds main-tab runtimes, and forwards events. `AgentTab`
+holds only the stable `TabId` and its `TabSession` and exposes `session_mut()`
+for mutations and `transcript_snapshot()` for reads.
 
 Every mutation goes through `TabSession`; operations that change transcript
 state advance `revision`, while no-op operations (unknown tool-call completion,
