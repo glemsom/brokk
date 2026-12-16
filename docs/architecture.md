@@ -32,7 +32,7 @@ architecture as implemented; product behavior lives in
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
-| `src/working_context.rs` | editable working-context files, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
+| `src/working_context.rs` | editable working-context files, owned conversation history, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
 | `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
@@ -304,12 +304,13 @@ impl CompactionOutcome {
     pub fn usage(&self) -> Option<Usage>;
 }
 
-pub struct WorkingContext { /* opaque file/snapshot/codec/rejection bookkeeping */ }
+pub struct WorkingContext { /* opaque file/snapshot/codec/rejection bookkeeping + owned Conversation */ }
 
 impl WorkingContext {
-    pub fn new(saved_len: usize) -> Self;
-    pub fn bump_generation(&mut self);
-    pub fn generation(&self) -> u64;
+    pub fn new(conversation: Conversation) -> Self;
+    pub fn conversation(&self) -> &Conversation;
+    pub fn conversation_mut(&mut self) -> &mut Conversation;
+    pub fn generation(&self) -> u64; // delegates to the owned conversation
     pub fn file_hash(&self) -> Option<u64>;
     pub fn saved_len(&self) -> usize;
     pub fn last_good_len(&self) -> usize;
@@ -317,38 +318,28 @@ impl WorkingContext {
     pub fn rejection_retried(&self) -> bool;
     pub fn clear_edit_pending(&mut self);
     pub fn accept_provider_result<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &[ChatMessage], codec: &C,
+        &mut self, session: &Session, codec: &C,
     ) -> bool; // resets retry guard; promotes a pending edit to last-good
     pub fn read_changed_file(&self, session: &Session) -> Option<ChangedWorkingFile>;
     pub fn adopt_edit_if_changed<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
-        vision: bool,
+        &mut self, session: &Session, codec: &C, vision: bool,
     ) -> EditOutcome;
     pub fn reject_edit<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
-        reason: &str,
+        &mut self, session: &Session, codec: &C, reason: &str,
     );
     pub fn revert_rejected_edit_if_needed<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
-        error_message: &str,
+        &mut self, session: &Session, codec: &C, error_message: &str,
     ) -> bool; // provider rejection decision, retry guard, restore, events, file rewrite
     pub fn recover_corrupted_working_file<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
-        reason: &str,
+        &mut self, session: &Session, codec: &C, reason: &str,
     ); // corrupted initial-load restore; falls back to reject_edit
-    pub fn sync<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &[ChatMessage], codec: &C,
-    );
+    pub fn sync<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C);
     pub fn reserialize_if_codec_changed<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &[ChatMessage], codec: &C,
-        provider_config: &ProviderConfig,
+        &mut self, session: &Session, codec: &C, provider_config: &ProviderConfig,
     ) -> bool;
-    pub fn begin_compaction(
-        &self, session: &Session, history: &[ChatMessage],
-    ) -> CompactionBegin;
+    pub fn begin_compaction(&self, session: &Session) -> CompactionBegin;
     pub fn finish_compaction<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &mut Vec<ChatMessage>,
-        usage_base: &mut Option<(u64, usize)>, codec: &C,
+        &mut self, session: &Session, usage_base: &mut Option<(u64, usize)>, codec: &C,
         job: CompactionJob, summary: CompactionSummary,
     ) -> CompactionOutcome;
 }
@@ -360,6 +351,8 @@ pub fn write_archive<C: ContextCodec + ?Sized>(
 ) -> std::io::Result<PathBuf>;
 pub fn remove_archive(path: &Path) -> std::io::Result<()>;
 ```
+
+`WorkingContext` owns the live `Conversation`; its constructor seeds `saved_len` from the conversation length. The agent loop reads and mutates history only through `conversation()`/`conversation_mut()`, and all lifecycle operations above operate on that owned conversation instead of taking a separate history argument. Every history mutation through `Conversation` advances the generation internally, so no caller bumps a change counter manually.
 
 `sync` atomically rewrites the working file and records its hash and length;
 it advances the last-good snapshot only while `edit_pending` is false. Writing
@@ -775,14 +768,16 @@ delivered/current catalog state.
 
 Each runtime delegates its session's editable working context to
 `src/working_context.rs`, which owns the files, bookkeeping, and model-edit
-adoption/rejection described under "working_context.rs" above. At every
-provider-call boundary and after each round (including after tool calls,
-before the meter note is appended) the runtime passes the live history, active
-codec, and frozen provider `vision` flag to `WorkingContext::adopt_edit_if_changed`.
+adoption/rejection described under "working_context.rs" above, and which owns
+the runtime's live `Conversation`. At every provider-call boundary and after
+each round (including after tool calls, before the meter note is appended) the
+runtime passes the active codec and frozen provider `vision` flag to
+`WorkingContext::adopt_edit_if_changed`, which operates on the owned history.
 Unchanged files are not parsed. The module owns the behavior:
 - Valid edit: the decoded array replaces the earlier history, while items
-  appended since the last sync (`history[context_saved_len..]`, e.g. the current
-  prompt, assistant narration, and tool results) are preserved after it. Native
+  appended since the last sync (the tail after `context_saved_len` in the owned
+  conversation, e.g. the current prompt, assistant narration, and tool results)
+  are preserved after it. Native
   image parts inserted into the file are decoded into `ChatMessage::attachments`
   and appear as native image parts in the next request; a later edit removing
   them removes them from the next request. A short `Role::System` `[harness]`
@@ -855,9 +850,11 @@ and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
 `WorkingContext::begin_compaction`/`finish_compaction` own validation, race
 checks, archive and file effects, state reset, and the `ContextCompacted` audit
 event; the agent only supplies the isolated summary result and handles its
-retry/disposition. Concurrent model edits or in-memory history mutations during
-the summary call win: compaction discards its result without archiving or
-replacing, and the next loop iteration adopts the edit. A provider overflow
+retry/disposition. Concurrent model edits or in-memory conversation mutations
+during the summary call win: every `Conversation` mutation advances the
+generation, so compaction detects the race without any explicit bump and
+discards its result without archiving or replacing, and the next loop iteration
+adopts the edit. A provider overflow
 error triggers the same compaction path and retries the provider call once on
 success; failure keeps the original context and surfaces the normal stop/error
 backstop.

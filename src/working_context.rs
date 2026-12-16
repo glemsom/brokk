@@ -7,11 +7,12 @@
 
 use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{ProviderConfig, WireFormat};
+use crate::conversation::Conversation;
 use crate::estimator::estimate_messages_tokens;
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{
     is_provider_context_overflow, is_provider_context_rejection, ChatMessage, ContextCodecError,
-    Provider, Role, Usage,
+    Provider, Usage,
 };
 use crate::session::{Session, TranscriptEvent};
 
@@ -136,7 +137,7 @@ pub struct WorkingContext {
     preserved_tail: Vec<ChatMessage>,
     rejection_retried: bool,
     codec_identity: Option<CodecIdentity>,
-    generation: u64,
+    conversation: Conversation,
 }
 
 /// Which recovery path is restoring the last-good working-context snapshot.
@@ -159,25 +160,30 @@ struct CodecIdentity {
 }
 
 impl WorkingContext {
-    pub fn new(initial_saved_len: usize) -> Self {
+    pub fn new(conversation: Conversation) -> Self {
+        let saved_len = conversation.len();
         Self {
             file_hash: None,
-            saved_len: initial_saved_len,
+            saved_len,
             last_good_len: 0,
             edit_pending: false,
             preserved_tail: Vec::new(),
             rejection_retried: false,
             codec_identity: None,
-            generation: 0,
+            conversation,
         }
     }
 
-    pub fn bump_generation(&mut self) {
-        self.generation = self.generation.saturating_add(1);
+    pub fn conversation(&self) -> &Conversation {
+        &self.conversation
+    }
+
+    pub fn conversation_mut(&mut self) -> &mut Conversation {
+        &mut self.conversation
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.conversation.generation()
     }
 
     pub fn file_hash(&self) -> Option<u64> {
@@ -220,14 +226,13 @@ impl WorkingContext {
     pub fn accept_provider_result<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
-        history: &[ChatMessage],
         codec: &C,
     ) -> bool {
         self.rejection_retried = false;
         if self.edit_pending {
             self.edit_pending = false;
             self.preserved_tail.clear();
-            self.write_last_good(session, history, codec);
+            self.write_last_good(session, codec);
             true
         } else {
             false
@@ -238,7 +243,6 @@ impl WorkingContext {
     pub fn reserialize_if_codec_changed<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
-        history: &[ChatMessage],
         codec: &C,
         provider_config: &ProviderConfig,
     ) -> bool {
@@ -262,23 +266,19 @@ impl WorkingContext {
         if changed {
             self.codec_identity = Some(identity.clone());
             write_codec_identity(session, &identity);
-            self.sync(session, history, codec);
+            self.sync(session, codec);
         }
         changed
     }
 
     /// Writes the current history to the last-good snapshot without touching
     /// the live working-file hash/length bookkeeping.
-    fn write_last_good<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        history: &[ChatMessage],
-        codec: &C,
-    ) {
-        let bytes = encode_context_bytes(codec, history);
+    fn write_last_good<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C) {
+        let history_len = self.conversation.len();
+        let bytes = encode_context_bytes(codec, self.conversation.messages());
         match atomic_write(&session.context_last_good_path(), &bytes) {
             Ok(()) => {
-                self.last_good_len = history.len();
+                self.last_good_len = history_len;
             }
             Err(error) => {
                 tracing::warn!(%error, "failed to write last-good context file");
@@ -290,7 +290,6 @@ impl WorkingContext {
     pub fn adopt_edit_if_changed<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
-        history: &mut Vec<ChatMessage>,
         codec: &C,
         vision: bool,
     ) -> EditOutcome {
@@ -311,15 +310,15 @@ impl WorkingContext {
                 {
                     self.reject_edit(
                         session,
-                        history,
                         codec,
                         "vision is disabled for this provider; image parts are not allowed",
                     );
                     return EditOutcome::Rejected;
                 }
                 let loaded = messages.len();
-                let saved_len = self.saved_len.min(history.len());
-                let tail = history[saved_len..].to_vec();
+                let history_len = self.conversation.len();
+                let saved_len = self.saved_len.min(history_len);
+                let tail = self.conversation.messages()[saved_len..].to_vec();
                 let recovery_tail = if self.edit_pending {
                     let mut combined = std::mem::take(&mut self.preserved_tail);
                     combined.extend(tail.iter().cloned());
@@ -327,22 +326,21 @@ impl WorkingContext {
                 } else if initial_load {
                     tail.clone()
                 } else {
-                    let last_good_len = self.last_good_len.min(history.len());
-                    history[last_good_len..].to_vec()
+                    let last_good_len = self.last_good_len.min(history_len);
+                    self.conversation.messages()[last_good_len..].to_vec()
                 };
                 let mut new_history = messages;
                 new_history.extend(tail);
                 new_history.push(ChatMessage::text(
-                    Role::System,
+                    crate::provider::Role::System,
                     format!(
                         "{HARNESS_PREFIX} context edit loaded ({loaded} messages); edited context adopted"
                     ),
                 ));
-                *history = new_history;
-                self.bump_generation();
+                self.conversation.replace_history(new_history);
                 self.mark_edit_adopted(recovery_tail);
                 session.record_or_warn(&TranscriptEvent::context_edit_loaded(loaded));
-                self.sync(session, history, codec);
+                self.sync(session, codec);
                 EditOutcome::Adopted
             }
             Err(error) => {
@@ -350,7 +348,7 @@ impl WorkingContext {
                 if initial_load {
                     return EditOutcome::Corrupted { reason };
                 }
-                self.reject_edit(session, history, codec, &reason);
+                self.reject_edit(session, codec, &reason);
                 EditOutcome::Rejected
             }
         }
@@ -360,17 +358,14 @@ impl WorkingContext {
     pub fn reject_edit<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
-        history: &mut Vec<ChatMessage>,
         codec: &C,
         reason: &str,
     ) {
-        history.push(ChatMessage::text(
-            Role::System,
-            format!("{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"),
+        self.conversation.append_system_note(format!(
+            "{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"
         ));
-        self.bump_generation();
         session.record_or_warn(&TranscriptEvent::context_edit_rejected(reason));
-        self.sync(session, history, codec);
+        self.sync(session, codec);
     }
 
     /// Reverts a pending model edit when the provider rejected the edited
@@ -379,7 +374,6 @@ impl WorkingContext {
     pub fn revert_rejected_edit_if_needed<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
-        history: &mut Vec<ChatMessage>,
         codec: &C,
         error_message: &str,
     ) -> bool {
@@ -392,7 +386,6 @@ impl WorkingContext {
         }
         self.restore_last_good(
             session,
-            history,
             codec,
             RestoreCause::ProviderRejectedEdit(error_message),
         )
@@ -402,24 +395,17 @@ impl WorkingContext {
     pub fn recover_corrupted_working_file<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
-        history: &mut Vec<ChatMessage>,
         codec: &C,
         reason: &str,
     ) {
-        if !self.restore_last_good(
-            session,
-            history,
-            codec,
-            RestoreCause::CorruptedWorkingFile(reason),
-        ) {
-            self.reject_edit(session, history, codec, reason);
+        if !self.restore_last_good(session, codec, RestoreCause::CorruptedWorkingFile(reason)) {
+            self.reject_edit(session, codec, reason);
         }
     }
 
     fn restore_last_good<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
-        history: &mut Vec<ChatMessage>,
         codec: &C,
         cause: RestoreCause<'_>,
     ) -> bool {
@@ -452,8 +438,8 @@ impl WorkingContext {
                 )
             }
             RestoreCause::CorruptedWorkingFile(reason) => {
-                let saved_len = self.saved_len.min(history.len());
-                let tail = history[saved_len..].to_vec();
+                let saved_len = self.saved_len.min(self.conversation.len());
+                let tail = self.conversation.messages()[saved_len..].to_vec();
                 self.clear_edit_pending();
                 session.record_or_warn(&TranscriptEvent::context_restored(format!(
                     "corrupted working context: {reason}"
@@ -468,10 +454,9 @@ impl WorkingContext {
         };
         let mut restored = baseline;
         restored.extend(tail);
-        restored.push(ChatMessage::text(Role::System, note));
-        *history = restored;
-        self.bump_generation();
-        self.sync(session, history, codec);
+        restored.push(ChatMessage::text(crate::provider::Role::System, note));
+        self.conversation.replace_history(restored);
+        self.sync(session, codec);
         true
     }
 
@@ -496,18 +481,14 @@ impl WorkingContext {
     }
 
     /// Last-good is not advanced while an unverified model edit is pending.
-    pub fn sync<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        history: &[ChatMessage],
-        codec: &C,
-    ) {
-        let bytes = encode_context_bytes(codec, history);
+    pub fn sync<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C) {
+        let history_len = self.conversation.len();
+        let bytes = encode_context_bytes(codec, self.conversation.messages());
         let hash = hash_bytes(&bytes);
         match atomic_write(&session.context_path(), &bytes) {
             Ok(()) => {
                 self.file_hash = Some(hash);
-                self.saved_len = history.len();
+                self.saved_len = history_len;
             }
             Err(error) => {
                 tracing::warn!(%error, "failed to write editable context file");
@@ -517,7 +498,7 @@ impl WorkingContext {
         if !self.edit_pending {
             match atomic_write(&session.context_last_good_path(), &bytes) {
                 Ok(()) => {
-                    self.last_good_len = history.len();
+                    self.last_good_len = history_len;
                 }
                 Err(error) => {
                     tracing::warn!(%error, "failed to write last-good context file");
@@ -527,24 +508,27 @@ impl WorkingContext {
     }
 
     /// An already-waiting model edit wins before any summary call.
-    pub fn begin_compaction(&self, session: &Session, history: &[ChatMessage]) -> CompactionBegin {
+    pub fn begin_compaction(&self, session: &Session) -> CompactionBegin {
         let file_hash_before = working_file_hash(session);
         if file_hash_before != self.file_hash {
             // A model edit is already waiting in the working file; let the
             // next loop iteration adopt it instead of compacting over it.
             return CompactionBegin::EditWon;
         }
-        let plan = match compaction::plan_compaction(history, COMPACTION_KEEP_RECENT_TOKENS) {
+        let plan = match compaction::plan_compaction(
+            self.conversation.messages(),
+            COMPACTION_KEEP_RECENT_TOKENS,
+        ) {
             Some(plan) => plan,
             None => return CompactionBegin::Failed("no safe compaction cut point".to_string()),
         };
-        let old_history = history.to_vec();
+        let old_history = self.conversation.snapshot();
         let summary_input = compaction::summary_input(&old_history[..plan.cut_index]);
         CompactionBegin::Ready(CompactionJob {
             old_history,
             plan,
             summary_input,
-            generation_before: self.generation,
+            generation_before: self.conversation.generation(),
             file_hash_before,
         })
     }
@@ -553,20 +537,17 @@ impl WorkingContext {
     pub fn finish_compaction<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
-        history: &mut Vec<ChatMessage>,
         usage_base: &mut Option<(u64, usize)>,
         codec: &C,
         job: CompactionJob,
         summary: CompactionSummary,
     ) -> CompactionOutcome {
-        self.finish_compaction_with(session, history, usage_base, codec, job, summary, |_| {})
+        self.finish_compaction_with(session, usage_base, codec, job, summary, |_| {})
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_compaction_with<C: ContextCodec + ?Sized, F: FnOnce(&Session)>(
         &mut self,
         session: &Session,
-        history: &mut Vec<ChatMessage>,
         usage_base: &mut Option<(u64, usize)>,
         codec: &C,
         job: CompactionJob,
@@ -631,8 +612,7 @@ impl WorkingContext {
             return CompactionOutcome::EditWon { usage };
         }
 
-        *history = new_history;
-        self.bump_generation();
+        self.conversation.replace_history(new_history);
         *usage_base = None;
         self.clear_edit_pending();
         let reported = usage.unwrap_or_default();
@@ -642,13 +622,13 @@ impl WorkingContext {
             reported.output_tokens,
             reported.cached_tokens,
         ));
-        self.sync(session, history, codec);
+        self.sync(session, codec);
         CompactionOutcome::Compacted { usage }
     }
 
     fn edit_won(&self, session: &Session, job: &CompactionJob) -> bool {
         working_file_hash(session) != job.file_hash_before
-            || self.generation != job.generation_before
+            || self.conversation.generation() != job.generation_before
     }
 }
 
@@ -899,6 +879,10 @@ mod tests {
         }
     }
 
+    fn working_context(messages: Vec<ChatMessage>) -> WorkingContext {
+        WorkingContext::new(Conversation::from_messages(messages))
+    }
+
     #[test]
     fn adopted_edit_preserves_items_appended_since_the_last_sync() {
         let tmp = tempfile::tempdir().unwrap();
@@ -908,8 +892,8 @@ mod tests {
             ChatMessage::text(Role::User, "old"),
             ChatMessage::text(Role::Assistant, "old reply"),
         ];
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &synced, &codec);
+        let mut context = working_context(synced);
+        context.sync(&session, &codec);
 
         let curated = vec![ChatMessage::text(Role::User, "curated")];
         std::fs::write(
@@ -918,11 +902,15 @@ mod tests {
         )
         .unwrap();
 
-        let mut history = synced;
-        history.push(ChatMessage::text(Role::User, "current prompt"));
-        history.push(ChatMessage::text(Role::Tool, "tool result"));
-        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, true);
+        context
+            .conversation_mut()
+            .append_user_message("current prompt");
+        context
+            .conversation_mut()
+            .append_tool_result("call_1", "tool result");
+        let outcome = context.adopt_edit_if_changed(&session, &codec, true);
 
+        let history = context.conversation().snapshot();
         assert_eq!(outcome, EditOutcome::Adopted);
         assert_eq!(history[0].content, "curated");
         assert_eq!(history[1].content, "current prompt");
@@ -937,8 +925,8 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let before = vec![ChatMessage::text(Role::User, "before")];
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &before, &codec);
+        let mut context = working_context(before);
+        context.sync(&session, &codec);
 
         let curated = vec![
             ChatMessage::text(Role::User, "curated question"),
@@ -950,9 +938,9 @@ mod tests {
         )
         .unwrap();
 
-        let mut history = before.clone();
-        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, true);
+        let outcome = context.adopt_edit_if_changed(&session, &codec, true);
 
+        let history = context.conversation().snapshot();
         assert_eq!(outcome, EditOutcome::Adopted);
         assert_eq!(history[0], curated[0]);
         assert_eq!(history[1], curated[1]);
@@ -983,8 +971,8 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let before = vec![ChatMessage::text(Role::User, "before")];
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &before, &codec);
+        let mut context = working_context(before);
+        context.sync(&session, &codec);
         let image = crate::provider::ImagePart {
             mime: "image/png".to_string(),
             data_base64: "aGVsbG8=".to_string(),
@@ -996,11 +984,11 @@ mod tests {
         )
         .unwrap();
 
-        let mut history = before.clone();
         assert_eq!(
-            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            context.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Adopted
         );
+        let history = context.conversation().snapshot();
         let adopted = history
             .iter()
             .find(|message| message.content == "look")
@@ -1018,9 +1006,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            context.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Adopted
         );
+        let history = context.conversation().snapshot();
         let kept = history
             .iter()
             .find(|message| message.content == "look")
@@ -1046,8 +1035,8 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let before = vec![ChatMessage::text(Role::User, "before")];
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &before, &codec);
+        let mut context = working_context(before.clone());
+        context.sync(&session, &codec);
         let with_image = vec![ChatMessage::user_with_images(
             "look",
             vec![crate::provider::ImagePart {
@@ -1061,9 +1050,9 @@ mod tests {
         )
         .unwrap();
 
-        let mut history = before.clone();
-        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, false);
+        let outcome = context.adopt_edit_if_changed(&session, &codec, false);
 
+        let history = context.conversation().snapshot();
         assert_eq!(outcome, EditOutcome::Rejected);
         assert_eq!(history[0], before[0]);
         assert_eq!(history.len(), 2);
@@ -1082,7 +1071,7 @@ mod tests {
             "working file restored so the edit is not re-read"
         );
         assert_eq!(
-            context.adopt_edit_if_changed(&session, &mut history, &codec, false),
+            context.adopt_edit_if_changed(&session, &codec, false),
             EditOutcome::Unchanged
         );
     }
@@ -1096,13 +1085,13 @@ mod tests {
             ChatMessage::text(Role::User, "before"),
             ChatMessage::text(Role::Assistant, "reply"),
         ];
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &before, &codec);
+        let mut context = working_context(before.clone());
+        context.sync(&session, &codec);
         std::fs::write(session.context_path(), "not json").unwrap();
 
-        let mut history = before.clone();
-        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, true);
+        let outcome = context.adopt_edit_if_changed(&session, &codec, true);
 
+        let history = context.conversation().snapshot();
         assert_eq!(outcome, EditOutcome::Rejected);
         assert_eq!(history[0], before[0]);
         assert_eq!(history[1], before[1]);
@@ -1126,7 +1115,7 @@ mod tests {
             "working file restored so the bad edit is not re-read"
         );
         assert_eq!(
-            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            context.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Unchanged
         );
     }
@@ -1137,12 +1126,12 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = PanickingDecodeCodec(FakeCodec::chat());
         let history_before = vec![ChatMessage::text(Role::User, "hello")];
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &history_before, &codec);
+        let mut context = working_context(history_before);
+        context.sync(&session, &codec);
 
-        let mut history = history_before;
-        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, true);
+        let outcome = context.adopt_edit_if_changed(&session, &codec, true);
 
+        let history = context.conversation().snapshot();
         assert_eq!(outcome, EditOutcome::Unchanged);
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].content, "hello");
@@ -1174,10 +1163,9 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         std::fs::remove_dir_all(session.dir()).unwrap();
         let codec = FakeCodec::chat();
-        let history = vec![ChatMessage::text(Role::User, "hello")];
-        let mut context = WorkingContext::new(0);
+        let mut context = WorkingContext::new(Conversation::new(""));
 
-        context.sync(&session, &history, &codec);
+        context.sync(&session, &codec);
 
         assert!(context.file_hash().is_none());
         assert_eq!(context.saved_len(), 0);
@@ -1201,9 +1189,9 @@ mod tests {
             wire_format: WireFormat::Responses,
             ..Default::default()
         };
-        let mut context = WorkingContext::new(0);
-        assert!(context.reserialize_if_codec_changed(&session, &history, &chat, &chat_config));
-        assert!(!context.reserialize_if_codec_changed(&session, &history, &chat, &chat_config));
+        let mut context = working_context(history.clone());
+        assert!(context.reserialize_if_codec_changed(&session, &chat, &chat_config));
+        assert!(!context.reserialize_if_codec_changed(&session, &chat, &chat_config));
 
         // A stale edit in the old schema waits in the working file.
         std::fs::write(
@@ -1212,13 +1200,8 @@ mod tests {
         )
         .unwrap();
 
-        let mut resumed = WorkingContext::new(0);
-        assert!(resumed.reserialize_if_codec_changed(
-            &session,
-            &history,
-            &responses,
-            &responses_config
-        ));
+        let mut resumed = working_context(history.clone());
+        assert!(resumed.reserialize_if_codec_changed(&session, &responses, &responses_config));
         let bytes = std::fs::read(session.context_path()).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(value.get("input").is_some());
@@ -1228,12 +1211,7 @@ mod tests {
         let sidecar: serde_json::Value =
             serde_json::from_slice(&std::fs::read(session.context_codec_path()).unwrap()).unwrap();
         assert_eq!(sidecar["wire_format"], "responses");
-        assert!(!resumed.reserialize_if_codec_changed(
-            &session,
-            &history,
-            &responses,
-            &responses_config
-        ));
+        assert!(!resumed.reserialize_if_codec_changed(&session, &responses, &responses_config));
     }
 
     #[test]
@@ -1242,8 +1220,8 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let before = vec![ChatMessage::text(Role::User, "before")];
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &before, &codec);
+        let mut context = working_context(before.clone());
+        context.sync(&session, &codec);
 
         let edited = vec![ChatMessage::text(Role::User, "edited")];
         std::fs::write(
@@ -1251,9 +1229,8 @@ mod tests {
             serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
         )
         .unwrap();
-        let mut history = before.clone();
         assert_eq!(
-            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            context.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Adopted
         );
         assert_eq!(
@@ -1264,7 +1241,8 @@ mod tests {
             "adoption alone must not advance last-good"
         );
 
-        assert!(context.accept_provider_result(&session, &history, &codec));
+        let history = context.conversation().snapshot();
+        assert!(context.accept_provider_result(&session, &codec));
         assert!(!context.edit_pending());
         assert!(!context.rejection_retried());
         assert_eq!(context.last_good_len(), history.len());
@@ -1274,7 +1252,7 @@ mod tests {
                 .unwrap(),
             history
         );
-        assert!(!context.accept_provider_result(&session, &history, &codec));
+        assert!(!context.accept_provider_result(&session, &codec));
     }
 
     #[test]
@@ -1286,11 +1264,10 @@ mod tests {
             ChatMessage::text(Role::User, "one"),
             ChatMessage::text(Role::Assistant, "first"),
         ];
-        let mut context = WorkingContext::new(baseline.len());
-        context.sync(&session, &baseline, &codec);
+        let mut context = working_context(baseline.clone());
+        context.sync(&session, &codec);
 
-        let mut history = baseline.clone();
-        history.push(ChatMessage::text(Role::User, "two"));
+        context.conversation_mut().append_user_message("two");
         let edited = vec![ChatMessage::text(Role::User, "edited question")];
         std::fs::write(
             session.context_path(),
@@ -1298,13 +1275,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            context.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Adopted
         );
         assert!(context.edit_pending());
 
         let reason = "provider returned HTTP 400: invalid_request_error: invalid role sequence";
-        assert!(context.revert_rejected_edit_if_needed(&session, &mut history, &codec, reason));
+        assert!(context.revert_rejected_edit_if_needed(&session, &codec, reason));
+        let history = context.conversation().snapshot();
         assert!(!context.edit_pending());
         assert!(context.rejection_retried());
         assert_eq!(history[0].content, "one");
@@ -1346,11 +1324,11 @@ mod tests {
         );
         assert!(transcript.contains(&format!("provider rejected edited context: {reason}")));
 
-        let after_first = history.clone();
-        assert!(!context.revert_rejected_edit_if_needed(&session, &mut history, &codec, reason));
-        assert_eq!(history, after_first);
+        let after_first = context.conversation().snapshot();
+        assert!(!context.revert_rejected_edit_if_needed(&session, &codec, reason));
+        assert_eq!(context.conversation().snapshot(), after_first);
 
-        assert!(!context.accept_provider_result(&session, &history, &codec));
+        assert!(!context.accept_provider_result(&session, &codec));
         assert!(!context.rejection_retried());
     }
 
@@ -1360,10 +1338,9 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let baseline = vec![ChatMessage::text(Role::User, "one")];
-        let mut context = WorkingContext::new(baseline.len());
-        context.sync(&session, &baseline, &codec);
+        let mut context = working_context(baseline.clone());
+        context.sync(&session, &codec);
 
-        let mut history = baseline.clone();
         let edited = vec![ChatMessage::text(Role::User, "edited question")];
         std::fs::write(
             session.context_path(),
@@ -1371,28 +1348,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            context.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Adopted
         );
-        let before_attempt = history.clone();
+        let before_attempt = context.conversation().snapshot();
 
         assert!(!context.revert_rejected_edit_if_needed(
             &session,
-            &mut history,
             &codec,
             "provider returned HTTP 400: context_length_exceeded: maximum context length exceeded"
         ));
-        assert_eq!(history, before_attempt);
+        assert_eq!(context.conversation().snapshot(), before_attempt);
         assert!(context.edit_pending());
         assert!(!context.rejection_retried());
 
         assert!(!context.revert_rejected_edit_if_needed(
             &session,
-            &mut history,
             &codec,
             "provider returned HTTP 400: invalid_request_error: model does not exist"
         ));
-        assert_eq!(history, before_attempt);
+        assert_eq!(context.conversation().snapshot(), before_attempt);
         assert!(context.edit_pending());
         let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
         assert!(!transcript.contains("\"type\":\"context_edit_reverted\""));
@@ -1406,11 +1381,12 @@ mod tests {
 
         assert!(context.revert_rejected_edit_if_needed(
             &session,
-            &mut history,
             &codec,
             "provider returned HTTP 400: invalid_request_error: invalid role sequence"
         ));
-        assert!(!history
+        assert!(!context
+            .conversation()
+            .messages()
             .iter()
             .any(|message| message.content == "edited question"));
     }
@@ -1425,21 +1401,22 @@ mod tests {
             ChatMessage::text(Role::User, "one"),
             ChatMessage::text(Role::Assistant, "first"),
         ];
-        let mut writer = WorkingContext::new(0);
-        writer.sync(&session, &baseline, &codec);
+        let mut writer = working_context(baseline.clone());
+        writer.sync(&session, &codec);
         std::fs::write(session.context_path(), "not json").unwrap();
 
-        let mut history = vec![
+        let mut context = working_context(vec![
             ChatMessage::text(Role::User, "initial"),
             ChatMessage::text(Role::User, "two"),
-        ];
-        let mut context = WorkingContext::new(1);
-        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, true);
+        ]);
+        context.saved_len = 1;
+        let outcome = context.adopt_edit_if_changed(&session, &codec, true);
         let EditOutcome::Corrupted { reason } = outcome else {
             panic!("expected corrupted initial load, got {outcome:?}");
         };
-        context.recover_corrupted_working_file(&session, &mut history, &codec, &reason);
+        context.recover_corrupted_working_file(&session, &codec, &reason);
 
+        let history = context.conversation().snapshot();
         assert_eq!(history.len(), baseline.len() + 2);
         assert_eq!(history[..baseline.len()], baseline[..]);
         assert_eq!(history[baseline.len()].content, "two");
@@ -1478,8 +1455,8 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let history = vec![ChatMessage::text(Role::User, "hello")];
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &history, &codec);
+        let mut context = working_context(history.clone());
+        context.sync(&session, &codec);
 
         assert!(context.read_changed_file(&session).is_none());
 
@@ -1490,12 +1467,13 @@ mod tests {
         let curated = codec.decode_context(&changed.bytes).unwrap();
         assert_eq!(curated[0].content, "curated");
 
-        context.sync(&session, &curated, &codec);
+        context.conversation_mut().replace_history(curated);
+        context.sync(&session, &codec);
         assert!(context.read_changed_file(&session).is_none());
         assert_eq!(context.saved_len(), 1);
         assert_eq!(context.last_good_len(), 1);
 
-        let fresh = WorkingContext::new(0);
+        let fresh = WorkingContext::new(Conversation::new(""));
         let initial = fresh
             .read_changed_file(&session)
             .expect("initial file load");
@@ -1508,9 +1486,9 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let history = vec![ChatMessage::text(Role::User, "hello")];
-        let mut context = WorkingContext::new(0);
+        let mut context = working_context(history.clone());
 
-        context.sync(&session, &history, &codec);
+        context.sync(&session, &codec);
 
         assert_eq!(context.saved_len(), 1);
         assert_eq!(context.last_good_len(), 1);
@@ -1595,10 +1573,10 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let old_history = compaction_history();
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &old_history, &codec);
+        let mut context = working_context(old_history.clone());
+        context.sync(&session, &codec);
 
-        let job = match context.begin_compaction(&session, &old_history) {
+        let job = match context.begin_compaction(&session) {
             CompactionBegin::Ready(job) => job,
             other => panic!("expected compaction job, got {other:?}"),
         };
@@ -1610,17 +1588,16 @@ mod tests {
             output_tokens: 50,
             cached_tokens: Some(100),
         };
-        let mut history = old_history.clone();
         let mut usage_base = Some((1234, 2));
         let outcome = context.finish_compaction(
             &session,
-            &mut history,
             &mut usage_base,
             &codec,
             job,
             compaction_summary(&summary_text(), Some(usage)),
         );
 
+        let history = context.conversation().snapshot();
         assert_eq!(outcome, CompactionOutcome::Compacted { usage: Some(usage) });
         assert_eq!(usage_base, None);
         assert_eq!(history[0].role, Role::System);
@@ -1672,11 +1649,11 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let old_history = compaction_history();
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &old_history, &codec);
+        let mut context = working_context(old_history.clone());
+        context.sync(&session, &codec);
         let generation_before = context.generation();
 
-        let job = match context.begin_compaction(&session, &old_history) {
+        let job = match context.begin_compaction(&session) {
             CompactionBegin::Ready(job) => job,
             other => panic!("expected compaction job, got {other:?}"),
         };
@@ -1691,11 +1668,9 @@ mod tests {
             output_tokens: 20,
             cached_tokens: None,
         };
-        let mut history = old_history.clone();
         let mut usage_base = Some((900, 2));
         let outcome = context.finish_compaction(
             &session,
-            &mut history,
             &mut usage_base,
             &codec,
             job,
@@ -1703,7 +1678,7 @@ mod tests {
         );
 
         assert_eq!(outcome, CompactionOutcome::EditWon { usage: Some(usage) });
-        assert_eq!(history, old_history);
+        assert_eq!(context.conversation().snapshot(), old_history);
         assert_eq!(usage_base, Some((900, 2)));
         assert_eq!(context.generation(), generation_before);
         assert_eq!(std::fs::read(session.context_path()).unwrap(), edited_bytes);
@@ -1725,21 +1700,22 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let old_history = compaction_history();
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &old_history, &codec);
+        let mut context = working_context(old_history);
+        context.sync(&session, &codec);
         let working_bytes = std::fs::read(session.context_path()).unwrap();
 
-        let job = match context.begin_compaction(&session, &old_history) {
+        let job = match context.begin_compaction(&session) {
             CompactionBegin::Ready(job) => job,
             other => panic!("expected compaction job, got {other:?}"),
         };
-        context.bump_generation();
+        context
+            .conversation_mut()
+            .append_system_note("[harness] concurrent in-memory note");
+        let mutated = context.conversation().snapshot();
 
-        let mut history = old_history.clone();
         let mut usage_base = None;
         let outcome = context.finish_compaction(
             &session,
-            &mut history,
             &mut usage_base,
             &codec,
             job,
@@ -1747,7 +1723,7 @@ mod tests {
         );
 
         assert_eq!(outcome, CompactionOutcome::EditWon { usage: None });
-        assert_eq!(history, old_history);
+        assert_eq!(context.conversation().snapshot(), mutated);
         assert_eq!(context.generation(), 1);
         assert_eq!(
             std::fs::read(session.context_path()).unwrap(),
@@ -1765,10 +1741,10 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let old_history = compaction_history();
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &old_history, &codec);
+        let mut context = working_context(old_history.clone());
+        context.sync(&session, &codec);
 
-        let job = match context.begin_compaction(&session, &old_history) {
+        let job = match context.begin_compaction(&session) {
             CompactionBegin::Ready(job) => job,
             other => panic!("expected compaction job, got {other:?}"),
         };
@@ -1781,11 +1757,9 @@ mod tests {
             output_tokens: 15,
             cached_tokens: None,
         };
-        let mut history = old_history.clone();
         let mut usage_base = Some((500, 1));
         let outcome = context.finish_compaction_with(
             &session,
-            &mut history,
             &mut usage_base,
             &codec,
             job,
@@ -1797,7 +1771,7 @@ mod tests {
 
         assert_eq!(outcome, CompactionOutcome::EditWon { usage: Some(usage) });
         assert!(archive_files(&session).is_empty());
-        assert_eq!(history, old_history);
+        assert_eq!(context.conversation().snapshot(), old_history);
         assert_eq!(usage_base, Some((500, 1)));
         assert_eq!(context.generation(), 0);
         assert_eq!(
@@ -1821,12 +1795,12 @@ mod tests {
             ChatMessage::text(Role::User, format!("old b {}", text_with_tokens(19_000))),
             ChatMessage::text(Role::User, "trigger compaction"),
         ];
-        let mut context = WorkingContext::new(0);
-        context.sync(&session, &old_history, &codec);
+        let mut context = working_context(old_history.clone());
+        context.sync(&session, &codec);
         let working_bytes = std::fs::read(session.context_path()).unwrap();
         let last_good_bytes = std::fs::read(session.context_last_good_path()).unwrap();
 
-        let job = match context.begin_compaction(&session, &old_history) {
+        let job = match context.begin_compaction(&session) {
             CompactionBegin::Ready(job) => job,
             other => panic!("expected compaction job, got {other:?}"),
         };
@@ -1836,11 +1810,9 @@ mod tests {
             cached_tokens: None,
         };
         let oversized_summary = format!("## Task state\n{}", text_with_tokens(24_000));
-        let mut history = old_history.clone();
         let mut usage_base = Some((1000, 3));
         let outcome = context.finish_compaction(
             &session,
-            &mut history,
             &mut usage_base,
             &codec,
             job,
@@ -1857,7 +1829,7 @@ mod tests {
             }
             other => panic!("expected non-shrinking failure, got {other:?}"),
         }
-        assert_eq!(history, old_history);
+        assert_eq!(context.conversation().snapshot(), old_history);
         assert_eq!(usage_base, Some((1000, 3)));
         assert_eq!(context.generation(), 0);
         assert_eq!(
@@ -1920,10 +1892,10 @@ mod tests {
             let session = Session::create_in(tmp.path()).unwrap();
             let codec = FakeCodec::chat();
             let old_history = compaction_history();
-            let mut context = WorkingContext::new(0);
-            context.sync(&session, &old_history, &codec);
+            let mut context = working_context(old_history.clone());
+            context.sync(&session, &codec);
             let working_bytes = std::fs::read(session.context_path()).unwrap();
-            let job = match context.begin_compaction(&session, &old_history) {
+            let job = match context.begin_compaction(&session) {
                 CompactionBegin::Ready(job) => job,
                 other => panic!("{label}: expected compaction job, got {other:?}"),
             };
@@ -1933,16 +1905,9 @@ mod tests {
                 cached_tokens: Some(3),
             };
             summary.usage = Some(usage);
-            let mut history = old_history.clone();
             let mut usage_base = Some((777, 2));
-            let outcome = context.finish_compaction(
-                &session,
-                &mut history,
-                &mut usage_base,
-                &codec,
-                job,
-                summary,
-            );
+            let outcome =
+                context.finish_compaction(&session, &mut usage_base, &codec, job, summary);
 
             match outcome {
                 CompactionOutcome::Failed {
@@ -1952,7 +1917,7 @@ mod tests {
                 }
                 other => panic!("{label}: expected failure, got {other:?}"),
             }
-            assert_eq!(history, old_history, "{label}");
+            assert_eq!(context.conversation().snapshot(), old_history, "{label}");
             assert_eq!(usage_base, Some((777, 2)), "{label}");
             assert_eq!(
                 std::fs::read(session.context_path()).unwrap(),
@@ -1975,8 +1940,8 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let baseline = vec![ChatMessage::text(Role::User, "baseline")];
-        let mut context = WorkingContext::new(baseline.len());
-        context.sync(&session, &baseline, &codec);
+        let mut context = working_context(baseline);
+        context.sync(&session, &codec);
 
         let edited = compaction_history();
         std::fs::write(
@@ -1984,28 +1949,27 @@ mod tests {
             serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
         )
         .unwrap();
-        let mut history = baseline.clone();
         assert_eq!(
-            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            context.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Adopted
         );
         assert!(context.edit_pending());
         assert_eq!(context.generation(), 1);
 
-        let job = match context.begin_compaction(&session, &history) {
+        let job = match context.begin_compaction(&session) {
             CompactionBegin::Ready(job) => job,
             other => panic!("expected compaction job, got {other:?}"),
         };
         let mut usage_base = Some((5000, 1));
         let outcome = context.finish_compaction(
             &session,
-            &mut history,
             &mut usage_base,
             &codec,
             job,
             compaction_summary(&summary_text(), Some(Default::default())),
         );
 
+        let history = context.conversation().snapshot();
         assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
         assert!(!context.edit_pending());
         assert!(!context.rejection_retried());
@@ -2029,6 +1993,6 @@ mod tests {
             transcript_types(&session),
             ["context_edit_loaded", "context_compacted"]
         );
-        assert!(!context.accept_provider_result(&session, &history, &codec));
+        assert!(!context.accept_provider_result(&session, &codec));
     }
 }

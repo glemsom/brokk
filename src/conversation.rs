@@ -31,6 +31,14 @@ impl Conversation {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_messages(messages: Vec<ChatMessage>) -> Self {
+        Self {
+            messages,
+            generation: 0,
+        }
+    }
+
     /// Number of messages in history.
     pub fn len(&self) -> usize {
         self.messages.len()
