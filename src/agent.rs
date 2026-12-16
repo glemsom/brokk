@@ -21,7 +21,6 @@
 //! recorded, emitted as [`AgentEvent::Error`], and followed by
 //! [`AgentEvent::Done`]. A new turn can start immediately afterwards.
 
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
-use crate::config::{Config, ProviderConfig, WireFormat};
+use crate::config::{Config, ProviderConfig};
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals, HARNESS_PREFIX};
 
 use crate::estimator::{
@@ -44,6 +43,7 @@ use crate::provider::{
 };
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent};
+use crate::working_context::{self, ChangedWorkingFile, WorkingContext};
 
 /// Builds a provider from the current configuration and session.
 pub type ProviderFactory =
@@ -151,60 +151,6 @@ struct AgentState {
     current_catalog: String,
     /// Editable working-context bookkeeping and its provider codec identity.
     working: WorkingContext,
-}
-
-/// All state that travels with the editable working-context file.
-#[derive(Debug)]
-struct WorkingContext {
-    /// Content hash of the editable working-context bytes last written or
-    /// loaded by the harness. Unchanged turns skip parsing.
-    file_hash: Option<u64>,
-    /// History length covered by the last working-context sync. Items appended
-    /// since are preserved after an adopted model edit.
-    saved_len: usize,
-    /// True when the live history contains an adopted model edit that the
-    /// provider has not yet accepted. Last-good is not advanced while pending.
-    edit_pending: bool,
-    /// Current-turn items that were not in the last-good snapshot when an edit
-    /// was adopted, preserved if the provider rejects the edit.
-    preserved_tail: Vec<ChatMessage>,
-    /// History length covered by the last-good snapshot last written.
-    last_good_len: usize,
-    /// One retry after a provider rejection of an adopted edit has been spent.
-    rejection_retried: bool,
-    /// Provider/wire-format identity that last wrote the working-context file.
-    /// A change forces re-serialization before any edit check.
-    codec_identity: Option<CodecIdentity>,
-    /// Monotonic counter bumped whenever `history` changes. Compaction compares
-    /// this after its summary call so concurrent context mutations win.
-    generation: u64,
-}
-
-impl WorkingContext {
-    fn new(saved_len: usize) -> Self {
-        Self {
-            file_hash: None,
-            saved_len,
-            edit_pending: false,
-            preserved_tail: Vec::new(),
-            last_good_len: 0,
-            rejection_retried: false,
-            codec_identity: None,
-            generation: 0,
-        }
-    }
-
-    fn bump_generation(&mut self) {
-        self.generation = self.generation.saturating_add(1);
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct CodecIdentity {
-    provider: String,
-    wire_format: WireFormat,
-    model: String,
-    base_url: String,
 }
 
 /// One agent's loop state.
@@ -375,6 +321,15 @@ impl AgentRuntime {
 }
 
 impl AgentState {
+    fn sync_context(&mut self, session: &Session, provider: &dyn Provider) {
+        self.working.sync(session, &self.history, provider);
+    }
+
+    fn write_last_good_context(&mut self, session: &Session, provider: &dyn Provider) {
+        self.working
+            .write_last_good(session, &self.history, provider);
+    }
+
     /// Appends one compact harness catalog-update note if the latest observed
     /// catalog differs from the last delivered catalog.
     ///
@@ -589,7 +544,18 @@ async fn drive_turn(
     // Re-serialize the current internal context into the new native schema and
     // overwrite the file before the edit check so a stale edit from the old
     // schema is never interpreted as the new format.
-    reserialize_context_if_codec_changed(params, inner, provider.as_ref(), &provider_config);
+    {
+        let mut state = lock_state(inner);
+        let AgentState {
+            working, history, ..
+        } = &mut *state;
+        working.reserialize_if_codec_changed(
+            &params.session,
+            history,
+            provider.as_ref(),
+            &provider_config,
+        );
+    }
 
     let mut loop_state = TurnLoopState::new();
     loop {
@@ -602,7 +568,7 @@ async fn drive_turn(
         // write the current conversation so the working file matches what will
         // be sent (including any prompt/note appended since the last turn).
         adopt_context_edit_if_changed(params, inner, provider.as_ref(), provider_config.vision);
-        sync_context_file(params, inner, provider.as_ref());
+        lock_state(inner).sync_context(&params.session, provider.as_ref());
 
         let model = provider_config.model.clone();
         let (history, usage_base) = {
@@ -774,7 +740,7 @@ async fn drive_turn(
             }
             let should_revert = !overflow && is_provider_context_rejection(message) && {
                 let state = lock_state(inner);
-                state.working.edit_pending && !state.working.rejection_retried
+                state.working.edit_pending() && !state.working.rejection_retried()
             };
             if should_revert
                 && restore_last_good_context(
@@ -873,19 +839,12 @@ async fn finish_round(
     // adopt another unverified edit) and reset the rejection retry guard.
     let accepted_pending = if matches!(&end, RoundEnd::Completed) {
         let mut state = lock_state(inner);
-        state.working.rejection_retried = false;
-        if state.working.edit_pending {
-            state.working.edit_pending = false;
-            state.working.preserved_tail.clear();
-            true
-        } else {
-            false
-        }
+        state.working.accept_provider_result()
     } else {
         false
     };
     if accepted_pending {
-        write_last_good_snapshot(params, inner, provider);
+        lock_state(inner).write_last_good_context(&params.session, provider);
     }
 
     let disposition = match end {
@@ -922,175 +881,8 @@ async fn finish_round(
         let mut state = lock_state(inner);
         state.append_meter_note(&system, context_window);
     }
-    sync_context_file(params, inner, provider);
+    lock_state(inner).sync_context(&params.session, provider);
     disposition
-}
-
-/// Content hash for working-context change detection.
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    use std::hash::Hasher;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    hasher.write(bytes);
-    hasher.finish()
-}
-
-/// Writes `bytes` to `path` via a sibling temp file and atomic rename.
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("context");
-    let temp = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::now_v7()));
-    let result = (|| {
-        std::fs::write(&temp, bytes)?;
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
-}
-
-fn encode_context_bytes(provider: &dyn Provider, history: &[ChatMessage]) -> Vec<u8> {
-    let value = provider.encode_context(history);
-    let fallback = match provider.wire_format() {
-        WireFormat::Chat => br#"{"messages":[]}"#.as_slice(),
-        WireFormat::Responses => br#"{"input":[]}"#.as_slice(),
-    };
-    let mut bytes = serde_json::to_vec_pretty(&value).unwrap_or_else(|_| fallback.to_vec());
-    bytes.push(b'\n');
-    bytes
-}
-
-fn read_codec_identity(path: &Path) -> Option<CodecIdentity> {
-    match std::fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<CodecIdentity>(&bytes) {
-            Ok(identity) => Some(identity),
-            Err(error) => {
-                tracing::warn!(%error, "malformed context codec metadata; treating as stale");
-                None
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            tracing::warn!(%error, "failed to read context codec metadata");
-            None
-        }
-    }
-}
-
-fn write_codec_identity(session: &Session, identity: &CodecIdentity) {
-    let mut bytes = match serde_json::to_vec_pretty(identity) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::warn!(%error, "failed to serialize context codec metadata");
-            return;
-        }
-    };
-    bytes.push(b'\n');
-    if let Err(error) = atomic_write(&session.context_codec_path(), &bytes) {
-        tracing::warn!(%error, "failed to write context codec metadata");
-    }
-}
-
-/// Detects a provider or wire-format change between prompts (including after
-/// a crash/resume in a new runtime) and, when one occurred, re-serializes the
-/// internal history into the new native schema, atomically overwriting the
-/// working file and codec metadata so stale edits or old-schema files are
-/// never decoded as the new format.
-fn reserialize_context_if_codec_changed(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    provider: &dyn Provider,
-    provider_config: &ProviderConfig,
-) -> bool {
-    let identity = CodecIdentity {
-        provider: provider.name().to_string(),
-        wire_format: provider.wire_format(),
-        model: provider_config.model.clone(),
-        base_url: provider_config.base_url.clone(),
-    };
-    let stored = {
-        let mut state = lock_state(inner);
-        match state.working.codec_identity.clone() {
-            Some(existing) => Some(existing),
-            None => {
-                let from_disk = read_codec_identity(&params.session.context_codec_path());
-                if let Some(existing) = &from_disk {
-                    state.working.codec_identity = Some(existing.clone());
-                }
-                from_disk
-            }
-        }
-    };
-    let changed = stored.as_ref() != Some(&identity);
-    if changed {
-        {
-            let mut state = lock_state(inner);
-            state.working.codec_identity = Some(identity.clone());
-        }
-        write_codec_identity(&params.session, &identity);
-        sync_context_file(params, inner, provider);
-    }
-    changed
-}
-
-/// Atomically writes the current conversation to the editable working-context
-/// file and records the hash/length used for edit detection.
-///
-/// The separate last-good recovery copy is advanced only when the history
-/// contains no unverified model edit; an adopted edit must first be accepted by
-/// the provider before it becomes last-good.
-fn sync_context_file(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    provider: &dyn Provider,
-) {
-    let mut state = lock_state(inner);
-    let bytes = encode_context_bytes(provider, &state.history);
-    let hash = hash_bytes(&bytes);
-    match atomic_write(&params.session.context_path(), &bytes) {
-        Ok(()) => {
-            state.working.file_hash = Some(hash);
-            state.working.saved_len = state.history.len();
-        }
-        Err(error) => {
-            tracing::warn!(%error, "failed to write editable context file");
-            return;
-        }
-    }
-    if !state.working.edit_pending {
-        match atomic_write(&params.session.context_last_good_path(), &bytes) {
-            Ok(()) => {
-                state.working.last_good_len = state.history.len();
-            }
-            Err(error) => {
-                tracing::warn!(%error, "failed to write last-good context file");
-            }
-        }
-    }
-}
-
-/// Writes the current history to the last-good snapshot without touching the
-/// live working-file hash/length bookkeeping.
-fn write_last_good_snapshot(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    provider: &dyn Provider,
-) {
-    let mut state = lock_state(inner);
-    let bytes = encode_context_bytes(provider, &state.history);
-    match atomic_write(&params.session.context_last_good_path(), &bytes) {
-        Ok(()) => {
-            state.working.last_good_len = state.history.len();
-        }
-        Err(error) => {
-            tracing::warn!(%error, "failed to write last-good context file");
-        }
-    }
 }
 
 enum CompactionOutcome {
@@ -1202,18 +994,15 @@ async fn attempt_compaction(
     cancel: &CancellationToken,
     tx: &mpsc::UnboundedSender<AgentEvent>,
 ) -> CompactionOutcome {
-    let context_path = params.session.context_path();
     let (old_history, generation_before, expected_file_hash) = {
         let state = lock_state(inner);
         (
             state.history.clone(),
-            state.working.generation,
-            state.working.file_hash,
+            state.working.generation(),
+            state.working.file_hash(),
         )
     };
-    let file_hash_before = std::fs::read(&context_path)
-        .ok()
-        .map(|bytes| hash_bytes(&bytes));
+    let file_hash_before = working_context::working_file_hash(&params.session);
     if file_hash_before != expected_file_hash {
         // A model edit is already waiting in the working file; let the next
         // loop iteration adopt it instead of compacting over it.
@@ -1255,10 +1044,8 @@ async fn attempt_compaction(
 
     // A concurrent model edit to the working context (or any in-memory history
     // mutation) wins over the automatic summary.
-    let file_hash_after = std::fs::read(&context_path)
-        .ok()
-        .map(|bytes| hash_bytes(&bytes));
-    let generation_after = lock_state(inner).working.generation;
+    let file_hash_after = working_context::working_file_hash(&params.session);
+    let generation_after = lock_state(inner).working.generation();
     if file_hash_after != file_hash_before || generation_after != generation_before {
         return CompactionOutcome::EditWon;
     }
@@ -1275,29 +1062,29 @@ async fn attempt_compaction(
         ));
     }
 
-    let archive_id = uuid::Uuid::now_v7().to_string();
-    let archive_path = params.session.context_archive_path(&archive_id);
-    let archive_bytes = encode_context_bytes(provider.as_ref(), &old_history);
-    if let Err(error) = atomic_write(&archive_path, &archive_bytes) {
-        return CompactionOutcome::Failed(format!("failed to archive original context: {error}"));
-    }
+    let archive_path =
+        match working_context::write_archive(&params.session, &old_history, provider.as_ref()) {
+            Ok(path) => path,
+            Err(error) => {
+                return CompactionOutcome::Failed(format!(
+                    "failed to archive original context: {error}"
+                ));
+            }
+        };
 
     {
         let mut state = lock_state(inner);
-        let file_hash_now = std::fs::read(&context_path)
-            .ok()
-            .map(|bytes| hash_bytes(&bytes));
-        if state.working.generation != generation_before || file_hash_now != file_hash_before {
+        let file_hash_now = working_context::working_file_hash(&params.session);
+        if state.working.generation() != generation_before || file_hash_now != file_hash_before {
             drop(state);
-            let _ = std::fs::remove_file(&archive_path);
+            let _ = working_context::remove_archive(&archive_path);
             return CompactionOutcome::EditWon;
         }
         state.history = new_history;
         state.working.bump_generation();
         state.usage_base = None;
-        state.working.edit_pending = false;
-        state.working.preserved_tail.clear();
-        state.working.rejection_retried = false;
+        state.working.clear_edit_pending();
+        state.working.set_rejection_retried(false);
     }
 
     let usage = summary.usage.unwrap_or_default();
@@ -1310,7 +1097,7 @@ async fn attempt_compaction(
             usage.cached_tokens,
         ),
     );
-    sync_context_file(params, inner, provider.as_ref());
+    lock_state(inner).sync_context(&params.session, provider.as_ref());
     CompactionOutcome::Compacted
 }
 
@@ -1334,7 +1121,7 @@ fn restore_last_good_context(
     provider: &dyn Provider,
     cause: RestoreCause<'_>,
 ) -> bool {
-    let baseline = match std::fs::read(params.session.context_last_good_path()) {
+    let baseline = match working_context::read_last_good_file(&params.session) {
         Ok(bytes) => match provider.decode_context(&bytes) {
             Ok(messages) => messages,
             Err(error) => {
@@ -1359,17 +1146,16 @@ fn restore_last_good_context(
         let mut state = lock_state(inner);
         let tail = match cause {
             RestoreCause::ProviderRejectedEdit(_) => {
-                let tail = std::mem::take(&mut state.working.preserved_tail);
-                state.working.edit_pending = false;
-                state.working.rejection_retried = true;
+                let tail = state.working.take_preserved_tail();
+                state.working.clear_edit_pending();
+                state.working.set_rejection_retried(true);
                 tail
             }
             RestoreCause::CorruptedWorkingFile(_) => {
-                let saved_len = state.working.saved_len.min(state.history.len());
+                let saved_len = state.working.saved_len().min(state.history.len());
                 let tail = state.history[saved_len..].to_vec();
-                state.working.edit_pending = false;
-                state.working.preserved_tail.clear();
-                state.working.rejection_retried = false;
+                state.working.clear_edit_pending();
+                state.working.set_rejection_retried(false);
                 tail
             }
         };
@@ -1400,7 +1186,7 @@ fn restore_last_good_context(
             );
         }
     }
-    sync_context_file(params, inner, provider);
+    lock_state(inner).sync_context(&params.session, provider);
     true
 }
 
@@ -1413,22 +1199,16 @@ fn adopt_context_edit_if_changed(
     provider: &dyn Provider,
     vision: bool,
 ) -> bool {
-    let path = params.session.context_path();
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(error) => {
-            tracing::warn!(%error, "failed to read editable context file");
-            return false;
-        }
-    };
-    let hash = hash_bytes(&bytes);
-    let initial_load = {
+    let changed = {
         let state = lock_state(inner);
-        if state.working.file_hash == Some(hash) {
-            return false;
-        }
-        state.working.file_hash.is_none()
+        state.working.read_changed_file(&params.session)
+    };
+    let Some(ChangedWorkingFile {
+        bytes,
+        initial_load,
+    }) = changed
+    else {
+        return false;
     };
 
     match provider.decode_context(&bytes) {
@@ -1449,16 +1229,16 @@ fn adopt_context_edit_if_changed(
             let loaded = messages.len();
             {
                 let mut state = lock_state(inner);
-                let saved_len = state.working.saved_len.min(state.history.len());
+                let saved_len = state.working.saved_len().min(state.history.len());
                 let tail = state.history[saved_len..].to_vec();
-                let recovery_tail = if state.working.edit_pending {
-                    let mut combined = std::mem::take(&mut state.working.preserved_tail);
+                let recovery_tail = if state.working.edit_pending() {
+                    let mut combined = state.working.take_preserved_tail();
                     combined.extend(tail.iter().cloned());
                     combined
                 } else if initial_load {
                     tail.clone()
                 } else {
-                    let last_good_len = state.working.last_good_len.min(state.history.len());
+                    let last_good_len = state.working.last_good_len().min(state.history.len());
                     state.history[last_good_len..].to_vec()
                 };
                 let mut history = messages;
@@ -1472,15 +1252,13 @@ fn adopt_context_edit_if_changed(
                 state.history = history;
                 state.working.bump_generation();
                 state.usage_base = None;
-                state.working.edit_pending = true;
-                state.working.preserved_tail = recovery_tail;
-                state.working.rejection_retried = false;
+                state.working.mark_edit_adopted(recovery_tail);
             }
             record_or_warn(
                 &params.session,
                 TranscriptEvent::context_edit_loaded(loaded),
             );
-            sync_context_file(params, inner, provider);
+            lock_state(inner).sync_context(&params.session, provider);
             true
         }
         Err(error) => {
@@ -1523,7 +1301,7 @@ fn reject_context_edit(
         &params.session,
         TranscriptEvent::context_edit_rejected(reason),
     );
-    sync_context_file(params, inner, provider);
+    lock_state(inner).sync_context(&params.session, provider);
 }
 
 async fn run_tool_call(

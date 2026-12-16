@@ -19,6 +19,7 @@ pub mod session;
 pub mod skills;
 pub mod subagent;
 pub mod tui;
+pub mod working_context;
 
 pub use config::Config;
 pub use error::{Error, Result};

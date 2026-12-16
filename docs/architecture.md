@@ -32,6 +32,7 @@ architecture as implemented; product behavior lives in
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
+| `src/working_context.rs` | editable working-context files, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, and sync bookkeeping |
 | `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
@@ -205,6 +206,78 @@ same-named user skill is a different activation. The set is persisted as
 `<session>/skills.json` and reloaded by `Session::open`, so reopening a session
 keeps its activations; a genuinely new session and every subagent's own session
 start empty. No activation state is global.
+
+### working_context.rs
+
+`working_context` is the single owner of the editable working-context files
+named by `Session` (`context.json`, `context.last-good.json`,
+`context.codec.json`, and `context.archive-<id>.json`): atomic writes, byte
+hashing, sync bookkeeping, snapshot gating, archive writes, and codec identity
+sidecars. Wire-format encoding/decoding stays at the provider boundary through
+the narrow `ContextCodec` seam, which every `Provider` satisfies via its
+`encode_context`/`decode_context` methods.
+
+```rust
+pub trait ContextCodec {
+    fn name(&self) -> &str;
+    fn wire_format(&self) -> WireFormat;
+    fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value;
+    fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError>;
+}
+
+pub struct ChangedWorkingFile {
+    pub bytes: Vec<u8>,
+    pub initial_load: bool, // true before any working-file hash was recorded
+}
+
+pub struct WorkingContext { /* opaque file/snapshot/codec/rejection bookkeeping */ }
+
+impl WorkingContext {
+    pub fn new(saved_len: usize) -> Self;
+    pub fn bump_generation(&mut self);
+    pub fn generation(&self) -> u64;
+    pub fn file_hash(&self) -> Option<u64>;
+    pub fn saved_len(&self) -> usize;
+    pub fn last_good_len(&self) -> usize;
+    pub fn edit_pending(&self) -> bool;
+    pub fn rejection_retried(&self) -> bool;
+    pub fn set_rejection_retried(&mut self, retried: bool);
+    pub fn take_preserved_tail(&mut self) -> Vec<ChatMessage>;
+    pub fn clear_edit_pending(&mut self);
+    pub fn mark_edit_adopted(&mut self, preserved_tail: Vec<ChatMessage>);
+    pub fn provider_accepted(&mut self) -> bool; // true when a pending edit advanced
+    pub fn read_changed_file(&self, session: &Session) -> Option<ChangedWorkingFile>;
+    pub fn sync<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, history: &[ChatMessage], codec: &C,
+    );
+    pub fn write_last_good<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, history: &[ChatMessage], codec: &C,
+    );
+    pub fn reserialize_if_codec_changed<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, history: &[ChatMessage], codec: &C,
+        provider_config: &ProviderConfig,
+    ) -> bool;
+}
+
+pub fn working_file_hash(session: &Session) -> Option<u64>;
+pub fn read_last_good_file(session: &Session) -> std::io::Result<Vec<u8>>;
+pub fn write_archive<C: ContextCodec + ?Sized>(
+    session: &Session, history: &[ChatMessage], codec: &C,
+) -> std::io::Result<PathBuf>;
+pub fn remove_archive(path: &Path) -> std::io::Result<()>;
+```
+
+`sync` atomically rewrites the working file and records its hash and length;
+it advances the last-good snapshot only while `edit_pending` is false. Writing
+the working file updates bookkeeping even if the last-good write fails; any
+sync failure is a logged warning, never a turn error. `read_changed_file`
+hashes the on-disk working file and returns `None` when bytes match the last
+synced hash (or are missing/unreadable), so unchanged turns skip decoding.
+`reserialize_if_codec_changed` compares the active provider identity (provider
+name, wire format, model, base URL) with the in-memory/disk sidecar and, on a
+change, updates the sidecar and re-serializes history into the new native
+schema before any edit check. Archive snapshots are written in the active
+codec schema and can be removed when a concurrent edit wins.
 
 ### attachment.rs
 
@@ -557,10 +630,12 @@ audit transcript event; an in-flight prompt is never mutated, unchanged
 catalogs produce no note, and each runtime (main or subagent) has independent
 delivered/current catalog state.
 
-Each runtime owns its session's editable working context at
-`Session::context_path()`. At every provider-call boundary and after each round
-(including after tool calls, before the meter note is appended) the runtime
-compares the file's byte hash with the hash of the bytes it last wrote/loaded.
+Each runtime delegates its session's editable working context to
+`src/working_context.rs`, which owns the files and bookkeeping described under
+"working_context.rs" above. At every provider-call boundary and after each
+round (including after tool calls, before the meter note is appended) the
+runtime asks the module to detect whether the file's byte hash differs from the
+hash of the bytes it last wrote/loaded.
 Unchanged files are not parsed. A changed file is decoded with the active
 provider codec:
 - Valid edit: the decoded array replaces the earlier history, while items
