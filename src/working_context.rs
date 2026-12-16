@@ -5,8 +5,9 @@
 //! through this module at each turn boundary; see `docs/architecture.md`.
 
 use crate::config::{ProviderConfig, WireFormat};
-use crate::provider::{ChatMessage, ContextCodecError, Provider};
-use crate::session::Session;
+use crate::meter::HARNESS_PREFIX;
+use crate::provider::{ChatMessage, ContextCodecError, Provider, Role};
+use crate::session::{Session, TranscriptEvent};
 
 /// The narrow codec seam the working-context module encodes and decodes with.
 ///
@@ -44,6 +45,17 @@ pub struct ChangedWorkingFile {
     pub bytes: Vec<u8>,
     /// True when the harness had not yet recorded any working-file hash.
     pub initial_load: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditOutcome {
+    Unchanged,
+    Adopted,
+    Rejected,
+    /// Initial load failed to decode; the caller may recover from last-good.
+    Corrupted {
+        reason: String,
+    },
 }
 
 /// Bookkeeping that travels with the editable working-context files.
@@ -191,6 +203,93 @@ impl WorkingContext {
                 tracing::warn!(%error, "failed to write last-good context file");
             }
         }
+    }
+
+    /// Unchanged files are never decoded.
+    pub fn adopt_edit_if_changed<C: ContextCodec + ?Sized>(
+        &mut self,
+        session: &Session,
+        history: &mut Vec<ChatMessage>,
+        codec: &C,
+        vision: bool,
+    ) -> EditOutcome {
+        let Some(ChangedWorkingFile {
+            bytes,
+            initial_load,
+        }) = self.read_changed_file(session)
+        else {
+            return EditOutcome::Unchanged;
+        };
+
+        match codec.decode_context(&bytes) {
+            Ok(messages) => {
+                if !vision
+                    && messages
+                        .iter()
+                        .any(|message| !message.attachments.is_empty())
+                {
+                    self.reject_edit(
+                        session,
+                        history,
+                        codec,
+                        "vision is disabled for this provider; image parts are not allowed",
+                    );
+                    return EditOutcome::Rejected;
+                }
+                let loaded = messages.len();
+                let saved_len = self.saved_len.min(history.len());
+                let tail = history[saved_len..].to_vec();
+                let recovery_tail = if self.edit_pending {
+                    let mut combined = std::mem::take(&mut self.preserved_tail);
+                    combined.extend(tail.iter().cloned());
+                    combined
+                } else if initial_load {
+                    tail.clone()
+                } else {
+                    let last_good_len = self.last_good_len.min(history.len());
+                    history[last_good_len..].to_vec()
+                };
+                let mut new_history = messages;
+                new_history.extend(tail);
+                new_history.push(ChatMessage::text(
+                    Role::System,
+                    format!(
+                        "{HARNESS_PREFIX} context edit loaded ({loaded} messages); edited context adopted"
+                    ),
+                ));
+                *history = new_history;
+                self.bump_generation();
+                self.mark_edit_adopted(recovery_tail);
+                session.record_or_warn(&TranscriptEvent::context_edit_loaded(loaded));
+                self.sync(session, history, codec);
+                EditOutcome::Adopted
+            }
+            Err(error) => {
+                let reason = error.message().to_string();
+                if initial_load {
+                    return EditOutcome::Corrupted { reason };
+                }
+                self.reject_edit(session, history, codec, &reason);
+                EditOutcome::Rejected
+            }
+        }
+    }
+
+    /// Rewrites the working file so the rejected edit is not re-read.
+    pub fn reject_edit<C: ContextCodec + ?Sized>(
+        &mut self,
+        session: &Session,
+        history: &mut Vec<ChatMessage>,
+        codec: &C,
+        reason: &str,
+    ) {
+        history.push(ChatMessage::text(
+            Role::System,
+            format!("{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"),
+        ));
+        self.bump_generation();
+        session.record_or_warn(&TranscriptEvent::context_edit_rejected(reason));
+        self.sync(session, history, codec);
     }
 
     /// Unchanged or unreadable files are a no-op.
@@ -382,9 +481,20 @@ mod tests {
             let items = messages
                 .iter()
                 .map(|message| {
+                    let content = if message.attachments.is_empty() {
+                        serde_json::Value::String(message.content.clone())
+                    } else {
+                        serde_json::json!({
+                            "text": message.content,
+                            "images": message.attachments.iter().map(|image| serde_json::json!({
+                                "mime": image.mime,
+                                "data_base64": image.data_base64,
+                            })).collect::<Vec<_>>(),
+                        })
+                    };
                     serde_json::json!({
                         "role": message.role.as_str(),
-                        "content": message.content,
+                        "content": content,
                     })
                 })
                 .collect::<Vec<_>>();
@@ -416,13 +526,317 @@ mod tests {
                         Some("tool") => Role::Tool,
                         _ => return Err(ContextCodecError::new("invalid role")),
                     };
-                    let content = item["content"]
-                        .as_str()
-                        .ok_or_else(|| ContextCodecError::new("invalid content"))?;
-                    Ok(ChatMessage::text(role, content))
+                    let (content, attachments) = match &item["content"] {
+                        serde_json::Value::String(text) => (text.clone(), Vec::new()),
+                        serde_json::Value::Object(object) => {
+                            let text = object["text"]
+                                .as_str()
+                                .ok_or_else(|| ContextCodecError::new("invalid content"))?
+                                .to_string();
+                            let images = object["images"]
+                                .as_array()
+                                .ok_or_else(|| ContextCodecError::new("invalid images"))?;
+                            let attachments = images
+                                .iter()
+                                .map(|image| {
+                                    let mime = image["mime"]
+                                        .as_str()
+                                        .ok_or_else(|| ContextCodecError::new("invalid mime"))?;
+                                    let data_base64 = image["data_base64"]
+                                        .as_str()
+                                        .ok_or_else(|| ContextCodecError::new("invalid image"))?;
+                                    Ok(crate::provider::ImagePart {
+                                        mime: mime.to_string(),
+                                        data_base64: data_base64.to_string(),
+                                    })
+                                })
+                                .collect::<Result<Vec<_>, ContextCodecError>>()?;
+                            (text, attachments)
+                        }
+                        _ => return Err(ContextCodecError::new("invalid content")),
+                    };
+                    Ok(ChatMessage {
+                        role,
+                        content,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        attachments,
+                    })
                 })
                 .collect()
         }
+    }
+
+    struct PanickingDecodeCodec(FakeCodec);
+
+    impl ContextCodec for PanickingDecodeCodec {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+
+        fn wire_format(&self) -> WireFormat {
+            self.0.wire_format()
+        }
+
+        fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value {
+            self.0.encode_context(messages)
+        }
+
+        fn decode_context(
+            &self,
+            _bytes: &[u8],
+        ) -> Result<Vec<ChatMessage>, crate::provider::ContextCodecError> {
+            panic!("unchanged working file must not be decoded");
+        }
+    }
+
+    #[test]
+    fn adopted_edit_preserves_items_appended_since_the_last_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let synced = vec![
+            ChatMessage::text(Role::User, "old"),
+            ChatMessage::text(Role::Assistant, "old reply"),
+        ];
+        let mut context = WorkingContext::new(0);
+        context.sync(&session, &synced, &codec);
+
+        let curated = vec![ChatMessage::text(Role::User, "curated")];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&curated)).unwrap(),
+        )
+        .unwrap();
+
+        let mut history = synced;
+        history.push(ChatMessage::text(Role::User, "current prompt"));
+        history.push(ChatMessage::text(Role::Tool, "tool result"));
+        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, true);
+
+        assert_eq!(outcome, EditOutcome::Adopted);
+        assert_eq!(history[0].content, "curated");
+        assert_eq!(history[1].content, "current prompt");
+        assert_eq!(history[2].content, "tool result");
+        assert_eq!(history[3].role, Role::System);
+        assert!(history[3].content.contains("context edit loaded"));
+    }
+
+    #[test]
+    fn valid_edit_replaces_history_and_records_adoption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let before = vec![ChatMessage::text(Role::User, "before")];
+        let mut context = WorkingContext::new(0);
+        context.sync(&session, &before, &codec);
+
+        let curated = vec![
+            ChatMessage::text(Role::User, "curated question"),
+            ChatMessage::text(Role::Assistant, "curated answer"),
+        ];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&curated)).unwrap(),
+        )
+        .unwrap();
+
+        let mut history = before.clone();
+        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, true);
+
+        assert_eq!(outcome, EditOutcome::Adopted);
+        assert_eq!(history[0], curated[0]);
+        assert_eq!(history[1], curated[1]);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[2].role, Role::System);
+        assert_eq!(
+            history[2].content,
+            "[harness] context edit loaded (2 messages); edited context adopted"
+        );
+        assert_eq!(context.generation(), 1);
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_path()).unwrap())
+                .unwrap(),
+            history
+        );
+        let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
+        assert!(
+            transcript.contains("\"type\":\"context_edit_loaded\""),
+            "{transcript}"
+        );
+        assert!(transcript.contains("\"messages\":2"), "{transcript}");
+    }
+
+    #[test]
+    fn edit_inserting_and_removing_an_image_round_trips_through_the_codec() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let before = vec![ChatMessage::text(Role::User, "before")];
+        let mut context = WorkingContext::new(0);
+        context.sync(&session, &before, &codec);
+        let image = crate::provider::ImagePart {
+            mime: "image/png".to_string(),
+            data_base64: "aGVsbG8=".to_string(),
+        };
+        let with_image = vec![ChatMessage::user_with_images("look", vec![image.clone()])];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&with_image)).unwrap(),
+        )
+        .unwrap();
+
+        let mut history = before.clone();
+        assert_eq!(
+            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            EditOutcome::Adopted
+        );
+        let adopted = history
+            .iter()
+            .find(|message| message.content == "look")
+            .expect("edited message adopted");
+        assert_eq!(adopted.attachments, vec![image]);
+        assert!(
+            String::from_utf8_lossy(&std::fs::read(session.context_path()).unwrap())
+                .contains("aGVsbG8=")
+        );
+
+        let without_image = vec![ChatMessage::text(Role::User, "look")];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&without_image)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            EditOutcome::Adopted
+        );
+        let kept = history
+            .iter()
+            .find(|message| message.content == "look")
+            .expect("edited text kept");
+        assert!(kept.attachments.is_empty());
+        let working = codec
+            .decode_context(&std::fs::read(session.context_path()).unwrap())
+            .unwrap();
+        assert!(working.iter().all(|message| message.attachments.is_empty()));
+        let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
+        assert_eq!(
+            transcript
+                .lines()
+                .filter(|line| line.contains("\"type\":\"context_edit_loaded\""))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn edit_inserting_an_image_is_rejected_when_vision_is_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let before = vec![ChatMessage::text(Role::User, "before")];
+        let mut context = WorkingContext::new(0);
+        context.sync(&session, &before, &codec);
+        let with_image = vec![ChatMessage::user_with_images(
+            "look",
+            vec![crate::provider::ImagePart {
+                mime: "image/png".to_string(),
+                data_base64: "aGVsbG8=".to_string(),
+            }],
+        )];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&with_image)).unwrap(),
+        )
+        .unwrap();
+
+        let mut history = before.clone();
+        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, false);
+
+        assert_eq!(outcome, EditOutcome::Rejected);
+        assert_eq!(history[0], before[0]);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].role, Role::System);
+        assert!(history[1].content.contains("context edit rejected"));
+        assert!(history[1].content.contains("vision"));
+        assert!(history.iter().all(|message| message.attachments.is_empty()));
+        let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
+        assert!(transcript.contains("\"type\":\"context_edit_rejected\""));
+        assert!(!transcript.contains("\"type\":\"context_edit_loaded\""));
+        let working = std::fs::read(session.context_path()).unwrap();
+        assert!(!String::from_utf8_lossy(&working).contains("aGVsbG8="));
+        assert_eq!(
+            codec.decode_context(&working).unwrap(),
+            history,
+            "working file restored so the edit is not re-read"
+        );
+        assert_eq!(
+            context.adopt_edit_if_changed(&session, &mut history, &codec, false),
+            EditOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn malformed_edit_is_rejected_with_reason_note_and_working_file_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let before = vec![
+            ChatMessage::text(Role::User, "before"),
+            ChatMessage::text(Role::Assistant, "reply"),
+        ];
+        let mut context = WorkingContext::new(0);
+        context.sync(&session, &before, &codec);
+        std::fs::write(session.context_path(), "not json").unwrap();
+
+        let mut history = before.clone();
+        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, true);
+
+        assert_eq!(outcome, EditOutcome::Rejected);
+        assert_eq!(history[0], before[0]);
+        assert_eq!(history[1], before[1]);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[2].role, Role::System);
+        assert!(history[2]
+            .content
+            .starts_with("[harness] context edit rejected:"));
+        assert!(history[2].content.contains("previous context kept"));
+        let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
+        assert!(
+            transcript.contains("\"type\":\"context_edit_rejected\""),
+            "{transcript}"
+        );
+        assert!(!transcript.contains("\"type\":\"context_edit_loaded\""));
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_path()).unwrap())
+                .unwrap(),
+            history,
+            "working file restored so the bad edit is not re-read"
+        );
+        assert_eq!(
+            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            EditOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn unchanged_working_file_does_not_decode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = PanickingDecodeCodec(FakeCodec::chat());
+        let history_before = vec![ChatMessage::text(Role::User, "hello")];
+        let mut context = WorkingContext::new(0);
+        context.sync(&session, &history_before, &codec);
+
+        let mut history = history_before;
+        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, true);
+
+        assert_eq!(outcome, EditOutcome::Unchanged);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "hello");
     }
 
     #[test]

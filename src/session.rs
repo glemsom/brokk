@@ -252,6 +252,16 @@ impl Session {
         file.write_all(line.as_bytes())?;
         Ok(())
     }
+
+    /// Records one transcript event without aborting the turn on failure.
+    ///
+    /// The transcript is observability rather than the source of truth: a full
+    /// disk or removed session dir must not turn a working answer into an error.
+    pub(crate) fn record_or_warn(&self, event: &TranscriptEvent) {
+        if let Err(error) = self.record(event) {
+            tracing::warn!(%error, "failed to record transcript event");
+        }
+    }
 }
 
 /// One self-describing transcript line, tagged with `"type"`.

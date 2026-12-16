@@ -43,7 +43,7 @@ use crate::provider::{
 };
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent};
-use crate::working_context::{self, ChangedWorkingFile, WorkingContext};
+use crate::working_context::{self, EditOutcome, WorkingContext};
 
 /// Builds a provider from the current configuration and session.
 pub type ProviderFactory =
@@ -325,6 +325,25 @@ impl AgentState {
         self.working.sync(session, &self.history, provider);
     }
 
+    fn adopt_context_edit_if_changed(
+        &mut self,
+        session: &Session,
+        provider: &dyn Provider,
+        vision: bool,
+    ) -> EditOutcome {
+        let Self {
+            working,
+            history,
+            usage_base,
+            ..
+        } = self;
+        let outcome = working.adopt_edit_if_changed(session, history, provider, vision);
+        if matches!(outcome, EditOutcome::Adopted | EditOutcome::Rejected) {
+            *usage_base = None;
+        }
+        outcome
+    }
+
     fn write_last_good_context(&mut self, session: &Session, provider: &dyn Provider) {
         self.working
             .write_last_good(session, &self.history, provider);
@@ -429,7 +448,9 @@ async fn run_turn(
     .await;
 
     if let Err(message) = result {
-        record_or_warn(&params.session, TranscriptEvent::error(message.clone()));
+        params
+            .session
+            .record_or_warn(&TranscriptEvent::error(message.clone()));
         let _ = tx.send(AgentEvent::Error(message));
     }
 
@@ -535,7 +556,9 @@ async fn drive_turn(
         }
         state.working.bump_generation();
     }
-    record_or_warn(&params.session, TranscriptEvent::user_message(prompt));
+    params
+        .session
+        .record_or_warn(&TranscriptEvent::user_message(prompt));
 
     let provider = (params.provider_factory)(&provider_config, &params.session)
         .map_err(|error| format!("failed to build provider: {error:#}"))?;
@@ -1088,15 +1111,14 @@ async fn attempt_compaction(
     }
 
     let usage = summary.usage.unwrap_or_default();
-    record_or_warn(
-        &params.session,
-        TranscriptEvent::context_compacted(
+    params
+        .session
+        .record_or_warn(&TranscriptEvent::context_compacted(
             archive_path.display().to_string(),
             usage.input_tokens,
             usage.output_tokens,
             usage.cached_tokens,
-        ),
-    );
+        ));
     lock_state(inner).sync_context(&params.session, provider.as_ref());
     CompactionOutcome::Compacted
 }
@@ -1168,140 +1190,62 @@ fn restore_last_good_context(
     }
     match cause {
         RestoreCause::ProviderRejectedEdit(reason) => {
-            record_or_warn(
-                &params.session,
-                TranscriptEvent::context_edit_reverted(reason),
-            );
-            record_or_warn(
-                &params.session,
-                TranscriptEvent::context_restored(format!(
+            params
+                .session
+                .record_or_warn(&TranscriptEvent::context_edit_reverted(reason));
+            params
+                .session
+                .record_or_warn(&TranscriptEvent::context_restored(format!(
                     "provider rejected edited context: {reason}"
-                )),
-            );
+                )));
         }
         RestoreCause::CorruptedWorkingFile(reason) => {
-            record_or_warn(
-                &params.session,
-                TranscriptEvent::context_restored(format!("corrupted working context: {reason}")),
-            );
+            params
+                .session
+                .record_or_warn(&TranscriptEvent::context_restored(format!(
+                    "corrupted working context: {reason}"
+                )));
         }
     }
     lock_state(inner).sync_context(&params.session, provider);
     true
 }
 
-/// Detects a model edit to the working-context file by byte hash and either
-/// adopts it (preserving items appended during the current turn) or rejects it
-/// with a harness note and restores the previous context.
+/// Detects a model edit to the working-context file by byte hash and delegates
+/// adoption or rejection to the working-context module. Initial-load decode
+/// failures still fall back to last-good recovery here.
 fn adopt_context_edit_if_changed(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
     provider: &dyn Provider,
     vision: bool,
 ) -> bool {
-    let changed = {
-        let state = lock_state(inner);
-        state.working.read_changed_file(&params.session)
-    };
-    let Some(ChangedWorkingFile {
-        bytes,
-        initial_load,
-    }) = changed
-    else {
-        return false;
-    };
-
-    match provider.decode_context(&bytes) {
-        Ok(messages) => {
-            if !vision
-                && messages
-                    .iter()
-                    .any(|message| !message.attachments.is_empty())
-            {
-                reject_context_edit(
-                    params,
-                    inner,
-                    provider,
-                    "vision is disabled for this provider; image parts are not allowed",
-                );
+    let outcome =
+        lock_state(inner).adopt_context_edit_if_changed(&params.session, provider, vision);
+    match outcome {
+        EditOutcome::Unchanged => false,
+        EditOutcome::Adopted | EditOutcome::Rejected => true,
+        EditOutcome::Corrupted { reason } => {
+            if restore_last_good_context(
+                params,
+                inner,
+                provider,
+                RestoreCause::CorruptedWorkingFile(&reason),
+            ) {
                 return true;
             }
-            let loaded = messages.len();
-            {
-                let mut state = lock_state(inner);
-                let saved_len = state.working.saved_len().min(state.history.len());
-                let tail = state.history[saved_len..].to_vec();
-                let recovery_tail = if state.working.edit_pending() {
-                    let mut combined = state.working.take_preserved_tail();
-                    combined.extend(tail.iter().cloned());
-                    combined
-                } else if initial_load {
-                    tail.clone()
-                } else {
-                    let last_good_len = state.working.last_good_len().min(state.history.len());
-                    state.history[last_good_len..].to_vec()
-                };
-                let mut history = messages;
-                history.extend(tail);
-                history.push(ChatMessage::text(
-                    Role::System,
-                    format!(
-                        "{HARNESS_PREFIX} context edit loaded ({loaded} messages); edited context adopted"
-                    ),
-                ));
-                state.history = history;
-                state.working.bump_generation();
-                state.usage_base = None;
-                state.working.mark_edit_adopted(recovery_tail);
-            }
-            record_or_warn(
-                &params.session,
-                TranscriptEvent::context_edit_loaded(loaded),
-            );
-            lock_state(inner).sync_context(&params.session, provider);
-            true
-        }
-        Err(error) => {
-            let reason = error.message().to_string();
-            if initial_load
-                && restore_last_good_context(
-                    params,
-                    inner,
-                    provider,
-                    RestoreCause::CorruptedWorkingFile(&reason),
-                )
-            {
-                return true;
-            }
-            reject_context_edit(params, inner, provider, &reason);
+            let mut state = lock_state(inner);
+            let AgentState {
+                working,
+                history,
+                usage_base,
+                ..
+            } = &mut *state;
+            working.reject_edit(&params.session, history, provider, &reason);
+            *usage_base = None;
             true
         }
     }
-}
-
-/// Rejects an edit while keeping the previous context: appends an explanatory
-/// harness note, records the rejection event, and rewrites the working file so
-/// the same bad edit is not rejected again in a loop.
-fn reject_context_edit(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    provider: &dyn Provider,
-    reason: &str,
-) {
-    {
-        let mut state = lock_state(inner);
-        state.history.push(ChatMessage::text(
-            Role::System,
-            format!("{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"),
-        ));
-        state.working.bump_generation();
-        state.usage_base = None;
-    }
-    record_or_warn(
-        &params.session,
-        TranscriptEvent::context_edit_rejected(reason),
-    );
-    lock_state(inner).sync_context(&params.session, provider);
 }
 
 async fn run_tool_call(
@@ -1332,10 +1276,11 @@ async fn run_tool_call(
         command: parsed.command.clone(),
         timeout_secs,
     });
-    record_or_warn(
-        &params.session,
-        TranscriptEvent::tool_call(&call_id, &parsed.command, timeout_secs),
-    );
+    params.session.record_or_warn(&TranscriptEvent::tool_call(
+        &call_id,
+        &parsed.command,
+        timeout_secs,
+    ));
 
     let seq = {
         let mut state = lock_state(inner);
@@ -1354,7 +1299,9 @@ async fn run_tool_call(
     .await
     .map_err(|error| format!("bash tool failed: {error:#}"))?;
 
-    record_or_warn(&params.session, outcome.transcript_event(&call_id));
+    params
+        .session
+        .record_or_warn(&outcome.transcript_event(&call_id));
     {
         let mut state = lock_state(inner);
         state
@@ -1381,10 +1328,11 @@ fn invalid_tool_call(
         command: command.clone(),
         timeout_secs,
     });
-    record_or_warn(
-        &params.session,
-        TranscriptEvent::tool_call(&call_id, &command, timeout_secs),
-    );
+    params.session.record_or_warn(&TranscriptEvent::tool_call(
+        &call_id,
+        &command,
+        timeout_secs,
+    ));
 
     let outcome = BashOutcome {
         exit_code: None,
@@ -1399,7 +1347,9 @@ fn invalid_tool_call(
         interrupted: false,
         elapsed: Duration::ZERO,
     };
-    record_or_warn(&params.session, outcome.transcript_event(&call_id));
+    params
+        .session
+        .record_or_warn(&outcome.transcript_event(&call_id));
     {
         let mut state = lock_state(inner);
         state
@@ -1458,10 +1408,9 @@ fn commit_assistant_segment(
     // The transcript records every committed segment, including an
     // interruption with no text (its marker is the whole record). The UI is
     // only told about text that was actually said.
-    record_or_warn(
-        &params.session,
-        TranscriptEvent::assistant_message(&content),
-    );
+    params
+        .session
+        .record_or_warn(&TranscriptEvent::assistant_message(&content));
     if !trimmed.is_empty() {
         let _ = tx.send(AgentEvent::AssistantComplete(text.to_string()));
     }
@@ -1483,19 +1432,10 @@ fn lock_state(inner: &Arc<Mutex<AgentState>>) -> std::sync::MutexGuard<'_, Agent
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Records one transcript event without aborting the turn on failure.
-///
-/// Harness errors are non-fatal (the product contract), and the transcript is
-/// observability rather than the source of truth: a full disk or a removed
-/// session dir must not turn a working answer into an error block.
-fn record_or_warn(session: &Session, event: TranscriptEvent) {
-    if let Err(error) = session.record(&event) {
-        tracing::warn!(%error, "failed to record transcript event");
-    }
-}
-
 fn record_notice(params: &AgentParams, message: &str) {
-    record_or_warn(&params.session, TranscriptEvent::notice(message));
+    params
+        .session
+        .record_or_warn(&TranscriptEvent::notice(message));
 }
 
 fn emit_turn_cap_notice(

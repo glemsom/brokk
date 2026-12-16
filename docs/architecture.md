@@ -32,7 +32,7 @@ architecture as implemented; product behavior lives in
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
-| `src/working_context.rs` | editable working-context files, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, and sync bookkeeping |
+| `src/working_context.rs` | editable working-context files, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, and model-edit adoption/rejection |
 | `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
@@ -212,10 +212,10 @@ start empty. No activation state is global.
 `working_context` is the single owner of the editable working-context files
 named by `Session` (`context.json`, `context.last-good.json`,
 `context.codec.json`, and `context.archive-<id>.json`): atomic writes, byte
-hashing, sync bookkeeping, snapshot gating, archive writes, and codec identity
-sidecars. Wire-format encoding/decoding stays at the provider boundary through
-the narrow `ContextCodec` seam, which every `Provider` satisfies via its
-`encode_context`/`decode_context` methods.
+hashing, sync bookkeeping, snapshot gating, archive writes, codec identity
+sidecars, and model-edit adoption/rejection. Wire-format encoding/decoding
+stays at the provider boundary through the narrow `ContextCodec` seam, which
+every `Provider` satisfies via its `encode_context`/`decode_context` methods.
 
 ```rust
 pub trait ContextCodec {
@@ -228,6 +228,13 @@ pub trait ContextCodec {
 pub struct ChangedWorkingFile {
     pub bytes: Vec<u8>,
     pub initial_load: bool, // true before any working-file hash was recorded
+}
+
+pub enum EditOutcome {
+    Unchanged,
+    Adopted,
+    Rejected,
+    Corrupted { reason: String }, // initial load failed to decode; try last-good
 }
 
 pub struct WorkingContext { /* opaque file/snapshot/codec/rejection bookkeeping */ }
@@ -245,8 +252,16 @@ impl WorkingContext {
     pub fn take_preserved_tail(&mut self) -> Vec<ChatMessage>;
     pub fn clear_edit_pending(&mut self);
     pub fn mark_edit_adopted(&mut self, preserved_tail: Vec<ChatMessage>);
-    pub fn provider_accepted(&mut self) -> bool; // true when a pending edit advanced
+    pub fn accept_provider_result(&mut self) -> bool; // true when a pending edit advanced
     pub fn read_changed_file(&self, session: &Session) -> Option<ChangedWorkingFile>;
+    pub fn adopt_edit_if_changed<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
+        vision: bool,
+    ) -> EditOutcome;
+    pub fn reject_edit<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
+        reason: &str,
+    );
     pub fn sync<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, history: &[ChatMessage], codec: &C,
     );
@@ -278,6 +293,23 @@ name, wire format, model, base URL) with the in-memory/disk sidecar and, on a
 change, updates the sidecar and re-serializes history into the new native
 schema before any edit check. Archive snapshots are written in the active
 codec schema and can be removed when a concurrent edit wins.
+
+`adopt_edit_if_changed` owns model-edit detection, adoption, and rejection. It
+reads a changed working file (never decoding unchanged bytes), decodes with
+the active codec, and enforces the frozen `vision` flag by rejecting edits
+whose decoded messages carry image attachments. A valid edit replaces prior
+history with the decoded native messages while preserving the tail appended
+since the last sync (`history[saved_len..]`), appends the `[harness]` loaded
+note, bumps generation, updates adoption bookkeeping for last-good recovery,
+records `ContextEditLoaded`, and atomically rewrites the working file.
+Malformed, structurally invalid, or vision-disallowed edits go through
+`reject_edit`: the previous history is kept, a `[harness]` rejection note with
+the reason is appended, generation bumps, `ContextEditRejected` is recorded,
+and the working file is rewritten so the bad edit is not re-read. Initial-load
+decode failures return `EditOutcome::Corrupted { reason }` without mutating
+history so the agent can try last-good recovery; if recovery is unavailable it
+calls `reject_edit`. The agent clears `usage_base` for adopted/rejected
+outcomes and remains the owner of live history and recovery orchestration.
 
 ### attachment.rs
 
@@ -631,13 +663,12 @@ catalogs produce no note, and each runtime (main or subagent) has independent
 delivered/current catalog state.
 
 Each runtime delegates its session's editable working context to
-`src/working_context.rs`, which owns the files and bookkeeping described under
-"working_context.rs" above. At every provider-call boundary and after each
-round (including after tool calls, before the meter note is appended) the
-runtime asks the module to detect whether the file's byte hash differs from the
-hash of the bytes it last wrote/loaded.
-Unchanged files are not parsed. A changed file is decoded with the active
-provider codec:
+`src/working_context.rs`, which owns the files, bookkeeping, and model-edit
+adoption/rejection described under "working_context.rs" above. At every
+provider-call boundary and after each round (including after tool calls,
+before the meter note is appended) the runtime passes the live history, active
+codec, and frozen provider `vision` flag to `WorkingContext::adopt_edit_if_changed`.
+Unchanged files are not parsed. The module owns the behavior:
 - Valid edit: the decoded array replaces the earlier history, while items
   appended since the last sync (`history[context_saved_len..]`, e.g. the current
   prompt, assistant narration, and tool results) are preserved after it. Native
