@@ -156,7 +156,7 @@ impl App {
                 ui_tx,
             ) {
                 if let Some(tab) = self.tab_mut(id) {
-                    tab.queue.push_front(message);
+                    tab.session_mut().requeue_front(message);
                 }
                 self.apply_agent_event(id, AgentEvent::Error(error.to_string()));
             }
@@ -195,7 +195,7 @@ impl App {
                     let tab = &mut self.tabs[index];
                     // A queued follow-up may already have started on this
                     // tab; do not let the old job's finish overwrite it.
-                    if tab.cancel.is_none() {
+                    if !tab.transcript_snapshot().is_running() {
                         let status = match state {
                             JobState::Running => TabStatus::Running,
                             JobState::Done => TabStatus::Done,
@@ -258,9 +258,8 @@ impl App {
 
     fn add_subagent_tab(&mut self, info: SubagentTabInfo) {
         let mut tab = AgentTab::new(info.name, info.role);
-        tab.session_mut().set_status(TabStatus::Running);
+        tab.session_mut().adopt_running_turn(info.cancel);
         tab.runtime = Some(info.runtime);
-        tab.cancel = Some(info.cancel);
         tab.session_id = info.session_id;
         tab.session_dir = info.session_dir;
         tab.model = info.model;
@@ -296,15 +295,15 @@ impl App {
         let Some(index) = self.tab_index(id) else {
             return;
         };
-        let tab = &self.tabs[index];
-        if tab.is_main() || tab.is_running() {
+        let snapshot = self.tabs[index].transcript_snapshot();
+        if self.tabs[index].is_main() || snapshot.is_running() {
             return;
         }
-        let status = tab.transcript_snapshot().status;
+        let status = snapshot.status;
         if !matches!(status, TabStatus::Done | TabStatus::Failed) {
             return;
         }
-        if !tab.queue.is_empty()
+        if snapshot.has_queued_messages()
             || self
                 .pending_dispatches
                 .iter()
@@ -314,7 +313,7 @@ impl App {
             self.pending_auto_close.remove(&id);
             return;
         }
-        let successful = status == TabStatus::Done && !tab.interrupted;
+        let successful = status == TabStatus::Done && !snapshot.interrupted;
         if !mode.should_close(successful) {
             self.pending_auto_close.remove(&id);
             return;

@@ -2305,7 +2305,8 @@ mod tests {
             running("call-a", "cargo test"),
             running("call-b", "rg --files"),
         ]);
-        tab.cancel = Some(tokio_util::sync::CancellationToken::new());
+        tab.session_mut()
+            .set_cancel_for_test(Some(tokio_util::sync::CancellationToken::new()));
 
         let busy = build_transcript_rows(&tab, 100);
         let busy_rows = busy.plain_rows();
@@ -3166,7 +3167,8 @@ mod tests {
         failed.finish(outcome_with_lines(&["boom".to_string()], 101));
         let mut tab = tool_tab(failed.clone());
         tab.session_mut().record_retry(retry_from(&failed));
-        tab.cancel = Some(tokio_util::sync::CancellationToken::new());
+        tab.session_mut()
+            .set_cancel_for_test(Some(tokio_util::sync::CancellationToken::new()));
         tab.session_mut().expand_call("call-1".to_string());
 
         let artifact = build_transcript_rows(&tab, 80);

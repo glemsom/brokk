@@ -5,15 +5,16 @@
 //! control, and overlays mutate through [`TabSession`] and read through
 //! [`TabSessionSnapshot`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use ratatui::style::Style;
+use tokio_util::sync::CancellationToken;
 
 use super::theme;
 use super::transcript::{tool_block_body, tool_call_failed, RetryCall, ToolCard};
 use crate::agent::{AgentEvent, INTERRUPTED_NOTICE};
-use crate::attachment::Attachment;
+use crate::attachment::{self, Attachment};
 use crate::bash::BashOutcome;
 use crate::provider::{Usage, UsagePurpose};
 
@@ -38,6 +39,52 @@ pub struct TranscriptBlock {
     pub kind: BlockKind,
     /// Body text; assistant bodies are rendered as markdown.
     pub body: String,
+}
+
+/// One user message waiting for a busy tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedMessage {
+    /// The typed text (may be empty for an image-only message).
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+}
+
+impl QueuedMessage {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// First line of the message, for the pending chip.
+    pub fn preview(&self) -> &str {
+        self.text.lines().next().unwrap_or_default()
+    }
+}
+
+/// Receipt for a queued message, used for the busy-queue chip status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuedSummary {
+    pub pending: usize,
+    pub images: usize,
+}
+
+fn user_block_body(text: &str, attachments: &[Attachment]) -> String {
+    let mut body = text.to_string();
+    for attachment in attachments {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&format!(
+            "[attachment: {} · {} · {}x{}]",
+            attachment.mime,
+            attachment::human_bytes(attachment.bytes as u64),
+            attachment.width,
+            attachment.height
+        ));
+    }
+    body
 }
 
 /// Subtle lifecycle marker on an agent tab.
@@ -115,11 +162,14 @@ pub struct TabEventOutcome {
     pub scroll: bool,
     /// Mark the terminal chrome interrupted (interrupt notice).
     pub interrupted: bool,
-    /// The turn completed; the shell clears cancellation, dispatches the queue,
-    /// and checks auto-close eligibility.
+    /// The turn completed; the shell dispatches the queued message and checks
+    /// auto-close eligibility.
     pub turn_finished: bool,
     /// Assistant block whose local markdown images need recording.
     pub assistant: Option<CompletedAssistant>,
+    /// Next queued message drained on turn completion, for dispatch by the
+    /// shell after the tab's transcript state was updated.
+    pub queued: Option<QueuedMessage>,
 }
 
 /// Read-only view of one tab's transcript and usage state for rendering,
@@ -143,6 +193,9 @@ pub struct TabSessionSnapshot<'a> {
     pub tokens_out: u64,
     pub usage_reported: bool,
     pub elapsed: Option<Duration>,
+    pub queue: &'a VecDeque<QueuedMessage>,
+    pub interrupted: bool,
+    cancel: Option<&'a CancellationToken>,
 }
 
 impl<'a> TabSessionSnapshot<'a> {
@@ -179,6 +232,26 @@ impl<'a> TabSessionSnapshot<'a> {
     /// Whether any tool call has started but not yet finished.
     pub fn has_active_tool_calls(&self) -> bool {
         self.active_tool_calls > 0
+    }
+
+    /// Whether a turn is live and cancellable.
+    pub fn is_running(&self) -> bool {
+        self.cancel.is_some()
+    }
+
+    /// Whether the running turn's cancellation token has been triggered.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|cancel| cancel.is_cancelled())
+    }
+
+    /// The live cancellation token, when a turn is running.
+    pub fn cancel_token(&self) -> Option<&'a CancellationToken> {
+        self.cancel
+    }
+
+    /// Whether the tab has queued messages waiting for dispatch.
+    pub fn has_queued_messages(&self) -> bool {
+        !self.queue.is_empty()
     }
 
     /// The tab's activity line: the tracked first meaningful line, falling
@@ -235,6 +308,9 @@ pub struct TabSession {
     usage_reported: bool,
     run_started: Option<Instant>,
     elapsed: Option<Duration>,
+    queue: VecDeque<QueuedMessage>,
+    cancel: Option<CancellationToken>,
+    interrupted: bool,
 }
 
 impl Default for TabSession {
@@ -264,6 +340,9 @@ impl TabSession {
             usage_reported: false,
             run_started: None,
             elapsed: None,
+            queue: VecDeque::new(),
+            cancel: None,
+            interrupted: false,
         }
     }
 
@@ -288,6 +367,9 @@ impl TabSession {
             tokens_out: self.tokens_out,
             usage_reported: self.usage_reported,
             elapsed: self.elapsed,
+            queue: &self.queue,
+            interrupted: self.interrupted,
+            cancel: self.cancel.as_ref(),
         }
     }
 
@@ -296,6 +378,72 @@ impl TabSession {
     pub fn begin_turn(&mut self, now: Instant) {
         self.run_started = Some(now);
         self.set_status(TabStatus::Running);
+    }
+
+    /// Admits an accepted turn: clears the interrupted marker, installs its
+    /// cancellation token, and begins its status/elapsed window.
+    pub fn admit_turn(&mut self, cancel: CancellationToken, now: Instant) {
+        self.interrupted = false;
+        self.cancel = Some(cancel);
+        self.begin_turn(now);
+    }
+
+    /// Marks a subagent tab running with the job's cancellation token without
+    /// anchoring an elapsed window.
+    pub fn adopt_running_turn(&mut self, cancel: CancellationToken) {
+        self.cancel = Some(cancel);
+        self.set_status(TabStatus::Running);
+    }
+
+    /// Cancels the live turn and marks the tab interrupted. Returns whether a
+    /// turn was running.
+    pub fn interrupt_turn(&mut self) -> bool {
+        let Some(cancel) = self.cancel.clone() else {
+            return false;
+        };
+        cancel.cancel();
+        self.interrupted = true;
+        true
+    }
+
+    /// Cancels a live turn for tab removal and drops its queued follow-ups.
+    /// Returns whether a live turn was cancelled.
+    pub fn cancel_for_close(&mut self) -> bool {
+        let Some(cancel) = self.cancel.clone() else {
+            return false;
+        };
+        cancel.cancel();
+        self.queue.clear();
+        true
+    }
+
+    /// Clears the welcome block and appends a submitted user message with its
+    /// attachments.
+    pub fn submit_message(&mut self, text: &str, attachments: Vec<Attachment>) -> usize {
+        self.clear_welcome();
+        let body = user_block_body(text, &attachments);
+        self.push_block_with_attachments(BlockKind::User, body, attachments)
+    }
+
+    /// Appends a plain user message block.
+    pub fn push_user_message(&mut self, text: impl Into<String>) -> usize {
+        self.push_block(BlockKind::User, text)
+    }
+
+    /// Queues a follow-up message while the tab is busy, preserving FIFO order
+    /// and returning the pending count/image count for the busy chip status.
+    pub fn queue_message(&mut self, message: QueuedMessage) -> QueuedSummary {
+        let images = message.attachments.len();
+        self.queue.push_back(message);
+        QueuedSummary {
+            pending: self.queue.len(),
+            images,
+        }
+    }
+
+    /// Restores a failed dispatch at the front of this tab's queue.
+    pub fn requeue_front(&mut self, message: QueuedMessage) {
+        self.queue.push_front(message);
     }
 
     /// Applies one agent turn event to this tab and returns the app-level
@@ -363,7 +511,17 @@ impl TabSession {
                     self.turns_used = turns;
                 }
                 self.refresh_elapsed(now);
+                self.cancel = None;
                 self.finish_turn();
+                let queued = self.queue.pop_front();
+                if let Some(message) = &queued {
+                    self.push_block_with_attachments(
+                        BlockKind::User,
+                        user_block_body(&message.text, &message.attachments),
+                        message.attachments.clone(),
+                    );
+                }
+                outcome.queued = queued;
                 outcome.scroll = true;
                 outcome.turn_finished = true;
             }
@@ -389,6 +547,11 @@ impl TabSession {
         if purpose == UsagePurpose::Normal {
             self.context_used = usage.input_tokens.saturating_add(usage.output_tokens) as usize;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cancel_for_test(&mut self, cancel: Option<CancellationToken>) {
+        self.cancel = cancel;
     }
 
     #[cfg(test)]
@@ -631,11 +794,11 @@ impl TabSession {
         self.bump();
     }
 
-    /// Removes the last block when it is the user block matching `prompt`.
+    /// Restores a failed submit by removing the matching trailing user block.
     ///
-    /// This mirrors the legacy failed-submit restore: pop the block only,
-    /// leaving index-keyed maps and the revision untouched.
-    pub fn undo_user_block(&mut self, prompt: &str) -> bool {
+    /// This mirrors the legacy restore: pop the block only, leaving index-keyed
+    /// maps and the revision untouched.
+    pub fn restore_failed_submit(&mut self, prompt: &str) -> bool {
         let matches = self
             .blocks
             .last()
@@ -987,14 +1150,14 @@ mod tests {
     }
 
     #[test]
-    fn undo_user_block_restores_failed_submit_state_like_legacy() {
+    fn restore_failed_submit_matches_legacy_pop_only_behavior() {
         let mut session = TabSession::new();
         let index =
             session.push_block_with_attachments(BlockKind::User, "prompt", vec![attachment("img")]);
         let revision = session.snapshot().revision;
-        assert!(!session.undo_user_block("other"));
+        assert!(!session.restore_failed_submit("other"));
         assert_eq!(session.snapshot().revision, revision);
-        assert!(session.undo_user_block("prompt"));
+        assert!(session.restore_failed_submit("prompt"));
         assert!(session.snapshot().blocks.is_empty());
         assert!(
             session.snapshot().block_attachments.contains_key(&index),
@@ -1340,5 +1503,152 @@ mod tests {
         assert_advanced(&session, "finish_turn");
         session.clear_transcript();
         assert_advanced(&session, "clear_transcript");
+    }
+
+    #[test]
+    fn submit_and_queue_preserve_order_image_only_messages_and_summary() {
+        let mut session = TabSession::new();
+        session.push_block(BlockKind::Welcome, "welcome");
+        let index = session.submit_message("first", Vec::new());
+        assert_eq!(index, 0);
+        let snapshot = session.snapshot();
+        assert!(!snapshot.is_welcome());
+        assert_eq!(snapshot.blocks[0].kind, BlockKind::User);
+        assert_eq!(snapshot.blocks[0].body, "first");
+
+        assert_eq!(
+            session.queue_message(QueuedMessage::text("second")),
+            QueuedSummary {
+                pending: 1,
+                images: 0
+            }
+        );
+        let image_only = QueuedMessage {
+            text: String::new(),
+            attachments: vec![attachment("queued-img")],
+        };
+        assert_eq!(
+            session.queue_message(image_only.clone()),
+            QueuedSummary {
+                pending: 2,
+                images: 1
+            }
+        );
+        let snapshot = session.snapshot();
+        assert!(snapshot.has_queued_messages());
+        assert_eq!(snapshot.queue.len(), 2);
+        assert_eq!(snapshot.queue.front().unwrap().text, "second");
+        assert_eq!(snapshot.queue.back(), Some(&image_only));
+
+        let restored = QueuedMessage::text("restored");
+        session.requeue_front(restored.clone());
+        assert_eq!(session.snapshot().queue.front(), Some(&restored));
+        assert_eq!(session.snapshot().queue.len(), 3);
+
+        let image_index = session.submit_message("", vec![attachment("only-image")]);
+        let snapshot = session.snapshot();
+        assert!(snapshot.blocks[image_index].body.contains("[attachment:"));
+        assert_eq!(
+            snapshot.block_attachments.get(&image_index).unwrap()[0].id,
+            "only-image"
+        );
+    }
+
+    #[test]
+    fn done_event_drains_next_queued_message_and_clears_cancellation() {
+        let start = Instant::now();
+        let mut session = TabSession::new();
+        let cancel = CancellationToken::new();
+        session.admit_turn(cancel.clone(), start);
+        session.push_user_message("first");
+        let queued_image = attachment("follow-up-img");
+        let second = QueuedMessage {
+            text: "second".to_string(),
+            attachments: vec![queued_image.clone()],
+        };
+        session.queue_message(second.clone());
+        session.queue_message(QueuedMessage::text("third"));
+        assert!(session.snapshot().is_running());
+
+        let outcome = session.apply_event(
+            AgentEvent::Done,
+            start + Duration::from_millis(800),
+            Some(2),
+        );
+        assert!(outcome.turn_finished);
+        assert_eq!(outcome.queued, Some(second));
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.status, TabStatus::Done);
+        assert!(!snapshot.is_running());
+        assert!(!snapshot.is_cancelled());
+        assert_eq!(snapshot.elapsed, Some(Duration::from_millis(800)));
+        assert_eq!(snapshot.queue.len(), 1);
+        assert_eq!(snapshot.queue.front().unwrap().text, "third");
+        let block_index = snapshot.blocks.len() - 1;
+        assert_eq!(snapshot.blocks[block_index].kind, BlockKind::User);
+        assert!(snapshot.blocks[block_index].body.contains("second"));
+        assert!(snapshot.blocks[block_index].body.contains("[attachment:"));
+        assert_eq!(
+            snapshot.block_attachments.get(&block_index).unwrap(),
+            &vec![queued_image]
+        );
+    }
+
+    #[test]
+    fn interrupted_turns_cancel_tokens_and_stay_marked_until_next_admission() {
+        let start = Instant::now();
+        let mut session = TabSession::new();
+        assert!(!session.interrupt_turn());
+        assert!(!session.snapshot().interrupted);
+
+        let first_cancel = CancellationToken::new();
+        session.admit_turn(first_cancel.clone(), start);
+        assert!(session.snapshot().is_running());
+        assert!(session.interrupt_turn());
+        assert!(first_cancel.is_cancelled());
+        assert!(session.snapshot().is_cancelled());
+        assert!(session.snapshot().interrupted);
+
+        session.apply_event(
+            AgentEvent::Notice(INTERRUPTED_NOTICE.to_string()),
+            start,
+            None,
+        );
+        let done = session.apply_event(AgentEvent::Done, start, None);
+        assert!(done.turn_finished);
+        assert!(session.snapshot().interrupted, "Done keeps the marker");
+        assert!(!session.snapshot().is_running());
+
+        let second_cancel = CancellationToken::new();
+        session.admit_turn(second_cancel.clone(), start);
+        let snapshot = session.snapshot();
+        assert!(!snapshot.interrupted, "new admission clears the marker");
+        assert_eq!(snapshot.status, TabStatus::Running);
+        assert!(snapshot.is_running());
+        assert!(!second_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn adopted_running_turn_and_cancel_for_close_track_cancellation_and_queue() {
+        let start = Instant::now();
+        let mut session = TabSession::new();
+        let cancel = CancellationToken::new();
+        session.adopt_running_turn(cancel.clone());
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.status, TabStatus::Running);
+        assert!(snapshot.is_running());
+        assert_eq!(snapshot.elapsed, None, "subagent adoption has no anchor");
+
+        session.queue_message(QueuedMessage::text("queued"));
+        assert!(session.cancel_for_close());
+        assert!(cancel.is_cancelled());
+        assert!(session.snapshot().queue.is_empty());
+        assert!(!session.snapshot().interrupted);
+
+        let mut settled = TabSession::new();
+        assert!(!settled.cancel_for_close());
+        settled.admit_turn(CancellationToken::new(), start);
+        settled.apply_event(AgentEvent::Done, start, None);
+        assert!(!settled.cancel_for_close());
     }
 }

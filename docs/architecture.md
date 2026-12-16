@@ -931,23 +931,35 @@ independent totals starting at zero.
 
 ### Tab session
 
-`src/tui/tab_session.rs` owns one agent tab's transcript and turn-usage state:
-blocks, streaming assistant text, live tool-call cards and their internal
-call/block maps, block attachments, expanded calls, retry calls, tracked
-activity, lifecycle status (`TabStatus`), the wrapping monotonic `revision`
-used by the transcript render cache, and per-tab usage counters
-(`tokens_in`, `tokens_out`, `cached_tokens`, `turns_used`, `context_used`,
+`src/tui/tab_session.rs` owns one agent tab's transcript, turn-admission, and
+usage state: blocks, streaming assistant text, live tool-call cards and their
+internal call/block maps, block attachments, expanded calls, retry calls,
+tracked activity, lifecycle status (`TabStatus`), the wrapping monotonic
+`revision` used by the transcript render cache, queued follow-up messages,
+cancellation/interruption state, and per-tab usage counters (`tokens_in`,
+`tokens_out`, `cached_tokens`, `turns_used`, `context_used`,
 `usage_reported`, and elapsed time). The shell, controller, transcript
 renderer, mission control, and overlays mutate state only through `TabSession`
 and read it only through `TabSessionSnapshot`; the raw fields stay private.
 
 ```rust
-pub struct TabSession { /* private transcript + usage state */ }
+pub struct TabSession { /* private transcript + usage + admission state */ }
+pub struct QueuedMessage { pub text: String, pub attachments: Vec<Attachment> }
+pub struct QueuedSummary { pub pending: usize, pub images: usize }
 
 impl TabSession {
     pub fn new() -> Self;
     pub fn snapshot(&self) -> TabSessionSnapshot<'_>;
     pub fn begin_turn(&mut self, now: Instant);
+    pub fn admit_turn(&mut self, cancel: CancellationToken, now: Instant);
+    pub fn adopt_running_turn(&mut self, cancel: CancellationToken);
+    pub fn interrupt_turn(&mut self) -> bool;
+    pub fn cancel_for_close(&mut self) -> bool;
+    pub fn submit_message(&mut self, text: &str, attachments: Vec<Attachment>) -> usize;
+    pub fn push_user_message(&mut self, text: impl Into<String>) -> usize;
+    pub fn queue_message(&mut self, message: QueuedMessage) -> QueuedSummary;
+    pub fn requeue_front(&mut self, message: QueuedMessage);
+    pub fn restore_failed_submit(&mut self, prompt: &str) -> bool;
     pub fn apply_event(
         &mut self,
         event: AgentEvent,
@@ -970,7 +982,6 @@ impl TabSession {
     pub fn attach_to_block(&mut self, block_index: usize, attachments: Vec<Attachment>);
     pub fn expand_call(&mut self, key: impl Into<String>) -> bool;
     pub fn collapse_call(&mut self, key: &str) -> bool;
-    pub fn undo_user_block(&mut self, prompt: &str) -> bool;
     pub fn set_status(&mut self, status: TabStatus);
     pub fn record_error(&mut self, message: impl Into<String>);
     pub fn record_notice(&mut self, message: impl Into<String>);
@@ -985,6 +996,7 @@ pub struct TabEventOutcome {
     pub interrupted: bool,
     pub turn_finished: bool,
     pub assistant: Option<CompletedAssistant>,
+    pub queued: Option<QueuedMessage>,
 }
 
 pub struct TabSessionSnapshot<'a> {
@@ -1005,6 +1017,8 @@ pub struct TabSessionSnapshot<'a> {
     pub tokens_out: u64,
     pub usage_reported: bool,
     pub elapsed: Option<Duration>,
+    pub queue: &'a VecDeque<QueuedMessage>,
+    pub interrupted: bool,
 }
 
 impl<'a> TabSessionSnapshot<'a> {
@@ -1014,6 +1028,10 @@ impl<'a> TabSessionSnapshot<'a> {
     pub fn find_attachment(&self, id: &str) -> Option<&'a Attachment>;
     pub fn is_welcome(&self) -> bool;
     pub fn has_active_tool_calls(&self) -> bool;
+    pub fn has_queued_messages(&self) -> bool;
+    pub fn is_running(&self) -> bool;
+    pub fn is_cancelled(&self) -> bool;
+    pub fn cancel_token(&self) -> Option<&'a CancellationToken>;
     pub fn activity_line(&self) -> Option<&'a str>;
 }
 ```
@@ -1028,18 +1046,34 @@ Every agent event enters `TabSession::apply_event`, including a closing tab's
 completion event; the shell applies the returned outcome rather than matching
 events against tab fields. `TabEventOutcome` carries the app-level effects the
 shell owns: footer status kind/text, active-tab scroll request, interrupt-notice
-chrome flag, turn-completion marker for queue dispatch, closing-tab removal,
-and auto-close eligibility, and a committed assistant block needing local
-markdown-image attachment. Turn events apply streamed text, assistant
-completion, tool cards/retries/activity, errors, notices, completion, turn
-counts, and usage. Usage accumulates `tokens_in`/`tokens_out`/`cached_tokens`
-with saturating adds, updates elapsed from the turn's start anchor, sets the
-context gauge only for `UsagePurpose::Normal`, and still adds compaction spend
-totals without overwriting the task context gauge. `AgentEvent::Done` uses the
-runtime turn total when supplied and updates elapsed; `begin_turn` anchors the
-elapsed window and marks the tab running. Model, context-window, and turn-cap
-fields live on `AgentTab`; the event-updated usage counters and elapsed window
-live in `TabSession`.
+chrome flag, turn-completion marker for closing-tab removal and auto-close
+eligibility, a committed assistant block needing local markdown-image
+attachment, and the drained queued message for dispatch. Turn events apply
+streamed text, assistant completion, tool cards/retries/activity, errors,
+notices, completion, turn counts, and usage. Usage accumulates
+`tokens_in`/`tokens_out`/`cached_tokens` with saturating adds, updates elapsed
+from the turn's start anchor, sets the context gauge only for
+`UsagePurpose::Normal`, and still adds compaction spend totals without
+overwriting the task context gauge. `AgentEvent::Done` uses the runtime turn
+total when supplied, updates elapsed, clears cancellation, appends the next
+queued user block with its attachments, and returns that message in
+`TabEventOutcome::queued`. Model, context-window, and turn-cap fields live on
+`AgentTab`; the event-updated usage counters and elapsed window live in
+`TabSession`.
+
+Queue ownership and turn admission stay deep in the tab-session interface:
+`submit_message` clears the welcome block and appends the user block with
+attachments; `queue_message`/`requeue_front` maintain per-tab FIFO order
+(including image-only messages) and return the pending/image counts for the
+busy chip; `admit_turn` installs the cancellation token, clears interruption,
+and anchors running status/elapsed time; `adopt_running_turn` attaches a
+subagent job token without resetting its elapsed anchor; `interrupt_turn`
+cancels and marks interrupted until the next admitted turn; `cancel_for_close`
+cancels a live turn and drops queued follow-ups for removal. The shell still
+validates vision/attachments, builds the runtime, and forwards its events.
+`AgentTab` keeps tab identity, runtime, job-finished marker, session identity,
+model, context-window, turn-cap, and skills fields and exposes `session_mut()`
+for mutations and `transcript_snapshot()` for reads.
 
 Every mutation goes through `TabSession`; operations that change transcript
 state advance `revision`, while no-op operations (unknown tool-call completion,
@@ -1048,13 +1082,12 @@ completion) do not. Usage-only and turn-count events do not reparse the
 transcript. `clear_welcome` clears only blocks and block attachments like the
 legacy welcome clear; `remove_first_block` drops stale index-0 entries and
 rebases all index-keyed state (including `block:<index>` expansion keys).
-`undo_user_block` retains the legacy failed-submit restore behavior (pop the
-matching block only, without touching attachments or revision). `AgentTab`
-keeps tab identity, runtime, cancellation, queue, model, context-window, and
-turn-cap fields and exposes `session_mut()` for mutations and
-`transcript_snapshot()` for reads. Behavior tests for every event variant,
-usage accumulation, streaming, completion, tool cards, retries, attachments,
-expansion, activity, status, and revision live beside the module.
+`restore_failed_submit` retains the legacy failed-submit restore behavior (pop
+the matching block only, without touching attachments or revision). Behavior
+tests for every event variant, usage accumulation, queueing, dispatch on
+completion, failed-submit restoration, interrupted turns, streaming,
+completion, tool cards, retries, attachments, expansion, activity, status, and
+revision live beside the module.
 
 ### tui
 

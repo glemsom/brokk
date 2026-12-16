@@ -34,7 +34,7 @@ pub mod theme;
 pub mod transcript;
 pub mod trust_panel;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -51,7 +51,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 use unicode_width::UnicodeWidthStr;
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
@@ -79,7 +78,7 @@ use crate::tui::transcript::{
 };
 use crate::tui::trust_panel::TrustInfo;
 
-pub use crate::tui::tab_session::{BlockKind, TabStatus, TranscriptBlock};
+pub use crate::tui::tab_session::{BlockKind, QueuedMessage, TabStatus, TranscriptBlock};
 pub use crate::tui::transcript::{build_transcript_rows, tool_block_body, wrap_text};
 #[cfg(test)]
 pub(crate) use crate::tui::transcript::{error_heading, plain_row, wrap_line_spans};
@@ -127,28 +126,6 @@ pub struct TuiDeps {
     /// Explicit config file written by the settings pane (the `--config`
     /// override). `None` means [`Config::save`], which honors `BROKK_CONFIG`.
     pub config_path: Option<PathBuf>,
-}
-
-/// One user message waiting for a busy tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueuedMessage {
-    /// The typed text (may be empty for an image-only message).
-    pub text: String,
-    pub attachments: Vec<Attachment>,
-}
-
-impl QueuedMessage {
-    pub fn text(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            attachments: Vec::new(),
-        }
-    }
-
-    /// First line of the message, for the pending chip.
-    pub fn preview(&self) -> &str {
-        self.text.lines().next().unwrap_or_default()
-    }
 }
 
 /// Stable identity for one agent tab.
@@ -204,20 +181,10 @@ pub struct AgentTab {
     session: TabSession,
     /// Lazily created agent runtime.
     pub runtime: Option<AgentRuntime>,
-    /// Cancellation token for the running turn, if any.
-    pub cancel: Option<CancellationToken>,
-    /// Messages submitted while this tab's agent was busy, oldest first.
-    ///
-    /// Queues are per tab: switching tabs switches which chip is visible, and
-    /// each turn completion drains only its own tab's queue.
-    pub queue: VecDeque<QueuedMessage>,
     /// Whether this subagent tab's manager job has reported its terminal
     /// `Finished` event. Follow-up turns reuse the same runtime, so completion
     /// auto-close waits for this flag before closing on a later `Done`.
     pub job_finished: bool,
-    /// Whether the current/last turn was interrupted (Esc). Cancelled turns are
-    /// settled but never count as successful for auto-close.
-    pub interrupted: bool,
     /// Session GUID of this tab's own session.
     pub session_id: String,
     /// Session temp directory of this tab's own session.
@@ -252,10 +219,7 @@ impl AgentTab {
             role: role.into(),
             session: TabSession::new(),
             runtime: None,
-            cancel: None,
-            queue: VecDeque::new(),
             job_finished: false,
-            interrupted: false,
             session_id: String::new(),
             session_dir: PathBuf::new(),
             model: String::new(),
@@ -307,12 +271,13 @@ impl AgentTab {
     /// runtime's transient busy flag: `run_turn` emits `Done` before clearing
     /// `busy`, so a close in that window must be treated as already settled.
     pub fn is_running(&self) -> bool {
-        self.cancel.is_some()
+        self.transcript_snapshot().is_running()
     }
 
     /// Whether a turn is running in this tab.
     pub fn is_busy(&self) -> bool {
-        self.cancel.is_some() || self.runtime.as_ref().is_some_and(AgentRuntime::is_busy)
+        self.transcript_snapshot().is_running()
+            || self.runtime.as_ref().is_some_and(AgentRuntime::is_busy)
     }
 
     /// This tab's cumulative input tokens, or `—` before usage arrives.
@@ -1321,14 +1286,9 @@ impl App {
             return;
         }
 
-        let (name, cancel) = {
-            let tab = &self.tabs[index];
-            (tab.name.clone(), tab.cancel.clone())
-        };
-        if let Some(cancel) = cancel {
+        let name = self.tabs[index].name.clone();
+        if self.tabs[index].session_mut().cancel_for_close() {
             self.closing_tabs.insert(id);
-            cancel.cancel();
-            self.tabs[index].queue.clear();
             self.discard_tab_targets(id);
             if index == self.active_tab {
                 self.reset_tab_view(true, true);
@@ -1692,9 +1652,7 @@ impl App {
                     self.zoom_rect = None;
                     return AppAction::None;
                 }
-                if let Some(cancel) = self.tabs[self.active_tab].cancel.clone() {
-                    cancel.cancel();
-                    self.tabs[self.active_tab].interrupted = true;
+                if self.tabs[self.active_tab].session_mut().interrupt_turn() {
                     self.chrome_interrupted = true;
                     self.set_status("interrupting…", Duration::from_secs(2));
                 }
@@ -1757,11 +1715,10 @@ impl App {
                     }
                 }
                 if !text.trim().is_empty() || !self.attachments.is_empty() {
-                    let body = user_block_body(&text, &self.attachments);
                     let recorded = self.attachments.clone();
-                    let session = self.tabs[self.active_tab].session_mut();
-                    session.clear_welcome();
-                    session.push_block_with_attachments(BlockKind::User, body, recorded);
+                    self.tabs[self.active_tab]
+                        .session_mut()
+                        .submit_message(&text, recorded);
                     self.scroll_to_end();
                     AppAction::Submit(text)
                 } else {
@@ -1852,7 +1809,7 @@ impl App {
         };
         self.tabs[index]
             .session_mut()
-            .push_block(BlockKind::User, prompt.clone());
+            .push_user_message(prompt.clone());
 
         self.ensure_runtime(index);
         if let Some(runtime) = &self.tabs[index].runtime {
@@ -1864,27 +1821,17 @@ impl App {
     /// Queues `message` on the active tab without starting a turn.
     fn enqueue_message(&mut self, text: String, attachments: Vec<Attachment>) {
         let index = self.active_tab;
-        let pending = {
-            let tab = &mut self.tabs[index];
-            tab.queue.push_back(QueuedMessage {
-                text: text.clone(),
-                attachments,
-            });
-            tab.queue.len()
-        };
+        let summary = self.tabs[index]
+            .session_mut()
+            .queue_message(QueuedMessage { text, attachments });
         self.scroll_to_end();
-        let images = self.tabs[index]
-            .queue
-            .back()
-            .map(|message| message.attachments.len())
-            .unwrap_or(0);
-        let suffix = if images > 0 {
-            format!(" · {images} image(s)")
+        let suffix = if summary.images > 0 {
+            format!(" · {} image(s)", summary.images)
         } else {
             String::new()
         };
         self.set_status(
-            format!("queued · {pending} pending{suffix}"),
+            format!("queued · {} pending{suffix}", summary.pending),
             Duration::from_secs(2),
         );
     }
@@ -2477,7 +2424,7 @@ impl App {
 
         self.tabs[index]
             .session_mut()
-            .push_block(BlockKind::User, prompt.clone());
+            .push_user_message(prompt.clone());
         self.scroll_to_end();
         AppAction::Submit(prompt)
     }
@@ -2657,8 +2604,6 @@ impl App {
         // follow-up (bad image/vision off) leaves any deferred auto-close and
         // cancelled marker intact.
         self.pending_auto_close.remove(&id);
-        self.tabs[index].interrupted = false;
-
         for attachment in &attachments {
             let _ = self
                 .deps
@@ -2674,8 +2619,9 @@ impl App {
                 ));
         }
 
-        self.tabs[index].cancel = Some(handle.cancel.clone());
-        self.tabs[index].session_mut().begin_turn(Instant::now());
+        self.tabs[index]
+            .session_mut()
+            .admit_turn(handle.cancel.clone(), Instant::now());
         self.chrome_interrupted = false;
         if index == self.active_tab {
             self.set_status("thinking…", Duration::from_secs(2));
@@ -2700,7 +2646,9 @@ impl App {
     /// composer text.
     pub fn restore_after_failed_submit(&mut self, prompt: String) {
         let index = self.active_tab;
-        self.tabs[index].session_mut().undo_user_block(&prompt);
+        self.tabs[index]
+            .session_mut()
+            .restore_failed_submit(&prompt);
         self.composer.insert_text(&prompt);
         self.scroll_to_end();
     }
@@ -2748,23 +2696,8 @@ impl App {
         if outcome.interrupted {
             self.chrome_interrupted = true;
         }
-        if outcome.turn_finished {
-            let queued = {
-                let tab = &mut self.tabs[index];
-                tab.cancel = None;
-                let queued = tab.queue.pop_front();
-                if let Some(message) = &queued {
-                    tab.session_mut().push_block_with_attachments(
-                        BlockKind::User,
-                        user_block_body(&message.text, &message.attachments),
-                        message.attachments.clone(),
-                    );
-                }
-                queued
-            };
-            if let Some(message) = queued {
-                self.pending_dispatches.push((id, message));
-            }
+        if let Some(message) = outcome.queued {
+            self.pending_dispatches.push((id, message));
         }
         if outcome.scroll && is_active && self.follow_tail {
             self.scroll_to_end();
@@ -3241,7 +3174,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.viewport = frame.area();
     let rows_wanted = app.composer.rows();
     let attachment_rows = u16::from(!app.attachments.is_empty());
-    let queue_rows = u16::from(!app.active().queue.is_empty());
+    let queue_rows = u16::from(app.active().transcript_snapshot().has_queued_messages());
     let chip_rows = attachment_rows + queue_rows;
     // Pixel chrome floats the shell on a desk: one cell of margin on each
     // side at comfortable sizes, so the cards' shadows can fade sideways.
@@ -3739,23 +3672,6 @@ fn status_style(text: &str) -> Style {
 ///
 /// The transcript never embeds image bytes; the visible block names each
 /// attachment and its stored origin.
-fn user_block_body(text: &str, attachments: &[Attachment]) -> String {
-    let mut body = text.to_string();
-    for attachment in attachments {
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
-        }
-        body.push_str(&format!(
-            "[attachment: {} · {} · {}x{}]",
-            attachment.mime,
-            attachment::human_bytes(attachment.bytes as u64),
-            attachment.width,
-            attachment.height
-        ));
-    }
-    body
-}
-
 fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     let area = areas.composer_input;
     if area.width < 8 || area.height < 2 {
@@ -4043,11 +3959,11 @@ fn render_queue_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let tab = app.active();
-    let Some(preview) = tab.queue.front() else {
+    let snapshot = app.active().transcript_snapshot();
+    let Some(preview) = snapshot.queue.front() else {
         return;
     };
-    let count = tab.queue.len();
+    let count = snapshot.queue.len();
     let images = preview.attachments.len();
     let suffix = if images > 0 {
         format!("  ·  {images} image(s)")
@@ -4110,6 +4026,7 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::TempDir;
     use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
 
     fn fixed_deps() -> TuiDeps {
         let root = std::env::temp_dir().join("brokk-tui-tests");
@@ -4353,12 +4270,7 @@ mod tests {
     fn push_user_image(app: &mut App, text: &str, attachment: Attachment) {
         let tab = &mut app.tabs[0];
         tab.session_mut().clear_transcript();
-        let index = tab.transcript_snapshot().blocks.len();
-        tab.session_mut().push_block(
-            BlockKind::User,
-            user_block_body(text, std::slice::from_ref(&attachment)),
-        );
-        tab.session_mut().attach_to_block(index, vec![attachment]);
+        tab.session_mut().submit_message(text, vec![attachment]);
         app.scroll_to_end();
     }
 
@@ -5468,7 +5380,9 @@ mod tests {
     fn reduced_motion_freezes_the_busy_spinner() {
         let mut app = sample_app();
         app.deps.config.write().unwrap().terminal.motion = MotionMode::Reduced;
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
 
         let first = draw(&mut app, 120, 40);
         assert!(first.contains("● working"), "{first}");
@@ -6223,7 +6137,7 @@ mod tests {
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
         app.activate_tab(1);
         // Let the follow-up land as a fresh turn rather than the busy queue.
-        app.tabs[1].cancel = None;
+        app.tabs[1].session_mut().set_cancel_for_test(None);
 
         for ch in "/deploy fix".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -7846,12 +7760,12 @@ mod tests {
             z: 1,
         };
         assert_eq!(app.activate_hitbox(&stale), AppAction::None);
-        assert_eq!(app.tabs[0].queue.len(), 1);
+        assert_eq!(app.tabs[0].transcript_snapshot().queue.len(), 1);
         assert_eq!(provider.count(), 1, "duplicate concurrent turn");
 
         provider.release.notify_one();
         let _ = drain_turn(&mut app, &mut rx).await;
-        assert!(app.tabs[0].queue.is_empty());
+        assert!(app.tabs[0].transcript_snapshot().queue.is_empty());
         let dispatches = app.drain_pending_dispatches();
         assert_eq!(dispatches.len(), 1);
         assert!(dispatches[0].1.text.contains("false"), "{dispatches:?}");
@@ -7898,10 +7812,7 @@ mod tests {
             AppAction::None
         );
         assert!(
-            app.tabs[0]
-                .cancel
-                .as_ref()
-                .is_some_and(|cancel| cancel.is_cancelled()),
+            app.tabs[0].transcript_snapshot().is_cancelled(),
             "Esc did not cancel the retried turn"
         );
 
@@ -8005,7 +7916,7 @@ mod tests {
             .iter()
             .any(|block| block.kind == BlockKind::Notice
                 && block.body == crate::agent::INTERRUPTED_NOTICE));
-        assert!(app.tabs[0].cancel.is_none());
+        assert!(!app.tabs[0].transcript_snapshot().is_running());
     }
 
     #[test]
@@ -8191,7 +8102,9 @@ mod tests {
         );
 
         let cancel = CancellationToken::new();
-        app.tabs[0].cancel = Some(cancel.clone());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(cancel.clone()));
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
         assert!(cancel.is_cancelled());
@@ -8203,7 +8116,9 @@ mod tests {
         let mut app = sample_app();
         assert_eq!(app.chrome_state(), ChromeState::Idle);
 
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         assert_eq!(app.chrome_state(), ChromeState::Thinking);
 
         app.tabs[0]
@@ -8214,7 +8129,7 @@ mod tests {
         app.tabs[0]
             .session_mut()
             .finish_tool_call("call-1", tool_outcome());
-        app.tabs[0].cancel = None;
+        app.tabs[0].session_mut().set_cancel_for_test(None);
         app.tabs[0].session_mut().set_status(TabStatus::Failed);
         assert_eq!(app.chrome_state(), ChromeState::Error);
 
@@ -8231,7 +8146,7 @@ mod tests {
     fn chrome_state_tracks_interruption_and_reset() {
         let mut app = sample_app();
         let cancel = CancellationToken::new();
-        app.tabs[0].cancel = Some(cancel);
+        app.tabs[0].session_mut().set_cancel_for_test(Some(cancel));
         app.tabs[0].session_mut().set_status(TabStatus::Running);
 
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
@@ -8239,7 +8154,7 @@ mod tests {
 
         // The interruption notice and Done keep the interrupted state visible
         // until the next turn starts.
-        app.tabs[0].cancel = None;
+        app.tabs[0].session_mut().set_cancel_for_test(None);
         app.apply_agent_event(
             app.tabs[0].id,
             AgentEvent::Notice(crate::agent::INTERRUPTED_NOTICE.to_string()),
@@ -8294,9 +8209,11 @@ mod tests {
 
         // Unfocused completion notifies exactly once.
         app.note_focus(false);
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         app.sync_chrome(&mut emitter, t0 + Duration::from_secs(2));
-        app.tabs[0].cancel = None;
+        app.tabs[0].session_mut().set_cancel_for_test(None);
         app.tabs[0].session_mut().set_status(TabStatus::Done);
         app.sync_chrome(&mut emitter, t0 + Duration::from_secs(3));
 
@@ -8310,7 +8227,9 @@ mod tests {
     #[test]
     fn submitting_while_busy_queues_and_clears_the_composer() {
         let mut app = sample_app();
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         for ch in "do not lose me".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
@@ -8319,8 +8238,16 @@ mod tests {
 
         assert_eq!(action, AppAction::None);
         assert!(app.composer.is_empty());
-        assert_eq!(app.tabs[0].queue.len(), 1);
-        assert_eq!(app.tabs[0].queue.front().unwrap().text, "do not lose me");
+        assert_eq!(app.tabs[0].transcript_snapshot().queue.len(), 1);
+        assert_eq!(
+            app.tabs[0]
+                .transcript_snapshot()
+                .queue
+                .front()
+                .unwrap()
+                .text,
+            "do not lose me"
+        );
         assert!(!app.tabs[0]
             .transcript_snapshot()
             .blocks
@@ -8332,16 +8259,28 @@ mod tests {
     #[test]
     fn done_dispatches_the_next_queued_message_and_clears_the_chip() {
         let mut app = sample_app();
-        app.tabs[0].queue.push_back(QueuedMessage::text("second"));
-        app.tabs[0].queue.push_back(QueuedMessage::text("third"));
+        app.tabs[0]
+            .session_mut()
+            .queue_message(QueuedMessage::text("second"));
+        app.tabs[0]
+            .session_mut()
+            .queue_message(QueuedMessage::text("third"));
         let _ = draw(&mut app, 100, 30);
         let busy_text = draw(&mut app, 100, 30);
         assert!(busy_text.contains("2 queued"), "{busy_text}");
 
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
-        assert_eq!(app.tabs[0].queue.len(), 1);
-        assert_eq!(app.tabs[0].queue.front().unwrap().text, "third");
+        assert_eq!(app.tabs[0].transcript_snapshot().queue.len(), 1);
+        assert_eq!(
+            app.tabs[0]
+                .transcript_snapshot()
+                .queue
+                .front()
+                .unwrap()
+                .text,
+            "third"
+        );
         let dispatches = app.drain_pending_dispatches();
         assert_eq!(
             dispatches,
@@ -8365,10 +8304,14 @@ mod tests {
     fn queues_and_chips_are_isolated_per_tab() {
         let mut app = sample_app();
         let mut second = AgentTab::new("researcher", "subagent");
-        second.cancel = Some(CancellationToken::new());
+        second
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         app.tabs.push(second);
 
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         for ch in "for main".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
@@ -8380,12 +8323,28 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert_eq!(app.tabs[0].queue.front().unwrap().text, "for main");
-        assert_eq!(app.tabs[1].queue.front().unwrap().text, "for sub");
+        assert_eq!(
+            app.tabs[0]
+                .transcript_snapshot()
+                .queue
+                .front()
+                .unwrap()
+                .text,
+            "for main"
+        );
+        assert_eq!(
+            app.tabs[1]
+                .transcript_snapshot()
+                .queue
+                .front()
+                .unwrap()
+                .text,
+            "for sub"
+        );
 
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
-        assert!(app.tabs[0].queue.is_empty());
-        assert_eq!(app.tabs[1].queue.len(), 1);
+        assert!(app.tabs[0].transcript_snapshot().queue.is_empty());
+        assert_eq!(app.tabs[1].transcript_snapshot().queue.len(), 1);
         assert_eq!(
             app.drain_pending_dispatches(),
             vec![(app.tabs[0].id, QueuedMessage::text("for main"))]
@@ -8401,7 +8360,9 @@ mod tests {
     #[test]
     fn shift_enter_inserts_a_newline_even_while_busy() {
         let mut app = sample_app();
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         for ch in "line one".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
@@ -8412,7 +8373,7 @@ mod tests {
         }
 
         assert_eq!(app.composer.text(), "line one\nline two");
-        assert!(app.tabs[0].queue.is_empty());
+        assert!(app.tabs[0].transcript_snapshot().queue.is_empty());
     }
 
     #[test]
@@ -8910,11 +8871,11 @@ mod tests {
     fn pending_chip_snapshot() {
         let mut app = sample_app();
         app.tabs[0]
-            .queue
-            .push_back(QueuedMessage::text("run the tests"));
+            .session_mut()
+            .queue_message(QueuedMessage::text("run the tests"));
         app.tabs[0]
-            .queue
-            .push_back(QueuedMessage::text("then commit"));
+            .session_mut()
+            .queue_message(QueuedMessage::text("then commit"));
 
         let text = draw(&mut app, 100, 30);
         insta::assert_snapshot!("composer_pending_chip", text);
@@ -9855,8 +9816,17 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(action, AppAction::None);
-        assert_eq!(app.tabs[0].queue.len(), 1);
-        assert_eq!(app.tabs[0].queue.front().unwrap().attachments.len(), 1);
+        assert_eq!(app.tabs[0].transcript_snapshot().queue.len(), 1);
+        assert_eq!(
+            app.tabs[0]
+                .transcript_snapshot()
+                .queue
+                .front()
+                .unwrap()
+                .attachments
+                .len(),
+            1
+        );
         assert_eq!(provider.count(), 1, "no second concurrent turn");
         assert!(app.composer.is_empty());
 
@@ -9870,7 +9840,7 @@ mod tests {
             done = matches!(event, AgentEvent::Done);
             app.apply_agent_event(index, event);
         }
-        assert!(app.tabs[0].queue.is_empty());
+        assert!(app.tabs[0].transcript_snapshot().queue.is_empty());
 
         let dispatches = app.drain_pending_dispatches();
         assert_eq!(dispatches.len(), 1);
@@ -9979,7 +9949,7 @@ mod tests {
         assert_eq!(app.tabs[1].role, "subagent");
         assert_eq!(app.tabs[1].transcript_snapshot().status, TabStatus::Running);
         assert!(app.tabs[1].runtime.is_some());
-        assert!(app.tabs[1].cancel.is_some());
+        assert!(app.tabs[1].transcript_snapshot().is_running());
         assert_eq!(
             app.tabs[1].transcript_snapshot().blocks[0].kind,
             BlockKind::User
@@ -10007,7 +9977,7 @@ mod tests {
             event: AgentEvent::Done,
         });
         assert_eq!(app.tabs[1].transcript_snapshot().status, TabStatus::Done);
-        assert!(app.tabs[1].cancel.is_none());
+        assert!(!app.tabs[1].transcript_snapshot().is_running());
     }
 
     #[test]
@@ -10042,15 +10012,17 @@ mod tests {
         let info = subagent_info(&app, "job-3", "follow up later");
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
         app.activate_tab(1);
-        app.tabs[1].cancel = Some(CancellationToken::new());
+        app.tabs[1]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
 
         for ch in "follow up".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(action, AppAction::None);
-        assert_eq!(app.tabs[1].queue.len(), 1);
-        assert!(app.tabs[0].queue.is_empty());
+        assert_eq!(app.tabs[1].transcript_snapshot().queue.len(), 1);
+        assert!(app.tabs[0].transcript_snapshot().queue.is_empty());
 
         app.apply_subagent_event(SubagentUiEvent::Event {
             id: "job-3".to_string(),
@@ -10190,12 +10162,14 @@ mod tests {
         let second = app.tabs[2].id;
 
         app.activate_tab_id(second);
-        app.tabs[2].cancel = Some(CancellationToken::new());
+        app.tabs[2]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         for ch in "follow b".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.tabs[2].queue.len(), 1);
+        assert_eq!(app.tabs[2].transcript_snapshot().queue.len(), 1);
 
         app.apply_agent_event(second, AgentEvent::Done);
         app.remove_tab(first).unwrap();
@@ -10209,7 +10183,7 @@ mod tests {
             .iter()
             .find(|tab| tab.id == second)
             .expect("surviving tab");
-        assert!(tab.queue.is_empty());
+        assert!(tab.transcript_snapshot().queue.is_empty());
         assert!(tab
             .transcript_snapshot()
             .blocks
@@ -10527,8 +10501,8 @@ mod tests {
         )));
         let id = app.tabs[1].id;
         app.tabs[1]
-            .queue
-            .push_back(QueuedMessage::text("queued follow-up"));
+            .session_mut()
+            .queue_message(QueuedMessage::text("queued follow-up"));
 
         app.apply_agent_event(id, AgentEvent::Done);
         app.apply_subagent_event(SubagentUiEvent::Finished {
@@ -10593,7 +10567,7 @@ mod tests {
             state: crate::subagent::JobState::Done,
         });
         assert!(app.pending_auto_close.contains(&id));
-        assert!(app.tabs[1].interrupted);
+        assert!(app.tabs[1].transcript_snapshot().interrupted);
 
         {
             let mut config = app
@@ -10615,10 +10589,10 @@ mod tests {
             "a rejected follow-up must not cancel the deferred close"
         );
         assert!(
-            app.tabs[1].interrupted,
+            app.tabs[1].transcript_snapshot().interrupted,
             "a rejected follow-up must not clear the cancelled marker"
         );
-        assert!(app.tabs[1].cancel.is_none());
+        assert!(!app.tabs[1].transcript_snapshot().is_running());
     }
 
     #[test]
@@ -10795,8 +10769,8 @@ mod tests {
         let tab_id = app.tabs[1].id;
         app.activate_tab(1);
         app.tabs[1]
-            .queue
-            .push_back(QueuedMessage::text("discard me"));
+            .session_mut()
+            .queue_message(QueuedMessage::text("discard me"));
         app.pending_dispatches
             .push((tab_id, QueuedMessage::text("discard pending")));
         app.toasts.push("stale toast", "body", tab_id);
@@ -10818,7 +10792,7 @@ mod tests {
         assert!(cancel.is_cancelled(), "the running job must be cancelled");
         assert_eq!(app.tab_index(tab_id), Some(1), "tab stays until settle");
         assert!(
-            app.tabs[1].queue.is_empty(),
+            app.tabs[1].transcript_snapshot().queue.is_empty(),
             "queued follow-ups are discarded"
         );
         assert!(app.pending_dispatches.is_empty());
@@ -10856,8 +10830,8 @@ mod tests {
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
         let tab_id = app.tabs[1].id;
         app.tabs[1]
-            .queue
-            .push_back(QueuedMessage::text("must not dispatch"));
+            .session_mut()
+            .queue_message(QueuedMessage::text("must not dispatch"));
         app.tabs[1].job_finished = true;
         app.closing_tabs.insert(tab_id);
 
@@ -11003,7 +10977,7 @@ mod tests {
         assert!(app.tabs[1].runtime.as_ref().unwrap().is_busy());
 
         app.apply_agent_event(tab_id, AgentEvent::Done);
-        assert!(app.tabs[1].cancel.is_none());
+        assert!(!app.tabs[1].transcript_snapshot().is_running());
         assert!(
             app.tabs[1].runtime.as_ref().unwrap().is_busy(),
             "the runtime is still in its post-Done busy window"
@@ -11098,7 +11072,9 @@ mod tests {
         let subagent_cancel = info.cancel.clone();
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
         let main_cancel = CancellationToken::new();
-        app.tabs[0].cancel = Some(main_cancel.clone());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(main_cancel.clone()));
 
         app.activate_tab(1);
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
@@ -12027,8 +12003,9 @@ mod tests {
 
         app.start_turn("answer".to_string(), &tx).unwrap();
         let cancel = app.tabs[0]
-            .cancel
-            .clone()
+            .transcript_snapshot()
+            .cancel_token()
+            .cloned()
             .expect("a started turn has a cancellation token");
 
         // Stream one delta, then interrupt: the turn must commit the partial
