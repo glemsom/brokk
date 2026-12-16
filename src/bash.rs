@@ -43,12 +43,14 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+use crate::provider::ToolDefinition;
 use crate::sandbox::{Sandbox, DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_SECS};
 use crate::session::{Session, TranscriptEvent};
 
@@ -70,6 +72,22 @@ const READ_CHUNK: usize = 64 * 1024;
 /// optional per-call `timeout` in seconds. The description is the model's only
 /// documentation of cwd, capture, timeouts, and exit codes.
 pub fn tool_definition() -> serde_json::Value {
+    static VIEW: OnceLock<serde_json::Value> = OnceLock::new();
+    VIEW.get_or_init(|| {
+        let tool = tool();
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": tool.name.as_str(),
+                "description": tool.description.as_str(),
+                "parameters": tool.parameters.clone(),
+            }
+        })
+    })
+    .clone()
+}
+
+fn build_tool() -> ToolDefinition {
     let max_timeout = format_number_with_commas(MAX_TIMEOUT_SECS);
     let description = format!(
         "Run a bash command. The working directory is the workspace. \
@@ -86,30 +104,33 @@ pub fn tool_definition() -> serde_json::Value {
         "Per-call timeout in seconds, from 1 to {max_timeout} seconds. \
     Defaults to {DEFAULT_TIMEOUT_SECS} seconds. Choose only what the workload needs."
     );
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "description": description,
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "The bash command to execute."
-                    },
-                    "timeout": {
-                        "type": "integer",
-                        "description": timeout_description,
-                        "minimum": 1,
-                        "maximum": MAX_TIMEOUT_SECS
-                    }
+    ToolDefinition {
+        name: "bash".to_string(),
+        description,
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "The bash command to execute."
                 },
-                "required": ["command"],
-                "additionalProperties": false
-            }
-        }
-    })
+                "timeout": {
+                    "type": "integer",
+                    "description": timeout_description,
+                    "minimum": 1,
+                    "maximum": MAX_TIMEOUT_SECS
+                }
+            },
+            "required": ["command"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// The `bash` provider tool definition, built once for every runtime request.
+pub fn tool() -> &'static ToolDefinition {
+    static TOOL: OnceLock<ToolDefinition> = OnceLock::new();
+    TOOL.get_or_init(build_tool)
 }
 
 fn format_number_with_commas(value: u64) -> String {
@@ -499,6 +520,17 @@ mod tests {
             .await
             .unwrap()
         }
+    }
+
+    #[test]
+    fn bash_tool_definition_is_constructed_once() {
+        let first = tool();
+        let second = tool();
+        assert!(std::ptr::eq(first, second));
+        let definition = tool_definition();
+        assert_eq!(first.name, "bash");
+        assert_eq!(first.description, definition["function"]["description"]);
+        assert_eq!(first.parameters, definition["function"]["parameters"]);
     }
 
     #[test]

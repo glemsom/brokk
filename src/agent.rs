@@ -1,52 +1,20 @@
-//! Agent loop, turn state, streaming, and interrupt.
+//! Public agent runtime facade: [`AgentRuntime`], [`AgentParams`],
+//! [`AgentEvent`], and [`AgentHandle`].
 //!
-//! One [`AgentRuntime`] represents one agent. A user prompt appends the user
-//! message, then loops: each iteration streams one provider response, runs any
-//! `bash` tool calls sequentially, and continues until the model produces a
-//! final answer with no tool calls. Each provider response is one *agent turn*
-//! for the session turn counter and cap; a prompt with tool round trips
-//! consumes one agent turn per round trip. There is deliberately no separate
-//! per-turn cap on tool calls: the session turn cap and the context-window
-//! estimate are the runaway guards.
-//!
-//! The provider config, turn cap, and context window are snapshotted once at
-//! the start of every user prompt and the provider is built once, so changing
-//! the model in the settings pane applies to the next prompt (never
-//! mid-prompt). The same cancellation token reaches the provider stream and
-//! every `bash` child;
-//! Esc therefore stops the stream and kills the whole process group, keeping
-//! partial output on screen and in the transcript.
-//!
-//! Errors never panic the runtime: provider, network, and harness failures are
-//! recorded, emitted as [`AgentEvent::Error`], and followed by
-//! [`AgentEvent::Done`]. A new turn can start immediately afterwards.
+//! `AgentRuntime` delegates turn execution and shared runtime state to
+//! `crate::turn`. See `docs/architecture.md` for the agent and turn contracts.
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use anyhow::anyhow;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::bash::{self, BashCall, BashOutcome};
-use crate::compaction;
+use crate::bash::BashOutcome;
 use crate::config::{Config, ProviderConfig};
-use crate::conversation::Conversation;
-use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
-
-use crate::estimator::{
-    compaction_eligible, compaction_threshold, context_estimate, context_percent,
-    context_threshold, estimate_messages_tokens,
-};
-use crate::provider::{
-    is_provider_context_overflow, ChatMessage, Provider, ProviderRequest, Role, StreamEvent,
-    ToolCall, ToolDefinition, Usage, UsagePurpose,
-};
+use crate::provider::{ChatMessage, Provider, Usage, UsagePurpose};
 use crate::sandbox::Sandbox;
-use crate::session::{Session, TranscriptEvent};
-use crate::working_context::{
-    CompactionBegin, CompactionOutcome, CompactionSummary, EditOutcome, WorkingContext,
-};
+use crate::session::Session;
+use crate::turn::RuntimeCore;
 
 /// Builds a provider from the current configuration and session.
 pub type ProviderFactory =
@@ -113,13 +81,6 @@ pub enum AgentEvent {
     Done,
 }
 
-/// The emitted notice that marks a turn stopped early (Esc).
-const INTERRUPTED_NOTICE: &str = "interrupted";
-
-/// The marker appended to a committed segment on the interruption path. The
-/// bracket keeps it readable as markup rather than as something the model said.
-const INTERRUPTED_MARKER: &str = "[interrupted]";
-
 /// A running (or finished) turn.
 pub struct AgentHandle {
     /// Stream of events for this turn.
@@ -130,66 +91,18 @@ pub struct AgentHandle {
     pub join: tokio::task::JoinHandle<()>,
 }
 
-#[derive(Debug)]
-struct AgentState {
-    /// Agent turns (provider requests) started by this runtime.
-    turns_used: u32,
-    busy: bool,
-    next_seq: usize,
-    /// Authoritative token base from the last API usage plus the history
-    /// length it covered.
-    usage_base: Option<(u64, usize)>,
-    /// Cumulative provider-reported token totals for this runtime.
-    usage_totals: UsageTotals,
-    /// Runtime creation instant, used for the meter's wall-clock elapsed time.
-    started: Instant,
-    /// Skills catalog most recently delivered to the model (initially the one
-    /// in `initial_context`, then updated whenever a catalog change note is
-    /// appended).
-    delivered_catalog: String,
-    /// Latest skills catalog observed by this runtime. Rescans and new turns
-    /// update this while idle or in flight; it is delivered at the next turn
-    /// boundary so an in-flight prompt is never mutated.
-    current_catalog: String,
-    /// Editable working-context bookkeeping and its provider codec identity.
-    working: WorkingContext,
-}
-
 /// One agent's loop state.
 #[derive(Clone)]
 pub struct AgentRuntime {
-    inner: Arc<Mutex<AgentState>>,
-    params: Box<AgentParams>,
-    /// Live system prompt. It stays byte-stable across turns and skill-catalog
-    /// rescans; only explicit workspace/sandbox/settings updates replace it.
-    system_prompt: Arc<Mutex<String>>,
+    core: RuntimeCore,
 }
 
 impl AgentRuntime {
     /// Creates a runtime with its stable system prompt. The agent is idle until
     /// [`spawn_turn`](Self::spawn_turn).
     pub fn new(params: AgentParams, system_prompt: impl Into<String>) -> Self {
-        let next_seq = next_output_sequence(&params.session);
-        let system_prompt = system_prompt.into();
-        // Seed the runtime's history with its single harness-generated initial
-        // context message. Constructing the conversation places it first in
-        // every provider request, and it never becomes a UI block or audit
-        // transcript event.
-        let conversation = Conversation::new(params.initial_context.clone());
         Self {
-            inner: Arc::new(Mutex::new(AgentState {
-                turns_used: 0,
-                busy: false,
-                next_seq,
-                usage_base: None,
-                usage_totals: UsageTotals::default(),
-                started: Instant::now(),
-                delivered_catalog: params.skills_catalog.clone(),
-                current_catalog: params.skills_catalog.clone(),
-                working: WorkingContext::new(conversation),
-            })),
-            params: Box::new(params),
-            system_prompt: Arc::new(Mutex::new(system_prompt)),
+            core: RuntimeCore::new(params, system_prompt),
         }
     }
 
@@ -198,17 +111,11 @@ impl AgentRuntime {
     /// Used only for explicit workspace/sandbox/settings changes; turns and
     /// skill-catalog rescans never rewrite the stable system prompt.
     pub fn set_system_prompt(&self, prompt: impl Into<String>) {
-        *self
-            .system_prompt
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = prompt.into();
+        self.core.set_system_prompt(prompt.into());
     }
 
     pub fn system_prompt(&self) -> String {
-        self.system_prompt
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.core.system_prompt()
     }
 
     /// Records the latest skills catalog without mutating history or the
@@ -218,7 +125,7 @@ impl AgentRuntime {
     /// compares the new catalog with the last delivered one at the next turn
     /// boundary and appends one compact harness note only when they differ.
     pub fn set_skill_catalog(&self, catalog: impl Into<String>) {
-        self.lock().current_catalog = catalog.into();
+        self.core.set_skill_catalog(catalog.into());
     }
 
     /// Injects an extra leading user message into the conversation history.
@@ -227,11 +134,7 @@ impl AgentRuntime {
     /// the system prompt. Call before [`spawn_turn`](Self::spawn_turn) so the
     /// message precedes the user's turn in the next provider request.
     pub fn inject_user_message(&self, content: impl Into<String>) {
-        let mut state = self.lock();
-        state
-            .working
-            .conversation_mut()
-            .append_user_message(content);
+        self.core.inject_user_message(content.into());
     }
 
     /// Starts one user turn.
@@ -252,38 +155,7 @@ impl AgentRuntime {
         prompt: String,
         attachments: Vec<crate::provider::ImagePart>,
     ) -> anyhow::Result<AgentHandle> {
-        {
-            let mut state = self.lock();
-            if state.busy {
-                return Err(anyhow!("an agent turn is already running"));
-            }
-            state.busy = true;
-        }
-
-        let (tx, rx) = mpsc::unbounded_channel();
-        let cancel = CancellationToken::new();
-        let params = (*self.params).clone();
-        let inner = self.inner.clone();
-        let system_prompt = self.system_prompt.clone();
-        let turn_cancel = cancel.clone();
-        let join = tokio::spawn(async move {
-            run_turn(
-                params,
-                inner,
-                system_prompt,
-                prompt,
-                attachments,
-                turn_cancel,
-                tx,
-            )
-            .await;
-        });
-
-        Ok(AgentHandle {
-            events: rx,
-            cancel,
-            join,
-        })
+        self.core.spawn_turn(prompt, attachments)
     }
 
     /// Swaps the sandbox and system prompt used by subsequent turns.
@@ -292,1000 +164,23 @@ impl AgentRuntime {
     /// description call this on every live runtime so the next turn sees the
     /// new environment without resetting history or the session.
     pub fn update_session(&mut self, sandbox: Arc<Sandbox>, system_prompt: String) {
-        self.set_system_prompt(system_prompt);
-        self.params.sandbox = sandbox;
+        self.core.update_session(sandbox, system_prompt);
     }
 
     pub fn history(&self) -> Vec<ChatMessage> {
-        self.lock().working.conversation().snapshot()
+        self.core.history()
     }
 
     /// Agent turns (provider requests) started this session.
     pub fn turns_used(&self) -> u32 {
-        self.lock().turns_used
+        self.core.turns_used()
     }
 
     pub fn is_busy(&self) -> bool {
-        self.lock().busy
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, AgentState> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.core.is_busy()
     }
 }
 
-impl AgentState {
-    fn sync_context(&mut self, session: &Session, provider: &dyn Provider) {
-        self.working.sync(session, provider);
-    }
-
-    fn adopt_context_edit_if_changed(
-        &mut self,
-        session: &Session,
-        provider: &dyn Provider,
-        vision: bool,
-    ) {
-        let Self {
-            working,
-            usage_base,
-            ..
-        } = self;
-        match working.adopt_edit_if_changed(session, provider, vision) {
-            EditOutcome::Unchanged => {}
-            EditOutcome::Adopted | EditOutcome::Rejected => *usage_base = None,
-            EditOutcome::Corrupted { reason } => {
-                working.recover_corrupted_working_file(session, provider, &reason);
-                *usage_base = None;
-            }
-        }
-    }
-
-    fn revert_rejected_edit(
-        &mut self,
-        session: &Session,
-        provider: &dyn Provider,
-        error_message: &str,
-    ) -> bool {
-        let Self {
-            working,
-            usage_base,
-            ..
-        } = self;
-        let reverted = working.revert_rejected_edit_if_needed(session, provider, error_message);
-        if reverted {
-            *usage_base = None;
-        }
-        reverted
-    }
-
-    fn accept_provider_result(&mut self, session: &Session, provider: &dyn Provider) {
-        let Self { working, .. } = self;
-        working.accept_provider_result(session, provider);
-    }
-
-    /// Appends one compact harness catalog-update note if the latest observed
-    /// catalog differs from the last delivered catalog.
-    ///
-    /// Called only at a turn boundary, before the new user prompt is pushed,
-    /// so in-flight prompts see a stable history and unchanged catalogs are
-    /// silent.
-    fn deliver_catalog_update(&mut self) {
-        if self.current_catalog == self.delivered_catalog {
-            return;
-        }
-        let note = crate::prompt::catalog_update_note(&self.current_catalog);
-        self.working.conversation_mut().append_system_note(note);
-        self.delivered_catalog = self.current_catalog.clone();
-    }
-
-    /// Applies the latest usage snapshot from one provider round trip exactly
-    /// once, and anchors the context estimator to the history length it covered.
-    fn apply_round_usage(&mut self, usage: Option<Usage>) {
-        if let Some(usage) = usage {
-            self.usage_totals.apply(&usage);
-            let total = usage.input_tokens.saturating_add(usage.output_tokens);
-            self.usage_base = Some((total, self.working.conversation().len()));
-        }
-    }
-
-    /// Applies usage from an isolated compaction summary call to the runtime's
-    /// cumulative spend without anchoring the next-request context estimate.
-    fn apply_compaction_usage(&mut self, usage: Usage) {
-        self.usage_totals.apply(&usage);
-    }
-
-    /// Appends one harness-owned status note to the model context.
-    ///
-    /// The note is a `System` message so it is rendered in a non-user position
-    /// by the provider adapters, never emitted as a UI transcript block, and
-    /// never written to the audit transcript. The context figure estimates the
-    /// next provider request, including the note being appended; because the
-    /// formatted number depends on its own token count, it iterates until the
-    /// rendered line and estimate agree.
-    fn append_meter_note(&mut self, system: &str, context_window: usize) {
-        let base_estimate = context_estimate(
-            self.working.conversation().messages(),
-            system,
-            self.usage_base,
-        );
-        let elapsed = self.started.elapsed();
-        let mut context_tokens = base_estimate;
-        for _ in 0..8 {
-            let line = self.render_status_line(context_tokens, context_window, elapsed);
-            let note = ChatMessage::text(Role::System, line.clone());
-            let next = base_estimate + estimate_messages_tokens(std::slice::from_ref(&note));
-            if next == context_tokens {
-                self.working.conversation_mut().append_system_note(line);
-                return;
-            }
-            context_tokens = next;
-        }
-        let line = self.render_status_line(context_tokens, context_window, elapsed);
-        self.working.conversation_mut().append_system_note(line);
-    }
-
-    fn render_status_line(
-        &self,
-        context_tokens: usize,
-        context_window: usize,
-        elapsed: Duration,
-    ) -> String {
-        format_status_line(&MeterSnapshot {
-            turn: self.turns_used,
-            context_tokens,
-            context_window,
-            input_tokens: self.usage_totals.input_tokens,
-            cached_input_tokens: self.usage_totals.cached_input_tokens,
-            output_tokens: self.usage_totals.output_tokens,
-            elapsed,
-        })
-    }
-}
-
-async fn run_turn(
-    params: AgentParams,
-    inner: Arc<Mutex<AgentState>>,
-    system_prompt: Arc<Mutex<String>>,
-    prompt: String,
-    attachments: Vec<crate::provider::ImagePart>,
-    cancel: CancellationToken,
-    tx: mpsc::UnboundedSender<AgentEvent>,
-) {
-    let result = drive_turn(
-        &params,
-        &inner,
-        &system_prompt,
-        &prompt,
-        &attachments,
-        &cancel,
-        &tx,
-    )
-    .await;
-
-    if let Err(message) = result {
-        params
-            .session
-            .record_or_warn(&TranscriptEvent::error(message.clone()));
-        let _ = tx.send(AgentEvent::Error(message));
-    }
-
-    let _ = tx.send(AgentEvent::Done);
-    let mut state = inner
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.busy = false;
-}
-
-/// How one provider round trip ended, before post-round bookkeeping.
-enum RoundEnd {
-    /// The stream and provider task completed normally.
-    Completed,
-    /// The user cancelled the turn.
-    Interrupted,
-    /// The round failed; `interrupted` distinguishes a failed cancellation
-    /// timeout from an ordinary provider/stream failure.
-    Failed { interrupted: bool, message: String },
-}
-
-enum RoundDisposition {
-    Continue,
-    Done,
-}
-
-/// What the next loop iteration is doing relative to the provider turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LoopRetry {
-    /// A normal iteration: count a new agent turn and apply threshold gating.
-    None,
-    /// Retry the same provider turn after reverting a rejected context edit;
-    /// threshold gating stays active and no new turn slot is consumed.
-    EditReverted,
-    /// Retry the same provider turn after overflow-triggered compaction; the
-    /// threshold gate is bypassed for this retry and no new turn slot is used.
-    OverflowCompacted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TurnLoopState {
-    retry: LoopRetry,
-    /// A threshold-triggered compaction attempt has already run since the last
-    /// completed tool round.
-    threshold_compaction_tried: bool,
-}
-
-impl TurnLoopState {
-    fn new() -> Self {
-        Self {
-            retry: LoopRetry::None,
-            threshold_compaction_tried: false,
-        }
-    }
-
-    fn same_turn(&self) -> bool {
-        self.retry != LoopRetry::None
-    }
-}
-
-async fn drive_turn(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    system_prompt: &Arc<Mutex<String>>,
-    prompt: &str,
-    attachments: &[crate::provider::ImagePart],
-    cancel: &CancellationToken,
-    tx: &mpsc::UnboundedSender<AgentEvent>,
-) -> Result<(), String> {
-    // Freeze everything a turn depends on. Settings saved while the turn runs
-    // (even between provider calls) must not change this turn's model, context
-    // window, or provider instance.
-    let (turn_cap, provider_config, context_window) = {
-        let config = params
-            .config
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            config.session_turn_cap,
-            config.provider.clone(),
-            config.provider.context_window,
-        )
-    };
-
-    {
-        let mut state = lock_state(inner);
-        if state.turns_used >= turn_cap {
-            let used = state.turns_used;
-            drop(state);
-            emit_turn_cap_notice(params, tx, used, turn_cap);
-            return Ok(());
-        }
-        // Turn boundary: deliver any catalog change observed since the last
-        // delivered catalog as its own harness context note, before this
-        // turn's user prompt. In-flight providers never see mid-turn changes.
-        state.deliver_catalog_update();
-        if attachments.is_empty() {
-            state.working.conversation_mut().append_user_message(prompt);
-        } else {
-            state
-                .working
-                .conversation_mut()
-                .append_user_message_with_images(prompt, attachments.to_vec());
-        }
-    }
-    params
-        .session
-        .record_or_warn(&TranscriptEvent::user_message(prompt));
-
-    let provider = (params.provider_factory)(&provider_config, &params.session)
-        .map_err(|error| format!("failed to build provider: {error:#}"))?;
-
-    // A provider/wire-format switch invalidates the previous working file.
-    // Re-serialize the current internal context into the new native schema and
-    // overwrite the file before the edit check so a stale edit from the old
-    // schema is never interpreted as the new format.
-    {
-        let mut state = lock_state(inner);
-        let AgentState { working, .. } = &mut *state;
-        working.reserialize_if_codec_changed(&params.session, provider.as_ref(), &provider_config);
-    }
-
-    let mut loop_state = TurnLoopState::new();
-    loop {
-        if cancel.is_cancelled() {
-            commit_assistant_segment(params, inner, tx, "", true, &[]);
-            return Ok(());
-        }
-
-        // Detect and adopt a model edit before building the next request, then
-        // write the current conversation so the working file matches what will
-        // be sent (including any prompt/note appended since the last turn).
-        adopt_context_edit_if_changed(params, inner, provider.as_ref(), provider_config.vision);
-        lock_state(inner).sync_context(&params.session, provider.as_ref());
-
-        let model = provider_config.model.clone();
-        let (history, usage_base) = {
-            let state = lock_state(inner);
-            (state.working.conversation().snapshot(), state.usage_base)
-        };
-
-        let system = lock_prompt(system_prompt);
-        let estimate = context_estimate(&history, &system, usage_base);
-        let iteration_retry = loop_state.retry;
-        let bypass_threshold_gate = iteration_retry == LoopRetry::OverflowCompacted;
-        if !bypass_threshold_gate {
-            let stop_threshold = context_threshold(context_window);
-            let trigger_threshold = compaction_threshold(context_window);
-            if estimate >= trigger_threshold {
-                if !loop_state.threshold_compaction_tried && compaction_eligible(context_window) {
-                    loop_state.threshold_compaction_tried = true;
-                    match attempt_compaction(params, inner, &provider, &provider_config, cancel, tx)
-                        .await
-                    {
-                        CompactionOutcome::Compacted { .. } | CompactionOutcome::EditWon { .. } => {
-                            continue;
-                        }
-                        CompactionOutcome::Failed { reason, .. } => {
-                            tracing::warn!(%reason, "context compaction failed; keeping original context");
-                        }
-                    }
-                }
-                if estimate >= stop_threshold {
-                    let message = format!(
-                        "context window nearly full ({} / {} tokens, {}%) — start a new session",
-                        estimate,
-                        context_window,
-                        context_percent(estimate, context_window)
-                    );
-                    record_notice(params, &message);
-                    let _ = tx.send(AgentEvent::Notice(message));
-                    return Ok(());
-                }
-            }
-        }
-
-        let same_turn = loop_state.same_turn();
-        loop_state.retry = LoopRetry::None;
-        if same_turn {
-            // The retried provider call belongs to the already-started turn; it
-            // does not consume another turn slot or emit a duplicate TurnStarted.
-        } else {
-            let turn = {
-                let mut state = lock_state(inner);
-                if state.turns_used >= turn_cap {
-                    let used = state.turns_used;
-                    drop(state);
-                    emit_turn_cap_notice(params, tx, used, turn_cap);
-                    return Ok(());
-                }
-                state.turns_used += 1;
-                state.turns_used
-            };
-            let _ = tx.send(AgentEvent::TurnStarted(turn));
-        }
-
-        let request = ProviderRequest {
-            model,
-            system: system.clone(),
-            messages: history,
-            tools: vec![bash_tool()],
-        };
-
-        let (stream_tx, mut stream_rx) = mpsc::channel::<anyhow::Result<StreamEvent>>(64);
-        let provider_for_task = provider.clone();
-        let cancel_for_task = cancel.clone();
-        let request_for_task = request.clone();
-        let mut task = tokio::spawn(async move {
-            provider_for_task
-                .stream(request_for_task, stream_tx, cancel_for_task)
-                .await
-        });
-
-        let mut text = String::new();
-        let mut calls: Vec<ToolCall> = Vec::new();
-        let mut usage: Option<Usage> = None;
-        let mut interrupted = false;
-        let mut stream_error: Option<String> = None;
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    interrupted = true;
-                    break;
-                }
-                item = stream_rx.recv() => {
-                    match item {
-                        None => break,
-                        Some(Ok(StreamEvent::TextDelta(delta))) => {
-                            text.push_str(&delta);
-                            let _ = tx.send(AgentEvent::TextDelta(delta));
-                        }
-                        Some(Ok(StreamEvent::Refusal(_))) => {
-                            // Refusal events are consumed only by isolated
-                            // compaction-summary validation; normal turns keep
-                            // their prior behavior and do not surface refusal
-                            // text as assistant output.
-                        }
-                        Some(Ok(StreamEvent::ToolCall(call))) => calls.push(call),
-                        Some(Ok(StreamEvent::Usage(reported))) => {
-                            // Gateways may repeat cumulative usage per chunk;
-                            // keep only the latest snapshot for this round and
-                            // apply it once after the round finishes.
-                            usage = Some(reported);
-                            let _ = tx.send(AgentEvent::Usage(reported));
-                        }
-                        Some(Ok(StreamEvent::Done)) => {}
-                        Some(Err(error)) => {
-                            stream_error = Some(format!("provider stream error: {error:#}"));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let task_result = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
-        // The stream may end (its sender drops) in the same tick the token
-        // fires. Treat an already-cancelled turn as interrupted either way.
-        let interrupted = interrupted || cancel.is_cancelled();
-        let end = match task_result {
-            Err(_) => {
-                task.abort();
-                RoundEnd::Failed {
-                    interrupted,
-                    message: "provider stream did not stop after cancellation".to_string(),
-                }
-            }
-            Ok(_) if interrupted => RoundEnd::Interrupted,
-            Ok(_) if stream_error.is_some() => RoundEnd::Failed {
-                interrupted: false,
-                message: stream_error.expect("checked above"),
-            },
-            Ok(Ok(Ok(()))) => RoundEnd::Completed,
-            Ok(Ok(Err(error))) => RoundEnd::Failed {
-                interrupted: false,
-                message: format!("provider error: {error:#}"),
-            },
-            Ok(Err(join_error)) => RoundEnd::Failed {
-                interrupted: false,
-                message: format!("provider task failed: {join_error}"),
-            },
-        };
-
-        if let RoundEnd::Failed { message, .. } = &end {
-            let overflow = is_provider_context_overflow(message);
-            let mut compaction_retried = false;
-            if overflow && iteration_retry != LoopRetry::OverflowCompacted {
-                match attempt_compaction(params, inner, &provider, &provider_config, cancel, tx)
-                    .await
-                {
-                    CompactionOutcome::Compacted { .. } | CompactionOutcome::EditWon { .. } => {
-                        loop_state.retry = LoopRetry::OverflowCompacted;
-                        compaction_retried = true;
-                    }
-                    CompactionOutcome::Failed { reason, .. } => {
-                        tracing::warn!(%reason, "overflow-triggered compaction failed; keeping original context");
-                    }
-                }
-            }
-            if compaction_retried {
-                continue;
-            }
-            let reverted =
-                lock_state(inner).revert_rejected_edit(&params.session, provider.as_ref(), message);
-            if reverted {
-                loop_state.retry = LoopRetry::EditReverted;
-                continue;
-            }
-        }
-
-        match finish_round(
-            params,
-            inner,
-            system_prompt,
-            provider.as_ref(),
-            tx,
-            cancel,
-            RoundWork {
-                text: &text,
-                calls,
-                usage,
-                end,
-                context_window,
-                vision: provider_config.vision,
-            },
-        )
-        .await
-        {
-            Ok(RoundDisposition::Continue) => {
-                loop_state.threshold_compaction_tried = false;
-            }
-            Ok(RoundDisposition::Done) => return Ok(()),
-            Err(message) => return Err(message),
-        }
-    }
-}
-
-/// One provider round trip's results awaiting post-round bookkeeping.
-struct RoundWork<'a> {
-    text: &'a str,
-    calls: Vec<ToolCall>,
-    usage: Option<Usage>,
-    end: RoundEnd,
-    context_window: usize,
-    vision: bool,
-}
-
-/// The single post-round bookkeeping point for every provider round trip.
-///
-/// Every path that completed (or failed, or was interrupted, or timed out)
-/// after a provider request reaches this function exactly once. It commits the
-/// assistant segment, applies the round's latest usage snapshot once, runs any
-/// tool calls, and appends exactly one harness meter note before returning.
-async fn finish_round(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    system_prompt: &Arc<Mutex<String>>,
-    provider: &dyn Provider,
-    tx: &mpsc::UnboundedSender<AgentEvent>,
-    cancel: &CancellationToken,
-    work: RoundWork<'_>,
-) -> Result<RoundDisposition, String> {
-    let RoundWork {
-        text,
-        calls,
-        usage,
-        end,
-        context_window,
-        vision,
-    } = work;
-    let has_calls = !calls.is_empty();
-    match &end {
-        RoundEnd::Completed if has_calls => {
-            // Commit the narration now, not at end of turn, so it stays above
-            // the tool rows it preceded instead of being painted under them.
-            commit_assistant_segment(params, inner, tx, text, false, &calls);
-        }
-        RoundEnd::Completed => commit_assistant_segment(params, inner, tx, text, false, &[]),
-        RoundEnd::Interrupted => commit_assistant_segment(params, inner, tx, text, true, &[]),
-        RoundEnd::Failed { interrupted, .. } => {
-            commit_assistant_segment(params, inner, tx, text, *interrupted, &[]);
-        }
-    }
-
-    {
-        let mut state = lock_state(inner);
-        state.apply_round_usage(usage);
-    }
-
-    // A provider that completed accepted whatever context was sent, including
-    // a pending model edit. Advance last-good now (before any tool call can
-    // adopt another unverified edit) and reset the rejection retry guard.
-    if matches!(&end, RoundEnd::Completed) {
-        lock_state(inner).accept_provider_result(&params.session, provider);
-    }
-
-    let disposition = match end {
-        RoundEnd::Failed { message, .. } => Err(message),
-        RoundEnd::Interrupted => Ok(RoundDisposition::Done),
-        RoundEnd::Completed if calls.is_empty() => Ok(RoundDisposition::Done),
-        RoundEnd::Completed => {
-            let mut tool_error = None;
-            for call in calls {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                if let Err(error) = run_tool_call(params, inner, tx, call, cancel).await {
-                    tool_error = Some(error);
-                    break;
-                }
-            }
-            if let Some(error) = tool_error {
-                Err(error)
-            } else if cancel.is_cancelled() {
-                commit_assistant_segment(params, inner, tx, "", true, &[]);
-                Ok(RoundDisposition::Done)
-            } else {
-                Ok(RoundDisposition::Continue)
-            }
-        }
-    };
-
-    // A tool call may have edited the working-context file. Detect it before
-    // the harness rewrites the file with the meter note below.
-    adopt_context_edit_if_changed(params, inner, provider, vision);
-    {
-        let system = lock_prompt(system_prompt);
-        let mut state = lock_state(inner);
-        state.append_meter_note(&system, context_window);
-    }
-    lock_state(inner).sync_context(&params.session, provider);
-    disposition
-}
-
-async fn request_summary(
-    provider: &Arc<dyn Provider>,
-    provider_config: &ProviderConfig,
-    input: String,
-    cancel: &CancellationToken,
-) -> CompactionSummary {
-    let request = ProviderRequest {
-        model: provider_config.model.clone(),
-        system: compaction::SUMMARY_SYSTEM_PROMPT.to_string(),
-        messages: vec![ChatMessage::text(Role::User, input)],
-        tools: Vec::new(),
-    };
-    let (stream_tx, mut stream_rx) = mpsc::channel::<anyhow::Result<StreamEvent>>(64);
-    let provider_for_task = provider.clone();
-    let cancel_for_task = cancel.clone();
-    let mut task = tokio::spawn(async move {
-        provider_for_task
-            .stream(request, stream_tx, cancel_for_task)
-            .await
-    });
-
-    let mut run = CompactionSummary {
-        text: String::new(),
-        usage: None,
-        completed: false,
-        called_tools: false,
-        refused: false,
-        interrupted: false,
-        error: None,
-    };
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                run.interrupted = true;
-                break;
-            }
-            item = stream_rx.recv() => {
-                match item {
-                    None => break,
-                    Some(Ok(StreamEvent::TextDelta(delta))) => run.text.push_str(&delta),
-                    Some(Ok(StreamEvent::Refusal(_))) => {
-                        run.refused = true;
-                    }
-                    Some(Ok(StreamEvent::ToolCall(_))) => run.called_tools = true,
-                    Some(Ok(StreamEvent::Usage(reported))) => run.usage = Some(reported),
-                    Some(Ok(StreamEvent::Done)) => run.completed = true,
-                    Some(Err(error)) => {
-                        run.error = Some(format!("summary provider stream error: {error:#}"));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let task_result = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
-    match task_result {
-        Err(_) => {
-            task.abort();
-            if run.error.is_none() && !run.interrupted {
-                run.error =
-                    Some("summary provider stream did not stop after cancellation".to_string());
-            }
-        }
-        Ok(Err(join_error)) => {
-            run.error = Some(format!("summary provider task failed: {join_error}"));
-        }
-        Ok(Ok(Err(error))) => {
-            run.error = Some(format!("summary provider error: {error:#}"));
-        }
-        Ok(Ok(Ok(()))) => {}
-    }
-    if cancel.is_cancelled() {
-        run.interrupted = true;
-    }
-    run
-}
-
-/// Attempts last-resort compaction through the working-context module.
-///
-/// Supplies the isolated summary call and emits reported summary usage.
-async fn attempt_compaction(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    provider: &Arc<dyn Provider>,
-    provider_config: &ProviderConfig,
-    cancel: &CancellationToken,
-    tx: &mpsc::UnboundedSender<AgentEvent>,
-) -> CompactionOutcome {
-    let begin = {
-        let state = lock_state(inner);
-        state.working.begin_compaction(&params.session)
-    };
-    let job = match begin {
-        CompactionBegin::Ready(job) => job,
-        CompactionBegin::EditWon => return CompactionOutcome::EditWon { usage: None },
-        CompactionBegin::Failed(reason) => {
-            return CompactionOutcome::Failed {
-                reason,
-                usage: None,
-            };
-        }
-    };
-    let summary = request_summary(
-        provider,
-        provider_config,
-        job.summary_input().to_string(),
-        cancel,
-    )
-    .await;
-    let outcome = {
-        let mut state = lock_state(inner);
-        let AgentState {
-            working,
-            usage_base,
-            ..
-        } = &mut *state;
-        working.finish_compaction(&params.session, usage_base, provider.as_ref(), job, summary)
-    };
-    if let Some(usage) = outcome.usage() {
-        {
-            let mut state = lock_state(inner);
-            state.apply_compaction_usage(usage);
-        }
-        let _ = tx.send(AgentEvent::UsageWithPurpose {
-            usage,
-            purpose: UsagePurpose::Compaction,
-        });
-    }
-    outcome
-}
-
-/// Detects a model edit to the working-context file by byte hash and delegates
-/// adoption, rejection, and corrupted-file recovery to the working-context module.
-fn adopt_context_edit_if_changed(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    provider: &dyn Provider,
-    vision: bool,
-) {
-    lock_state(inner).adopt_context_edit_if_changed(&params.session, provider, vision)
-}
-
-async fn run_tool_call(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    tx: &mpsc::UnboundedSender<AgentEvent>,
-    call: ToolCall,
-    cancel: &CancellationToken,
-) -> Result<(), String> {
-    let call_id = call.id.clone();
-    let parsed = parse_bash_call(&call.arguments);
-
-    let parsed = match parsed {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            let command = if call.arguments.is_empty() {
-                "<invalid arguments>".to_string()
-            } else {
-                call.arguments.clone()
-            };
-            return invalid_tool_call(params, inner, tx, call_id, command, error);
-        }
-    };
-
-    let timeout_secs = parsed.effective_timeout_secs();
-    let _ = tx.send(AgentEvent::ToolCallStarted {
-        call_id: call_id.clone(),
-        command: parsed.command.clone(),
-        timeout_secs,
-    });
-    params.session.record_or_warn(&TranscriptEvent::tool_call(
-        &call_id,
-        &parsed.command,
-        timeout_secs,
-    ));
-
-    let seq = {
-        let mut state = lock_state(inner);
-        let seq = state.next_seq;
-        state.next_seq += 1;
-        seq
-    };
-
-    let outcome = bash::execute(
-        &params.sandbox,
-        &params.session,
-        &parsed,
-        seq,
-        cancel.clone(),
-    )
-    .await
-    .map_err(|error| format!("bash tool failed: {error:#}"))?;
-
-    params
-        .session
-        .record_or_warn(&outcome.transcript_event(&call_id));
-    {
-        let mut state = lock_state(inner);
-        state
-            .working
-            .conversation_mut()
-            .append_tool_result(call_id.as_str(), outcome.output.as_str());
-    }
-    let _ = tx.send(AgentEvent::ToolCallFinished { call_id, outcome });
-    Ok(())
-}
-
-fn invalid_tool_call(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    tx: &mpsc::UnboundedSender<AgentEvent>,
-    call_id: String,
-    command: String,
-    error: String,
-) -> Result<(), String> {
-    let message = format!("error: {error}");
-    let timeout_secs = crate::sandbox::DEFAULT_TIMEOUT_SECS;
-    let _ = tx.send(AgentEvent::ToolCallStarted {
-        call_id: call_id.clone(),
-        command: command.clone(),
-        timeout_secs,
-    });
-    params.session.record_or_warn(&TranscriptEvent::tool_call(
-        &call_id,
-        &command,
-        timeout_secs,
-    ));
-
-    let outcome = BashOutcome {
-        exit_code: None,
-        signal: None,
-        output: message.clone(),
-        inline: true,
-        path: None,
-        bytes: 0,
-        lines: 0,
-        truncated: false,
-        timed_out: false,
-        interrupted: false,
-        elapsed: Duration::ZERO,
-    };
-    params
-        .session
-        .record_or_warn(&outcome.transcript_event(&call_id));
-    {
-        let mut state = lock_state(inner);
-        state
-            .working
-            .conversation_mut()
-            .append_tool_result(call_id.as_str(), message.as_str());
-    }
-    let _ = tx.send(AgentEvent::ToolCallFinished { call_id, outcome });
-    Ok(())
-}
-
-/// Ends a streamed assistant text segment.
-///
-/// This is the only place an assistant text segment is committed, so every way
-/// a segment can end — narration before tool calls, final answer, interruption,
-/// and a failed provider — records exactly one history message, one transcript
-/// event, and one [`AgentEvent::AssistantComplete`]. A segment is announced to
-/// the UI at most once, and the interruption marker never rides along with the
-/// text: it is a separate notice on the interruption path only.
-///
-/// `calls` carries the tool calls that follow this narration. When there are
-/// any they ride on the same history message, which is what keeps the message
-/// valid for the provider (`tool_calls` must be answered by `tool` results).
-fn commit_assistant_segment(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    tx: &mpsc::UnboundedSender<AgentEvent>,
-    text: &str,
-    interrupted: bool,
-    calls: &[ToolCall],
-) {
-    let trimmed = text.trim();
-    if trimmed.is_empty() && !interrupted {
-        // Nothing was said and no calls follow: no segment to commit.
-        return;
-    }
-
-    let content = if trimmed.is_empty() {
-        INTERRUPTED_MARKER.to_string()
-    } else if interrupted {
-        format!("{text}\n\n{INTERRUPTED_MARKER}")
-    } else {
-        text.to_string()
-    };
-    {
-        let mut state = lock_state(inner);
-        state
-            .working
-            .conversation_mut()
-            .commit_assistant_segment(content.clone(), calls.to_vec());
-    }
-    // The transcript records every committed segment, including an
-    // interruption with no text (its marker is the whole record). The UI is
-    // only told about text that was actually said.
-    params
-        .session
-        .record_or_warn(&TranscriptEvent::assistant_message(&content));
-    if !trimmed.is_empty() {
-        let _ = tx.send(AgentEvent::AssistantComplete(text.to_string()));
-    }
-    if interrupted {
-        let _ = tx.send(AgentEvent::Notice(INTERRUPTED_NOTICE.to_string()));
-    }
-}
-
-fn lock_prompt(system_prompt: &Arc<Mutex<String>>) -> String {
-    system_prompt
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-}
-
-fn lock_state(inner: &Arc<Mutex<AgentState>>) -> std::sync::MutexGuard<'_, AgentState> {
-    inner
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn record_notice(params: &AgentParams, message: &str) {
-    params
-        .session
-        .record_or_warn(&TranscriptEvent::notice(message));
-}
-
-fn emit_turn_cap_notice(
-    params: &AgentParams,
-    tx: &mpsc::UnboundedSender<AgentEvent>,
-    used: u32,
-    cap: u32,
-) {
-    let message = format!("session turn cap reached ({used}/{cap}) — start a new session");
-    record_notice(params, &message);
-    let _ = tx.send(AgentEvent::Notice(message));
-}
-
-#[derive(serde::Deserialize)]
-struct BashArguments {
-    command: String,
-    #[serde(default)]
-    timeout: Option<u64>,
-}
-
-fn parse_bash_call(arguments: &str) -> Result<BashCall, String> {
-    let args: BashArguments = serde_json::from_str(arguments)
-        .map_err(|error| format!("invalid bash arguments: {error}"))?;
-    if args.command.trim().is_empty() {
-        return Err("bash command is empty".to_string());
-    }
-    Ok(BashCall::new(args.command, args.timeout))
-}
-
-/// The single `bash` tool, mapped from the shared JSON definition.
-fn bash_tool() -> ToolDefinition {
-    let definition = bash::tool_definition();
-    let function = &definition["function"];
-    ToolDefinition {
-        name: function["name"].as_str().unwrap_or("bash").to_string(),
-        description: function["description"].as_str().unwrap_or("").to_string(),
-        parameters: function["parameters"].clone(),
-    }
-}
-
-fn next_output_sequence(session: &Session) -> usize {
-    let mut next = 0;
-    if let Ok(entries) = std::fs::read_dir(session.output_dir()) {
-        for entry in entries.flatten() {
-            if let Some(stem) = entry.path().file_stem().and_then(|stem| stem.to_str()) {
-                if let Ok(number) = stem.parse::<usize>() {
-                    next = next.max(number + 1);
-                }
-            }
-        }
-    }
-    next
-}
-
-/// Convenience for tests and tooling: drains a handle until `Done`.
 #[cfg(test)]
 async fn drain(handle: &mut AgentHandle) -> Vec<AgentEvent> {
     let mut events = Vec::new();
@@ -1304,12 +199,16 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::path::PathBuf;
-    use std::sync::RwLock;
-    use std::time::Instant;
+    use std::sync::{Mutex, RwLock};
+    use std::time::{Duration, Instant};
 
+    use anyhow::anyhow;
+
+    use crate::compaction;
     use crate::config::{ProviderConfig, WireFormat};
-    use crate::estimator::estimate_text_tokens;
+    use crate::estimator::{estimate_messages_tokens, estimate_text_tokens};
     use crate::meter::HARNESS_PREFIX;
+    use crate::provider::{ProviderRequest, Role, StreamEvent, ToolCall};
     use crate::sandbox::Posture;
 
     struct Harness {
@@ -5106,6 +4005,10 @@ mod tests {
                 ]),
             ),
             (
+                "provider-error",
+                Script::Error("summary provider failed".to_string()),
+            ),
+            (
                 "tool-calling",
                 Script::Events(vec![
                     text_delta("## Task state\nsummary"),
@@ -5311,6 +4214,25 @@ mod tests {
         assert!(events.contains(&AgentEvent::AssistantComplete(
             "continued from edit".to_string()
         )));
+    }
+
+    #[tokio::test]
+    async fn provider_requests_use_the_static_bash_tool_definition() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![tool_call("call-1", "echo hi"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("done"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+        let mut handle = runtime.spawn_turn("run".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request.tools, vec![crate::bash::tool().clone()]);
+        }
     }
 
     fn wait_until_gone(pid: i32, limit: Duration) -> bool {

@@ -37,8 +37,11 @@ architecture as implemented; product behavior lives in
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
+| `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
-| `src/agent.rs` | agent loop, turn state, streaming, interrupt, isolated compaction summary call and retry disposition |
+| `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
+| `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine |
+| `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, isolated compaction summary call and retry disposition |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
@@ -341,7 +344,7 @@ impl WorkingContext {
 working-context bookkeeping (working-file hash, saved length, last-good
 length, pending-edit and rejection-retry state, preserved tail, codec identity,
 and archive/restore orchestration). Its constructor seeds the internal
-saved-length mark from the conversation length. The agent loop reads and
+saved-length mark from the conversation length. The turn engine reads and
 mutates history only through `conversation()`/`conversation_mut()`, and no
 lifecycle operation accepts a separate history argument from the caller; the
 file and archive helpers are private to the module. Every history mutation
@@ -390,12 +393,12 @@ when the guard is unused; context-overflow errors and unrelated bad requests
 never revert. On revert it preserves the current turn's tail, appends the
 cause-specific `[harness]` note, advances the conversation change counter,
 records `ContextEditReverted` then `ContextRestored`, and rewrites the working file
-(and last-good) through `sync`. The agent clears `usage_base` whenever edit
+(and last-good) through `sync`. The turn engine clears `usage_base` whenever edit
 state or history changed and owns loop retry mechanics; `WorkingContext` owns
 live history.
 
-Compaction orchestration is a two-step seam so the agent supplies the isolated
-provider summary call without owning context files or race checks.
+Compaction orchestration is a two-step seam so the turn engine supplies the
+isolated provider summary call without owning context files or race checks.
 `begin_compaction` verifies the working file still matches the recorded hash
 (otherwise a pending model edit wins), plans a safe cut, and returns a
 `CompactionJob` carrying the serialized summary input and pre-summary
@@ -403,7 +406,7 @@ generation/file-hash snapshot. `finish_compaction` consumes the injected
 `CompactionSummary`: interrupted, errored, refused, tool-calling, empty,
 incomplete, or non-shrinking summaries fail without touching history, files,
 or the transcript, while the outcome still carries reported usage for the
-agent to account and emit as `UsageWithPurpose { purpose: Compaction }`. A
+turn engine to account and emit as `UsageWithPurpose { purpose: Compaction }`. A
 working-file hash mismatch or in-memory generation change before the archive is
 written returns `EditWon`; a concurrent edit after the archive is written rolls
 back by removing the archive. On success it archives the original context
@@ -552,6 +555,7 @@ writable set.
 
 ```rust
 pub fn tool_definition() -> serde_json::Value; // { command: string, timeout?: integer }
+pub fn tool() -> &'static ToolDefinition;      // static definition built once
 
 pub struct BashCall { pub command: String, pub timeout: Option<u64> }
 impl BashCall {
@@ -590,7 +594,7 @@ pub const TIMEOUT_EXIT_CODE: i32 = 124;
 ```
 
 Multiple calls in one model response (one agent turn) are executed
-sequentially by `agent.rs`. The transcript records the exact `BashOutcome`
+sequentially by the turn engine (`src/turn.rs`). The transcript records the exact `BashOutcome`
 content returned to the model.
 
 ### provider
@@ -686,11 +690,17 @@ or `api_key_env` is empty, `GH_TOKEN`, or `GITHUB_TOKEN`. It uses a custom
 secret variable when one is configured, otherwise `GH_TOKEN`, then
 `GITHUB_TOKEN`, and finally `gh auth token`.
 
+Both wire-format adapters delegate streaming to `provider::sse::drive`, which
+owns the HTTP POST with the common bearer/JSON/SSE headers, adapter-supplied
+extra headers, the SSE event loop, cancellation, and stream-termination policy.
+Adapters own their request body shape, wire event decoding, usage parsing, and
+provider-error parsing.
+
 The chat adapter sends `X-Opencode-Session` with the Brokk session id for
 OpenCode Go endpoints (matched by provider name or `opencode.ai` host). The
 Responses adapter does not send that header.
 
-### agent.rs
+### agent.rs and turn.rs
 
 ```rust
 pub type ProviderFactory =
@@ -725,7 +735,7 @@ pub struct AgentHandle {
     pub join: tokio::task::JoinHandle<()>,
 }
 
-pub struct AgentRuntime { /* Arc<Mutex<state>>, params */ }
+pub struct AgentRuntime { /* RuntimeCore in turn.rs */ }
 
 impl AgentRuntime {
     pub fn new(params: AgentParams, system_prompt: impl Into<String>) -> Self;
@@ -744,9 +754,12 @@ impl AgentRuntime {
 }
 ```
 
-One `AgentRuntime` represents one agent (main or subagent). A user prompt
-appends the user message, then loops until the model returns text with no tool
-calls. Each iteration of that loop — one provider request followed by any
+One `AgentRuntime` represents one agent (main or subagent) and is a thin
+public facade over `src/turn.rs`, which owns the runtime core, turn engine, and
+orchestration described in the module table above; the static `bash` tool
+definition is built once in `bash::tool()` and reused across provider requests.
+A user prompt appends the user message, then loops until the model returns text
+with no tool calls. Each iteration of that loop — one provider request followed by any
 returned `bash` calls — is one counted *agent turn*: a prompt with one tool
 round trip consumes two turns. `AgentEvent::TurnStarted(count)` carries each
 new count live. The prompt snapshots the provider config, turn cap, and context
@@ -815,7 +828,7 @@ wording such as invalid role, message, content, or tool call; generic HTTP
 preserving the current turn's appended items, appends a `Role::System`
 `[harness]` note containing the rejection reason, records
 `ContextEditReverted` and `ContextRestored`, rewrites the working file, and
-consumes the single retry guard so the agent can retry the provider call once
+consumes the single retry guard so the turn engine can retry the provider call once
 within the same turn (no extra `TurnStarted`, turn slot, assistant commit,
 usage application, or meter note). A rejection of the restored context is not
 retried again and surfaces through the normal `Error` + `Done` path.
@@ -849,8 +862,19 @@ and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
 (without anchoring `usage_base` or overwriting the task context gauge).
 `WorkingContext::begin_compaction`/`finish_compaction` own validation, race
 checks, archive and file effects, state reset, and the `ContextCompacted` audit
-event; the agent only supplies the isolated summary result and handles its
-retry/disposition. Concurrent model edits or in-memory conversation mutations
+event; the turn engine only supplies the isolated summary result and handles its
+retry/disposition. Ordinary turns and isolated compaction-summary requests share
+one provider-stream consumption path in `src/stream_collector.rs`.
+`collect_stream` owns channel setup, spawning the provider task, cancellation,
+the post-cancel join timeout (aborting a provider that does not stop), and
+round-end classification. Its explicit `CollectorMode` carries consumer-specific
+behavior: ordinary turns forward live `TextDelta`/`Usage` events to the UI and
+ignore refusal/completion markers, while summaries record refusal and `Done`
+and identify their stream errors as summary-call failures. In both modes
+cancellation marks the round interrupted, a failed stream or provider task
+becomes a failed round, and a provider that does not stop within the join
+timeout after cancellation is aborted and reported through the round's existing
+failure/interruption path. Concurrent model edits or in-memory conversation mutations
 during the summary call win: every `Conversation` mutation advances the
 generation, so compaction detects the race without any explicit bump and
 discards its result without archiving or replacing, and the next loop iteration
@@ -876,8 +900,8 @@ Token estimation lives in `src/estimator.rs`, beside the meter:
 `estimate_text_tokens`, `estimate_messages_tokens`, `context_estimate`,
 `context_threshold`, `compaction_eligible`, `compaction_threshold`, and the
 shared `context_percent` / `context_percent_f64` / `context_fraction` helpers
-(public so the agent, compaction, meter, TUI, and tests consume one interface).
-The compaction planner depends on `estimator`, not on the agent loop.
+(public so the turn engine, compaction, meter, TUI, and tests consume one interface).
+The compaction planner depends on `estimator`, not on the turn engine.
 
 After every provider round trip (tool-call round, final reply, interrupt,
 provider error, or a provider that hangs past cancellation) the loop reaches a
