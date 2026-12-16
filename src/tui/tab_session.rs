@@ -6,6 +6,8 @@
 //! [`TabSessionSnapshot`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::style::Style;
@@ -13,10 +15,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::theme;
 use super::transcript::{tool_block_body, tool_call_failed, RetryCall, ToolCard};
-use crate::agent::{AgentEvent, INTERRUPTED_NOTICE};
+use crate::agent::{AgentEvent, AgentRuntime, INTERRUPTED_NOTICE};
 use crate::attachment::{self, Attachment};
 use crate::bash::BashOutcome;
+use crate::config::AutoCloseMode;
 use crate::provider::{Usage, UsagePurpose};
+use crate::subagent::{JobState, SubagentTabInfo};
+
+const MAIN_ROLE: &str = "main orchestrator";
 
 /// The type of a transcript block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,9 +178,27 @@ pub struct TabEventOutcome {
     pub queued: Option<QueuedMessage>,
 }
 
-/// Read-only view of one tab's transcript and usage state for rendering,
-/// mission control, and telemetry surfaces.
-#[derive(Debug, Clone, Copy)]
+/// Eligibility disposition for the subagent auto-close policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoCloseDisposition {
+    /// Main, running, or non-terminal tabs keep any existing deferral state.
+    Inapplicable,
+    /// Policy/queue state disqualifies the tab; clear any deferral.
+    Cancelled,
+    /// Eligible, but the tab is active: defer until the user switches away.
+    Deferred,
+    /// Eligible and inactive: remove the tab now.
+    CloseNow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabKind {
+    Main,
+    Subagent,
+}
+
+/// Read-only view of one tab's transcript, lifecycle, and usage state.
+#[derive(Clone, Copy)]
 pub struct TabSessionSnapshot<'a> {
     pub blocks: &'a [TranscriptBlock],
     pub streaming: Option<&'a str>,
@@ -194,8 +218,33 @@ pub struct TabSessionSnapshot<'a> {
     pub usage_reported: bool,
     pub elapsed: Option<Duration>,
     pub interrupted: bool,
+    pub name: &'a str,
+    pub role: &'a str,
+    pub session_id: &'a str,
+    pub session_dir: &'a Path,
+    pub model: &'a str,
+    pub context_window: usize,
+    pub turn_cap: u32,
+    pub skills: &'a [(String, char)],
+    kind: TabKind,
+    runtime: Option<&'a AgentRuntime>,
+    job_finished: bool,
+    auto_close_deferred: bool,
     queue: &'a VecDeque<QueuedMessage>,
     cancel: Option<&'a CancellationToken>,
+}
+
+impl fmt::Debug for TabSessionSnapshot<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TabSessionSnapshot")
+            .field("name", &self.name)
+            .field("status", &self.status)
+            .field("revision", &self.revision)
+            .field("blocks", &self.blocks.len())
+            .field("queue", &self.queue.len())
+            .field("runtime", &self.runtime.is_some())
+            .finish()
+    }
 }
 
 impl<'a> TabSessionSnapshot<'a> {
@@ -237,6 +286,71 @@ impl<'a> TabSessionSnapshot<'a> {
     /// Whether a turn is live and cancellable.
     pub fn is_running(&self) -> bool {
         self.cancel.is_some()
+    }
+
+    pub fn is_main(&self) -> bool {
+        self.kind == TabKind::Main
+    }
+
+    pub fn is_subagent(&self) -> bool {
+        !self.is_main()
+    }
+
+    pub fn is_settled(&self) -> bool {
+        !self.is_running() && matches!(self.status, TabStatus::Done | TabStatus::Failed)
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.status == TabStatus::Done
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.status == TabStatus::Failed
+    }
+
+    pub fn is_interrupted(&self) -> bool {
+        self.interrupted
+    }
+
+    pub fn job_finished(&self) -> bool {
+        self.job_finished
+    }
+
+    pub fn auto_close_deferred(&self) -> bool {
+        self.auto_close_deferred
+    }
+
+    pub fn runtime(&self) -> Option<&'a AgentRuntime> {
+        self.runtime
+    }
+
+    pub fn auto_close_disposition(
+        &self,
+        mode: AutoCloseMode,
+        active: bool,
+        has_pending_dispatch: bool,
+    ) -> AutoCloseDisposition {
+        if mode == AutoCloseMode::Off {
+            return AutoCloseDisposition::Cancelled;
+        }
+        if self.is_main() || self.is_running() {
+            return AutoCloseDisposition::Inapplicable;
+        }
+        if !matches!(self.status, TabStatus::Done | TabStatus::Failed) {
+            return AutoCloseDisposition::Inapplicable;
+        }
+        if self.has_queued_messages() || has_pending_dispatch {
+            return AutoCloseDisposition::Cancelled;
+        }
+        let successful = self.is_done() && !self.is_interrupted();
+        if !mode.should_close(successful) {
+            return AutoCloseDisposition::Cancelled;
+        }
+        if active {
+            AutoCloseDisposition::Deferred
+        } else {
+            AutoCloseDisposition::CloseNow
+        }
     }
 
     #[cfg(test)]
@@ -294,9 +408,21 @@ pub(crate) struct TelemetrySeed {
     pub elapsed: Duration,
 }
 
-/// The privately owned transcript state of one agent tab.
-#[derive(Debug, Clone)]
+/// The privately owned state of one agent tab.
+#[derive(Clone)]
 pub struct TabSession {
+    kind: TabKind,
+    name: String,
+    role: String,
+    session_id: String,
+    session_dir: PathBuf,
+    model: String,
+    context_window: usize,
+    turn_cap: u32,
+    skills: Vec<(String, char)>,
+    runtime: Option<AgentRuntime>,
+    job_finished: bool,
+    auto_close_deferred: bool,
     blocks: Vec<TranscriptBlock>,
     streaming: Option<String>,
     tool_blocks: HashMap<String, usize>,
@@ -320,6 +446,19 @@ pub struct TabSession {
     interrupted: bool,
 }
 
+impl fmt::Debug for TabSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let snapshot = self.snapshot();
+        f.debug_struct("TabSession")
+            .field("name", &snapshot.name)
+            .field("status", &snapshot.status)
+            .field("revision", &snapshot.revision)
+            .field("blocks", &snapshot.blocks.len())
+            .field("queue", &snapshot.queue.len())
+            .finish()
+    }
+}
+
 impl Default for TabSession {
     fn default() -> Self {
         Self::new()
@@ -329,6 +468,18 @@ impl Default for TabSession {
 impl TabSession {
     pub fn new() -> Self {
         Self {
+            kind: TabKind::Subagent,
+            name: String::new(),
+            role: String::new(),
+            session_id: String::new(),
+            session_dir: PathBuf::new(),
+            model: String::new(),
+            context_window: 0,
+            turn_cap: 0,
+            skills: Vec::new(),
+            runtime: None,
+            job_finished: false,
+            auto_close_deferred: false,
             blocks: Vec::new(),
             streaming: None,
             tool_blocks: HashMap::new(),
@@ -353,6 +504,32 @@ impl TabSession {
         }
     }
 
+    pub fn with_identity(name: impl Into<String>, role: impl Into<String>) -> Self {
+        let mut session = Self::new();
+        session.name = name.into();
+        session.role = role.into();
+        session
+    }
+
+    pub fn main_tab() -> Self {
+        let mut session = Self::with_identity("main", MAIN_ROLE);
+        session.kind = TabKind::Main;
+        session
+    }
+
+    pub fn from_subagent(info: SubagentTabInfo) -> Self {
+        let mut session = Self::with_identity(info.name, info.role);
+        session.session_id = info.session_id;
+        session.session_dir = info.session_dir;
+        session.model = info.model;
+        session.context_window = info.context_window;
+        session.turn_cap = info.turn_cap;
+        session.runtime = Some(info.runtime);
+        session.adopt_running_turn(info.cancel);
+        session.push_block(BlockKind::User, info.prompt);
+        session
+    }
+
     /// The single read-only view consumed by transcript rendering, mission
     /// control, and other read-only surfaces.
     pub fn snapshot(&self) -> TabSessionSnapshot<'_> {
@@ -374,10 +551,101 @@ impl TabSession {
             tokens_out: self.tokens_out,
             usage_reported: self.usage_reported,
             elapsed: self.elapsed,
-            queue: &self.queue,
             interrupted: self.interrupted,
+            name: &self.name,
+            role: &self.role,
+            session_id: &self.session_id,
+            session_dir: &self.session_dir,
+            model: &self.model,
+            context_window: self.context_window,
+            turn_cap: self.turn_cap,
+            skills: &self.skills,
+            kind: self.kind,
+            runtime: self.runtime.as_ref(),
+            job_finished: self.job_finished,
+            auto_close_deferred: self.auto_close_deferred,
+            queue: &self.queue,
             cancel: self.cancel.as_ref(),
         }
+    }
+
+    pub fn set_session_identity(&mut self, session_id: String, session_dir: PathBuf) {
+        self.set_session_id(session_id);
+        self.set_session_dir(session_dir);
+    }
+
+    pub fn set_session_id(&mut self, session_id: String) {
+        self.session_id = session_id;
+    }
+
+    pub fn set_session_dir(&mut self, session_dir: PathBuf) {
+        self.session_dir = session_dir;
+    }
+
+    pub fn set_model(&mut self, model: impl Into<String>) {
+        self.model = model.into();
+    }
+
+    pub fn set_context_window(&mut self, context_window: usize) {
+        self.context_window = context_window;
+    }
+
+    pub fn set_turn_cap(&mut self, turn_cap: u32) {
+        self.turn_cap = turn_cap;
+    }
+
+    pub fn update_limits(
+        &mut self,
+        model: impl Into<String>,
+        context_window: usize,
+        turn_cap: u32,
+    ) {
+        self.model = model.into();
+        self.context_window = context_window;
+        self.turn_cap = turn_cap;
+    }
+
+    pub fn set_runtime(&mut self, runtime: AgentRuntime) {
+        self.runtime = Some(runtime);
+    }
+
+    pub fn runtime_mut(&mut self) -> Option<&mut AgentRuntime> {
+        self.runtime.as_mut()
+    }
+
+    pub fn note_skill(&mut self, name: impl Into<String>, source: &str) {
+        super::trust_panel::record_skill(&mut self.skills, name, source);
+    }
+
+    pub fn note_job_state(&mut self, state: JobState) -> bool {
+        let terminal = !matches!(state, JobState::Running);
+        if !self.is_running() {
+            let status = match state {
+                JobState::Running => TabStatus::Running,
+                JobState::Done => TabStatus::Done,
+                JobState::Failed => TabStatus::Failed,
+            };
+            self.set_status(status);
+        }
+        self.job_finished |= terminal;
+        terminal
+    }
+
+    pub fn defer_auto_close(&mut self) -> bool {
+        if self.auto_close_deferred {
+            false
+        } else {
+            self.auto_close_deferred = true;
+            true
+        }
+    }
+
+    pub fn clear_auto_close_deferral(&mut self) {
+        self.auto_close_deferred = false;
+    }
+
+    fn is_running(&self) -> bool {
+        self.cancel.is_some()
     }
 
     /// Starts a new turn on this tab: marks running and anchors the measured
@@ -849,8 +1117,14 @@ impl TabSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{AgentParams, ProviderFactory};
     use crate::attachment::AttachmentOrigin;
+    use crate::config::Config;
+    use crate::sandbox::{Posture, Sandbox};
+    use crate::session::Session;
+    use crate::subagent::SubagentTabInfo;
     use std::path::PathBuf;
+    use std::sync::{Arc, RwLock};
     use std::time::Duration;
 
     fn outcome(exit_code: i32) -> BashOutcome {
@@ -1643,5 +1917,198 @@ mod tests {
         settled.admit_turn(CancellationToken::new(), start);
         settled.apply_event(AgentEvent::Done, start, None);
         assert!(!settled.cancel_for_close());
+    }
+
+    fn spawned_subagent_session() -> (TabSession, CancellationToken) {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let session = Session::create_in(&root.path().join("subagent-session")).unwrap();
+        let config = Config::default();
+        let sandbox = Arc::new(
+            Sandbox::with_brokk_exe(
+                &config,
+                &workspace,
+                session.dir(),
+                Posture::Unsafe,
+                &std::env::current_exe().unwrap(),
+            )
+            .unwrap(),
+        );
+        let provider_factory: ProviderFactory =
+            Arc::new(|_, _| Err(anyhow::anyhow!("no provider in tab-session tests")));
+        let runtime = AgentRuntime::new(
+            AgentParams {
+                provider_factory,
+                sandbox,
+                session: session.clone(),
+                config: Arc::new(RwLock::new(config)),
+                initial_context: String::new(),
+                skills_catalog: String::new(),
+            },
+            "You are Brokk.",
+        );
+        let cancel = CancellationToken::new();
+        let info = SubagentTabInfo {
+            id: "job-1".to_string(),
+            name: "worker".to_string(),
+            role: "subagent".to_string(),
+            prompt: "do the work".to_string(),
+            runtime,
+            cancel: cancel.clone(),
+            session_id: session.id().to_string(),
+            session_dir: session.dir().to_path_buf(),
+            model: "worker-model".to_string(),
+            context_window: 64_000,
+            turn_cap: 12,
+        };
+        (TabSession::from_subagent(info), cancel)
+    }
+
+    #[test]
+    fn subagent_constructor_carries_spawn_frozen_state_and_prompt() {
+        let (session, _cancel) = spawned_subagent_session();
+        let snapshot = session.snapshot();
+        assert!(snapshot.is_subagent());
+        assert!(!snapshot.is_main());
+        assert_eq!(snapshot.name, "worker");
+        assert_eq!(snapshot.role, "subagent");
+        assert_eq!(snapshot.model, "worker-model");
+        assert_eq!(snapshot.context_window, 64_000);
+        assert_eq!(snapshot.turn_cap, 12);
+        assert!(!snapshot.session_id.is_empty());
+        assert_eq!(snapshot.status, TabStatus::Running);
+        assert!(snapshot.is_running());
+        assert!(snapshot.runtime().is_some());
+        assert!(!snapshot.job_finished());
+        assert_eq!(snapshot.blocks.len(), 1);
+        assert_eq!(snapshot.blocks[0].kind, BlockKind::User);
+        assert_eq!(snapshot.blocks[0].body, "do the work");
+    }
+
+    #[test]
+    fn job_finish_is_idempotent_and_queued_followup_keeps_running_status() {
+        let (mut session, _cancel) = spawned_subagent_session();
+        let start = Instant::now();
+        session.queue_message(QueuedMessage::text("follow up"));
+        let done = session.apply_event(AgentEvent::Done, start, None);
+        assert!(done.turn_finished);
+        assert_eq!(session.snapshot().status, TabStatus::Done);
+        session.admit_turn(CancellationToken::new(), start);
+
+        assert!(session.note_job_state(JobState::Done));
+        let snapshot = session.snapshot();
+        assert_eq!(
+            snapshot.status,
+            TabStatus::Running,
+            "finished job must not overwrite a started queued follow-up"
+        );
+        assert!(snapshot.job_finished());
+        assert!(session.note_job_state(JobState::Done));
+        assert_eq!(session.snapshot().status, TabStatus::Running);
+        assert!(session.snapshot().job_finished());
+
+        let mut settled = TabSession::new();
+        assert!(settled.note_job_state(JobState::Failed));
+        assert_eq!(settled.snapshot().status, TabStatus::Failed);
+        assert!(settled.snapshot().is_failed());
+        assert!(settled.snapshot().job_finished());
+        assert!(settled.note_job_state(JobState::Failed));
+        assert_eq!(settled.snapshot().status, TabStatus::Failed);
+    }
+
+    #[test]
+    fn auto_close_disposition_covers_main_running_terminal_queue_and_deferral() {
+        let mode_all = AutoCloseMode::All;
+        let mode_success = AutoCloseMode::Successful;
+        let mut main = TabSession::main_tab();
+        assert!(main.snapshot().is_main());
+        main.set_status(TabStatus::Done);
+        assert_eq!(
+            main.snapshot()
+                .auto_close_disposition(mode_all, false, false),
+            AutoCloseDisposition::Inapplicable
+        );
+
+        let (mut running, _cancel) = spawned_subagent_session();
+        assert_eq!(
+            running
+                .snapshot()
+                .auto_close_disposition(mode_all, false, false),
+            AutoCloseDisposition::Inapplicable
+        );
+        running.apply_event(AgentEvent::Done, Instant::now(), None);
+        assert_eq!(
+            running
+                .snapshot()
+                .auto_close_disposition(mode_all, false, false),
+            AutoCloseDisposition::CloseNow
+        );
+        assert_eq!(
+            running
+                .snapshot()
+                .auto_close_disposition(mode_all, true, false),
+            AutoCloseDisposition::Deferred
+        );
+        assert_eq!(
+            running
+                .snapshot()
+                .auto_close_disposition(mode_all, false, true),
+            AutoCloseDisposition::Cancelled
+        );
+        assert_eq!(
+            running
+                .snapshot()
+                .auto_close_disposition(AutoCloseMode::Off, false, false),
+            AutoCloseDisposition::Cancelled
+        );
+        running.queue_message(QueuedMessage::text("queued"));
+        assert_eq!(
+            running
+                .snapshot()
+                .auto_close_disposition(mode_all, false, false),
+            AutoCloseDisposition::Cancelled
+        );
+
+        let mut failed = TabSession::new();
+        failed.record_error("boom");
+        assert!(failed.snapshot().is_failed());
+        assert!(failed.snapshot().is_settled());
+        assert_eq!(
+            failed
+                .snapshot()
+                .auto_close_disposition(mode_success, false, false),
+            AutoCloseDisposition::Cancelled
+        );
+        assert_eq!(
+            failed
+                .snapshot()
+                .auto_close_disposition(mode_all, false, false),
+            AutoCloseDisposition::CloseNow
+        );
+
+        let mut interrupted = TabSession::new();
+        interrupted.admit_turn(CancellationToken::new(), Instant::now());
+        assert!(interrupted.interrupt_turn());
+        interrupted.apply_event(AgentEvent::Done, Instant::now(), None);
+        let snap = interrupted.snapshot();
+        assert!(snap.is_interrupted());
+        assert!(snap.is_done());
+        assert_eq!(
+            snap.auto_close_disposition(mode_success, false, false),
+            AutoCloseDisposition::Cancelled
+        );
+        assert_eq!(
+            snap.auto_close_disposition(mode_all, false, false),
+            AutoCloseDisposition::CloseNow
+        );
+
+        let mut deferred = TabSession::new();
+        deferred.set_status(TabStatus::Done);
+        assert!(deferred.defer_auto_close());
+        assert!(!deferred.defer_auto_close());
+        assert!(deferred.snapshot().auto_close_deferred());
+        deferred.clear_auto_close_deferral();
+        assert!(!deferred.snapshot().auto_close_deferred());
     }
 }

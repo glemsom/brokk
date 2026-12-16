@@ -335,8 +335,8 @@ impl SkillFixture {
         // The runtime history starts with its harness initial context message;
         // the skill activation is the separate context message after it.
         app.tabs[0]
-            .runtime
-            .as_ref()
+            .transcript_snapshot()
+            .runtime()
             .unwrap()
             .history()
             .into_iter()

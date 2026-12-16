@@ -157,9 +157,6 @@ pub(crate) enum Dismiss {
     Keep,
 }
 
-/// Role string that identifies the permanent main orchestrator tab.
-const MAIN_ROLE: &str = "main orchestrator";
-
 /// Rows the transcript moves per mouse-wheel notch.
 const WHEEL_SCROLL_ROWS: isize = 3;
 
@@ -173,28 +170,8 @@ const SCROLL_HINT: &str = " drag to copy · wheel/PgDn scroll ";
 pub struct AgentTab {
     /// Stable identity, independent of the rail position.
     pub id: TabId,
-    /// Agent name (`main` for the orchestrator).
-    pub name: String,
-    /// Short role description shown next to the tab.
-    pub role: String,
-    /// Transcript state owned by the tab-session module.
+    /// Tab-session state owned by the tab-session module.
     session: TabSession,
-    /// Lazily created agent runtime.
-    pub runtime: Option<AgentRuntime>,
-    /// Whether this subagent tab's manager job has reported its terminal
-    /// `Finished` event. Follow-up turns reuse the same runtime, so completion
-    /// auto-close waits for this flag before closing on a later `Done`.
-    pub job_finished: bool,
-    /// Session GUID of this tab's own session.
-    pub session_id: String,
-    /// Session temp directory of this tab's own session.
-    pub session_dir: PathBuf,
-    /// Model configured for this tab (spawn-frozen for subagents).
-    pub model: String,
-    pub context_window: usize,
-    pub turn_cap: u32,
-    /// Skills invoked by this tab, as `(name, source marker U/W)`.
-    pub skills: Vec<(String, char)>,
 }
 
 impl std::fmt::Debug for AgentTab {
@@ -202,8 +179,8 @@ impl std::fmt::Debug for AgentTab {
         let snapshot = self.session.snapshot();
         f.debug_struct("AgentTab")
             .field("id", &self.id)
-            .field("name", &self.name)
-            .field("role", &self.role)
+            .field("name", &snapshot.name)
+            .field("role", &snapshot.role)
             .field("blocks", &snapshot.blocks.len())
             .field("streaming", &snapshot.streaming.is_some())
             .field("busy", &self.is_busy())
@@ -215,17 +192,14 @@ impl AgentTab {
     pub fn new(name: impl Into<String>, role: impl Into<String>) -> Self {
         Self {
             id: TabId::next(),
-            name: name.into(),
-            role: role.into(),
-            session: TabSession::new(),
-            runtime: None,
-            job_finished: false,
-            session_id: String::new(),
-            session_dir: PathBuf::new(),
-            model: String::new(),
-            context_window: 0,
-            turn_cap: 0,
-            skills: Vec::new(),
+            session: TabSession::with_identity(name, role),
+        }
+    }
+
+    pub fn from_subagent(info: SubagentTabInfo) -> Self {
+        Self {
+            id: TabId::next(),
+            session: TabSession::from_subagent(info),
         }
     }
 
@@ -255,14 +229,17 @@ impl AgentTab {
             workspace.display(),
             posture
         );
-        let mut tab = Self::new("main", MAIN_ROLE);
+        let mut tab = Self {
+            id: TabId::next(),
+            session: TabSession::main_tab(),
+        };
         tab.session.push_block(BlockKind::Welcome, body);
         tab
     }
 
     /// Whether this is the permanent main orchestrator tab.
     pub fn is_main(&self) -> bool {
-        self.role == MAIN_ROLE
+        self.transcript_snapshot().is_main()
     }
 
     /// Whether a turn is live and cancellable.
@@ -276,8 +253,8 @@ impl AgentTab {
 
     /// Whether a turn is running in this tab.
     pub fn is_busy(&self) -> bool {
-        self.transcript_snapshot().is_running()
-            || self.runtime.as_ref().is_some_and(AgentRuntime::is_busy)
+        let snapshot = self.transcript_snapshot();
+        snapshot.is_running() || snapshot.runtime().is_some_and(AgentRuntime::is_busy)
     }
 
     /// This tab's cumulative input tokens, or `—` before usage arrives.
@@ -311,7 +288,7 @@ impl AgentTab {
     /// Records a skill invocation on this tab; repeated invocations update the
     /// source marker rather than duplicating the row.
     pub fn note_skill(&mut self, name: impl Into<String>, source: &str) {
-        trust_panel::record_skill(&mut self.skills, name, source);
+        self.session.note_skill(name, source);
     }
 }
 
@@ -556,9 +533,6 @@ pub struct App {
     /// Tabs asked to close while their turn was still running. They are removed
     /// when that turn settles; main is never added here.
     closing_tabs: HashSet<TabId>,
-    /// Finished subagent tabs that were active when they settled. Auto-close is
-    /// deferred until the user switches away; a follow-up cancels it.
-    pending_auto_close: HashSet<TabId>,
     pub status: Option<StatusLine>,
     /// Open settings overlay, if any.
     pub settings: Option<SettingsPane>,
@@ -649,11 +623,10 @@ impl App {
         trust.set_session(&deps.session);
         trust.set_instructions(&deps.instructions);
         let mut tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
-        tab.session_id = trust.session_id.clone();
-        tab.session_dir = trust.session_dir.clone();
-        tab.model = trust.model.clone();
-        tab.context_window = trust.context_window;
-        tab.turn_cap = trust.turn_cap;
+        tab.session_mut()
+            .set_session_identity(trust.session_id.clone(), trust.session_dir.clone());
+        tab.session_mut()
+            .update_limits(trust.model.clone(), trust.context_window, trust.turn_cap);
         let autocomplete = Autocomplete::new(deps.workspace.clone());
         // Chrome, the trust face, inline images, and zoom share one terminal
         // image-id namespace so their placements can never collide.
@@ -692,7 +665,6 @@ impl App {
             tab_hitboxes: Vec::new(),
             subagent_tabs: HashMap::new(),
             closing_tabs: HashSet::new(),
-            pending_auto_close: HashSet::new(),
             status: None,
             settings: None,
             mission: MissionControl::new(),
@@ -955,26 +927,25 @@ impl App {
     /// skills come from the active agent tab.
     pub fn active_trust(&self) -> TrustInfo {
         let shared = &self.trust;
-        let tab = self.active();
-        let snapshot = tab.transcript_snapshot();
+        let snapshot = self.active().transcript_snapshot();
         TrustInfo {
-            agent_name: tab.name.clone(),
-            model: tab.model.clone(),
+            agent_name: snapshot.name.to_string(),
+            model: snapshot.model.to_string(),
             posture: shared.posture.clone(),
             ssh_forwarding: shared.ssh_forwarding,
             workspace: shared.workspace.clone(),
             git_branch: shared.git_branch.clone(),
-            session_id: tab.session_id.clone(),
-            session_dir: tab.session_dir.clone(),
-            context_window: tab.context_window,
+            session_id: snapshot.session_id.to_string(),
+            session_dir: snapshot.session_dir.to_path_buf(),
+            context_window: snapshot.context_window,
             context_used: snapshot.context_used,
             tokens_in: snapshot.tokens_in,
             tokens_out: snapshot.tokens_out,
             cached_tokens: snapshot.cached_tokens,
             turns_used: snapshot.turns_used,
-            turn_cap: tab.turn_cap,
+            turn_cap: snapshot.turn_cap,
             instructions: shared.instructions.clone(),
-            skills: tab.skills.clone(),
+            skills: snapshot.skills.to_vec(),
             writable_paths: shared.writable_paths.clone(),
             usage_reported: snapshot.usage_reported,
             elapsed: snapshot.elapsed,
@@ -1078,7 +1049,7 @@ impl App {
             .terminal
             .notifications;
         ChromeSnapshot {
-            tab: self.active().name.clone(),
+            tab: self.active().transcript_snapshot().name.to_string(),
             state: self.chrome_state(),
             notifications_enabled,
         }
@@ -1286,7 +1257,7 @@ impl App {
             return;
         }
 
-        let name = self.tabs[index].name.clone();
+        let name = self.tabs[index].transcript_snapshot().name.to_string();
         if self.tabs[index].session_mut().cancel_for_close() {
             self.closing_tabs.insert(id);
             self.discard_tab_targets(id);
@@ -1312,7 +1283,10 @@ impl App {
         let ids: Vec<TabId> = self
             .tabs
             .iter()
-            .filter(|tab| !tab.is_main() && !tab.is_running())
+            .filter(|tab| {
+                let snapshot = tab.transcript_snapshot();
+                snapshot.is_subagent() && !snapshot.is_running()
+            })
             .map(|tab| tab.id)
             .collect();
         let before = self.tabs.len();
@@ -1361,7 +1335,6 @@ impl App {
         let removed = self.tabs.remove(index);
         self.subagent_tabs.retain(|_, tab_id| *tab_id != id);
         self.closing_tabs.remove(&id);
-        self.pending_auto_close.remove(&id);
         match dismiss {
             Dismiss::Toasts => self.discard_tab_targets(id),
             Dismiss::Keep => self.pending_dispatches.retain(|(target, _)| *target != id),
@@ -1410,12 +1383,11 @@ impl App {
         name: impl Into<String>,
         source: &str,
     ) {
-        if let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|tab| !tab.session_id.is_empty() && tab.session_id == session_id)
-        {
-            tab.note_skill(name, source);
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            let snapshot = tab.transcript_snapshot();
+            !snapshot.session_id.is_empty() && snapshot.session_id == session_id
+        }) {
+            self.tabs[index].session_mut().note_skill(name, source);
         }
     }
 
@@ -1754,8 +1726,8 @@ impl App {
     /// catalog-update note at its next turn boundary if it changed. Never
     /// rewrites the stable system prompt.
     fn broadcast_skill_catalog(&mut self, catalog: String) {
-        for tab in &mut self.tabs {
-            if let Some(runtime) = &tab.runtime {
+        for tab in &self.tabs {
+            if let Some(runtime) = tab.transcript_snapshot().runtime() {
                 runtime.set_skill_catalog(catalog.clone());
             }
         }
@@ -1812,7 +1784,7 @@ impl App {
             .push_user_message(prompt.clone());
 
         self.ensure_runtime(index);
-        if let Some(runtime) = &self.tabs[index].runtime {
+        if let Some(runtime) = self.tabs[index].transcript_snapshot().runtime() {
             runtime.inject_user_message(delivered);
         }
         self.start_turn(prompt, ui_tx)
@@ -2486,7 +2458,7 @@ impl App {
     }
 
     fn ensure_runtime(&mut self, index: usize) {
-        if self.tabs[index].runtime.is_some() {
+        if self.tabs[index].transcript_snapshot().runtime().is_some() {
             return;
         }
         let catalog = self
@@ -2506,7 +2478,7 @@ impl App {
             },
             self.deps.system_prompt.clone(),
         );
-        self.tabs[index].runtime = Some(runtime);
+        self.tabs[index].session_mut().set_runtime(runtime);
     }
 
     /// Starts a turn in the active tab and forwards its events into `ui_tx`.
@@ -2586,10 +2558,10 @@ impl App {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .catalog();
         let runtime = self.tabs[index]
-            .runtime
-            .as_ref()
-            .expect("runtime was just ensured")
-            .clone();
+            .transcript_snapshot()
+            .runtime()
+            .cloned()
+            .expect("runtime was just ensured");
         // New-turn catalog check: record the current catalog so the runtime can
         // emit a single harness update note at this turn boundary if it differs
         // from what was last delivered. This never touches the system prompt.
@@ -2603,7 +2575,7 @@ impl App {
         // Only an accepted turn means the tab is not finished. A rejected
         // follow-up (bad image/vision off) leaves any deferred auto-close and
         // cancelled marker intact.
-        self.pending_auto_close.remove(&id);
+        self.tabs[index].session_mut().clear_auto_close_deferral();
         for attachment in &attachments {
             let _ = self
                 .deps
@@ -2661,8 +2633,8 @@ impl App {
         };
         let is_active = index == self.active_tab;
         let runtime_turns = self.tabs[index]
-            .runtime
-            .as_ref()
+            .transcript_snapshot()
+            .runtime()
             .map(AgentRuntime::turns_used);
         let outcome =
             self.tabs[index]
@@ -2704,7 +2676,7 @@ impl App {
         }
         // A follow-up turn on an already-finished job is settled by its own
         // `Done`; the manager's one-shot `Finished` event is long gone.
-        if outcome.turn_finished && self.tabs[index].job_finished {
+        if outcome.turn_finished && self.tabs[index].transcript_snapshot().job_finished() {
             self.consider_auto_close(id);
         }
     }
@@ -3298,10 +3270,11 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         .map(|(index, tab)| {
             let active = index == app.active_tab;
             let hovered = app.hover_tab_index == Some(index);
+            let snapshot = tab.transcript_snapshot();
             let name = if active {
-                format!("▸ {}", tab.name)
+                format!("▸ {}", snapshot.name)
             } else {
-                tab.name.clone()
+                snapshot.name.to_string()
             };
             let label_style = if active && pixel_chrome {
                 theme::accent_bold()
@@ -3415,11 +3388,12 @@ fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
     let Some(anchor) = app.hover_tab_rect else {
         return;
     };
+    let snapshot = tab.transcript_snapshot();
     let text = format!(
         "{} · {} · {}",
-        tab.name,
-        tab.role,
-        tab.transcript_snapshot().status.label()
+        snapshot.name,
+        snapshot.role,
+        snapshot.status.label()
     );
     let frame_area = frame.area();
     if frame_area.width < 8 || frame_area.height < 5 {
@@ -4068,8 +4042,12 @@ mod tests {
         let mut app = App::new(fixed_deps());
         // Keep snapshots deterministic: a real session has a time-ordered id
         // and a temp path, so pin the displayed values.
-        app.tabs[0].session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
-        app.tabs[0].session_dir = PathBuf::from("/run/brokk/018f0a2c");
+        app.tabs[0]
+            .session_mut()
+            .set_session_id("018f0a2c-1234-7abc-9def-0123456789ab".to_string());
+        app.tabs[0]
+            .session_mut()
+            .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
         app.trust.git_branch = "main".to_string();
         app
     }
@@ -4585,8 +4563,8 @@ mod tests {
             .is_some_and(|status| status.text.contains("vision is disabled")));
         assert_eq!(
             app.tabs[0]
-                .runtime
-                .as_ref()
+                .transcript_snapshot()
+                .runtime()
                 .map(AgentRuntime::history)
                 .unwrap_or_default()
                 .len(),
@@ -6169,7 +6147,7 @@ mod tests {
         let mut app = App::new(deps);
         let mut rx = app.deps.skill_invocations.take();
 
-        let session_id = app.tabs[0].session_id.clone();
+        let session_id = app.tabs[0].transcript_snapshot().session_id.to_string();
         tx.send(SkillInvocation {
             session_id,
             name: "deploy".to_string(),
@@ -6256,7 +6234,12 @@ mod tests {
             .iter()
             .any(|block| block.kind == BlockKind::User && block.body == "fix staging"));
 
-        let history = app.tabs[0].runtime.as_ref().unwrap().history();
+        let history = app.tabs[0]
+            .transcript_snapshot()
+            .runtime()
+            .as_ref()
+            .unwrap()
+            .history();
         assert_eq!(history[0].role, crate::provider::Role::User);
         assert!(history[0].content.contains("initial context message"));
         assert!(history[0]
@@ -6298,7 +6281,12 @@ mod tests {
             }
         }
 
-        let history = app.tabs[0].runtime.as_ref().unwrap().history();
+        let history = app.tabs[0]
+            .transcript_snapshot()
+            .runtime()
+            .as_ref()
+            .unwrap()
+            .history();
         assert_eq!(
             history
                 .iter()
@@ -6409,7 +6397,7 @@ mod tests {
         assert_eq!(action, AppAction::None);
         assert!(!app.palette.open);
         assert_eq!(app.active_tab, 1);
-        assert_eq!(app.active().name, "researcher");
+        assert_eq!(app.active().transcript_snapshot().name, "researcher");
     }
 
     #[test]
@@ -6420,7 +6408,10 @@ mod tests {
 
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert_eq!(action, AppAction::Copy(app.tabs[0].session_id.clone()));
+        assert_eq!(
+            action,
+            AppAction::Copy(app.tabs[0].transcript_snapshot().session_id.to_string())
+        );
         assert_eq!(
             app.trust_copy_focus,
             Some(crate::tui::trust_panel::CopyField::SessionGuid)
@@ -6602,7 +6593,7 @@ mod tests {
 
         assert_eq!(action, AppAction::None);
         assert_eq!(app.active_tab, 1);
-        assert_eq!(app.active().name, "researcher");
+        assert_eq!(app.active().transcript_snapshot().name, "researcher");
     }
 
     #[test]
@@ -6622,7 +6613,7 @@ mod tests {
         app.handle_mouse(mouse);
 
         assert_eq!(app.active_tab, 1);
-        assert_eq!(app.active().name, "researcher");
+        assert_eq!(app.active().transcript_snapshot().name, "researcher");
     }
 
     #[test]
@@ -7957,19 +7948,29 @@ mod tests {
     fn rail_telemetry_follows_the_active_tab_without_cross_tab_clobber() {
         let mut app = sample_app();
         let main_id = app.tabs[0].id;
-        app.tabs[0].model = "main-model".to_string();
-        app.tabs[0].context_window = 100_000;
-        app.tabs[0].turn_cap = 50;
-        app.tabs[0].session_id = "main-session".to_string();
+        app.tabs[0]
+            .session_mut()
+            .set_model("main-model".to_string());
+        app.tabs[0].session_mut().set_context_window(100_000);
+        app.tabs[0].session_mut().set_turn_cap(50);
+        app.tabs[0]
+            .session_mut()
+            .set_session_id("main-session".to_string());
 
         let info = subagent_info(&app, "job-turns", "do background work");
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
         let sub_id = app.tabs[1].id;
-        app.tabs[1].model = "worker-model".to_string();
-        app.tabs[1].context_window = 40_000;
-        app.tabs[1].turn_cap = 20;
-        app.tabs[1].session_id = "sub-session".to_string();
-        app.tabs[1].session_dir = PathBuf::from("/run/brokk/sub-session");
+        app.tabs[1]
+            .session_mut()
+            .set_model("worker-model".to_string());
+        app.tabs[1].session_mut().set_context_window(40_000);
+        app.tabs[1].session_mut().set_turn_cap(20);
+        app.tabs[1]
+            .session_mut()
+            .set_session_id("sub-session".to_string());
+        app.tabs[1]
+            .session_mut()
+            .set_session_dir(PathBuf::from("/run/brokk/sub-session"));
 
         app.apply_agent_event(main_id, AgentEvent::TurnStarted(3));
         app.apply_agent_event(
@@ -8006,7 +8007,7 @@ mod tests {
         // Watching the subagent switches the rail to that agent's snapshot.
         app.activate_tab(1);
         let sub = app.active_trust();
-        assert_eq!(sub.agent_name, app.tabs[1].name);
+        assert_eq!(sub.agent_name, app.tabs[1].transcript_snapshot().name);
         assert_eq!(sub.model, "worker-model");
         assert_eq!(sub.session_id, "sub-session");
         assert_eq!(sub.session_dir, PathBuf::from("/run/brokk/sub-session"));
@@ -8030,7 +8031,9 @@ mod tests {
         let mut app = sample_app();
         let info = subagent_info(&app, "job-rail", "worker");
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
-        app.tabs[1].model = "worker-model".to_string();
+        app.tabs[1]
+            .session_mut()
+            .set_model("worker-model".to_string());
         app.activate_tab(1);
 
         let text = draw(&mut app, 120, 40);
@@ -8043,7 +8046,7 @@ mod tests {
     #[test]
     fn subagent_skill_invocations_update_only_the_owning_tab() {
         let mut app = sample_app();
-        let main_session = app.tabs[0].session_id.clone();
+        let main_session = app.tabs[0].transcript_snapshot().session_id.to_string();
         let info = subagent_info(&app, "job-skill", "use a skill");
         let sub_session = info.session_id.clone();
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
@@ -8051,8 +8054,14 @@ mod tests {
         app.note_skill_for_session(&sub_session, "deploy", "workspace");
         app.note_skill_for_session(&main_session, "review", "user");
 
-        assert_eq!(app.tabs[0].skills, vec![("review".to_string(), 'U')]);
-        assert_eq!(app.tabs[1].skills, vec![("deploy".to_string(), 'W')]);
+        assert_eq!(
+            app.tabs[0].transcript_snapshot().skills.to_vec(),
+            vec![("review".to_string(), 'U')]
+        );
+        assert_eq!(
+            app.tabs[1].transcript_snapshot().skills.to_vec(),
+            vec![("deploy".to_string(), 'W')]
+        );
         assert_eq!(app.active_trust().skills, vec![("review".to_string(), 'U')]);
         app.activate_tab(1);
         assert_eq!(app.active_trust().skills, vec![("deploy".to_string(), 'W')]);
@@ -8881,8 +8890,12 @@ mod tests {
     fn skill_picker_surface_snapshot() {
         let mut app = app_with_fixture_skill();
         app.deps.workspace = PathBuf::from("/work/project");
-        app.tabs[0].session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
-        app.tabs[0].session_dir = PathBuf::from("/run/brokk/018f0a2c");
+        app.tabs[0]
+            .session_mut()
+            .set_session_id("018f0a2c-1234-7abc-9def-0123456789ab".to_string());
+        app.tabs[0]
+            .session_mut()
+            .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
         app.trust.git_branch = "main".to_string();
         app.open_skill_picker();
         let text = draw(&mut app, 120, 40);
@@ -9072,7 +9085,7 @@ mod tests {
             turns_used: 14,
             elapsed: Duration::from_secs(10),
         });
-        app.tabs[0].turn_cap = 50;
+        app.tabs[0].session_mut().set_turn_cap(50);
         app
     }
 
@@ -9638,7 +9651,10 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
 
-        assert_eq!(action, AppAction::Copy(app.tabs[0].session_id.clone()));
+        assert_eq!(
+            action,
+            AppAction::Copy(app.tabs[0].transcript_snapshot().session_id.to_string())
+        );
         assert_eq!(
             app.trust_copy_focus,
             Some(crate::tui::trust_panel::CopyField::SessionGuid)
@@ -9661,7 +9677,7 @@ mod tests {
         );
         assert_eq!(
             app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
-            AppAction::Copy(app.tabs[0].session_id.clone())
+            AppAction::Copy(app.tabs[0].transcript_snapshot().session_id.to_string())
         );
 
         app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
@@ -9671,7 +9687,13 @@ mod tests {
         );
         assert_eq!(
             app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
-            AppAction::Copy(app.tabs[0].session_dir.display().to_string())
+            AppAction::Copy(
+                app.tabs[0]
+                    .transcript_snapshot()
+                    .session_dir
+                    .display()
+                    .to_string()
+            )
         );
 
         app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
@@ -9939,11 +9961,11 @@ mod tests {
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
 
         assert_eq!(app.tabs.len(), 2);
-        assert_eq!(app.tabs[0].name, "main");
-        assert_eq!(app.tabs[1].name, name);
-        assert_eq!(app.tabs[1].role, "subagent");
+        assert_eq!(app.tabs[0].transcript_snapshot().name, "main");
+        assert_eq!(app.tabs[1].transcript_snapshot().name, name);
+        assert_eq!(app.tabs[1].transcript_snapshot().role, "subagent");
         assert_eq!(app.tabs[1].transcript_snapshot().status, TabStatus::Running);
-        assert!(app.tabs[1].runtime.is_some());
+        assert!(app.tabs[1].transcript_snapshot().runtime().is_some());
         assert!(app.tabs[1].transcript_snapshot().is_running());
         assert_eq!(
             app.tabs[1].transcript_snapshot().blocks[0].kind,
@@ -10254,7 +10276,7 @@ mod tests {
             row: rect.y + 1,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(app.tabs[app.active_tab].name, "main");
+        assert_eq!(app.tabs[app.active_tab].transcript_snapshot().name, "main");
         assert!(app.toasts.is_empty());
         assert!(
             app.status
@@ -10310,6 +10332,11 @@ mod tests {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .subagent_auto_close = mode;
+    }
+
+    fn tab_deferred(app: &App, id: TabId) -> bool {
+        app.tab_index(id)
+            .is_some_and(|index| app.tabs[index].transcript_snapshot().auto_close_deferred())
     }
 
     /// Spawns a subagent and delivers the manager's terminal `Finished` event.
@@ -10409,20 +10436,22 @@ mod tests {
         assert_eq!(app.tab_index(done), None);
         assert_eq!(app.tab_index(failed), None);
         assert_eq!(app.tabs.len(), 1);
-        assert_eq!(app.tabs[0].name, "main");
+        assert_eq!(app.tabs[0].transcript_snapshot().name, "main");
     }
 
     #[test]
     fn main_tab_is_never_auto_closed() {
         let mut app = sample_app();
         set_auto_close(&mut app, AutoCloseMode::All);
-        app.tabs[0].job_finished = true;
+        app.tabs[0]
+            .session_mut()
+            .note_job_state(crate::subagent::JobState::Done);
         app.tabs[0].session_mut().set_status(TabStatus::Done);
 
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
         assert_eq!(app.tabs.len(), 1);
-        assert_eq!(app.tabs[0].name, "main");
+        assert_eq!(app.tabs[0].transcript_snapshot().name, "main");
     }
 
     #[test]
@@ -10444,12 +10473,12 @@ mod tests {
         });
 
         assert!(app.tab_index(id).is_some(), "active tab is not yanked");
-        assert!(app.pending_auto_close.contains(&id));
+        assert!(tab_deferred(&app, id));
 
         app.activate_tab(0);
 
         assert_eq!(app.tab_index(id), None);
-        assert_eq!(app.tabs[app.active_tab].name, "main");
+        assert_eq!(app.tabs[app.active_tab].transcript_snapshot().name, "main");
     }
 
     #[tokio::test]
@@ -10468,14 +10497,14 @@ mod tests {
             id: "job-followup".to_string(),
             state: crate::subagent::JobState::Done,
         });
-        assert!(app.pending_auto_close.contains(&id));
+        assert!(tab_deferred(&app, id));
 
         let (tx, _rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         // The fixture provider fails, but the intent to run a follow-up is what
         // cancels the deferred close.
         let _ = app.start_turn_in(id, "one more thing".to_string(), &tx);
 
-        assert!(!app.pending_auto_close.contains(&id));
+        assert!(!tab_deferred(&app, id));
         assert!(app.tab_index(id).is_some());
     }
 
@@ -10561,7 +10590,7 @@ mod tests {
             id: "job-rejected".to_string(),
             state: crate::subagent::JobState::Done,
         });
-        assert!(app.pending_auto_close.contains(&id));
+        assert!(tab_deferred(&app, id));
         assert!(app.tabs[1].transcript_snapshot().interrupted);
 
         {
@@ -10580,7 +10609,7 @@ mod tests {
 
         assert!(error.to_string().contains("vision"));
         assert!(
-            app.pending_auto_close.contains(&id),
+            tab_deferred(&app, id),
             "a rejected follow-up must not cancel the deferred close"
         );
         assert!(
@@ -10686,7 +10715,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
 
-        assert_eq!(app.tabs[app.active_tab].name, "main");
+        assert_eq!(app.tabs[app.active_tab].transcript_snapshot().name, "main");
         assert!(app.toasts.is_empty());
         assert!(
             app.status
@@ -10827,7 +10856,9 @@ mod tests {
         app.tabs[1]
             .session_mut()
             .queue_message(QueuedMessage::text("must not dispatch"));
-        app.tabs[1].job_finished = true;
+        app.tabs[1]
+            .session_mut()
+            .note_job_state(crate::subagent::JobState::Done);
         app.closing_tabs.insert(tab_id);
 
         app.apply_agent_event(tab_id, AgentEvent::Done);
@@ -10862,7 +10893,7 @@ mod tests {
         app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE));
         assert_eq!(app.tab_index(second), None);
         assert_eq!(app.tabs.len(), 1);
-        assert_eq!(app.tabs[0].name, "main");
+        assert_eq!(app.tabs[0].transcript_snapshot().name, "main");
     }
 
     #[test]
@@ -10883,7 +10914,7 @@ mod tests {
         assert_eq!(app.tab_index(finished_a), None);
         assert_eq!(app.tab_index(finished_b), None);
         assert!(app.tab_index(running).is_some());
-        assert_eq!(app.tabs[0].name, "main");
+        assert_eq!(app.tabs[0].transcript_snapshot().name, "main");
         assert_eq!(app.tabs.len(), 2);
         assert!(app.status.as_ref().unwrap().text.contains("closed 2"));
     }
@@ -10969,12 +11000,22 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(provider.count(), 1);
-        assert!(app.tabs[1].runtime.as_ref().unwrap().is_busy());
+        assert!(app.tabs[1]
+            .transcript_snapshot()
+            .runtime()
+            .as_ref()
+            .unwrap()
+            .is_busy());
 
         app.apply_agent_event(tab_id, AgentEvent::Done);
         assert!(!app.tabs[1].transcript_snapshot().is_running());
         assert!(
-            app.tabs[1].runtime.as_ref().unwrap().is_busy(),
+            app.tabs[1]
+                .transcript_snapshot()
+                .runtime()
+                .as_ref()
+                .unwrap()
+                .is_busy(),
             "the runtime is still in its post-Done busy window"
         );
         (app, tab_id, provider)
@@ -11298,8 +11339,8 @@ mod tests {
         app.save_settings(config);
 
         let main_prompt = app.tabs[0]
-            .runtime
-            .as_ref()
+            .transcript_snapshot()
+            .runtime()
             .expect("main runtime")
             .system_prompt();
         assert!(
@@ -11311,8 +11352,8 @@ mod tests {
             "main prompt follows saved profile: {main_prompt}"
         );
         let subagent_prompt = app.tabs[1]
-            .runtime
-            .as_ref()
+            .transcript_snapshot()
+            .runtime()
             .expect("subagent runtime")
             .system_prompt();
         assert_eq!(

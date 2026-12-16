@@ -122,18 +122,17 @@ pub fn cards(tabs: &[AgentTab]) -> Vec<MissionCard> {
             // Prefer the live runtime counter once it exists; fall back to the
             // tab's last reported event before a turn has started.
             let snapshot = tab.transcript_snapshot();
-            let turns = tab
-                .runtime
-                .as_ref()
+            let turns = snapshot
+                .runtime()
                 .map(|runtime| runtime.turns_used())
                 .unwrap_or(snapshot.turns_used);
             MissionCard {
                 tab_id: tab.id,
-                name: tab.name.clone(),
-                role: tab.role.clone(),
+                name: snapshot.name.to_string(),
+                role: snapshot.role.to_string(),
                 status: snapshot.status.label().to_string(),
                 status_style: snapshot.status.style(),
-                turns: format!("{turns} / {}", tab.turn_cap),
+                turns: format!("{turns} / {}", snapshot.turn_cap),
                 tokens_in: tab.tokens_in_line(),
                 tokens_out: tab.tokens_out_line(),
                 elapsed: tab.elapsed_line(),
@@ -141,7 +140,7 @@ pub fn cards(tabs: &[AgentTab]) -> Vec<MissionCard> {
                     .activity_line()
                     .map(str::to_string)
                     .unwrap_or_else(|| "no activity yet".to_string()),
-                closable: !tab.is_main(),
+                closable: !snapshot.is_main(),
             }
         })
         .collect()
@@ -593,8 +592,8 @@ impl App {
         let Some(tab) = self.tab_mut(id) else {
             return;
         };
-        let name = tab.name.clone();
         let snapshot = tab.transcript_snapshot();
+        let name = snapshot.name.to_string();
         let body = snapshot
             .blocks
             .iter()
@@ -713,8 +712,12 @@ mod tests {
     fn app() -> App {
         let mut app = App::new(fixed_deps());
         // Deterministic identity for snapshots.
-        app.tabs[0].session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
-        app.tabs[0].session_dir = PathBuf::from("/run/brokk/018f0a2c");
+        app.tabs[0]
+            .session_mut()
+            .set_session_id("018f0a2c-1234-7abc-9def-0123456789ab".to_string());
+        app.tabs[0]
+            .session_mut()
+            .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
         app.trust.git_branch = "main".to_string();
         app
     }
@@ -752,7 +755,8 @@ mod tests {
         for index in 1..count {
             let mut tab = AgentTab::new(format!("worker{index}"), "subagent");
             tab.session_mut().set_status(super::super::TabStatus::Done);
-            tab.turn_cap = app.tabs[0].turn_cap;
+            let turn_cap = app.tabs[0].transcript_snapshot().turn_cap;
+            tab.session_mut().set_turn_cap(turn_cap);
             tab.session_mut()
                 .push_block(BlockKind::Assistant, format!("worker {index} result line"));
             app.tabs.push(tab);
@@ -783,7 +787,7 @@ mod tests {
             turns_used: 4,
             elapsed: Duration::from_millis(1500),
         });
-        app.tabs[0].turn_cap = 100;
+        app.tabs[0].session_mut().set_turn_cap(100);
         app.tabs[1].session_mut().seed_telemetry(TelemetrySeed {
             tokens_in: 2_000,
             tokens_out: 90,
@@ -792,7 +796,7 @@ mod tests {
             turns_used: 0,
             elapsed: Duration::from_millis(2500),
         });
-        app.tabs[1].turn_cap = 100;
+        app.tabs[1].session_mut().set_turn_cap(100);
         app.tabs[2].session_mut().seed_telemetry(TelemetrySeed {
             tokens_in: 4_000,
             tokens_out: 180,
@@ -801,14 +805,14 @@ mod tests {
             turns_used: 0,
             elapsed: Duration::from_millis(3500),
         });
-        app.tabs[2].turn_cap = 100;
+        app.tabs[2].session_mut().set_turn_cap(100);
 
         let cards = app.mission_cards();
         assert_eq!(cards.len(), app.tabs.len());
         for (index, card) in cards.iter().enumerate() {
             assert_eq!(card.tab_id, app.tabs[index].id);
-            assert_eq!(card.name, app.tabs[index].name);
-            assert_eq!(card.role, app.tabs[index].role);
+            assert_eq!(card.name, app.tabs[index].transcript_snapshot().name);
+            assert_eq!(card.role, app.tabs[index].transcript_snapshot().role);
             assert_eq!(
                 card.status,
                 app.tabs[index].transcript_snapshot().status.label()

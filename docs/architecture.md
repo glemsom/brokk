@@ -931,25 +931,43 @@ independent totals starting at zero.
 
 ### Tab session
 
-`src/tui/tab_session.rs` owns one agent tab's transcript, turn-admission, and
-usage state: blocks, streaming assistant text, live tool-call cards and their
-internal call/block maps, block attachments, expanded calls, retry calls,
-tracked activity, lifecycle status (`TabStatus`), the wrapping monotonic
-`revision` used by the transcript render cache, queued follow-up messages,
-cancellation/interruption state, and per-tab usage counters (`tokens_in`,
-`tokens_out`, `cached_tokens`, `turns_used`, `context_used`,
-`usage_reported`, and elapsed time). The shell, controller, transcript
+`src/tui/tab_session.rs` owns one agent tab's identity, transcript,
+turn-admission, usage, and subagent lifecycle state: blocks, streaming
+assistant text, live tool-call cards and their internal call/block maps, block
+attachments, expanded calls, retry calls, tracked activity, lifecycle status
+(`TabStatus`), the wrapping monotonic `revision` used by the transcript render
+cache, queued follow-up messages, cancellation/interruption state, per-tab
+usage counters (`tokens_in`, `tokens_out`, `cached_tokens`, `turns_used`,
+`context_used`, `usage_reported`, and elapsed time), name/role, session
+identity, spawn-frozen model/context-window/turn-cap, skills, runtime, the
+job-finished marker, and auto-close deferral. The shell, controller, transcript
 renderer, mission control, and overlays mutate state only through `TabSession`
 and read it only through `TabSessionSnapshot`; the raw fields stay private.
 
 ```rust
-pub struct TabSession { /* private transcript + usage + admission state */ }
+pub struct TabSession { /* private identity + transcript + usage + lifecycle state */ }
 pub struct QueuedMessage { pub text: String, pub attachments: Vec<Attachment> }
 pub struct QueuedSummary { pub pending: usize, pub images: usize }
 
 impl TabSession {
     pub fn new() -> Self;
+    pub fn with_identity(name: impl Into<String>, role: impl Into<String>) -> Self;
+    pub fn main_tab() -> Self;
+    pub fn from_subagent(info: SubagentTabInfo) -> Self;
     pub fn snapshot(&self) -> TabSessionSnapshot<'_>;
+    pub fn set_session_identity(&mut self, session_id: String, session_dir: PathBuf);
+    pub fn set_session_id(&mut self, session_id: String);
+    pub fn set_session_dir(&mut self, session_dir: PathBuf);
+    pub fn set_model(&mut self, model: impl Into<String>);
+    pub fn set_context_window(&mut self, context_window: usize);
+    pub fn set_turn_cap(&mut self, turn_cap: u32);
+    pub fn update_limits(&mut self, model: impl Into<String>, context_window: usize, turn_cap: u32);
+    pub fn set_runtime(&mut self, runtime: AgentRuntime);
+    pub fn runtime_mut(&mut self) -> Option<&mut AgentRuntime>;
+    pub fn note_skill(&mut self, name: impl Into<String>, source: &str);
+    pub fn note_job_state(&mut self, state: JobState) -> bool;
+    pub fn defer_auto_close(&mut self) -> bool;
+    pub fn clear_auto_close_deferral(&mut self);
     pub fn begin_turn(&mut self, now: Instant);
     pub fn admit_turn(&mut self, cancel: CancellationToken, now: Instant);
     pub fn adopt_running_turn(&mut self, cancel: CancellationToken);
@@ -988,6 +1006,7 @@ impl TabSession {
     pub fn finish_turn(&mut self);
 }
 
+pub enum AutoCloseDisposition { Inapplicable, Cancelled, Deferred, CloseNow }
 pub enum TabEventStatus { Info(String), Error(String), Notice(String) }
 pub struct CompletedAssistant { pub block_index: usize, pub text: String }
 pub struct TabEventOutcome {
@@ -1018,6 +1037,14 @@ pub struct TabSessionSnapshot<'a> {
     pub usage_reported: bool,
     pub elapsed: Option<Duration>,
     pub interrupted: bool,
+    pub name: &'a str,
+    pub role: &'a str,
+    pub session_id: &'a str,
+    pub session_dir: &'a Path,
+    pub model: &'a str,
+    pub context_window: usize,
+    pub turn_cap: u32,
+    pub skills: &'a [(String, char)],
 }
 
 impl<'a> TabSessionSnapshot<'a> {
@@ -1031,6 +1058,21 @@ impl<'a> TabSessionSnapshot<'a> {
     pub fn queued_count(&self) -> usize;
     pub fn queued_front(&self) -> Option<&'a QueuedMessage>;
     pub fn is_running(&self) -> bool;
+    pub fn is_main(&self) -> bool;
+    pub fn is_subagent(&self) -> bool;
+    pub fn is_settled(&self) -> bool;
+    pub fn is_done(&self) -> bool;
+    pub fn is_failed(&self) -> bool;
+    pub fn is_interrupted(&self) -> bool;
+    pub fn job_finished(&self) -> bool;
+    pub fn auto_close_deferred(&self) -> bool;
+    pub fn runtime(&self) -> Option<&'a AgentRuntime>;
+    pub fn auto_close_disposition(
+        &self,
+        mode: AutoCloseMode,
+        active: bool,
+        has_pending_dispatch: bool,
+    ) -> AutoCloseDisposition;
     pub fn activity_line(&self) -> Option<&'a str>;
 }
 ```
@@ -1056,23 +1098,31 @@ from the turn's start anchor, sets the context gauge only for
 overwriting the task context gauge. `AgentEvent::Done` uses the runtime turn
 total when supplied, updates elapsed, clears cancellation, appends the next
 queued user block with its attachments, and returns that message in
-`TabEventOutcome::queued`. Model, context-window, and turn-cap fields live on
-`AgentTab`; the event-updated usage counters and elapsed window live in
-`TabSession`.
+`TabEventOutcome::queued`. The spawn-frozen identity, session, model,
+context-window, turn-cap, skills, runtime, and event-updated counters all live
+in `TabSession`.
 
-Queue ownership and turn admission stay deep in the tab-session interface:
-`submit_message` clears the welcome block and appends the user block with
-attachments; `queue_message`/`requeue_front` maintain per-tab FIFO order
-(including image-only messages) and return the pending/image counts for the
-busy chip; `admit_turn` installs the cancellation token, clears interruption,
-and anchors running status/elapsed time; `adopt_running_turn` attaches a
-subagent job token without resetting its elapsed anchor; `interrupt_turn`
-cancels and marks interrupted until the next admitted turn; `cancel_for_close`
-cancels a live turn and drops queued follow-ups for removal. The shell still
-validates vision/attachments, builds the runtime, and forwards its events.
-`AgentTab` keeps tab identity, runtime, job-finished marker, session identity,
-model, context-window, turn-cap, and skills fields and exposes `session_mut()`
-for mutations and `transcript_snapshot()` for reads.
+Queue ownership, turn admission, and subagent lifecycle stay deep in the
+tab-session interface: `from_subagent` is the single spawn constructor that
+installs identity, session, runtime, model/context/turn-cap, the running job's
+cancellation token, and the initial prompt block; `submit_message` clears the
+welcome block and appends the user block with attachments;
+`queue_message`/`requeue_front` maintain per-tab FIFO order (including
+image-only messages) and return the pending/image counts for the busy chip;
+`admit_turn` installs the cancellation token, clears interruption, and anchors
+running status/elapsed time; `adopt_running_turn` attaches a subagent job token
+without resetting its elapsed anchor; `interrupt_turn` cancels and marks
+interrupted until the next admitted turn; `cancel_for_close` cancels a live
+turn and drops queued follow-ups for removal. `note_job_state` records the
+manager's finished marker idempotently and updates status only when no queued
+follow-up turn is running. Auto-close policy asks the snapshot
+`auto_close_disposition`, which covers main vs subagent, running vs settled,
+done/failed/interrupted, queued or pending dispatch, policy mode, and whether
+the active tab defers until switch; deferral state lives in the session. The
+shell still validates vision/attachments, builds main-tab runtimes, and
+forwards events. `AgentTab` holds only the stable `TabId` and its `TabSession`
+and exposes `session_mut()` for mutations and `transcript_snapshot()` for
+reads.
 
 Every mutation goes through `TabSession`; operations that change transcript
 state advance `revision`, while no-op operations (unknown tool-call completion,
@@ -1084,9 +1134,10 @@ rebases all index-keyed state (including `block:<index>` expansion keys).
 `restore_failed_submit` retains the legacy failed-submit restore behavior (pop
 the matching block only, without touching attachments or revision). Behavior
 tests for every event variant, usage accumulation, queueing, dispatch on
-completion, failed-submit restoration, interrupted turns, streaming,
-completion, tool cards, retries, attachments, expansion, activity, status, and
-revision live beside the module.
+completion, failed-submit restoration, interrupted turns, subagent spawn
+initialization, job finish, auto-close eligibility, streaming, completion,
+tool cards, retries, attachments, expansion, activity, status, and revision
+live beside the module.
 
 ### tui
 
