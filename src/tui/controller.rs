@@ -8,6 +8,7 @@
 use super::*;
 use crate::subagent::JobState;
 use crate::tui::settings::SettingsAction;
+use crate::tui::tab_session::AutoCloseDisposition;
 
 /// A subagent that reached a terminal state, for out-of-band notifications.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +97,9 @@ impl App {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
         if config.subagent_auto_close == AutoCloseMode::Off {
-            self.pending_auto_close.clear();
+            for tab in &mut self.tabs {
+                tab.session_mut().clear_auto_close_deferral();
+            }
         }
         if let Some(sandbox) = new_sandbox {
             self.deps.sandbox = Arc::new(sandbox);
@@ -117,7 +120,7 @@ impl App {
 
         for tab in &mut self.tabs {
             if tab.is_main() {
-                if let Some(runtime) = tab.runtime.as_mut() {
+                if let Some(runtime) = tab.session_mut().runtime_mut() {
                     runtime
                         .update_session(self.deps.sandbox.clone(), self.deps.system_prompt.clone());
                 }
@@ -127,9 +130,11 @@ impl App {
         // Main's rail telemetry follows the saved config immediately (the next
         // turn picks it up). Subagent tabs keep their spawn-frozen values.
         if let Some(main) = self.tabs.first_mut() {
-            main.model = config.provider.model.clone();
-            main.context_window = config.provider.context_window;
-            main.turn_cap = config.session_turn_cap;
+            main.session_mut().update_limits(
+                config.provider.model.clone(),
+                config.provider.context_window,
+                config.session_turn_cap,
+            );
         }
         self.settings = None;
         self.set_status(
@@ -140,7 +145,13 @@ impl App {
 
     /// Takes the prompts whose turns became due, for the event loop to start.
     pub fn drain_pending_dispatches(&mut self) -> Vec<(TabId, QueuedMessage)> {
-        std::mem::take(&mut self.pending_dispatches)
+        let pending = std::mem::take(&mut self.pending_dispatches);
+        for (id, _) in &pending {
+            if let Some(index) = self.tab_index(*id) {
+                self.tabs[index].session_mut().set_dispatch_pending(false);
+            }
+        }
+        pending
     }
 
     /// Starts every due queued turn, restoring the queue entry on failure.
@@ -156,7 +167,7 @@ impl App {
                 ui_tx,
             ) {
                 if let Some(tab) = self.tab_mut(id) {
-                    tab.queue.push_front(message);
+                    tab.session_mut().requeue_front(message);
                 }
                 self.apply_agent_event(id, AgentEvent::Error(error.to_string()));
             }
@@ -190,21 +201,8 @@ impl App {
                     return None;
                 }
                 let index = self.tab_index(tab_id)?;
-                let terminal = !matches!(state, JobState::Running);
-                let name = {
-                    let tab = &mut self.tabs[index];
-                    // A queued follow-up may already have started on this
-                    // tab; do not let the old job's finish overwrite it.
-                    if tab.cancel.is_none() {
-                        tab.status = match state {
-                            JobState::Running => TabStatus::Running,
-                            JobState::Done => TabStatus::Done,
-                            JobState::Failed => TabStatus::Failed,
-                        };
-                    }
-                    tab.job_finished |= terminal;
-                    tab.name.clone()
-                };
+                let terminal = self.tabs[index].session_mut().note_job_state(state);
+                let name = self.tabs[index].transcript_snapshot().name.to_string();
                 if index == self.active_tab {
                     self.set_status(
                         format!("subagent {name} {}", state.as_str()),
@@ -256,24 +254,17 @@ impl App {
     }
 
     fn add_subagent_tab(&mut self, info: SubagentTabInfo) {
-        let mut tab = AgentTab::new(info.name, info.role);
-        tab.status = TabStatus::Running;
-        tab.runtime = Some(info.runtime);
-        tab.cancel = Some(info.cancel);
-        tab.session_id = info.session_id;
-        tab.session_dir = info.session_dir;
-        tab.model = info.model;
-        tab.context_window = info.context_window;
-        tab.turn_cap = info.turn_cap;
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::User,
-            body: info.prompt,
-        });
+        let tab = AgentTab::from_subagent(info);
         let tab_id = tab.id;
+        let job_id = tab
+            .transcript_snapshot()
+            .job_id()
+            .expect("subagent spawn carries job identity")
+            .to_string();
         self.tabs.push(tab);
-        self.subagent_tabs.insert(info.id.clone(), tab_id);
+        self.subagent_tabs.insert(job_id.clone(), tab_id);
         self.set_status(
-            format!("subagent {} spawned", info.id),
+            format!("subagent {} spawned", job_id),
             Duration::from_secs(3),
         );
     }
@@ -291,47 +282,31 @@ impl App {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .subagent_auto_close;
-        if mode == AutoCloseMode::Off {
-            self.pending_auto_close.remove(&id);
-            return;
-        }
         let Some(index) = self.tab_index(id) else {
             return;
         };
-        let tab = &self.tabs[index];
-        if tab.is_main() || tab.is_running() {
-            return;
-        }
-        if !matches!(tab.status, TabStatus::Done | TabStatus::Failed) {
-            return;
-        }
-        if !tab.queue.is_empty()
-            || self
-                .pending_dispatches
-                .iter()
-                .any(|(target, _)| *target == id)
-        {
-            // The queued turn starts instead of closing; it is not finished.
-            self.pending_auto_close.remove(&id);
-            return;
-        }
-        let successful = tab.status == TabStatus::Done && !tab.interrupted;
-        if !mode.should_close(successful) {
-            self.pending_auto_close.remove(&id);
-            return;
-        }
-        if index == self.active_tab {
-            if self.pending_auto_close.insert(id) {
-                let name = self.tabs[index].name.clone();
-                self.set_status(
-                    format!("{name} finished · closes when you switch tabs"),
-                    Duration::from_secs(4),
-                );
+        let disposition = self.tabs[index]
+            .transcript_snapshot()
+            .auto_close_disposition(mode, index == self.active_tab);
+        match disposition {
+            AutoCloseDisposition::Inapplicable => {}
+            AutoCloseDisposition::Disqualified => {
+                self.tabs[index].session_mut().clear_auto_close_deferral();
             }
-            return;
+            AutoCloseDisposition::Deferred => {
+                if self.tabs[index].session_mut().defer_auto_close() {
+                    let name = self.tabs[index].transcript_snapshot().name.to_string();
+                    self.set_status(
+                        format!("{name} finished · closes when you switch tabs"),
+                        Duration::from_secs(4),
+                    );
+                }
+            }
+            AutoCloseDisposition::CloseNow => {
+                self.tabs[index].session_mut().clear_auto_close_deferral();
+                self.auto_close_tab(id);
+            }
         }
-        self.pending_auto_close.remove(&id);
-        self.auto_close_tab(id);
     }
 
     /// Closes a settled tab after auto-close decided it may go.
@@ -342,10 +317,11 @@ impl App {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
             return;
         };
-        if tab.is_main() {
+        let snapshot = tab.transcript_snapshot();
+        if snapshot.is_main() {
             return;
         }
-        let name = tab.name.clone();
+        let name = snapshot.name.to_string();
         if self.remove_tab_with(id, Dismiss::Keep).is_some() {
             self.set_status(
                 format!("auto-closed {name} · result stays available to main"),
@@ -357,10 +333,10 @@ impl App {
     /// Closes deferred tabs once the user has activated another tab.
     pub(crate) fn close_deferred_auto_closes(&mut self, newly_active: TabId) {
         let deferred: Vec<TabId> = self
-            .pending_auto_close
+            .tabs
             .iter()
-            .copied()
-            .filter(|id| *id != newly_active)
+            .filter(|tab| tab.id != newly_active && tab.transcript_snapshot().auto_close_deferred())
+            .map(|tab| tab.id)
             .collect();
         for id in deferred {
             // Re-check the live policy: turning auto-close off cancels pending

@@ -28,12 +28,13 @@ pub mod palette;
 pub mod selection;
 pub mod settings;
 pub mod skill_picker;
+pub mod tab_session;
 pub mod terminal;
 pub mod theme;
 pub mod transcript;
 pub mod trust_panel;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -50,7 +51,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 use unicode_width::UnicodeWidthStr;
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
@@ -70,14 +70,15 @@ use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
+use crate::tui::tab_session::{TabEventStatus, TabSession, TabTelemetry};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
-    build_transcript_rows_with_cell, tool_call_failed, Hitbox, HitboxAction, InteractionRegistry,
-    LinkTarget, RetryCall, ToolCard, TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL,
-    PRIORITY_TRANSCRIPT,
+    Hitbox, HitboxAction, InteractionRegistry, LinkTarget, TranscriptArtifact, TranscriptRow,
+    PRIORITY_CONTROL, PRIORITY_TRANSCRIPT,
 };
 use crate::tui::trust_panel::TrustInfo;
 
+pub use crate::tui::tab_session::{BlockKind, QueuedMessage, TabStatus, TranscriptBlock};
 pub use crate::tui::transcript::{build_transcript_rows, tool_block_body, wrap_text};
 #[cfg(test)]
 pub(crate) use crate::tui::transcript::{error_heading, plain_row, wrap_line_spans};
@@ -127,95 +128,6 @@ pub struct TuiDeps {
     pub config_path: Option<PathBuf>,
 }
 
-/// The type of a transcript block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockKind {
-    Welcome,
-    User,
-    Assistant,
-    /// A `bash` tool run.
-    Tool,
-    Error,
-    Notice,
-    /// A skill invocation (slash command or model-initiated).
-    Skill,
-}
-
-/// One transcript block in an agent tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TranscriptBlock {
-    /// Block kind, controlling the header and color.
-    pub kind: BlockKind,
-    /// Body text; assistant bodies are rendered as markdown.
-    pub body: String,
-}
-
-/// Subtle lifecycle marker on an agent tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TabStatus {
-    /// Never run / no turn yet.
-    #[default]
-    Idle,
-    /// A turn is running.
-    Running,
-    /// The last turn completed.
-    Done,
-    /// The last turn ended with an error.
-    Failed,
-}
-
-impl TabStatus {
-    fn marker(self) -> Option<&'static str> {
-        match self {
-            Self::Idle => None,
-            Self::Running => Some("●"),
-            Self::Done => Some("✓"),
-            Self::Failed => Some("✖"),
-        }
-    }
-
-    /// Human-readable state for the tab tooltip.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Running => "running",
-            Self::Done => "done",
-            Self::Failed => "failed",
-        }
-    }
-
-    fn style(self) -> Style {
-        match self {
-            Self::Idle => theme::muted(),
-            Self::Running => theme::accent(),
-            Self::Done => theme::healthy(),
-            Self::Failed => theme::error(),
-        }
-    }
-}
-
-/// One user message waiting for a busy tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueuedMessage {
-    /// The typed text (may be empty for an image-only message).
-    pub text: String,
-    pub attachments: Vec<Attachment>,
-}
-
-impl QueuedMessage {
-    pub fn text(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            attachments: Vec::new(),
-        }
-    }
-
-    /// First line of the message, for the pending chip.
-    pub fn preview(&self) -> &str {
-        self.text.lines().next().unwrap_or_default()
-    }
-}
-
 /// Stable identity for one agent tab.
 ///
 /// The id is independent of the tab's position in the rail. All event,
@@ -245,9 +157,6 @@ pub(crate) enum Dismiss {
     Keep,
 }
 
-/// Role string that identifies the permanent main orchestrator tab.
-const MAIN_ROLE: &str = "main orchestrator";
-
 /// Rows the transcript moves per mouse-wheel notch.
 const WHEEL_SCROLL_ROWS: isize = 3;
 
@@ -261,86 +170,19 @@ const SCROLL_HINT: &str = " drag to copy · wheel/PgDn scroll ";
 pub struct AgentTab {
     /// Stable identity, independent of the rail position.
     pub id: TabId,
-    /// Agent name (`main` for the orchestrator).
-    pub name: String,
-    /// Short role description shown next to the tab.
-    pub role: String,
-    /// Subtle busy/running/done/failed marker.
-    pub status: TabStatus,
-    pub blocks: Vec<TranscriptBlock>,
-    /// Accumulated assistant text while a response is streaming.
-    pub streaming: Option<String>,
-    /// Lazily created agent runtime.
-    pub runtime: Option<AgentRuntime>,
-    /// Cancellation token for the running turn, if any.
-    pub cancel: Option<CancellationToken>,
-    /// Tool call id -> block index, so a finish can update its start block.
-    pub tool_blocks: HashMap<String, usize>,
-    /// Tool block index -> structured status-card state (command, timer, outcome).
-    pub tool_cards: HashMap<usize, ToolCard>,
-    /// User block index -> attachments recorded with that message, so the
-    /// transcript can reserve inline image rows after the text.
-    pub block_attachments: HashMap<usize, Vec<Attachment>>,
-    /// Tool-card expansion keys expanded in this tab, keyed by stable call id
-    /// (or `block:<index>` for replayed calls).
-    pub expanded_calls: HashSet<String>,
-    /// Failed calls available for retry, keyed by provider call id. Populated
-    /// on `ToolCallFinished`; the card only offers retry when this tab is idle.
-    pub retry_calls: HashMap<String, RetryCall>,
-    /// Messages submitted while this tab's agent was busy, oldest first.
-    ///
-    /// Queues are per tab: switching tabs switches which chip is visible, and
-    /// each turn completion drains only its own tab's queue.
-    pub queue: VecDeque<QueuedMessage>,
-    /// Whether this subagent tab's manager job has reported its terminal
-    /// `Finished` event. Follow-up turns reuse the same runtime, so completion
-    /// auto-close waits for this flag before closing on a later `Done`.
-    pub job_finished: bool,
-    /// Whether the current/last turn was interrupted (Esc). Cancelled turns are
-    /// settled but never count as successful for auto-close.
-    pub interrupted: bool,
-    /// Monotonic revision bumped on every transcript/stream mutation. The
-    /// render cache uses it to detect real changes instead of re-parsing the
-    /// transcript on every frame.
-    pub revision: u64,
-    /// Session GUID of this tab's own session.
-    pub session_id: String,
-    /// Session temp directory of this tab's own session.
-    pub session_dir: PathBuf,
-    /// Model configured for this tab (spawn-frozen for subagents).
-    pub model: String,
-    pub context_window: usize,
-    /// Tokens currently in this tab's context (last reported input + output).
-    pub context_used: usize,
-    /// Cumulative cached tokens reported for this tab's own turns.
-    pub cached_tokens: Option<u64>,
-    /// Agent turns (provider requests) used by this tab.
-    pub turns_used: u32,
-    pub turn_cap: u32,
-    /// Skills invoked by this tab, as `(name, source marker U/W)`.
-    pub skills: Vec<(String, char)>,
-    /// Cumulative input tokens reported for this tab's own turns.
-    pub tokens_in: u64,
-    /// Cumulative output tokens reported for this tab's own turns.
-    pub tokens_out: u64,
-    /// Whether this tab's provider has reported usage.
-    pub usage_reported: bool,
-    /// First usage instant for this tab's measured elapsed window.
-    pub run_started: Option<Instant>,
-    /// Measured elapsed time for this tab, once usage arrives.
-    pub elapsed: Option<Duration>,
-    /// First line of the most recent meaningful activity in this tab.
-    pub last_activity: Option<String>,
+    /// Tab-session state owned by the tab-session module.
+    session: TabSession,
 }
 
 impl std::fmt::Debug for AgentTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let snapshot = self.session.snapshot();
         f.debug_struct("AgentTab")
             .field("id", &self.id)
-            .field("name", &self.name)
-            .field("role", &self.role)
-            .field("blocks", &self.blocks.len())
-            .field("streaming", &self.streaming.is_some())
+            .field("name", &snapshot.name)
+            .field("role", &snapshot.role)
+            .field("blocks", &snapshot.blocks.len())
+            .field("streaming", &snapshot.streaming.is_some())
             .field("busy", &self.is_busy())
             .finish()
     }
@@ -350,38 +192,25 @@ impl AgentTab {
     pub fn new(name: impl Into<String>, role: impl Into<String>) -> Self {
         Self {
             id: TabId::next(),
-            name: name.into(),
-            role: role.into(),
-            status: TabStatus::Idle,
-            blocks: Vec::new(),
-            streaming: None,
-            runtime: None,
-            cancel: None,
-            tool_blocks: HashMap::new(),
-            tool_cards: HashMap::new(),
-            block_attachments: HashMap::new(),
-            expanded_calls: HashSet::new(),
-            retry_calls: HashMap::new(),
-            queue: VecDeque::new(),
-            job_finished: false,
-            interrupted: false,
-            revision: 0,
-            session_id: String::new(),
-            session_dir: PathBuf::new(),
-            model: String::new(),
-            context_window: 0,
-            context_used: 0,
-            cached_tokens: None,
-            turns_used: 0,
-            turn_cap: 0,
-            skills: Vec::new(),
-            tokens_in: 0,
-            tokens_out: 0,
-            usage_reported: false,
-            run_started: None,
-            elapsed: None,
-            last_activity: None,
+            session: TabSession::with_identity(name, role),
         }
+    }
+
+    pub fn from_subagent(info: SubagentTabInfo) -> Self {
+        Self {
+            id: TabId::next(),
+            session: TabSession::from_subagent(info),
+        }
+    }
+
+    /// Mutable access to this tab's transcript session.
+    pub fn session_mut(&mut self) -> &mut TabSession {
+        &mut self.session
+    }
+
+    /// This tab's transcript session snapshot.
+    pub fn transcript_snapshot(&self) -> crate::tui::tab_session::TabSessionSnapshot<'_> {
+        self.session.snapshot()
     }
 
     /// Creates the main orchestrator tab with its welcome placeholder.
@@ -400,17 +229,17 @@ impl AgentTab {
             workspace.display(),
             posture
         );
-        let mut tab = Self::new("main", MAIN_ROLE);
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::Welcome,
-            body,
-        });
+        let mut tab = Self {
+            id: TabId::next(),
+            session: TabSession::main_tab(),
+        };
+        tab.session.push_block(BlockKind::Welcome, body);
         tab
     }
 
     /// Whether this is the permanent main orchestrator tab.
     pub fn is_main(&self) -> bool {
-        self.role == MAIN_ROLE
+        self.transcript_snapshot().is_main()
     }
 
     /// Whether a turn is live and cancellable.
@@ -419,50 +248,13 @@ impl AgentTab {
     /// runtime's transient busy flag: `run_turn` emits `Done` before clearing
     /// `busy`, so a close in that window must be treated as already settled.
     pub fn is_running(&self) -> bool {
-        self.cancel.is_some()
+        self.transcript_snapshot().is_running()
     }
 
     /// Whether a turn is running in this tab.
     pub fn is_busy(&self) -> bool {
-        self.cancel.is_some() || self.runtime.as_ref().is_some_and(AgentRuntime::is_busy)
-    }
-
-    /// This tab's cumulative input tokens, or `—` before usage arrives.
-    pub fn tokens_in_line(&self) -> String {
-        if self.usage_reported {
-            trust_panel::format_token_count(self.tokens_in)
-        } else {
-            "—".to_string()
-        }
-    }
-
-    /// This tab's cumulative output tokens, or `—` before usage arrives.
-    pub fn tokens_out_line(&self) -> String {
-        if self.usage_reported {
-            trust_panel::format_token_count(self.tokens_out)
-        } else {
-            "—".to_string()
-        }
-    }
-
-    /// This tab's measured elapsed time, or `—` before usage arrives.
-    pub fn elapsed_line(&self) -> String {
-        self.elapsed
-            .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
-            .unwrap_or_else(|| "—".to_string())
-    }
-
-    /// Records a skill invocation on this tab; repeated invocations update the
-    /// source marker rather than duplicating the row.
-    pub fn note_skill(&mut self, name: impl Into<String>, source: &str) {
-        trust_panel::record_skill(&mut self.skills, name, source);
-    }
-
-    /// Records the first non-empty line of a block as this tab's activity.
-    pub fn note_activity(&mut self, body: &str) {
-        if let Some(line) = body.lines().find(|line| !line.trim().is_empty()) {
-            self.last_activity = Some(line.trim().to_string());
-        }
+        let snapshot = self.transcript_snapshot();
+        snapshot.is_running() || snapshot.runtime().is_some_and(AgentRuntime::is_busy)
     }
 }
 
@@ -707,9 +499,6 @@ pub struct App {
     /// Tabs asked to close while their turn was still running. They are removed
     /// when that turn settles; main is never added here.
     closing_tabs: HashSet<TabId>,
-    /// Finished subagent tabs that were active when they settled. Auto-close is
-    /// deferred until the user switches away; a follow-up cancels it.
-    pending_auto_close: HashSet<TabId>,
     pub status: Option<StatusLine>,
     /// Open settings overlay, if any.
     pub settings: Option<SettingsPane>,
@@ -771,22 +560,11 @@ impl App {
         };
         let mut trust = TrustInfo {
             agent_name: "main".to_string(),
-            model,
             posture: deps.sandbox_posture.clone(),
             ssh_forwarding: deps.sandbox.forwards_ssh_agent(),
             workspace: deps.workspace.clone(),
             git_branch: crate::tui::trust_panel::read_git_branch(&deps.workspace),
-            session_id: String::new(),
-            session_dir: PathBuf::new(),
-            context_window,
-            context_used: 0,
-            tokens_in: 0,
-            tokens_out: 0,
-            cached_tokens: None,
-            turns_used: 0,
-            turn_cap,
             instructions: Vec::new(),
-            skills: Vec::new(),
             writable_paths: deps
                 .sandbox
                 .writable()
@@ -794,17 +572,16 @@ impl App {
                 .into_iter()
                 .map(PathBuf::from)
                 .collect(),
-            usage_reported: false,
-            elapsed: None,
+            telemetry: TabTelemetry::default(),
         };
-        trust.set_session(&deps.session);
         trust.set_instructions(&deps.instructions);
         let mut tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
-        tab.session_id = trust.session_id.clone();
-        tab.session_dir = trust.session_dir.clone();
-        tab.model = trust.model.clone();
-        tab.context_window = trust.context_window;
-        tab.turn_cap = trust.turn_cap;
+        tab.session_mut().set_session_identity(
+            deps.session.id().to_string(),
+            deps.session.dir().to_path_buf(),
+        );
+        tab.session_mut()
+            .update_limits(model, context_window, turn_cap);
         let autocomplete = Autocomplete::new(deps.workspace.clone());
         // Chrome, the trust face, inline images, and zoom share one terminal
         // image-id namespace so their placements can never collide.
@@ -843,7 +620,6 @@ impl App {
             tab_hitboxes: Vec::new(),
             subagent_tabs: HashMap::new(),
             closing_tabs: HashSet::new(),
-            pending_auto_close: HashSet::new(),
             status: None,
             settings: None,
             mission: MissionControl::new(),
@@ -1065,10 +841,8 @@ impl App {
     pub fn open_zoom(&mut self, id: &str) -> bool {
         let attachment = self
             .active()
-            .block_attachments
-            .values()
-            .flatten()
-            .find(|attachment| attachment.id == id)
+            .transcript_snapshot()
+            .find_attachment(id)
             .cloned();
         match attachment {
             Some(attachment) => {
@@ -1108,28 +882,16 @@ impl App {
     /// skills come from the active agent tab.
     pub fn active_trust(&self) -> TrustInfo {
         let shared = &self.trust;
-        let tab = self.active();
+        let snapshot = self.active().transcript_snapshot();
         TrustInfo {
-            agent_name: tab.name.clone(),
-            model: tab.model.clone(),
+            agent_name: snapshot.name.to_string(),
             posture: shared.posture.clone(),
             ssh_forwarding: shared.ssh_forwarding,
             workspace: shared.workspace.clone(),
             git_branch: shared.git_branch.clone(),
-            session_id: tab.session_id.clone(),
-            session_dir: tab.session_dir.clone(),
-            context_window: tab.context_window,
-            context_used: tab.context_used,
-            tokens_in: tab.tokens_in,
-            tokens_out: tab.tokens_out,
-            cached_tokens: tab.cached_tokens,
-            turns_used: tab.turns_used,
-            turn_cap: tab.turn_cap,
             instructions: shared.instructions.clone(),
-            skills: tab.skills.clone(),
             writable_paths: shared.writable_paths.clone(),
-            usage_reported: tab.usage_reported,
-            elapsed: tab.elapsed,
+            telemetry: snapshot.telemetry().clone(),
         }
     }
 
@@ -1205,15 +967,16 @@ impl App {
             return ChromeState::Interrupted;
         }
         let tab = self.active();
+        let snapshot = tab.transcript_snapshot();
         if tab.is_busy() {
-            if tab.tool_blocks.is_empty() {
-                ChromeState::Thinking
-            } else {
+            if snapshot.has_active_tool_calls() {
                 ChromeState::BashRunning
+            } else {
+                ChromeState::Thinking
             }
-        } else if tab.status == TabStatus::Failed {
+        } else if snapshot.status == TabStatus::Failed {
             ChromeState::Error
-        } else if tab.status == TabStatus::Done {
+        } else if snapshot.status == TabStatus::Done {
             ChromeState::Done
         } else {
             ChromeState::Idle
@@ -1229,7 +992,7 @@ impl App {
             .terminal
             .notifications;
         ChromeSnapshot {
-            tab: self.active().name.clone(),
+            tab: self.active().transcript_snapshot().name.to_string(),
             state: self.chrome_state(),
             notifications_enabled,
         }
@@ -1437,14 +1200,9 @@ impl App {
             return;
         }
 
-        let (name, cancel) = {
-            let tab = &self.tabs[index];
-            (tab.name.clone(), tab.cancel.clone())
-        };
-        if let Some(cancel) = cancel {
+        let name = self.tabs[index].transcript_snapshot().name.to_string();
+        if self.tabs[index].session_mut().cancel_for_close() {
             self.closing_tabs.insert(id);
-            cancel.cancel();
-            self.tabs[index].queue.clear();
             self.discard_tab_targets(id);
             if index == self.active_tab {
                 self.reset_tab_view(true, true);
@@ -1468,7 +1226,10 @@ impl App {
         let ids: Vec<TabId> = self
             .tabs
             .iter()
-            .filter(|tab| !tab.is_main() && !tab.is_running())
+            .filter(|tab| {
+                let snapshot = tab.transcript_snapshot();
+                snapshot.is_subagent() && !snapshot.is_running()
+            })
             .map(|tab| tab.id)
             .collect();
         let before = self.tabs.len();
@@ -1517,7 +1278,6 @@ impl App {
         let removed = self.tabs.remove(index);
         self.subagent_tabs.retain(|_, tab_id| *tab_id != id);
         self.closing_tabs.remove(&id);
-        self.pending_auto_close.remove(&id);
         match dismiss {
             Dismiss::Toasts => self.discard_tab_targets(id),
             Dismiss::Keep => self.pending_dispatches.retain(|(target, _)| *target != id),
@@ -1553,7 +1313,7 @@ impl App {
     /// `"user"` or `"workspace"`; the rail renders the U/W marker on main.
     pub fn note_skill_invoked(&mut self, name: impl Into<String>, source: &str) {
         if let Some(main) = self.tabs.first_mut() {
-            main.note_skill(name, source);
+            main.session_mut().note_skill(name, source);
         }
     }
 
@@ -1566,12 +1326,12 @@ impl App {
         name: impl Into<String>,
         source: &str,
     ) {
-        if let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|tab| !tab.session_id.is_empty() && tab.session_id == session_id)
-        {
-            tab.note_skill(name, source);
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            let snapshot = tab.transcript_snapshot();
+            !snapshot.telemetry().session_id.is_empty()
+                && snapshot.telemetry().session_id == session_id
+        }) {
+            self.tabs[index].session_mut().note_skill(name, source);
         }
     }
 
@@ -1808,9 +1568,7 @@ impl App {
                     self.zoom_rect = None;
                     return AppAction::None;
                 }
-                if let Some(cancel) = self.tabs[self.active_tab].cancel.clone() {
-                    cancel.cancel();
-                    self.tabs[self.active_tab].interrupted = true;
+                if self.tabs[self.active_tab].session_mut().interrupt_turn() {
                     self.chrome_interrupted = true;
                     self.set_status("interrupting…", Duration::from_secs(2));
                 }
@@ -1873,26 +1631,10 @@ impl App {
                     }
                 }
                 if !text.trim().is_empty() || !self.attachments.is_empty() {
-                    let body = user_block_body(&text, &self.attachments);
                     let recorded = self.attachments.clone();
-                    let tab = &mut self.tabs[self.active_tab];
-                    if tab
-                        .blocks
-                        .first()
-                        .is_some_and(|block| block.kind == BlockKind::Welcome)
-                    {
-                        tab.blocks.clear();
-                        tab.block_attachments.clear();
-                    }
-                    let index = tab.blocks.len();
-                    tab.blocks.push(TranscriptBlock {
-                        kind: BlockKind::User,
-                        body,
-                    });
-                    if !recorded.is_empty() {
-                        tab.block_attachments.insert(index, recorded);
-                    }
-                    tab.revision = tab.revision.wrapping_add(1);
+                    self.tabs[self.active_tab]
+                        .session_mut()
+                        .submit_message(&text, recorded);
                     self.scroll_to_end();
                     AppAction::Submit(text)
                 } else {
@@ -1928,8 +1670,8 @@ impl App {
     /// catalog-update note at its next turn boundary if it changed. Never
     /// rewrites the stable system prompt.
     fn broadcast_skill_catalog(&mut self, catalog: String) {
-        for tab in &mut self.tabs {
-            if let Some(runtime) = &tab.runtime {
+        for tab in &self.tabs {
+            if let Some(runtime) = tab.transcript_snapshot().runtime() {
                 runtime.set_skill_catalog(catalog.clone());
             }
         }
@@ -1970,20 +1712,9 @@ impl App {
         self.note_skill_invoked(&skill.name, skill.source.as_str());
 
         {
-            let tab = &mut self.tabs[index];
-            if tab
-                .blocks
-                .first()
-                .is_some_and(|block| block.kind == BlockKind::Welcome)
-            {
-                tab.blocks.clear();
-                tab.block_attachments.clear();
-            }
-            tab.blocks.push(TranscriptBlock {
-                kind: BlockKind::Skill,
-                body: skill_block_body(&skill),
-            });
-            tab.revision = tab.revision.wrapping_add(1);
+            let session = self.tabs[index].session_mut();
+            session.clear_welcome();
+            session.push_block(BlockKind::Skill, skill_block_body(&skill));
         }
         self.scroll_to_end();
 
@@ -1992,14 +1723,12 @@ impl App {
         } else {
             args
         };
-        self.tabs[index].blocks.push(TranscriptBlock {
-            kind: BlockKind::User,
-            body: prompt.clone(),
-        });
-        self.tabs[index].revision = self.tabs[index].revision.wrapping_add(1);
+        self.tabs[index]
+            .session_mut()
+            .push_user_message(prompt.clone());
 
         self.ensure_runtime(index);
-        if let Some(runtime) = &self.tabs[index].runtime {
+        if let Some(runtime) = self.tabs[index].transcript_snapshot().runtime() {
             runtime.inject_user_message(delivered);
         }
         self.start_turn(prompt, ui_tx)
@@ -2008,27 +1737,17 @@ impl App {
     /// Queues `message` on the active tab without starting a turn.
     fn enqueue_message(&mut self, text: String, attachments: Vec<Attachment>) {
         let index = self.active_tab;
-        let pending = {
-            let tab = &mut self.tabs[index];
-            tab.queue.push_back(QueuedMessage {
-                text: text.clone(),
-                attachments,
-            });
-            tab.queue.len()
-        };
+        let summary = self.tabs[index]
+            .session_mut()
+            .queue_message(QueuedMessage { text, attachments });
         self.scroll_to_end();
-        let images = self.tabs[index]
-            .queue
-            .back()
-            .map(|message| message.attachments.len())
-            .unwrap_or(0);
-        let suffix = if images > 0 {
-            format!(" · {images} image(s)")
+        let suffix = if summary.images > 0 {
+            format!(" · {} image(s)", summary.images)
         } else {
             String::new()
         };
         self.set_status(
-            format!("queued · {pending} pending{suffix}"),
+            format!("queued · {} pending{suffix}", summary.pending),
             Duration::from_secs(2),
         );
     }
@@ -2201,9 +1920,9 @@ impl App {
         if stored.is_empty() {
             return;
         }
-        let tab = &mut self.tabs[tab_index];
-        tab.block_attachments.insert(block_index, stored);
-        tab.revision = tab.revision.wrapping_add(1);
+        self.tabs[tab_index]
+            .session_mut()
+            .attach_to_block(block_index, stored);
     }
 
     /// Removes the most recently attached image (Ctrl+X).
@@ -2417,20 +2136,16 @@ impl App {
                 AppAction::None
             }
             HitboxAction::Expand { key } => {
-                let tab = &mut self.tabs[self.active_tab];
-                if tab.expanded_calls.insert(key.clone()) {
-                    tab.revision = tab.revision.wrapping_add(1);
-                }
+                self.tabs[self.active_tab]
+                    .session_mut()
+                    .expand_call(key.clone());
                 if self.follow_tail {
                     self.scroll_to_end();
                 }
                 AppAction::None
             }
             HitboxAction::Collapse { key } => {
-                let tab = &mut self.tabs[self.active_tab];
-                if tab.expanded_calls.remove(key) {
-                    tab.revision = tab.revision.wrapping_add(1);
-                }
+                self.tabs[self.active_tab].session_mut().collapse_call(key);
                 if self.follow_tail {
                     self.scroll_to_end();
                 }
@@ -2590,25 +2305,22 @@ impl App {
     /// `start_turn_in` loop as a typed message, so Esc cancels it normally.
     fn retry_failed_call(&mut self, call_id: &str) -> AppAction {
         let index = self.active_tab;
-        let Some(retry) = self.tabs[index].retry_calls.get(call_id).cloned() else {
+        let Some(retry) = self.tabs[index]
+            .transcript_snapshot()
+            .retry_call(call_id)
+            .cloned()
+        else {
             return AppAction::None;
         };
         let prompt = retry.prompt();
         let notice = format!("↻ retry requested · {call_id} · {}", retry.summary());
         {
-            let tab = &mut self.tabs[index];
-            if tab
-                .blocks
-                .first()
-                .is_some_and(|block| block.kind == BlockKind::Welcome)
-            {
-                tab.blocks.remove(0);
+            let welcome = self.tabs[index].transcript_snapshot().is_welcome();
+            let session = self.tabs[index].session_mut();
+            if welcome {
+                session.remove_first_block();
             }
-            tab.blocks.push(TranscriptBlock {
-                kind: BlockKind::Notice,
-                body: notice.clone(),
-            });
-            tab.revision = tab.revision.wrapping_add(1);
+            session.push_block(BlockKind::Notice, notice.clone());
         }
         if index == 0 {
             let _ = self
@@ -2626,14 +2338,9 @@ impl App {
             return AppAction::None;
         }
 
-        {
-            let tab = &mut self.tabs[index];
-            tab.blocks.push(TranscriptBlock {
-                kind: BlockKind::User,
-                body: prompt.clone(),
-            });
-            tab.revision = tab.revision.wrapping_add(1);
-        }
+        self.tabs[index]
+            .session_mut()
+            .push_user_message(prompt.clone());
         self.scroll_to_end();
         AppAction::Submit(prompt)
     }
@@ -2688,17 +2395,14 @@ impl App {
 
     /// Appends a notice/error block without going through the composer.
     pub fn push_block(&mut self, kind: BlockKind, body: impl Into<String>) {
-        let tab = &mut self.tabs[self.active_tab];
-        tab.blocks.push(TranscriptBlock {
-            kind,
-            body: body.into(),
-        });
-        tab.revision = tab.revision.wrapping_add(1);
+        self.tabs[self.active_tab]
+            .session_mut()
+            .push_block(kind, body);
         self.scroll_to_end();
     }
 
     fn ensure_runtime(&mut self, index: usize) {
-        if self.tabs[index].runtime.is_some() {
+        if self.tabs[index].transcript_snapshot().runtime().is_some() {
             return;
         }
         let catalog = self
@@ -2718,7 +2422,7 @@ impl App {
             },
             self.deps.system_prompt.clone(),
         );
-        self.tabs[index].runtime = Some(runtime);
+        self.tabs[index].session_mut().set_runtime(runtime);
     }
 
     /// Starts a turn in the active tab and forwards its events into `ui_tx`.
@@ -2789,18 +2493,7 @@ impl App {
             parts.push(attachment.image_part().map_err(anyhow::Error::msg)?);
         }
 
-        {
-            let tab = &mut self.tabs[index];
-            if tab
-                .blocks
-                .first()
-                .is_some_and(|block| block.kind == BlockKind::Welcome)
-            {
-                tab.blocks.clear();
-                tab.block_attachments.clear();
-                tab.revision = tab.revision.wrapping_add(1);
-            }
-        }
+        self.tabs[index].session_mut().clear_welcome();
         self.ensure_runtime(index);
         let catalog = self
             .deps
@@ -2809,10 +2502,10 @@ impl App {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .catalog();
         let runtime = self.tabs[index]
-            .runtime
-            .as_ref()
-            .expect("runtime was just ensured")
-            .clone();
+            .transcript_snapshot()
+            .runtime()
+            .cloned()
+            .expect("runtime was just ensured");
         // New-turn catalog check: record the current catalog so the runtime can
         // emit a single harness update note at this turn boundary if it differs
         // from what was last delivered. This never touches the system prompt.
@@ -2826,9 +2519,7 @@ impl App {
         // Only an accepted turn means the tab is not finished. A rejected
         // follow-up (bad image/vision off) leaves any deferred auto-close and
         // cancelled marker intact.
-        self.pending_auto_close.remove(&id);
-        self.tabs[index].interrupted = false;
-
+        self.tabs[index].session_mut().clear_auto_close_deferral();
         for attachment in &attachments {
             let _ = self
                 .deps
@@ -2844,9 +2535,9 @@ impl App {
                 ));
         }
 
-        self.tabs[index].cancel = Some(handle.cancel.clone());
-        self.tabs[index].status = TabStatus::Running;
-        self.tabs[index].run_started = Some(Instant::now());
+        self.tabs[index]
+            .session_mut()
+            .admit_turn(handle.cancel.clone(), Instant::now());
         self.chrome_interrupted = false;
         if index == self.active_tab {
             self.set_status("thinking…", Duration::from_secs(2));
@@ -2871,11 +2562,9 @@ impl App {
     /// composer text.
     pub fn restore_after_failed_submit(&mut self, prompt: String) {
         let index = self.active_tab;
-        if let Some(last) = self.tabs[index].blocks.last() {
-            if last.kind == BlockKind::User && last.body == prompt {
-                self.tabs[index].blocks.pop();
-            }
-        }
+        self.tabs[index]
+            .session_mut()
+            .restore_failed_submit(&prompt);
         self.composer.insert_text(&prompt);
         self.scroll_to_end();
     }
@@ -2883,200 +2572,56 @@ impl App {
     /// Applies one agent event for the tab with stable identity `id` to the UI
     /// state. Late events for a removed tab are ignored.
     pub fn apply_agent_event(&mut self, id: TabId, event: AgentEvent) {
-        if matches!(event, AgentEvent::Done) && self.closing_tabs.contains(&id) {
-            // The cancelled turn settled: remove the tab now and skip the
-            // normal Done path so no queued follow-up can be dispatched.
-            self.remove_tab(id);
-            return;
-        }
         let Some(index) = self.tab_index(id) else {
             return;
         };
         let is_active = index == self.active_tab;
-        let is_done = matches!(event, AgentEvent::Done);
-        let mut scroll = false;
-
-        match event {
-            AgentEvent::Status(text) => {
-                if is_active {
-                    self.set_status(text, Duration::from_secs(2));
-                }
-            }
-            AgentEvent::TurnStarted(turn) => {
-                self.tabs[index].turns_used = turn;
-            }
-            AgentEvent::TextDelta(delta) => {
-                let tab = &mut self.tabs[index];
-                tab.streaming
-                    .get_or_insert_with(String::new)
-                    .push_str(&delta);
-                scroll = true;
-            }
-            AgentEvent::AssistantComplete(text) => {
-                let mut block_index = None;
-                {
-                    let tab = &mut self.tabs[index];
-                    tab.streaming = None;
-                    if !text.is_empty() {
-                        block_index = Some(tab.blocks.len());
-                        tab.blocks.push(TranscriptBlock {
-                            kind: BlockKind::Assistant,
-                            body: text.clone(),
-                        });
-                        tab.note_activity(&text);
+        let runtime_turns = self.tabs[index]
+            .transcript_snapshot()
+            .runtime()
+            .map(AgentRuntime::turns_used);
+        let outcome =
+            self.tabs[index]
+                .session_mut()
+                .apply_event(event, Instant::now(), runtime_turns);
+        if outcome.turn_finished && self.closing_tabs.contains(&id) {
+            // The cancelled turn settled: remove the tab now and skip the
+            // normal completion path so no queued follow-up can be dispatched.
+            self.remove_tab(id);
+            return;
+        }
+        if is_active {
+            if let Some(status) = outcome.status {
+                match status {
+                    TabEventStatus::Info(text) => {
+                        self.set_status(text, Duration::from_secs(2));
+                    }
+                    TabEventStatus::Error(message) => {
+                        let first = message.lines().next().unwrap_or(&message);
+                        self.set_status(format!("error: {first}"), Duration::from_secs(5));
+                    }
+                    TabEventStatus::Notice(message) => {
+                        self.set_status(message, Duration::from_secs(4));
                     }
                 }
-                if let Some(block_index) = block_index {
-                    self.attach_markdown_images(index, block_index, &text);
-                }
-                scroll = true;
-            }
-            AgentEvent::ToolCallStarted {
-                call_id,
-                command,
-                timeout_secs,
-            } => {
-                let tab = &mut self.tabs[index];
-                let block_index = tab.blocks.len();
-                tab.blocks.push(TranscriptBlock {
-                    kind: BlockKind::Tool,
-                    body: format!("$ {command}\n  running · timeout {timeout_secs}s"),
-                });
-                tab.tool_blocks.insert(call_id.clone(), block_index);
-                tab.last_activity = Some(command.lines().next().unwrap_or_default().to_string());
-                tab.tool_cards
-                    .insert(block_index, ToolCard::new(call_id, command, timeout_secs));
-                scroll = true;
-            }
-            AgentEvent::ToolCallFinished { call_id, outcome } => {
-                let tab = &mut self.tabs[index];
-                if let Some(block_index) = tab.tool_blocks.remove(&call_id) {
-                    let mut command = String::new();
-                    if let Some(card) = tab.tool_cards.get_mut(&block_index) {
-                        card.finish(outcome.clone());
-                        command = card.command.clone();
-                    }
-                    if let Some(block) = tab.blocks.get_mut(block_index) {
-                        block.body = tool_block_body(&command, &outcome);
-                    }
-                    // A failed call becomes retryable once this turn ends; the
-                    // record is keyed by call id so render never depends on row
-                    // position, scrolling, or streaming.
-                    if !command.is_empty() && tool_call_failed(&outcome) {
-                        tab.retry_calls
-                            .insert(call_id.clone(), RetryCall::new(call_id, command, outcome));
-                    } else {
-                        tab.retry_calls.remove(&call_id);
-                    }
-                }
-                scroll = true;
-            }
-            AgentEvent::Usage(usage) => {
-                // All usage metrics are per-tab. The rail, mission control, and
-                // the active-agent view read this same state, so one tab's
-                // report can never overwrite another's context gauge.
-                let now = Instant::now();
-                let tab = &mut self.tabs[index];
-                let started = *tab.run_started.get_or_insert(now);
-                tab.usage_reported = true;
-                tab.elapsed = Some(started.elapsed());
-                tab.tokens_in = tab.tokens_in.saturating_add(usage.input_tokens);
-                tab.tokens_out = tab.tokens_out.saturating_add(usage.output_tokens);
-                if let Some(cached) = usage.cached_tokens {
-                    tab.cached_tokens = Some(tab.cached_tokens.unwrap_or(0).saturating_add(cached));
-                }
-                tab.context_used = usage.input_tokens.saturating_add(usage.output_tokens) as usize;
-            }
-            AgentEvent::UsageWithPurpose { usage, purpose } => {
-                // Compaction summary calls are real spend and must reach the
-                // trust rail, but their request size must not overwrite the
-                // task's context gauge.
-                let now = Instant::now();
-                let tab = &mut self.tabs[index];
-                let started = *tab.run_started.get_or_insert(now);
-                tab.usage_reported = true;
-                tab.elapsed = Some(started.elapsed());
-                tab.tokens_in = tab.tokens_in.saturating_add(usage.input_tokens);
-                tab.tokens_out = tab.tokens_out.saturating_add(usage.output_tokens);
-                if let Some(cached) = usage.cached_tokens {
-                    tab.cached_tokens = Some(tab.cached_tokens.unwrap_or(0).saturating_add(cached));
-                }
-                if purpose == crate::provider::UsagePurpose::Normal {
-                    tab.context_used =
-                        usage.input_tokens.saturating_add(usage.output_tokens) as usize;
-                }
-            }
-            AgentEvent::Error(message) => {
-                {
-                    let tab = &mut self.tabs[index];
-                    tab.status = TabStatus::Failed;
-                    tab.blocks.push(TranscriptBlock {
-                        kind: BlockKind::Error,
-                        body: message.clone(),
-                    });
-                    tab.note_activity(&message);
-                }
-                if is_active {
-                    let first = message.lines().next().unwrap_or(&message);
-                    self.set_status(format!("error: {first}"), Duration::from_secs(5));
-                }
-                scroll = is_active;
-            }
-            AgentEvent::Notice(message) => {
-                if message == "interrupted" {
-                    self.chrome_interrupted = true;
-                }
-                self.tabs[index].blocks.push(TranscriptBlock {
-                    kind: BlockKind::Notice,
-                    body: message.clone(),
-                });
-                self.tabs[index].note_activity(&message);
-                if is_active {
-                    self.set_status(message, Duration::from_secs(4));
-                }
-                scroll = is_active;
-            }
-            AgentEvent::Done => {
-                let (turns_used, queued) = {
-                    let tab = &mut self.tabs[index];
-                    tab.cancel = None;
-                    if tab.status != TabStatus::Failed {
-                        tab.status = TabStatus::Done;
-                    }
-                    let queued = tab.queue.pop_front();
-                    if let Some(message) = &queued {
-                        let index = tab.blocks.len();
-                        tab.blocks.push(TranscriptBlock {
-                            kind: BlockKind::User,
-                            body: user_block_body(&message.text, &message.attachments),
-                        });
-                        if !message.attachments.is_empty() {
-                            tab.block_attachments
-                                .insert(index, message.attachments.clone());
-                        }
-                    }
-                    if let Some(started) = tab.run_started {
-                        tab.elapsed = Some(started.elapsed());
-                    }
-                    (tab.runtime.as_ref().map(AgentRuntime::turns_used), queued)
-                };
-                if let Some(turns_used) = turns_used {
-                    self.tabs[index].turns_used = turns_used;
-                }
-                if let Some(message) = queued {
-                    self.pending_dispatches.push((id, message));
-                }
-                scroll = is_active;
             }
         }
-
-        self.tabs[index].revision = self.tabs[index].revision.wrapping_add(1);
-        if scroll && is_active && self.follow_tail {
+        if let Some(assistant) = outcome.assistant {
+            self.attach_markdown_images(index, assistant.block_index, &assistant.text);
+        }
+        if outcome.interrupted {
+            self.chrome_interrupted = true;
+        }
+        if let Some(message) = outcome.queued {
+            self.tabs[index].session_mut().set_dispatch_pending(true);
+            self.pending_dispatches.push((id, message));
+        }
+        if outcome.scroll && is_active && self.follow_tail {
             self.scroll_to_end();
         }
         // A follow-up turn on an already-finished job is settled by its own
         // `Done`; the manager's one-shot `Finished` event is long gone.
-        if is_done && self.tabs[index].job_finished {
+        if outcome.turn_finished && self.tabs[index].transcript_snapshot().job_finished() {
             self.consider_auto_close(id);
         }
     }
@@ -3546,7 +3091,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.viewport = frame.area();
     let rows_wanted = app.composer.rows();
     let attachment_rows = u16::from(!app.attachments.is_empty());
-    let queue_rows = u16::from(!app.active().queue.is_empty());
+    let queue_rows = u16::from(app.active().transcript_snapshot().has_queued_messages());
     let chip_rows = attachment_rows + queue_rows;
     // Pixel chrome floats the shell on a desk: one cell of margin on each
     // side at comfortable sizes, so the cards' shadows can fade sideways.
@@ -3670,10 +3215,11 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
         .map(|(index, tab)| {
             let active = index == app.active_tab;
             let hovered = app.hover_tab_index == Some(index);
+            let snapshot = tab.transcript_snapshot();
             let name = if active {
-                format!("▸ {}", tab.name)
+                format!("▸ {}", snapshot.name)
             } else {
-                tab.name.clone()
+                snapshot.name.to_string()
             };
             let label_style = if active && pixel_chrome {
                 theme::accent_bold()
@@ -3684,10 +3230,11 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
             } else {
                 theme::faint()
             };
+            let status = tab.transcript_snapshot().status;
             let mut spans = vec![Span::styled(name, label_style)];
-            if let Some(glyph) = tab.status.marker() {
-                let style = if tab.status != TabStatus::Idle {
-                    tab.status.style()
+            if let Some(glyph) = status.marker() {
+                let style = if status != TabStatus::Idle {
+                    status.style()
                 } else {
                     label_style
                 };
@@ -3786,7 +3333,13 @@ fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
     let Some(anchor) = app.hover_tab_rect else {
         return;
     };
-    let text = format!("{} · {} · {}", tab.name, tab.role, tab.status.label());
+    let snapshot = tab.transcript_snapshot();
+    let text = format!(
+        "{} · {} · {}",
+        snapshot.name,
+        snapshot.role,
+        snapshot.status.label()
+    );
     let frame_area = frame.area();
     if frame_area.width < 8 || frame_area.height < 5 {
         return;
@@ -3862,7 +3415,9 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         .cell_size
         .unwrap_or(graphics::DEFAULT_CELL_SIZE);
     let tab_index = app.active_tab.min(app.tabs.len() - 1);
-    let elapsed_secs = app.tabs[tab_index]
+    let tab_busy = app.tabs[tab_index].is_busy();
+    let snapshot = app.tabs[tab_index].transcript_snapshot();
+    let elapsed_secs = snapshot
         .tool_cards
         .values()
         .filter(|card| card.is_running() && card.fixed_elapsed.is_none())
@@ -3873,21 +3428,15 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     let key = TranscriptCacheKey {
         tab: tab_index,
         width,
-        revision: app.tabs[tab_index].revision,
-        blocks: app.tabs[tab_index].blocks.len(),
-        streaming: app.tabs[tab_index]
-            .streaming
-            .as_ref()
-            .map_or(0, String::len),
+        revision: snapshot.revision,
+        blocks: snapshot.blocks.len(),
+        streaming: snapshot.streaming.map_or(0, str::len),
         elapsed_secs,
         cell_width: cell.width,
         cell_height: cell.height,
-        busy: app.tabs[tab_index].is_busy(),
+        busy: tab_busy,
     };
-    let welcome = {
-        let tab = &app.tabs[tab_index];
-        tab.blocks.len() == 1 && tab.blocks[0].kind == BlockKind::Welcome && tab.streaming.is_none()
-    };
+    let welcome = snapshot.is_welcome();
     let artifact: &TranscriptArtifact = if welcome {
         // The empty state is a designed landing page, not a bare paragraph.
         let workspace = app.deps.workspace.display().to_string();
@@ -3896,9 +3445,10 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
             transcript::welcome_rows(width, inner.height as usize, &workspace, &posture)
         })
     } else {
-        let tab = &app.tabs[tab_index];
         app.transcript_cache.artifact(key, now, || {
-            build_transcript_rows_with_cell(tab, width, now, cell)
+            transcript::build_transcript_rows_from_snapshot_with_cell(
+                &snapshot, tab_busy, width, now, cell,
+            )
         })
     };
     let rows: &[TranscriptRow] = &artifact.rows;
@@ -4041,23 +3591,6 @@ fn status_style(text: &str) -> Style {
 ///
 /// The transcript never embeds image bytes; the visible block names each
 /// attachment and its stored origin.
-fn user_block_body(text: &str, attachments: &[Attachment]) -> String {
-    let mut body = text.to_string();
-    for attachment in attachments {
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
-        }
-        body.push_str(&format!(
-            "[attachment: {} · {} · {}x{}]",
-            attachment.mime,
-            attachment::human_bytes(attachment.bytes as u64),
-            attachment.width,
-            attachment.height
-        ));
-    }
-    body
-}
-
 fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
     let area = areas.composer_input;
     if area.width < 8 || area.height < 2 {
@@ -4345,11 +3878,11 @@ fn render_queue_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let tab = app.active();
-    let Some(preview) = tab.queue.front() else {
+    let snapshot = app.active().transcript_snapshot();
+    let Some(preview) = snapshot.queued_front() else {
         return;
     };
-    let count = tab.queue.len();
+    let count = snapshot.queued_count();
     let images = preview.attachments.len();
     let suffix = if images > 0 {
         format!("  ·  {images} image(s)")
@@ -4403,6 +3936,8 @@ fn skill_block_body(skill: &Skill) -> String {
 mod tests {
     use super::*;
     use crate::provider::{Provider, ProviderRequest, StreamEvent, ToolCall};
+    use crate::tui::tab_session::TelemetrySeed;
+    use crate::tui::transcript::{RetryCall, ToolCard};
     use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -4410,6 +3945,7 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::TempDir;
     use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
 
     fn fixed_deps() -> TuiDeps {
         let root = std::env::temp_dir().join("brokk-tui-tests");
@@ -4451,8 +3987,12 @@ mod tests {
         let mut app = App::new(fixed_deps());
         // Keep snapshots deterministic: a real session has a time-ordered id
         // and a temp path, so pin the displayed values.
-        app.tabs[0].session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
-        app.tabs[0].session_dir = PathBuf::from("/run/brokk/018f0a2c");
+        app.tabs[0]
+            .session_mut()
+            .set_session_id("018f0a2c-1234-7abc-9def-0123456789ab".to_string());
+        app.tabs[0]
+            .session_mut()
+            .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
         app.trust.git_branch = "main".to_string();
         app
     }
@@ -4652,15 +4192,8 @@ mod tests {
 
     fn push_user_image(app: &mut App, text: &str, attachment: Attachment) {
         let tab = &mut app.tabs[0];
-        tab.blocks.clear();
-        tab.block_attachments.clear();
-        let index = tab.blocks.len();
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::User,
-            body: user_block_body(text, std::slice::from_ref(&attachment)),
-        });
-        tab.block_attachments.insert(index, vec![attachment]);
-        tab.revision = tab.revision.wrapping_add(1);
+        tab.session_mut().clear_transcript();
+        tab.session_mut().submit_message(text, vec![attachment]);
         app.scroll_to_end();
     }
 
@@ -4812,7 +4345,13 @@ mod tests {
         app.composer.insert_text("order");
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(action, AppAction::Submit("order".to_string()));
-        let body = app.tabs[0].blocks.last().unwrap().body.clone();
+        let body = app.tabs[0]
+            .transcript_snapshot()
+            .blocks
+            .last()
+            .unwrap()
+            .body
+            .clone();
         let mut last = 0usize;
         for attachment in &expected {
             let marker = format!("{}x{}", attachment.width, attachment.height);
@@ -4969,8 +4508,8 @@ mod tests {
             .is_some_and(|status| status.text.contains("vision is disabled")));
         assert_eq!(
             app.tabs[0]
-                .runtime
-                .as_ref()
+                .transcript_snapshot()
+                .runtime()
                 .map(AgentRuntime::history)
                 .unwrap_or_default()
                 .len(),
@@ -5764,7 +5303,9 @@ mod tests {
     fn reduced_motion_freezes_the_busy_spinner() {
         let mut app = sample_app();
         app.deps.config.write().unwrap().terminal.motion = MotionMode::Reduced;
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
 
         let first = draw(&mut app, 120, 40);
         assert!(first.contains("● working"), "{first}");
@@ -6481,7 +6022,7 @@ mod tests {
 
         assert_eq!(action, AppAction::Submit("list the files".to_string()));
         assert!(app.composer.is_empty());
-        let last = app.tabs[0].blocks.last().unwrap();
+        let last = app.tabs[0].transcript_snapshot().blocks.last().unwrap();
         assert_eq!(last.kind, BlockKind::User);
         assert_eq!(last.body, "list the files");
     }
@@ -6519,7 +6060,7 @@ mod tests {
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
         app.activate_tab(1);
         // Let the follow-up land as a fresh turn rather than the busy queue.
-        app.tabs[1].cancel = None;
+        app.tabs[1].session_mut().set_cancel_for_test(None);
 
         for ch in "/deploy fix".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -6551,7 +6092,11 @@ mod tests {
         let mut app = App::new(deps);
         let mut rx = app.deps.skill_invocations.take();
 
-        let session_id = app.tabs[0].session_id.clone();
+        let session_id = app.tabs[0]
+            .transcript_snapshot()
+            .telemetry()
+            .session_id
+            .to_string();
         tx.send(SkillInvocation {
             session_id,
             name: "deploy".to_string(),
@@ -6561,7 +6106,10 @@ mod tests {
         let invocation = next_skill_invocation(&mut rx).await.expect("event");
         app.note_skill_for_session(&invocation.session_id, invocation.name, &invocation.source);
 
-        assert_eq!(app.active_trust().skills, vec![("deploy".to_string(), 'W')]);
+        assert_eq!(
+            app.active_trust().telemetry.skills,
+            vec![("deploy".to_string(), 'W')]
+        );
     }
 
     #[test]
@@ -6578,11 +6126,13 @@ mod tests {
         assert!(!app.picker.open);
         assert_eq!(app.composer.text(), "/zzz");
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .any(|block| block.kind == BlockKind::Error
                 && block.body.contains("unknown skill: /zzz")));
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .all(|block| block.kind != BlockKind::User));
@@ -6626,9 +6176,12 @@ mod tests {
             transcript.contains("\"source\":\"workspace\""),
             "{transcript}"
         );
-        assert_eq!(app.active_trust().skills, vec![("deploy".to_string(), 'W')]);
+        assert_eq!(
+            app.active_trust().telemetry.skills,
+            vec![("deploy".to_string(), 'W')]
+        );
 
-        let blocks = &app.tabs[0].blocks;
+        let blocks = &app.tabs[0].transcript_snapshot().blocks;
         assert!(blocks.iter().any(|block| block.kind == BlockKind::Skill
             && block.body.contains("Deploy the app to staging")
             && block.body.contains("workspace")));
@@ -6636,7 +6189,12 @@ mod tests {
             .iter()
             .any(|block| block.kind == BlockKind::User && block.body == "fix staging"));
 
-        let history = app.tabs[0].runtime.as_ref().unwrap().history();
+        let history = app.tabs[0]
+            .transcript_snapshot()
+            .runtime()
+            .as_ref()
+            .unwrap()
+            .history();
         assert_eq!(history[0].role, crate::provider::Role::User);
         assert!(history[0].content.contains("initial context message"));
         assert!(history[0]
@@ -6678,7 +6236,12 @@ mod tests {
             }
         }
 
-        let history = app.tabs[0].runtime.as_ref().unwrap().history();
+        let history = app.tabs[0]
+            .transcript_snapshot()
+            .runtime()
+            .as_ref()
+            .unwrap()
+            .history();
         assert_eq!(
             history
                 .iter()
@@ -6789,7 +6352,7 @@ mod tests {
         assert_eq!(action, AppAction::None);
         assert!(!app.palette.open);
         assert_eq!(app.active_tab, 1);
-        assert_eq!(app.active().name, "researcher");
+        assert_eq!(app.active().transcript_snapshot().name, "researcher");
     }
 
     #[test]
@@ -6800,7 +6363,16 @@ mod tests {
 
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert_eq!(action, AppAction::Copy(app.tabs[0].session_id.clone()));
+        assert_eq!(
+            action,
+            AppAction::Copy(
+                app.tabs[0]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .session_id
+                    .to_string()
+            )
+        );
         assert_eq!(
             app.trust_copy_focus,
             Some(crate::tui::trust_panel::CopyField::SessionGuid)
@@ -6848,13 +6420,13 @@ mod tests {
     fn palette_scroll_actions_match_the_page_keys() {
         let mut app = sample_app();
         let _ = draw(&mut app, 100, 24);
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: (0..60)
+        app.tabs[0].session_mut().push_block(
+            BlockKind::Tool,
+            (0..60)
                 .map(|i| format!("line {i}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-        });
+        );
         let _ = draw(&mut app, 100, 24);
 
         app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
@@ -6966,10 +6538,8 @@ mod tests {
     fn tab_click_hitboxes_switch_the_active_tab() {
         let mut app = sample_app();
         let mut tab = AgentTab::new("researcher", "subagent");
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::Notice,
-            body: "looking around".to_string(),
-        });
+        tab.session_mut()
+            .push_block(BlockKind::Notice, "looking around".to_string());
         app.tabs.push(tab);
         let _ = draw(&mut app, 120, 40);
 
@@ -6984,7 +6554,7 @@ mod tests {
 
         assert_eq!(action, AppAction::None);
         assert_eq!(app.active_tab, 1);
-        assert_eq!(app.active().name, "researcher");
+        assert_eq!(app.active().transcript_snapshot().name, "researcher");
     }
 
     #[test]
@@ -7004,14 +6574,14 @@ mod tests {
         app.handle_mouse(mouse);
 
         assert_eq!(app.active_tab, 1);
-        assert_eq!(app.active().name, "researcher");
+        assert_eq!(app.active().transcript_snapshot().name, "researcher");
     }
 
     #[test]
     fn tab_status_markers_stay_visible_on_the_rail() {
         let mut app = graphical_app();
         let mut tab = AgentTab::new("researcher", "subagent");
-        tab.status = TabStatus::Running;
+        tab.session_mut().set_status(TabStatus::Running);
         app.tabs.push(tab);
         let buffer = draw_buffer(&mut app, 120, 40);
 
@@ -7187,14 +6757,12 @@ mod tests {
     fn hovering_a_tab_shows_role_and_state_tooltip_and_never_mutates_the_transcript() {
         let mut app = sample_app();
         let mut tab = AgentTab::new("researcher", "subagent");
-        tab.status = TabStatus::Running;
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::Notice,
-            body: "looking around".to_string(),
-        });
+        tab.session_mut().set_status(TabStatus::Running);
+        tab.session_mut()
+            .push_block(BlockKind::Notice, "looking around".to_string());
         app.tabs.push(tab);
         let _ = draw(&mut app, 120, 40);
-        let revision = app.tabs[0].revision;
+        let revision = app.tabs[0].transcript_snapshot().revision;
         let target = app.tab_hitboxes[1].0;
 
         let action = app.handle_mouse(MouseEvent {
@@ -7207,7 +6775,11 @@ mod tests {
         assert_eq!(action, AppAction::None);
         assert_eq!(app.hover_tab_index, Some(1));
         assert_eq!(app.selection, Selection::default());
-        assert_eq!(app.tabs[0].revision, revision, "hover must not mutate rows");
+        assert_eq!(
+            app.tabs[0].transcript_snapshot().revision,
+            revision,
+            "hover must not mutate rows"
+        );
 
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("researcher · subagent · running"), "{text}");
@@ -7528,13 +7100,13 @@ mod tests {
         let mut app = sample_app();
         let _ = draw(&mut app, 100, 24);
         for block in 0..10 {
-            app.tabs[0].blocks.push(TranscriptBlock {
-                kind: BlockKind::Tool,
-                body: (0..60)
+            app.tabs[0].session_mut().push_block(
+                BlockKind::Tool,
+                (0..60)
                     .map(|i| format!("line {block}-{i}"))
                     .collect::<Vec<_>>()
                     .join("\n"),
-            });
+            );
         }
         let _ = draw(&mut app, 100, 24);
         let inner = app.layout.main_inner;
@@ -7632,13 +7204,13 @@ mod tests {
     fn page_keys_scroll_the_transcript() {
         let mut app = sample_app();
         let _ = draw(&mut app, 100, 24);
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: (0..60)
+        app.tabs[0].session_mut().push_block(
+            BlockKind::Tool,
+            (0..60)
                 .map(|i| format!("line {i}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-        });
+        );
         let _ = draw(&mut app, 100, 24);
         assert!(
             app.is_following_tail(),
@@ -7699,13 +7271,8 @@ mod tests {
     fn tool_card_app(card: ToolCard) -> App {
         let mut app = sample_app();
         let tab = &mut app.tabs[0];
-        tab.blocks.clear();
-        let index = tab.blocks.len();
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: String::new(),
-        });
-        tab.tool_cards.insert(index, card);
+        tab.session_mut().clear_transcript();
+        tab.session_mut().push_tool_card(card, String::new());
         app
     }
 
@@ -7747,7 +7314,7 @@ mod tests {
             .cloned()
             .expect("expand hitbox");
         assert_eq!(click(&mut app, &expand), AppAction::None);
-        assert!(app.tabs[0].expanded_calls.contains("call-1"));
+        assert!(app.tabs[0].transcript_snapshot().is_expanded("call-1"));
 
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("output line 15"), "{text}");
@@ -7761,15 +7328,14 @@ mod tests {
 
         let _ = draw(&mut app, 80, 24);
         assert!(
-            app.tabs[0].expanded_calls.contains("call-1"),
+            app.tabs[0].transcript_snapshot().is_expanded("call-1"),
             "resize reset expansion"
         );
 
         let mut other = AgentTab::new("other", "role");
-        other.blocks.push(TranscriptBlock {
-            kind: BlockKind::Notice,
-            body: "other tab".to_string(),
-        });
+        other
+            .session_mut()
+            .push_block(BlockKind::Notice, "other tab".to_string());
         app.tabs.push(other);
         app.activate_tab(1);
         let _ = draw(&mut app, 100, 30);
@@ -7828,7 +7394,7 @@ mod tests {
             row: expand.rect.y,
             modifiers: KeyModifiers::NONE,
         });
-        assert!(app.tabs[0].expanded_calls.contains("call-quiet"));
+        assert!(app.tabs[0].transcript_snapshot().is_expanded("call-quiet"));
 
         let text = draw(&mut app, 120, 30);
         assert!(text.contains("$ rg --files src"), "{text}");
@@ -7846,7 +7412,7 @@ mod tests {
             .cloned()
             .expect("expanded quiet card collapse hitbox");
         assert_eq!(click(&mut app, &collapse), AppAction::None);
-        assert!(!app.tabs[0].expanded_calls.contains("call-quiet"));
+        assert!(!app.tabs[0].transcript_snapshot().is_expanded("call-quiet"));
 
         let text = draw(&mut app, 120, 30);
         assert!(
@@ -7903,7 +7469,9 @@ mod tests {
             "a drag must copy, got {action:?}"
         );
         assert!(
-            !app.tabs[0].expanded_calls.contains("call-quiet-drag"),
+            !app.tabs[0]
+                .transcript_snapshot()
+                .is_expanded("call-quiet-drag"),
             "drag-selection must win over the row's expand hitbox"
         );
     }
@@ -7914,7 +7482,9 @@ mod tests {
         let card =
             ToolCard::new("call-copy", command, 120).with_fixed_elapsed(Duration::from_millis(500));
         let mut app = tool_card_app(card);
-        app.tabs[0].expanded_calls.insert("call-copy".to_string());
+        app.tabs[0]
+            .session_mut()
+            .expand_call("call-copy".to_string());
         let _ = draw(&mut app, 100, 30);
 
         let hit = app
@@ -7993,7 +7563,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
 
         // A running call has no retry; a finished failed call does while idle.
-        app.tabs[0].blocks.clear();
+        app.tabs[0].session_mut().clear_transcript();
         app.apply_agent_event(
             app.tabs[0].id,
             AgentEvent::ToolCallStarted {
@@ -8012,7 +7582,7 @@ mod tests {
                 outcome: tool_outcome_with_lines(2, 101),
             },
         );
-        app.tabs[0].expanded_calls.insert("call-1".to_string());
+        app.tabs[0].session_mut().expand_call("call-1".to_string());
         let _ = draw(&mut app, 120, 30);
         assert!(
             retry_hitbox(&app).is_some(),
@@ -8051,7 +7621,7 @@ mod tests {
         let mut app = App::new(deps);
         let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         apply_failed_tool_call(&mut app, "call-7", "cargo test --quiet");
-        app.tabs[0].expanded_calls.insert("call-7".to_string());
+        app.tabs[0].session_mut().expand_call("call-7".to_string());
         let _ = draw(&mut app, 120, 30);
 
         let hit = retry_hitbox(&app).expect("retry hitbox");
@@ -8071,11 +7641,19 @@ mod tests {
         assert!(prompt.contains("Failure: exit 101"), "{prompt}");
         assert!(prompt.contains("output line 0"), "{prompt}");
         assert_eq!(
-            app.tabs[0].blocks.last().map(|block| block.kind),
+            app.tabs[0]
+                .transcript_snapshot()
+                .blocks
+                .last()
+                .map(|block| block.kind),
             Some(BlockKind::User)
         );
         assert_eq!(
-            app.tabs[0].blocks.last().map(|block| &block.body),
+            app.tabs[0]
+                .transcript_snapshot()
+                .blocks
+                .last()
+                .map(|block| &block.body),
             Some(&prompt)
         );
 
@@ -8134,12 +7712,12 @@ mod tests {
             z: 1,
         };
         assert_eq!(app.activate_hitbox(&stale), AppAction::None);
-        assert_eq!(app.tabs[0].queue.len(), 1);
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 1);
         assert_eq!(provider.count(), 1, "duplicate concurrent turn");
 
         provider.release.notify_one();
         let _ = drain_turn(&mut app, &mut rx).await;
-        assert!(app.tabs[0].queue.is_empty());
+        assert!(!app.tabs[0].transcript_snapshot().has_queued_messages());
         let dispatches = app.drain_pending_dispatches();
         assert_eq!(dispatches.len(), 1);
         assert!(dispatches[0].1.text.contains("false"), "{dispatches:?}");
@@ -8165,7 +7743,7 @@ mod tests {
         let mut app = App::new(deps);
         let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         apply_failed_tool_call(&mut app, "call-5", "sleep 1");
-        app.tabs[0].expanded_calls.insert("call-5".to_string());
+        app.tabs[0].session_mut().expand_call("call-5".to_string());
         let _ = draw(&mut app, 120, 30);
         let hit = retry_hitbox(&app).expect("retry hitbox");
         let AppAction::Submit(prompt) = click(&mut app, &hit) else {
@@ -8186,10 +7764,7 @@ mod tests {
             AppAction::None
         );
         assert!(
-            app.tabs[0]
-                .cancel
-                .as_ref()
-                .is_some_and(|cancel| cancel.is_cancelled()),
+            app.tabs[0].transcript_snapshot().is_cancelled(),
             "Esc did not cancel the retried turn"
         );
 
@@ -8198,7 +7773,7 @@ mod tests {
         let events = drain_turn(&mut app, &mut rx).await;
         assert!(
             events.iter().any(
-                |event| matches!(event, AgentEvent::Notice(message) if message == "interrupted")
+                |event| matches!(event, AgentEvent::Notice(message) if message == crate::agent::INTERRUPTED_NOTICE)
             ),
             "{events:?}"
         );
@@ -8221,15 +7796,23 @@ mod tests {
             app.tabs[0].id,
             AgentEvent::TextDelta("# Heading\n\nbody".to_string()),
         );
-        assert_eq!(app.tabs[0].streaming.as_deref(), Some("# Heading\n\nbody"));
+        assert_eq!(
+            app.tabs[0].transcript_snapshot().streaming,
+            Some("# Heading\n\nbody")
+        );
 
         app.apply_agent_event(
             app.tabs[0].id,
             AgentEvent::AssistantComplete("# Heading\n\nbody".to_string()),
         );
-        assert!(app.tabs[0].streaming.is_none());
+        assert!(app.tabs[0].transcript_snapshot().streaming.is_none());
         assert_eq!(
-            app.tabs[0].blocks.last().unwrap().kind,
+            app.tabs[0]
+                .transcript_snapshot()
+                .blocks
+                .last()
+                .unwrap()
+                .kind,
             BlockKind::Assistant
         );
 
@@ -8249,6 +7832,7 @@ mod tests {
             },
         );
         let tool = app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .find(|block| block.kind == BlockKind::Tool)
@@ -8263,25 +7847,28 @@ mod tests {
         );
         app.apply_agent_event(
             app.tabs[0].id,
-            AgentEvent::Notice("interrupted".to_string()),
+            AgentEvent::Notice(crate::agent::INTERRUPTED_NOTICE.to_string()),
         );
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
         let rail = app.active_trust();
-        assert_eq!(rail.tokens_in, 1_000);
-        assert_eq!(rail.tokens_out, 200);
-        assert_eq!(rail.cached_tokens, Some(250));
-        assert_eq!(rail.context_used, 1_200);
-        assert_eq!(rail.cache_line(), "25.0%");
+        assert_eq!(rail.telemetry.tokens_in, 1_000);
+        assert_eq!(rail.telemetry.tokens_out, 200);
+        assert_eq!(rail.telemetry.cached_tokens, Some(250));
+        assert_eq!(rail.telemetry.context_used, 1_200);
+        assert_eq!(rail.telemetry.cache_line(), "25.0%");
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .any(|block| block.kind == BlockKind::Error && block.body.contains("network down")));
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
-            .any(|block| block.kind == BlockKind::Notice && block.body == "interrupted"));
-        assert!(app.tabs[0].cancel.is_none());
+            .any(|block| block.kind == BlockKind::Notice
+                && block.body == crate::agent::INTERRUPTED_NOTICE));
+        assert!(!app.tabs[0].transcript_snapshot().is_running());
     }
 
     #[test]
@@ -8309,11 +7896,11 @@ mod tests {
         );
 
         let rail = app.active_trust();
-        assert_eq!(rail.tokens_in, 1_600);
-        assert_eq!(rail.tokens_out, 240);
-        assert_eq!(rail.cached_tokens, Some(150));
+        assert_eq!(rail.telemetry.tokens_in, 1_600);
+        assert_eq!(rail.telemetry.tokens_out, 240);
+        assert_eq!(rail.telemetry.cached_tokens, Some(150));
         assert_eq!(
-            rail.context_used, 1_200,
+            rail.telemetry.context_used, 1_200,
             "compaction request size must not overwrite the task context gauge"
         );
     }
@@ -8322,19 +7909,29 @@ mod tests {
     fn rail_telemetry_follows_the_active_tab_without_cross_tab_clobber() {
         let mut app = sample_app();
         let main_id = app.tabs[0].id;
-        app.tabs[0].model = "main-model".to_string();
-        app.tabs[0].context_window = 100_000;
-        app.tabs[0].turn_cap = 50;
-        app.tabs[0].session_id = "main-session".to_string();
+        app.tabs[0]
+            .session_mut()
+            .set_model("main-model".to_string());
+        app.tabs[0].session_mut().set_context_window(100_000);
+        app.tabs[0].session_mut().set_turn_cap(50);
+        app.tabs[0]
+            .session_mut()
+            .set_session_id("main-session".to_string());
 
         let info = subagent_info(&app, "job-turns", "do background work");
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
         let sub_id = app.tabs[1].id;
-        app.tabs[1].model = "worker-model".to_string();
-        app.tabs[1].context_window = 40_000;
-        app.tabs[1].turn_cap = 20;
-        app.tabs[1].session_id = "sub-session".to_string();
-        app.tabs[1].session_dir = PathBuf::from("/run/brokk/sub-session");
+        app.tabs[1]
+            .session_mut()
+            .set_model("worker-model".to_string());
+        app.tabs[1].session_mut().set_context_window(40_000);
+        app.tabs[1].session_mut().set_turn_cap(20);
+        app.tabs[1]
+            .session_mut()
+            .set_session_id("sub-session".to_string());
+        app.tabs[1]
+            .session_mut()
+            .set_session_dir(PathBuf::from("/run/brokk/sub-session"));
 
         app.apply_agent_event(main_id, AgentEvent::TurnStarted(3));
         app.apply_agent_event(
@@ -8359,35 +7956,38 @@ mod tests {
         // subagent's usage/context/turns.
         let main = app.active_trust();
         assert_eq!(main.agent_name, "main");
-        assert_eq!(main.model, "main-model");
-        assert_eq!(main.session_id, "main-session");
-        assert_eq!(main.tokens_in, 1_000);
-        assert_eq!(main.tokens_out, 200);
-        assert_eq!(main.cached_tokens, Some(250));
-        assert_eq!(main.context_used, 1_200);
-        assert_eq!(main.turns_used, 3);
-        assert_eq!(main.turn_cap, 50);
+        assert_eq!(main.telemetry.model, "main-model");
+        assert_eq!(main.telemetry.session_id, "main-session");
+        assert_eq!(main.telemetry.tokens_in, 1_000);
+        assert_eq!(main.telemetry.tokens_out, 200);
+        assert_eq!(main.telemetry.cached_tokens, Some(250));
+        assert_eq!(main.telemetry.context_used, 1_200);
+        assert_eq!(main.telemetry.turns_used, 3);
+        assert_eq!(main.telemetry.turn_cap, 50);
 
         // Watching the subagent switches the rail to that agent's snapshot.
         app.activate_tab(1);
         let sub = app.active_trust();
-        assert_eq!(sub.agent_name, app.tabs[1].name);
-        assert_eq!(sub.model, "worker-model");
-        assert_eq!(sub.session_id, "sub-session");
-        assert_eq!(sub.session_dir, PathBuf::from("/run/brokk/sub-session"));
-        assert_eq!(sub.tokens_in, 5_000);
-        assert_eq!(sub.tokens_out, 700);
-        assert_eq!(sub.cached_tokens, Some(1_000));
-        assert_eq!(sub.context_used, 5_700);
-        assert_eq!(sub.turns_used, 1);
-        assert_eq!(sub.turn_cap, 20);
-        assert_eq!(sub.context_window, 40_000);
+        assert_eq!(sub.agent_name, app.tabs[1].transcript_snapshot().name);
+        assert_eq!(sub.telemetry.model, "worker-model");
+        assert_eq!(sub.telemetry.session_id, "sub-session");
+        assert_eq!(
+            sub.telemetry.session_dir,
+            PathBuf::from("/run/brokk/sub-session")
+        );
+        assert_eq!(sub.telemetry.tokens_in, 5_000);
+        assert_eq!(sub.telemetry.tokens_out, 700);
+        assert_eq!(sub.telemetry.cached_tokens, Some(1_000));
+        assert_eq!(sub.telemetry.context_used, 5_700);
+        assert_eq!(sub.telemetry.turns_used, 1);
+        assert_eq!(sub.telemetry.turn_cap, 20);
+        assert_eq!(sub.telemetry.context_window, 40_000);
 
         app.apply_agent_event(main_id, AgentEvent::TurnStarted(4));
-        assert_eq!(app.active_trust().turns_used, 1);
+        assert_eq!(app.active_trust().telemetry.turns_used, 1);
         app.activate_tab(0);
-        assert_eq!(app.active_trust().turns_used, 4);
-        assert_eq!(app.active_trust().tokens_in, 1_000);
+        assert_eq!(app.active_trust().telemetry.turns_used, 4);
+        assert_eq!(app.active_trust().telemetry.tokens_in, 1_000);
     }
 
     #[test]
@@ -8395,7 +7995,9 @@ mod tests {
         let mut app = sample_app();
         let info = subagent_info(&app, "job-rail", "worker");
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
-        app.tabs[1].model = "worker-model".to_string();
+        app.tabs[1]
+            .session_mut()
+            .set_model("worker-model".to_string());
         app.activate_tab(1);
 
         let text = draw(&mut app, 120, 40);
@@ -8408,7 +8010,11 @@ mod tests {
     #[test]
     fn subagent_skill_invocations_update_only_the_owning_tab() {
         let mut app = sample_app();
-        let main_session = app.tabs[0].session_id.clone();
+        let main_session = app.tabs[0]
+            .transcript_snapshot()
+            .telemetry()
+            .session_id
+            .to_string();
         let info = subagent_info(&app, "job-skill", "use a skill");
         let sub_session = info.session_id.clone();
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
@@ -8416,11 +8022,31 @@ mod tests {
         app.note_skill_for_session(&sub_session, "deploy", "workspace");
         app.note_skill_for_session(&main_session, "review", "user");
 
-        assert_eq!(app.tabs[0].skills, vec![("review".to_string(), 'U')]);
-        assert_eq!(app.tabs[1].skills, vec![("deploy".to_string(), 'W')]);
-        assert_eq!(app.active_trust().skills, vec![("review".to_string(), 'U')]);
+        assert_eq!(
+            app.tabs[0]
+                .transcript_snapshot()
+                .telemetry()
+                .skills
+                .to_vec(),
+            vec![("review".to_string(), 'U')]
+        );
+        assert_eq!(
+            app.tabs[1]
+                .transcript_snapshot()
+                .telemetry()
+                .skills
+                .to_vec(),
+            vec![("deploy".to_string(), 'W')]
+        );
+        assert_eq!(
+            app.active_trust().telemetry.skills,
+            vec![("review".to_string(), 'U')]
+        );
         app.activate_tab(1);
-        assert_eq!(app.active_trust().skills, vec![("deploy".to_string(), 'W')]);
+        assert_eq!(
+            app.active_trust().telemetry.skills,
+            vec![("deploy".to_string(), 'W')]
+        );
     }
 
     #[test]
@@ -8467,7 +8093,9 @@ mod tests {
         );
 
         let cancel = CancellationToken::new();
-        app.tabs[0].cancel = Some(cancel.clone());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(cancel.clone()));
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
         assert!(cancel.is_cancelled());
@@ -8479,18 +8107,21 @@ mod tests {
         let mut app = sample_app();
         assert_eq!(app.chrome_state(), ChromeState::Idle);
 
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         assert_eq!(app.chrome_state(), ChromeState::Thinking);
 
-        let block_index = app.tabs[0].blocks.len();
         app.tabs[0]
-            .tool_blocks
-            .insert("call-1".to_string(), block_index);
+            .session_mut()
+            .start_tool_call("call-1", "true", 120);
         assert_eq!(app.chrome_state(), ChromeState::BashRunning);
 
-        app.tabs[0].tool_blocks.clear();
-        app.tabs[0].cancel = None;
-        app.tabs[0].status = TabStatus::Failed;
+        app.tabs[0]
+            .session_mut()
+            .finish_tool_call("call-1", tool_outcome());
+        app.tabs[0].session_mut().set_cancel_for_test(None);
+        app.tabs[0].session_mut().set_status(TabStatus::Failed);
         assert_eq!(app.chrome_state(), ChromeState::Error);
 
         // `Done` after a failure keeps the failure state, so a failed turn
@@ -8498,7 +8129,7 @@ mod tests {
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
         assert_eq!(app.chrome_state(), ChromeState::Error);
 
-        app.tabs[0].status = TabStatus::Done;
+        app.tabs[0].session_mut().set_status(TabStatus::Done);
         assert_eq!(app.chrome_state(), ChromeState::Done);
     }
 
@@ -8506,18 +8137,18 @@ mod tests {
     fn chrome_state_tracks_interruption_and_reset() {
         let mut app = sample_app();
         let cancel = CancellationToken::new();
-        app.tabs[0].cancel = Some(cancel);
-        app.tabs[0].status = TabStatus::Running;
+        app.tabs[0].session_mut().set_cancel_for_test(Some(cancel));
+        app.tabs[0].session_mut().set_status(TabStatus::Running);
 
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.chrome_state(), ChromeState::Interrupted);
 
         // The interruption notice and Done keep the interrupted state visible
         // until the next turn starts.
-        app.tabs[0].cancel = None;
+        app.tabs[0].session_mut().set_cancel_for_test(None);
         app.apply_agent_event(
             app.tabs[0].id,
-            AgentEvent::Notice("interrupted".to_string()),
+            AgentEvent::Notice(crate::agent::INTERRUPTED_NOTICE.to_string()),
         );
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
         assert_eq!(app.chrome_state(), ChromeState::Interrupted);
@@ -8569,10 +8200,12 @@ mod tests {
 
         // Unfocused completion notifies exactly once.
         app.note_focus(false);
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         app.sync_chrome(&mut emitter, t0 + Duration::from_secs(2));
-        app.tabs[0].cancel = None;
-        app.tabs[0].status = TabStatus::Done;
+        app.tabs[0].session_mut().set_cancel_for_test(None);
+        app.tabs[0].session_mut().set_status(TabStatus::Done);
         app.sync_chrome(&mut emitter, t0 + Duration::from_secs(3));
 
         let events = emitter.recording_effects().unwrap();
@@ -8585,7 +8218,9 @@ mod tests {
     #[test]
     fn submitting_while_busy_queues_and_clears_the_composer() {
         let mut app = sample_app();
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         for ch in "do not lose me".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
@@ -8594,9 +8229,17 @@ mod tests {
 
         assert_eq!(action, AppAction::None);
         assert!(app.composer.is_empty());
-        assert_eq!(app.tabs[0].queue.len(), 1);
-        assert_eq!(app.tabs[0].queue.front().unwrap().text, "do not lose me");
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 1);
+        assert_eq!(
+            app.tabs[0]
+                .transcript_snapshot()
+                .queued_front()
+                .unwrap()
+                .text,
+            "do not lose me"
+        );
         assert!(!app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .any(|block| block.kind == BlockKind::User));
@@ -8606,16 +8249,27 @@ mod tests {
     #[test]
     fn done_dispatches_the_next_queued_message_and_clears_the_chip() {
         let mut app = sample_app();
-        app.tabs[0].queue.push_back(QueuedMessage::text("second"));
-        app.tabs[0].queue.push_back(QueuedMessage::text("third"));
+        app.tabs[0]
+            .session_mut()
+            .queue_message(QueuedMessage::text("second"));
+        app.tabs[0]
+            .session_mut()
+            .queue_message(QueuedMessage::text("third"));
         let _ = draw(&mut app, 100, 30);
         let busy_text = draw(&mut app, 100, 30);
         assert!(busy_text.contains("2 queued"), "{busy_text}");
 
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
-        assert_eq!(app.tabs[0].queue.len(), 1);
-        assert_eq!(app.tabs[0].queue.front().unwrap().text, "third");
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 1);
+        assert_eq!(
+            app.tabs[0]
+                .transcript_snapshot()
+                .queued_front()
+                .unwrap()
+                .text,
+            "third"
+        );
         let dispatches = app.drain_pending_dispatches();
         assert_eq!(
             dispatches,
@@ -8623,6 +8277,7 @@ mod tests {
         );
         assert!(app.drain_pending_dispatches().is_empty());
         let user: Vec<&str> = app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .filter(|block| block.kind == BlockKind::User)
@@ -8638,10 +8293,14 @@ mod tests {
     fn queues_and_chips_are_isolated_per_tab() {
         let mut app = sample_app();
         let mut second = AgentTab::new("researcher", "subagent");
-        second.cancel = Some(CancellationToken::new());
+        second
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         app.tabs.push(second);
 
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         for ch in "for main".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
@@ -8653,12 +8312,26 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert_eq!(app.tabs[0].queue.front().unwrap().text, "for main");
-        assert_eq!(app.tabs[1].queue.front().unwrap().text, "for sub");
+        assert_eq!(
+            app.tabs[0]
+                .transcript_snapshot()
+                .queued_front()
+                .unwrap()
+                .text,
+            "for main"
+        );
+        assert_eq!(
+            app.tabs[1]
+                .transcript_snapshot()
+                .queued_front()
+                .unwrap()
+                .text,
+            "for sub"
+        );
 
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
-        assert!(app.tabs[0].queue.is_empty());
-        assert_eq!(app.tabs[1].queue.len(), 1);
+        assert!(!app.tabs[0].transcript_snapshot().has_queued_messages());
+        assert_eq!(app.tabs[1].transcript_snapshot().queued_count(), 1);
         assert_eq!(
             app.drain_pending_dispatches(),
             vec![(app.tabs[0].id, QueuedMessage::text("for main"))]
@@ -8674,7 +8347,9 @@ mod tests {
     #[test]
     fn shift_enter_inserts_a_newline_even_while_busy() {
         let mut app = sample_app();
-        app.tabs[0].cancel = Some(CancellationToken::new());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         for ch in "line one".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
@@ -8685,7 +8360,7 @@ mod tests {
         }
 
         assert_eq!(app.composer.text(), "line one\nline two");
-        assert!(app.tabs[0].queue.is_empty());
+        assert!(!app.tabs[0].transcript_snapshot().has_queued_messages());
     }
 
     #[test]
@@ -8724,6 +8399,7 @@ mod tests {
         assert!(!app.autocomplete.is_open());
         assert_eq!(app.composer.text(), "@src/main.rs ");
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .all(|block| block.kind != BlockKind::User));
@@ -9054,11 +8730,10 @@ mod tests {
     fn mission_selection_is_legible_over_pixel_chrome() {
         let mut app = graphical_app();
         let mut worker = AgentTab::new("worker", "subagent");
-        worker.status = TabStatus::Done;
-        worker.blocks.push(TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: "worker result".to_string(),
-        });
+        worker.session_mut().set_status(TabStatus::Done);
+        worker
+            .session_mut()
+            .push_block(BlockKind::Assistant, "worker result".to_string());
         app.tabs.push(worker);
         app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
         let buffer = draw_buffer(&mut app, 120, 40);
@@ -9183,11 +8858,11 @@ mod tests {
     fn pending_chip_snapshot() {
         let mut app = sample_app();
         app.tabs[0]
-            .queue
-            .push_back(QueuedMessage::text("run the tests"));
+            .session_mut()
+            .queue_message(QueuedMessage::text("run the tests"));
         app.tabs[0]
-            .queue
-            .push_back(QueuedMessage::text("then commit"));
+            .session_mut()
+            .queue_message(QueuedMessage::text("then commit"));
 
         let text = draw(&mut app, 100, 30);
         insta::assert_snapshot!("composer_pending_chip", text);
@@ -9197,8 +8872,12 @@ mod tests {
     fn skill_picker_surface_snapshot() {
         let mut app = app_with_fixture_skill();
         app.deps.workspace = PathBuf::from("/work/project");
-        app.tabs[0].session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
-        app.tabs[0].session_dir = PathBuf::from("/run/brokk/018f0a2c");
+        app.tabs[0]
+            .session_mut()
+            .set_session_id("018f0a2c-1234-7abc-9def-0123456789ab".to_string());
+        app.tabs[0]
+            .session_mut()
+            .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
         app.trust.git_branch = "main".to_string();
         app.open_skill_picker();
         let text = draw(&mut app, 120, 40);
@@ -9368,31 +9047,27 @@ mod tests {
 
     fn conversation_app() -> App {
         let mut app = sample_app();
-        app.tabs[0].blocks.clear();
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::User,
-            body: "Summarise the repo and show a table".to_string(),
-        });
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: "# Ship report 🚀\n\nBrokk **streams** answers and renders `inline code`.\n\n- fast sandboxed bash\n- [docs](https://example.com)\n\n| Surface | State |\n| --- | --- |\n| trust | ✅ live |\n| composer | ✅ ready |\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\n> Everything stays calm under pressure.\n"
+        app.tabs[0].session_mut().clear_transcript();
+        app.tabs[0].session_mut().push_block(
+            BlockKind::User,
+            "Summarise the repo and show a table".to_string(),
+        );
+        app.tabs[0].session_mut().push_block(BlockKind::Assistant, "# Ship report 🚀\n\nBrokk **streams** answers and renders `inline code`.\n\n- fast sandboxed bash\n- [docs](https://example.com)\n\n| Surface | State |\n| --- | --- |\n| trust | ✅ live |\n| composer | ✅ ready |\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\n> Everything stays calm under pressure.\n"
+                .to_string());
+        app.tabs[0].session_mut().push_block(
+            BlockKind::Tool,
+            "$ rg --files\n  ✓ exit 0 · 812 bytes · 24 lines\n  src/main.rs\n  src/tui/mod.rs"
                 .to_string(),
+        );
+        app.tabs[0].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 46_900,
+            tokens_out: 8_200,
+            cached_tokens: Some(40_600),
+            context_used: 55_100,
+            turns_used: 14,
+            elapsed: Duration::from_secs(10),
         });
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body:
-                "$ rg --files\n  ✓ exit 0 · 812 bytes · 24 lines\n  src/main.rs\n  src/tui/mod.rs"
-                    .to_string(),
-        });
-        app.tabs[0].tokens_in = 46_900;
-        app.tabs[0].tokens_out = 8_200;
-        app.tabs[0].cached_tokens = Some(40_600);
-        app.tabs[0].context_used = 55_100;
-        app.tabs[0].turns_used = 14;
-        app.tabs[0].turn_cap = 50;
-        app.tabs[0].usage_reported = true;
-        app.tabs[0].elapsed = Some(Duration::from_secs(10));
-        app.tabs[0].revision = 10;
+        app.tabs[0].session_mut().set_turn_cap(50);
         app
     }
 
@@ -9405,11 +9080,10 @@ mod tests {
 
     fn component_app(body: &str) -> App {
         let mut app = sample_app();
-        app.tabs[0].blocks.clear();
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: body.to_string(),
-        });
+        app.tabs[0].session_mut().clear_transcript();
+        app.tabs[0]
+            .session_mut()
+            .push_block(BlockKind::Assistant, body.to_string());
         app
     }
 
@@ -9452,14 +9126,9 @@ mod tests {
     fn tool_run_app(cards: Vec<ToolCard>) -> App {
         let mut app = sample_app();
         let tab = &mut app.tabs[0];
-        tab.blocks.clear();
+        tab.session_mut().clear_transcript();
         for card in cards {
-            let index = tab.blocks.len();
-            tab.blocks.push(TranscriptBlock {
-                kind: BlockKind::Tool,
-                body: String::new(),
-            });
-            tab.tool_cards.insert(index, card);
+            tab.session_mut().push_tool_card(card, String::new());
         }
         app
     }
@@ -9489,8 +9158,8 @@ mod tests {
 
         let row = tool_row_hitbox(&app, "call-b");
         assert_eq!(click(&mut app, &row), AppAction::None);
-        assert!(app.tabs[0].expanded_calls.contains("call-b"));
-        assert!(!app.tabs[0].expanded_calls.contains("call-a"));
+        assert!(app.tabs[0].transcript_snapshot().is_expanded("call-b"));
+        assert!(!app.tabs[0].transcript_snapshot().is_expanded("call-a"));
 
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("$ rg --files"), "{text}");
@@ -9499,26 +9168,22 @@ mod tests {
 
     #[test]
     fn toggling_a_tool_row_leaves_neighbouring_narration_untouched() {
-        let mut app = tool_run_app(vec![
+        let mut app = sample_app();
+        app.tabs[0].session_mut().clear_transcript();
+        app.tabs[0]
+            .session_mut()
+            .push_block(BlockKind::Assistant, "before narration");
+        for card in [
             completed_tool_card("call-a", "cargo test", 2, 0),
             completed_tool_card("call-b", "rg --files", 24, 0),
-        ]);
-        app.tabs[0].blocks.insert(
-            0,
-            TranscriptBlock {
-                kind: BlockKind::Assistant,
-                body: "before narration".to_string(),
-            },
-        );
-        let cards = std::mem::take(&mut app.tabs[0].tool_cards);
-        app.tabs[0].tool_cards = cards
-            .into_iter()
-            .map(|(index, card)| (index + 1, card))
-            .collect();
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Notice,
-            body: "after narration".to_string(),
-        });
+        ] {
+            app.tabs[0]
+                .session_mut()
+                .push_tool_card(card, String::new());
+        }
+        app.tabs[0]
+            .session_mut()
+            .push_block(BlockKind::Notice, "after narration");
 
         draw(&mut app, 120, 40);
         let row = tool_row_hitbox(&app, "call-a");
@@ -9564,7 +9229,7 @@ mod tests {
             "a drag must copy, got {action:?}"
         );
         assert!(
-            app.tabs[0].expanded_calls.is_empty(),
+            app.tabs[0].transcript_snapshot().expanded_calls.is_empty(),
             "drag-selection must win over the row's expand hitbox"
         );
     }
@@ -9636,18 +9301,14 @@ mod tests {
         let retry_call =
             RetryCall::new("call-retry", "cargo test", tool_outcome_with_lines(2, 101));
         let mut retry = tool_card_app(retry_card);
-        retry.tabs[0]
-            .retry_calls
-            .insert("call-retry".to_string(), retry_call);
+        retry.tabs[0].session_mut().record_retry(retry_call);
         insta::assert_snapshot!("tool_card_retry_120x30", draw(&mut retry, 120, 30));
 
         let mut expanded_card = ToolCard::new("call-expanded", "rg --files src", 120)
             .with_fixed_elapsed(Duration::from_millis(400));
         expanded_card.finish(tool_outcome_with_lines(3, 0));
         let mut expanded = tool_card_app(expanded_card);
-        expanded.tabs[0]
-            .expanded_calls
-            .insert("call-expanded".to_string());
+        expanded.tabs[0].session_mut().expand_call("call-expanded");
         insta::assert_snapshot!(
             "tool_card_row_expanded_120x40",
             draw(&mut expanded, 120, 40)
@@ -9657,7 +9318,9 @@ mod tests {
             .with_fixed_elapsed(Duration::from_millis(400));
         full_card.finish(tool_outcome_with_lines(30, 0));
         let mut full = tool_card_app(full_card);
-        full.tabs[0].expanded_calls.insert("call-full".to_string());
+        full.tabs[0]
+            .session_mut()
+            .expand_call("call-full".to_string());
         insta::assert_snapshot!("tool_card_expanded_full_120x40", draw(&mut full, 120, 40));
 
         let mut narrow_card = ToolCard::new(
@@ -9694,43 +9357,46 @@ mod tests {
         insta::assert_snapshot!("tool_run_collapsed_120x40", draw(&mut collapsed, 120, 40));
 
         let mut expanded = run_app(3);
-        expanded.tabs[0].expanded_calls.insert("call-1".to_string());
+        expanded.tabs[0]
+            .session_mut()
+            .expand_call("call-1".to_string());
         insta::assert_snapshot!("tool_run_expanded_120x40", draw(&mut expanded, 120, 40));
 
         let mut mixed = sample_app();
-        mixed.tabs[0].blocks.clear();
+        mixed.tabs[0].session_mut().clear_transcript();
         for card in [
             completed_tool_card("first-a", "cargo check", 2, 0),
             completed_tool_card("first-b", "cargo clippy", 2, 0),
         ] {
-            let index = mixed.tabs[0].blocks.len();
-            mixed.tabs[0].blocks.push(TranscriptBlock {
-                kind: BlockKind::Tool,
-                body: String::new(),
-            });
-            mixed.tabs[0].tool_cards.insert(index, card);
+            mixed.tabs[0]
+                .session_mut()
+                .push_tool_card(card, String::new());
         }
-        mixed.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: "Narration between the runs.".to_string(),
-        });
+        mixed.tabs[0].session_mut().push_block(
+            BlockKind::Assistant,
+            "Narration between the runs.".to_string(),
+        );
         for card in [
             completed_tool_card("second-a", "rg --files", 24, 0),
             completed_tool_card("second-b", "git status", 2, 0),
         ] {
-            let index = mixed.tabs[0].blocks.len();
-            mixed.tabs[0].blocks.push(TranscriptBlock {
-                kind: BlockKind::Tool,
-                body: String::new(),
-            });
-            mixed.tabs[0].tool_cards.insert(index, card);
+            mixed.tabs[0]
+                .session_mut()
+                .push_tool_card(card, String::new());
         }
         insta::assert_snapshot!("tool_run_mixed_narration_120x40", draw(&mut mixed, 120, 40));
 
-        let mut failure = run_app(3);
-        failure.tabs[0]
-            .tool_cards
-            .insert(1, completed_tool_card("call-1", "cargo test", 2, 101));
+        let mut failure = sample_app();
+        failure.tabs[0].session_mut().clear_transcript();
+        for card in [
+            completed_tool_card("call-0", "command 0 --flag", 2, 0),
+            completed_tool_card("call-1", "cargo test", 2, 101),
+            completed_tool_card("call-2", "command 2 --flag", 2, 0),
+        ] {
+            failure.tabs[0]
+                .session_mut()
+                .push_tool_card(card, String::new());
+        }
         insta::assert_snapshot!("tool_run_failure_120x40", draw(&mut failure, 120, 40));
 
         let mut single = run_app(1);
@@ -9795,17 +9461,16 @@ mod tests {
     #[test]
     fn error_and_status_surface_snapshot() {
         let mut app = sample_app();
-        app.tabs[0].blocks.clear();
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Error,
-            body: "provider returned HTTP 500: upstream overloaded".to_string(),
-        });
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Error,
-            body: "network connection timed out while contacting the API".to_string(),
-        });
+        app.tabs[0].session_mut().clear_transcript();
+        app.tabs[0].session_mut().push_block(
+            BlockKind::Error,
+            "provider returned HTTP 500: upstream overloaded".to_string(),
+        );
+        app.tabs[0].session_mut().push_block(
+            BlockKind::Error,
+            "network connection timed out while contacting the API".to_string(),
+        );
         app.set_status("error: provider returned HTTP 500", Duration::from_secs(30));
-        app.tabs[0].revision = 3;
         let text = draw(&mut app, 120, 24);
         insta::assert_snapshot!("surface_error_status_120x24", text);
     }
@@ -9833,10 +9498,10 @@ mod tests {
         let before = app.transcript_render_count();
 
         let mut other = AgentTab::new("researcher", "subagent");
-        other.blocks.push(TranscriptBlock {
-            kind: BlockKind::Notice,
-            body: "subagent transcript must render immediately".to_string(),
-        });
+        other.session_mut().push_block(
+            BlockKind::Notice,
+            "subagent transcript must render immediately".to_string(),
+        );
         app.tabs.push(other);
         app.activate_tab(1);
         let text = draw(&mut app, 120, 40);
@@ -9923,14 +9588,14 @@ mod tests {
     #[test]
     fn scroll_position_is_preserved_while_streaming() {
         let mut app = sample_app();
-        app.tabs[0].blocks.clear();
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::User,
-            body: (0..80)
+        app.tabs[0].session_mut().clear_transcript();
+        app.tabs[0].session_mut().push_block(
+            BlockKind::User,
+            (0..80)
                 .map(|i| format!("line {i}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-        });
+        );
         let _ = draw(&mut app, 100, 24);
         assert!(app.scroll > 10);
         app.scroll_by(-5);
@@ -9968,7 +9633,16 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
 
-        assert_eq!(action, AppAction::Copy(app.tabs[0].session_id.clone()));
+        assert_eq!(
+            action,
+            AppAction::Copy(
+                app.tabs[0]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .session_id
+                    .to_string()
+            )
+        );
         assert_eq!(
             app.trust_copy_focus,
             Some(crate::tui::trust_panel::CopyField::SessionGuid)
@@ -9991,7 +9665,13 @@ mod tests {
         );
         assert_eq!(
             app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
-            AppAction::Copy(app.tabs[0].session_id.clone())
+            AppAction::Copy(
+                app.tabs[0]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .session_id
+                    .to_string()
+            )
         );
 
         app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
@@ -10001,7 +9681,14 @@ mod tests {
         );
         assert_eq!(
             app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
-            AppAction::Copy(app.tabs[0].session_dir.display().to_string())
+            AppAction::Copy(
+                app.tabs[0]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .session_dir
+                    .display()
+                    .to_string()
+            )
         );
 
         app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
@@ -10016,7 +9703,7 @@ mod tests {
         app.note_skill_invoked("deploy", "workspace");
 
         assert_eq!(
-            app.active_trust().skills,
+            app.active_trust().telemetry.skills,
             vec![("deploy".to_string(), 'W'), ("review".to_string(), 'W')]
         );
     }
@@ -10142,8 +9829,16 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(action, AppAction::None);
-        assert_eq!(app.tabs[0].queue.len(), 1);
-        assert_eq!(app.tabs[0].queue.front().unwrap().attachments.len(), 1);
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 1);
+        assert_eq!(
+            app.tabs[0]
+                .transcript_snapshot()
+                .queued_front()
+                .unwrap()
+                .attachments
+                .len(),
+            1
+        );
         assert_eq!(provider.count(), 1, "no second concurrent turn");
         assert!(app.composer.is_empty());
 
@@ -10157,7 +9852,7 @@ mod tests {
             done = matches!(event, AgentEvent::Done);
             app.apply_agent_event(index, event);
         }
-        assert!(app.tabs[0].queue.is_empty());
+        assert!(!app.tabs[0].transcript_snapshot().has_queued_messages());
 
         let dispatches = app.drain_pending_dispatches();
         assert_eq!(dispatches.len(), 1);
@@ -10261,20 +9956,26 @@ mod tests {
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
 
         assert_eq!(app.tabs.len(), 2);
-        assert_eq!(app.tabs[0].name, "main");
-        assert_eq!(app.tabs[1].name, name);
-        assert_eq!(app.tabs[1].role, "subagent");
-        assert_eq!(app.tabs[1].status, TabStatus::Running);
-        assert!(app.tabs[1].runtime.is_some());
-        assert!(app.tabs[1].cancel.is_some());
-        assert_eq!(app.tabs[1].blocks[0].kind, BlockKind::User);
+        assert_eq!(app.tabs[0].transcript_snapshot().name, "main");
+        assert_eq!(app.tabs[1].transcript_snapshot().name, name);
+        assert_eq!(app.tabs[1].transcript_snapshot().role, "subagent");
+        assert_eq!(app.tabs[1].transcript_snapshot().status, TabStatus::Running);
+        assert!(app.tabs[1].transcript_snapshot().runtime().is_some());
+        assert!(app.tabs[1].transcript_snapshot().is_running());
+        assert_eq!(
+            app.tabs[1].transcript_snapshot().blocks[0].kind,
+            BlockKind::User
+        );
 
         app.apply_subagent_event(SubagentUiEvent::Event {
             id: "job-1".to_string(),
             event: AgentEvent::TextDelta("streamed from job".to_string()),
         });
-        assert_eq!(app.tabs[1].streaming.as_deref(), Some("streamed from job"));
-        assert!(app.tabs[0].streaming.is_none());
+        assert_eq!(
+            app.tabs[1].transcript_snapshot().streaming,
+            Some("streamed from job")
+        );
+        assert!(app.tabs[0].transcript_snapshot().streaming.is_none());
         app.activate_tab(1);
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("streamed from job"), "{text}");
@@ -10287,8 +9988,8 @@ mod tests {
             id: "job-1".to_string(),
             event: AgentEvent::Done,
         });
-        assert_eq!(app.tabs[1].status, TabStatus::Done);
-        assert!(app.tabs[1].cancel.is_none());
+        assert_eq!(app.tabs[1].transcript_snapshot().status, TabStatus::Done);
+        assert!(!app.tabs[1].transcript_snapshot().is_running());
     }
 
     #[test]
@@ -10323,15 +10024,17 @@ mod tests {
         let info = subagent_info(&app, "job-3", "follow up later");
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
         app.activate_tab(1);
-        app.tabs[1].cancel = Some(CancellationToken::new());
+        app.tabs[1]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
 
         for ch in "follow up".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(action, AppAction::None);
-        assert_eq!(app.tabs[1].queue.len(), 1);
-        assert!(app.tabs[0].queue.is_empty());
+        assert_eq!(app.tabs[1].transcript_snapshot().queued_count(), 1);
+        assert!(!app.tabs[0].transcript_snapshot().has_queued_messages());
 
         app.apply_subagent_event(SubagentUiEvent::Event {
             id: "job-3".to_string(),
@@ -10373,7 +10076,10 @@ mod tests {
             id: "job-b".to_string(),
             event: AgentEvent::TextDelta("still routed".to_string()),
         });
-        assert_eq!(app.tabs[1].streaming.as_deref(), Some("still routed"));
+        assert_eq!(
+            app.tabs[1].transcript_snapshot().streaming,
+            Some("still routed")
+        );
     }
 
     #[test]
@@ -10445,7 +10151,10 @@ mod tests {
             id: "job-b".to_string(),
             event: AgentEvent::TextDelta("still alive".to_string()),
         });
-        assert_eq!(app.tabs[1].streaming.as_deref(), Some("still alive"));
+        assert_eq!(
+            app.tabs[1].transcript_snapshot().streaming,
+            Some("still alive")
+        );
     }
 
     #[tokio::test]
@@ -10465,12 +10174,14 @@ mod tests {
         let second = app.tabs[2].id;
 
         app.activate_tab_id(second);
-        app.tabs[2].cancel = Some(CancellationToken::new());
+        app.tabs[2]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
         for ch in "follow b".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.tabs[2].queue.len(), 1);
+        assert_eq!(app.tabs[2].transcript_snapshot().queued_count(), 1);
 
         app.apply_agent_event(second, AgentEvent::Done);
         app.remove_tab(first).unwrap();
@@ -10484,8 +10195,9 @@ mod tests {
             .iter()
             .find(|tab| tab.id == second)
             .expect("surviving tab");
-        assert!(tab.queue.is_empty());
+        assert!(!tab.transcript_snapshot().has_queued_messages());
         assert!(tab
+            .transcript_snapshot()
             .blocks
             .iter()
             .any(|block| block.kind == BlockKind::User && block.body.contains("follow b")));
@@ -10510,6 +10222,7 @@ mod tests {
         assert!(app.pending_dispatches.is_empty());
         assert_eq!(app.tabs.len(), 1);
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .all(|block| block.body != "ghost dispatch"));
@@ -10558,7 +10271,7 @@ mod tests {
             row: rect.y + 1,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(app.tabs[app.active_tab].name, "main");
+        assert_eq!(app.tabs[app.active_tab].transcript_snapshot().name, "main");
         assert!(app.toasts.is_empty());
         assert!(
             app.status
@@ -10616,6 +10329,11 @@ mod tests {
             .subagent_auto_close = mode;
     }
 
+    fn tab_deferred(app: &App, id: TabId) -> bool {
+        app.tab_index(id)
+            .is_some_and(|index| app.tabs[index].transcript_snapshot().auto_close_deferred())
+    }
+
     /// Spawns a subagent and delivers the manager's terminal `Finished` event.
     fn spawn_reported_worker(
         app: &mut App,
@@ -10643,7 +10361,10 @@ mod tests {
         app.activate_tab(1);
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
         app.activate_tab(0);
-        app.apply_agent_event(id, AgentEvent::Notice("interrupted".to_string()));
+        app.apply_agent_event(
+            id,
+            AgentEvent::Notice(crate::agent::INTERRUPTED_NOTICE.to_string()),
+        );
         app.apply_agent_event(id, AgentEvent::Done);
         app.apply_subagent_event(SubagentUiEvent::Finished {
             id: job.to_string(),
@@ -10710,20 +10431,22 @@ mod tests {
         assert_eq!(app.tab_index(done), None);
         assert_eq!(app.tab_index(failed), None);
         assert_eq!(app.tabs.len(), 1);
-        assert_eq!(app.tabs[0].name, "main");
+        assert_eq!(app.tabs[0].transcript_snapshot().name, "main");
     }
 
     #[test]
     fn main_tab_is_never_auto_closed() {
         let mut app = sample_app();
         set_auto_close(&mut app, AutoCloseMode::All);
-        app.tabs[0].job_finished = true;
-        app.tabs[0].status = TabStatus::Done;
+        app.tabs[0]
+            .session_mut()
+            .note_job_state(crate::subagent::JobState::Done);
+        app.tabs[0].session_mut().set_status(TabStatus::Done);
 
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
         assert_eq!(app.tabs.len(), 1);
-        assert_eq!(app.tabs[0].name, "main");
+        assert_eq!(app.tabs[0].transcript_snapshot().name, "main");
     }
 
     #[test]
@@ -10745,12 +10468,12 @@ mod tests {
         });
 
         assert!(app.tab_index(id).is_some(), "active tab is not yanked");
-        assert!(app.pending_auto_close.contains(&id));
+        assert!(tab_deferred(&app, id));
 
         app.activate_tab(0);
 
         assert_eq!(app.tab_index(id), None);
-        assert_eq!(app.tabs[app.active_tab].name, "main");
+        assert_eq!(app.tabs[app.active_tab].transcript_snapshot().name, "main");
     }
 
     #[tokio::test]
@@ -10769,14 +10492,14 @@ mod tests {
             id: "job-followup".to_string(),
             state: crate::subagent::JobState::Done,
         });
-        assert!(app.pending_auto_close.contains(&id));
+        assert!(tab_deferred(&app, id));
 
         let (tx, _rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         // The fixture provider fails, but the intent to run a follow-up is what
         // cancels the deferred close.
         let _ = app.start_turn_in(id, "one more thing".to_string(), &tx);
 
-        assert!(!app.pending_auto_close.contains(&id));
+        assert!(!tab_deferred(&app, id));
         assert!(app.tab_index(id).is_some());
     }
 
@@ -10797,8 +10520,8 @@ mod tests {
         )));
         let id = app.tabs[1].id;
         app.tabs[1]
-            .queue
-            .push_back(QueuedMessage::text("queued follow-up"));
+            .session_mut()
+            .queue_message(QueuedMessage::text("queued follow-up"));
 
         app.apply_agent_event(id, AgentEvent::Done);
         app.apply_subagent_event(SubagentUiEvent::Finished {
@@ -10810,6 +10533,10 @@ mod tests {
         assert_eq!(app.pending_dispatches.len(), 1);
         assert_eq!(app.pending_dispatches[0].0, id);
         assert_eq!(app.pending_dispatches[0].1.text, "queued follow-up");
+        assert!(
+            app.tabs[1].transcript_snapshot().has_pending_dispatch(),
+            "drained queued work is marked pending in the tab session"
+        );
 
         let (tx, _rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         app.dispatch_pending(&tx);
@@ -10822,6 +10549,10 @@ mod tests {
         assert_eq!(provider.count(), 1, "the queued turn actually started");
         assert!(app.tabs[1].is_running());
         assert!(app.pending_dispatches.is_empty());
+        assert!(
+            !app.tabs[1].transcript_snapshot().has_pending_dispatch(),
+            "accepted dispatch clears the pending marker"
+        );
         provider.release.notify_one();
     }
 
@@ -10853,14 +10584,17 @@ mod tests {
         let id = app.tabs[1].id;
         app.activate_tab(1);
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
-        app.apply_agent_event(id, AgentEvent::Notice("interrupted".to_string()));
+        app.apply_agent_event(
+            id,
+            AgentEvent::Notice(crate::agent::INTERRUPTED_NOTICE.to_string()),
+        );
         app.apply_agent_event(id, AgentEvent::Done);
         app.apply_subagent_event(SubagentUiEvent::Finished {
             id: "job-rejected".to_string(),
             state: crate::subagent::JobState::Done,
         });
-        assert!(app.pending_auto_close.contains(&id));
-        assert!(app.tabs[1].interrupted);
+        assert!(tab_deferred(&app, id));
+        assert!(app.tabs[1].transcript_snapshot().interrupted);
 
         {
             let mut config = app
@@ -10878,14 +10612,14 @@ mod tests {
 
         assert!(error.to_string().contains("vision"));
         assert!(
-            app.pending_auto_close.contains(&id),
+            tab_deferred(&app, id),
             "a rejected follow-up must not cancel the deferred close"
         );
         assert!(
-            app.tabs[1].interrupted,
+            app.tabs[1].transcript_snapshot().interrupted,
             "a rejected follow-up must not clear the cancelled marker"
         );
-        assert!(app.tabs[1].cancel.is_none());
+        assert!(!app.tabs[1].transcript_snapshot().is_running());
     }
 
     #[test]
@@ -10946,7 +10680,7 @@ mod tests {
         assert!(app.tab_index(id).is_some());
 
         set_auto_close(&mut app, AutoCloseMode::Successful);
-        app.tabs[1].status = TabStatus::Running;
+        app.tabs[1].session_mut().set_status(TabStatus::Running);
         app.apply_agent_event(id, AgentEvent::Done);
 
         assert_eq!(app.tab_index(id), None);
@@ -10984,7 +10718,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
 
-        assert_eq!(app.tabs[app.active_tab].name, "main");
+        assert_eq!(app.tabs[app.active_tab].transcript_snapshot().name, "main");
         assert!(app.toasts.is_empty());
         assert!(
             app.status
@@ -11062,8 +10796,8 @@ mod tests {
         let tab_id = app.tabs[1].id;
         app.activate_tab(1);
         app.tabs[1]
-            .queue
-            .push_back(QueuedMessage::text("discard me"));
+            .session_mut()
+            .queue_message(QueuedMessage::text("discard me"));
         app.pending_dispatches
             .push((tab_id, QueuedMessage::text("discard pending")));
         app.toasts.push("stale toast", "body", tab_id);
@@ -11085,7 +10819,7 @@ mod tests {
         assert!(cancel.is_cancelled(), "the running job must be cancelled");
         assert_eq!(app.tab_index(tab_id), Some(1), "tab stays until settle");
         assert!(
-            app.tabs[1].queue.is_empty(),
+            !app.tabs[1].transcript_snapshot().has_queued_messages(),
             "queued follow-ups are discarded"
         );
         assert!(app.pending_dispatches.is_empty());
@@ -11105,7 +10839,7 @@ mod tests {
         // Late events for the settled tab are ignored safely.
         app.apply_agent_event(tab_id, AgentEvent::TextDelta("late".to_string()));
         assert_eq!(app.tabs.len(), 1);
-        assert!(app.tabs[0].streaming.is_none());
+        assert!(app.tabs[0].transcript_snapshot().streaming.is_none());
         assert_eq!(
             app.apply_subagent_event(SubagentUiEvent::Finished {
                 id,
@@ -11114,6 +10848,30 @@ mod tests {
             None
         );
         assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn closing_tab_done_uses_tab_session_outcome_and_discards_queued_followup() {
+        let mut app = sample_app();
+        let info = subagent_info(&app, "job-closing-outcome", "worker");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        let tab_id = app.tabs[1].id;
+        app.tabs[1]
+            .session_mut()
+            .queue_message(QueuedMessage::text("must not dispatch"));
+        app.tabs[1]
+            .session_mut()
+            .note_job_state(crate::subagent::JobState::Done);
+        app.closing_tabs.insert(tab_id);
+
+        app.apply_agent_event(tab_id, AgentEvent::Done);
+
+        assert_eq!(app.tab_index(tab_id), None);
+        assert!(
+            app.pending_dispatches.is_empty(),
+            "closing Done is applied through the tab-session outcome and skips dispatch"
+        );
+        assert_eq!(app.tabs.len(), 1);
     }
 
     #[test]
@@ -11138,7 +10896,7 @@ mod tests {
         app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE));
         assert_eq!(app.tab_index(second), None);
         assert_eq!(app.tabs.len(), 1);
-        assert_eq!(app.tabs[0].name, "main");
+        assert_eq!(app.tabs[0].transcript_snapshot().name, "main");
     }
 
     #[test]
@@ -11159,7 +10917,7 @@ mod tests {
         assert_eq!(app.tab_index(finished_a), None);
         assert_eq!(app.tab_index(finished_b), None);
         assert!(app.tab_index(running).is_some());
-        assert_eq!(app.tabs[0].name, "main");
+        assert_eq!(app.tabs[0].transcript_snapshot().name, "main");
         assert_eq!(app.tabs.len(), 2);
         assert!(app.status.as_ref().unwrap().text.contains("closed 2"));
     }
@@ -11245,12 +11003,22 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(provider.count(), 1);
-        assert!(app.tabs[1].runtime.as_ref().unwrap().is_busy());
+        assert!(app.tabs[1]
+            .transcript_snapshot()
+            .runtime()
+            .as_ref()
+            .unwrap()
+            .is_busy());
 
         app.apply_agent_event(tab_id, AgentEvent::Done);
-        assert!(app.tabs[1].cancel.is_none());
+        assert!(!app.tabs[1].transcript_snapshot().is_running());
         assert!(
-            app.tabs[1].runtime.as_ref().unwrap().is_busy(),
+            app.tabs[1]
+                .transcript_snapshot()
+                .runtime()
+                .as_ref()
+                .unwrap()
+                .is_busy(),
             "the runtime is still in its post-Done busy window"
         );
         (app, tab_id, provider)
@@ -11343,7 +11111,9 @@ mod tests {
         let subagent_cancel = info.cancel.clone();
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
         let main_cancel = CancellationToken::new();
-        app.tabs[0].cancel = Some(main_cancel.clone());
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(main_cancel.clone()));
 
         app.activate_tab(1);
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
@@ -11572,8 +11342,8 @@ mod tests {
         app.save_settings(config);
 
         let main_prompt = app.tabs[0]
-            .runtime
-            .as_ref()
+            .transcript_snapshot()
+            .runtime()
             .expect("main runtime")
             .system_prompt();
         assert!(
@@ -11585,8 +11355,8 @@ mod tests {
             "main prompt follows saved profile: {main_prompt}"
         );
         let subagent_prompt = app.tabs[1]
-            .runtime
-            .as_ref()
+            .transcript_snapshot()
+            .runtime()
             .expect("subagent runtime")
             .system_prompt();
         assert_eq!(
@@ -11887,7 +11657,7 @@ mod tests {
 
         let tab = &app.tabs[0];
         assert!(
-            !tab.blocks.iter().any(|block| {
+            !tab.transcript_snapshot().blocks.iter().any(|block| {
                 block.body.contains(crate::prompt::INITIAL_CONTEXT_HEADER)
                     || block.body.contains("### Source:")
                     || block.body.contains("Run tests with devbox.")
@@ -12029,7 +11799,7 @@ mod tests {
 
         let tab = &app.tabs[0];
         assert!(
-            !tab.blocks.iter().any(|block| {
+            !tab.transcript_snapshot().blocks.iter().any(|block| {
                 block.body.contains("skills catalog updated")
                     || block.body.contains("Review a change")
             }),
@@ -12159,6 +11929,7 @@ mod tests {
     /// The prose the transcript shows, in reading order.
     fn prose_bodies(app: &App) -> Vec<String> {
         app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .filter(|block| block.kind == BlockKind::Assistant)
@@ -12170,6 +11941,7 @@ mod tests {
     /// for any other row. Position is the assertion, so nothing is recomputed.
     fn block_order(app: &App) -> Vec<Option<String>> {
         app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .map(|block| match block.kind {
@@ -12209,7 +11981,7 @@ mod tests {
         assert!(!stalled, "turn stalled before the first tool call");
 
         assert_eq!(
-            app.tabs[0].streaming.as_deref(),
+            app.tabs[0].transcript_snapshot().streaming,
             None,
             "narration is still pending once its tool calls began"
         );
@@ -12241,7 +12013,7 @@ mod tests {
             "the transcript does not reproduce the turn's real order"
         );
         assert_eq!(
-            app.tabs[0].streaming.as_deref(),
+            app.tabs[0].transcript_snapshot().streaming,
             None,
             "the pending buffer is not empty at end of turn"
         );
@@ -12270,8 +12042,9 @@ mod tests {
 
         app.start_turn("answer".to_string(), &tx).unwrap();
         let cancel = app.tabs[0]
-            .cancel
-            .clone()
+            .transcript_snapshot()
+            .cancel_token()
+            .cloned()
             .expect("a started turn has a cancellation token");
 
         // Stream one delta, then interrupt: the turn must commit the partial
@@ -12280,7 +12053,7 @@ mod tests {
             loop {
                 let (index, event) = rx.recv().await.expect("ui channel closed");
                 app.apply_agent_event(index, event);
-                if app.tabs[0].streaming.is_some() {
+                if app.tabs[0].transcript_snapshot().streaming.is_some() {
                     cancel.cancel();
                     return;
                 }
@@ -12307,6 +12080,7 @@ mod tests {
         );
         assert_eq!(
             app.tabs[0]
+                .transcript_snapshot()
                 .blocks
                 .iter()
                 .filter(|block| block.kind == BlockKind::Notice)
@@ -12315,7 +12089,7 @@ mod tests {
             "the interruption marker is not shown exactly once"
         );
         assert_eq!(
-            app.tabs[0].streaming.as_deref(),
+            app.tabs[0].transcript_snapshot().streaming,
             None,
             "the interrupted turn left text pending"
         );

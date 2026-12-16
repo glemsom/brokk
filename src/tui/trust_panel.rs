@@ -10,20 +10,18 @@
 //! for its full session GUID and temp path so the shell can wire mouse clicks
 //! (and a focused-key shortcut) to OSC 52.
 
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 use ratatui::Frame;
+use std::path::{Path, PathBuf};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::graphics::{RailCard, Rgba};
+use super::tab_session::TabTelemetry;
 use super::theme;
 use crate::instructions::{InstructionSet, InstructionSource};
-use crate::session::Session;
 
 /// Stable chrome keys for the trust-rail sections, in reading order.
 pub const KEY_POSTURE: &str = "rail:posture";
@@ -106,13 +104,12 @@ fn provenance_accent(healthy: bool) -> Color {
     }
 }
 
-/// The values the trust panel displays for the active agent tab.
+/// The shared session facts plus active-tab telemetry shown by the trust panel.
 #[derive(Debug, Clone)]
 pub struct TrustInfo {
     /// Active tab name, shown in the telemetry header so the rail's scope is
     /// explicit even when the tab bar is crowded.
     pub agent_name: String,
-    pub model: String,
     /// Sandbox posture string (`bubblewrap` or `unsafe`).
     pub posture: String,
     /// Whether the live sandbox exposes a host SSH agent. Derived from the
@@ -122,56 +119,22 @@ pub struct TrustInfo {
     pub workspace: PathBuf,
     /// Git branch, or `—` when unavailable.
     pub git_branch: String,
-    pub session_id: String,
-    pub session_dir: PathBuf,
-    pub context_window: usize,
-    /// Tokens currently in the active agent's context (last reported input +
-    /// output).
-    pub context_used: usize,
-    pub tokens_in: u64,
-    pub tokens_out: u64,
-    pub cached_tokens: Option<u64>,
-    /// Agent turns (provider round trips) used by the active agent.
-    pub turns_used: u32,
-    pub turn_cap: u32,
     /// `AGENTS.md` files loaded for this session:
     /// `(file name, source, truncated)`.
     pub instructions: Vec<(String, InstructionSource, bool)>,
-    /// Skills invoked by the active agent: `(name, source marker U/W)`.
-    pub skills: Vec<(String, char)>,
     /// Writable paths in effect for the sandbox (workspace, session temp,
     /// extras).
     pub writable_paths: Vec<PathBuf>,
-    /// Whether the provider has reported usage for the active agent.
-    pub usage_reported: bool,
-    /// Measured elapsed time covered by the active agent's reported usage.
-    pub elapsed: Option<Duration>,
+    /// Active-tab telemetry, provenance, and invoked skills.
+    pub telemetry: TabTelemetry,
 }
 
 impl TrustInfo {
-    /// Whether any provider usage has been observed.
-    ///
-    /// The explicit flag covers providers that report a zero-token usage
-    /// event; the value checks keep manually constructed info useful in tests.
-    pub fn has_usage(&self) -> bool {
-        self.usage_reported
-            || self.tokens_in > 0
-            || self.tokens_out > 0
-            || self.cached_tokens.is_some()
-            || self.context_used > 0
-    }
-
-    /// Threads a real [`Session`] into the display values.
-    pub fn set_session(&mut self, session: &Session) {
-        self.session_id = session.id().to_string();
-        self.session_dir = session.dir().to_path_buf();
-    }
-
     /// The full value behind a copy affordance.
     pub fn copy_value(&self, field: CopyField) -> String {
         match field {
-            CopyField::SessionGuid => self.session_id.clone(),
-            CopyField::SessionTemp => self.session_dir.display().to_string(),
+            CopyField::SessionGuid => self.telemetry.session_id.clone(),
+            CopyField::SessionTemp => self.telemetry.session_dir.display().to_string(),
         }
     }
 
@@ -187,12 +150,6 @@ impl TrustInfo {
     /// Records the session's `AGENTS.md` files in the rail.
     pub fn set_instructions(&mut self, instructions: &InstructionSet) {
         self.instructions = instructions.rail_lines();
-    }
-
-    /// Records a skill invocation; repeated invocations update the source
-    /// marker rather than duplicating the row.
-    pub fn note_skill(&mut self, name: impl Into<String>, source: &str) {
-        record_skill(&mut self.skills, name, source);
     }
 
     pub fn is_sandboxed(&self) -> bool {
@@ -235,177 +192,6 @@ impl TrustInfo {
             n => format!("workspace + tmp + {}x", n - 2),
         }
     }
-
-    /// `used / window` for the context row, with `—` before usage arrives.
-    pub fn context_line(&self) -> String {
-        let used = if self.has_usage() {
-            format_tokens(self.context_used)
-        } else {
-            "—".to_string()
-        };
-        format!(
-            "Context Window   {} / {}",
-            used,
-            format_tokens(self.context_window)
-        )
-    }
-
-    /// Percentage of the context window currently used.
-    pub fn context_percent(&self) -> f64 {
-        crate::estimator::context_percent_f64(self.context_used, self.context_window)
-    }
-
-    /// Context percentage, or `None` until usage is reported.
-    pub fn context_usage_percent(&self) -> Option<f64> {
-        self.has_usage().then(|| self.context_percent())
-    }
-
-    /// Context bar fraction, clamped to `0.0..=1.0`.
-    pub fn context_fraction(&self) -> f64 {
-        crate::estimator::context_fraction(self.context_used, self.context_window)
-    }
-
-    /// Cache hit percentage (`cached / input`), when reported.
-    pub fn cache_hit_percent(&self) -> Option<f64> {
-        if !self.has_usage() {
-            return None;
-        }
-        match self.cached_tokens {
-            Some(cached) if self.tokens_in > 0 => {
-                Some((cached as f64 / self.tokens_in as f64) * 100.0)
-            }
-            _ => None,
-        }
-    }
-
-    /// The cache row value: a percentage or `—`.
-    pub fn cache_line(&self) -> String {
-        match self.cache_hit_percent() {
-            Some(percent) => format!("{percent:.1}%"),
-            None => "—".to_string(),
-        }
-    }
-
-    /// Cache bar fraction (`0.0..=1.0`).
-    pub fn cache_fraction(&self) -> f64 {
-        self.cache_hit_percent()
-            .map(|percent| (percent / 100.0).clamp(0.0, 1.0))
-            .unwrap_or(0.0)
-    }
-
-    /// Cumulative input tokens, or `—` before usage arrives.
-    pub fn tokens_in_line(&self) -> String {
-        if self.has_usage() {
-            format_token_count(self.tokens_in)
-        } else {
-            "—".to_string()
-        }
-    }
-
-    /// Cumulative output tokens, or `—` before usage arrives.
-    pub fn tokens_out_line(&self) -> String {
-        if self.has_usage() {
-            format_token_count(self.tokens_out)
-        } else {
-            "—".to_string()
-        }
-    }
-
-    /// `turns / cap`.
-    pub fn turns_line(&self) -> String {
-        format!(
-            "Turns / Session Cap   {} / {}",
-            self.turns_used, self.turn_cap
-        )
-    }
-
-    /// Turn bar fraction, clamped to `0.0..=1.0`.
-    pub fn turns_fraction(&self) -> f64 {
-        if self.turn_cap == 0 {
-            0.0
-        } else {
-            (self.turns_used as f64 / self.turn_cap as f64).clamp(0.0, 1.0)
-        }
-    }
-
-    /// Turns still available under the session cap.
-    pub fn turns_left(&self) -> u32 {
-        self.turn_cap.saturating_sub(self.turns_used)
-    }
-
-    /// Tokens still free in the context window, or `None` before usage.
-    pub fn context_left_line(&self) -> Option<String> {
-        self.has_usage()
-            .then(|| format_tokens(self.context_window.saturating_sub(self.context_used)))
-    }
-
-    /// Output tokens per second over the measured usage window.
-    ///
-    /// Only available once the provider reports usage and time has elapsed;
-    /// there is deliberately no synthetic estimate.
-    pub fn tok_per_sec(&self) -> Option<f64> {
-        if !self.has_usage() || self.tokens_out == 0 {
-            return None;
-        }
-        let seconds = self.elapsed?.as_secs_f64();
-        (seconds > 0.0).then(|| self.tokens_out as f64 / seconds)
-    }
-
-    /// `92 tok/s`, or `None` when it cannot be derived.
-    pub fn tok_per_sec_line(&self) -> Option<String> {
-        self.tok_per_sec().map(|rate| format!("{rate:.0} tok/s"))
-    }
-
-    /// A short session id for narrow rails.
-    pub fn short_session_id(&self) -> &str {
-        self.session_id.get(..8).unwrap_or(&self.session_id)
-    }
-}
-
-/// Records a skill invocation in a `(name, source marker)` list in place.
-///
-/// Shared by the trust snapshot and each agent tab so repeated invocations
-/// update the source marker rather than duplicating a row.
-pub fn record_skill(skills: &mut Vec<(String, char)>, name: impl Into<String>, source: &str) {
-    let name = name.into();
-    let marker = source_marker(source);
-    if let Some(existing) = skills
-        .iter_mut()
-        .find(|(existing_name, _)| *existing_name == name)
-    {
-        existing.1 = marker;
-    } else {
-        skills.push((name, marker));
-    }
-}
-
-/// Normalizes a skill source to the panel's `U`/`W` marker.
-pub fn source_marker(source: &str) -> char {
-    match source.trim().to_ascii_lowercase().as_str() {
-        "workspace" | "w" => 'W',
-        "user" | "u" => 'U',
-        other => other
-            .chars()
-            .next()
-            .map(|ch| ch.to_ascii_uppercase())
-            .unwrap_or('?'),
-    }
-}
-
-/// Formats a token count compactly (`200.0k`, `1.2m`).
-pub fn format_tokens(tokens: usize) -> String {
-    if tokens >= 1_000_000 {
-        format!("{:.1}m", tokens as f64 / 1_000_000.0)
-    } else if tokens >= 1_000 {
-        format!("{:.1}k", tokens as f64 / 1_000.0)
-    } else {
-        tokens.to_string()
-    }
-}
-
-/// Formats a cumulative token count (`u64`) compactly.
-pub fn format_token_count(tokens: u64) -> String {
-    format_tokens(tokens.min(usize::MAX as u64) as usize)
 }
 
 /// Reads `.git/HEAD` (walking up from `workspace`) without shelling out.
@@ -473,8 +259,8 @@ fn section_header(
 /// The telemetry hairline follows the budget closest to its limit: the context
 /// window (purple) or the active agent's turn cap (cyan, amber, then red).
 fn telemetry_accent(info: &TrustInfo) -> Color {
-    let context = info.context_fraction();
-    let turns = info.turns_fraction();
+    let context = info.telemetry.context_fraction();
+    let turns = info.telemetry.turns_fraction();
     if turns > context {
         turns_color(turns)
     } else {
@@ -789,7 +575,7 @@ fn render_posture(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chr
 fn model_line(info: &TrustInfo) -> Line<'static> {
     Line::from(vec![
         Span::styled("Model  ", theme::muted()),
-        Span::styled(info.model.clone(), theme::accent_bold()),
+        Span::styled(info.telemetry.model.clone(), theme::accent_bold()),
     ])
 }
 
@@ -880,49 +666,30 @@ fn packed_line(groups: &[Vec<Span<'static>>], width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
-fn percent_text(info: &TrustInfo) -> String {
-    info.context_usage_percent()
-        .map(|percent| format!("{percent:.1}%"))
-        .unwrap_or_else(|| "—".to_string())
-}
-
-fn context_used_text(info: &TrustInfo) -> String {
-    let used = if info.has_usage() {
-        format_tokens(info.context_used)
-    } else {
-        "—".to_string()
-    };
-    format!("{used} / {}", format_tokens(info.context_window))
-}
-
 fn context_free_text(info: &TrustInfo) -> Option<String> {
-    info.context_left_line().map(|left| format!("{left} free"))
+    info.telemetry
+        .context_left_line()
+        .map(|left| format!("{left} free"))
 }
 
 fn context_summary(info: &TrustInfo) -> String {
-    match context_free_text(info) {
-        Some(free) => format!("{} · {free}", percent_text(info)),
-        None => percent_text(info),
-    }
-}
-
-fn turns_ratio_text(info: &TrustInfo) -> String {
-    format!("{} / {}", info.turns_used, info.turn_cap)
+    info.telemetry.context_summary_line()
 }
 
 fn turns_left_text(info: &TrustInfo) -> String {
-    format!("{} left", info.turns_left())
+    format!("{} left", info.telemetry.turns_left())
 }
 
 fn model_left(info: &TrustInfo) -> Vec<Span<'static>> {
     vec![
         Span::styled("Model  ", theme::muted()),
-        Span::styled(info.model.clone(), theme::accent_bold()),
+        Span::styled(info.telemetry.model.clone(), theme::accent_bold()),
     ]
 }
 
 fn speed_right(info: &TrustInfo) -> Vec<Span<'static>> {
-    info.tok_per_sec_line()
+    info.telemetry
+        .tok_per_sec_line()
         .map(|rate| vec![Span::styled(rate, theme::accent())])
         .unwrap_or_default()
 }
@@ -932,7 +699,7 @@ fn model_speed_line(info: &TrustInfo, width: u16) -> Line<'static> {
 }
 
 fn cache_chip(info: &TrustInfo) -> Option<Vec<Span<'static>>> {
-    info.cache_hit_percent().map(|percent| {
+    info.telemetry.cache_hit_percent().map(|percent| {
         vec![
             Span::styled("cache ", theme::muted()),
             Span::styled(format!("{percent:.0}%"), theme::accent()),
@@ -949,11 +716,11 @@ fn token_groups(info: &TrustInfo, include_cache: bool) -> Vec<Vec<Span<'static>>
     let mut groups = vec![
         vec![
             Span::styled("in ", theme::muted()),
-            Span::styled(info.tokens_in_line(), theme::accent_bold()),
+            Span::styled(info.telemetry.tokens_in_line(), theme::accent_bold()),
         ],
         vec![
             Span::styled("out ", theme::muted()),
-            Span::styled(info.tokens_out_line(), theme::accent_bold()),
+            Span::styled(info.telemetry.tokens_out_line(), theme::accent_bold()),
         ],
     ];
     if include_cache {
@@ -972,11 +739,11 @@ fn gauge_header(label: &str, value: &str, width: u16, color: Color) -> Line<'sta
 
 /// Side-by-side gauges for the widest rails.
 fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
-    let context_fraction = info.context_fraction();
-    let turn_fraction = info.turns_fraction();
+    let context_fraction = info.telemetry.context_fraction();
+    let turn_fraction = info.telemetry.turns_fraction();
     let context_color = context_color(context_fraction);
     let turns_color = turns_color(turn_fraction);
-    let turns_summary = match info.tok_per_sec_line() {
+    let turns_summary = match info.telemetry.tok_per_sec_line() {
         Some(rate) => format!("{} · {rate}", turns_left_text(info)),
         None => turns_left_text(info),
     };
@@ -990,9 +757,9 @@ fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
             width,
         ),
         dual_text_line(
-            context_used_text(info),
+            info.telemetry.context_ratio_line(),
             theme::text(),
-            turns_ratio_text(info),
+            info.telemetry.turns_ratio(),
             theme::text(),
             width,
         ),
@@ -1017,16 +784,28 @@ fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
 
 /// Stacked gauges for tall-but-narrow rails.
 fn layout_full(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
-    let context_fraction = info.context_fraction();
-    let turn_fraction = info.turns_fraction();
+    let context_fraction = info.telemetry.context_fraction();
+    let turn_fraction = info.telemetry.turns_fraction();
     let context_color = context_color(context_fraction);
     let turns_color = turns_color(turn_fraction);
-    let turns_header = format!("{} · {}", turns_ratio_text(info), turns_left_text(info));
+    let turns_header = format!(
+        "{} · {}",
+        info.telemetry.turns_ratio(),
+        turns_left_text(info)
+    );
     let mut lines = vec![
         model_speed_line(info, width),
-        gauge_header("CONTEXT", &percent_text(info), width, context_color),
+        gauge_header(
+            "CONTEXT",
+            &info.telemetry.context_percent_line(),
+            width,
+            context_color,
+        ),
         edge_line(
-            vec![Span::styled(context_used_text(info), theme::text())],
+            vec![Span::styled(
+                info.telemetry.context_ratio_line(),
+                theme::text(),
+            )],
             context_free_text(info)
                 .map(|free| vec![Span::styled(free, theme::muted())])
                 .unwrap_or_default(),
@@ -1041,7 +820,7 @@ fn layout_full(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
         bar_line(turn_fraction, width, turns_color),
         packed_line(&token_groups(info, false), width),
     ];
-    if info.cache_hit_percent().is_some() {
+    if info.telemetry.cache_hit_percent().is_some() {
         lines.push(cache_line(info, width));
     }
     lines
@@ -1049,14 +828,23 @@ fn layout_full(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
 
 /// Compact gauges with a header and bar per budget.
 fn layout_compact(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> {
-    let context_fraction = info.context_fraction();
-    let turn_fraction = info.turns_fraction();
+    let context_fraction = info.telemetry.context_fraction();
+    let turn_fraction = info.telemetry.turns_fraction();
     let context_color = context_color(context_fraction);
     let turns_color = turns_color(turn_fraction);
-    let turns_header = format!("{} · {}", turns_ratio_text(info), turns_left_text(info));
+    let turns_header = format!(
+        "{} · {}",
+        info.telemetry.turns_ratio(),
+        turns_left_text(info)
+    );
     let mut lines = vec![
         model_speed_line(info, width),
-        gauge_header("CONTEXT", &percent_text(info), width, context_color),
+        gauge_header(
+            "CONTEXT",
+            &info.telemetry.context_percent_line(),
+            width,
+            context_color,
+        ),
         bar_line(context_fraction, width, context_color),
         edge_line(
             vec![Span::styled("TURNS", gauge_style(turns_color))],
@@ -1068,7 +856,7 @@ fn layout_compact(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static
     if height >= 6 {
         lines.push(packed_line(&token_groups(info, false), width));
     }
-    if height >= 7 && info.cache_hit_percent().is_some() {
+    if height >= 7 && info.telemetry.cache_hit_percent().is_some() {
         lines.push(cache_line(info, width));
     }
     lines
@@ -1076,8 +864,8 @@ fn layout_compact(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static
 
 /// Inline meters for the shortest rails.
 fn layout_tiny(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> {
-    let context_fraction = info.context_fraction();
-    let turn_fraction = info.turns_fraction();
+    let context_fraction = info.telemetry.context_fraction();
+    let turn_fraction = info.telemetry.turns_fraction();
     let context_color = context_color(context_fraction);
     let turns_color = turns_color(turn_fraction);
     let left = model_left(info);
@@ -1099,13 +887,10 @@ fn layout_tiny(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> 
         }
     }
     let mut lines = vec![edge_line(left, right, width)];
-    let context_value = match (info.context_usage_percent(), width >= 34) {
-        (Some(percent), true) => match context_free_text(info) {
-            Some(free) => format!("{percent:.1}% · {free}"),
-            None => format!("{percent:.1}%"),
-        },
-        (Some(percent), false) => format!("{percent:.1}%"),
-        (None, _) => "—".to_string(),
+    let context_value = if info.telemetry.context_usage_percent().is_some() && width >= 34 {
+        info.telemetry.context_summary_line()
+    } else {
+        info.telemetry.context_percent_line()
     };
     lines.push(compact_metric_line(
         "Ctx",
@@ -1114,12 +899,7 @@ fn layout_tiny(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> 
         width,
         context_color,
     ));
-    let turns_value = format!(
-        "{}/{} · {} left",
-        info.turns_used,
-        info.turn_cap,
-        info.turns_left()
-    );
+    let turns_value = info.telemetry.compact_turns_line();
     lines.push(compact_metric_line(
         "Turns",
         &turns_value,
@@ -1311,11 +1091,11 @@ const WORKSPACE_ICON: &str = "⌂ ";
 
 fn provenance_height(info: &TrustInfo, width: u16) -> u16 {
     let inner_width = width.saturating_sub(2).max(1);
-    let temp = info.session_dir.display().to_string();
+    let temp = info.telemetry.session_dir.display().to_string();
     let content = 1
         + 1
         + 1
-        + wrap_text(&info.session_id, inner_width).len()
+        + wrap_text(&info.telemetry.session_id, inner_width).len()
         + 1
         + wrap_text(&temp, inner_width).len();
     (content as u16).saturating_add(2)
@@ -1365,9 +1145,9 @@ fn render_provenance(
     lines.push(guid_label);
     templates.push(guid_template);
     let guid_chunks = if compact {
-        vec![ellipsize(&info.session_id, width)]
+        vec![ellipsize(&info.telemetry.session_id, width)]
     } else {
-        wrap_text(&info.session_id, width)
+        wrap_text(&info.telemetry.session_id, width)
     };
     for chunk in guid_chunks {
         lines.push(Line::from(Span::styled(chunk, theme::text())));
@@ -1377,7 +1157,7 @@ fn render_provenance(
     let (temp_label, temp_template) = copy_row("Temp Path", CopyField::SessionTemp, width, focused);
     lines.push(temp_label);
     templates.push(temp_template);
-    let temp = info.session_dir.display().to_string();
+    let temp = info.telemetry.session_dir.display().to_string();
     let temp_chunks = if compact {
         vec![ellipsize(&temp, width)]
     } else {
@@ -1461,13 +1241,13 @@ fn render_skills(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chro
     let inner = section_header(frame, area, "SKILLS INVOKED", theme::CONTEXT, pixel_chrome);
 
     let mut lines = Vec::new();
-    if info.skills.is_empty() {
+    if info.telemetry.skills.is_empty() {
         lines.push(Line::from(Span::styled(
             "— none this session",
             theme::muted(),
         )));
     } else {
-        for (name, source) in &info.skills {
+        for (name, source) in &info.telemetry.skills {
             let style = if *source == 'W' {
                 theme::warn()
             } else {
@@ -1487,33 +1267,37 @@ fn render_skills(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chro
 
 #[cfg(test)]
 mod tests {
+    use super::super::tab_session::{record_skill, source_marker};
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::Terminal;
+    use std::time::Duration;
 
     fn info(posture: &str) -> TrustInfo {
         TrustInfo {
             agent_name: "main".to_string(),
-            model: "gpt-5".to_string(),
             posture: posture.to_string(),
             ssh_forwarding: false,
             workspace: PathBuf::from("/work"),
             git_branch: "main".to_string(),
-            session_id: "018f0a2c-1234-7abc-9def-0123456789ab".to_string(),
-            session_dir: PathBuf::from("/tmp/brokk/018f0a2c"),
-            context_window: 200_000,
-            context_used: 0,
-            tokens_in: 0,
-            tokens_out: 0,
-            cached_tokens: None,
-            turns_used: 0,
-            turn_cap: 250,
             instructions: Vec::new(),
-            skills: Vec::new(),
             writable_paths: vec![PathBuf::from("/work"), PathBuf::from("/tmp/brokk/018f0a2c")],
-            usage_reported: false,
-            elapsed: None,
+            telemetry: TabTelemetry {
+                model: "gpt-5".to_string(),
+                context_window: 200_000,
+                context_used: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                cached_tokens: None,
+                turns_used: 0,
+                turn_cap: 250,
+                usage_reported: false,
+                elapsed: None,
+                session_id: "018f0a2c-1234-7abc-9def-0123456789ab".to_string(),
+                session_dir: PathBuf::from("/tmp/brokk/018f0a2c"),
+                skills: Vec::new(),
+            },
         }
     }
 
@@ -1521,25 +1305,25 @@ mod tests {
         let mut info = info("bubblewrap");
         info.workspace = PathBuf::from("/home/user/project");
         info.git_branch = "feat/trust-panel".to_string();
-        info.session_id = "0192c1c4-407a-7d91-a3e8-7c10f29bd401".to_string();
-        info.session_dir = PathBuf::from(
+        info.telemetry.session_id = "0192c1c4-407a-7d91-a3e8-7c10f29bd401".to_string();
+        info.telemetry.session_dir = PathBuf::from(
             "/home/user/.local/state/brokk/sessions/0192c1c4-407a-7d91-a3e8-7c10f29bd401",
         );
         info.writable_paths = vec![
             PathBuf::from("/home/user/project"),
-            info.session_dir.clone(),
+            info.telemetry.session_dir.clone(),
             PathBuf::from("/var/cache/project"),
         ];
-        info.context_used = 55_100;
-        info.tokens_in = 48_200;
-        info.tokens_out = 8_200;
-        info.cached_tokens = Some(40_600);
-        info.turns_used = 14;
-        info.turn_cap = 50;
+        info.telemetry.context_used = 55_100;
+        info.telemetry.tokens_in = 48_200;
+        info.telemetry.tokens_out = 8_200;
+        info.telemetry.cached_tokens = Some(40_600);
+        info.telemetry.turns_used = 14;
+        info.telemetry.turn_cap = 50;
         info.instructions = vec![("AGENTS.md".to_string(), InstructionSource::Workspace, false)];
-        info.skills = vec![("deploy".to_string(), 'W'), ("review".to_string(), 'U')];
-        info.usage_reported = true;
-        info.elapsed = Some(Duration::from_secs(10));
+        info.telemetry.skills = vec![("deploy".to_string(), 'W'), ("review".to_string(), 'U')];
+        info.telemetry.usage_reported = true;
+        info.telemetry.elapsed = Some(Duration::from_secs(10));
         info
     }
 
@@ -1639,64 +1423,67 @@ mod tests {
     #[test]
     fn placeholder_rows_are_dashes_never_zeroes() {
         let info = info("bubblewrap");
-        assert!(!info.has_usage());
-        assert_eq!(info.cache_line(), "—");
-        assert_eq!(info.tokens_in_line(), "—");
-        assert_eq!(info.tokens_out_line(), "—");
-        assert_eq!(info.context_usage_percent(), None);
-        assert_eq!(info.context_line(), "Context Window   — / 200.0k");
-        assert_eq!(info.tok_per_sec_line(), None);
+        assert!(!info.telemetry.has_usage());
+        assert_eq!(info.telemetry.cache_line(), "—");
+        assert_eq!(info.telemetry.tokens_in_line(), "—");
+        assert_eq!(info.telemetry.tokens_out_line(), "—");
+        assert_eq!(info.telemetry.context_usage_percent(), None);
+        assert_eq!(info.telemetry.context_line(), "Context Window   — / 200.0k");
+        assert_eq!(info.telemetry.tok_per_sec_line(), None);
     }
 
     #[test]
     fn cache_math_reports_percent() {
         let mut info = info("bubblewrap");
-        info.tokens_in = 48_200;
-        info.tokens_out = 8_200;
-        info.cached_tokens = Some(40_600);
-        info.usage_reported = true;
+        info.telemetry.tokens_in = 48_200;
+        info.telemetry.tokens_out = 8_200;
+        info.telemetry.cached_tokens = Some(40_600);
+        info.telemetry.usage_reported = true;
 
-        assert_eq!(info.cache_line(), "84.2%");
-        assert!((info.cache_hit_percent().unwrap() - 84.232).abs() < 0.01);
-        assert!(info.cache_fraction() > 0.84 && info.cache_fraction() < 0.85);
+        assert_eq!(info.telemetry.cache_line(), "84.2%");
+        assert!((info.telemetry.cache_hit_percent().unwrap() - 84.232).abs() < 0.01);
+        assert!(info.telemetry.cache_fraction() > 0.84 && info.telemetry.cache_fraction() < 0.85);
     }
 
     #[test]
     fn context_math_clamps_the_bar_but_keeps_the_real_percentage() {
         let mut info = info("bubblewrap");
-        info.usage_reported = true;
-        info.context_used = 25_000;
-        assert_eq!(info.context_percent(), 12.5);
-        assert_eq!(info.context_usage_percent(), Some(12.5));
-        assert_eq!(info.context_fraction(), 0.125);
+        info.telemetry.usage_reported = true;
+        info.telemetry.context_used = 25_000;
+        assert_eq!(info.telemetry.context_percent(), 12.5);
+        assert_eq!(info.telemetry.context_usage_percent(), Some(12.5));
+        assert_eq!(info.telemetry.context_fraction(), 0.125);
 
-        info.context_used = 300_000;
-        assert_eq!(info.context_percent(), 150.0);
-        assert_eq!(info.context_fraction(), 1.0);
+        info.telemetry.context_used = 300_000;
+        assert_eq!(info.telemetry.context_percent(), 150.0);
+        assert_eq!(info.telemetry.context_fraction(), 1.0);
     }
 
     #[test]
     fn derived_metrics_need_reported_usage_and_elapsed_time() {
         let mut info = info("bubblewrap");
-        assert_eq!(info.tok_per_sec(), None);
+        assert_eq!(info.telemetry.tok_per_sec(), None);
 
-        info.tokens_out = 820;
-        info.usage_reported = true;
-        assert_eq!(info.tok_per_sec(), None, "no elapsed time");
+        info.telemetry.tokens_out = 820;
+        info.telemetry.usage_reported = true;
+        assert_eq!(info.telemetry.tok_per_sec(), None, "no elapsed time");
 
-        info.elapsed = Some(Duration::from_secs(10));
-        assert_eq!(info.tok_per_sec_line().as_deref(), Some("82 tok/s"));
+        info.telemetry.elapsed = Some(Duration::from_secs(10));
+        assert_eq!(
+            info.telemetry.tok_per_sec_line().as_deref(),
+            Some("82 tok/s")
+        );
     }
 
     #[test]
     fn turns_progress_is_clamped() {
         let mut info = info("bubblewrap");
-        info.turns_used = 3;
-        assert_eq!(info.turns_line(), "Turns / Session Cap   3 / 250");
-        assert!((info.turns_fraction() - 0.012).abs() < 0.001);
+        info.telemetry.turns_used = 3;
+        assert_eq!(info.telemetry.turns_line(), "Turns / Session Cap   3 / 250");
+        assert!((info.telemetry.turns_fraction() - 0.012).abs() < 0.001);
 
-        info.turns_used = 500;
-        assert_eq!(info.turns_fraction(), 1.0);
+        info.telemetry.turns_used = 500;
+        assert_eq!(info.telemetry.turns_fraction(), 1.0);
     }
 
     #[test]
@@ -1707,11 +1494,11 @@ mod tests {
         assert_eq!(source_marker("U"), 'U');
 
         let mut info = info("bubblewrap");
-        info.note_skill("deploy", "user");
-        info.note_skill("review", "workspace");
-        info.note_skill("deploy", "workspace");
+        record_skill(&mut info.telemetry.skills, "deploy", "user");
+        record_skill(&mut info.telemetry.skills, "review", "workspace");
+        record_skill(&mut info.telemetry.skills, "deploy", "workspace");
         assert_eq!(
-            info.skills,
+            info.telemetry.skills,
             vec![("deploy".to_string(), 'W'), ("review".to_string(), 'W')]
         );
     }
@@ -1719,11 +1506,14 @@ mod tests {
     #[test]
     fn short_session_id_is_bounded_but_copy_uses_the_full_value() {
         let info = info("bubblewrap");
-        assert_eq!(info.short_session_id(), "018f0a2c");
-        assert_eq!(info.copy_value(CopyField::SessionGuid), info.session_id);
+        assert_eq!(info.telemetry.short_session_id(), "018f0a2c");
+        assert_eq!(
+            info.copy_value(CopyField::SessionGuid),
+            info.telemetry.session_id
+        );
         assert_eq!(
             info.copy_value(CopyField::SessionTemp),
-            info.session_dir.display().to_string()
+            info.telemetry.session_dir.display().to_string()
         );
     }
 
@@ -1797,8 +1587,8 @@ mod tests {
             .iter()
             .find(|hit| hit.field == CopyField::SessionTemp)
             .unwrap();
-        assert_eq!(guid.value, info.session_id);
-        assert_eq!(temp.value, info.session_dir.display().to_string());
+        assert_eq!(guid.value, info.telemetry.session_id);
+        assert_eq!(temp.value, info.telemetry.session_dir.display().to_string());
         assert_eq!(guid.rect.width, 6);
         assert_eq!(temp.rect.width, 6);
         assert!(guid.rect.y >= 2 && guid.rect.y < 50);
@@ -1954,9 +1744,9 @@ mod tests {
     #[test]
     fn compact_telemetry_keeps_large_token_values_unclipped() {
         let mut info = populated();
-        info.context_used = 199_800;
-        info.tokens_in = 250_000;
-        info.tokens_out = 50_000;
+        info.telemetry.context_used = 199_800;
+        info.telemetry.tokens_in = 250_000;
+        info.telemetry.tokens_out = 50_000;
         let text = draw(&info, 80, 24);
         assert!(
             text.contains("in 250.0k · out 50.0k"),
@@ -1967,12 +1757,15 @@ mod tests {
     #[test]
     fn budget_helpers_expose_headroom_and_rates() {
         let mut sample = populated();
-        sample.context_used = 55_100;
-        assert_eq!(sample.context_left_line().as_deref(), Some("144.9k"));
-        assert_eq!(sample.turns_left(), 36);
+        sample.telemetry.context_used = 55_100;
+        assert_eq!(
+            sample.telemetry.context_left_line().as_deref(),
+            Some("144.9k")
+        );
+        assert_eq!(sample.telemetry.turns_left(), 36);
         let empty = info("bubblewrap");
-        assert_eq!(empty.context_left_line(), None);
-        assert_eq!(empty.turns_left(), 250);
+        assert_eq!(empty.telemetry.context_left_line(), None);
+        assert_eq!(empty.telemetry.turns_left(), 250);
     }
 
     fn draw_pixel(info: &TrustInfo, width: u16, height: u16) -> String {
@@ -2194,6 +1987,69 @@ mod tests {
         insta::assert_snapshot!(
             "rail_pixel_120x20_populated",
             draw_pixel(&populated(), 120, 20)
+        );
+    }
+
+    #[test]
+    fn rail_plan_uses_tab_telemetry_scenarios_without_rendering() {
+        let area = Rect::new(0, 0, 60, 40);
+        let zero = info("bubblewrap");
+        assert!(!zero.telemetry.has_usage());
+        assert_eq!(zero.telemetry.tokens_in_line(), "—");
+        assert_eq!(zero.telemetry.cache_line(), "—");
+        assert_eq!(zero.telemetry.context_percent_line(), "—");
+        assert_eq!(zero.telemetry.elapsed_line(), "—");
+        let rail = plan(area, &zero);
+        let zero_accent = rail
+            .cards
+            .iter()
+            .find(|card| card.key == KEY_TELEMETRY)
+            .expect("telemetry card")
+            .accent;
+
+        let mut info = info("bubblewrap");
+        info.telemetry.usage_reported = true;
+        info.telemetry.tokens_in = 1_000;
+        info.telemetry.tokens_out = 200;
+        info.telemetry.cached_tokens = Some(250);
+        info.telemetry.context_used = 1_200;
+        info.telemetry.turns_used = 4;
+        info.telemetry.turn_cap = 50;
+        info.telemetry.elapsed = Some(Duration::from_secs(2));
+        assert_eq!(info.telemetry.cache_line(), "25.0%");
+        assert_eq!(info.telemetry.context_percent_line(), "0.6%");
+        assert_eq!(info.telemetry.elapsed_line(), "2.0s");
+        let rail = plan(area, &info);
+        let telemetry_card = rail
+            .cards
+            .iter()
+            .find(|card| card.key == KEY_TELEMETRY)
+            .expect("telemetry card");
+        assert_ne!(
+            telemetry_card.accent, zero_accent,
+            "active turn telemetry drives the rail accent"
+        );
+
+        // Compaction spend changes totals but not the task context gauge.
+        info.telemetry.tokens_in = 1_600;
+        info.telemetry.tokens_out = 240;
+        info.telemetry.cached_tokens = Some(150);
+        assert_eq!(info.telemetry.context_percent_line(), "0.6%");
+        assert_eq!(info.telemetry.cache_line(), "9.4%");
+        let rail = plan(area, &info);
+        assert!(rail.cards.iter().any(|card| card.key == KEY_TELEMETRY));
+
+        info.telemetry.context_used = 180_000;
+        let rail = plan(area, &info);
+        let telemetry_card = rail
+            .cards
+            .iter()
+            .find(|card| card.key == KEY_TELEMETRY)
+            .expect("telemetry card");
+        assert_ne!(
+            telemetry_card.accent,
+            Rgba::from_color(theme::CONTEXT).unwrap(),
+            "near-limit context telemetry changes the rail accent"
         );
     }
 

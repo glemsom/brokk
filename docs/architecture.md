@@ -55,6 +55,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
+| `src/tui/tab_session.rs` | per-tab transcript session state, mutation interface, render snapshot, and render-cache revision |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/tui/markdown.rs` | brand markdown styling, code/diff cards, width-aware tables, and safe local image references |
 | `src/tui/mission.rs` | `F3` mission-control overlay and capped, hover-aware agent toasts |
@@ -928,6 +929,277 @@ calibrated by the last reported usage base plus messages added since, and
 wall-clock elapsed time from runtime creation; child/subagent runtimes own
 independent totals starting at zero.
 
+### Tab session
+
+`src/tui/tab_session.rs` owns one agent tab's identity, transcript,
+turn-admission, usage, and subagent lifecycle state: blocks, streaming
+assistant text, live tool-call cards and their internal call/block maps, block
+attachments, expanded calls, retry calls, tracked activity, lifecycle status
+(`TabStatus`), the wrapping monotonic `revision` used by the transcript render
+cache, queued follow-up messages, cancellation/interruption state, per-tab
+usage counters (`tokens_in`, `tokens_out`, `cached_tokens`, `turns_used`,
+`context_used`, `usage_reported`, and elapsed time), name/role, session
+identity, spawn-frozen model/context-window/turn-cap, skills, runtime, the
+spawn job id, the job-finished terminal latch, per-tab pending-dispatch marker,
+and auto-close deferral. The shell, controller, transcript
+renderer, mission control, and overlays mutate state only through `TabSession`
+and read it only through `TabSessionSnapshot`; the raw fields stay private.
+
+```rust
+pub struct TabSession { /* private identity + transcript + usage + lifecycle state */ }
+pub struct QueuedMessage { pub text: String, pub attachments: Vec<Attachment> }
+pub struct QueuedSummary { pub pending: usize, pub images: usize }
+
+impl TabSession {
+    pub fn new() -> Self;
+    pub fn with_identity(name: impl Into<String>, role: impl Into<String>) -> Self;
+    pub fn main_tab() -> Self;
+    pub fn from_subagent(info: SubagentTabInfo) -> Self;
+    pub fn snapshot(&self) -> TabSessionSnapshot<'_>;
+    pub fn set_session_identity(&mut self, session_id: String, session_dir: PathBuf);
+    pub fn set_session_id(&mut self, session_id: String);
+    pub fn set_session_dir(&mut self, session_dir: PathBuf);
+    pub fn set_model(&mut self, model: impl Into<String>);
+    pub fn set_context_window(&mut self, context_window: usize);
+    pub fn set_turn_cap(&mut self, turn_cap: u32);
+    pub fn update_limits(&mut self, model: impl Into<String>, context_window: usize, turn_cap: u32);
+    pub fn set_runtime(&mut self, runtime: AgentRuntime);
+    pub fn runtime_mut(&mut self) -> Option<&mut AgentRuntime>;
+    pub fn note_skill(&mut self, name: impl Into<String>, source: &str);
+    pub fn note_job_state(&mut self, state: JobState) -> bool;
+    pub fn defer_auto_close(&mut self) -> bool;
+    pub fn clear_auto_close_deferral(&mut self);
+    pub fn set_dispatch_pending(&mut self, pending: bool);
+    pub fn begin_turn(&mut self, now: Instant);
+    pub fn admit_turn(&mut self, cancel: CancellationToken, now: Instant);
+    pub fn adopt_running_turn(&mut self, cancel: CancellationToken);
+    pub fn interrupt_turn(&mut self) -> bool;
+    pub fn cancel_for_close(&mut self) -> bool;
+    pub fn submit_message(&mut self, text: &str, attachments: Vec<Attachment>) -> usize;
+    pub fn push_user_message(&mut self, text: impl Into<String>) -> usize;
+    pub fn queue_message(&mut self, message: QueuedMessage) -> QueuedSummary;
+    pub fn requeue_front(&mut self, message: QueuedMessage);
+    pub fn restore_failed_submit(&mut self, prompt: &str) -> bool;
+    pub fn apply_event(
+        &mut self,
+        event: AgentEvent,
+        now: Instant,
+        runtime_turns: Option<u32>,
+    ) -> TabEventOutcome;
+    pub fn push_block(&mut self, kind: BlockKind, body: impl Into<String>) -> usize;
+    pub fn push_block_with_attachments(
+        &mut self, kind: BlockKind, body: impl Into<String>, attachments: Vec<Attachment>,
+    ) -> usize;
+    pub fn clear_welcome(&mut self) -> bool;
+    pub fn remove_first_block(&mut self) -> bool;
+    pub fn clear_transcript(&mut self);
+    pub fn append_delta(&mut self, delta: &str);
+    pub fn commit_assistant(&mut self, text: &str) -> Option<usize>;
+    pub fn start_tool_call(
+        &mut self, call_id: impl Into<String>, command: impl Into<String>, timeout_secs: u64,
+    ) -> usize;
+    pub fn finish_tool_call(&mut self, call_id: &str, outcome: BashOutcome);
+    pub fn attach_to_block(&mut self, block_index: usize, attachments: Vec<Attachment>);
+    pub fn expand_call(&mut self, key: impl Into<String>) -> bool;
+    pub fn collapse_call(&mut self, key: &str) -> bool;
+    pub fn set_status(&mut self, status: TabStatus);
+    pub fn record_error(&mut self, message: impl Into<String>);
+    pub fn record_notice(&mut self, message: impl Into<String>);
+    pub fn finish_turn(&mut self);
+}
+
+pub struct TabTelemetry {
+    pub model: String,
+    pub context_window: usize,
+    pub context_used: usize,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cached_tokens: Option<u64>,
+    pub turns_used: u32,
+    pub turn_cap: u32,
+    pub usage_reported: bool,
+    pub elapsed: Option<Duration>,
+    pub session_id: String,
+    pub session_dir: PathBuf,
+    pub skills: Vec<(String, char)>,
+}
+
+impl TabTelemetry {
+    pub fn has_usage(&self) -> bool;
+    pub fn with_runtime_turns(self, runtime_turns: Option<u32>) -> Self;
+    pub fn context_ratio_line(&self) -> String;
+    pub fn context_summary_line(&self) -> String;
+    pub fn context_percent(&self) -> f64;
+    pub fn context_usage_percent(&self) -> Option<f64>;
+    pub fn context_percent_line(&self) -> String;
+    pub fn context_fraction(&self) -> f64;
+    pub fn cache_hit_percent(&self) -> Option<f64>;
+    pub fn cache_line(&self) -> String;
+    pub fn cache_fraction(&self) -> f64;
+    pub fn tokens_in_line(&self) -> String;
+    pub fn tokens_out_line(&self) -> String;
+    pub fn elapsed_line(&self) -> String;
+    pub fn turns_ratio(&self) -> String;
+    pub fn compact_turns_line(&self) -> String;
+    pub fn turns_fraction(&self) -> f64;
+    pub fn turns_left(&self) -> u32;
+    pub fn context_left_line(&self) -> Option<String>;
+    pub fn tok_per_sec(&self) -> Option<f64>;
+    pub fn tok_per_sec_line(&self) -> Option<String>;
+    pub fn short_session_id(&self) -> &str;
+}
+
+pub enum AutoCloseDisposition { Inapplicable, Disqualified, Deferred, CloseNow }
+pub enum TabEventStatus { Info(String), Error(String), Notice(String) }
+pub struct CompletedAssistant { pub block_index: usize, pub text: String }
+pub struct TabEventOutcome {
+    pub status: Option<TabEventStatus>,
+    pub scroll: bool,
+    pub interrupted: bool,
+    pub turn_finished: bool,
+    pub assistant: Option<CompletedAssistant>,
+    pub queued: Option<QueuedMessage>,
+}
+
+pub struct TabSessionSnapshot<'a> {
+    pub blocks: &'a [TranscriptBlock],
+    pub streaming: Option<&'a str>,
+    pub tool_cards: &'a HashMap<usize, ToolCard>,
+    pub block_attachments: &'a HashMap<usize, Vec<Attachment>>,
+    pub expanded_calls: &'a HashSet<String>,
+    pub retry_calls: &'a HashMap<String, RetryCall>,
+    pub last_activity: Option<&'a str>,
+    pub status: TabStatus,
+    pub revision: u64,
+    pub active_tool_calls: usize,
+    pub context_used: usize,
+    pub cached_tokens: Option<u64>,
+    pub turns_used: u32,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub usage_reported: bool,
+    pub elapsed: Option<Duration>,
+    pub interrupted: bool,
+    pub name: &'a str,
+    pub role: &'a str,
+    pub session_id: &'a str,
+    pub session_dir: &'a Path,
+    pub model: &'a str,
+    pub context_window: usize,
+    pub turn_cap: u32,
+    pub skills: &'a [(String, char)],
+}
+
+impl<'a> TabSessionSnapshot<'a> {
+    pub fn is_expanded(&self, key: &str) -> bool;
+    pub fn can_retry(&self, call_id: &str) -> bool;
+    pub fn retry_call(&self, call_id: &str) -> Option<&'a RetryCall>;
+    pub fn find_attachment(&self, id: &str) -> Option<&'a Attachment>;
+    pub fn is_welcome(&self) -> bool;
+    pub fn has_active_tool_calls(&self) -> bool;
+    pub fn has_queued_messages(&self) -> bool;
+    pub fn queued_count(&self) -> usize;
+    pub fn queued_front(&self) -> Option<&'a QueuedMessage>;
+    pub fn is_running(&self) -> bool;
+    pub fn is_main(&self) -> bool;
+    pub fn is_subagent(&self) -> bool;
+    pub fn is_interrupted(&self) -> bool;
+    pub fn job_id(&self) -> Option<&'a str>;
+    pub fn job_finished(&self) -> bool;
+    pub fn auto_close_deferred(&self) -> bool;
+    pub fn has_pending_dispatch(&self) -> bool;
+    pub fn runtime(&self) -> Option<&'a AgentRuntime>;
+    pub fn auto_close_disposition(
+        &self,
+        mode: AutoCloseMode,
+        active: bool,
+    ) -> AutoCloseDisposition;
+    pub fn telemetry(&self) -> &'a TabTelemetry;
+    pub fn activity_line(&self) -> Option<&'a str>;
+}
+```
+
+The snapshot is a read-only borrow for one frame and is the only read seam for
+production shell, controller, transcript, mission-control, overlay, and
+telemetry code. `TabSession` owns one `TabTelemetry` value and exposes it
+borrowed through `TabSessionSnapshot::telemetry`; there is no second
+field-by-field telemetry copy. `TabTelemetry` is the single per-agent telemetry
+and formatting interface: it owns model, context window/used, token and cache
+totals, turns, elapsed time, usage-reported flag, session provenance, and
+invoked skills, with gauge fractions and context percentages delegated to the
+shared estimator helpers. `has_usage` is gated on the provider's
+usage-reported flag, so placeholder rows stay dashes even if seeded totals are
+nonzero. Compact token formatters (`format_tokens`, `format_token_count`),
+skill marker helpers, and event application live beside `TabSession`; the
+trust panel depends on the tab session, never the reverse. Transcript
+rendering (`transcript::build_transcript_rows_from_snapshot*`) builds its
+artifact from the snapshot plus the tab's busy bit. Mission cards and the trust
+rail format through `TabTelemetry`; terminal chrome state reads the same
+snapshot lifecycle fields (name, status, running/tool activity) and has no
+usage-total fields of its own. The trust-rail `TrustInfo` carries shared
+session facts plus one cloned `TabTelemetry` value rather than duplicating
+active-tab telemetry fields; token/elapsed formatting exists only on
+`TabTelemetry`.
+
+Every agent event enters `TabSession::apply_event`, including a closing tab's
+completion event; the shell applies the returned outcome rather than matching
+events against tab fields. `TabEventOutcome` carries the app-level effects the
+shell owns: footer status kind/text, active-tab scroll request, interrupt-notice
+chrome flag, turn-completion marker for closing-tab removal and auto-close
+eligibility, a committed assistant block needing local markdown-image
+attachment, and the drained queued message for dispatch. Turn events apply
+streamed text, assistant completion, tool cards/retries/activity, errors,
+notices, completion, turn counts, and usage. Usage accumulates
+`tokens_in`/`tokens_out`/`cached_tokens` with saturating adds, updates elapsed
+from the turn's start anchor, sets the context gauge only for
+`UsagePurpose::Normal`, and still adds compaction spend totals without
+overwriting the task context gauge. `AgentEvent::Done` uses the runtime turn
+total when supplied, updates elapsed, clears cancellation, appends the next
+queued user block with its attachments, and returns that message in
+`TabEventOutcome::queued`. The spawn-frozen identity, session, model,
+context-window, turn-cap, skills, runtime, and event-updated counters all live
+in `TabSession`.
+
+Queue ownership, turn admission, and subagent lifecycle stay deep in the
+tab-session interface: `from_subagent` is the single spawn constructor that
+installs the spawn-frozen job id, name/role, session identity, runtime,
+model/context/turn-cap, the running job's cancellation token, and the initial
+prompt block; `submit_message` clears the welcome block and appends the user
+block with attachments; `queue_message`/`requeue_front` maintain per-tab FIFO
+order (including image-only messages) and return the pending/image counts for
+the busy chip; `admit_turn` installs the cancellation token, clears
+interruption, marks that a follow-up turn has started, and anchors running
+status/elapsed time; `adopt_running_turn` attaches a subagent job token without
+resetting its elapsed anchor; `interrupt_turn` cancels and marks interrupted
+until the next admitted turn; `cancel_for_close` cancels a live turn and drops
+queued follow-ups for removal. `note_job_state` latches terminal job completion
+idempotently and updates status only for the original job turn before any
+follow-up starts; late running or finished updates never overwrite a started or
+settled follow-up. Per-tab pending-dispatch state is marked when a completed
+turn drains a queued message and cleared when the shell takes or cancels that
+dispatch. Auto-close policy asks the snapshot `auto_close_disposition`, which
+covers main vs subagent, running vs settled, done/failed/interrupted, queued or
+pending dispatch, policy mode, and whether the active tab defers until switch;
+deferral state lives in the session. The shell still validates
+vision/attachments, builds main-tab runtimes, and forwards events. `AgentTab`
+holds only the stable `TabId` and its `TabSession` and exposes `session_mut()`
+for mutations and `transcript_snapshot()` for reads.
+
+Every mutation goes through `TabSession`; operations that change transcript
+state advance `revision`, while no-op operations (unknown tool-call completion,
+identical status writes, no-op expansion changes, and already-settled turn
+completion) do not. Usage-only and turn-count events do not reparse the
+transcript. `clear_welcome` clears only blocks and block attachments like the
+legacy welcome clear; `remove_first_block` drops stale index-0 entries and
+rebases all index-keyed state (including `block:<index>` expansion keys).
+`restore_failed_submit` retains the legacy failed-submit restore behavior (pop
+the matching block only, without touching attachments or revision). Behavior
+tests for every event variant, usage accumulation, queueing, dispatch on
+completion, failed-submit restoration, interrupted turns, subagent spawn
+initialization, job finish, auto-close eligibility, streaming, completion,
+tool cards, retries, attachments, expansion, activity, status, and revision
+live beside the module.
+
 ### tui
 
 `TuiDeps` is the complete dependency set for the shell:
@@ -956,14 +1228,15 @@ each event to the tab whose `session_id` matches, so the rail records skills per
 agent and ignores events for removed tabs.
 
 `App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab:
-shared session fields (posture, SSH forwarding, workspace, branch, writable
-paths, instructions) come from the session-level `TrustInfo` base, while
-telemetry (model, context window/used, tokens in/out/cache, turns/cap, usage
-reported, elapsed), session GUID/temp, skills, and the telemetry header's agent
-name come from the active `AgentTab`. Each tab owns its own counters; `Usage`
+shared session facts (posture, SSH forwarding, workspace, branch, writable
+paths, instructions) come from the session-level `TrustInfo` base, while the
+telemetry header's agent name and one cloned `TabTelemetry` value come from the
+active tab's `TabSessionSnapshot::telemetry()`. That telemetry owns model, context
+window/used, token/cache totals, turns/cap, usage-reported flag, elapsed time,
+session GUID/temp, and invoked skills. Each tab owns its own counters; `Usage`
 events update only that tab, so one agent can never overwrite another's context
-gauge. Subagent tabs capture their spawn-frozen model, context window, and turn
-cap along with their own session id/temp in `SubagentTabInfo`.
+gauge. Subagent tabs capture their spawn-frozen model, context window, turn cap,
+and session provenance in `TabSession::from_subagent`.
 
 Saving settings updates the main runtime's sandbox/system prompt; subagent
 tabs are spawn-frozen and keep their original system prompt and sandbox.
@@ -1665,17 +1938,16 @@ line of the tab's most recent transcript block.
 
 Cards are derived from the same state the rail and trust panel render:
 
-- name/role/status come from `AgentTab` (`status` is exactly
-  `TabStatus::label` and uses the rail's status color);
-- turns come from each tab's own `AgentRuntime::turns_used()`, falling back to
-  the tab's stored `turns_used` before its runtime exists; `TurnStarted(count)`
-  and `Done` update that tab's counter live, and the rail's turn gauge uses the
-  same value for the active tab;
-- token totals, cached tokens, context, and measured elapsed time come from
-  each `AgentTab`'s own counters (`tokens_in_line`, `tokens_out_line`,
-  `elapsed_line`), updated in `apply_agent_event` for that tab index. The rail
-  and the mission-control card for a tab show the same per-agent values; there
-  is no cross-tab aggregate in the rail.
+- name/role/status come from `AgentTab`'s `TabSessionSnapshot` (`status` is
+  exactly `TabStatus::label` and uses the rail's status color);
+- turns, token totals, cached tokens, context, and measured elapsed time come
+  from `TabSessionSnapshot::telemetry()` and its `TabTelemetry` formatters;
+  mission cards apply the live runtime turn count through
+  `TabTelemetry::with_runtime_turns`, falling back to the stored turn count
+  before a runtime exists. `TurnStarted(count)`, `Usage`, and `Done` update
+  that tab's state live, and the rail's telemetry panel uses the same interface
+  for the active tab. The rail and the mission-control card for a tab show the
+  same per-agent values; there is no cross-tab aggregate in the rail.
 
 The overlay is a centered elevated card, dimmed through the existing overlay
 chrome plan when graphics are usable, and identical in text-only mode. Card

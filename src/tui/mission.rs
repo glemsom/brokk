@@ -121,45 +121,31 @@ pub fn cards(tabs: &[AgentTab]) -> Vec<MissionCard> {
         .map(|tab| {
             // Prefer the live runtime counter once it exists; fall back to the
             // tab's last reported event before a turn has started.
-            let turns = tab
-                .runtime
-                .as_ref()
-                .map(|runtime| runtime.turns_used())
-                .unwrap_or(tab.turns_used);
+            // Prefer the live runtime counter once it exists; fall back to the
+            // tab's last reported event before a turn has started.
+            let snapshot = tab.transcript_snapshot();
+            let telemetry = snapshot
+                .telemetry()
+                .clone()
+                .with_runtime_turns(snapshot.runtime().map(|runtime| runtime.turns_used()));
             MissionCard {
                 tab_id: tab.id,
-                name: tab.name.clone(),
-                role: tab.role.clone(),
-                status: tab.status.label().to_string(),
-                status_style: tab.status.style(),
-                turns: format!("{turns} / {}", tab.turn_cap),
-                tokens_in: tab.tokens_in_line(),
-                tokens_out: tab.tokens_out_line(),
-                elapsed: tab.elapsed_line(),
-                activity: last_activity(tab),
-                closable: !tab.is_main(),
+                name: snapshot.name.to_string(),
+                role: snapshot.role.to_string(),
+                status: snapshot.status.label().to_string(),
+                status_style: snapshot.status.style(),
+                turns: telemetry.turns_ratio(),
+                tokens_in: telemetry.tokens_in_line(),
+                tokens_out: telemetry.tokens_out_line(),
+                elapsed: telemetry.elapsed_line(),
+                activity: snapshot
+                    .activity_line()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "no activity yet".to_string()),
+                closable: !snapshot.is_main(),
             }
         })
         .collect()
-}
-
-/// The tab's tracked activity line, falling back to the newest transcript block.
-fn last_activity(tab: &AgentTab) -> String {
-    let derived = tab
-        .blocks
-        .iter()
-        .rev()
-        .find(|block| !block.body.trim().is_empty())
-        .map(|block| block.body.as_str())
-        .or(tab.streaming.as_deref())
-        .and_then(|body| body.lines().find(|line| !line.trim().is_empty()))
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string);
-    tab.last_activity
-        .clone()
-        .or(derived)
-        .unwrap_or_else(|| "no activity yet".to_string())
 }
 
 /// The centered mission-control card rectangle.
@@ -608,8 +594,9 @@ impl App {
         let Some(tab) = self.tab_mut(id) else {
             return;
         };
-        let name = tab.name.clone();
-        let body = tab
+        let snapshot = tab.transcript_snapshot();
+        let name = snapshot.name.to_string();
+        let body = snapshot
             .blocks
             .iter()
             .rev()
@@ -678,6 +665,7 @@ mod tests {
     use super::*;
     use crate::agent::ProviderFactory;
     use crate::skills::SkillLoader;
+    use crate::tui::tab_session::TelemetrySeed;
     use crate::tui::AgentTab;
     use crate::tui::{render, TuiDeps};
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -726,8 +714,12 @@ mod tests {
     fn app() -> App {
         let mut app = App::new(fixed_deps());
         // Deterministic identity for snapshots.
-        app.tabs[0].session_id = "018f0a2c-1234-7abc-9def-0123456789ab".to_string();
-        app.tabs[0].session_dir = PathBuf::from("/run/brokk/018f0a2c");
+        app.tabs[0]
+            .session_mut()
+            .set_session_id("018f0a2c-1234-7abc-9def-0123456789ab".to_string());
+        app.tabs[0]
+            .session_mut()
+            .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
         app.trust.git_branch = "main".to_string();
         app
     }
@@ -764,12 +756,11 @@ mod tests {
         let mut app = app();
         for index in 1..count {
             let mut tab = AgentTab::new(format!("worker{index}"), "subagent");
-            tab.status = super::super::TabStatus::Done;
-            tab.turn_cap = app.tabs[0].turn_cap;
-            tab.blocks.push(super::super::TranscriptBlock {
-                kind: BlockKind::Assistant,
-                body: format!("worker {index} result line"),
-            });
+            tab.session_mut().set_status(super::super::TabStatus::Done);
+            let turn_cap = app.tabs[0].transcript_snapshot().telemetry().turn_cap;
+            tab.session_mut().set_turn_cap(turn_cap);
+            tab.session_mut()
+                .push_block(BlockKind::Assistant, format!("worker {index} result line"));
             app.tabs.push(tab);
         }
         app
@@ -790,36 +781,74 @@ mod tests {
     #[test]
     fn every_tab_appears_as_a_card_and_values_agree_with_the_rail() {
         let mut app = with_tabs(3);
-        app.tabs[0].tokens_in = 12_345;
-        app.tabs[0].tokens_out = 678;
-        app.tabs[0].turns_used = 4;
-        app.tabs[0].turn_cap = 100;
-        app.tabs[0].usage_reported = true;
-        app.tabs[0].elapsed = Some(Duration::from_millis(1500));
-        app.tabs[1].tokens_in = 2_000;
-        app.tabs[1].tokens_out = 90;
-        app.tabs[1].turn_cap = 100;
-        app.tabs[1].usage_reported = true;
-        app.tabs[1].elapsed = Some(Duration::from_millis(2500));
-        app.tabs[2].tokens_in = 4_000;
-        app.tabs[2].tokens_out = 180;
-        app.tabs[2].turn_cap = 100;
-        app.tabs[2].usage_reported = true;
-        app.tabs[2].elapsed = Some(Duration::from_millis(3500));
+        app.tabs[0].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 12_345,
+            tokens_out: 678,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 4,
+            elapsed: Duration::from_millis(1500),
+        });
+        app.tabs[0].session_mut().set_turn_cap(100);
+        app.tabs[1].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 2_000,
+            tokens_out: 90,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 0,
+            elapsed: Duration::from_millis(2500),
+        });
+        app.tabs[1].session_mut().set_turn_cap(100);
+        app.tabs[2].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 4_000,
+            tokens_out: 180,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 0,
+            elapsed: Duration::from_millis(3500),
+        });
+        app.tabs[2].session_mut().set_turn_cap(100);
 
         let cards = app.mission_cards();
         assert_eq!(cards.len(), app.tabs.len());
         for (index, card) in cards.iter().enumerate() {
             assert_eq!(card.tab_id, app.tabs[index].id);
-            assert_eq!(card.name, app.tabs[index].name);
-            assert_eq!(card.role, app.tabs[index].role);
-            assert_eq!(card.status, app.tabs[index].status.label());
-            assert_eq!(card.tokens_in, app.tabs[index].tokens_in_line());
-            assert_eq!(card.tokens_out, app.tabs[index].tokens_out_line());
-            assert_eq!(card.elapsed, app.tabs[index].elapsed_line());
+            assert_eq!(card.name, app.tabs[index].transcript_snapshot().name);
+            assert_eq!(card.role, app.tabs[index].transcript_snapshot().role);
+            assert_eq!(
+                card.status,
+                app.tabs[index].transcript_snapshot().status.label()
+            );
+            assert_eq!(
+                card.tokens_in,
+                app.tabs[index]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .tokens_in_line()
+            );
+            assert_eq!(
+                card.tokens_out,
+                app.tabs[index]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .tokens_out_line()
+            );
+            assert_eq!(
+                card.elapsed,
+                app.tabs[index]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .elapsed_line()
+            );
         }
-        assert_eq!(cards[0].tokens_in, app.active_trust().tokens_in_line());
-        assert_eq!(cards[0].tokens_out, app.active_trust().tokens_out_line());
+        assert_eq!(
+            cards[0].tokens_in,
+            app.active_trust().telemetry.tokens_in_line()
+        );
+        assert_eq!(
+            cards[0].tokens_out,
+            app.active_trust().telemetry.tokens_out_line()
+        );
         assert_ne!(cards[1].tokens_in, cards[0].tokens_in);
         assert_ne!(cards[2].elapsed, cards[0].elapsed);
         assert_eq!(cards[0].turns, "4 / 100");
@@ -1041,10 +1070,8 @@ mod tests {
     fn subagent_finish_raises_a_toast_only_for_done_or_failed() {
         let mut app = app();
         let mut tab = AgentTab::new("worker", "subagent");
-        tab.blocks.push(super::super::TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: "the answer".to_string(),
-        });
+        tab.session_mut()
+            .push_block(BlockKind::Assistant, "the answer".to_string());
         app.tabs.push(tab);
         app.subagent_tabs
             .insert("job-1".to_string(), app.tabs[1].id);
@@ -1061,21 +1088,107 @@ mod tests {
     }
 
     #[test]
+    fn mission_cards_share_tab_telemetry_without_rendering() {
+        let mut app = app();
+        let zero = app.mission_cards().remove(0);
+        assert_eq!(zero.tokens_in, "—");
+        assert_eq!(zero.tokens_out, "—");
+        assert_eq!(zero.elapsed, "—");
+
+        app.tabs[0].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 1_000,
+            tokens_out: 200,
+            cached_tokens: Some(250),
+            context_used: 1_200,
+            turns_used: 4,
+            elapsed: Duration::from_secs(2),
+        });
+        app.tabs[0].session_mut().set_turn_cap(50);
+        let card = app.mission_cards().remove(0);
+        assert_eq!(card.tokens_in, "1.0k");
+        assert_eq!(card.tokens_out, "200");
+        assert_eq!(card.elapsed, "2.0s");
+        assert_eq!(card.turns, "4 / 50");
+        let rail = app.active_trust().telemetry;
+        assert_eq!(rail.cache_line(), "25.0%");
+        assert_eq!(rail.context_percent_line(), "0.6%");
+        assert_eq!(rail.elapsed_line(), "2.0s");
+
+        let id = app.tabs[0].id;
+        app.apply_agent_event(
+            id,
+            crate::agent::AgentEvent::UsageWithPurpose {
+                usage: crate::provider::Usage {
+                    input_tokens: 600,
+                    output_tokens: 40,
+                    cached_tokens: Some(50),
+                },
+                purpose: crate::provider::UsagePurpose::Compaction,
+            },
+        );
+        let card = app.mission_cards().remove(0);
+        assert_eq!(card.tokens_in, "1.6k");
+        assert_eq!(card.tokens_out, "240");
+        let rail = app.active_trust().telemetry;
+        assert_eq!(rail.context_percent_line(), "0.6%");
+        assert_eq!(rail.context_used, 1_200);
+    }
+
+    #[test]
+    fn mission_cards_prefer_live_runtime_turns_over_stored_turns() {
+        let mut app = app();
+        let runtime = crate::agent::AgentRuntime::new(
+            crate::agent::AgentParams {
+                provider_factory: app.deps.provider_factory.clone(),
+                sandbox: app.deps.sandbox.clone(),
+                session: app.deps.session.clone(),
+                config: app.deps.config.clone(),
+                initial_context: String::new(),
+                skills_catalog: String::new(),
+            },
+            "You are Brokk.",
+        );
+        app.tabs[0].session_mut().set_runtime(runtime);
+        app.tabs[0].session_mut().set_turn_cap(50);
+        app.tabs[0].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 4,
+            elapsed: Duration::ZERO,
+        });
+        let card = app.mission_cards().remove(0);
+        assert_eq!(card.turns, "0 / 50");
+    }
+
+    #[test]
     fn mission_overlay_snapshot() {
         let mut app = with_tabs(3);
-        app.tabs[0].tokens_in = 22_000;
-        app.tabs[0].tokens_out = 1_400;
-        app.tabs[0].turns_used = 2;
-        app.tabs[0].usage_reported = true;
-        app.tabs[0].elapsed = Some(Duration::from_millis(3400));
-        app.tabs[1].tokens_in = 2_000;
-        app.tabs[1].tokens_out = 90;
-        app.tabs[1].usage_reported = true;
-        app.tabs[1].elapsed = Some(Duration::from_millis(2500));
-        app.tabs[2].tokens_in = 4_000;
-        app.tabs[2].tokens_out = 180;
-        app.tabs[2].usage_reported = true;
-        app.tabs[2].elapsed = Some(Duration::from_millis(3500));
+        app.tabs[0].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 22_000,
+            tokens_out: 1_400,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 2,
+            elapsed: Duration::from_millis(3400),
+        });
+        app.tabs[1].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 2_000,
+            tokens_out: 90,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 0,
+            elapsed: Duration::from_millis(2500),
+        });
+        app.tabs[2].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 4_000,
+            tokens_out: 180,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 0,
+            elapsed: Duration::from_millis(3500),
+        });
         app.handle_key(key(KeyCode::F(3)));
         let text = draw(&mut app, 120, 40);
         insta::assert_snapshot!("mission_overlay_120x40", text);
