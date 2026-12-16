@@ -122,20 +122,17 @@ pub fn cards(tabs: &[AgentTab]) -> Vec<MissionCard> {
             // Prefer the live runtime counter once it exists; fall back to the
             // tab's last reported event before a turn has started.
             let snapshot = tab.transcript_snapshot();
-            let turns = snapshot
-                .runtime()
-                .map(|runtime| runtime.turns_used())
-                .unwrap_or(snapshot.turns_used);
+            let telemetry = snapshot.telemetry();
             MissionCard {
                 tab_id: tab.id,
                 name: snapshot.name.to_string(),
                 role: snapshot.role.to_string(),
                 status: snapshot.status.label().to_string(),
                 status_style: snapshot.status.style(),
-                turns: format!("{turns} / {}", snapshot.turn_cap),
-                tokens_in: tab.tokens_in_line(),
-                tokens_out: tab.tokens_out_line(),
-                elapsed: tab.elapsed_line(),
+                turns: telemetry.turns_ratio(),
+                tokens_in: telemetry.tokens_in_line(),
+                tokens_out: telemetry.tokens_out_line(),
+                elapsed: telemetry.elapsed_line(),
                 activity: snapshot
                     .activity_line()
                     .map(str::to_string)
@@ -817,12 +814,36 @@ mod tests {
                 card.status,
                 app.tabs[index].transcript_snapshot().status.label()
             );
-            assert_eq!(card.tokens_in, app.tabs[index].tokens_in_line());
-            assert_eq!(card.tokens_out, app.tabs[index].tokens_out_line());
-            assert_eq!(card.elapsed, app.tabs[index].elapsed_line());
+            assert_eq!(
+                card.tokens_in,
+                app.tabs[index]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .tokens_in_line()
+            );
+            assert_eq!(
+                card.tokens_out,
+                app.tabs[index]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .tokens_out_line()
+            );
+            assert_eq!(
+                card.elapsed,
+                app.tabs[index]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .elapsed_line()
+            );
         }
-        assert_eq!(cards[0].tokens_in, app.active_trust().tokens_in_line());
-        assert_eq!(cards[0].tokens_out, app.active_trust().tokens_out_line());
+        assert_eq!(
+            cards[0].tokens_in,
+            app.active_trust().telemetry.tokens_in_line()
+        );
+        assert_eq!(
+            cards[0].tokens_out,
+            app.active_trust().telemetry.tokens_out_line()
+        );
         assert_ne!(cards[1].tokens_in, cards[0].tokens_in);
         assert_ne!(cards[2].elapsed, cards[0].elapsed);
         assert_eq!(cards[0].turns, "4 / 100");
@@ -1059,6 +1080,53 @@ mod tests {
         assert_eq!(toast.target_tab, app.tabs[1].id);
         assert!(toast.title.contains("done"), "{}", toast.title);
         assert_eq!(toast.body, "the answer");
+    }
+
+    #[test]
+    fn mission_cards_share_tab_telemetry_without_rendering() {
+        let mut app = app();
+        let zero = app.mission_cards().remove(0);
+        assert_eq!(zero.tokens_in, "—");
+        assert_eq!(zero.tokens_out, "—");
+        assert_eq!(zero.elapsed, "—");
+
+        app.tabs[0].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 1_000,
+            tokens_out: 200,
+            cached_tokens: Some(250),
+            context_used: 1_200,
+            turns_used: 4,
+            elapsed: Duration::from_secs(2),
+        });
+        app.tabs[0].session_mut().set_turn_cap(50);
+        let card = app.mission_cards().remove(0);
+        assert_eq!(card.tokens_in, "1.0k");
+        assert_eq!(card.tokens_out, "200");
+        assert_eq!(card.elapsed, "2.0s");
+        assert_eq!(card.turns, "4 / 50");
+        let rail = app.active_trust().telemetry;
+        assert_eq!(rail.cache_line(), "25.0%");
+        assert_eq!(rail.context_percent_line(), "0.6%");
+        assert_eq!(rail.elapsed_line(), "2.0s");
+
+        let id = app.tabs[0].id;
+        app.apply_agent_event(
+            id,
+            crate::agent::AgentEvent::UsageWithPurpose {
+                usage: crate::provider::Usage {
+                    input_tokens: 600,
+                    output_tokens: 40,
+                    cached_tokens: Some(50),
+                },
+                purpose: crate::provider::UsagePurpose::Compaction,
+            },
+        );
+        let card = app.mission_cards().remove(0);
+        assert_eq!(card.tokens_in, "1.6k");
+        assert_eq!(card.tokens_out, "240");
+        let rail = app.active_trust().telemetry;
+        assert_eq!(rail.context_percent_line(), "0.6%");
+        assert_eq!(rail.context_used, 1_200);
     }
 
     #[test]

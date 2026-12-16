@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::theme;
 use super::transcript::{tool_block_body, tool_call_failed, RetryCall, ToolCard};
+use super::trust_panel::{format_token_count, format_tokens};
 use crate::agent::{AgentEvent, AgentRuntime, INTERRUPTED_NOTICE};
 use crate::attachment::{self, Attachment};
 use crate::bash::BashOutcome;
@@ -197,6 +198,171 @@ enum TabKind {
     Subagent,
 }
 
+/// Owned telemetry snapshot and formatting for one agent tab.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TabTelemetry {
+    pub model: String,
+    pub context_window: usize,
+    pub context_used: usize,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cached_tokens: Option<u64>,
+    pub turns_used: u32,
+    pub turn_cap: u32,
+    pub usage_reported: bool,
+    pub elapsed: Option<Duration>,
+    pub session_id: String,
+    pub session_dir: PathBuf,
+    pub skills: Vec<(String, char)>,
+}
+
+impl TabTelemetry {
+    pub fn has_usage(&self) -> bool {
+        self.usage_reported
+            || self.tokens_in > 0
+            || self.tokens_out > 0
+            || self.cached_tokens.is_some()
+            || self.context_used > 0
+    }
+
+    /// `used / window` for the context row, with `—` before usage arrives.
+    pub fn context_line(&self) -> String {
+        format!("Context Window   {}", self.context_ratio_line())
+    }
+
+    pub fn context_ratio_line(&self) -> String {
+        let used = if self.has_usage() {
+            format_tokens(self.context_used)
+        } else {
+            "—".to_string()
+        };
+        format!("{used} / {}", format_tokens(self.context_window))
+    }
+
+    /// Percentage of the context window currently used.
+    pub fn context_percent(&self) -> f64 {
+        crate::estimator::context_percent_f64(self.context_used, self.context_window)
+    }
+
+    /// Context percentage, or `None` until usage is reported.
+    pub fn context_usage_percent(&self) -> Option<f64> {
+        self.has_usage().then(|| self.context_percent())
+    }
+
+    /// Formatted context percentage, or `—` before usage arrives.
+    pub fn context_percent_line(&self) -> String {
+        self.context_usage_percent()
+            .map(|percent| format!("{percent:.1}%"))
+            .unwrap_or_else(|| "—".to_string())
+    }
+
+    /// Context bar fraction, clamped to `0.0..=1.0`.
+    pub fn context_fraction(&self) -> f64 {
+        crate::estimator::context_fraction(self.context_used, self.context_window)
+    }
+
+    /// Cache hit percentage (`cached / input`), when reported.
+    pub fn cache_hit_percent(&self) -> Option<f64> {
+        if !self.has_usage() {
+            return None;
+        }
+        match self.cached_tokens {
+            Some(cached) if self.tokens_in > 0 => {
+                Some((cached as f64 / self.tokens_in as f64) * 100.0)
+            }
+            _ => None,
+        }
+    }
+
+    /// The cache row value: a percentage or `—`.
+    pub fn cache_line(&self) -> String {
+        match self.cache_hit_percent() {
+            Some(percent) => format!("{percent:.1}%"),
+            None => "—".to_string(),
+        }
+    }
+
+    /// Cache bar fraction (`0.0..=1.0`).
+    pub fn cache_fraction(&self) -> f64 {
+        self.cache_hit_percent()
+            .map(|percent| (percent / 100.0).clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Cumulative input tokens, or `—` before usage arrives.
+    pub fn tokens_in_line(&self) -> String {
+        if self.has_usage() {
+            format_token_count(self.tokens_in)
+        } else {
+            "—".to_string()
+        }
+    }
+
+    /// Cumulative output tokens, or `—` before usage arrives.
+    pub fn tokens_out_line(&self) -> String {
+        if self.has_usage() {
+            format_token_count(self.tokens_out)
+        } else {
+            "—".to_string()
+        }
+    }
+
+    pub fn elapsed_line(&self) -> String {
+        self.elapsed
+            .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
+            .unwrap_or_else(|| "—".to_string())
+    }
+
+    /// `turns / cap`.
+    pub fn turns_ratio(&self) -> String {
+        format!("{} / {}", self.turns_used, self.turn_cap)
+    }
+
+    /// `Turns / Session Cap   turns / cap`.
+    pub fn turns_line(&self) -> String {
+        format!("Turns / Session Cap   {}", self.turns_ratio())
+    }
+
+    /// Turn bar fraction, clamped to `0.0..=1.0`.
+    pub fn turns_fraction(&self) -> f64 {
+        if self.turn_cap == 0 {
+            0.0
+        } else {
+            (self.turns_used as f64 / self.turn_cap as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Turns still available under the session cap.
+    pub fn turns_left(&self) -> u32 {
+        self.turn_cap.saturating_sub(self.turns_used)
+    }
+
+    /// Tokens still free in the context window, or `None` before usage.
+    pub fn context_left_line(&self) -> Option<String> {
+        self.has_usage()
+            .then(|| format_tokens(self.context_window.saturating_sub(self.context_used)))
+    }
+
+    /// Output tokens per second over the measured usage window.
+    pub fn tok_per_sec(&self) -> Option<f64> {
+        if !self.has_usage() || self.tokens_out == 0 {
+            return None;
+        }
+        let seconds = self.elapsed?.as_secs_f64();
+        (seconds > 0.0).then(|| self.tokens_out as f64 / seconds)
+    }
+
+    /// `92 tok/s`, or `None` when it cannot be derived.
+    pub fn tok_per_sec_line(&self) -> Option<String> {
+        self.tok_per_sec().map(|rate| format!("{rate:.0} tok/s"))
+    }
+
+    /// A short session id for narrow rails.
+    pub fn short_session_id(&self) -> &str {
+        self.session_id.get(..8).unwrap_or(&self.session_id)
+    }
+}
+
 /// Read-only view of one tab's transcript, lifecycle, and usage state.
 #[derive(Clone, Copy)]
 pub struct TabSessionSnapshot<'a> {
@@ -335,6 +501,24 @@ impl<'a> TabSessionSnapshot<'a> {
 
     pub fn runtime(&self) -> Option<&'a AgentRuntime> {
         self.runtime
+    }
+
+    pub fn telemetry(&self) -> TabTelemetry {
+        TabTelemetry {
+            model: self.model.to_string(),
+            context_window: self.context_window,
+            context_used: self.context_used,
+            tokens_in: self.tokens_in,
+            tokens_out: self.tokens_out,
+            cached_tokens: self.cached_tokens,
+            turns_used: self.turns_used,
+            turn_cap: self.turn_cap,
+            usage_reported: self.usage_reported,
+            elapsed: self.elapsed,
+            session_id: self.session_id.to_string(),
+            session_dir: self.session_dir.to_path_buf(),
+            skills: self.skills.to_vec(),
+        }
     }
 
     pub fn auto_close_disposition(
@@ -2042,6 +2226,81 @@ mod tests {
         assert!(settled.snapshot().job_finished());
         assert!(settled.note_job_state(JobState::Failed));
         assert_eq!(settled.snapshot().status, TabStatus::Failed);
+    }
+
+    #[test]
+    fn telemetry_interface_formats_zero_usage_cache_context_elapsed_and_compaction() {
+        let start = Instant::now();
+        let mut session = TabSession::new();
+        session.update_limits("model-x", 200_000, 50);
+        session.admit_turn(CancellationToken::new(), start);
+        let telemetry = session.snapshot().telemetry();
+        assert!(!telemetry.has_usage());
+        assert_eq!(telemetry.tokens_in_line(), "—");
+        assert_eq!(telemetry.tokens_out_line(), "—");
+        assert_eq!(telemetry.cache_line(), "—");
+        assert_eq!(telemetry.elapsed_line(), "—");
+        assert_eq!(telemetry.context_line(), "Context Window   — / 200.0k");
+        assert_eq!(telemetry.context_percent_line(), "—");
+        assert_eq!(telemetry.context_left_line(), None);
+        assert_eq!(telemetry.turns_ratio(), "0 / 50");
+        assert_eq!(telemetry.turns_line(), "Turns / Session Cap   0 / 50");
+        assert_eq!(telemetry.tok_per_sec_line(), None);
+
+        session.apply_event(
+            AgentEvent::Status("refresh".to_string()),
+            start + Duration::from_secs(2),
+            None,
+        );
+        session.apply_event(
+            AgentEvent::TurnStarted(4),
+            start + Duration::from_secs(2),
+            None,
+        );
+        session.apply_event(
+            AgentEvent::Usage(Usage {
+                input_tokens: 1_000,
+                output_tokens: 200,
+                cached_tokens: Some(250),
+            }),
+            start + Duration::from_secs(2),
+            None,
+        );
+        let telemetry = session.snapshot().telemetry();
+        assert!(telemetry.has_usage());
+        assert_eq!(telemetry.tokens_in_line(), "1.0k");
+        assert_eq!(telemetry.tokens_out_line(), "200");
+        assert_eq!(telemetry.cache_hit_percent(), Some(25.0));
+        assert_eq!(telemetry.cache_line(), "25.0%");
+        assert_eq!(telemetry.cache_fraction(), 0.25);
+        assert_eq!(telemetry.context_used, 1_200);
+        assert_eq!(telemetry.context_percent(), 0.6);
+        assert_eq!(telemetry.context_percent_line(), "0.6%");
+        assert_eq!(telemetry.context_fraction(), 0.006);
+        assert_eq!(telemetry.context_ratio_line(), "1.2k / 200.0k");
+        assert_eq!(telemetry.elapsed_line(), "2.0s");
+        assert_eq!(telemetry.tok_per_sec_line().as_deref(), Some("100 tok/s"));
+        assert_eq!(telemetry.turns_ratio(), "4 / 50");
+        assert_eq!(telemetry.turns_left(), 46);
+
+        session.apply_event(
+            AgentEvent::UsageWithPurpose {
+                usage: Usage {
+                    input_tokens: 600,
+                    output_tokens: 40,
+                    cached_tokens: Some(50),
+                },
+                purpose: UsagePurpose::Compaction,
+            },
+            start + Duration::from_secs(3),
+            None,
+        );
+        let telemetry = session.snapshot().telemetry();
+        assert_eq!(telemetry.tokens_in_line(), "1.6k");
+        assert_eq!(telemetry.tokens_out_line(), "240");
+        assert_eq!(telemetry.context_used, 1_200);
+        assert_eq!(telemetry.context_percent_line(), "0.6%");
+        assert_eq!(telemetry.elapsed_line(), "3.0s");
     }
 
     #[test]

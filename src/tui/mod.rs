@@ -70,7 +70,7 @@ use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
-use crate::tui::tab_session::{TabEventStatus, TabSession};
+use crate::tui::tab_session::{TabEventStatus, TabSession, TabTelemetry};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
     Hitbox, HitboxAction, InteractionRegistry, LinkTarget, TranscriptArtifact, TranscriptRow,
@@ -255,34 +255,6 @@ impl AgentTab {
     pub fn is_busy(&self) -> bool {
         let snapshot = self.transcript_snapshot();
         snapshot.is_running() || snapshot.runtime().is_some_and(AgentRuntime::is_busy)
-    }
-
-    /// This tab's cumulative input tokens, or `—` before usage arrives.
-    pub fn tokens_in_line(&self) -> String {
-        let snapshot = self.transcript_snapshot();
-        if snapshot.usage_reported {
-            trust_panel::format_token_count(snapshot.tokens_in)
-        } else {
-            "—".to_string()
-        }
-    }
-
-    /// This tab's cumulative output tokens, or `—` before usage arrives.
-    pub fn tokens_out_line(&self) -> String {
-        let snapshot = self.transcript_snapshot();
-        if snapshot.usage_reported {
-            trust_panel::format_token_count(snapshot.tokens_out)
-        } else {
-            "—".to_string()
-        }
-    }
-
-    /// This tab's measured elapsed time, or `—` before usage arrives.
-    pub fn elapsed_line(&self) -> String {
-        self.transcript_snapshot()
-            .elapsed
-            .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
-            .unwrap_or_else(|| "—".to_string())
     }
 }
 
@@ -588,22 +560,11 @@ impl App {
         };
         let mut trust = TrustInfo {
             agent_name: "main".to_string(),
-            model,
             posture: deps.sandbox_posture.clone(),
             ssh_forwarding: deps.sandbox.forwards_ssh_agent(),
             workspace: deps.workspace.clone(),
             git_branch: crate::tui::trust_panel::read_git_branch(&deps.workspace),
-            session_id: String::new(),
-            session_dir: PathBuf::new(),
-            context_window,
-            context_used: 0,
-            tokens_in: 0,
-            tokens_out: 0,
-            cached_tokens: None,
-            turns_used: 0,
-            turn_cap,
             instructions: Vec::new(),
-            skills: Vec::new(),
             writable_paths: deps
                 .sandbox
                 .writable()
@@ -611,16 +572,16 @@ impl App {
                 .into_iter()
                 .map(PathBuf::from)
                 .collect(),
-            usage_reported: false,
-            elapsed: None,
+            telemetry: TabTelemetry::default(),
         };
-        trust.set_session(&deps.session);
         trust.set_instructions(&deps.instructions);
         let mut tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
+        tab.session_mut().set_session_identity(
+            deps.session.id().to_string(),
+            deps.session.dir().to_path_buf(),
+        );
         tab.session_mut()
-            .set_session_identity(trust.session_id.clone(), trust.session_dir.clone());
-        tab.session_mut()
-            .update_limits(trust.model.clone(), trust.context_window, trust.turn_cap);
+            .update_limits(model, context_window, turn_cap);
         let autocomplete = Autocomplete::new(deps.workspace.clone());
         // Chrome, the trust face, inline images, and zoom share one terminal
         // image-id namespace so their placements can never collide.
@@ -924,25 +885,13 @@ impl App {
         let snapshot = self.active().transcript_snapshot();
         TrustInfo {
             agent_name: snapshot.name.to_string(),
-            model: snapshot.model.to_string(),
             posture: shared.posture.clone(),
             ssh_forwarding: shared.ssh_forwarding,
             workspace: shared.workspace.clone(),
             git_branch: shared.git_branch.clone(),
-            session_id: snapshot.session_id.to_string(),
-            session_dir: snapshot.session_dir.to_path_buf(),
-            context_window: snapshot.context_window,
-            context_used: snapshot.context_used,
-            tokens_in: snapshot.tokens_in,
-            tokens_out: snapshot.tokens_out,
-            cached_tokens: snapshot.cached_tokens,
-            turns_used: snapshot.turns_used,
-            turn_cap: snapshot.turn_cap,
             instructions: shared.instructions.clone(),
-            skills: snapshot.skills.to_vec(),
             writable_paths: shared.writable_paths.clone(),
-            usage_reported: snapshot.usage_reported,
-            elapsed: snapshot.elapsed,
+            telemetry: snapshot.telemetry(),
         }
     }
 
@@ -6152,7 +6101,10 @@ mod tests {
         let invocation = next_skill_invocation(&mut rx).await.expect("event");
         app.note_skill_for_session(&invocation.session_id, invocation.name, &invocation.source);
 
-        assert_eq!(app.active_trust().skills, vec![("deploy".to_string(), 'W')]);
+        assert_eq!(
+            app.active_trust().telemetry.skills,
+            vec![("deploy".to_string(), 'W')]
+        );
     }
 
     #[test]
@@ -6219,7 +6171,10 @@ mod tests {
             transcript.contains("\"source\":\"workspace\""),
             "{transcript}"
         );
-        assert_eq!(app.active_trust().skills, vec![("deploy".to_string(), 'W')]);
+        assert_eq!(
+            app.active_trust().telemetry.skills,
+            vec![("deploy".to_string(), 'W')]
+        );
 
         let blocks = &app.tabs[0].transcript_snapshot().blocks;
         assert!(blocks.iter().any(|block| block.kind == BlockKind::Skill
@@ -7886,11 +7841,11 @@ mod tests {
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
         let rail = app.active_trust();
-        assert_eq!(rail.tokens_in, 1_000);
-        assert_eq!(rail.tokens_out, 200);
-        assert_eq!(rail.cached_tokens, Some(250));
-        assert_eq!(rail.context_used, 1_200);
-        assert_eq!(rail.cache_line(), "25.0%");
+        assert_eq!(rail.telemetry.tokens_in, 1_000);
+        assert_eq!(rail.telemetry.tokens_out, 200);
+        assert_eq!(rail.telemetry.cached_tokens, Some(250));
+        assert_eq!(rail.telemetry.context_used, 1_200);
+        assert_eq!(rail.telemetry.cache_line(), "25.0%");
         assert!(app.tabs[0]
             .transcript_snapshot()
             .blocks
@@ -7930,11 +7885,11 @@ mod tests {
         );
 
         let rail = app.active_trust();
-        assert_eq!(rail.tokens_in, 1_600);
-        assert_eq!(rail.tokens_out, 240);
-        assert_eq!(rail.cached_tokens, Some(150));
+        assert_eq!(rail.telemetry.tokens_in, 1_600);
+        assert_eq!(rail.telemetry.tokens_out, 240);
+        assert_eq!(rail.telemetry.cached_tokens, Some(150));
         assert_eq!(
-            rail.context_used, 1_200,
+            rail.telemetry.context_used, 1_200,
             "compaction request size must not overwrite the task context gauge"
         );
     }
@@ -7990,35 +7945,38 @@ mod tests {
         // subagent's usage/context/turns.
         let main = app.active_trust();
         assert_eq!(main.agent_name, "main");
-        assert_eq!(main.model, "main-model");
-        assert_eq!(main.session_id, "main-session");
-        assert_eq!(main.tokens_in, 1_000);
-        assert_eq!(main.tokens_out, 200);
-        assert_eq!(main.cached_tokens, Some(250));
-        assert_eq!(main.context_used, 1_200);
-        assert_eq!(main.turns_used, 3);
-        assert_eq!(main.turn_cap, 50);
+        assert_eq!(main.telemetry.model, "main-model");
+        assert_eq!(main.telemetry.session_id, "main-session");
+        assert_eq!(main.telemetry.tokens_in, 1_000);
+        assert_eq!(main.telemetry.tokens_out, 200);
+        assert_eq!(main.telemetry.cached_tokens, Some(250));
+        assert_eq!(main.telemetry.context_used, 1_200);
+        assert_eq!(main.telemetry.turns_used, 3);
+        assert_eq!(main.telemetry.turn_cap, 50);
 
         // Watching the subagent switches the rail to that agent's snapshot.
         app.activate_tab(1);
         let sub = app.active_trust();
         assert_eq!(sub.agent_name, app.tabs[1].transcript_snapshot().name);
-        assert_eq!(sub.model, "worker-model");
-        assert_eq!(sub.session_id, "sub-session");
-        assert_eq!(sub.session_dir, PathBuf::from("/run/brokk/sub-session"));
-        assert_eq!(sub.tokens_in, 5_000);
-        assert_eq!(sub.tokens_out, 700);
-        assert_eq!(sub.cached_tokens, Some(1_000));
-        assert_eq!(sub.context_used, 5_700);
-        assert_eq!(sub.turns_used, 1);
-        assert_eq!(sub.turn_cap, 20);
-        assert_eq!(sub.context_window, 40_000);
+        assert_eq!(sub.telemetry.model, "worker-model");
+        assert_eq!(sub.telemetry.session_id, "sub-session");
+        assert_eq!(
+            sub.telemetry.session_dir,
+            PathBuf::from("/run/brokk/sub-session")
+        );
+        assert_eq!(sub.telemetry.tokens_in, 5_000);
+        assert_eq!(sub.telemetry.tokens_out, 700);
+        assert_eq!(sub.telemetry.cached_tokens, Some(1_000));
+        assert_eq!(sub.telemetry.context_used, 5_700);
+        assert_eq!(sub.telemetry.turns_used, 1);
+        assert_eq!(sub.telemetry.turn_cap, 20);
+        assert_eq!(sub.telemetry.context_window, 40_000);
 
         app.apply_agent_event(main_id, AgentEvent::TurnStarted(4));
-        assert_eq!(app.active_trust().turns_used, 1);
+        assert_eq!(app.active_trust().telemetry.turns_used, 1);
         app.activate_tab(0);
-        assert_eq!(app.active_trust().turns_used, 4);
-        assert_eq!(app.active_trust().tokens_in, 1_000);
+        assert_eq!(app.active_trust().telemetry.turns_used, 4);
+        assert_eq!(app.active_trust().telemetry.tokens_in, 1_000);
     }
 
     #[test]
@@ -8057,9 +8015,15 @@ mod tests {
             app.tabs[1].transcript_snapshot().skills.to_vec(),
             vec![("deploy".to_string(), 'W')]
         );
-        assert_eq!(app.active_trust().skills, vec![("review".to_string(), 'U')]);
+        assert_eq!(
+            app.active_trust().telemetry.skills,
+            vec![("review".to_string(), 'U')]
+        );
         app.activate_tab(1);
-        assert_eq!(app.active_trust().skills, vec![("deploy".to_string(), 'W')]);
+        assert_eq!(
+            app.active_trust().telemetry.skills,
+            vec![("deploy".to_string(), 'W')]
+        );
     }
 
     #[test]
@@ -9703,7 +9667,7 @@ mod tests {
         app.note_skill_invoked("deploy", "workspace");
 
         assert_eq!(
-            app.active_trust().skills,
+            app.active_trust().telemetry.skills,
             vec![("deploy".to_string(), 'W'), ("review".to_string(), 'W')]
         );
     }

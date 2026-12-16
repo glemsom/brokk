@@ -1008,6 +1008,46 @@ impl TabSession {
     pub fn finish_turn(&mut self);
 }
 
+pub struct TabTelemetry {
+    pub model: String,
+    pub context_window: usize,
+    pub context_used: usize,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cached_tokens: Option<u64>,
+    pub turns_used: u32,
+    pub turn_cap: u32,
+    pub usage_reported: bool,
+    pub elapsed: Option<Duration>,
+    pub session_id: String,
+    pub session_dir: PathBuf,
+    pub skills: Vec<(String, char)>,
+}
+
+impl TabTelemetry {
+    pub fn has_usage(&self) -> bool;
+    pub fn context_line(&self) -> String;
+    pub fn context_ratio_line(&self) -> String;
+    pub fn context_percent(&self) -> f64;
+    pub fn context_usage_percent(&self) -> Option<f64>;
+    pub fn context_percent_line(&self) -> String;
+    pub fn context_fraction(&self) -> f64;
+    pub fn cache_hit_percent(&self) -> Option<f64>;
+    pub fn cache_line(&self) -> String;
+    pub fn cache_fraction(&self) -> f64;
+    pub fn tokens_in_line(&self) -> String;
+    pub fn tokens_out_line(&self) -> String;
+    pub fn elapsed_line(&self) -> String;
+    pub fn turns_ratio(&self) -> String;
+    pub fn turns_line(&self) -> String;
+    pub fn turns_fraction(&self) -> f64;
+    pub fn turns_left(&self) -> u32;
+    pub fn context_left_line(&self) -> Option<String>;
+    pub fn tok_per_sec(&self) -> Option<f64>;
+    pub fn tok_per_sec_line(&self) -> Option<String>;
+    pub fn short_session_id(&self) -> &str;
+}
+
 pub enum AutoCloseDisposition { Inapplicable, Disqualified, Deferred, CloseNow }
 pub enum TabEventStatus { Info(String), Error(String), Notice(String) }
 pub struct CompletedAssistant { pub block_index: usize, pub text: String }
@@ -1073,15 +1113,24 @@ impl<'a> TabSessionSnapshot<'a> {
         mode: AutoCloseMode,
         active: bool,
     ) -> AutoCloseDisposition;
+    pub fn telemetry(&self) -> TabTelemetry;
     pub fn activity_line(&self) -> Option<&'a str>;
 }
 ```
 
 The snapshot is a read-only borrow for one frame and is the only read seam for
 production shell, controller, transcript, mission-control, overlay, and
-telemetry code. Transcript rendering (`transcript::build_transcript_rows_from_snapshot*`)
-builds its artifact from the snapshot plus the tab's busy bit, and mission
-cards read the same snapshot for status, activity, and telemetry.
+telemetry code. `TabSessionSnapshot::telemetry` is the single per-agent
+telemetry and formatting interface: it owns model, context window/used, token
+and cache totals, turns, elapsed time, usage-reported flag, session provenance,
+and invoked skills, with gauge fractions and context percentages delegated to
+the shared estimator helpers. Transcript rendering
+(`transcript::build_transcript_rows_from_snapshot*`) builds its artifact from
+the snapshot plus the tab's busy bit; mission cards, the trust rail, and
+terminal chrome read the same snapshot and telemetry interface. The trust-rail
+`TrustInfo` carries shared session facts plus one `TabTelemetry` value rather
+than duplicating active-tab telemetry fields; token/elapsed formatting exists
+only on `TabTelemetry`.
 
 Every agent event enters `TabSession::apply_event`, including a closing tab's
 completion event; the shell applies the returned outcome rather than matching
@@ -1170,14 +1219,15 @@ each event to the tab whose `session_id` matches, so the rail records skills per
 agent and ignores events for removed tabs.
 
 `App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab:
-shared session fields (posture, SSH forwarding, workspace, branch, writable
-paths, instructions) come from the session-level `TrustInfo` base, while
-telemetry (model, context window/used, tokens in/out/cache, turns/cap, usage
-reported, elapsed), session GUID/temp, skills, and the telemetry header's agent
-name come from the active `AgentTab`. Each tab owns its own counters; `Usage`
+shared session facts (posture, SSH forwarding, workspace, branch, writable
+paths, instructions) come from the session-level `TrustInfo` base, while the
+telemetry header's agent name and one `TabTelemetry` value come from the active
+tab's `TabSessionSnapshot::telemetry()`. That telemetry owns model, context
+window/used, token/cache totals, turns/cap, usage-reported flag, elapsed time,
+session GUID/temp, and invoked skills. Each tab owns its own counters; `Usage`
 events update only that tab, so one agent can never overwrite another's context
-gauge. Subagent tabs capture their spawn-frozen model, context window, and turn
-cap along with their own session id/temp in `SubagentTabInfo`.
+gauge. Subagent tabs capture their spawn-frozen model, context window, turn cap,
+and session provenance in `TabSession::from_subagent`.
 
 Saving settings updates the main runtime's sandbox/system prompt; subagent
 tabs are spawn-frozen and keep their original system prompt and sandbox.
@@ -1879,17 +1929,14 @@ line of the tab's most recent transcript block.
 
 Cards are derived from the same state the rail and trust panel render:
 
-- name/role/status come from `AgentTab` (`status` is exactly
-  `TabStatus::label` and uses the rail's status color);
-- turns come from each tab's own `AgentRuntime::turns_used()`, falling back to
-  the tab's stored `turns_used` before its runtime exists; `TurnStarted(count)`
-  and `Done` update that tab's counter live, and the rail's turn gauge uses the
-  same value for the active tab;
-- token totals, cached tokens, context, and measured elapsed time come from
-  each `AgentTab`'s own counters (`tokens_in_line`, `tokens_out_line`,
-  `elapsed_line`), updated in `apply_agent_event` for that tab index. The rail
-  and the mission-control card for a tab show the same per-agent values; there
-  is no cross-tab aggregate in the rail.
+- name/role/status come from `AgentTab`'s `TabSessionSnapshot` (`status` is
+  exactly `TabStatus::label` and uses the rail's status color);
+- turns, token totals, cached tokens, context, and measured elapsed time come
+  from `TabSessionSnapshot::telemetry()` and its `TabTelemetry` formatters;
+  `TurnStarted(count)`, `Usage`, and `Done` update that tab's state live, and
+  the rail's telemetry panel uses the same interface for the active tab.
+  The rail and the mission-control card for a tab show the same per-agent
+  values; there is no cross-tab aggregate in the rail.
 
 The overlay is a centered elevated card, dimmed through the existing overlay
 chrome plan when graphics are usable, and identical in text-only mode. Card
