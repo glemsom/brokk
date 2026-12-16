@@ -1017,7 +1017,6 @@ pub struct TabSessionSnapshot<'a> {
     pub tokens_out: u64,
     pub usage_reported: bool,
     pub elapsed: Option<Duration>,
-    pub queue: &'a VecDeque<QueuedMessage>,
     pub interrupted: bool,
 }
 
@@ -1029,9 +1028,9 @@ impl<'a> TabSessionSnapshot<'a> {
     pub fn is_welcome(&self) -> bool;
     pub fn has_active_tool_calls(&self) -> bool;
     pub fn has_queued_messages(&self) -> bool;
+    pub fn queued_count(&self) -> usize;
+    pub fn queued_front(&self) -> Option<&'a QueuedMessage>;
     pub fn is_running(&self) -> bool;
-    pub fn is_cancelled(&self) -> bool;
-    pub fn cancel_token(&self) -> Option<&'a CancellationToken>;
     pub fn activity_line(&self) -> Option<&'a str>;
 }
 ```

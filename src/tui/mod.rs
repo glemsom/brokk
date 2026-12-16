@@ -3960,10 +3960,10 @@ fn render_queue_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
     let snapshot = app.active().transcript_snapshot();
-    let Some(preview) = snapshot.queue.front() else {
+    let Some(preview) = snapshot.queued_front() else {
         return;
     };
-    let count = snapshot.queue.len();
+    let count = snapshot.queued_count();
     let images = preview.attachments.len();
     let suffix = if images > 0 {
         format!("  ·  {images} image(s)")
@@ -7760,12 +7760,12 @@ mod tests {
             z: 1,
         };
         assert_eq!(app.activate_hitbox(&stale), AppAction::None);
-        assert_eq!(app.tabs[0].transcript_snapshot().queue.len(), 1);
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 1);
         assert_eq!(provider.count(), 1, "duplicate concurrent turn");
 
         provider.release.notify_one();
         let _ = drain_turn(&mut app, &mut rx).await;
-        assert!(app.tabs[0].transcript_snapshot().queue.is_empty());
+        assert!(!app.tabs[0].transcript_snapshot().has_queued_messages());
         let dispatches = app.drain_pending_dispatches();
         assert_eq!(dispatches.len(), 1);
         assert!(dispatches[0].1.text.contains("false"), "{dispatches:?}");
@@ -8238,12 +8238,11 @@ mod tests {
 
         assert_eq!(action, AppAction::None);
         assert!(app.composer.is_empty());
-        assert_eq!(app.tabs[0].transcript_snapshot().queue.len(), 1);
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 1);
         assert_eq!(
             app.tabs[0]
                 .transcript_snapshot()
-                .queue
-                .front()
+                .queued_front()
                 .unwrap()
                 .text,
             "do not lose me"
@@ -8271,12 +8270,11 @@ mod tests {
 
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
-        assert_eq!(app.tabs[0].transcript_snapshot().queue.len(), 1);
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 1);
         assert_eq!(
             app.tabs[0]
                 .transcript_snapshot()
-                .queue
-                .front()
+                .queued_front()
                 .unwrap()
                 .text,
             "third"
@@ -8326,8 +8324,7 @@ mod tests {
         assert_eq!(
             app.tabs[0]
                 .transcript_snapshot()
-                .queue
-                .front()
+                .queued_front()
                 .unwrap()
                 .text,
             "for main"
@@ -8335,16 +8332,15 @@ mod tests {
         assert_eq!(
             app.tabs[1]
                 .transcript_snapshot()
-                .queue
-                .front()
+                .queued_front()
                 .unwrap()
                 .text,
             "for sub"
         );
 
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
-        assert!(app.tabs[0].transcript_snapshot().queue.is_empty());
-        assert_eq!(app.tabs[1].transcript_snapshot().queue.len(), 1);
+        assert!(!app.tabs[0].transcript_snapshot().has_queued_messages());
+        assert_eq!(app.tabs[1].transcript_snapshot().queued_count(), 1);
         assert_eq!(
             app.drain_pending_dispatches(),
             vec![(app.tabs[0].id, QueuedMessage::text("for main"))]
@@ -8373,7 +8369,7 @@ mod tests {
         }
 
         assert_eq!(app.composer.text(), "line one\nline two");
-        assert!(app.tabs[0].transcript_snapshot().queue.is_empty());
+        assert!(!app.tabs[0].transcript_snapshot().has_queued_messages());
     }
 
     #[test]
@@ -9816,12 +9812,11 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(action, AppAction::None);
-        assert_eq!(app.tabs[0].transcript_snapshot().queue.len(), 1);
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 1);
         assert_eq!(
             app.tabs[0]
                 .transcript_snapshot()
-                .queue
-                .front()
+                .queued_front()
                 .unwrap()
                 .attachments
                 .len(),
@@ -9840,7 +9835,7 @@ mod tests {
             done = matches!(event, AgentEvent::Done);
             app.apply_agent_event(index, event);
         }
-        assert!(app.tabs[0].transcript_snapshot().queue.is_empty());
+        assert!(!app.tabs[0].transcript_snapshot().has_queued_messages());
 
         let dispatches = app.drain_pending_dispatches();
         assert_eq!(dispatches.len(), 1);
@@ -10021,8 +10016,8 @@ mod tests {
         }
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(action, AppAction::None);
-        assert_eq!(app.tabs[1].transcript_snapshot().queue.len(), 1);
-        assert!(app.tabs[0].transcript_snapshot().queue.is_empty());
+        assert_eq!(app.tabs[1].transcript_snapshot().queued_count(), 1);
+        assert!(!app.tabs[0].transcript_snapshot().has_queued_messages());
 
         app.apply_subagent_event(SubagentUiEvent::Event {
             id: "job-3".to_string(),
@@ -10169,7 +10164,7 @@ mod tests {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.tabs[2].transcript_snapshot().queue.len(), 1);
+        assert_eq!(app.tabs[2].transcript_snapshot().queued_count(), 1);
 
         app.apply_agent_event(second, AgentEvent::Done);
         app.remove_tab(first).unwrap();
@@ -10183,7 +10178,7 @@ mod tests {
             .iter()
             .find(|tab| tab.id == second)
             .expect("surviving tab");
-        assert!(tab.transcript_snapshot().queue.is_empty());
+        assert!(!tab.transcript_snapshot().has_queued_messages());
         assert!(tab
             .transcript_snapshot()
             .blocks
@@ -10792,7 +10787,7 @@ mod tests {
         assert!(cancel.is_cancelled(), "the running job must be cancelled");
         assert_eq!(app.tab_index(tab_id), Some(1), "tab stays until settle");
         assert!(
-            app.tabs[1].transcript_snapshot().queue.is_empty(),
+            !app.tabs[1].transcript_snapshot().has_queued_messages(),
             "queued follow-ups are discarded"
         );
         assert!(app.pending_dispatches.is_empty());
