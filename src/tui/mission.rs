@@ -137,19 +137,14 @@ pub fn cards(tabs: &[AgentTab]) -> Vec<MissionCard> {
                 tokens_in: tab.tokens_in_line(),
                 tokens_out: tab.tokens_out_line(),
                 elapsed: tab.elapsed_line(),
-                activity: last_activity(&snapshot),
+                activity: snapshot
+                    .activity_line()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "no activity yet".to_string()),
                 closable: !tab.is_main(),
             }
         })
         .collect()
-}
-
-/// The tab's tracked activity line, falling back to the newest transcript block.
-fn last_activity(snapshot: &super::tab_session::TabSessionSnapshot<'_>) -> String {
-    snapshot
-        .activity_line()
-        .map(str::to_string)
-        .unwrap_or_else(|| "no activity yet".to_string())
 }
 
 /// The centered mission-control card rectangle.
@@ -802,7 +797,10 @@ mod tests {
             assert_eq!(card.tab_id, app.tabs[index].id);
             assert_eq!(card.name, app.tabs[index].name);
             assert_eq!(card.role, app.tabs[index].role);
-            assert_eq!(card.status, app.tabs[index].session().status().label());
+            assert_eq!(
+                card.status,
+                app.tabs[index].transcript_snapshot().status.label()
+            );
             assert_eq!(card.tokens_in, app.tabs[index].tokens_in_line());
             assert_eq!(card.tokens_out, app.tabs[index].tokens_out_line());
             assert_eq!(card.elapsed, app.tabs[index].elapsed_line());

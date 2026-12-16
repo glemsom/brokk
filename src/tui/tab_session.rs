@@ -1,11 +1,9 @@
 //! Per-tab transcript session state and its read-only render snapshot.
 //!
-//! One [`TabSession`] owns everything a tab renders in its transcript: blocks,
-//! streaming assistant text, live tool cards, block attachments, expansion
-//! state, retry records, activity, lifecycle status, and the monotonic
-//! revision that drives render caching. The shell, controller, transcript
-//! renderer, mission control, and overlays mutate this state only through the
-//! module interface and read it only through [`TabSessionSnapshot`].
+//! Ownership, snapshot contract, and revision rules live in
+//! `docs/architecture.md#tab-session`. Shell, controller, rendering, mission
+//! control, and overlays mutate through [`TabSession`] and read through
+//! [`TabSessionSnapshot`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -110,6 +108,19 @@ impl<'a> TabSessionSnapshot<'a> {
         self.retry_calls.contains_key(call_id)
     }
 
+    /// Retry data for a failed call, keyed by provider call id.
+    pub fn retry_call(&self, call_id: &str) -> Option<&'a RetryCall> {
+        self.retry_calls.get(call_id)
+    }
+
+    /// Finds an attachment by its stable id across all blocks.
+    pub fn find_attachment(&self, id: &str) -> Option<&'a Attachment> {
+        self.block_attachments
+            .values()
+            .flatten()
+            .find(|attachment| attachment.id == id)
+    }
+
     /// Whether the tab is still showing only its initial welcome block.
     pub fn is_welcome(&self) -> bool {
         self.blocks.len() == 1
@@ -198,16 +209,19 @@ impl TabSession {
         }
     }
 
-    pub fn status(&self) -> TabStatus {
-        self.status
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
     fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Appends a block without advancing the revision; callers bump once after
+    /// all related state for the operation is in place.
+    fn push_raw_block(&mut self, kind: BlockKind, body: impl Into<String>) -> usize {
+        let index = self.blocks.len();
+        self.blocks.push(TranscriptBlock {
+            kind,
+            body: body.into(),
+        });
+        index
     }
 
     fn has_welcome_first(&self) -> bool {
@@ -228,11 +242,7 @@ impl TabSession {
         body: impl Into<String>,
         attachments: Vec<Attachment>,
     ) -> usize {
-        let index = self.blocks.len();
-        self.blocks.push(TranscriptBlock {
-            kind,
-            body: body.into(),
-        });
+        let index = self.push_raw_block(kind, body);
         if !attachments.is_empty() {
             self.block_attachments.insert(index, attachments);
         }
@@ -240,24 +250,26 @@ impl TabSession {
         index
     }
 
-    /// Clears the welcome landing block (and paired index-keyed state) when it
-    /// is still the first block, so the first real message replaces it.
+    /// Clears the welcome landing block and its attachments when it is still
+    /// the first block, so the first real message replaces it.
     pub fn clear_welcome(&mut self) -> bool {
-        if self.has_welcome_first() {
-            self.clear_transcript();
-            true
-        } else {
-            false
+        if !self.has_welcome_first() {
+            return false;
         }
+        self.blocks.clear();
+        self.block_attachments.clear();
+        self.bump();
+        true
     }
 
-    /// Removes the first block (the welcome placeholder on a retry path).
+    /// Removes the first block and rebases state keyed by block index.
     pub fn remove_first_block(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         self.blocks.remove(0);
-        // Keep index-keyed state aligned after the shift.
+        // Keep index-keyed state aligned after the shift; stale index 0 entries
+        // are dropped rather than saturating back onto block 0.
         self.block_attachments = self
             .block_attachments
             .drain()
@@ -268,9 +280,24 @@ impl TabSession {
             .drain()
             .filter_map(|(index, card)| index.checked_sub(1).map(|i| (i, card)))
             .collect();
-        for index in self.tool_blocks.values_mut() {
-            *index = index.saturating_sub(1);
-        }
+        self.tool_blocks = self
+            .tool_blocks
+            .drain()
+            .filter_map(|(call_id, index)| index.checked_sub(1).map(|i| (call_id, i)))
+            .collect();
+        self.expanded_calls = self
+            .expanded_calls
+            .drain()
+            .filter_map(|key| {
+                let Some(index) = key.strip_prefix("block:") else {
+                    return Some(key);
+                };
+                let Ok(index) = index.parse::<usize>() else {
+                    return Some(key);
+                };
+                index.checked_sub(1).map(|i| format!("block:{i}"))
+            })
+            .collect();
         self.bump();
         true
     }
@@ -293,6 +320,9 @@ impl TabSession {
     /// Appends streamed assistant text. The text stays pending until
     /// [`Self::commit_assistant`].
     pub fn append_delta(&mut self, delta: &str) {
+        if delta.is_empty() && self.streaming.is_some() {
+            return;
+        }
         self.streaming
             .get_or_insert_with(String::new)
             .push_str(delta);
@@ -303,19 +333,18 @@ impl TabSession {
     /// completed block when non-empty, records its activity, and returns the
     /// new block index for attachments.
     pub fn commit_assistant(&mut self, text: &str) -> Option<usize> {
+        let changed = self.streaming.is_some() || !text.is_empty();
         self.streaming = None;
         let index = if text.is_empty() {
             None
         } else {
-            let index = self.blocks.len();
-            self.blocks.push(TranscriptBlock {
-                kind: BlockKind::Assistant,
-                body: text.to_string(),
-            });
+            let index = self.push_raw_block(BlockKind::Assistant, text);
             self.note_activity(text);
             Some(index)
         };
-        self.bump();
+        if changed {
+            self.bump();
+        }
         index
     }
 
@@ -328,11 +357,10 @@ impl TabSession {
     ) -> usize {
         let call_id = call_id.into();
         let command = command.into();
-        let block_index = self.blocks.len();
-        self.blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: format!("$ {command}\n  running · timeout {timeout_secs}s"),
-        });
+        let block_index = self.push_raw_block(
+            BlockKind::Tool,
+            format!("$ {command}\n  running · timeout {timeout_secs}s"),
+        );
         self.tool_blocks.insert(call_id.clone(), block_index);
         self.last_activity = Some(command.lines().next().unwrap_or_default().to_string());
         self.tool_cards
@@ -341,14 +369,11 @@ impl TabSession {
         block_index
     }
 
-    /// Inserts a pre-built tool card as a tool block. Used by replay-style
-    /// rendering fixtures whose cards carry deterministic elapsed times.
-    pub fn push_tool_card(&mut self, card: ToolCard, body: impl Into<String>) -> usize {
-        let index = self.blocks.len();
-        self.blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: body.into(),
-        });
+    /// Inserts a pre-built tool card as a tool block (test fixture helper for
+    /// deterministic replay-style rendering fixtures).
+    #[cfg(test)]
+    pub(crate) fn push_tool_card(&mut self, card: ToolCard, body: impl Into<String>) -> usize {
+        let index = self.push_raw_block(BlockKind::Tool, body);
         self.tool_cards.insert(index, card);
         self.bump();
         index
@@ -357,23 +382,24 @@ impl TabSession {
     /// Records a tool call's completion, updating its card, block body, and
     /// retry record.
     pub fn finish_tool_call(&mut self, call_id: &str, outcome: BashOutcome) {
-        if let Some(block_index) = self.tool_blocks.remove(call_id) {
-            let mut command = String::new();
-            if let Some(card) = self.tool_cards.get_mut(&block_index) {
-                card.finish(outcome.clone());
-                command = card.command.clone();
-            }
-            if let Some(block) = self.blocks.get_mut(block_index) {
-                block.body = tool_block_body(&command, &outcome);
-            }
-            if !command.is_empty() && tool_call_failed(&outcome) {
-                self.retry_calls.insert(
-                    call_id.to_string(),
-                    RetryCall::new(call_id, command, outcome),
-                );
-            } else {
-                self.retry_calls.remove(call_id);
-            }
+        let Some(block_index) = self.tool_blocks.remove(call_id) else {
+            return;
+        };
+        let mut command = String::new();
+        if let Some(card) = self.tool_cards.get_mut(&block_index) {
+            card.finish(outcome.clone());
+            command = card.command.clone();
+        }
+        if let Some(block) = self.blocks.get_mut(block_index) {
+            block.body = tool_block_body(&command, &outcome);
+        }
+        if !command.is_empty() && tool_call_failed(&outcome) {
+            self.retry_calls.insert(
+                call_id.to_string(),
+                RetryCall::new(call_id, command, outcome),
+            );
+        } else {
+            self.retry_calls.remove(call_id);
         }
         self.bump();
     }
@@ -404,35 +430,25 @@ impl TabSession {
         }
     }
 
-    /// Records a failed call's retry data, keyed by provider call id.
-    pub fn record_retry(&mut self, retry: RetryCall) {
+    /// Records a failed call's retry data, keyed by provider call id (test
+    /// fixture helper; production writes retries through `finish_tool_call`).
+    #[cfg(test)]
+    pub(crate) fn record_retry(&mut self, retry: RetryCall) {
         self.retry_calls.insert(retry.call_id.clone(), retry);
         self.bump();
     }
 
-    pub fn retry_call(&self, call_id: &str) -> Option<&RetryCall> {
-        self.retry_calls.get(call_id)
-    }
-
-    /// Finds an attachment by its stable id across all blocks.
-    pub fn find_attachment(&self, id: &str) -> Option<&Attachment> {
-        self.block_attachments
-            .values()
-            .flatten()
-            .find(|attachment| attachment.id == id)
-    }
-
     /// Removes the last block when it is the user block matching `prompt`.
+    ///
+    /// This mirrors the legacy failed-submit restore: pop the block only,
+    /// leaving index-keyed maps and the revision untouched.
     pub fn undo_user_block(&mut self, prompt: &str) -> bool {
         let matches = self
             .blocks
             .last()
             .is_some_and(|block| block.kind == BlockKind::User && block.body == prompt);
         if matches {
-            let index = self.blocks.len() - 1;
             self.blocks.pop();
-            self.block_attachments.remove(&index);
-            self.bump();
             true
         } else {
             false
@@ -451,10 +467,7 @@ impl TabSession {
     pub fn record_error(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.status = TabStatus::Failed;
-        self.blocks.push(TranscriptBlock {
-            kind: BlockKind::Error,
-            body: message.clone(),
-        });
+        self.push_raw_block(BlockKind::Error, message.clone());
         self.note_activity(&message);
         self.bump();
     }
@@ -462,20 +475,17 @@ impl TabSession {
     /// Records a notice block and its activity.
     pub fn record_notice(&mut self, message: impl Into<String>) {
         let message = message.into();
-        self.blocks.push(TranscriptBlock {
-            kind: BlockKind::Notice,
-            body: message.clone(),
-        });
+        self.push_raw_block(BlockKind::Notice, message.clone());
         self.note_activity(&message);
         self.bump();
     }
 
     /// Marks the turn finished while preserving a sticky failed marker.
     pub fn finish_turn(&mut self) {
-        if self.status != TabStatus::Failed {
+        if self.status != TabStatus::Failed && self.status != TabStatus::Done {
             self.status = TabStatus::Done;
+            self.bump();
         }
-        self.bump();
     }
 
     /// Records the first non-empty line of a block as this tab's activity.
@@ -546,12 +556,20 @@ mod tests {
     fn empty_assistant_completion_clears_streaming_without_adding_a_block() {
         let mut session = TabSession::new();
         session.append_delta("partial");
-        let revision = session.revision();
+        let revision = session.snapshot().revision;
         assert_eq!(session.commit_assistant(""), None);
         let snapshot = session.snapshot();
         assert_eq!(snapshot.streaming, None);
         assert!(snapshot.blocks.is_empty());
         assert!(snapshot.revision > revision);
+
+        let settled = snapshot.revision;
+        assert_eq!(session.commit_assistant(""), None);
+        assert_eq!(
+            session.snapshot().revision,
+            settled,
+            "no-op completion must not advance the revision"
+        );
     }
 
     #[test]
@@ -571,7 +589,7 @@ mod tests {
         assert!(snapshot.blocks[0].body.contains("exit 101"));
         assert!(!snapshot.tool_cards.get(&0).unwrap().is_running());
         assert!(snapshot.can_retry("call-1"));
-        let retry = session.retry_call("call-1").unwrap();
+        let retry = snapshot.retry_call("call-1").unwrap();
         assert_eq!(retry.command, "false\necho");
         assert_eq!(retry.summary(), "exit 101");
 
@@ -579,32 +597,63 @@ mod tests {
         session.finish_tool_call("call-2", outcome(0));
         assert!(!session.snapshot().can_retry("call-2"));
         assert!(session.snapshot().can_retry("call-1"));
+
+        let revision = session.snapshot().revision;
+        session.finish_tool_call("unknown-call", outcome(0));
+        assert_eq!(
+            session.snapshot().revision,
+            revision,
+            "unknown tool completion is a no-op"
+        );
+    }
+
+    #[test]
+    fn record_retry_is_visible_through_snapshot_and_advances_revision() {
+        let mut session = TabSession::new();
+        let retry = RetryCall::new("call-1", "cargo test", outcome(101));
+        let before = session.snapshot().revision;
+        session.record_retry(retry);
+        let snapshot = session.snapshot();
+        assert!(snapshot.revision > before);
+        assert!(snapshot.can_retry("call-1"));
+        let stored = snapshot.retry_call("call-1").unwrap();
+        assert_eq!(stored.command, "cargo test");
+        assert_eq!(stored.summary(), "exit 101");
+        assert!(snapshot.retry_call("missing").is_none());
     }
 
     #[test]
     fn attachments_are_keyed_by_block_and_findable_by_id() {
         let mut session = TabSession::new();
-        let index = session.push_block(BlockKind::User, "look");
-        session.attach_to_block(index, vec![attachment("img-1")]);
+        let before = session.snapshot().revision;
+        let index =
+            session.push_block_with_attachments(BlockKind::User, "look", vec![attachment("img-1")]);
+        assert_eq!(index, 0);
         let snapshot = session.snapshot();
+        assert!(snapshot.revision > before);
         assert_eq!(
             snapshot.block_attachments.get(&index).unwrap()[0].id,
             "img-1"
         );
-        assert_eq!(session.find_attachment("img-1").unwrap().id, "img-1");
-        assert!(session.find_attachment("missing").is_none());
+        assert_eq!(snapshot.find_attachment("img-1").unwrap().id, "img-1");
+        assert!(snapshot.find_attachment("missing").is_none());
+
+        session.attach_to_block(index, vec![attachment("img-2")]);
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.find_attachment("img-2").unwrap().id, "img-2");
+        assert!(snapshot.find_attachment("img-1").is_none());
     }
 
     #[test]
     fn expansion_changes_revision_only_when_the_set_changes() {
         let mut session = TabSession::new();
-        let before = session.revision();
+        let before = session.snapshot().revision;
         assert!(session.expand_call("call-1"));
         assert!(session.snapshot().is_expanded("call-1"));
-        let expanded_revision = session.revision();
+        let expanded_revision = session.snapshot().revision;
         assert!(expanded_revision > before);
         assert!(!session.expand_call("call-1"));
-        assert_eq!(session.revision(), expanded_revision);
+        assert_eq!(session.snapshot().revision, expanded_revision);
         assert!(session.collapse_call("call-1"));
         assert!(!session.snapshot().is_expanded("call-1"));
         assert!(!session.collapse_call("call-1"));
@@ -632,14 +681,18 @@ mod tests {
     #[test]
     fn status_progression_and_errors_drive_revision_and_snapshot() {
         let mut session = TabSession::new();
-        let initial = session.revision();
-        assert_eq!(session.status(), TabStatus::Idle);
+        let initial = session.snapshot().revision;
+        assert_eq!(session.snapshot().status, TabStatus::Idle);
         session.set_status(TabStatus::Running);
-        assert_eq!(session.status(), TabStatus::Running);
-        let running = session.revision();
+        assert_eq!(session.snapshot().status, TabStatus::Running);
+        let running = session.snapshot().revision;
         assert!(running > initial);
         session.set_status(TabStatus::Running);
-        assert_eq!(session.revision(), running, "identical status is a no-op");
+        assert_eq!(
+            session.snapshot().revision,
+            running,
+            "identical status is a no-op"
+        );
 
         session.record_error("boom\nmore");
         let snapshot = session.snapshot();
@@ -650,43 +703,142 @@ mod tests {
         assert!(failed > running);
 
         session.finish_turn();
-        assert_eq!(session.status(), TabStatus::Failed, "failure is sticky");
-        assert!(session.revision() > failed);
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.status, TabStatus::Failed, "failure is sticky");
+        assert_eq!(
+            snapshot.revision, failed,
+            "finishing an already failed turn is a no-op"
+        );
 
         session.set_status(TabStatus::Running);
+        let running = session.snapshot().revision;
         session.finish_turn();
-        assert_eq!(session.status(), TabStatus::Done);
+        let done_revision = session.snapshot().revision;
+        assert_eq!(session.snapshot().status, TabStatus::Done);
+        assert!(done_revision > running);
+        session.finish_turn();
+        assert_eq!(session.snapshot().revision, done_revision);
     }
 
     #[test]
     fn welcome_clear_replaces_placeholder_and_marks_revision() {
         let mut session = TabSession::new();
-        session.push_block(BlockKind::Welcome, "welcome");
+        let index = session.push_block(BlockKind::Welcome, "welcome");
+        session.attach_to_block(index, vec![attachment("img")]);
         assert!(session.snapshot().is_welcome());
-        let before = session.revision();
+        let before = session.snapshot().revision;
         assert!(session.clear_welcome());
         assert!(!session.snapshot().is_welcome());
-        assert!(session.revision() > before);
+        assert!(session.snapshot().revision > before);
         assert!(session.snapshot().blocks.is_empty());
+        assert!(session.snapshot().block_attachments.is_empty());
+
+        let revision = session.snapshot().revision;
+        assert!(!session.clear_welcome());
+        assert_eq!(session.snapshot().revision, revision);
     }
 
     #[test]
-    fn undo_user_block_restores_failed_submit_state() {
+    fn clear_welcome_leaves_other_state_untouched_like_legacy_clear() {
+        let mut session = TabSession::new();
+        session.push_block(BlockKind::Welcome, "welcome");
+        let tool_card = ToolCard::new("call-1", "true", 30);
+        session.push_tool_card(tool_card, String::new());
+        session.expand_call("call-1");
+        assert!(session.clear_welcome());
+        let snapshot = session.snapshot();
+        assert!(snapshot.blocks.is_empty());
+        assert!(snapshot.tool_cards.contains_key(&1));
+        assert!(snapshot.is_expanded("call-1"));
+    }
+
+    #[test]
+    fn remove_first_block_rebases_index_keyed_state_without_saturating() {
+        let mut session = TabSession::new();
+        session.start_tool_call("call-first", "echo first", 30);
+        session.attach_to_block(0, vec![attachment("drop-me")]);
+        session.push_block_with_attachments(BlockKind::User, "look", vec![attachment("keep-me")]);
+        session.start_tool_call("call-second", "echo second", 30);
+        session.expand_call("block:0");
+        session.expand_call("block:2");
+        session.expand_call("block:not-a-number");
+        session.expand_call("call-first");
+
+        let before = session.snapshot().revision;
+        assert!(session.remove_first_block());
+        let snapshot = session.snapshot();
+        assert!(snapshot.revision > before);
+        assert_eq!(snapshot.blocks.len(), 2);
+        // Index 0 maps were dropped; the old block 1 is now block 0.
+        assert_eq!(snapshot.find_attachment("keep-me").unwrap().id, "keep-me");
+        assert!(snapshot.find_attachment("drop-me").is_none());
+        assert!(snapshot.block_attachments.contains_key(&0));
+        assert!(!snapshot.tool_cards.contains_key(&0));
+        assert!(snapshot.tool_cards.contains_key(&1));
+        assert_eq!(snapshot.tool_cards.get(&1).unwrap().call_id, "call-second");
+        assert_eq!(snapshot.active_tool_calls, 1);
+        // block:0 dropped, block:* shifted down, call-id keys preserved.
+        assert!(!snapshot.is_expanded("block:0"));
+        assert!(snapshot.is_expanded("block:1"));
+        assert!(snapshot.is_expanded("block:not-a-number"));
+        assert!(snapshot.is_expanded("call-first"));
+        assert_eq!(snapshot.blocks[0].body, "look");
+    }
+
+    #[test]
+    fn remove_first_block_ignores_empty_session() {
+        let mut session = TabSession::new();
+        let revision = session.snapshot().revision;
+        assert!(!session.remove_first_block());
+        assert_eq!(session.snapshot().revision, revision);
+    }
+
+    #[test]
+    fn undo_user_block_restores_failed_submit_state_like_legacy() {
         let mut session = TabSession::new();
         let index =
             session.push_block_with_attachments(BlockKind::User, "prompt", vec![attachment("img")]);
+        let revision = session.snapshot().revision;
         assert!(!session.undo_user_block("other"));
+        assert_eq!(session.snapshot().revision, revision);
         assert!(session.undo_user_block("prompt"));
         assert!(session.snapshot().blocks.is_empty());
-        assert!(!session.snapshot().block_attachments.contains_key(&index));
+        assert!(
+            session.snapshot().block_attachments.contains_key(&index),
+            "legacy restore popped only the block"
+        );
+        assert_eq!(
+            session.snapshot().revision,
+            revision,
+            "legacy restore did not bump revision"
+        );
+    }
+
+    #[test]
+    fn clear_transcript_clears_blocks_and_index_keyed_state() {
+        let mut session = TabSession::new();
+        session.start_tool_call("call-1", "true", 30);
+        session.attach_to_block(0, vec![attachment("img")]);
+        let before = session.snapshot().revision;
+        session.clear_transcript();
+        let snapshot = session.snapshot();
+        assert!(snapshot.revision > before);
+        assert!(snapshot.blocks.is_empty());
+        assert!(snapshot.tool_cards.is_empty());
+        assert!(snapshot.block_attachments.is_empty());
+        assert!(!snapshot.has_active_tool_calls());
+
+        let revision = snapshot.revision;
+        session.clear_transcript();
+        assert_eq!(session.snapshot().revision, revision);
     }
 
     #[test]
     fn every_transcript_mutation_advances_the_render_revision() {
         let mut session = TabSession::new();
-        let mut last = session.revision();
+        let mut last = session.snapshot().revision;
         let mut assert_advanced = |session: &TabSession, step: &str| {
-            let revision = session.revision();
+            let revision = session.snapshot().revision;
             assert!(
                 revision > last,
                 "{step} must advance the render revision ({last} -> {revision})"
@@ -714,6 +866,8 @@ mod tests {
         assert_advanced(&session, "record_notice");
         session.record_error("error");
         assert_advanced(&session, "record_error");
+        session.set_status(TabStatus::Running);
+        assert_advanced(&session, "set_status");
         session.finish_turn();
         assert_advanced(&session, "finish_turn");
         session.clear_transcript();

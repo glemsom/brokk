@@ -300,7 +300,7 @@ impl App {
         if tab.is_main() || tab.is_running() {
             return;
         }
-        let status = tab.session().status();
+        let status = tab.transcript_snapshot().status;
         if !matches!(status, TabStatus::Done | TabStatus::Failed) {
             return;
         }

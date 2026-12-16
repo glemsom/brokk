@@ -289,11 +289,6 @@ impl AgentTab {
         }
     }
 
-    /// Read-only access to this tab's transcript session.
-    pub fn session(&self) -> &TabSession {
-        &self.session
-    }
-
     /// Mutable access to this tab's transcript session.
     pub fn session_mut(&mut self) -> &mut TabSession {
         &mut self.session
@@ -973,7 +968,11 @@ impl App {
     }
 
     pub fn open_zoom(&mut self, id: &str) -> bool {
-        let attachment = self.active().session().find_attachment(id).cloned();
+        let attachment = self
+            .active()
+            .transcript_snapshot()
+            .find_attachment(id)
+            .cloned();
         match attachment {
             Some(attachment) => {
                 self.zoom = Some(ZoomImage::new(attachment));
@@ -2463,19 +2462,19 @@ impl App {
     /// `start_turn_in` loop as a typed message, so Esc cancels it normally.
     fn retry_failed_call(&mut self, call_id: &str) -> AppAction {
         let index = self.active_tab;
-        let Some(retry) = self.tabs[index].session().retry_call(call_id).cloned() else {
+        let Some(retry) = self.tabs[index]
+            .transcript_snapshot()
+            .retry_call(call_id)
+            .cloned()
+        else {
             return AppAction::None;
         };
         let prompt = retry.prompt();
         let notice = format!("↻ retry requested · {call_id} · {}", retry.summary());
         {
+            let welcome = self.tabs[index].transcript_snapshot().is_welcome();
             let session = self.tabs[index].session_mut();
-            if session
-                .snapshot()
-                .blocks
-                .first()
-                .is_some_and(|block| block.kind == BlockKind::Welcome)
-            {
+            if welcome {
                 session.remove_first_block();
             }
             session.push_block(BlockKind::Notice, notice.clone());
@@ -3477,7 +3476,7 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
             } else {
                 theme::faint()
             };
-            let status = tab.session().status();
+            let status = tab.transcript_snapshot().status;
             let mut spans = vec![Span::styled(name, label_style)];
             if let Some(glyph) = status.marker() {
                 let style = if status != TabStatus::Idle {
@@ -3584,7 +3583,7 @@ fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
         "{} · {} · {}",
         tab.name,
         tab.role,
-        tab.session().status().label()
+        tab.transcript_snapshot().status.label()
     );
     let frame_area = frame.area();
     if frame_area.width < 8 || frame_area.height < 5 {
@@ -6993,7 +6992,7 @@ mod tests {
             .push_block(BlockKind::Notice, "looking around".to_string());
         app.tabs.push(tab);
         let _ = draw(&mut app, 120, 40);
-        let revision = app.tabs[0].session().revision();
+        let revision = app.tabs[0].transcript_snapshot().revision;
         let target = app.tab_hitboxes[1].0;
 
         let action = app.handle_mouse(MouseEvent {
@@ -7007,7 +7006,7 @@ mod tests {
         assert_eq!(app.hover_tab_index, Some(1));
         assert_eq!(app.selection, Selection::default());
         assert_eq!(
-            app.tabs[0].session().revision(),
+            app.tabs[0].transcript_snapshot().revision,
             revision,
             "hover must not mutate rows"
         );
@@ -10072,7 +10071,7 @@ mod tests {
         assert_eq!(app.tabs[0].name, "main");
         assert_eq!(app.tabs[1].name, name);
         assert_eq!(app.tabs[1].role, "subagent");
-        assert_eq!(app.tabs[1].session().status(), TabStatus::Running);
+        assert_eq!(app.tabs[1].transcript_snapshot().status, TabStatus::Running);
         assert!(app.tabs[1].runtime.is_some());
         assert!(app.tabs[1].cancel.is_some());
         assert_eq!(
@@ -10101,7 +10100,7 @@ mod tests {
             id: "job-1".to_string(),
             event: AgentEvent::Done,
         });
-        assert_eq!(app.tabs[1].session().status(), TabStatus::Done);
+        assert_eq!(app.tabs[1].transcript_snapshot().status, TabStatus::Done);
         assert!(app.tabs[1].cancel.is_none());
     }
 

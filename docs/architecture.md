@@ -945,8 +945,6 @@ pub struct TabSession { /* private transcript state */ }
 impl TabSession {
     pub fn new() -> Self;
     pub fn snapshot(&self) -> TabSessionSnapshot<'_>;
-    pub fn status(&self) -> TabStatus;
-    pub fn revision(&self) -> u64;
     pub fn push_block(&mut self, kind: BlockKind, body: impl Into<String>) -> usize;
     pub fn push_block_with_attachments(
         &mut self, kind: BlockKind, body: impl Into<String>, attachments: Vec<Attachment>,
@@ -959,14 +957,10 @@ impl TabSession {
     pub fn start_tool_call(
         &mut self, call_id: impl Into<String>, command: impl Into<String>, timeout_secs: u64,
     ) -> usize;
-    pub fn push_tool_card(&mut self, card: ToolCard, body: impl Into<String>) -> usize;
     pub fn finish_tool_call(&mut self, call_id: &str, outcome: BashOutcome);
     pub fn attach_to_block(&mut self, block_index: usize, attachments: Vec<Attachment>);
     pub fn expand_call(&mut self, key: impl Into<String>) -> bool;
     pub fn collapse_call(&mut self, key: &str) -> bool;
-    pub fn record_retry(&mut self, retry: RetryCall);
-    pub fn retry_call(&self, call_id: &str) -> Option<&RetryCall>;
-    pub fn find_attachment(&self, id: &str) -> Option<&Attachment>;
     pub fn undo_user_block(&mut self, prompt: &str) -> bool;
     pub fn set_status(&mut self, status: TabStatus);
     pub fn record_error(&mut self, message: impl Into<String>);
@@ -986,20 +980,35 @@ pub struct TabSessionSnapshot<'a> {
     pub revision: u64,
     pub active_tool_calls: usize,
 }
+
+impl<'a> TabSessionSnapshot<'a> {
+    pub fn is_expanded(&self, key: &str) -> bool;
+    pub fn can_retry(&self, call_id: &str) -> bool;
+    pub fn retry_call(&self, call_id: &str) -> Option<&'a RetryCall>;
+    pub fn find_attachment(&self, id: &str) -> Option<&'a Attachment>;
+    pub fn is_welcome(&self) -> bool;
+    pub fn has_active_tool_calls(&self) -> bool;
+    pub fn activity_line(&self) -> Option<&'a str>;
+}
 ```
 
-The snapshot is a read-only borrow for one frame. Its helpers (`is_expanded`,
-`can_retry`, `is_welcome`, `has_active_tool_calls`, and `activity_line`) are
-the shared read predicates: transcript rendering
-(`transcript::build_transcript_rows_from_snapshot*`) builds its artifact from
-the snapshot plus the tab's busy bit, and mission cards read the same snapshot
-for status and activity. Every transcript-state mutation goes through
-`TabSession` and advances `revision`; identical status writes and no-op
-expansion changes do not advance it. `AgentTab`
+The snapshot is a read-only borrow for one frame and is the only read seam for
+production shell, controller, transcript, mission-control, and overlay code.
+Transcript rendering (`transcript::build_transcript_rows_from_snapshot*`)
+builds its artifact from the snapshot plus the tab's busy bit, and mission
+cards read the same snapshot for status and activity. Every mutation goes
+through `TabSession`; operations that change transcript state advance
+`revision`, while no-op operations (unknown tool-call completion, identical
+status writes, no-op expansion changes, and already-settled turn completion)
+do not. `clear_welcome` clears only blocks and block attachments like the
+legacy welcome clear; `remove_first_block` drops stale index-0 entries and
+rebases all index-keyed state (including `block:<index>` expansion keys).
+`undo_user_block` retains the legacy failed-submit restore behavior (pop the
+matching block only, without touching attachments or revision). `AgentTab`
 keeps tab identity, runtime, cancellation, queue, and telemetry fields and
-exposes `session()`, `session_mut()`, and `transcript_snapshot()`. Behavior
-tests for streaming, completion, tool cards, retries, attachments, expansion,
-activity, status, and revision live beside the module.
+exposes `session_mut()` for mutations and `transcript_snapshot()` for reads.
+Behavior tests for streaming, completion, tool cards, retries, attachments,
+expansion, activity, status, and revision live beside the module.
 
 ### tui
 
