@@ -252,10 +252,7 @@ impl TrustInfo {
 
     /// Percentage of the context window currently used.
     pub fn context_percent(&self) -> f64 {
-        if self.context_window == 0 {
-            return 0.0;
-        }
-        (self.context_used as f64 / self.context_window as f64) * 100.0
+        crate::estimator::context_percent_f64(self.context_used, self.context_window)
     }
 
     /// Context percentage, or `None` until usage is reported.
@@ -265,10 +262,7 @@ impl TrustInfo {
 
     /// Context bar fraction, clamped to `0.0..=1.0`.
     pub fn context_fraction(&self) -> f64 {
-        if self.context_window == 0 {
-            return 0.0;
-        }
-        (self.context_used as f64 / self.context_window as f64).clamp(0.0, 1.0)
+        crate::estimator::context_fraction(self.context_used, self.context_window)
     }
 
     /// Cache hit percentage (`cached / input`), when reported.

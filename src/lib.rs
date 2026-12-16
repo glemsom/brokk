@@ -8,6 +8,7 @@ pub mod compaction;
 pub mod config;
 pub mod ctl;
 pub mod error;
+pub mod estimator;
 pub mod instructions;
 pub mod logging;
 pub mod meter;

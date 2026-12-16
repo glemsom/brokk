@@ -22,7 +22,7 @@
 //! [`AgentEvent::Done`]. A new turn can start immediately afterwards.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -30,10 +30,13 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::bash::{self, BashCall, BashOutcome};
-use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS, COMPACTION_RESERVE_TOKENS};
+use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{Config, ProviderConfig, WireFormat};
-use crate::meter::{
-    context_percent, format_status_line, MeterSnapshot, UsageTotals, HARNESS_PREFIX,
+use crate::meter::{format_status_line, MeterSnapshot, UsageTotals, HARNESS_PREFIX};
+
+use crate::estimator::{
+    compaction_eligible, compaction_threshold, context_estimate, context_percent,
+    context_threshold, estimate_messages_tokens,
 };
 use crate::provider::{
     is_provider_context_overflow, is_provider_context_rejection, ChatMessage, Provider,
@@ -633,7 +636,7 @@ async fn drive_turn(
                         "context window nearly full ({} / {} tokens, {}%) — start a new session",
                         estimate,
                         context_window,
-                        percent(estimate, context_window)
+                        context_percent(estimate, context_window)
                     );
                     record_notice(params, &message);
                     let _ = tx.send(AgentEvent::Notice(message));
@@ -1087,27 +1090,6 @@ fn write_last_good_snapshot(
         Err(error) => {
             tracing::warn!(%error, "failed to write last-good context file");
         }
-    }
-}
-
-/// Whether the context window is large enough for last-resort compaction.
-/// Tiny windows fall straight through to the existing stop/overflow backstop.
-pub fn compaction_eligible(context_window: usize) -> bool {
-    context_window > COMPACTION_RESERVE_TOKENS
-}
-
-/// Estimate threshold at which last-resort compaction is attempted.
-///
-/// For large windows this is the smaller of the existing ~90% stop threshold
-/// and the reserve threshold (`window - 16K`). Ineligible windows keep the
-/// existing stop threshold and never compact.
-pub fn compaction_threshold(context_window: usize) -> usize {
-    if compaction_eligible(context_window) {
-        context_window
-            .saturating_sub(COMPACTION_RESERVE_TOKENS)
-            .min(context_threshold(context_window))
-    } else {
-        context_threshold(context_window)
     }
 }
 
@@ -1790,62 +1772,6 @@ fn next_output_sequence(session: &Session) -> usize {
     next
 }
 
-/// Token estimate for one string, using `tiktoken-rs` (o200k).
-///
-/// The tokenizer is built once and cached. If it cannot be built (which should
-/// not happen in practice because the data is embedded), a conservative
-/// bytes/4 estimate is used instead.
-pub fn estimate_text_tokens(text: &str) -> usize {
-    static BPE: OnceLock<Option<tiktoken_rs::CoreBPE>> = OnceLock::new();
-    match BPE.get_or_init(|| tiktoken_rs::o200k_base().ok()) {
-        Some(bpe) => bpe.encode_ordinary(text).len(),
-        None => text.len().div_ceil(4),
-    }
-}
-
-/// Token estimate for a list of chat messages, including per-message overhead.
-pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
-    messages
-        .iter()
-        .map(|message| {
-            let mut tokens = estimate_text_tokens(&message.content) + 4;
-            for call in &message.tool_calls {
-                tokens += estimate_text_tokens(&call.name);
-                tokens += estimate_text_tokens(&call.arguments);
-                tokens += 4;
-            }
-            tokens
-        })
-        .sum()
-}
-
-/// Estimates the context size for the next provider call.
-///
-/// With an API usage base, the reported total (input + output) is authoritative
-/// and only messages added since are estimated. Without one, the system prompt
-/// and the whole history are estimated.
-pub fn context_estimate(
-    history: &[ChatMessage],
-    system: &str,
-    base: Option<(u64, usize)>,
-) -> usize {
-    match base {
-        Some((tokens, index)) if index <= history.len() => {
-            tokens as usize + estimate_messages_tokens(&history[index..])
-        }
-        _ => estimate_text_tokens(system) + estimate_messages_tokens(history),
-    }
-}
-
-/// The context-window stop threshold (~90%).
-pub fn context_threshold(context_window: usize) -> usize {
-    ((context_window as f64) * 0.90) as usize
-}
-
-fn percent(used: usize, window: usize) -> usize {
-    context_percent(used, window)
-}
-
 /// Convenience for tests and tooling: drains a handle until `Done`.
 #[cfg(test)]
 async fn drain(handle: &mut AgentHandle) -> Vec<AgentEvent> {
@@ -1869,6 +1795,7 @@ mod tests {
     use std::time::Instant;
 
     use crate::config::{ProviderConfig, WireFormat};
+    use crate::estimator::estimate_text_tokens;
     use crate::meter::HARNESS_PREFIX;
     use crate::sandbox::Posture;
 
@@ -3162,38 +3089,6 @@ mod tests {
         assert_eq!(outcome.exit_code, Some(0), "{:?}", outcome.output);
         assert!(outcome.output.contains("bwrap-ok"), "{:?}", outcome.output);
         assert!(events.contains(&AgentEvent::AssistantComplete("all good".to_string())));
-    }
-
-    #[test]
-    fn token_estimates_are_sane() {
-        assert_eq!(estimate_text_tokens(""), 0);
-        let short = estimate_text_tokens("hello");
-        let long = estimate_text_tokens(&"hello ".repeat(100));
-        assert!(short > 0);
-        assert!(long > short * 10, "long={long} short={short}");
-
-        let message = ChatMessage::text(Role::User, "hello");
-        assert!(estimate_messages_tokens(&[message]) > estimate_text_tokens("hello"));
-
-        let empty: Vec<ChatMessage> = Vec::new();
-        assert_eq!(
-            context_estimate(&empty, "", None),
-            0,
-            "no messages and no system prompt is zero"
-        );
-        assert!(context_estimate(&empty, "You are Brokk.", None) > 0);
-        assert_eq!(
-            context_estimate(&empty, "ignored", Some((1234, 0))),
-            1234,
-            "usage base is authoritative when nothing was added"
-        );
-        assert!(
-            context_estimate(
-                &[ChatMessage::text(Role::User, "hello")],
-                "ignored",
-                Some((1234, 0))
-            ) > 1234
-        );
     }
 
     /// The committed assistant texts, in the order they were committed.

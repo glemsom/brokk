@@ -38,6 +38,7 @@ architecture as implemented; product behavior lives in
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/agent.rs` | agent loop, turn state, streaming, interrupt, compaction orchestration |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
+| `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
 | `src/prompt.rs`, `templates/` | versioned system prompt template |
 | `src/skills.rs` | skill loader, frontmatter, catalog, activation payload |
@@ -657,9 +658,12 @@ is kept (marked interrupted) on screen and in the transcript, a
 `Notice("interrupted")` is emitted, and `Done` ends the turn. `Esc` maps to
 `AgentHandle::cancel.cancel()` in the TUI.
 
-Token estimates live beside the loop as `estimate_text_tokens`,
-`estimate_messages_tokens`, `context_estimate`, and `context_threshold` (public
-so the TUI/tests can reason about them).
+Token estimation lives in `src/estimator.rs`, beside the meter:
+`estimate_text_tokens`, `estimate_messages_tokens`, `context_estimate`,
+`context_threshold`, `compaction_eligible`, `compaction_threshold`, and the
+shared `context_percent` / `context_percent_f64` / `context_fraction` helpers
+(public so the agent, compaction, meter, TUI, and tests consume one interface).
+The compaction planner depends on `estimator`, not on the agent loop.
 
 After every provider round trip (tool-call round, final reply, interrupt,
 provider error, or a provider that hangs past cancellation) the loop reaches a
@@ -674,8 +678,11 @@ written to the audit transcript.
 The meter seam lives in `src/meter.rs`: `HARNESS_PREFIX` is the shared
 `[harness]` note prefix, `UsageTotals` owns cumulative input/cached/output
 counters with `apply(usage)`, `MeterSnapshot` is the pure formatter input,
-`context_percent(used, window)` clamps the displayed percentage to 0–100, and
-`format_status_line(&MeterSnapshot)` renders the single line. The context figure
+`format_status_line(&MeterSnapshot)` renders the single line, and the displayed
+percentage comes from `estimator::context_percent(used, window)` (clamped to
+0–100). The TUI gauge calls the same
+estimator helpers (`context_percent_f64` unclamped for display,
+`context_fraction` clamped for the bar). The context figure
 estimates the next provider request including the note being appended, iterating
 the rendered note and estimate to a fixed point (bounded) so the reported number
 reflects the line the model actually sees. It uses the context estimator

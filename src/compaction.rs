@@ -10,12 +10,9 @@ use std::collections::HashSet;
 
 use std::sync::LazyLock;
 
-use crate::agent::estimate_messages_tokens;
+use crate::estimator::estimate_messages_tokens;
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, Role};
-
-/// Tokens held back from the context window as last-resort compaction reserve.
-pub const COMPACTION_RESERVE_TOKENS: usize = 16_000;
 
 /// Token budget for the recent verbatim tail kept after compaction.
 pub const COMPACTION_KEEP_RECENT_TOKENS: usize = 20_000;

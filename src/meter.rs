@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::estimator::context_percent;
 use crate::provider::Usage;
 
 /// Prefix shared by every harness-generated context note.
@@ -46,15 +47,6 @@ pub struct MeterSnapshot {
     pub output_tokens: u64,
     /// Wall-clock time since runtime creation.
     pub elapsed: Duration,
-}
-
-/// Percentage of the context window in use, clamped to 0–100.
-pub fn context_percent(used: usize, window: usize) -> usize {
-    if window == 0 {
-        return 100;
-    }
-    let percent = used.saturating_mul(100) / window;
-    percent.min(100)
 }
 
 /// Formats the one-line harness status note.
