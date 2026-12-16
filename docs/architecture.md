@@ -55,6 +55,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
+| `src/tui/tab_session.rs` | per-tab transcript session state, mutation interface, render snapshot, and render-cache revision |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/tui/markdown.rs` | brand markdown styling, code/diff cards, width-aware tables, and safe local image references |
 | `src/tui/mission.rs` | `F3` mission-control overlay and capped, hover-aware agent toasts |
@@ -927,6 +928,78 @@ reflects the line the model actually sees. It uses the context estimator
 calibrated by the last reported usage base plus messages added since, and
 wall-clock elapsed time from runtime creation; child/subagent runtimes own
 independent totals starting at zero.
+
+### Tab session
+
+`src/tui/tab_session.rs` owns one agent tab's transcript state: blocks,
+streaming assistant text, live tool-call cards and their internal call/block
+maps, block attachments, expanded calls, retry calls, tracked activity,
+lifecycle status (`TabStatus`), and the wrapping monotonic `revision` used by
+the transcript render cache. The shell, controller, transcript renderer,
+mission control, and overlays mutate state only through `TabSession` and read
+it only through `TabSessionSnapshot`; the raw fields stay private.
+
+```rust
+pub struct TabSession { /* private transcript state */ }
+
+impl TabSession {
+    pub fn new() -> Self;
+    pub fn snapshot(&self) -> TabSessionSnapshot<'_>;
+    pub fn status(&self) -> TabStatus;
+    pub fn revision(&self) -> u64;
+    pub fn push_block(&mut self, kind: BlockKind, body: impl Into<String>) -> usize;
+    pub fn push_block_with_attachments(
+        &mut self, kind: BlockKind, body: impl Into<String>, attachments: Vec<Attachment>,
+    ) -> usize;
+    pub fn clear_welcome(&mut self) -> bool;
+    pub fn remove_first_block(&mut self) -> bool;
+    pub fn clear_transcript(&mut self);
+    pub fn append_delta(&mut self, delta: &str);
+    pub fn commit_assistant(&mut self, text: &str) -> Option<usize>;
+    pub fn start_tool_call(
+        &mut self, call_id: impl Into<String>, command: impl Into<String>, timeout_secs: u64,
+    ) -> usize;
+    pub fn push_tool_card(&mut self, card: ToolCard, body: impl Into<String>) -> usize;
+    pub fn finish_tool_call(&mut self, call_id: &str, outcome: BashOutcome);
+    pub fn attach_to_block(&mut self, block_index: usize, attachments: Vec<Attachment>);
+    pub fn expand_call(&mut self, key: impl Into<String>) -> bool;
+    pub fn collapse_call(&mut self, key: &str) -> bool;
+    pub fn record_retry(&mut self, retry: RetryCall);
+    pub fn retry_call(&self, call_id: &str) -> Option<&RetryCall>;
+    pub fn find_attachment(&self, id: &str) -> Option<&Attachment>;
+    pub fn undo_user_block(&mut self, prompt: &str) -> bool;
+    pub fn set_status(&mut self, status: TabStatus);
+    pub fn record_error(&mut self, message: impl Into<String>);
+    pub fn record_notice(&mut self, message: impl Into<String>);
+    pub fn finish_turn(&mut self);
+}
+
+pub struct TabSessionSnapshot<'a> {
+    pub blocks: &'a [TranscriptBlock],
+    pub streaming: Option<&'a str>,
+    pub tool_cards: &'a HashMap<usize, ToolCard>,
+    pub block_attachments: &'a HashMap<usize, Vec<Attachment>>,
+    pub expanded_calls: &'a HashSet<String>,
+    pub retry_calls: &'a HashMap<String, RetryCall>,
+    pub last_activity: Option<&'a str>,
+    pub status: TabStatus,
+    pub revision: u64,
+    pub active_tool_calls: usize,
+}
+```
+
+The snapshot is a read-only borrow for one frame. Its helpers (`is_expanded`,
+`can_retry`, `is_welcome`, `has_active_tool_calls`, and `activity_line`) are
+the shared read predicates: transcript rendering
+(`transcript::build_transcript_rows_from_snapshot*`) builds its artifact from
+the snapshot plus the tab's busy bit, and mission cards read the same snapshot
+for status and activity. Every transcript-state mutation goes through
+`TabSession` and advances `revision`; identical status writes and no-op
+expansion changes do not advance it. `AgentTab`
+keeps tab identity, runtime, cancellation, queue, and telemetry fields and
+exposes `session()`, `session_mut()`, and `transcript_snapshot()`. Behavior
+tests for streaming, completion, tool cards, retries, attachments, expansion,
+activity, status, and revision live beside the module.
 
 ### tui
 

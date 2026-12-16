@@ -126,17 +126,18 @@ pub fn cards(tabs: &[AgentTab]) -> Vec<MissionCard> {
                 .as_ref()
                 .map(|runtime| runtime.turns_used())
                 .unwrap_or(tab.turns_used);
+            let snapshot = tab.transcript_snapshot();
             MissionCard {
                 tab_id: tab.id,
                 name: tab.name.clone(),
                 role: tab.role.clone(),
-                status: tab.status.label().to_string(),
-                status_style: tab.status.style(),
+                status: snapshot.status.label().to_string(),
+                status_style: snapshot.status.style(),
                 turns: format!("{turns} / {}", tab.turn_cap),
                 tokens_in: tab.tokens_in_line(),
                 tokens_out: tab.tokens_out_line(),
                 elapsed: tab.elapsed_line(),
-                activity: last_activity(tab),
+                activity: last_activity(&snapshot),
                 closable: !tab.is_main(),
             }
         })
@@ -144,21 +145,10 @@ pub fn cards(tabs: &[AgentTab]) -> Vec<MissionCard> {
 }
 
 /// The tab's tracked activity line, falling back to the newest transcript block.
-fn last_activity(tab: &AgentTab) -> String {
-    let derived = tab
-        .blocks
-        .iter()
-        .rev()
-        .find(|block| !block.body.trim().is_empty())
-        .map(|block| block.body.as_str())
-        .or(tab.streaming.as_deref())
-        .and_then(|body| body.lines().find(|line| !line.trim().is_empty()))
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string);
-    tab.last_activity
-        .clone()
-        .or(derived)
+fn last_activity(snapshot: &super::tab_session::TabSessionSnapshot<'_>) -> String {
+    snapshot
+        .activity_line()
+        .map(str::to_string)
         .unwrap_or_else(|| "no activity yet".to_string())
 }
 
@@ -609,7 +599,8 @@ impl App {
             return;
         };
         let name = tab.name.clone();
-        let body = tab
+        let snapshot = tab.transcript_snapshot();
+        let body = snapshot
             .blocks
             .iter()
             .rev()
@@ -764,12 +755,10 @@ mod tests {
         let mut app = app();
         for index in 1..count {
             let mut tab = AgentTab::new(format!("worker{index}"), "subagent");
-            tab.status = super::super::TabStatus::Done;
+            tab.session_mut().set_status(super::super::TabStatus::Done);
             tab.turn_cap = app.tabs[0].turn_cap;
-            tab.blocks.push(super::super::TranscriptBlock {
-                kind: BlockKind::Assistant,
-                body: format!("worker {index} result line"),
-            });
+            tab.session_mut()
+                .push_block(BlockKind::Assistant, format!("worker {index} result line"));
             app.tabs.push(tab);
         }
         app
@@ -813,7 +802,7 @@ mod tests {
             assert_eq!(card.tab_id, app.tabs[index].id);
             assert_eq!(card.name, app.tabs[index].name);
             assert_eq!(card.role, app.tabs[index].role);
-            assert_eq!(card.status, app.tabs[index].status.label());
+            assert_eq!(card.status, app.tabs[index].session().status().label());
             assert_eq!(card.tokens_in, app.tabs[index].tokens_in_line());
             assert_eq!(card.tokens_out, app.tabs[index].tokens_out_line());
             assert_eq!(card.elapsed, app.tabs[index].elapsed_line());
@@ -1041,10 +1030,8 @@ mod tests {
     fn subagent_finish_raises_a_toast_only_for_done_or_failed() {
         let mut app = app();
         let mut tab = AgentTab::new("worker", "subagent");
-        tab.blocks.push(super::super::TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: "the answer".to_string(),
-        });
+        tab.session_mut()
+            .push_block(BlockKind::Assistant, "the answer".to_string());
         app.tabs.push(tab);
         app.subagent_tabs
             .insert("job-1".to_string(), app.tabs[1].id);

@@ -28,6 +28,7 @@ pub mod palette;
 pub mod selection;
 pub mod settings;
 pub mod skill_picker;
+pub mod tab_session;
 pub mod terminal;
 pub mod theme;
 pub mod transcript;
@@ -70,14 +71,15 @@ use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
+use crate::tui::tab_session::TabSession;
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
-    build_transcript_rows_with_cell, tool_call_failed, Hitbox, HitboxAction, InteractionRegistry,
-    LinkTarget, RetryCall, ToolCard, TranscriptArtifact, TranscriptRow, PRIORITY_CONTROL,
-    PRIORITY_TRANSCRIPT,
+    Hitbox, HitboxAction, InteractionRegistry, LinkTarget, TranscriptArtifact, TranscriptRow,
+    PRIORITY_CONTROL, PRIORITY_TRANSCRIPT,
 };
 use crate::tui::trust_panel::TrustInfo;
 
+pub use crate::tui::tab_session::{BlockKind, TabStatus, TranscriptBlock};
 pub use crate::tui::transcript::{build_transcript_rows, tool_block_body, wrap_text};
 #[cfg(test)]
 pub(crate) use crate::tui::transcript::{error_heading, plain_row, wrap_line_spans};
@@ -125,73 +127,6 @@ pub struct TuiDeps {
     /// Explicit config file written by the settings pane (the `--config`
     /// override). `None` means [`Config::save`], which honors `BROKK_CONFIG`.
     pub config_path: Option<PathBuf>,
-}
-
-/// The type of a transcript block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockKind {
-    Welcome,
-    User,
-    Assistant,
-    /// A `bash` tool run.
-    Tool,
-    Error,
-    Notice,
-    /// A skill invocation (slash command or model-initiated).
-    Skill,
-}
-
-/// One transcript block in an agent tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TranscriptBlock {
-    /// Block kind, controlling the header and color.
-    pub kind: BlockKind,
-    /// Body text; assistant bodies are rendered as markdown.
-    pub body: String,
-}
-
-/// Subtle lifecycle marker on an agent tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TabStatus {
-    /// Never run / no turn yet.
-    #[default]
-    Idle,
-    /// A turn is running.
-    Running,
-    /// The last turn completed.
-    Done,
-    /// The last turn ended with an error.
-    Failed,
-}
-
-impl TabStatus {
-    fn marker(self) -> Option<&'static str> {
-        match self {
-            Self::Idle => None,
-            Self::Running => Some("●"),
-            Self::Done => Some("✓"),
-            Self::Failed => Some("✖"),
-        }
-    }
-
-    /// Human-readable state for the tab tooltip.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Running => "running",
-            Self::Done => "done",
-            Self::Failed => "failed",
-        }
-    }
-
-    fn style(self) -> Style {
-        match self {
-            Self::Idle => theme::muted(),
-            Self::Running => theme::accent(),
-            Self::Done => theme::healthy(),
-            Self::Failed => theme::error(),
-        }
-    }
 }
 
 /// One user message waiting for a busy tab.
@@ -265,28 +200,12 @@ pub struct AgentTab {
     pub name: String,
     /// Short role description shown next to the tab.
     pub role: String,
-    /// Subtle busy/running/done/failed marker.
-    pub status: TabStatus,
-    pub blocks: Vec<TranscriptBlock>,
-    /// Accumulated assistant text while a response is streaming.
-    pub streaming: Option<String>,
+    /// Transcript state owned by the tab-session module.
+    session: TabSession,
     /// Lazily created agent runtime.
     pub runtime: Option<AgentRuntime>,
     /// Cancellation token for the running turn, if any.
     pub cancel: Option<CancellationToken>,
-    /// Tool call id -> block index, so a finish can update its start block.
-    pub tool_blocks: HashMap<String, usize>,
-    /// Tool block index -> structured status-card state (command, timer, outcome).
-    pub tool_cards: HashMap<usize, ToolCard>,
-    /// User block index -> attachments recorded with that message, so the
-    /// transcript can reserve inline image rows after the text.
-    pub block_attachments: HashMap<usize, Vec<Attachment>>,
-    /// Tool-card expansion keys expanded in this tab, keyed by stable call id
-    /// (or `block:<index>` for replayed calls).
-    pub expanded_calls: HashSet<String>,
-    /// Failed calls available for retry, keyed by provider call id. Populated
-    /// on `ToolCallFinished`; the card only offers retry when this tab is idle.
-    pub retry_calls: HashMap<String, RetryCall>,
     /// Messages submitted while this tab's agent was busy, oldest first.
     ///
     /// Queues are per tab: switching tabs switches which chip is visible, and
@@ -299,10 +218,6 @@ pub struct AgentTab {
     /// Whether the current/last turn was interrupted (Esc). Cancelled turns are
     /// settled but never count as successful for auto-close.
     pub interrupted: bool,
-    /// Monotonic revision bumped on every transcript/stream mutation. The
-    /// render cache uses it to detect real changes instead of re-parsing the
-    /// transcript on every frame.
-    pub revision: u64,
     /// Session GUID of this tab's own session.
     pub session_id: String,
     /// Session temp directory of this tab's own session.
@@ -329,18 +244,17 @@ pub struct AgentTab {
     pub run_started: Option<Instant>,
     /// Measured elapsed time for this tab, once usage arrives.
     pub elapsed: Option<Duration>,
-    /// First line of the most recent meaningful activity in this tab.
-    pub last_activity: Option<String>,
 }
 
 impl std::fmt::Debug for AgentTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let snapshot = self.session.snapshot();
         f.debug_struct("AgentTab")
             .field("id", &self.id)
             .field("name", &self.name)
             .field("role", &self.role)
-            .field("blocks", &self.blocks.len())
-            .field("streaming", &self.streaming.is_some())
+            .field("blocks", &snapshot.blocks.len())
+            .field("streaming", &snapshot.streaming.is_some())
             .field("busy", &self.is_busy())
             .finish()
     }
@@ -352,20 +266,12 @@ impl AgentTab {
             id: TabId::next(),
             name: name.into(),
             role: role.into(),
-            status: TabStatus::Idle,
-            blocks: Vec::new(),
-            streaming: None,
+            session: TabSession::new(),
             runtime: None,
             cancel: None,
-            tool_blocks: HashMap::new(),
-            tool_cards: HashMap::new(),
-            block_attachments: HashMap::new(),
-            expanded_calls: HashSet::new(),
-            retry_calls: HashMap::new(),
             queue: VecDeque::new(),
             job_finished: false,
             interrupted: false,
-            revision: 0,
             session_id: String::new(),
             session_dir: PathBuf::new(),
             model: String::new(),
@@ -380,8 +286,22 @@ impl AgentTab {
             usage_reported: false,
             run_started: None,
             elapsed: None,
-            last_activity: None,
         }
+    }
+
+    /// Read-only access to this tab's transcript session.
+    pub fn session(&self) -> &TabSession {
+        &self.session
+    }
+
+    /// Mutable access to this tab's transcript session.
+    pub fn session_mut(&mut self) -> &mut TabSession {
+        &mut self.session
+    }
+
+    /// This tab's transcript session snapshot.
+    pub fn transcript_snapshot(&self) -> crate::tui::tab_session::TabSessionSnapshot<'_> {
+        self.session.snapshot()
     }
 
     /// Creates the main orchestrator tab with its welcome placeholder.
@@ -401,10 +321,7 @@ impl AgentTab {
             posture
         );
         let mut tab = Self::new("main", MAIN_ROLE);
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::Welcome,
-            body,
-        });
+        tab.session.push_block(BlockKind::Welcome, body);
         tab
     }
 
@@ -456,13 +373,6 @@ impl AgentTab {
     /// source marker rather than duplicating the row.
     pub fn note_skill(&mut self, name: impl Into<String>, source: &str) {
         trust_panel::record_skill(&mut self.skills, name, source);
-    }
-
-    /// Records the first non-empty line of a block as this tab's activity.
-    pub fn note_activity(&mut self, body: &str) {
-        if let Some(line) = body.lines().find(|line| !line.trim().is_empty()) {
-            self.last_activity = Some(line.trim().to_string());
-        }
     }
 }
 
@@ -1063,13 +973,7 @@ impl App {
     }
 
     pub fn open_zoom(&mut self, id: &str) -> bool {
-        let attachment = self
-            .active()
-            .block_attachments
-            .values()
-            .flatten()
-            .find(|attachment| attachment.id == id)
-            .cloned();
+        let attachment = self.active().session().find_attachment(id).cloned();
         match attachment {
             Some(attachment) => {
                 self.zoom = Some(ZoomImage::new(attachment));
@@ -1205,15 +1109,16 @@ impl App {
             return ChromeState::Interrupted;
         }
         let tab = self.active();
+        let snapshot = tab.transcript_snapshot();
         if tab.is_busy() {
-            if tab.tool_blocks.is_empty() {
-                ChromeState::Thinking
-            } else {
+            if snapshot.has_active_tool_calls() {
                 ChromeState::BashRunning
+            } else {
+                ChromeState::Thinking
             }
-        } else if tab.status == TabStatus::Failed {
+        } else if snapshot.status == TabStatus::Failed {
             ChromeState::Error
-        } else if tab.status == TabStatus::Done {
+        } else if snapshot.status == TabStatus::Done {
             ChromeState::Done
         } else {
             ChromeState::Idle
@@ -1875,24 +1780,9 @@ impl App {
                 if !text.trim().is_empty() || !self.attachments.is_empty() {
                     let body = user_block_body(&text, &self.attachments);
                     let recorded = self.attachments.clone();
-                    let tab = &mut self.tabs[self.active_tab];
-                    if tab
-                        .blocks
-                        .first()
-                        .is_some_and(|block| block.kind == BlockKind::Welcome)
-                    {
-                        tab.blocks.clear();
-                        tab.block_attachments.clear();
-                    }
-                    let index = tab.blocks.len();
-                    tab.blocks.push(TranscriptBlock {
-                        kind: BlockKind::User,
-                        body,
-                    });
-                    if !recorded.is_empty() {
-                        tab.block_attachments.insert(index, recorded);
-                    }
-                    tab.revision = tab.revision.wrapping_add(1);
+                    let session = self.tabs[self.active_tab].session_mut();
+                    session.clear_welcome();
+                    session.push_block_with_attachments(BlockKind::User, body, recorded);
                     self.scroll_to_end();
                     AppAction::Submit(text)
                 } else {
@@ -1970,20 +1860,9 @@ impl App {
         self.note_skill_invoked(&skill.name, skill.source.as_str());
 
         {
-            let tab = &mut self.tabs[index];
-            if tab
-                .blocks
-                .first()
-                .is_some_and(|block| block.kind == BlockKind::Welcome)
-            {
-                tab.blocks.clear();
-                tab.block_attachments.clear();
-            }
-            tab.blocks.push(TranscriptBlock {
-                kind: BlockKind::Skill,
-                body: skill_block_body(&skill),
-            });
-            tab.revision = tab.revision.wrapping_add(1);
+            let session = self.tabs[index].session_mut();
+            session.clear_welcome();
+            session.push_block(BlockKind::Skill, skill_block_body(&skill));
         }
         self.scroll_to_end();
 
@@ -1992,11 +1871,9 @@ impl App {
         } else {
             args
         };
-        self.tabs[index].blocks.push(TranscriptBlock {
-            kind: BlockKind::User,
-            body: prompt.clone(),
-        });
-        self.tabs[index].revision = self.tabs[index].revision.wrapping_add(1);
+        self.tabs[index]
+            .session_mut()
+            .push_block(BlockKind::User, prompt.clone());
 
         self.ensure_runtime(index);
         if let Some(runtime) = &self.tabs[index].runtime {
@@ -2201,9 +2078,9 @@ impl App {
         if stored.is_empty() {
             return;
         }
-        let tab = &mut self.tabs[tab_index];
-        tab.block_attachments.insert(block_index, stored);
-        tab.revision = tab.revision.wrapping_add(1);
+        self.tabs[tab_index]
+            .session_mut()
+            .attach_to_block(block_index, stored);
     }
 
     /// Removes the most recently attached image (Ctrl+X).
@@ -2417,20 +2294,16 @@ impl App {
                 AppAction::None
             }
             HitboxAction::Expand { key } => {
-                let tab = &mut self.tabs[self.active_tab];
-                if tab.expanded_calls.insert(key.clone()) {
-                    tab.revision = tab.revision.wrapping_add(1);
-                }
+                self.tabs[self.active_tab]
+                    .session_mut()
+                    .expand_call(key.clone());
                 if self.follow_tail {
                     self.scroll_to_end();
                 }
                 AppAction::None
             }
             HitboxAction::Collapse { key } => {
-                let tab = &mut self.tabs[self.active_tab];
-                if tab.expanded_calls.remove(key) {
-                    tab.revision = tab.revision.wrapping_add(1);
-                }
+                self.tabs[self.active_tab].session_mut().collapse_call(key);
                 if self.follow_tail {
                     self.scroll_to_end();
                 }
@@ -2590,25 +2463,22 @@ impl App {
     /// `start_turn_in` loop as a typed message, so Esc cancels it normally.
     fn retry_failed_call(&mut self, call_id: &str) -> AppAction {
         let index = self.active_tab;
-        let Some(retry) = self.tabs[index].retry_calls.get(call_id).cloned() else {
+        let Some(retry) = self.tabs[index].session().retry_call(call_id).cloned() else {
             return AppAction::None;
         };
         let prompt = retry.prompt();
         let notice = format!("↻ retry requested · {call_id} · {}", retry.summary());
         {
-            let tab = &mut self.tabs[index];
-            if tab
+            let session = self.tabs[index].session_mut();
+            if session
+                .snapshot()
                 .blocks
                 .first()
                 .is_some_and(|block| block.kind == BlockKind::Welcome)
             {
-                tab.blocks.remove(0);
+                session.remove_first_block();
             }
-            tab.blocks.push(TranscriptBlock {
-                kind: BlockKind::Notice,
-                body: notice.clone(),
-            });
-            tab.revision = tab.revision.wrapping_add(1);
+            session.push_block(BlockKind::Notice, notice.clone());
         }
         if index == 0 {
             let _ = self
@@ -2626,14 +2496,9 @@ impl App {
             return AppAction::None;
         }
 
-        {
-            let tab = &mut self.tabs[index];
-            tab.blocks.push(TranscriptBlock {
-                kind: BlockKind::User,
-                body: prompt.clone(),
-            });
-            tab.revision = tab.revision.wrapping_add(1);
-        }
+        self.tabs[index]
+            .session_mut()
+            .push_block(BlockKind::User, prompt.clone());
         self.scroll_to_end();
         AppAction::Submit(prompt)
     }
@@ -2688,12 +2553,9 @@ impl App {
 
     /// Appends a notice/error block without going through the composer.
     pub fn push_block(&mut self, kind: BlockKind, body: impl Into<String>) {
-        let tab = &mut self.tabs[self.active_tab];
-        tab.blocks.push(TranscriptBlock {
-            kind,
-            body: body.into(),
-        });
-        tab.revision = tab.revision.wrapping_add(1);
+        self.tabs[self.active_tab]
+            .session_mut()
+            .push_block(kind, body);
         self.scroll_to_end();
     }
 
@@ -2789,18 +2651,7 @@ impl App {
             parts.push(attachment.image_part().map_err(anyhow::Error::msg)?);
         }
 
-        {
-            let tab = &mut self.tabs[index];
-            if tab
-                .blocks
-                .first()
-                .is_some_and(|block| block.kind == BlockKind::Welcome)
-            {
-                tab.blocks.clear();
-                tab.block_attachments.clear();
-                tab.revision = tab.revision.wrapping_add(1);
-            }
-        }
+        self.tabs[index].session_mut().clear_welcome();
         self.ensure_runtime(index);
         let catalog = self
             .deps
@@ -2845,7 +2696,9 @@ impl App {
         }
 
         self.tabs[index].cancel = Some(handle.cancel.clone());
-        self.tabs[index].status = TabStatus::Running;
+        self.tabs[index]
+            .session_mut()
+            .set_status(TabStatus::Running);
         self.tabs[index].run_started = Some(Instant::now());
         self.chrome_interrupted = false;
         if index == self.active_tab {
@@ -2871,11 +2724,7 @@ impl App {
     /// composer text.
     pub fn restore_after_failed_submit(&mut self, prompt: String) {
         let index = self.active_tab;
-        if let Some(last) = self.tabs[index].blocks.last() {
-            if last.kind == BlockKind::User && last.body == prompt {
-                self.tabs[index].blocks.pop();
-            }
-        }
+        self.tabs[index].session_mut().undo_user_block(&prompt);
         self.composer.insert_text(&prompt);
         self.scroll_to_end();
     }
@@ -2906,26 +2755,11 @@ impl App {
                 self.tabs[index].turns_used = turn;
             }
             AgentEvent::TextDelta(delta) => {
-                let tab = &mut self.tabs[index];
-                tab.streaming
-                    .get_or_insert_with(String::new)
-                    .push_str(&delta);
+                self.tabs[index].session_mut().append_delta(&delta);
                 scroll = true;
             }
             AgentEvent::AssistantComplete(text) => {
-                let mut block_index = None;
-                {
-                    let tab = &mut self.tabs[index];
-                    tab.streaming = None;
-                    if !text.is_empty() {
-                        block_index = Some(tab.blocks.len());
-                        tab.blocks.push(TranscriptBlock {
-                            kind: BlockKind::Assistant,
-                            body: text.clone(),
-                        });
-                        tab.note_activity(&text);
-                    }
-                }
+                let block_index = self.tabs[index].session_mut().commit_assistant(&text);
                 if let Some(block_index) = block_index {
                     self.attach_markdown_images(index, block_index, &text);
                 }
@@ -2936,39 +2770,15 @@ impl App {
                 command,
                 timeout_secs,
             } => {
-                let tab = &mut self.tabs[index];
-                let block_index = tab.blocks.len();
-                tab.blocks.push(TranscriptBlock {
-                    kind: BlockKind::Tool,
-                    body: format!("$ {command}\n  running · timeout {timeout_secs}s"),
-                });
-                tab.tool_blocks.insert(call_id.clone(), block_index);
-                tab.last_activity = Some(command.lines().next().unwrap_or_default().to_string());
-                tab.tool_cards
-                    .insert(block_index, ToolCard::new(call_id, command, timeout_secs));
+                self.tabs[index]
+                    .session_mut()
+                    .start_tool_call(call_id, command, timeout_secs);
                 scroll = true;
             }
             AgentEvent::ToolCallFinished { call_id, outcome } => {
-                let tab = &mut self.tabs[index];
-                if let Some(block_index) = tab.tool_blocks.remove(&call_id) {
-                    let mut command = String::new();
-                    if let Some(card) = tab.tool_cards.get_mut(&block_index) {
-                        card.finish(outcome.clone());
-                        command = card.command.clone();
-                    }
-                    if let Some(block) = tab.blocks.get_mut(block_index) {
-                        block.body = tool_block_body(&command, &outcome);
-                    }
-                    // A failed call becomes retryable once this turn ends; the
-                    // record is keyed by call id so render never depends on row
-                    // position, scrolling, or streaming.
-                    if !command.is_empty() && tool_call_failed(&outcome) {
-                        tab.retry_calls
-                            .insert(call_id.clone(), RetryCall::new(call_id, command, outcome));
-                    } else {
-                        tab.retry_calls.remove(&call_id);
-                    }
-                }
+                self.tabs[index]
+                    .session_mut()
+                    .finish_tool_call(&call_id, outcome);
                 scroll = true;
             }
             AgentEvent::Usage(usage) => {
@@ -3007,15 +2817,7 @@ impl App {
                 }
             }
             AgentEvent::Error(message) => {
-                {
-                    let tab = &mut self.tabs[index];
-                    tab.status = TabStatus::Failed;
-                    tab.blocks.push(TranscriptBlock {
-                        kind: BlockKind::Error,
-                        body: message.clone(),
-                    });
-                    tab.note_activity(&message);
-                }
+                self.tabs[index].session_mut().record_error(message.clone());
                 if is_active {
                     let first = message.lines().next().unwrap_or(&message);
                     self.set_status(format!("error: {first}"), Duration::from_secs(5));
@@ -3026,11 +2828,9 @@ impl App {
                 if message == "interrupted" {
                     self.chrome_interrupted = true;
                 }
-                self.tabs[index].blocks.push(TranscriptBlock {
-                    kind: BlockKind::Notice,
-                    body: message.clone(),
-                });
-                self.tabs[index].note_activity(&message);
+                self.tabs[index]
+                    .session_mut()
+                    .record_notice(message.clone());
                 if is_active {
                     self.set_status(message, Duration::from_secs(4));
                 }
@@ -3040,20 +2840,14 @@ impl App {
                 let (turns_used, queued) = {
                     let tab = &mut self.tabs[index];
                     tab.cancel = None;
-                    if tab.status != TabStatus::Failed {
-                        tab.status = TabStatus::Done;
-                    }
+                    tab.session_mut().finish_turn();
                     let queued = tab.queue.pop_front();
                     if let Some(message) = &queued {
-                        let index = tab.blocks.len();
-                        tab.blocks.push(TranscriptBlock {
-                            kind: BlockKind::User,
-                            body: user_block_body(&message.text, &message.attachments),
-                        });
-                        if !message.attachments.is_empty() {
-                            tab.block_attachments
-                                .insert(index, message.attachments.clone());
-                        }
+                        tab.session_mut().push_block_with_attachments(
+                            BlockKind::User,
+                            user_block_body(&message.text, &message.attachments),
+                            message.attachments.clone(),
+                        );
                     }
                     if let Some(started) = tab.run_started {
                         tab.elapsed = Some(started.elapsed());
@@ -3070,7 +2864,6 @@ impl App {
             }
         }
 
-        self.tabs[index].revision = self.tabs[index].revision.wrapping_add(1);
         if scroll && is_active && self.follow_tail {
             self.scroll_to_end();
         }
@@ -3684,10 +3477,11 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
             } else {
                 theme::faint()
             };
+            let status = tab.session().status();
             let mut spans = vec![Span::styled(name, label_style)];
-            if let Some(glyph) = tab.status.marker() {
-                let style = if tab.status != TabStatus::Idle {
-                    tab.status.style()
+            if let Some(glyph) = status.marker() {
+                let style = if status != TabStatus::Idle {
+                    status.style()
                 } else {
                     label_style
                 };
@@ -3786,7 +3580,12 @@ fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
     let Some(anchor) = app.hover_tab_rect else {
         return;
     };
-    let text = format!("{} · {} · {}", tab.name, tab.role, tab.status.label());
+    let text = format!(
+        "{} · {} · {}",
+        tab.name,
+        tab.role,
+        tab.session().status().label()
+    );
     let frame_area = frame.area();
     if frame_area.width < 8 || frame_area.height < 5 {
         return;
@@ -3862,7 +3661,9 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         .cell_size
         .unwrap_or(graphics::DEFAULT_CELL_SIZE);
     let tab_index = app.active_tab.min(app.tabs.len() - 1);
-    let elapsed_secs = app.tabs[tab_index]
+    let tab_busy = app.tabs[tab_index].is_busy();
+    let snapshot = app.tabs[tab_index].transcript_snapshot();
+    let elapsed_secs = snapshot
         .tool_cards
         .values()
         .filter(|card| card.is_running() && card.fixed_elapsed.is_none())
@@ -3873,21 +3674,15 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
     let key = TranscriptCacheKey {
         tab: tab_index,
         width,
-        revision: app.tabs[tab_index].revision,
-        blocks: app.tabs[tab_index].blocks.len(),
-        streaming: app.tabs[tab_index]
-            .streaming
-            .as_ref()
-            .map_or(0, String::len),
+        revision: snapshot.revision,
+        blocks: snapshot.blocks.len(),
+        streaming: snapshot.streaming.map_or(0, str::len),
         elapsed_secs,
         cell_width: cell.width,
         cell_height: cell.height,
-        busy: app.tabs[tab_index].is_busy(),
+        busy: tab_busy,
     };
-    let welcome = {
-        let tab = &app.tabs[tab_index];
-        tab.blocks.len() == 1 && tab.blocks[0].kind == BlockKind::Welcome && tab.streaming.is_none()
-    };
+    let welcome = snapshot.is_welcome();
     let artifact: &TranscriptArtifact = if welcome {
         // The empty state is a designed landing page, not a bare paragraph.
         let workspace = app.deps.workspace.display().to_string();
@@ -3896,9 +3691,10 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
             transcript::welcome_rows(width, inner.height as usize, &workspace, &posture)
         })
     } else {
-        let tab = &app.tabs[tab_index];
         app.transcript_cache.artifact(key, now, || {
-            build_transcript_rows_with_cell(tab, width, now, cell)
+            transcript::build_transcript_rows_from_snapshot_with_cell(
+                &snapshot, tab_busy, width, now, cell,
+            )
         })
     };
     let rows: &[TranscriptRow] = &artifact.rows;
@@ -4403,6 +4199,7 @@ fn skill_block_body(skill: &Skill) -> String {
 mod tests {
     use super::*;
     use crate::provider::{Provider, ProviderRequest, StreamEvent, ToolCall};
+    use crate::tui::transcript::{RetryCall, ToolCard};
     use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -4652,15 +4449,13 @@ mod tests {
 
     fn push_user_image(app: &mut App, text: &str, attachment: Attachment) {
         let tab = &mut app.tabs[0];
-        tab.blocks.clear();
-        tab.block_attachments.clear();
-        let index = tab.blocks.len();
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::User,
-            body: user_block_body(text, std::slice::from_ref(&attachment)),
-        });
-        tab.block_attachments.insert(index, vec![attachment]);
-        tab.revision = tab.revision.wrapping_add(1);
+        tab.session_mut().clear_transcript();
+        let index = tab.transcript_snapshot().blocks.len();
+        tab.session_mut().push_block(
+            BlockKind::User,
+            user_block_body(text, std::slice::from_ref(&attachment)),
+        );
+        tab.session_mut().attach_to_block(index, vec![attachment]);
         app.scroll_to_end();
     }
 
@@ -4812,7 +4607,13 @@ mod tests {
         app.composer.insert_text("order");
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(action, AppAction::Submit("order".to_string()));
-        let body = app.tabs[0].blocks.last().unwrap().body.clone();
+        let body = app.tabs[0]
+            .transcript_snapshot()
+            .blocks
+            .last()
+            .unwrap()
+            .body
+            .clone();
         let mut last = 0usize;
         for attachment in &expected {
             let marker = format!("{}x{}", attachment.width, attachment.height);
@@ -6481,7 +6282,7 @@ mod tests {
 
         assert_eq!(action, AppAction::Submit("list the files".to_string()));
         assert!(app.composer.is_empty());
-        let last = app.tabs[0].blocks.last().unwrap();
+        let last = app.tabs[0].transcript_snapshot().blocks.last().unwrap();
         assert_eq!(last.kind, BlockKind::User);
         assert_eq!(last.body, "list the files");
     }
@@ -6578,11 +6379,13 @@ mod tests {
         assert!(!app.picker.open);
         assert_eq!(app.composer.text(), "/zzz");
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .any(|block| block.kind == BlockKind::Error
                 && block.body.contains("unknown skill: /zzz")));
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .all(|block| block.kind != BlockKind::User));
@@ -6628,7 +6431,7 @@ mod tests {
         );
         assert_eq!(app.active_trust().skills, vec![("deploy".to_string(), 'W')]);
 
-        let blocks = &app.tabs[0].blocks;
+        let blocks = &app.tabs[0].transcript_snapshot().blocks;
         assert!(blocks.iter().any(|block| block.kind == BlockKind::Skill
             && block.body.contains("Deploy the app to staging")
             && block.body.contains("workspace")));
@@ -6848,13 +6651,13 @@ mod tests {
     fn palette_scroll_actions_match_the_page_keys() {
         let mut app = sample_app();
         let _ = draw(&mut app, 100, 24);
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: (0..60)
+        app.tabs[0].session_mut().push_block(
+            BlockKind::Tool,
+            (0..60)
                 .map(|i| format!("line {i}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-        });
+        );
         let _ = draw(&mut app, 100, 24);
 
         app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
@@ -6966,10 +6769,8 @@ mod tests {
     fn tab_click_hitboxes_switch_the_active_tab() {
         let mut app = sample_app();
         let mut tab = AgentTab::new("researcher", "subagent");
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::Notice,
-            body: "looking around".to_string(),
-        });
+        tab.session_mut()
+            .push_block(BlockKind::Notice, "looking around".to_string());
         app.tabs.push(tab);
         let _ = draw(&mut app, 120, 40);
 
@@ -7011,7 +6812,7 @@ mod tests {
     fn tab_status_markers_stay_visible_on_the_rail() {
         let mut app = graphical_app();
         let mut tab = AgentTab::new("researcher", "subagent");
-        tab.status = TabStatus::Running;
+        tab.session_mut().set_status(TabStatus::Running);
         app.tabs.push(tab);
         let buffer = draw_buffer(&mut app, 120, 40);
 
@@ -7187,14 +6988,12 @@ mod tests {
     fn hovering_a_tab_shows_role_and_state_tooltip_and_never_mutates_the_transcript() {
         let mut app = sample_app();
         let mut tab = AgentTab::new("researcher", "subagent");
-        tab.status = TabStatus::Running;
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::Notice,
-            body: "looking around".to_string(),
-        });
+        tab.session_mut().set_status(TabStatus::Running);
+        tab.session_mut()
+            .push_block(BlockKind::Notice, "looking around".to_string());
         app.tabs.push(tab);
         let _ = draw(&mut app, 120, 40);
-        let revision = app.tabs[0].revision;
+        let revision = app.tabs[0].session().revision();
         let target = app.tab_hitboxes[1].0;
 
         let action = app.handle_mouse(MouseEvent {
@@ -7207,7 +7006,11 @@ mod tests {
         assert_eq!(action, AppAction::None);
         assert_eq!(app.hover_tab_index, Some(1));
         assert_eq!(app.selection, Selection::default());
-        assert_eq!(app.tabs[0].revision, revision, "hover must not mutate rows");
+        assert_eq!(
+            app.tabs[0].session().revision(),
+            revision,
+            "hover must not mutate rows"
+        );
 
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("researcher · subagent · running"), "{text}");
@@ -7528,13 +7331,13 @@ mod tests {
         let mut app = sample_app();
         let _ = draw(&mut app, 100, 24);
         for block in 0..10 {
-            app.tabs[0].blocks.push(TranscriptBlock {
-                kind: BlockKind::Tool,
-                body: (0..60)
+            app.tabs[0].session_mut().push_block(
+                BlockKind::Tool,
+                (0..60)
                     .map(|i| format!("line {block}-{i}"))
                     .collect::<Vec<_>>()
                     .join("\n"),
-            });
+            );
         }
         let _ = draw(&mut app, 100, 24);
         let inner = app.layout.main_inner;
@@ -7632,13 +7435,13 @@ mod tests {
     fn page_keys_scroll_the_transcript() {
         let mut app = sample_app();
         let _ = draw(&mut app, 100, 24);
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: (0..60)
+        app.tabs[0].session_mut().push_block(
+            BlockKind::Tool,
+            (0..60)
                 .map(|i| format!("line {i}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-        });
+        );
         let _ = draw(&mut app, 100, 24);
         assert!(
             app.is_following_tail(),
@@ -7699,13 +7502,8 @@ mod tests {
     fn tool_card_app(card: ToolCard) -> App {
         let mut app = sample_app();
         let tab = &mut app.tabs[0];
-        tab.blocks.clear();
-        let index = tab.blocks.len();
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: String::new(),
-        });
-        tab.tool_cards.insert(index, card);
+        tab.session_mut().clear_transcript();
+        tab.session_mut().push_tool_card(card, String::new());
         app
     }
 
@@ -7747,7 +7545,7 @@ mod tests {
             .cloned()
             .expect("expand hitbox");
         assert_eq!(click(&mut app, &expand), AppAction::None);
-        assert!(app.tabs[0].expanded_calls.contains("call-1"));
+        assert!(app.tabs[0].transcript_snapshot().is_expanded("call-1"));
 
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("output line 15"), "{text}");
@@ -7761,15 +7559,14 @@ mod tests {
 
         let _ = draw(&mut app, 80, 24);
         assert!(
-            app.tabs[0].expanded_calls.contains("call-1"),
+            app.tabs[0].transcript_snapshot().is_expanded("call-1"),
             "resize reset expansion"
         );
 
         let mut other = AgentTab::new("other", "role");
-        other.blocks.push(TranscriptBlock {
-            kind: BlockKind::Notice,
-            body: "other tab".to_string(),
-        });
+        other
+            .session_mut()
+            .push_block(BlockKind::Notice, "other tab".to_string());
         app.tabs.push(other);
         app.activate_tab(1);
         let _ = draw(&mut app, 100, 30);
@@ -7828,7 +7625,7 @@ mod tests {
             row: expand.rect.y,
             modifiers: KeyModifiers::NONE,
         });
-        assert!(app.tabs[0].expanded_calls.contains("call-quiet"));
+        assert!(app.tabs[0].transcript_snapshot().is_expanded("call-quiet"));
 
         let text = draw(&mut app, 120, 30);
         assert!(text.contains("$ rg --files src"), "{text}");
@@ -7846,7 +7643,7 @@ mod tests {
             .cloned()
             .expect("expanded quiet card collapse hitbox");
         assert_eq!(click(&mut app, &collapse), AppAction::None);
-        assert!(!app.tabs[0].expanded_calls.contains("call-quiet"));
+        assert!(!app.tabs[0].transcript_snapshot().is_expanded("call-quiet"));
 
         let text = draw(&mut app, 120, 30);
         assert!(
@@ -7903,7 +7700,9 @@ mod tests {
             "a drag must copy, got {action:?}"
         );
         assert!(
-            !app.tabs[0].expanded_calls.contains("call-quiet-drag"),
+            !app.tabs[0]
+                .transcript_snapshot()
+                .is_expanded("call-quiet-drag"),
             "drag-selection must win over the row's expand hitbox"
         );
     }
@@ -7914,7 +7713,9 @@ mod tests {
         let card =
             ToolCard::new("call-copy", command, 120).with_fixed_elapsed(Duration::from_millis(500));
         let mut app = tool_card_app(card);
-        app.tabs[0].expanded_calls.insert("call-copy".to_string());
+        app.tabs[0]
+            .session_mut()
+            .expand_call("call-copy".to_string());
         let _ = draw(&mut app, 100, 30);
 
         let hit = app
@@ -7993,7 +7794,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
 
         // A running call has no retry; a finished failed call does while idle.
-        app.tabs[0].blocks.clear();
+        app.tabs[0].session_mut().clear_transcript();
         app.apply_agent_event(
             app.tabs[0].id,
             AgentEvent::ToolCallStarted {
@@ -8012,7 +7813,7 @@ mod tests {
                 outcome: tool_outcome_with_lines(2, 101),
             },
         );
-        app.tabs[0].expanded_calls.insert("call-1".to_string());
+        app.tabs[0].session_mut().expand_call("call-1".to_string());
         let _ = draw(&mut app, 120, 30);
         assert!(
             retry_hitbox(&app).is_some(),
@@ -8051,7 +7852,7 @@ mod tests {
         let mut app = App::new(deps);
         let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         apply_failed_tool_call(&mut app, "call-7", "cargo test --quiet");
-        app.tabs[0].expanded_calls.insert("call-7".to_string());
+        app.tabs[0].session_mut().expand_call("call-7".to_string());
         let _ = draw(&mut app, 120, 30);
 
         let hit = retry_hitbox(&app).expect("retry hitbox");
@@ -8071,11 +7872,19 @@ mod tests {
         assert!(prompt.contains("Failure: exit 101"), "{prompt}");
         assert!(prompt.contains("output line 0"), "{prompt}");
         assert_eq!(
-            app.tabs[0].blocks.last().map(|block| block.kind),
+            app.tabs[0]
+                .transcript_snapshot()
+                .blocks
+                .last()
+                .map(|block| block.kind),
             Some(BlockKind::User)
         );
         assert_eq!(
-            app.tabs[0].blocks.last().map(|block| &block.body),
+            app.tabs[0]
+                .transcript_snapshot()
+                .blocks
+                .last()
+                .map(|block| &block.body),
             Some(&prompt)
         );
 
@@ -8165,7 +7974,7 @@ mod tests {
         let mut app = App::new(deps);
         let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
         apply_failed_tool_call(&mut app, "call-5", "sleep 1");
-        app.tabs[0].expanded_calls.insert("call-5".to_string());
+        app.tabs[0].session_mut().expand_call("call-5".to_string());
         let _ = draw(&mut app, 120, 30);
         let hit = retry_hitbox(&app).expect("retry hitbox");
         let AppAction::Submit(prompt) = click(&mut app, &hit) else {
@@ -8221,15 +8030,23 @@ mod tests {
             app.tabs[0].id,
             AgentEvent::TextDelta("# Heading\n\nbody".to_string()),
         );
-        assert_eq!(app.tabs[0].streaming.as_deref(), Some("# Heading\n\nbody"));
+        assert_eq!(
+            app.tabs[0].transcript_snapshot().streaming,
+            Some("# Heading\n\nbody")
+        );
 
         app.apply_agent_event(
             app.tabs[0].id,
             AgentEvent::AssistantComplete("# Heading\n\nbody".to_string()),
         );
-        assert!(app.tabs[0].streaming.is_none());
+        assert!(app.tabs[0].transcript_snapshot().streaming.is_none());
         assert_eq!(
-            app.tabs[0].blocks.last().unwrap().kind,
+            app.tabs[0]
+                .transcript_snapshot()
+                .blocks
+                .last()
+                .unwrap()
+                .kind,
             BlockKind::Assistant
         );
 
@@ -8249,6 +8066,7 @@ mod tests {
             },
         );
         let tool = app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .find(|block| block.kind == BlockKind::Tool)
@@ -8274,10 +8092,12 @@ mod tests {
         assert_eq!(rail.context_used, 1_200);
         assert_eq!(rail.cache_line(), "25.0%");
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .any(|block| block.kind == BlockKind::Error && block.body.contains("network down")));
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .any(|block| block.kind == BlockKind::Notice && block.body == "interrupted"));
@@ -8482,15 +8302,16 @@ mod tests {
         app.tabs[0].cancel = Some(CancellationToken::new());
         assert_eq!(app.chrome_state(), ChromeState::Thinking);
 
-        let block_index = app.tabs[0].blocks.len();
         app.tabs[0]
-            .tool_blocks
-            .insert("call-1".to_string(), block_index);
+            .session_mut()
+            .start_tool_call("call-1", "true", 120);
         assert_eq!(app.chrome_state(), ChromeState::BashRunning);
 
-        app.tabs[0].tool_blocks.clear();
+        app.tabs[0]
+            .session_mut()
+            .finish_tool_call("call-1", tool_outcome());
         app.tabs[0].cancel = None;
-        app.tabs[0].status = TabStatus::Failed;
+        app.tabs[0].session_mut().set_status(TabStatus::Failed);
         assert_eq!(app.chrome_state(), ChromeState::Error);
 
         // `Done` after a failure keeps the failure state, so a failed turn
@@ -8498,7 +8319,7 @@ mod tests {
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
         assert_eq!(app.chrome_state(), ChromeState::Error);
 
-        app.tabs[0].status = TabStatus::Done;
+        app.tabs[0].session_mut().set_status(TabStatus::Done);
         assert_eq!(app.chrome_state(), ChromeState::Done);
     }
 
@@ -8507,7 +8328,7 @@ mod tests {
         let mut app = sample_app();
         let cancel = CancellationToken::new();
         app.tabs[0].cancel = Some(cancel);
-        app.tabs[0].status = TabStatus::Running;
+        app.tabs[0].session_mut().set_status(TabStatus::Running);
 
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.chrome_state(), ChromeState::Interrupted);
@@ -8572,7 +8393,7 @@ mod tests {
         app.tabs[0].cancel = Some(CancellationToken::new());
         app.sync_chrome(&mut emitter, t0 + Duration::from_secs(2));
         app.tabs[0].cancel = None;
-        app.tabs[0].status = TabStatus::Done;
+        app.tabs[0].session_mut().set_status(TabStatus::Done);
         app.sync_chrome(&mut emitter, t0 + Duration::from_secs(3));
 
         let events = emitter.recording_effects().unwrap();
@@ -8597,6 +8418,7 @@ mod tests {
         assert_eq!(app.tabs[0].queue.len(), 1);
         assert_eq!(app.tabs[0].queue.front().unwrap().text, "do not lose me");
         assert!(!app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .any(|block| block.kind == BlockKind::User));
@@ -8623,6 +8445,7 @@ mod tests {
         );
         assert!(app.drain_pending_dispatches().is_empty());
         let user: Vec<&str> = app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .filter(|block| block.kind == BlockKind::User)
@@ -8724,6 +8547,7 @@ mod tests {
         assert!(!app.autocomplete.is_open());
         assert_eq!(app.composer.text(), "@src/main.rs ");
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .all(|block| block.kind != BlockKind::User));
@@ -9054,11 +8878,10 @@ mod tests {
     fn mission_selection_is_legible_over_pixel_chrome() {
         let mut app = graphical_app();
         let mut worker = AgentTab::new("worker", "subagent");
-        worker.status = TabStatus::Done;
-        worker.blocks.push(TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: "worker result".to_string(),
-        });
+        worker.session_mut().set_status(TabStatus::Done);
+        worker
+            .session_mut()
+            .push_block(BlockKind::Assistant, "worker result".to_string());
         app.tabs.push(worker);
         app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
         let buffer = draw_buffer(&mut app, 120, 40);
@@ -9368,22 +9191,18 @@ mod tests {
 
     fn conversation_app() -> App {
         let mut app = sample_app();
-        app.tabs[0].blocks.clear();
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::User,
-            body: "Summarise the repo and show a table".to_string(),
-        });
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: "# Ship report 🚀\n\nBrokk **streams** answers and renders `inline code`.\n\n- fast sandboxed bash\n- [docs](https://example.com)\n\n| Surface | State |\n| --- | --- |\n| trust | ✅ live |\n| composer | ✅ ready |\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\n> Everything stays calm under pressure.\n"
+        app.tabs[0].session_mut().clear_transcript();
+        app.tabs[0].session_mut().push_block(
+            BlockKind::User,
+            "Summarise the repo and show a table".to_string(),
+        );
+        app.tabs[0].session_mut().push_block(BlockKind::Assistant, "# Ship report 🚀\n\nBrokk **streams** answers and renders `inline code`.\n\n- fast sandboxed bash\n- [docs](https://example.com)\n\n| Surface | State |\n| --- | --- |\n| trust | ✅ live |\n| composer | ✅ ready |\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\n> Everything stays calm under pressure.\n"
+                .to_string());
+        app.tabs[0].session_mut().push_block(
+            BlockKind::Tool,
+            "$ rg --files\n  ✓ exit 0 · 812 bytes · 24 lines\n  src/main.rs\n  src/tui/mod.rs"
                 .to_string(),
-        });
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body:
-                "$ rg --files\n  ✓ exit 0 · 812 bytes · 24 lines\n  src/main.rs\n  src/tui/mod.rs"
-                    .to_string(),
-        });
+        );
         app.tabs[0].tokens_in = 46_900;
         app.tabs[0].tokens_out = 8_200;
         app.tabs[0].cached_tokens = Some(40_600);
@@ -9392,7 +9211,6 @@ mod tests {
         app.tabs[0].turn_cap = 50;
         app.tabs[0].usage_reported = true;
         app.tabs[0].elapsed = Some(Duration::from_secs(10));
-        app.tabs[0].revision = 10;
         app
     }
 
@@ -9405,11 +9223,10 @@ mod tests {
 
     fn component_app(body: &str) -> App {
         let mut app = sample_app();
-        app.tabs[0].blocks.clear();
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: body.to_string(),
-        });
+        app.tabs[0].session_mut().clear_transcript();
+        app.tabs[0]
+            .session_mut()
+            .push_block(BlockKind::Assistant, body.to_string());
         app
     }
 
@@ -9452,14 +9269,9 @@ mod tests {
     fn tool_run_app(cards: Vec<ToolCard>) -> App {
         let mut app = sample_app();
         let tab = &mut app.tabs[0];
-        tab.blocks.clear();
+        tab.session_mut().clear_transcript();
         for card in cards {
-            let index = tab.blocks.len();
-            tab.blocks.push(TranscriptBlock {
-                kind: BlockKind::Tool,
-                body: String::new(),
-            });
-            tab.tool_cards.insert(index, card);
+            tab.session_mut().push_tool_card(card, String::new());
         }
         app
     }
@@ -9489,8 +9301,8 @@ mod tests {
 
         let row = tool_row_hitbox(&app, "call-b");
         assert_eq!(click(&mut app, &row), AppAction::None);
-        assert!(app.tabs[0].expanded_calls.contains("call-b"));
-        assert!(!app.tabs[0].expanded_calls.contains("call-a"));
+        assert!(app.tabs[0].transcript_snapshot().is_expanded("call-b"));
+        assert!(!app.tabs[0].transcript_snapshot().is_expanded("call-a"));
 
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("$ rg --files"), "{text}");
@@ -9499,26 +9311,22 @@ mod tests {
 
     #[test]
     fn toggling_a_tool_row_leaves_neighbouring_narration_untouched() {
-        let mut app = tool_run_app(vec![
+        let mut app = sample_app();
+        app.tabs[0].session_mut().clear_transcript();
+        app.tabs[0]
+            .session_mut()
+            .push_block(BlockKind::Assistant, "before narration");
+        for card in [
             completed_tool_card("call-a", "cargo test", 2, 0),
             completed_tool_card("call-b", "rg --files", 24, 0),
-        ]);
-        app.tabs[0].blocks.insert(
-            0,
-            TranscriptBlock {
-                kind: BlockKind::Assistant,
-                body: "before narration".to_string(),
-            },
-        );
-        let cards = std::mem::take(&mut app.tabs[0].tool_cards);
-        app.tabs[0].tool_cards = cards
-            .into_iter()
-            .map(|(index, card)| (index + 1, card))
-            .collect();
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Notice,
-            body: "after narration".to_string(),
-        });
+        ] {
+            app.tabs[0]
+                .session_mut()
+                .push_tool_card(card, String::new());
+        }
+        app.tabs[0]
+            .session_mut()
+            .push_block(BlockKind::Notice, "after narration");
 
         draw(&mut app, 120, 40);
         let row = tool_row_hitbox(&app, "call-a");
@@ -9564,7 +9372,7 @@ mod tests {
             "a drag must copy, got {action:?}"
         );
         assert!(
-            app.tabs[0].expanded_calls.is_empty(),
+            app.tabs[0].transcript_snapshot().expanded_calls.is_empty(),
             "drag-selection must win over the row's expand hitbox"
         );
     }
@@ -9636,18 +9444,14 @@ mod tests {
         let retry_call =
             RetryCall::new("call-retry", "cargo test", tool_outcome_with_lines(2, 101));
         let mut retry = tool_card_app(retry_card);
-        retry.tabs[0]
-            .retry_calls
-            .insert("call-retry".to_string(), retry_call);
+        retry.tabs[0].session_mut().record_retry(retry_call);
         insta::assert_snapshot!("tool_card_retry_120x30", draw(&mut retry, 120, 30));
 
         let mut expanded_card = ToolCard::new("call-expanded", "rg --files src", 120)
             .with_fixed_elapsed(Duration::from_millis(400));
         expanded_card.finish(tool_outcome_with_lines(3, 0));
         let mut expanded = tool_card_app(expanded_card);
-        expanded.tabs[0]
-            .expanded_calls
-            .insert("call-expanded".to_string());
+        expanded.tabs[0].session_mut().expand_call("call-expanded");
         insta::assert_snapshot!(
             "tool_card_row_expanded_120x40",
             draw(&mut expanded, 120, 40)
@@ -9657,7 +9461,9 @@ mod tests {
             .with_fixed_elapsed(Duration::from_millis(400));
         full_card.finish(tool_outcome_with_lines(30, 0));
         let mut full = tool_card_app(full_card);
-        full.tabs[0].expanded_calls.insert("call-full".to_string());
+        full.tabs[0]
+            .session_mut()
+            .expand_call("call-full".to_string());
         insta::assert_snapshot!("tool_card_expanded_full_120x40", draw(&mut full, 120, 40));
 
         let mut narrow_card = ToolCard::new(
@@ -9694,43 +9500,46 @@ mod tests {
         insta::assert_snapshot!("tool_run_collapsed_120x40", draw(&mut collapsed, 120, 40));
 
         let mut expanded = run_app(3);
-        expanded.tabs[0].expanded_calls.insert("call-1".to_string());
+        expanded.tabs[0]
+            .session_mut()
+            .expand_call("call-1".to_string());
         insta::assert_snapshot!("tool_run_expanded_120x40", draw(&mut expanded, 120, 40));
 
         let mut mixed = sample_app();
-        mixed.tabs[0].blocks.clear();
+        mixed.tabs[0].session_mut().clear_transcript();
         for card in [
             completed_tool_card("first-a", "cargo check", 2, 0),
             completed_tool_card("first-b", "cargo clippy", 2, 0),
         ] {
-            let index = mixed.tabs[0].blocks.len();
-            mixed.tabs[0].blocks.push(TranscriptBlock {
-                kind: BlockKind::Tool,
-                body: String::new(),
-            });
-            mixed.tabs[0].tool_cards.insert(index, card);
+            mixed.tabs[0]
+                .session_mut()
+                .push_tool_card(card, String::new());
         }
-        mixed.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: "Narration between the runs.".to_string(),
-        });
+        mixed.tabs[0].session_mut().push_block(
+            BlockKind::Assistant,
+            "Narration between the runs.".to_string(),
+        );
         for card in [
             completed_tool_card("second-a", "rg --files", 24, 0),
             completed_tool_card("second-b", "git status", 2, 0),
         ] {
-            let index = mixed.tabs[0].blocks.len();
-            mixed.tabs[0].blocks.push(TranscriptBlock {
-                kind: BlockKind::Tool,
-                body: String::new(),
-            });
-            mixed.tabs[0].tool_cards.insert(index, card);
+            mixed.tabs[0]
+                .session_mut()
+                .push_tool_card(card, String::new());
         }
         insta::assert_snapshot!("tool_run_mixed_narration_120x40", draw(&mut mixed, 120, 40));
 
-        let mut failure = run_app(3);
-        failure.tabs[0]
-            .tool_cards
-            .insert(1, completed_tool_card("call-1", "cargo test", 2, 101));
+        let mut failure = sample_app();
+        failure.tabs[0].session_mut().clear_transcript();
+        for card in [
+            completed_tool_card("call-0", "command 0 --flag", 2, 0),
+            completed_tool_card("call-1", "cargo test", 2, 101),
+            completed_tool_card("call-2", "command 2 --flag", 2, 0),
+        ] {
+            failure.tabs[0]
+                .session_mut()
+                .push_tool_card(card, String::new());
+        }
         insta::assert_snapshot!("tool_run_failure_120x40", draw(&mut failure, 120, 40));
 
         let mut single = run_app(1);
@@ -9795,17 +9604,16 @@ mod tests {
     #[test]
     fn error_and_status_surface_snapshot() {
         let mut app = sample_app();
-        app.tabs[0].blocks.clear();
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Error,
-            body: "provider returned HTTP 500: upstream overloaded".to_string(),
-        });
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::Error,
-            body: "network connection timed out while contacting the API".to_string(),
-        });
+        app.tabs[0].session_mut().clear_transcript();
+        app.tabs[0].session_mut().push_block(
+            BlockKind::Error,
+            "provider returned HTTP 500: upstream overloaded".to_string(),
+        );
+        app.tabs[0].session_mut().push_block(
+            BlockKind::Error,
+            "network connection timed out while contacting the API".to_string(),
+        );
         app.set_status("error: provider returned HTTP 500", Duration::from_secs(30));
-        app.tabs[0].revision = 3;
         let text = draw(&mut app, 120, 24);
         insta::assert_snapshot!("surface_error_status_120x24", text);
     }
@@ -9833,10 +9641,10 @@ mod tests {
         let before = app.transcript_render_count();
 
         let mut other = AgentTab::new("researcher", "subagent");
-        other.blocks.push(TranscriptBlock {
-            kind: BlockKind::Notice,
-            body: "subagent transcript must render immediately".to_string(),
-        });
+        other.session_mut().push_block(
+            BlockKind::Notice,
+            "subagent transcript must render immediately".to_string(),
+        );
         app.tabs.push(other);
         app.activate_tab(1);
         let text = draw(&mut app, 120, 40);
@@ -9923,14 +9731,14 @@ mod tests {
     #[test]
     fn scroll_position_is_preserved_while_streaming() {
         let mut app = sample_app();
-        app.tabs[0].blocks.clear();
-        app.tabs[0].blocks.push(TranscriptBlock {
-            kind: BlockKind::User,
-            body: (0..80)
+        app.tabs[0].session_mut().clear_transcript();
+        app.tabs[0].session_mut().push_block(
+            BlockKind::User,
+            (0..80)
                 .map(|i| format!("line {i}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-        });
+        );
         let _ = draw(&mut app, 100, 24);
         assert!(app.scroll > 10);
         app.scroll_by(-5);
@@ -10264,17 +10072,23 @@ mod tests {
         assert_eq!(app.tabs[0].name, "main");
         assert_eq!(app.tabs[1].name, name);
         assert_eq!(app.tabs[1].role, "subagent");
-        assert_eq!(app.tabs[1].status, TabStatus::Running);
+        assert_eq!(app.tabs[1].session().status(), TabStatus::Running);
         assert!(app.tabs[1].runtime.is_some());
         assert!(app.tabs[1].cancel.is_some());
-        assert_eq!(app.tabs[1].blocks[0].kind, BlockKind::User);
+        assert_eq!(
+            app.tabs[1].transcript_snapshot().blocks[0].kind,
+            BlockKind::User
+        );
 
         app.apply_subagent_event(SubagentUiEvent::Event {
             id: "job-1".to_string(),
             event: AgentEvent::TextDelta("streamed from job".to_string()),
         });
-        assert_eq!(app.tabs[1].streaming.as_deref(), Some("streamed from job"));
-        assert!(app.tabs[0].streaming.is_none());
+        assert_eq!(
+            app.tabs[1].transcript_snapshot().streaming,
+            Some("streamed from job")
+        );
+        assert!(app.tabs[0].transcript_snapshot().streaming.is_none());
         app.activate_tab(1);
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("streamed from job"), "{text}");
@@ -10287,7 +10101,7 @@ mod tests {
             id: "job-1".to_string(),
             event: AgentEvent::Done,
         });
-        assert_eq!(app.tabs[1].status, TabStatus::Done);
+        assert_eq!(app.tabs[1].session().status(), TabStatus::Done);
         assert!(app.tabs[1].cancel.is_none());
     }
 
@@ -10373,7 +10187,10 @@ mod tests {
             id: "job-b".to_string(),
             event: AgentEvent::TextDelta("still routed".to_string()),
         });
-        assert_eq!(app.tabs[1].streaming.as_deref(), Some("still routed"));
+        assert_eq!(
+            app.tabs[1].transcript_snapshot().streaming,
+            Some("still routed")
+        );
     }
 
     #[test]
@@ -10445,7 +10262,10 @@ mod tests {
             id: "job-b".to_string(),
             event: AgentEvent::TextDelta("still alive".to_string()),
         });
-        assert_eq!(app.tabs[1].streaming.as_deref(), Some("still alive"));
+        assert_eq!(
+            app.tabs[1].transcript_snapshot().streaming,
+            Some("still alive")
+        );
     }
 
     #[tokio::test]
@@ -10486,6 +10306,7 @@ mod tests {
             .expect("surviving tab");
         assert!(tab.queue.is_empty());
         assert!(tab
+            .transcript_snapshot()
             .blocks
             .iter()
             .any(|block| block.kind == BlockKind::User && block.body.contains("follow b")));
@@ -10510,6 +10331,7 @@ mod tests {
         assert!(app.pending_dispatches.is_empty());
         assert_eq!(app.tabs.len(), 1);
         assert!(app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .all(|block| block.body != "ghost dispatch"));
@@ -10718,7 +10540,7 @@ mod tests {
         let mut app = sample_app();
         set_auto_close(&mut app, AutoCloseMode::All);
         app.tabs[0].job_finished = true;
-        app.tabs[0].status = TabStatus::Done;
+        app.tabs[0].session_mut().set_status(TabStatus::Done);
 
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
@@ -10946,7 +10768,7 @@ mod tests {
         assert!(app.tab_index(id).is_some());
 
         set_auto_close(&mut app, AutoCloseMode::Successful);
-        app.tabs[1].status = TabStatus::Running;
+        app.tabs[1].session_mut().set_status(TabStatus::Running);
         app.apply_agent_event(id, AgentEvent::Done);
 
         assert_eq!(app.tab_index(id), None);
@@ -11105,7 +10927,7 @@ mod tests {
         // Late events for the settled tab are ignored safely.
         app.apply_agent_event(tab_id, AgentEvent::TextDelta("late".to_string()));
         assert_eq!(app.tabs.len(), 1);
-        assert!(app.tabs[0].streaming.is_none());
+        assert!(app.tabs[0].transcript_snapshot().streaming.is_none());
         assert_eq!(
             app.apply_subagent_event(SubagentUiEvent::Finished {
                 id,
@@ -11887,7 +11709,7 @@ mod tests {
 
         let tab = &app.tabs[0];
         assert!(
-            !tab.blocks.iter().any(|block| {
+            !tab.transcript_snapshot().blocks.iter().any(|block| {
                 block.body.contains(crate::prompt::INITIAL_CONTEXT_HEADER)
                     || block.body.contains("### Source:")
                     || block.body.contains("Run tests with devbox.")
@@ -12029,7 +11851,7 @@ mod tests {
 
         let tab = &app.tabs[0];
         assert!(
-            !tab.blocks.iter().any(|block| {
+            !tab.transcript_snapshot().blocks.iter().any(|block| {
                 block.body.contains("skills catalog updated")
                     || block.body.contains("Review a change")
             }),
@@ -12159,6 +11981,7 @@ mod tests {
     /// The prose the transcript shows, in reading order.
     fn prose_bodies(app: &App) -> Vec<String> {
         app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .filter(|block| block.kind == BlockKind::Assistant)
@@ -12170,6 +11993,7 @@ mod tests {
     /// for any other row. Position is the assertion, so nothing is recomputed.
     fn block_order(app: &App) -> Vec<Option<String>> {
         app.tabs[0]
+            .transcript_snapshot()
             .blocks
             .iter()
             .map(|block| match block.kind {
@@ -12209,7 +12033,7 @@ mod tests {
         assert!(!stalled, "turn stalled before the first tool call");
 
         assert_eq!(
-            app.tabs[0].streaming.as_deref(),
+            app.tabs[0].transcript_snapshot().streaming,
             None,
             "narration is still pending once its tool calls began"
         );
@@ -12241,7 +12065,7 @@ mod tests {
             "the transcript does not reproduce the turn's real order"
         );
         assert_eq!(
-            app.tabs[0].streaming.as_deref(),
+            app.tabs[0].transcript_snapshot().streaming,
             None,
             "the pending buffer is not empty at end of turn"
         );
@@ -12280,7 +12104,7 @@ mod tests {
             loop {
                 let (index, event) = rx.recv().await.expect("ui channel closed");
                 app.apply_agent_event(index, event);
-                if app.tabs[0].streaming.is_some() {
+                if app.tabs[0].transcript_snapshot().streaming.is_some() {
                     cancel.cancel();
                     return;
                 }
@@ -12307,6 +12131,7 @@ mod tests {
         );
         assert_eq!(
             app.tabs[0]
+                .transcript_snapshot()
                 .blocks
                 .iter()
                 .filter(|block| block.kind == BlockKind::Notice)
@@ -12315,7 +12140,7 @@ mod tests {
             "the interruption marker is not shown exactly once"
         );
         assert_eq!(
-            app.tabs[0].streaming.as_deref(),
+            app.tabs[0].transcript_snapshot().streaming,
             None,
             "the interrupted turn left text pending"
         );

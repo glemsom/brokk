@@ -196,11 +196,12 @@ impl App {
                     // A queued follow-up may already have started on this
                     // tab; do not let the old job's finish overwrite it.
                     if tab.cancel.is_none() {
-                        tab.status = match state {
+                        let status = match state {
                             JobState::Running => TabStatus::Running,
                             JobState::Done => TabStatus::Done,
                             JobState::Failed => TabStatus::Failed,
                         };
+                        tab.session_mut().set_status(status);
                     }
                     tab.job_finished |= terminal;
                     tab.name.clone()
@@ -257,7 +258,7 @@ impl App {
 
     fn add_subagent_tab(&mut self, info: SubagentTabInfo) {
         let mut tab = AgentTab::new(info.name, info.role);
-        tab.status = TabStatus::Running;
+        tab.session_mut().set_status(TabStatus::Running);
         tab.runtime = Some(info.runtime);
         tab.cancel = Some(info.cancel);
         tab.session_id = info.session_id;
@@ -265,10 +266,7 @@ impl App {
         tab.model = info.model;
         tab.context_window = info.context_window;
         tab.turn_cap = info.turn_cap;
-        tab.blocks.push(TranscriptBlock {
-            kind: BlockKind::User,
-            body: info.prompt,
-        });
+        tab.session_mut().push_block(BlockKind::User, info.prompt);
         let tab_id = tab.id;
         self.tabs.push(tab);
         self.subagent_tabs.insert(info.id.clone(), tab_id);
@@ -302,7 +300,8 @@ impl App {
         if tab.is_main() || tab.is_running() {
             return;
         }
-        if !matches!(tab.status, TabStatus::Done | TabStatus::Failed) {
+        let status = tab.session().status();
+        if !matches!(status, TabStatus::Done | TabStatus::Failed) {
             return;
         }
         if !tab.queue.is_empty()
@@ -315,7 +314,7 @@ impl App {
             self.pending_auto_close.remove(&id);
             return;
         }
-        let successful = tab.status == TabStatus::Done && !tab.interrupted;
+        let successful = status == TabStatus::Done && !tab.interrupted;
         if !mode.should_close(successful) {
             self.pending_auto_close.remove(&id);
             return;

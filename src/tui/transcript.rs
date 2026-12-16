@@ -24,6 +24,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::inline_images::{self, InlineImage};
 use super::markdown;
 use super::selection::Selection;
+use super::tab_session::TabSessionSnapshot;
 use super::theme;
 use super::{AgentTab, BlockKind};
 use crate::attachment::Attachment;
@@ -1370,13 +1371,13 @@ fn replay_tool_call(body: &str) -> ReplayToolCall {
 /// body underneath while expanded.
 fn append_replay_tool_block(
     artifact: &mut TranscriptArtifact,
-    tab: &AgentTab,
+    snapshot: &TabSessionSnapshot<'_>,
     index: usize,
     width: usize,
 ) {
     let key = replay_key(index);
-    let expanded = tab.expanded_calls.contains(&key);
-    let call = replay_tool_call(&tab.blocks[index].body);
+    let expanded = snapshot.is_expanded(&key);
+    let call = replay_tool_call(&snapshot.blocks[index].body);
     let status_style = if call.failed {
         theme::error()
     } else {
@@ -1399,7 +1400,12 @@ fn append_replay_tool_block(
         },
     );
     if expanded {
-        append_block_rows(artifact, BlockKind::Tool, &tab.blocks[index].body, width);
+        append_block_rows(
+            artifact,
+            BlockKind::Tool,
+            &snapshot.blocks[index].body,
+            width,
+        );
         if artifact.rows.last().is_some_and(|row| row.text.is_empty()) {
             artifact.rows.pop();
         }
@@ -1409,31 +1415,32 @@ fn append_replay_tool_block(
 /// Appends one ordinary transcript block (a tool card or any other block).
 fn append_block_entry(
     artifact: &mut TranscriptArtifact,
-    tab: &AgentTab,
+    snapshot: &TabSessionSnapshot<'_>,
+    busy: bool,
     index: usize,
     width: usize,
     now: Instant,
     cell: super::effects::CellSize,
 ) {
-    let block = &tab.blocks[index];
-    match tab.tool_cards.get(&index) {
+    let block = &snapshot.blocks[index];
+    match snapshot.tool_cards.get(&index) {
         Some(card) => append_tool_card_rows(
             artifact,
             card,
             ToolCardRender {
-                expanded: tab.expanded_calls.contains(card.key()),
-                can_retry: !tab.is_busy() && tab.retry_calls.contains_key(card.key()),
+                expanded: snapshot.is_expanded(card.key()),
+                can_retry: !busy && snapshot.can_retry(card.key()),
                 trailing_blank: true,
             },
             width,
             now,
         ),
         None if block.kind == BlockKind::Tool => {
-            append_replay_tool_block(artifact, tab, index, width);
+            append_replay_tool_block(artifact, snapshot, index, width);
         }
         None => {
             append_block_rows(artifact, block.kind, &block.body, width);
-            if let Some(attachments) = tab.block_attachments.get(&index) {
+            if let Some(attachments) = snapshot.block_attachments.get(&index) {
                 for attachment in attachments {
                     append_attachment_rows(artifact, attachment, width, cell);
                 }
@@ -1463,11 +1470,50 @@ pub fn build_transcript_rows_with_cell(
     now: Instant,
     cell: super::effects::CellSize,
 ) -> TranscriptArtifact {
+    let snapshot = tab.transcript_snapshot();
+    build_transcript_rows_from_snapshot_with_cell(&snapshot, tab.is_busy(), width, now, cell)
+}
+
+/// Builds the structured artifact directly from a tab-session snapshot using
+/// the current instant for running tool timers.
+pub fn build_transcript_rows_from_snapshot(
+    snapshot: &TabSessionSnapshot<'_>,
+    busy: bool,
+    width: usize,
+) -> TranscriptArtifact {
+    build_transcript_rows_from_snapshot_at(snapshot, busy, width, Instant::now())
+}
+
+/// Builds the structured artifact from a snapshot using `now` for timers.
+pub fn build_transcript_rows_from_snapshot_at(
+    snapshot: &TabSessionSnapshot<'_>,
+    busy: bool,
+    width: usize,
+    now: Instant,
+) -> TranscriptArtifact {
+    build_transcript_rows_from_snapshot_with_cell(
+        snapshot,
+        busy,
+        width,
+        now,
+        super::graphics::DEFAULT_CELL_SIZE,
+    )
+}
+
+/// Builds the structured artifact from a snapshot with an explicit terminal
+/// cell size, so inline images keep their pixel aspect ratio.
+pub fn build_transcript_rows_from_snapshot_with_cell(
+    snapshot: &TabSessionSnapshot<'_>,
+    busy: bool,
+    width: usize,
+    now: Instant,
+    cell: super::effects::CellSize,
+) -> TranscriptArtifact {
     let mut artifact = TranscriptArtifact::default();
-    for index in 0..tab.blocks.len() {
-        append_block_entry(&mut artifact, tab, index, width, now, cell);
+    for index in 0..snapshot.blocks.len() {
+        append_block_entry(&mut artifact, snapshot, busy, index, width, now, cell);
     }
-    if let Some(streaming) = &tab.streaming {
+    if let Some(streaming) = snapshot.streaming {
         append_block_rows(&mut artifact, BlockKind::Assistant, streaming, width);
     }
     if artifact.rows.is_empty() {
@@ -1855,10 +1901,8 @@ mod tests {
 
     fn assistant_tab(body: &str) -> AgentTab {
         let mut tab = AgentTab::new("main", "main");
-        tab.blocks.push(super::super::TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: body.to_string(),
-        });
+        tab.session_mut()
+            .push_block(BlockKind::Assistant, body.to_string());
         tab
     }
 
@@ -2036,12 +2080,10 @@ mod tests {
     #[test]
     fn user_message_attachment_reserves_an_image_block_after_the_text() {
         let mut tab = AgentTab::new("main", "main");
-        tab.blocks.push(super::super::TranscriptBlock {
-            kind: BlockKind::User,
-            body: "what is this?".to_string(),
-        });
-        tab.block_attachments
-            .insert(0, vec![image_attachment("demo", 800, 400)]);
+        tab.session_mut()
+            .push_block(BlockKind::User, "what is this?".to_string());
+        tab.session_mut()
+            .attach_to_block(0, vec![image_attachment("demo", 800, 400)]);
 
         let artifact = build_transcript_rows(&tab, 80);
 
@@ -2093,14 +2135,12 @@ mod tests {
     #[test]
     fn animated_attachment_rows_state_motion_is_not_preserved_once() {
         let mut tab = AgentTab::new("main", "main");
-        tab.blocks.push(super::super::TranscriptBlock {
-            kind: BlockKind::User,
-            body: "look".to_string(),
-        });
+        tab.session_mut()
+            .push_block(BlockKind::User, "look".to_string());
         let mut attachment = image_attachment("motion", 800, 400);
         attachment.animated = true;
         attachment.note = Some("GIF flattened to first frame; motion is not preserved".to_string());
-        tab.block_attachments.insert(0, vec![attachment]);
+        tab.session_mut().attach_to_block(0, vec![attachment]);
 
         let artifact = build_transcript_rows(&tab, 80);
         let visible = artifact.plain_rows().join("\n");
@@ -2115,17 +2155,15 @@ mod tests {
     #[test]
     fn inline_image_rows_stay_stable_while_only_text_streams() {
         let mut tab = AgentTab::new("main", "main");
-        tab.blocks.push(super::super::TranscriptBlock {
-            kind: BlockKind::User,
-            body: "look".to_string(),
-        });
-        tab.block_attachments
-            .insert(0, vec![image_attachment("stable", 800, 400)]);
+        tab.session_mut()
+            .push_block(BlockKind::User, "look".to_string());
+        tab.session_mut()
+            .attach_to_block(0, vec![image_attachment("stable", 800, 400)]);
         let first = build_transcript_rows(&tab, 80);
         let first_top = first.images[0].top_row;
         let first_rows = first.images[0].reserved_rows;
 
-        tab.streaming = Some("streaming answer text".to_string());
+        tab.session_mut().append_delta("streaming answer text");
         let second = build_transcript_rows(&tab, 80);
 
         assert_eq!(second.images[0].top_row, first_top);
@@ -2134,12 +2172,7 @@ mod tests {
 
     fn tool_tab(card: ToolCard) -> AgentTab {
         let mut tab = AgentTab::new("main", "main");
-        let index = tab.blocks.len();
-        tab.blocks.push(super::super::TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: String::new(),
-        });
-        tab.tool_cards.insert(index, card);
+        tab.session_mut().push_tool_card(card, String::new());
         tab
     }
 
@@ -2201,12 +2234,7 @@ mod tests {
     fn run_tab(cards: Vec<ToolCard>) -> AgentTab {
         let mut tab = AgentTab::new("main", "main");
         for card in cards {
-            let index = tab.blocks.len();
-            tab.blocks.push(super::super::TranscriptBlock {
-                kind: BlockKind::Tool,
-                body: String::new(),
-            });
-            tab.tool_cards.insert(index, card);
+            tab.session_mut().push_tool_card(card, String::new());
         }
         tab
     }
@@ -2217,17 +2245,10 @@ mod tests {
             quiet_card("call-a", "cargo test", 2, 300),
             quiet_card("call-b", "rg --files", 24, 400),
         ]);
-        tab.blocks.push(super::super::TranscriptBlock {
-            kind: BlockKind::Assistant,
-            body: "between them".to_string(),
-        });
-        let index = tab.blocks.len();
-        tab.blocks.push(super::super::TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: String::new(),
-        });
-        tab.tool_cards
-            .insert(index, quiet_card("call-c", "git status", 2, 500));
+        tab.session_mut()
+            .push_block(BlockKind::Assistant, "between them".to_string());
+        tab.session_mut()
+            .push_tool_card(quiet_card("call-c", "git status", 2, 500), String::new());
 
         let artifact = build_transcript_rows(&tab, 80);
         let rows = artifact.plain_rows();
@@ -2300,7 +2321,7 @@ mod tests {
             "{busy_rows:#?}"
         );
 
-        tab.expanded_calls.insert("call-a".to_string());
+        tab.session_mut().expand_call("call-a".to_string());
         let expanded = build_transcript_rows(&tab, 100).plain_rows();
         assert!(
             expanded.iter().any(|row| row.contains("$ cargo test")),
@@ -2337,7 +2358,7 @@ mod tests {
             .expect("failed row stays expandable");
         assert_eq!(expand.rect.height, 1);
 
-        tab.expanded_calls.insert("call-b".to_string());
+        tab.session_mut().expand_call("call-b".to_string());
         let reopened = build_transcript_rows(&tab, 100);
         assert!(
             reopened
@@ -2358,8 +2379,8 @@ mod tests {
             quiet_card("call-a", "first command", 2, 300),
             quiet_card("call-b", "second command", 2, 400),
         ]);
-        tab.expanded_calls.insert("call-a".to_string());
-        tab.expanded_calls.insert("call-b".to_string());
+        tab.session_mut().expand_call("call-a".to_string());
+        tab.session_mut().expand_call("call-b".to_string());
 
         let artifact = build_transcript_rows(&tab, 100);
         let rows = artifact.plain_rows();
@@ -2384,10 +2405,8 @@ mod tests {
             "$ cargo test\n  ✓ exit 0 · 120 bytes · 2 lines",
             "$ rg --files\n  ✖ exit 1 · 40 bytes · 0 lines",
         ] {
-            tab.blocks.push(super::super::TranscriptBlock {
-                kind: BlockKind::Tool,
-                body: body.to_string(),
-            });
+            tab.session_mut()
+                .push_block(BlockKind::Tool, body.to_string());
         }
 
         let artifact = build_transcript_rows(&tab, 100);
@@ -2409,7 +2428,7 @@ mod tests {
             "a replayed row can reveal its persisted body"
         );
 
-        tab.expanded_calls.insert("block:0".to_string());
+        tab.session_mut().expand_call("block:0".to_string());
         let expanded = build_transcript_rows(&tab, 100);
         assert!(
             expanded
@@ -2448,7 +2467,7 @@ mod tests {
         );
 
         for index in 0..5 {
-            tab.expanded_calls.insert(format!("call-{index}"));
+            tab.session_mut().expand_call(format!("call-{index}"));
         }
         let expanded = build_transcript_rows(&tab, 100);
         assert!(
@@ -2465,7 +2484,7 @@ mod tests {
             quiet_card("call-a", "first command", 2, 300),
             quiet_card("call-b", "second command", 2, 400),
         ]);
-        tab.expanded_calls.insert("call-a".to_string());
+        tab.session_mut().expand_call("call-a".to_string());
 
         let artifact = build_transcript_rows(&tab, 100);
         let rows = artifact.plain_rows();
@@ -2515,7 +2534,7 @@ mod tests {
             folded.plain_rows()
         );
 
-        tab.expanded_calls.insert("call-0".to_string());
+        tab.session_mut().expand_call("call-0".to_string());
         let expanded = build_transcript_rows(&tab, width);
         assert!(
             expanded.rows.iter().all(|row| row.text.width() <= width),
@@ -2722,7 +2741,9 @@ mod tests {
         assert!(!collapsed.contains('╭'), "{collapsed}");
 
         let mut expanded = tool_tab(running);
-        expanded.expanded_calls.insert("call-running".to_string());
+        expanded
+            .session_mut()
+            .expand_call("call-running".to_string());
         let running_rows = build_transcript_rows(&expanded, 80).plain_rows().join("\n");
         assert!(running_rows.contains('╭'), "{running_rows}");
         assert!(running_rows.contains("● running 1.0s"), "{running_rows}");
@@ -2738,7 +2759,9 @@ mod tests {
         assert!(!collapsed.contains('╭'), "{collapsed}");
 
         let mut expanded = tool_tab(failed);
-        expanded.expanded_calls.insert("call-failed".to_string());
+        expanded
+            .session_mut()
+            .expand_call("call-failed".to_string());
         let failed_rows = build_transcript_rows(&expanded, 80).plain_rows().join("\n");
         assert!(failed_rows.contains('╭'), "{failed_rows}");
         assert!(failed_rows.contains("✖ exit 101 · 1.0s"), "{failed_rows}");
@@ -2751,7 +2774,8 @@ mod tests {
             .with_fixed_elapsed(Duration::from_millis(300));
         card.finish(outcome_with_lines(&numbered_lines(3), 0));
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-expanded-quiet".to_string());
+        tab.session_mut()
+            .expand_call("call-expanded-quiet".to_string());
 
         let artifact = build_transcript_rows(&tab, 80);
         let visible = artifact.plain_rows().join("\n");
@@ -2773,7 +2797,8 @@ mod tests {
             .with_fixed_elapsed(Duration::from_millis(300));
         card.finish(outcome_with_lines(&[], 0));
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-empty-expanded".to_string());
+        tab.session_mut()
+            .expand_call("call-empty-expanded".to_string());
 
         let artifact = build_transcript_rows(&tab, 80);
         assert!(artifact.plain_rows().join("\n").contains("collapse"));
@@ -2805,7 +2830,7 @@ mod tests {
                 }
         }));
 
-        tab.expanded_calls.insert("call-1".to_string());
+        tab.session_mut().expand_call("call-1".to_string());
         let expanded = build_transcript_rows(&tab, 80).plain_rows().join("\n");
         assert!(expanded.contains("line 0"), "{expanded}");
         assert!(expanded.contains("line 29"), "{expanded}");
@@ -2819,7 +2844,7 @@ mod tests {
             ToolCard::new("call-1", "seq 30", 120).with_fixed_elapsed(Duration::from_millis(1200));
         card.finish(outcome_with_lines(&lines, 0));
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-1".to_string());
+        tab.session_mut().expand_call("call-1".to_string());
 
         let artifact = build_transcript_rows(&tab, 80);
         let visible = artifact.plain_rows().join("\n");
@@ -2841,7 +2866,7 @@ mod tests {
         let card =
             ToolCard::new("call-9", command, 120).with_fixed_elapsed(Duration::from_millis(500));
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-9".to_string());
+        tab.session_mut().expand_call("call-9".to_string());
 
         let artifact = build_transcript_rows(&tab, 80);
         let copied = artifact
@@ -2864,7 +2889,7 @@ mod tests {
         let card =
             ToolCard::new("call-2", "sleep 2", 30).with_fixed_elapsed(Duration::from_millis(1200));
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-2".to_string());
+        tab.session_mut().expand_call("call-2".to_string());
 
         let visible = build_transcript_rows(&tab, 80).plain_rows().join("\n");
         assert!(
@@ -2885,7 +2910,7 @@ mod tests {
         assert!(!collapsed.contains("boom"), "{collapsed}");
 
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-3".to_string());
+        tab.session_mut().expand_call("call-3".to_string());
         let visible = build_transcript_rows(&tab, 80).plain_rows().join("\n");
         assert!(visible.contains("✖ exit 101 · 2.5s"), "{visible}");
         assert!(visible.contains("boom"), "{visible}");
@@ -2897,7 +2922,7 @@ mod tests {
             ToolCard::new("call-huge", "seq 30", 120).with_fixed_elapsed(Duration::from_secs(1));
         card.finish(outcome_with_lines(&numbered_lines(30), 101));
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-huge".to_string());
+        tab.session_mut().expand_call("call-huge".to_string());
 
         let artifact = build_transcript_rows(&tab, 120);
         let visible = artifact.plain_rows().join("\n");
@@ -2914,7 +2939,7 @@ mod tests {
             ToolCard::new("call-tail", "seq 10", 120).with_fixed_elapsed(Duration::from_secs(1));
         card.finish(outcome_with_lines(&numbered_lines(10), 101));
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-tail".to_string());
+        tab.session_mut().expand_call("call-tail".to_string());
 
         let artifact = build_transcript_rows(&tab, 120);
         let visible = artifact.plain_rows().join("\n");
@@ -2939,7 +2964,8 @@ mod tests {
                 }
         }));
 
-        tab.expanded_calls.insert("call-tail-toggle".to_string());
+        tab.session_mut()
+            .expand_call("call-tail-toggle".to_string());
         let artifact = build_transcript_rows(&tab, 120);
         let visible = artifact.plain_rows().join("\n");
         assert!(visible.contains("line 0"), "{visible}");
@@ -2962,7 +2988,7 @@ mod tests {
         outcome.path = Some(PathBuf::from("/tmp/session/output/42.log"));
         card.finish(outcome);
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-pointer".to_string());
+        tab.session_mut().expand_call("call-pointer".to_string());
 
         let visible = build_transcript_rows(&tab, 120).plain_rows().join("\n");
         assert!(
@@ -2981,7 +3007,8 @@ mod tests {
             .with_fixed_elapsed(Duration::from_secs(1));
         card.finish(outcome_with_lines(&[], 101));
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-empty-failure".to_string());
+        tab.session_mut()
+            .expand_call("call-empty-failure".to_string());
 
         let artifact = build_transcript_rows(&tab, 120);
         let rows = artifact.plain_rows();
@@ -3002,7 +3029,7 @@ mod tests {
             .with_fixed_elapsed(Duration::from_secs(1));
         card.finish(outcome_with_lines(std::slice::from_ref(&long), 101));
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-long-tail".to_string());
+        tab.session_mut().expand_call("call-long-tail".to_string());
 
         let width = 60;
         let artifact = build_transcript_rows(&tab, width);
@@ -3023,7 +3050,7 @@ mod tests {
         let card =
             ToolCard::new("call-4", "sleep 2", 30).with_fixed_elapsed(Duration::from_millis(1200));
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-4".to_string());
+        tab.session_mut().expand_call("call-4".to_string());
 
         let rows = build_transcript_rows(&tab, 80).plain_rows();
         let headers: Vec<&String> = rows.iter().filter(|row| row.contains("⌘ bash")).collect();
@@ -3041,7 +3068,7 @@ mod tests {
             .with_fixed_elapsed(Duration::from_secs(1));
         card.finish(outcome_with_lines(std::slice::from_ref(&long), 0));
         let mut tab = tool_tab(card);
-        tab.expanded_calls.insert("call-long".to_string());
+        tab.session_mut().expand_call("call-long".to_string());
 
         let width = 60;
         let rows = build_transcript_rows(&tab, width).plain_rows();
@@ -3088,9 +3115,9 @@ mod tests {
             .with_fixed_elapsed(Duration::from_secs(1));
         card.finish(outcome_with_lines(&["boom".to_string()], 101));
         let mut tab = tool_tab(card.clone());
-        tab.retry_calls
-            .insert("call-retry-narrow".into(), retry_from(&card));
-        tab.expanded_calls.insert("call-retry-narrow".to_string());
+        tab.session_mut().record_retry(retry_from(&card));
+        tab.session_mut()
+            .expand_call("call-retry-narrow".to_string());
 
         let visible = build_transcript_rows(&tab, 50).plain_rows().join("\n");
         assert!(visible.contains("↻ retry"), "{visible}");
@@ -3120,8 +3147,8 @@ mod tests {
             .all(|hitbox| !matches!(hitbox.action, HitboxAction::Retry { .. })));
         assert!(!artifact.plain_rows().join("\n").contains("retry"));
 
-        tab.retry_calls.insert("call-1".into(), retry_from(&failed));
-        tab.expanded_calls.insert("call-1".to_string());
+        tab.session_mut().record_retry(retry_from(&failed));
+        tab.session_mut().expand_call("call-1".to_string());
         let artifact = build_transcript_rows(&tab, 80);
         assert!(artifact.plain_rows().join("\n").contains("↻ retry"));
         assert!(artifact.hitboxes.iter().any(|hitbox| {
@@ -3138,9 +3165,9 @@ mod tests {
             ToolCard::new("call-1", "cargo test", 30).with_fixed_elapsed(Duration::from_secs(1));
         failed.finish(outcome_with_lines(&["boom".to_string()], 101));
         let mut tab = tool_tab(failed.clone());
-        tab.retry_calls.insert("call-1".into(), retry_from(&failed));
+        tab.session_mut().record_retry(retry_from(&failed));
         tab.cancel = Some(tokio_util::sync::CancellationToken::new());
-        tab.expanded_calls.insert("call-1".to_string());
+        tab.session_mut().expand_call("call-1".to_string());
 
         let artifact = build_transcript_rows(&tab, 80);
         assert!(artifact
