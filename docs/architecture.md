@@ -39,6 +39,7 @@ architecture as implemented; product behavior lives in
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
+| `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | agent loop, turn state, streaming, interrupt, isolated compaction summary call and retry disposition |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
@@ -857,7 +858,18 @@ and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
 `WorkingContext::begin_compaction`/`finish_compaction` own validation, race
 checks, archive and file effects, state reset, and the `ContextCompacted` audit
 event; the agent only supplies the isolated summary result and handles its
-retry/disposition. Concurrent model edits or in-memory conversation mutations
+retry/disposition. Ordinary turns and isolated compaction-summary requests share
+one provider-stream consumption path in `src/stream_collector.rs`.
+`collect_stream` owns channel setup, spawning the provider task, cancellation,
+the post-cancel join timeout (aborting a provider that does not stop), and
+round-end classification. Its explicit `CollectorMode` carries consumer-specific
+behavior: ordinary turns forward live `TextDelta`/`Usage` events to the UI and
+ignore refusal/completion markers, while summaries record refusal and `Done`
+and identify their stream errors as summary-call failures. In both modes
+cancellation marks the round interrupted, a failed stream or provider task
+becomes a failed round, and a provider that does not stop within the join
+timeout after cancellation is aborted and reported through the round's existing
+failure/interruption path. Concurrent model edits or in-memory conversation mutations
 during the summary call win: every `Conversation` mutation advances the
 generation, so compaction detects the race without any explicit bump and
 discards its result without archiving or replacing, and the next loop iteration

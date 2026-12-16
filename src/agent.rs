@@ -39,11 +39,14 @@ use crate::estimator::{
     context_threshold, estimate_messages_tokens,
 };
 use crate::provider::{
-    is_provider_context_overflow, ChatMessage, Provider, ProviderRequest, Role, StreamEvent,
-    ToolCall, ToolDefinition, Usage, UsagePurpose,
+    is_provider_context_overflow, ChatMessage, Provider, ProviderRequest, Role, ToolCall,
+    ToolDefinition, Usage, UsagePurpose,
 };
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent};
+use crate::stream_collector::{
+    collect_stream, CollectedStream, CollectorMode, RoundEnd, StreamSink,
+};
 use crate::working_context::{
     CompactionBegin, CompactionOutcome, CompactionSummary, EditOutcome, WorkingContext,
 };
@@ -119,6 +122,21 @@ const INTERRUPTED_NOTICE: &str = "interrupted";
 /// The marker appended to a committed segment on the interruption path. The
 /// bracket keeps it readable as markup rather than as something the model said.
 const INTERRUPTED_MARKER: &str = "[interrupted]";
+
+/// Forwards live turn stream events to the UI event channel.
+struct TurnEventSink<'a> {
+    events: &'a mpsc::UnboundedSender<AgentEvent>,
+}
+
+impl StreamSink for TurnEventSink<'_> {
+    fn text_delta(&mut self, delta: String) {
+        let _ = self.events.send(AgentEvent::TextDelta(delta));
+    }
+
+    fn usage(&mut self, usage: Usage) {
+        let _ = self.events.send(AgentEvent::Usage(usage));
+    }
+}
 
 /// A running (or finished) turn.
 pub struct AgentHandle {
@@ -478,17 +496,6 @@ async fn run_turn(
     state.busy = false;
 }
 
-/// How one provider round trip ended, before post-round bookkeeping.
-enum RoundEnd {
-    /// The stream and provider task completed normally.
-    Completed,
-    /// The user cancelled the turn.
-    Interrupted,
-    /// The round failed; `interrupted` distinguishes a failed cancellation
-    /// timeout from an ordinary provider/stream failure.
-    Failed { interrupted: bool, message: String },
-}
-
 enum RoundDisposition {
     Continue,
     Done,
@@ -671,85 +678,21 @@ async fn drive_turn(
             tools: vec![bash_tool()],
         };
 
-        let (stream_tx, mut stream_rx) = mpsc::channel::<anyhow::Result<StreamEvent>>(64);
-        let provider_for_task = provider.clone();
-        let cancel_for_task = cancel.clone();
-        let request_for_task = request.clone();
-        let mut task = tokio::spawn(async move {
-            provider_for_task
-                .stream(request_for_task, stream_tx, cancel_for_task)
-                .await
-        });
-
-        let mut text = String::new();
-        let mut calls: Vec<ToolCall> = Vec::new();
-        let mut usage: Option<Usage> = None;
-        let mut interrupted = false;
-        let mut stream_error: Option<String> = None;
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    interrupted = true;
-                    break;
-                }
-                item = stream_rx.recv() => {
-                    match item {
-                        None => break,
-                        Some(Ok(StreamEvent::TextDelta(delta))) => {
-                            text.push_str(&delta);
-                            let _ = tx.send(AgentEvent::TextDelta(delta));
-                        }
-                        Some(Ok(StreamEvent::Refusal(_))) => {
-                            // Refusal events are consumed only by isolated
-                            // compaction-summary validation; normal turns keep
-                            // their prior behavior and do not surface refusal
-                            // text as assistant output.
-                        }
-                        Some(Ok(StreamEvent::ToolCall(call))) => calls.push(call),
-                        Some(Ok(StreamEvent::Usage(reported))) => {
-                            // Gateways may repeat cumulative usage per chunk;
-                            // keep only the latest snapshot for this round and
-                            // apply it once after the round finishes.
-                            usage = Some(reported);
-                            let _ = tx.send(AgentEvent::Usage(reported));
-                        }
-                        Some(Ok(StreamEvent::Done)) => {}
-                        Some(Err(error)) => {
-                            stream_error = Some(format!("provider stream error: {error:#}"));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let task_result = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
-        // The stream may end (its sender drops) in the same tick the token
-        // fires. Treat an already-cancelled turn as interrupted either way.
-        let interrupted = interrupted || cancel.is_cancelled();
-        let end = match task_result {
-            Err(_) => {
-                task.abort();
-                RoundEnd::Failed {
-                    interrupted,
-                    message: "provider stream did not stop after cancellation".to_string(),
-                }
-            }
-            Ok(_) if interrupted => RoundEnd::Interrupted,
-            Ok(_) if stream_error.is_some() => RoundEnd::Failed {
-                interrupted: false,
-                message: stream_error.expect("checked above"),
-            },
-            Ok(Ok(Ok(()))) => RoundEnd::Completed,
-            Ok(Ok(Err(error))) => RoundEnd::Failed {
-                interrupted: false,
-                message: format!("provider error: {error:#}"),
-            },
-            Ok(Err(join_error)) => RoundEnd::Failed {
-                interrupted: false,
-                message: format!("provider task failed: {join_error}"),
-            },
+        let CollectedStream {
+            text,
+            calls,
+            usage,
+            end,
+            ..
+        } = {
+            let mut sink = TurnEventSink { events: tx };
+            collect_stream(
+                &provider,
+                request,
+                cancel,
+                CollectorMode::Turn { sink: &mut sink },
+            )
+            .await
         };
 
         if let RoundEnd::Failed { message, .. } = &end {
@@ -915,71 +858,24 @@ async fn request_summary(
         messages: vec![ChatMessage::text(Role::User, input)],
         tools: Vec::new(),
     };
-    let (stream_tx, mut stream_rx) = mpsc::channel::<anyhow::Result<StreamEvent>>(64);
-    let provider_for_task = provider.clone();
-    let cancel_for_task = cancel.clone();
-    let mut task = tokio::spawn(async move {
-        provider_for_task
-            .stream(request, stream_tx, cancel_for_task)
-            .await
-    });
-
-    let mut run = CompactionSummary {
-        text: String::new(),
-        usage: None,
-        completed: false,
-        called_tools: false,
-        refused: false,
-        interrupted: false,
-        error: None,
+    let collected = collect_stream(provider, request, cancel, CollectorMode::Summary).await;
+    let (interrupted, error) = match collected.end {
+        RoundEnd::Completed => (false, None),
+        RoundEnd::Interrupted => (true, None),
+        RoundEnd::Failed {
+            interrupted,
+            message,
+        } => (interrupted, Some(message)),
     };
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                run.interrupted = true;
-                break;
-            }
-            item = stream_rx.recv() => {
-                match item {
-                    None => break,
-                    Some(Ok(StreamEvent::TextDelta(delta))) => run.text.push_str(&delta),
-                    Some(Ok(StreamEvent::Refusal(_))) => {
-                        run.refused = true;
-                    }
-                    Some(Ok(StreamEvent::ToolCall(_))) => run.called_tools = true,
-                    Some(Ok(StreamEvent::Usage(reported))) => run.usage = Some(reported),
-                    Some(Ok(StreamEvent::Done)) => run.completed = true,
-                    Some(Err(error)) => {
-                        run.error = Some(format!("summary provider stream error: {error:#}"));
-                        break;
-                    }
-                }
-            }
-        }
+    CompactionSummary {
+        text: collected.text,
+        usage: collected.usage,
+        completed: collected.completed,
+        called_tools: !collected.calls.is_empty(),
+        refused: collected.refused,
+        interrupted,
+        error,
     }
-
-    let task_result = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
-    match task_result {
-        Err(_) => {
-            task.abort();
-            if run.error.is_none() && !run.interrupted {
-                run.error =
-                    Some("summary provider stream did not stop after cancellation".to_string());
-            }
-        }
-        Ok(Err(join_error)) => {
-            run.error = Some(format!("summary provider task failed: {join_error}"));
-        }
-        Ok(Ok(Err(error))) => {
-            run.error = Some(format!("summary provider error: {error:#}"));
-        }
-        Ok(Ok(Ok(()))) => {}
-    }
-    if cancel.is_cancelled() {
-        run.interrupted = true;
-    }
-    run
 }
 
 /// Attempts last-resort compaction through the working-context module.
@@ -1310,6 +1206,7 @@ mod tests {
     use crate::config::{ProviderConfig, WireFormat};
     use crate::estimator::estimate_text_tokens;
     use crate::meter::HARNESS_PREFIX;
+    use crate::provider::StreamEvent;
     use crate::sandbox::Posture;
 
     struct Harness {
@@ -5104,6 +5001,10 @@ mod tests {
                     StreamEvent::Refusal("I cannot help with that".to_string()),
                     StreamEvent::Done,
                 ]),
+            ),
+            (
+                "provider-error",
+                Script::Error("summary provider failed".to_string()),
             ),
             (
                 "tool-calling",
