@@ -12,7 +12,7 @@ use ratatui::style::Style;
 
 use super::theme;
 use super::transcript::{tool_block_body, tool_call_failed, RetryCall, ToolCard};
-use crate::agent::AgentEvent;
+use crate::agent::{AgentEvent, INTERRUPTED_NOTICE};
 use crate::attachment::Attachment;
 use crate::bash::BashOutcome;
 use crate::provider::{Usage, UsagePurpose};
@@ -203,6 +203,17 @@ impl<'a> TabSessionSnapshot<'a> {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TelemetrySeed {
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cached_tokens: Option<u64>,
+    pub context_used: usize,
+    pub turns_used: u32,
+    pub elapsed: Duration,
+}
+
 /// The privately owned transcript state of one agent tab.
 #[derive(Debug, Clone)]
 pub struct TabSession {
@@ -340,7 +351,7 @@ impl TabSession {
                 outcome.scroll = true;
             }
             AgentEvent::Notice(message) => {
-                if message == "interrupted" {
+                if message == INTERRUPTED_NOTICE {
                     outcome.interrupted = true;
                 }
                 self.record_notice(message.clone());
@@ -351,9 +362,7 @@ impl TabSession {
                 if let Some(turns) = runtime_turns {
                     self.turns_used = turns;
                 }
-                if let Some(started) = self.run_started {
-                    self.elapsed = Some(now.saturating_duration_since(started));
-                }
+                self.refresh_elapsed(now);
                 self.finish_turn();
                 outcome.scroll = true;
                 outcome.turn_finished = true;
@@ -362,10 +371,16 @@ impl TabSession {
         outcome
     }
 
+    fn refresh_elapsed(&mut self, now: Instant) {
+        if let Some(started) = self.run_started {
+            self.elapsed = Some(now.saturating_duration_since(started));
+        }
+    }
+
     fn record_usage(&mut self, usage: Usage, purpose: UsagePurpose, now: Instant) {
-        let started = *self.run_started.get_or_insert(now);
+        self.run_started.get_or_insert(now);
         self.usage_reported = true;
-        self.elapsed = Some(now.saturating_duration_since(started));
+        self.refresh_elapsed(now);
         self.tokens_in = self.tokens_in.saturating_add(usage.input_tokens);
         self.tokens_out = self.tokens_out.saturating_add(usage.output_tokens);
         if let Some(cached) = usage.cached_tokens {
@@ -377,21 +392,13 @@ impl TabSession {
     }
 
     #[cfg(test)]
-    pub(crate) fn seed_telemetry(
-        &mut self,
-        tokens_in: u64,
-        tokens_out: u64,
-        cached_tokens: Option<u64>,
-        context_used: usize,
-        turns_used: u32,
-        elapsed: Duration,
-    ) {
-        self.tokens_in = tokens_in;
-        self.tokens_out = tokens_out;
-        self.cached_tokens = cached_tokens;
-        self.context_used = context_used;
-        self.turns_used = turns_used;
-        self.elapsed = Some(elapsed);
+    pub(crate) fn seed_telemetry(&mut self, seed: TelemetrySeed) {
+        self.tokens_in = seed.tokens_in;
+        self.tokens_out = seed.tokens_out;
+        self.cached_tokens = seed.cached_tokens;
+        self.context_used = seed.context_used;
+        self.turns_used = seed.turns_used;
+        self.elapsed = Some(seed.elapsed);
         self.usage_reported = true;
     }
 
@@ -1131,7 +1138,7 @@ mod tests {
         assert_eq!(session.snapshot().activity_line(), Some("boom"));
 
         let interrupted = session.apply_event(
-            AgentEvent::Notice("interrupted".to_string()),
+            AgentEvent::Notice(INTERRUPTED_NOTICE.to_string()),
             Instant::now(),
             None,
         );
@@ -1139,10 +1146,10 @@ mod tests {
         assert!(interrupted.scroll);
         assert_eq!(
             interrupted.status,
-            Some(TabEventStatus::Notice("interrupted".to_string()))
+            Some(TabEventStatus::Notice(INTERRUPTED_NOTICE.to_string()))
         );
         assert_eq!(session.snapshot().blocks[1].kind, BlockKind::Notice);
-        assert_eq!(session.snapshot().activity_line(), Some("interrupted"));
+        assert_eq!(session.snapshot().activity_line(), Some(INTERRUPTED_NOTICE));
 
         let notice = session.apply_event(
             AgentEvent::Notice("turn cap reached".to_string()),

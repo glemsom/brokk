@@ -2708,12 +2708,6 @@ impl App {
     /// Applies one agent event for the tab with stable identity `id` to the UI
     /// state. Late events for a removed tab are ignored.
     pub fn apply_agent_event(&mut self, id: TabId, event: AgentEvent) {
-        if matches!(event, AgentEvent::Done) && self.closing_tabs.contains(&id) {
-            // The cancelled turn settled: remove the tab now and skip the
-            // normal Done path so no queued follow-up can be dispatched.
-            self.remove_tab(id);
-            return;
-        }
         let Some(index) = self.tab_index(id) else {
             return;
         };
@@ -2726,6 +2720,12 @@ impl App {
             self.tabs[index]
                 .session_mut()
                 .apply_event(event, Instant::now(), runtime_turns);
+        if outcome.turn_finished && self.closing_tabs.contains(&id) {
+            // The cancelled turn settled: remove the tab now and skip the
+            // normal completion path so no queued follow-up can be dispatched.
+            self.remove_tab(id);
+            return;
+        }
         if is_active {
             if let Some(status) = outcome.status {
                 match status {
@@ -4101,6 +4101,7 @@ fn skill_block_body(skill: &Skill) -> String {
 mod tests {
     use super::*;
     use crate::provider::{Provider, ProviderRequest, StreamEvent, ToolCall};
+    use crate::tui::tab_session::TelemetrySeed;
     use crate::tui::transcript::{RetryCall, ToolCard};
     use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::backend::TestBackend;
@@ -7909,7 +7910,7 @@ mod tests {
         let events = drain_turn(&mut app, &mut rx).await;
         assert!(
             events.iter().any(
-                |event| matches!(event, AgentEvent::Notice(message) if message == "interrupted")
+                |event| matches!(event, AgentEvent::Notice(message) if message == crate::agent::INTERRUPTED_NOTICE)
             ),
             "{events:?}"
         );
@@ -7983,7 +7984,7 @@ mod tests {
         );
         app.apply_agent_event(
             app.tabs[0].id,
-            AgentEvent::Notice("interrupted".to_string()),
+            AgentEvent::Notice(crate::agent::INTERRUPTED_NOTICE.to_string()),
         );
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
 
@@ -8002,7 +8003,8 @@ mod tests {
             .transcript_snapshot()
             .blocks
             .iter()
-            .any(|block| block.kind == BlockKind::Notice && block.body == "interrupted"));
+            .any(|block| block.kind == BlockKind::Notice
+                && block.body == crate::agent::INTERRUPTED_NOTICE));
         assert!(app.tabs[0].cancel.is_none());
     }
 
@@ -8240,7 +8242,7 @@ mod tests {
         app.tabs[0].cancel = None;
         app.apply_agent_event(
             app.tabs[0].id,
-            AgentEvent::Notice("interrupted".to_string()),
+            AgentEvent::Notice(crate::agent::INTERRUPTED_NOTICE.to_string()),
         );
         app.apply_agent_event(app.tabs[0].id, AgentEvent::Done);
         assert_eq!(app.chrome_state(), ChromeState::Interrupted);
@@ -9105,14 +9107,14 @@ mod tests {
             "$ rg --files\n  ✓ exit 0 · 812 bytes · 24 lines\n  src/main.rs\n  src/tui/mod.rs"
                 .to_string(),
         );
-        app.tabs[0].session_mut().seed_telemetry(
-            46_900,
-            8_200,
-            Some(40_600),
-            55_100,
-            14,
-            Duration::from_secs(10),
-        );
+        app.tabs[0].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 46_900,
+            tokens_out: 8_200,
+            cached_tokens: Some(40_600),
+            context_used: 55_100,
+            turns_used: 14,
+            elapsed: Duration::from_secs(10),
+        });
         app.tabs[0].turn_cap = 50;
         app
     }
@@ -10368,7 +10370,10 @@ mod tests {
         app.activate_tab(1);
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
         app.activate_tab(0);
-        app.apply_agent_event(id, AgentEvent::Notice("interrupted".to_string()));
+        app.apply_agent_event(
+            id,
+            AgentEvent::Notice(crate::agent::INTERRUPTED_NOTICE.to_string()),
+        );
         app.apply_agent_event(id, AgentEvent::Done);
         app.apply_subagent_event(SubagentUiEvent::Finished {
             id: job.to_string(),
@@ -10578,7 +10583,10 @@ mod tests {
         let id = app.tabs[1].id;
         app.activate_tab(1);
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
-        app.apply_agent_event(id, AgentEvent::Notice("interrupted".to_string()));
+        app.apply_agent_event(
+            id,
+            AgentEvent::Notice(crate::agent::INTERRUPTED_NOTICE.to_string()),
+        );
         app.apply_agent_event(id, AgentEvent::Done);
         app.apply_subagent_event(SubagentUiEvent::Finished {
             id: "job-rejected".to_string(),
@@ -10839,6 +10847,28 @@ mod tests {
             None
         );
         assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn closing_tab_done_uses_tab_session_outcome_and_discards_queued_followup() {
+        let mut app = sample_app();
+        let info = subagent_info(&app, "job-closing-outcome", "worker");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        let tab_id = app.tabs[1].id;
+        app.tabs[1]
+            .queue
+            .push_back(QueuedMessage::text("must not dispatch"));
+        app.tabs[1].job_finished = true;
+        app.closing_tabs.insert(tab_id);
+
+        app.apply_agent_event(tab_id, AgentEvent::Done);
+
+        assert_eq!(app.tab_index(tab_id), None);
+        assert!(
+            app.pending_dispatches.is_empty(),
+            "closing Done is applied through the tab-session outcome and skips dispatch"
+        );
+        assert_eq!(app.tabs.len(), 1);
     }
 
     #[test]

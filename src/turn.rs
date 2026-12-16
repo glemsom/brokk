@@ -12,7 +12,7 @@ use anyhow::anyhow;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{AgentEvent, AgentHandle, AgentParams};
+use crate::agent::{AgentEvent, AgentHandle, AgentParams, INTERRUPTED_NOTICE};
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::compaction;
 use crate::config::ProviderConfig;
@@ -34,9 +34,6 @@ use crate::stream_collector::{
 use crate::working_context::{
     CompactionBegin, CompactionOutcome, CompactionSummary, EditOutcome, WorkingContext,
 };
-
-/// The emitted notice that marks a turn stopped early (Esc).
-const INTERRUPTED_NOTICE: &str = "interrupted";
 
 /// The marker appended to a committed segment on the interruption path. The
 /// bracket keeps it readable as markup rather than as something the model said.

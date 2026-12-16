@@ -1024,20 +1024,22 @@ telemetry code. Transcript rendering (`transcript::build_transcript_rows_from_sn
 builds its artifact from the snapshot plus the tab's busy bit, and mission
 cards read the same snapshot for status, activity, and telemetry.
 
-Every agent event enters `TabSession::apply_event`; the shell no longer
-matches event variants against tab fields. `TabEventOutcome` carries the
-app-level effects the shell still owns: footer status kind/text, active-tab
-scroll request, interrupt-notice chrome flag, turn-completion marker for queue
-dispatch and auto-close eligibility, and a committed assistant block needing
-local markdown-image attachment. Turn events apply streamed text, assistant
+Every agent event enters `TabSession::apply_event`, including a closing tab's
+completion event; the shell applies the returned outcome rather than matching
+events against tab fields. `TabEventOutcome` carries the app-level effects the
+shell owns: footer status kind/text, active-tab scroll request, interrupt-notice
+chrome flag, turn-completion marker for queue dispatch, closing-tab removal,
+and auto-close eligibility, and a committed assistant block needing local
+markdown-image attachment. Turn events apply streamed text, assistant
 completion, tool cards/retries/activity, errors, notices, completion, turn
 counts, and usage. Usage accumulates `tokens_in`/`tokens_out`/`cached_tokens`
 with saturating adds, updates elapsed from the turn's start anchor, sets the
 context gauge only for `UsagePurpose::Normal`, and still adds compaction spend
 totals without overwriting the task context gauge. `AgentEvent::Done` uses the
 runtime turn total when supplied and updates elapsed; `begin_turn` anchors the
-elapsed window and marks the tab running. Frozen model, context-window, and
-turn-cap fields remain on `AgentTab` for the telemetry-unification slice.
+elapsed window and marks the tab running. Model, context-window, and turn-cap
+fields live on `AgentTab`; the event-updated usage counters and elapsed window
+live in `TabSession`.
 
 Every mutation goes through `TabSession`; operations that change transcript
 state advance `revision`, while no-op operations (unknown tool-call completion,
@@ -1048,11 +1050,11 @@ legacy welcome clear; `remove_first_block` drops stale index-0 entries and
 rebases all index-keyed state (including `block:<index>` expansion keys).
 `undo_user_block` retains the legacy failed-submit restore behavior (pop the
 matching block only, without touching attachments or revision). `AgentTab`
-keeps tab identity, runtime, cancellation, queue, and frozen telemetry fields
-and exposes `session_mut()` for mutations and `transcript_snapshot()` for reads.
-Behavior tests for every event variant, usage accumulation, streaming,
-completion, tool cards, retries, attachments, expansion, activity, status, and
-revision live beside the module.
+keeps tab identity, runtime, cancellation, queue, model, context-window, and
+turn-cap fields and exposes `session_mut()` for mutations and
+`transcript_snapshot()` for reads. Behavior tests for every event variant,
+usage accumulation, streaming, completion, tool cards, retries, attachments,
+expansion, activity, status, and revision live beside the module.
 
 ### tui
 

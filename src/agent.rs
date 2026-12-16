@@ -43,6 +43,9 @@ pub struct AgentParams {
     pub skills_catalog: String,
 }
 
+/// The notice emitted when a turn is interrupted (Esc).
+pub const INTERRUPTED_NOTICE: &str = "interrupted";
+
 /// Events streamed to the UI for one turn.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
@@ -1395,12 +1398,12 @@ mod tests {
 
         assert!(events.contains(&AgentEvent::TextDelta("partial answer".to_string())));
         assert!(events.contains(&AgentEvent::AssistantComplete("partial answer".to_string())));
-        assert!(events.contains(&AgentEvent::Notice("interrupted".to_string())));
+        assert!(events.contains(&AgentEvent::Notice(INTERRUPTED_NOTICE.to_string())));
         assert_eq!(events.last(), Some(&AgentEvent::Done));
 
         let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
         assert!(transcript.contains("partial answer"), "{transcript}");
-        assert!(transcript.contains("interrupted"), "{transcript}");
+        assert!(transcript.contains(INTERRUPTED_NOTICE), "{transcript}");
         assert!(!runtime.is_busy());
     }
 
@@ -1446,7 +1449,7 @@ mod tests {
             .expect("tool outcome");
         assert!(outcome.interrupted);
         assert!(outcome.output.contains("partial"), "{:?}", outcome.output);
-        assert!(events.contains(&AgentEvent::Notice("interrupted".to_string())));
+        assert!(events.contains(&AgentEvent::Notice(INTERRUPTED_NOTICE.to_string())));
         assert_eq!(events.last(), Some(&AgentEvent::Done));
 
         let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
@@ -1592,7 +1595,7 @@ mod tests {
         );
         assert_eq!(
             interruption_marker(&interrupted_events),
-            Some("interrupted".to_string()),
+            Some(INTERRUPTED_NOTICE.to_string()),
             "the interrupted turn announced no marker: {interrupted_events:?}"
         );
 
@@ -1648,7 +1651,7 @@ mod tests {
     /// The interruption notice, if the turn announced one.
     fn interruption_marker(events: &[AgentEvent]) -> Option<String> {
         events.iter().find_map(|event| match event {
-            AgentEvent::Notice(message) if message == "interrupted" => Some(message.clone()),
+            AgentEvent::Notice(message) if message == INTERRUPTED_NOTICE => Some(message.clone()),
             _ => None,
         })
     }
@@ -2103,7 +2106,7 @@ mod tests {
         }
         first.join.await.unwrap();
         assert!(cancelled);
-        assert!(events.contains(&AgentEvent::Notice("interrupted".to_string())));
+        assert!(events.contains(&AgentEvent::Notice(INTERRUPTED_NOTICE.to_string())));
 
         let mut second = runtime.spawn_turn("second".to_string()).unwrap();
         drain(&mut second).await;

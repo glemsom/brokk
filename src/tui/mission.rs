@@ -664,6 +664,7 @@ mod tests {
     use super::*;
     use crate::agent::ProviderFactory;
     use crate::skills::SkillLoader;
+    use crate::tui::tab_session::TelemetrySeed;
     use crate::tui::AgentTab;
     use crate::tui::{render, TuiDeps};
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -774,32 +775,32 @@ mod tests {
     #[test]
     fn every_tab_appears_as_a_card_and_values_agree_with_the_rail() {
         let mut app = with_tabs(3);
-        app.tabs[0].session_mut().seed_telemetry(
-            12_345,
-            678,
-            None,
-            0,
-            4,
-            Duration::from_millis(1500),
-        );
+        app.tabs[0].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 12_345,
+            tokens_out: 678,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 4,
+            elapsed: Duration::from_millis(1500),
+        });
         app.tabs[0].turn_cap = 100;
-        app.tabs[1].session_mut().seed_telemetry(
-            2_000,
-            90,
-            None,
-            0,
-            0,
-            Duration::from_millis(2500),
-        );
+        app.tabs[1].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 2_000,
+            tokens_out: 90,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 0,
+            elapsed: Duration::from_millis(2500),
+        });
         app.tabs[1].turn_cap = 100;
-        app.tabs[2].session_mut().seed_telemetry(
-            4_000,
-            180,
-            None,
-            0,
-            0,
-            Duration::from_millis(3500),
-        );
+        app.tabs[2].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 4_000,
+            tokens_out: 180,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 0,
+            elapsed: Duration::from_millis(3500),
+        });
         app.tabs[2].turn_cap = 100;
 
         let cards = app.mission_cards();
@@ -1059,30 +1060,30 @@ mod tests {
     #[test]
     fn mission_overlay_snapshot() {
         let mut app = with_tabs(3);
-        app.tabs[0].session_mut().seed_telemetry(
-            22_000,
-            1_400,
-            None,
-            0,
-            2,
-            Duration::from_millis(3400),
-        );
-        app.tabs[1].session_mut().seed_telemetry(
-            2_000,
-            90,
-            None,
-            0,
-            0,
-            Duration::from_millis(2500),
-        );
-        app.tabs[2].session_mut().seed_telemetry(
-            4_000,
-            180,
-            None,
-            0,
-            0,
-            Duration::from_millis(3500),
-        );
+        app.tabs[0].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 22_000,
+            tokens_out: 1_400,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 2,
+            elapsed: Duration::from_millis(3400),
+        });
+        app.tabs[1].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 2_000,
+            tokens_out: 90,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 0,
+            elapsed: Duration::from_millis(2500),
+        });
+        app.tabs[2].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 4_000,
+            tokens_out: 180,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 0,
+            elapsed: Duration::from_millis(3500),
+        });
         app.handle_key(key(KeyCode::F(3)));
         let text = draw(&mut app, 120, 40);
         insta::assert_snapshot!("mission_overlay_120x40", text);
