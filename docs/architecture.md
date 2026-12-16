@@ -40,7 +40,8 @@ architecture as implemented; product behavior lives in
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
-| `src/agent.rs` | agent loop, turn state, streaming, interrupt, isolated compaction summary call and retry disposition |
+| `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine |
+| `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, isolated compaction summary call and retry disposition |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
@@ -554,6 +555,7 @@ writable set.
 
 ```rust
 pub fn tool_definition() -> serde_json::Value; // { command: string, timeout?: integer }
+pub fn tool() -> &'static ToolDefinition;      // static definition built once
 
 pub struct BashCall { pub command: String, pub timeout: Option<u64> }
 impl BashCall {
@@ -733,7 +735,7 @@ pub struct AgentHandle {
     pub join: tokio::task::JoinHandle<()>,
 }
 
-pub struct AgentRuntime { /* Arc<Mutex<state>>, params */ }
+pub struct AgentRuntime { /* RuntimeCore in turn.rs */ }
 
 impl AgentRuntime {
     pub fn new(params: AgentParams, system_prompt: impl Into<String>) -> Self;
@@ -752,9 +754,12 @@ impl AgentRuntime {
 }
 ```
 
-One `AgentRuntime` represents one agent (main or subagent). A user prompt
-appends the user message, then loops until the model returns text with no tool
-calls. Each iteration of that loop — one provider request followed by any
+One `AgentRuntime` represents one agent (main or subagent) and is a thin
+public facade over `src/turn.rs`, which owns the runtime core, turn engine, and
+orchestration described in the module table above; the static `bash` tool
+definition is built once in `bash::tool()` and reused across provider requests.
+A user prompt appends the user message, then loops until the model returns text
+with no tool calls. Each iteration of that loop — one provider request followed by any
 returned `bash` calls — is one counted *agent turn*: a prompt with one tool
 round trip consumes two turns. `AgentEvent::TurnStarted(count)` carries each
 new count live. The prompt snapshots the provider config, turn cap, and context

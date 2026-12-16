@@ -21,6 +21,7 @@ pub mod skills;
 mod stream_collector;
 pub mod subagent;
 pub mod tui;
+mod turn;
 pub mod working_context;
 
 pub use config::Config;
