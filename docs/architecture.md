@@ -344,7 +344,7 @@ impl WorkingContext {
 working-context bookkeeping (working-file hash, saved length, last-good
 length, pending-edit and rejection-retry state, preserved tail, codec identity,
 and archive/restore orchestration). Its constructor seeds the internal
-saved-length mark from the conversation length. The agent loop reads and
+saved-length mark from the conversation length. The turn engine reads and
 mutates history only through `conversation()`/`conversation_mut()`, and no
 lifecycle operation accepts a separate history argument from the caller; the
 file and archive helpers are private to the module. Every history mutation
@@ -393,12 +393,12 @@ when the guard is unused; context-overflow errors and unrelated bad requests
 never revert. On revert it preserves the current turn's tail, appends the
 cause-specific `[harness]` note, advances the conversation change counter,
 records `ContextEditReverted` then `ContextRestored`, and rewrites the working file
-(and last-good) through `sync`. The agent clears `usage_base` whenever edit
+(and last-good) through `sync`. The turn engine clears `usage_base` whenever edit
 state or history changed and owns loop retry mechanics; `WorkingContext` owns
 live history.
 
-Compaction orchestration is a two-step seam so the agent supplies the isolated
-provider summary call without owning context files or race checks.
+Compaction orchestration is a two-step seam so the turn engine supplies the
+isolated provider summary call without owning context files or race checks.
 `begin_compaction` verifies the working file still matches the recorded hash
 (otherwise a pending model edit wins), plans a safe cut, and returns a
 `CompactionJob` carrying the serialized summary input and pre-summary
@@ -406,7 +406,7 @@ generation/file-hash snapshot. `finish_compaction` consumes the injected
 `CompactionSummary`: interrupted, errored, refused, tool-calling, empty,
 incomplete, or non-shrinking summaries fail without touching history, files,
 or the transcript, while the outcome still carries reported usage for the
-agent to account and emit as `UsageWithPurpose { purpose: Compaction }`. A
+turn engine to account and emit as `UsageWithPurpose { purpose: Compaction }`. A
 working-file hash mismatch or in-memory generation change before the archive is
 written returns `EditWon`; a concurrent edit after the archive is written rolls
 back by removing the archive. On success it archives the original context
@@ -594,7 +594,7 @@ pub const TIMEOUT_EXIT_CODE: i32 = 124;
 ```
 
 Multiple calls in one model response (one agent turn) are executed
-sequentially by `agent.rs`. The transcript records the exact `BashOutcome`
+sequentially by the turn engine (`src/turn.rs`). The transcript records the exact `BashOutcome`
 content returned to the model.
 
 ### provider
@@ -700,7 +700,7 @@ The chat adapter sends `X-Opencode-Session` with the Brokk session id for
 OpenCode Go endpoints (matched by provider name or `opencode.ai` host). The
 Responses adapter does not send that header.
 
-### agent.rs
+### agent.rs and turn.rs
 
 ```rust
 pub type ProviderFactory =
@@ -828,7 +828,7 @@ wording such as invalid role, message, content, or tool call; generic HTTP
 preserving the current turn's appended items, appends a `Role::System`
 `[harness]` note containing the rejection reason, records
 `ContextEditReverted` and `ContextRestored`, rewrites the working file, and
-consumes the single retry guard so the agent can retry the provider call once
+consumes the single retry guard so the turn engine can retry the provider call once
 within the same turn (no extra `TurnStarted`, turn slot, assistant commit,
 usage application, or meter note). A rejection of the restored context is not
 retried again and surfaces through the normal `Error` + `Done` path.
@@ -862,7 +862,7 @@ and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
 (without anchoring `usage_base` or overwriting the task context gauge).
 `WorkingContext::begin_compaction`/`finish_compaction` own validation, race
 checks, archive and file effects, state reset, and the `ContextCompacted` audit
-event; the agent only supplies the isolated summary result and handles its
+event; the turn engine only supplies the isolated summary result and handles its
 retry/disposition. Ordinary turns and isolated compaction-summary requests share
 one provider-stream consumption path in `src/stream_collector.rs`.
 `collect_stream` owns channel setup, spawning the provider task, cancellation,
@@ -900,8 +900,8 @@ Token estimation lives in `src/estimator.rs`, beside the meter:
 `estimate_text_tokens`, `estimate_messages_tokens`, `context_estimate`,
 `context_threshold`, `compaction_eligible`, `compaction_threshold`, and the
 shared `context_percent` / `context_percent_f64` / `context_fraction` helpers
-(public so the agent, compaction, meter, TUI, and tests consume one interface).
-The compaction planner depends on `estimator`, not on the agent loop.
+(public so the turn engine, compaction, meter, TUI, and tests consume one interface).
+The compaction planner depends on `estimator`, not on the turn engine.
 
 After every provider round trip (tool-call round, final reply, interrupt,
 provider error, or a provider that hangs past cancellation) the loop reaches a
