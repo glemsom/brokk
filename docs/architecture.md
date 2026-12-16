@@ -37,6 +37,7 @@ architecture as implemented; product behavior lives in
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
+| `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
 | `src/agent.rs` | agent loop, turn state, streaming, interrupt, isolated compaction summary call and retry disposition |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
@@ -685,6 +686,12 @@ A GitHub Copilot preset is selected when the provider name contains `copilot`
 or `api_key_env` is empty, `GH_TOKEN`, or `GITHUB_TOKEN`. It uses a custom
 secret variable when one is configured, otherwise `GH_TOKEN`, then
 `GITHUB_TOKEN`, and finally `gh auth token`.
+
+Both wire-format adapters delegate streaming to `provider::sse::drive`, which
+owns the HTTP POST with the common bearer/JSON/SSE headers, adapter-supplied
+extra headers, the SSE event loop, cancellation, and stream-termination policy.
+Adapters own their request body shape, wire event decoding, usage parsing, and
+provider-error parsing.
 
 The chat adapter sends `X-Opencode-Session` with the Brokk session id for
 OpenCode Go endpoints (matched by provider name or `opencode.ai` host). The

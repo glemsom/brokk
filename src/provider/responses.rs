@@ -14,16 +14,13 @@
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{anyhow, Context};
-use futures::StreamExt;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use reqwest_eventsource::retry::Never;
-use reqwest_eventsource::{Event, RequestBuilderExt};
 use serde_json::{json, Value};
 
 use crate::config::{ProviderConfig, WireFormat};
+use crate::provider::sse::{self, SseAccumulator, SseRequest};
 use crate::provider::{
-    auth, decode_context_items, describe_stream_error, ChatMessage, ContextCodecError, ImagePart,
-    Provider, ProviderRequest, Role, StreamEvent, ToolCall, Usage,
+    auth, decode_context_items, ChatMessage, ContextCodecError, ImagePart, Provider,
+    ProviderRequest, Role, StreamEvent, ToolCall, Usage,
 };
 
 /// Integration id Copilot's gateway requires. `copilot-developer-cli` is
@@ -123,77 +120,26 @@ impl Provider for ResponsesProvider {
             &request.model
         };
         let body = build_request_body(model, &request);
-
-        let mut builder = self
-            .client
-            .post(&self.endpoint)
-            .header(AUTHORIZATION, format!("Bearer {}", self.api_key))
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "text/event-stream");
-
-        if self.copilot {
-            for (name, value) in copilot_headers() {
-                builder = builder.header(name, value);
-            }
-        }
-
-        let mut source = builder
-            .json(&body)
-            .eventsource()
-            .context("failed to start the provider SSE request")?;
-        source.set_retry_policy(Box::new(Never));
-
+        let extra_headers: Vec<(&str, String)> = if self.copilot {
+            copilot_headers()
+        } else {
+            Vec::new()
+        };
         let mut accumulator = ResponsesAccumulator::default();
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    source.close();
-                    return Ok(());
-                }
-                event = source.next() => {
-                    match event {
-                        None => break,
-                        Some(Ok(Event::Open)) => {}
-                        Some(Ok(Event::Message(message))) => {
-                            match accumulator.push_event(&message.event, &message.data) {
-                                Ok(events) => {
-                                    let mut done = false;
-                                    for event in events {
-                                        done |= matches!(event, StreamEvent::Done);
-                                        if tx.send(Ok(event)).await.is_err() {
-                                            source.close();
-                                            return Ok(());
-                                        }
-                                    }
-                                    if done {
-                                        source.close();
-                                        return Ok(());
-                                    }
-                                }
-                                Err(error) => {
-                                    let _ = tx.send(Err(error)).await;
-                                    source.close();
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        Some(Err(error)) => {
-                            let message = describe_stream_error(error).await;
-                            let _ = tx.send(Err(anyhow!(message))).await;
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
 
-        // The connection closed without an explicit `response.completed`.
-        for event in accumulator.finish() {
-            if tx.send(Ok(event)).await.is_err() {
-                break;
-            }
-        }
-        Ok(())
+        sse::drive(
+            SseRequest {
+                client: &self.client,
+                endpoint: &self.endpoint,
+                api_key: &self.api_key,
+                body: &body,
+                extra_headers,
+            },
+            &mut accumulator,
+            tx,
+            cancel,
+        )
+        .await
     }
 }
 
@@ -676,6 +622,16 @@ impl ResponsesAccumulator {
             }));
         }
         events
+    }
+}
+
+impl SseAccumulator for ResponsesAccumulator {
+    fn push_message(&mut self, event: &str, data: &str) -> anyhow::Result<Vec<StreamEvent>> {
+        self.push_event(event, data)
+    }
+
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        ResponsesAccumulator::finish(self)
     }
 }
 
