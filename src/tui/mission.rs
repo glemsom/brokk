@@ -121,8 +121,13 @@ pub fn cards(tabs: &[AgentTab]) -> Vec<MissionCard> {
         .map(|tab| {
             // Prefer the live runtime counter once it exists; fall back to the
             // tab's last reported event before a turn has started.
+            // Prefer the live runtime counter once it exists; fall back to the
+            // tab's last reported event before a turn has started.
             let snapshot = tab.transcript_snapshot();
-            let telemetry = snapshot.telemetry();
+            let telemetry = snapshot
+                .telemetry()
+                .clone()
+                .with_runtime_turns(snapshot.runtime().map(|runtime| runtime.turns_used()));
             MissionCard {
                 tab_id: tab.id,
                 name: snapshot.name.to_string(),
@@ -752,7 +757,7 @@ mod tests {
         for index in 1..count {
             let mut tab = AgentTab::new(format!("worker{index}"), "subagent");
             tab.session_mut().set_status(super::super::TabStatus::Done);
-            let turn_cap = app.tabs[0].transcript_snapshot().turn_cap;
+            let turn_cap = app.tabs[0].transcript_snapshot().telemetry().turn_cap;
             tab.session_mut().set_turn_cap(turn_cap);
             tab.session_mut()
                 .push_block(BlockKind::Assistant, format!("worker {index} result line"));
@@ -1127,6 +1132,34 @@ mod tests {
         let rail = app.active_trust().telemetry;
         assert_eq!(rail.context_percent_line(), "0.6%");
         assert_eq!(rail.context_used, 1_200);
+    }
+
+    #[test]
+    fn mission_cards_prefer_live_runtime_turns_over_stored_turns() {
+        let mut app = app();
+        let runtime = crate::agent::AgentRuntime::new(
+            crate::agent::AgentParams {
+                provider_factory: app.deps.provider_factory.clone(),
+                sandbox: app.deps.sandbox.clone(),
+                session: app.deps.session.clone(),
+                config: app.deps.config.clone(),
+                initial_context: String::new(),
+                skills_catalog: String::new(),
+            },
+            "You are Brokk.",
+        );
+        app.tabs[0].session_mut().set_runtime(runtime);
+        app.tabs[0].session_mut().set_turn_cap(50);
+        app.tabs[0].session_mut().seed_telemetry(TelemetrySeed {
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: None,
+            context_used: 0,
+            turns_used: 4,
+            elapsed: Duration::ZERO,
+        });
+        let card = app.mission_cards().remove(0);
+        assert_eq!(card.turns, "0 / 50");
     }
 
     #[test]

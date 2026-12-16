@@ -891,7 +891,7 @@ impl App {
             git_branch: shared.git_branch.clone(),
             instructions: shared.instructions.clone(),
             writable_paths: shared.writable_paths.clone(),
-            telemetry: snapshot.telemetry(),
+            telemetry: snapshot.telemetry().clone(),
         }
     }
 
@@ -1328,7 +1328,8 @@ impl App {
     ) {
         if let Some(index) = self.tabs.iter().position(|tab| {
             let snapshot = tab.transcript_snapshot();
-            !snapshot.session_id.is_empty() && snapshot.session_id == session_id
+            !snapshot.telemetry().session_id.is_empty()
+                && snapshot.telemetry().session_id == session_id
         }) {
             self.tabs[index].session_mut().note_skill(name, source);
         }
@@ -6091,7 +6092,11 @@ mod tests {
         let mut app = App::new(deps);
         let mut rx = app.deps.skill_invocations.take();
 
-        let session_id = app.tabs[0].transcript_snapshot().session_id.to_string();
+        let session_id = app.tabs[0]
+            .transcript_snapshot()
+            .telemetry()
+            .session_id
+            .to_string();
         tx.send(SkillInvocation {
             session_id,
             name: "deploy".to_string(),
@@ -6360,7 +6365,13 @@ mod tests {
 
         assert_eq!(
             action,
-            AppAction::Copy(app.tabs[0].transcript_snapshot().session_id.to_string())
+            AppAction::Copy(
+                app.tabs[0]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .session_id
+                    .to_string()
+            )
         );
         assert_eq!(
             app.trust_copy_focus,
@@ -7999,7 +8010,11 @@ mod tests {
     #[test]
     fn subagent_skill_invocations_update_only_the_owning_tab() {
         let mut app = sample_app();
-        let main_session = app.tabs[0].transcript_snapshot().session_id.to_string();
+        let main_session = app.tabs[0]
+            .transcript_snapshot()
+            .telemetry()
+            .session_id
+            .to_string();
         let info = subagent_info(&app, "job-skill", "use a skill");
         let sub_session = info.session_id.clone();
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
@@ -8008,11 +8023,19 @@ mod tests {
         app.note_skill_for_session(&main_session, "review", "user");
 
         assert_eq!(
-            app.tabs[0].transcript_snapshot().skills.to_vec(),
+            app.tabs[0]
+                .transcript_snapshot()
+                .telemetry()
+                .skills
+                .to_vec(),
             vec![("review".to_string(), 'U')]
         );
         assert_eq!(
-            app.tabs[1].transcript_snapshot().skills.to_vec(),
+            app.tabs[1]
+                .transcript_snapshot()
+                .telemetry()
+                .skills
+                .to_vec(),
             vec![("deploy".to_string(), 'W')]
         );
         assert_eq!(
@@ -9612,7 +9635,13 @@ mod tests {
 
         assert_eq!(
             action,
-            AppAction::Copy(app.tabs[0].transcript_snapshot().session_id.to_string())
+            AppAction::Copy(
+                app.tabs[0]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .session_id
+                    .to_string()
+            )
         );
         assert_eq!(
             app.trust_copy_focus,
@@ -9636,7 +9665,13 @@ mod tests {
         );
         assert_eq!(
             app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL)),
-            AppAction::Copy(app.tabs[0].transcript_snapshot().session_id.to_string())
+            AppAction::Copy(
+                app.tabs[0]
+                    .transcript_snapshot()
+                    .telemetry()
+                    .session_id
+                    .to_string()
+            )
         );
 
         app.handle_key(key(KeyCode::F(6), KeyModifiers::NONE));
@@ -9649,6 +9684,7 @@ mod tests {
             AppAction::Copy(
                 app.tabs[0]
                     .transcript_snapshot()
+                    .telemetry()
                     .session_dir
                     .display()
                     .to_string()

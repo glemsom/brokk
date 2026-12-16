@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ratatui::style::Style;
@@ -15,7 +15,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::theme;
 use super::transcript::{tool_block_body, tool_call_failed, RetryCall, ToolCard};
-use super::trust_panel::{format_token_count, format_tokens};
 use crate::agent::{AgentEvent, AgentRuntime, INTERRUPTED_NOTICE};
 use crate::attachment::{self, Attachment};
 use crate::bash::BashOutcome;
@@ -198,6 +197,52 @@ enum TabKind {
     Subagent,
 }
 
+/// Formats a token count compactly (`200.0k`, `1.2m`).
+pub fn format_tokens(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}m", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Formats a cumulative token count (`u64`) compactly.
+pub fn format_token_count(tokens: u64) -> String {
+    format_tokens(tokens.min(usize::MAX as u64) as usize)
+}
+
+/// Records a skill invocation in a `(name, source marker)` list in place.
+///
+/// Shared by the trust snapshot and each agent tab so repeated invocations
+/// update the source marker rather than duplicating a row.
+pub fn record_skill(skills: &mut Vec<(String, char)>, name: impl Into<String>, source: &str) {
+    let name = name.into();
+    let marker = source_marker(source);
+    if let Some(existing) = skills
+        .iter_mut()
+        .find(|(existing_name, _)| *existing_name == name)
+    {
+        existing.1 = marker;
+    } else {
+        skills.push((name, marker));
+    }
+}
+
+/// Normalizes a skill source to the panel's `U`/`W` marker.
+pub fn source_marker(source: &str) -> char {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "workspace" | "w" => 'W',
+        "user" | "u" => 'U',
+        other => other
+            .chars()
+            .next()
+            .map(|ch| ch.to_ascii_uppercase())
+            .unwrap_or('?'),
+    }
+}
+
 /// Owned telemetry snapshot and formatting for one agent tab.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TabTelemetry {
@@ -219,13 +264,17 @@ pub struct TabTelemetry {
 impl TabTelemetry {
     pub fn has_usage(&self) -> bool {
         self.usage_reported
-            || self.tokens_in > 0
-            || self.tokens_out > 0
-            || self.cached_tokens.is_some()
-            || self.context_used > 0
+    }
+
+    pub fn with_runtime_turns(mut self, runtime_turns: Option<u32>) -> Self {
+        if let Some(turns) = runtime_turns {
+            self.turns_used = turns;
+        }
+        self
     }
 
     /// `used / window` for the context row, with `—` before usage arrives.
+    #[cfg(test)]
     pub fn context_line(&self) -> String {
         format!("Context Window   {}", self.context_ratio_line())
     }
@@ -237,6 +286,13 @@ impl TabTelemetry {
             "—".to_string()
         };
         format!("{used} / {}", format_tokens(self.context_window))
+    }
+
+    pub fn context_summary_line(&self) -> String {
+        match self.context_left_line() {
+            Some(left) => format!("{} · {left} free", self.context_percent_line()),
+            None => self.context_percent_line(),
+        }
     }
 
     /// Percentage of the context window currently used.
@@ -319,8 +375,18 @@ impl TabTelemetry {
     }
 
     /// `Turns / Session Cap   turns / cap`.
+    #[cfg(test)]
     pub fn turns_line(&self) -> String {
         format!("Turns / Session Cap   {}", self.turns_ratio())
+    }
+
+    pub fn compact_turns_line(&self) -> String {
+        format!(
+            "{}/{} · {} left",
+            self.turns_used,
+            self.turn_cap,
+            self.turns_left()
+        )
     }
 
     /// Turn bar fraction, clamped to `0.0..=1.0`.
@@ -376,23 +442,11 @@ pub struct TabSessionSnapshot<'a> {
     pub status: TabStatus,
     pub revision: u64,
     pub active_tool_calls: usize,
-    pub context_used: usize,
-    pub cached_tokens: Option<u64>,
-    pub turns_used: u32,
-    pub tokens_in: u64,
-    pub tokens_out: u64,
-    pub usage_reported: bool,
-    pub elapsed: Option<Duration>,
     pub interrupted: bool,
     pub name: &'a str,
     pub role: &'a str,
-    pub session_id: &'a str,
-    pub session_dir: &'a Path,
-    pub model: &'a str,
-    pub context_window: usize,
-    pub turn_cap: u32,
-    pub skills: &'a [(String, char)],
     kind: TabKind,
+    telemetry: &'a TabTelemetry,
     job_id: Option<&'a str>,
     runtime: Option<&'a AgentRuntime>,
     job_finished: bool,
@@ -503,22 +557,8 @@ impl<'a> TabSessionSnapshot<'a> {
         self.runtime
     }
 
-    pub fn telemetry(&self) -> TabTelemetry {
-        TabTelemetry {
-            model: self.model.to_string(),
-            context_window: self.context_window,
-            context_used: self.context_used,
-            tokens_in: self.tokens_in,
-            tokens_out: self.tokens_out,
-            cached_tokens: self.cached_tokens,
-            turns_used: self.turns_used,
-            turn_cap: self.turn_cap,
-            usage_reported: self.usage_reported,
-            elapsed: self.elapsed,
-            session_id: self.session_id.to_string(),
-            session_dir: self.session_dir.to_path_buf(),
-            skills: self.skills.to_vec(),
-        }
+    pub fn telemetry(&self) -> &'a TabTelemetry {
+        self.telemetry
     }
 
     pub fn auto_close_disposition(
@@ -611,12 +651,7 @@ pub struct TabSession {
     job_id: Option<String>,
     name: String,
     role: String,
-    session_id: String,
-    session_dir: PathBuf,
-    model: String,
-    context_window: usize,
-    turn_cap: u32,
-    skills: Vec<(String, char)>,
+    telemetry: TabTelemetry,
     runtime: Option<AgentRuntime>,
     job_finished: bool,
     followup_started: bool,
@@ -632,14 +667,7 @@ pub struct TabSession {
     last_activity: Option<String>,
     status: TabStatus,
     revision: u64,
-    context_used: usize,
-    cached_tokens: Option<u64>,
-    turns_used: u32,
-    tokens_in: u64,
-    tokens_out: u64,
-    usage_reported: bool,
     run_started: Option<Instant>,
-    elapsed: Option<Duration>,
     queue: VecDeque<QueuedMessage>,
     cancel: Option<CancellationToken>,
     interrupted: bool,
@@ -671,12 +699,7 @@ impl TabSession {
             job_id: None,
             name: String::new(),
             role: String::new(),
-            session_id: String::new(),
-            session_dir: PathBuf::new(),
-            model: String::new(),
-            context_window: 0,
-            turn_cap: 0,
-            skills: Vec::new(),
+            telemetry: TabTelemetry::default(),
             runtime: None,
             job_finished: false,
             followup_started: false,
@@ -692,14 +715,7 @@ impl TabSession {
             last_activity: None,
             status: TabStatus::Idle,
             revision: 0,
-            context_used: 0,
-            cached_tokens: None,
-            turns_used: 0,
-            tokens_in: 0,
-            tokens_out: 0,
-            usage_reported: false,
             run_started: None,
-            elapsed: None,
             queue: VecDeque::new(),
             cancel: None,
             interrupted: false,
@@ -722,11 +738,11 @@ impl TabSession {
     pub fn from_subagent(info: SubagentTabInfo) -> Self {
         let mut session = Self::with_identity(info.name, info.role);
         session.job_id = Some(info.id);
-        session.session_id = info.session_id;
-        session.session_dir = info.session_dir;
-        session.model = info.model;
-        session.context_window = info.context_window;
-        session.turn_cap = info.turn_cap;
+        session.telemetry.session_id = info.session_id;
+        session.telemetry.session_dir = info.session_dir;
+        session.telemetry.model = info.model;
+        session.telemetry.context_window = info.context_window;
+        session.telemetry.turn_cap = info.turn_cap;
         session.runtime = Some(info.runtime);
         session.adopt_running_turn(info.cancel);
         session.push_block(BlockKind::User, info.prompt);
@@ -747,23 +763,11 @@ impl TabSession {
             status: self.status,
             revision: self.revision,
             active_tool_calls: self.tool_blocks.len(),
-            context_used: self.context_used,
-            cached_tokens: self.cached_tokens,
-            turns_used: self.turns_used,
-            tokens_in: self.tokens_in,
-            tokens_out: self.tokens_out,
-            usage_reported: self.usage_reported,
-            elapsed: self.elapsed,
             interrupted: self.interrupted,
             name: &self.name,
             role: &self.role,
-            session_id: &self.session_id,
-            session_dir: &self.session_dir,
-            model: &self.model,
-            context_window: self.context_window,
-            turn_cap: self.turn_cap,
-            skills: &self.skills,
             kind: self.kind,
+            telemetry: &self.telemetry,
             job_id: self.job_id.as_deref(),
             runtime: self.runtime.as_ref(),
             job_finished: self.job_finished,
@@ -780,23 +784,23 @@ impl TabSession {
     }
 
     pub fn set_session_id(&mut self, session_id: String) {
-        self.session_id = session_id;
+        self.telemetry.session_id = session_id;
     }
 
     pub fn set_session_dir(&mut self, session_dir: PathBuf) {
-        self.session_dir = session_dir;
+        self.telemetry.session_dir = session_dir;
     }
 
     pub fn set_model(&mut self, model: impl Into<String>) {
-        self.model = model.into();
+        self.telemetry.model = model.into();
     }
 
     pub fn set_context_window(&mut self, context_window: usize) {
-        self.context_window = context_window;
+        self.telemetry.context_window = context_window;
     }
 
     pub fn set_turn_cap(&mut self, turn_cap: u32) {
-        self.turn_cap = turn_cap;
+        self.telemetry.turn_cap = turn_cap;
     }
 
     pub fn update_limits(
@@ -805,9 +809,9 @@ impl TabSession {
         context_window: usize,
         turn_cap: u32,
     ) {
-        self.model = model.into();
-        self.context_window = context_window;
-        self.turn_cap = turn_cap;
+        self.telemetry.model = model.into();
+        self.telemetry.context_window = context_window;
+        self.telemetry.turn_cap = turn_cap;
     }
 
     pub fn set_runtime(&mut self, runtime: AgentRuntime) {
@@ -819,7 +823,7 @@ impl TabSession {
     }
 
     pub fn note_skill(&mut self, name: impl Into<String>, source: &str) {
-        super::trust_panel::record_skill(&mut self.skills, name, source);
+        record_skill(&mut self.telemetry.skills, name, source);
     }
 
     pub fn note_job_state(&mut self, state: JobState) -> bool {
@@ -934,7 +938,7 @@ impl TabSession {
                 outcome.status = Some(TabEventStatus::Info(text));
             }
             AgentEvent::TurnStarted(turn) => {
-                self.turns_used = turn;
+                self.telemetry.turns_used = turn;
             }
             AgentEvent::TextDelta(delta) => {
                 self.append_delta(&delta);
@@ -982,7 +986,7 @@ impl TabSession {
             }
             AgentEvent::Done => {
                 if let Some(turns) = runtime_turns {
-                    self.turns_used = turns;
+                    self.telemetry.turns_used = turns;
                 }
                 self.refresh_elapsed(now);
                 self.cancel = None;
@@ -1005,21 +1009,30 @@ impl TabSession {
 
     fn refresh_elapsed(&mut self, now: Instant) {
         if let Some(started) = self.run_started {
-            self.elapsed = Some(now.saturating_duration_since(started));
+            self.telemetry.elapsed = Some(now.saturating_duration_since(started));
         }
     }
 
     fn record_usage(&mut self, usage: Usage, purpose: UsagePurpose, now: Instant) {
         self.run_started.get_or_insert(now);
-        self.usage_reported = true;
+        self.telemetry.usage_reported = true;
         self.refresh_elapsed(now);
-        self.tokens_in = self.tokens_in.saturating_add(usage.input_tokens);
-        self.tokens_out = self.tokens_out.saturating_add(usage.output_tokens);
+        self.telemetry.tokens_in = self.telemetry.tokens_in.saturating_add(usage.input_tokens);
+        self.telemetry.tokens_out = self
+            .telemetry
+            .tokens_out
+            .saturating_add(usage.output_tokens);
         if let Some(cached) = usage.cached_tokens {
-            self.cached_tokens = Some(self.cached_tokens.unwrap_or(0).saturating_add(cached));
+            self.telemetry.cached_tokens = Some(
+                self.telemetry
+                    .cached_tokens
+                    .unwrap_or(0)
+                    .saturating_add(cached),
+            );
         }
         if purpose == UsagePurpose::Normal {
-            self.context_used = usage.input_tokens.saturating_add(usage.output_tokens) as usize;
+            self.telemetry.context_used =
+                usage.input_tokens.saturating_add(usage.output_tokens) as usize;
         }
     }
 
@@ -1030,13 +1043,13 @@ impl TabSession {
 
     #[cfg(test)]
     pub(crate) fn seed_telemetry(&mut self, seed: TelemetrySeed) {
-        self.tokens_in = seed.tokens_in;
-        self.tokens_out = seed.tokens_out;
-        self.cached_tokens = seed.cached_tokens;
-        self.context_used = seed.context_used;
-        self.turns_used = seed.turns_used;
-        self.elapsed = Some(seed.elapsed);
-        self.usage_reported = true;
+        self.telemetry.tokens_in = seed.tokens_in;
+        self.telemetry.tokens_out = seed.tokens_out;
+        self.telemetry.cached_tokens = seed.cached_tokens;
+        self.telemetry.context_used = seed.context_used;
+        self.telemetry.turns_used = seed.turns_used;
+        self.telemetry.elapsed = Some(seed.elapsed);
+        self.telemetry.usage_reported = true;
     }
 
     fn bump(&mut self) {
@@ -1691,7 +1704,7 @@ mod tests {
         let mut session = TabSession::new();
         let outcome = session.apply_event(AgentEvent::TurnStarted(3), Instant::now(), None);
         assert_eq!(outcome, TabEventOutcome::default());
-        assert_eq!(session.snapshot().turns_used, 3);
+        assert_eq!(session.snapshot().telemetry().turns_used, 3);
     }
 
     #[test]
@@ -1821,8 +1834,11 @@ mod tests {
         assert_eq!(outcome.status, None);
         let snapshot = session.snapshot();
         assert_eq!(snapshot.status, TabStatus::Done);
-        assert_eq!(snapshot.turns_used, 5);
-        assert_eq!(snapshot.elapsed, Some(Duration::from_millis(1500)));
+        assert_eq!(snapshot.telemetry().turns_used, 5);
+        assert_eq!(
+            snapshot.telemetry().elapsed,
+            Some(Duration::from_millis(1500))
+        );
     }
 
     #[test]
@@ -1854,12 +1870,15 @@ mod tests {
         );
         assert_eq!(outcome, TabEventOutcome::default());
         let snapshot = session.snapshot();
-        assert_eq!(snapshot.tokens_in, 1_000);
-        assert_eq!(snapshot.tokens_out, 200);
-        assert_eq!(snapshot.cached_tokens, Some(100));
-        assert_eq!(snapshot.context_used, 1_200);
-        assert!(snapshot.usage_reported);
-        assert_eq!(snapshot.elapsed, Some(Duration::from_millis(500)));
+        assert_eq!(snapshot.telemetry().tokens_in, 1_000);
+        assert_eq!(snapshot.telemetry().tokens_out, 200);
+        assert_eq!(snapshot.telemetry().cached_tokens, Some(100));
+        assert_eq!(snapshot.telemetry().context_used, 1_200);
+        assert!(snapshot.telemetry().usage_reported);
+        assert_eq!(
+            snapshot.telemetry().elapsed,
+            Some(Duration::from_millis(500))
+        );
 
         session.apply_event(
             AgentEvent::UsageWithPurpose {
@@ -1874,14 +1893,18 @@ mod tests {
             None,
         );
         let snapshot = session.snapshot();
-        assert_eq!(snapshot.tokens_in, 1_600);
-        assert_eq!(snapshot.tokens_out, 240);
-        assert_eq!(snapshot.cached_tokens, Some(150));
+        assert_eq!(snapshot.telemetry().tokens_in, 1_600);
+        assert_eq!(snapshot.telemetry().tokens_out, 240);
+        assert_eq!(snapshot.telemetry().cached_tokens, Some(150));
         assert_eq!(
-            snapshot.context_used, 1_200,
+            snapshot.telemetry().context_used,
+            1_200,
             "compaction spend must not overwrite the task context gauge"
         );
-        assert_eq!(snapshot.elapsed, Some(Duration::from_millis(1_500)));
+        assert_eq!(
+            snapshot.telemetry().elapsed,
+            Some(Duration::from_millis(1_500))
+        );
         assert_eq!(
             snapshot.revision, revision,
             "usage does not reparse transcript"
@@ -1900,11 +1923,11 @@ mod tests {
             None,
         );
         let snapshot = session.snapshot();
-        assert_eq!(snapshot.tokens_in, 1_900);
-        assert_eq!(snapshot.tokens_out, 290);
-        assert_eq!(snapshot.cached_tokens, Some(175));
-        assert_eq!(snapshot.context_used, 350);
-        assert_eq!(snapshot.elapsed, Some(Duration::from_secs(2)));
+        assert_eq!(snapshot.telemetry().tokens_in, 1_900);
+        assert_eq!(snapshot.telemetry().tokens_out, 290);
+        assert_eq!(snapshot.telemetry().cached_tokens, Some(175));
+        assert_eq!(snapshot.telemetry().context_used, 350);
+        assert_eq!(snapshot.telemetry().elapsed, Some(Duration::from_secs(2)));
     }
 
     #[test]
@@ -1921,9 +1944,9 @@ mod tests {
             None,
         );
         let snapshot = session.snapshot();
-        assert_eq!(snapshot.cached_tokens, None);
-        assert_eq!(snapshot.elapsed, Some(Duration::ZERO));
-        assert_eq!(snapshot.context_used, 15);
+        assert_eq!(snapshot.telemetry().cached_tokens, None);
+        assert_eq!(snapshot.telemetry().elapsed, Some(Duration::ZERO));
+        assert_eq!(snapshot.telemetry().context_used, 15);
 
         session.apply_event(
             AgentEvent::Usage(Usage {
@@ -1935,11 +1958,11 @@ mod tests {
             None,
         );
         let snapshot = session.snapshot();
-        assert_eq!(snapshot.tokens_in, 12);
-        assert_eq!(snapshot.tokens_out, 6);
-        assert_eq!(snapshot.cached_tokens, Some(4));
-        assert_eq!(snapshot.context_used, 3);
-        assert_eq!(snapshot.elapsed, Some(Duration::from_secs(3)));
+        assert_eq!(snapshot.telemetry().tokens_in, 12);
+        assert_eq!(snapshot.telemetry().tokens_out, 6);
+        assert_eq!(snapshot.telemetry().cached_tokens, Some(4));
+        assert_eq!(snapshot.telemetry().context_used, 3);
+        assert_eq!(snapshot.telemetry().elapsed, Some(Duration::from_secs(3)));
     }
 
     #[test]
@@ -2058,7 +2081,10 @@ mod tests {
         assert_eq!(snapshot.status, TabStatus::Done);
         assert!(!snapshot.is_running());
         assert!(!snapshot.is_cancelled());
-        assert_eq!(snapshot.elapsed, Some(Duration::from_millis(800)));
+        assert_eq!(
+            snapshot.telemetry().elapsed,
+            Some(Duration::from_millis(800))
+        );
         assert_eq!(snapshot.queued_count(), 1);
         assert_eq!(snapshot.queued_front().unwrap().text, "third");
         let block_index = snapshot.blocks.len() - 1;
@@ -2114,7 +2140,11 @@ mod tests {
         let snapshot = session.snapshot();
         assert_eq!(snapshot.status, TabStatus::Running);
         assert!(snapshot.is_running());
-        assert_eq!(snapshot.elapsed, None, "subagent adoption has no anchor");
+        assert_eq!(
+            snapshot.telemetry().elapsed,
+            None,
+            "subagent adoption has no anchor"
+        );
 
         session.queue_message(QueuedMessage::text("queued"));
         assert!(session.cancel_for_close());
@@ -2183,11 +2213,11 @@ mod tests {
         assert!(!snapshot.is_main());
         assert_eq!(snapshot.name, "worker");
         assert_eq!(snapshot.role, "subagent");
-        assert_eq!(snapshot.model, "worker-model");
-        assert_eq!(snapshot.context_window, 64_000);
-        assert_eq!(snapshot.turn_cap, 12);
+        assert_eq!(snapshot.telemetry().model, "worker-model");
+        assert_eq!(snapshot.telemetry().context_window, 64_000);
+        assert_eq!(snapshot.telemetry().turn_cap, 12);
         assert_eq!(snapshot.job_id(), Some("job-1"));
-        assert!(!snapshot.session_id.is_empty());
+        assert!(!snapshot.telemetry().session_id.is_empty());
         assert_eq!(snapshot.status, TabStatus::Running);
         assert!(snapshot.is_running());
         assert!(snapshot.runtime().is_some());
@@ -2301,6 +2331,47 @@ mod tests {
         assert_eq!(telemetry.context_used, 1_200);
         assert_eq!(telemetry.context_percent_line(), "0.6%");
         assert_eq!(telemetry.elapsed_line(), "3.0s");
+    }
+
+    #[test]
+    fn telemetry_usage_gates_on_reported_flag_and_runtime_turns_override() {
+        let mut telemetry = TabTelemetry {
+            tokens_in: 100,
+            tokens_out: 50,
+            cached_tokens: Some(10),
+            context_used: 50,
+            context_window: 1_000,
+            turns_used: 2,
+            turn_cap: 10,
+            usage_reported: false,
+            elapsed: Some(Duration::from_secs(1)),
+            ..TabTelemetry::default()
+        };
+        assert!(!telemetry.has_usage());
+        assert_eq!(telemetry.tokens_in_line(), "—");
+        assert_eq!(telemetry.tokens_out_line(), "—");
+        assert_eq!(telemetry.cache_line(), "—");
+        assert_eq!(telemetry.context_percent_line(), "—");
+        assert_eq!(telemetry.context_ratio_line(), "— / 1.0k");
+        assert_eq!(telemetry.context_left_line(), None);
+        assert_eq!(telemetry.tok_per_sec_line(), None);
+
+        telemetry.usage_reported = true;
+        assert!(telemetry.has_usage());
+        assert_eq!(telemetry.tokens_in_line(), "100");
+        assert_eq!(telemetry.tokens_out_line(), "50");
+        assert_eq!(telemetry.cache_line(), "10.0%");
+        assert_eq!(telemetry.context_percent_line(), "5.0%");
+        assert_eq!(telemetry.context_summary_line(), "5.0% · 950 free");
+        assert_eq!(telemetry.compact_turns_line(), "2/10 · 8 left");
+        assert_eq!(
+            telemetry.clone().with_runtime_turns(Some(7)).turns_ratio(),
+            "7 / 10"
+        );
+        assert_eq!(
+            telemetry.clone().with_runtime_turns(None).turns_ratio(),
+            "2 / 10"
+        );
     }
 
     #[test]

@@ -194,52 +194,6 @@ impl TrustInfo {
     }
 }
 
-/// Records a skill invocation in a `(name, source marker)` list in place.
-///
-/// Shared by the trust snapshot and each agent tab so repeated invocations
-/// update the source marker rather than duplicating a row.
-pub fn record_skill(skills: &mut Vec<(String, char)>, name: impl Into<String>, source: &str) {
-    let name = name.into();
-    let marker = source_marker(source);
-    if let Some(existing) = skills
-        .iter_mut()
-        .find(|(existing_name, _)| *existing_name == name)
-    {
-        existing.1 = marker;
-    } else {
-        skills.push((name, marker));
-    }
-}
-
-/// Normalizes a skill source to the panel's `U`/`W` marker.
-pub fn source_marker(source: &str) -> char {
-    match source.trim().to_ascii_lowercase().as_str() {
-        "workspace" | "w" => 'W',
-        "user" | "u" => 'U',
-        other => other
-            .chars()
-            .next()
-            .map(|ch| ch.to_ascii_uppercase())
-            .unwrap_or('?'),
-    }
-}
-
-/// Formats a token count compactly (`200.0k`, `1.2m`).
-pub fn format_tokens(tokens: usize) -> String {
-    if tokens >= 1_000_000 {
-        format!("{:.1}m", tokens as f64 / 1_000_000.0)
-    } else if tokens >= 1_000 {
-        format!("{:.1}k", tokens as f64 / 1_000.0)
-    } else {
-        tokens.to_string()
-    }
-}
-
-/// Formats a cumulative token count (`u64`) compactly.
-pub fn format_token_count(tokens: u64) -> String {
-    format_tokens(tokens.min(usize::MAX as u64) as usize)
-}
-
 /// Reads `.git/HEAD` (walking up from `workspace`) without shelling out.
 pub fn read_git_branch(workspace: &Path) -> String {
     for dir in workspace.ancestors() {
@@ -719,10 +673,7 @@ fn context_free_text(info: &TrustInfo) -> Option<String> {
 }
 
 fn context_summary(info: &TrustInfo) -> String {
-    match context_free_text(info) {
-        Some(free) => format!("{} · {free}", info.telemetry.context_percent_line()),
-        None => info.telemetry.context_percent_line(),
-    }
+    info.telemetry.context_summary_line()
 }
 
 fn turns_left_text(info: &TrustInfo) -> String {
@@ -936,14 +887,10 @@ fn layout_tiny(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> 
         }
     }
     let mut lines = vec![edge_line(left, right, width)];
-    let percent = info.telemetry.context_percent_line();
     let context_value = if info.telemetry.context_usage_percent().is_some() && width >= 34 {
-        match context_free_text(info) {
-            Some(free) => format!("{percent} · {free}"),
-            None => percent,
-        }
+        info.telemetry.context_summary_line()
     } else {
-        percent
+        info.telemetry.context_percent_line()
     };
     lines.push(compact_metric_line(
         "Ctx",
@@ -952,12 +899,7 @@ fn layout_tiny(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> 
         width,
         context_color,
     ));
-    let turns_value = format!(
-        "{}/{} · {} left",
-        info.telemetry.turns_used,
-        info.telemetry.turn_cap,
-        info.telemetry.turns_left()
-    );
+    let turns_value = info.telemetry.compact_turns_line();
     lines.push(compact_metric_line(
         "Turns",
         &turns_value,
@@ -1325,6 +1267,7 @@ fn render_skills(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chro
 
 #[cfg(test)]
 mod tests {
+    use super::super::tab_session::{record_skill, source_marker};
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -2048,22 +1991,56 @@ mod tests {
     }
 
     #[test]
-    fn rail_plan_uses_tab_telemetry_accent_without_rendering() {
+    fn rail_plan_uses_tab_telemetry_scenarios_without_rendering() {
+        let area = Rect::new(0, 0, 60, 40);
+        let zero = info("bubblewrap");
+        assert!(!zero.telemetry.has_usage());
+        assert_eq!(zero.telemetry.tokens_in_line(), "—");
+        assert_eq!(zero.telemetry.cache_line(), "—");
+        assert_eq!(zero.telemetry.context_percent_line(), "—");
+        assert_eq!(zero.telemetry.elapsed_line(), "—");
+        let rail = plan(area, &zero);
+        let zero_accent = rail
+            .cards
+            .iter()
+            .find(|card| card.key == KEY_TELEMETRY)
+            .expect("telemetry card")
+            .accent;
+
         let mut info = info("bubblewrap");
-        let rail = plan(Rect::new(0, 0, 60, 40), &info);
+        info.telemetry.usage_reported = true;
+        info.telemetry.tokens_in = 1_000;
+        info.telemetry.tokens_out = 200;
+        info.telemetry.cached_tokens = Some(250);
+        info.telemetry.context_used = 1_200;
+        info.telemetry.turns_used = 4;
+        info.telemetry.turn_cap = 50;
+        info.telemetry.elapsed = Some(Duration::from_secs(2));
+        assert_eq!(info.telemetry.cache_line(), "25.0%");
+        assert_eq!(info.telemetry.context_percent_line(), "0.6%");
+        assert_eq!(info.telemetry.elapsed_line(), "2.0s");
+        let rail = plan(area, &info);
         let telemetry_card = rail
             .cards
             .iter()
             .find(|card| card.key == KEY_TELEMETRY)
             .expect("telemetry card");
-        assert_eq!(
-            telemetry_card.accent,
-            Rgba::from_color(theme::CONTEXT).unwrap()
+        assert_ne!(
+            telemetry_card.accent, zero_accent,
+            "active turn telemetry drives the rail accent"
         );
 
-        info.telemetry.usage_reported = true;
+        // Compaction spend changes totals but not the task context gauge.
+        info.telemetry.tokens_in = 1_600;
+        info.telemetry.tokens_out = 240;
+        info.telemetry.cached_tokens = Some(150);
+        assert_eq!(info.telemetry.context_percent_line(), "0.6%");
+        assert_eq!(info.telemetry.cache_line(), "9.4%");
+        let rail = plan(area, &info);
+        assert!(rail.cards.iter().any(|card| card.key == KEY_TELEMETRY));
+
         info.telemetry.context_used = 180_000;
-        let rail = plan(Rect::new(0, 0, 60, 40), &info);
+        let rail = plan(area, &info);
         let telemetry_card = rail
             .cards
             .iter()
