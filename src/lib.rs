@@ -6,6 +6,7 @@ pub mod attachment;
 pub mod bash;
 pub mod compaction;
 pub mod config;
+pub mod conversation;
 pub mod ctl;
 pub mod error;
 pub mod estimator;

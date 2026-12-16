@@ -37,6 +37,7 @@ architecture as implemented; product behavior lives in
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
+| `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
 | `src/agent.rs` | agent loop, turn state, streaming, interrupt, isolated compaction summary call and retry disposition |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
@@ -65,6 +66,40 @@ architecture as implemented; product behavior lives in
 These are the minimal shared shapes. Add fields additively; update this
 document when you change a shared type. Implementers may add helper methods
 freely.
+
+### conversation.rs
+
+`Conversation` is the single owner of live message history and its change
+counter. It starts at generation 0 from an optional initial-context string
+(seeded as the first `Role::User` message when non-empty); construction does
+not advance the counter. Every mutation operation advances the counter
+internally and reads never do; there is no public accessor to mutate the
+message vector or bump the counter manually.
+
+```rust
+pub struct Conversation { /* messages: Vec<ChatMessage>, generation: u64 */ }
+
+impl Conversation {
+    pub fn new(initial_context: impl Into<String>) -> Self;
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+    pub fn generation(&self) -> u64;
+    pub fn messages(&self) -> &[ChatMessage];
+    pub fn snapshot(&self) -> Vec<ChatMessage>;
+    pub fn append_user_message(&mut self, content: impl Into<String>);
+    pub fn append_user_message_with_images(
+        &mut self, content: impl Into<String>, attachments: Vec<ImagePart>,
+    );
+    pub fn append_system_note(&mut self, content: impl Into<String>);
+    pub fn append_tool_result(&mut self, call_id: impl Into<String>, content: impl Into<String>);
+    pub fn commit_assistant_segment(&mut self, content: impl Into<String>, tool_calls: Vec<ToolCall>);
+    pub fn replace_history(&mut self, messages: Vec<ChatMessage>);
+}
+```
+
+`replace_history` covers model-edit adoption and compaction; callers take any
+preserved tail from `messages()` or `snapshot()` before replacing. The counter
+saturates at `u64::MAX`.
 
 ### config.rs
 
