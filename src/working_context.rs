@@ -1,10 +1,4 @@
-//! Editable working-context storage, bookkeeping, and compaction orchestration.
-//!
-//! Single owner of the live [`Conversation`], the session-scoped working file,
-//! last-good recovery snapshot, codec identity sidecar, archive snapshots, and
-//! compaction state transitions. The agent loop mutates history through the
-//! owned conversation and supplies the isolated summary call result; see
-//! `docs/architecture.md`.
+//! See `docs/architecture.md` (working_context.rs contract).
 
 use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{ProviderConfig, WireFormat};

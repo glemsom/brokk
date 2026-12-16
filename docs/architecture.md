@@ -391,8 +391,8 @@ never revert. On revert it preserves the current turn's tail, appends the
 cause-specific `[harness]` note, advances the conversation change counter,
 records `ContextEditReverted` then `ContextRestored`, and rewrites the working file
 (and last-good) through `sync`. The agent clears `usage_base` whenever edit
-state or history changed and remains the owner of live history and loop retry
-mechanics.
+state or history changed and owns loop retry mechanics; `WorkingContext` owns
+live history.
 
 Compaction orchestration is a two-step seam so the agent supplies the isolated
 provider summary call without owning context files or race checks.

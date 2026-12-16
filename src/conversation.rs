@@ -1,14 +1,7 @@
-//! Live conversation history and its change counter.
-//!
-//! Owns the ordered message history the agent loop sends to the provider.
-//! Every mutation advances the internal generation so working-context
-//! bookkeeping can detect in-memory changes without callers bumping it;
-//! reads never change it. Callers cannot mutate the underlying vector.
+//! See `docs/architecture.md` (conversation.rs contract).
 
 use crate::provider::{ChatMessage, ImagePart, Role, ToolCall};
 
-/// The live message history shared by the agent loop and working-context
-/// bookkeeping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conversation {
     messages: Vec<ChatMessage>,
@@ -16,9 +9,6 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    /// Initializes history from the optional harness-generated initial
-    /// context. Construction is the baseline state and does not advance the
-    /// change counter.
     pub fn new(initial_context: impl Into<String>) -> Self {
         let initial_context = initial_context.into();
         let mut messages = Vec::new();
@@ -39,7 +29,6 @@ impl Conversation {
         }
     }
 
-    /// Number of messages in history.
     pub fn len(&self) -> usize {
         self.messages.len()
     }
@@ -48,28 +37,23 @@ impl Conversation {
         self.messages.is_empty()
     }
 
-    /// Advances on every mutation; read-only operations leave it unchanged.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// Read-only view of the live history.
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages
     }
 
-    /// Cloned snapshot of the live history, for a provider request or bookkeeping.
     pub fn snapshot(&self) -> Vec<ChatMessage> {
         self.messages.clone()
     }
 
-    /// Appends a user message without images.
     pub fn append_user_message(&mut self, content: impl Into<String>) {
         self.messages.push(ChatMessage::text(Role::User, content));
         self.bump();
     }
 
-    /// Appends a user message with its image attachments.
     pub fn append_user_message_with_images(
         &mut self,
         content: impl Into<String>,
@@ -80,21 +64,17 @@ impl Conversation {
         self.bump();
     }
 
-    /// Appends a harness-owned system note.
     pub fn append_system_note(&mut self, content: impl Into<String>) {
         self.messages.push(ChatMessage::text(Role::System, content));
         self.bump();
     }
 
-    /// Appends the result of one tool call.
     pub fn append_tool_result(&mut self, call_id: impl Into<String>, content: impl Into<String>) {
         self.messages
             .push(ChatMessage::tool_result(call_id, content));
         self.bump();
     }
 
-    /// Commits one assistant segment, optionally carrying the tool calls that
-    /// follow it.
     pub fn commit_assistant_segment(
         &mut self,
         content: impl Into<String>,
@@ -110,9 +90,6 @@ impl Conversation {
         self.bump();
     }
 
-    /// Replaces the whole history, e.g. after adopting an edited working
-    /// context or compacting. Callers preserve any tail they need from a
-    /// snapshot or the `messages` slice before calling.
     pub fn replace_history(&mut self, messages: Vec<ChatMessage>) {
         self.messages = messages;
         self.bump();
