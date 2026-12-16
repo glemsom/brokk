@@ -1,9 +1,10 @@
 //! Editable working-context storage, bookkeeping, and compaction orchestration.
 //!
-//! Owns the session-scoped working file, last-good recovery snapshot, codec
-//! identity sidecar, archive snapshots, and compaction state transitions. The
-//! agent loop syncs live history through this module at each turn boundary and
-//! supplies the isolated summary call result; see `docs/architecture.md`.
+//! Single owner of the live [`Conversation`], the session-scoped working file,
+//! last-good recovery snapshot, codec identity sidecar, archive snapshots, and
+//! compaction state transitions. The agent loop mutates history through the
+//! owned conversation and supplies the isolated summary call result; see
+//! `docs/architecture.md`.
 
 use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{ProviderConfig, WireFormat};
@@ -182,33 +183,9 @@ impl WorkingContext {
         &mut self.conversation
     }
 
-    pub fn generation(&self) -> u64 {
-        self.conversation.generation()
-    }
-
-    pub fn file_hash(&self) -> Option<u64> {
-        self.file_hash
-    }
-
-    pub fn saved_len(&self) -> usize {
-        self.saved_len
-    }
-
-    pub fn last_good_len(&self) -> usize {
-        self.last_good_len
-    }
-
-    pub fn edit_pending(&self) -> bool {
-        self.edit_pending
-    }
-
-    pub fn rejection_retried(&self) -> bool {
-        self.rejection_retried
-    }
-
     /// Clears pending-edit recovery bookkeeping so the next sync can advance
     /// last-good from the current history (used after compaction).
-    pub fn clear_edit_pending(&mut self) {
+    fn clear_edit_pending(&mut self) {
         self.edit_pending = false;
         self.preserved_tail.clear();
         self.rejection_retried = false;
@@ -632,17 +609,17 @@ impl WorkingContext {
     }
 }
 
-pub fn working_file_hash(session: &Session) -> Option<u64> {
+fn working_file_hash(session: &Session) -> Option<u64> {
     std::fs::read(session.context_path())
         .ok()
         .map(|bytes| hash_bytes(&bytes))
 }
 
-pub fn read_last_good_file(session: &Session) -> std::io::Result<Vec<u8>> {
+fn read_last_good_file(session: &Session) -> std::io::Result<Vec<u8>> {
     std::fs::read(session.context_last_good_path())
 }
 
-pub fn write_archive<C: ContextCodec + ?Sized>(
+fn write_archive<C: ContextCodec + ?Sized>(
     session: &Session,
     history: &[ChatMessage],
     codec: &C,
@@ -654,7 +631,7 @@ pub fn write_archive<C: ContextCodec + ?Sized>(
     Ok(path)
 }
 
-pub fn remove_archive(path: &std::path::Path) -> std::io::Result<()> {
+fn remove_archive(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
@@ -950,7 +927,6 @@ mod tests {
             history[2].content,
             "[harness] context edit loaded (2 messages); edited context adopted"
         );
-        assert_eq!(context.generation(), 1);
         assert_eq!(
             codec
                 .decode_context(&std::fs::read(session.context_path()).unwrap())
@@ -1158,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_failure_is_non_fatal_and_leaves_bookkeeping_unchanged() {
+    fn sync_failure_is_non_fatal_and_does_not_record_the_working_hash() {
         let tmp = tempfile::tempdir().unwrap();
         let session = Session::create_in(tmp.path()).unwrap();
         std::fs::remove_dir_all(session.dir()).unwrap();
@@ -1167,9 +1143,19 @@ mod tests {
 
         context.sync(&session, &codec);
 
-        assert!(context.file_hash().is_none());
-        assert_eq!(context.saved_len(), 0);
-        assert_eq!(context.last_good_len(), 0);
+        std::fs::create_dir_all(session.dir()).unwrap();
+        assert!(!session.context_path().exists());
+        assert!(!session.context_last_good_path().exists());
+        let edited = vec![ChatMessage::text(Role::User, "curated")];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
+        )
+        .unwrap();
+        let changed = context
+            .read_changed_file(&session)
+            .expect("file written after the failed sync is still an initial load");
+        assert!(changed.initial_load);
     }
 
     #[test]
@@ -1243,9 +1229,6 @@ mod tests {
 
         let history = context.conversation().snapshot();
         assert!(context.accept_provider_result(&session, &codec));
-        assert!(!context.edit_pending());
-        assert!(!context.rejection_retried());
-        assert_eq!(context.last_good_len(), history.len());
         assert_eq!(
             codec
                 .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
@@ -1278,13 +1261,10 @@ mod tests {
             context.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Adopted
         );
-        assert!(context.edit_pending());
 
         let reason = "provider returned HTTP 400: invalid_request_error: invalid role sequence";
         assert!(context.revert_rejected_edit_if_needed(&session, &codec, reason));
         let history = context.conversation().snapshot();
-        assert!(!context.edit_pending());
-        assert!(context.rejection_retried());
         assert_eq!(history[0].content, "one");
         assert_eq!(history[1].content, "first");
         assert_eq!(history[2].content, "two");
@@ -1329,7 +1309,6 @@ mod tests {
         assert_eq!(context.conversation().snapshot(), after_first);
 
         assert!(!context.accept_provider_result(&session, &codec));
-        assert!(!context.rejection_retried());
     }
 
     #[test]
@@ -1359,8 +1338,6 @@ mod tests {
             "provider returned HTTP 400: context_length_exceeded: maximum context length exceeded"
         ));
         assert_eq!(context.conversation().snapshot(), before_attempt);
-        assert!(context.edit_pending());
-        assert!(!context.rejection_retried());
 
         assert!(!context.revert_rejected_edit_if_needed(
             &session,
@@ -1368,7 +1345,6 @@ mod tests {
             "provider returned HTTP 400: invalid_request_error: model does not exist"
         ));
         assert_eq!(context.conversation().snapshot(), before_attempt);
-        assert!(context.edit_pending());
         let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
         assert!(!transcript.contains("\"type\":\"context_edit_reverted\""));
         assert!(!transcript.contains("\"type\":\"context_restored\""));
@@ -1405,11 +1381,8 @@ mod tests {
         writer.sync(&session, &codec);
         std::fs::write(session.context_path(), "not json").unwrap();
 
-        let mut context = working_context(vec![
-            ChatMessage::text(Role::User, "initial"),
-            ChatMessage::text(Role::User, "two"),
-        ]);
-        context.saved_len = 1;
+        let mut context = working_context(vec![ChatMessage::text(Role::User, "initial")]);
+        context.conversation_mut().append_user_message("two");
         let outcome = context.adopt_edit_if_changed(&session, &codec, true);
         let EditOutcome::Corrupted { reason } = outcome else {
             panic!("expected corrupted initial load, got {outcome:?}");
@@ -1426,9 +1399,6 @@ mod tests {
                 "{HARNESS_PREFIX} working context corrupted: {reason}; last-good context restored"
             )
         );
-        assert!(!context.edit_pending());
-        assert!(!context.rejection_retried());
-        assert_eq!(context.generation(), 1);
         assert_eq!(
             codec
                 .decode_context(&std::fs::read(session.context_path()).unwrap())
@@ -1470,8 +1440,18 @@ mod tests {
         context.conversation_mut().replace_history(curated);
         context.sync(&session, &codec);
         assert!(context.read_changed_file(&session).is_none());
-        assert_eq!(context.saved_len(), 1);
-        assert_eq!(context.last_good_len(), 1);
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_path()).unwrap())
+                .unwrap(),
+            context.conversation().snapshot()
+        );
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+                .unwrap(),
+            context.conversation().snapshot()
+        );
 
         let fresh = WorkingContext::new(Conversation::new(""));
         let initial = fresh
@@ -1490,13 +1470,11 @@ mod tests {
 
         context.sync(&session, &codec);
 
-        assert_eq!(context.saved_len(), 1);
-        assert_eq!(context.last_good_len(), 1);
-        assert!(context.file_hash().is_some());
         let working = std::fs::read(session.context_path()).unwrap();
         assert_eq!(codec.decode_context(&working).unwrap(), history);
         let last_good = std::fs::read(session.context_last_good_path()).unwrap();
         assert_eq!(codec.decode_context(&last_good).unwrap(), history);
+        assert!(context.read_changed_file(&session).is_none());
     }
 
     fn text_with_tokens(tokens: usize) -> String {
@@ -1651,7 +1629,6 @@ mod tests {
         let old_history = compaction_history();
         let mut context = working_context(old_history.clone());
         context.sync(&session, &codec);
-        let generation_before = context.generation();
 
         let job = match context.begin_compaction(&session) {
             CompactionBegin::Ready(job) => job,
@@ -1680,7 +1657,6 @@ mod tests {
         assert_eq!(outcome, CompactionOutcome::EditWon { usage: Some(usage) });
         assert_eq!(context.conversation().snapshot(), old_history);
         assert_eq!(usage_base, Some((900, 2)));
-        assert_eq!(context.generation(), generation_before);
         assert_eq!(std::fs::read(session.context_path()).unwrap(), edited_bytes);
         assert_eq!(
             codec
@@ -1724,7 +1700,6 @@ mod tests {
 
         assert_eq!(outcome, CompactionOutcome::EditWon { usage: None });
         assert_eq!(context.conversation().snapshot(), mutated);
-        assert_eq!(context.generation(), 1);
         assert_eq!(
             std::fs::read(session.context_path()).unwrap(),
             working_bytes
@@ -1773,7 +1748,6 @@ mod tests {
         assert!(archive_files(&session).is_empty());
         assert_eq!(context.conversation().snapshot(), old_history);
         assert_eq!(usage_base, Some((500, 1)));
-        assert_eq!(context.generation(), 0);
         assert_eq!(
             codec
                 .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
@@ -1831,7 +1805,6 @@ mod tests {
         }
         assert_eq!(context.conversation().snapshot(), old_history);
         assert_eq!(usage_base, Some((1000, 3)));
-        assert_eq!(context.generation(), 0);
         assert_eq!(
             std::fs::read(session.context_path()).unwrap(),
             working_bytes
@@ -1953,8 +1926,13 @@ mod tests {
             context.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Adopted
         );
-        assert!(context.edit_pending());
-        assert_eq!(context.generation(), 1);
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+                .unwrap(),
+            vec![ChatMessage::text(Role::User, "baseline")],
+            "adoption alone must not advance last-good"
+        );
 
         let job = match context.begin_compaction(&session) {
             CompactionBegin::Ready(job) => job,
@@ -1971,12 +1949,7 @@ mod tests {
 
         let history = context.conversation().snapshot();
         assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
-        assert!(!context.edit_pending());
-        assert!(!context.rejection_retried());
         assert_eq!(usage_base, None);
-        assert_eq!(context.generation(), 2);
-        assert_eq!(context.saved_len(), history.len());
-        assert_eq!(context.last_good_len(), history.len());
         assert_eq!(
             codec
                 .decode_context(&std::fs::read(session.context_path()).unwrap())

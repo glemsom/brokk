@@ -73,8 +73,8 @@ freely.
 counter. It starts at generation 0 from an optional initial-context string
 (seeded as the first `Role::User` message when non-empty); construction does
 not advance the counter. Every mutation operation advances the counter
-internally and reads never do; there is no public accessor to mutate the
-message vector or bump the counter manually.
+internally and reads never do; there is no public generation accessor and no
+manual bump operation, and callers cannot mutate the message vector directly.
 
 ```rust
 pub struct Conversation { /* messages: Vec<ChatMessage>, generation: u64 */ }
@@ -83,7 +83,6 @@ impl Conversation {
     pub fn new(initial_context: impl Into<String>) -> Self;
     pub fn len(&self) -> usize;
     pub fn is_empty(&self) -> bool;
-    pub fn generation(&self) -> u64;
     pub fn messages(&self) -> &[ChatMessage];
     pub fn snapshot(&self) -> Vec<ChatMessage>;
     pub fn append_user_message(&mut self, content: impl Into<String>);
@@ -310,13 +309,6 @@ impl WorkingContext {
     pub fn new(conversation: Conversation) -> Self;
     pub fn conversation(&self) -> &Conversation;
     pub fn conversation_mut(&mut self) -> &mut Conversation;
-    pub fn generation(&self) -> u64; // delegates to the owned conversation
-    pub fn file_hash(&self) -> Option<u64>;
-    pub fn saved_len(&self) -> usize;
-    pub fn last_good_len(&self) -> usize;
-    pub fn edit_pending(&self) -> bool;
-    pub fn rejection_retried(&self) -> bool;
-    pub fn clear_edit_pending(&mut self);
     pub fn accept_provider_result<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, codec: &C,
     ) -> bool; // resets retry guard; promotes a pending edit to last-good
@@ -343,19 +335,23 @@ impl WorkingContext {
         job: CompactionJob, summary: CompactionSummary,
     ) -> CompactionOutcome;
 }
-
-pub fn working_file_hash(session: &Session) -> Option<u64>;
-pub fn read_last_good_file(session: &Session) -> std::io::Result<Vec<u8>>;
-pub fn write_archive<C: ContextCodec + ?Sized>(
-    session: &Session, history: &[ChatMessage], codec: &C,
-) -> std::io::Result<PathBuf>;
-pub fn remove_archive(path: &Path) -> std::io::Result<()>;
 ```
 
-`WorkingContext` owns the live `Conversation`; its constructor seeds `saved_len` from the conversation length. The agent loop reads and mutates history only through `conversation()`/`conversation_mut()`, and all lifecycle operations above operate on that owned conversation instead of taking a separate history argument. Every history mutation through `Conversation` advances the generation internally, so no caller bumps a change counter manually.
+`WorkingContext` is the single owner of the live `Conversation` and all
+working-context bookkeeping (working-file hash, saved length, last-good
+length, pending-edit and rejection-retry state, preserved tail, codec identity,
+and archive/restore orchestration). Its constructor seeds the internal
+saved-length mark from the conversation length. The agent loop reads and
+mutates history only through `conversation()`/`conversation_mut()`, and no
+lifecycle operation accepts a separate history argument from the caller; the
+file and archive helpers are private to the module. Every history mutation
+through `Conversation` advances its internal change counter, so no caller bumps
+a generation manually and there is no public generation accessor on either
+`Conversation` or `WorkingContext`. Compaction observes races against in-memory
+mutations only through that internal counter and the working-file hash.
 
 `sync` atomically rewrites the working file and records its hash and length;
-it advances the last-good snapshot only while `edit_pending` is false. Writing
+it advances the last-good snapshot only while no model edit is pending. Writing
 the working file updates bookkeeping even if the last-good write fails; any
 sync failure is a logged warning, never a turn error. `read_changed_file`
 hashes the on-disk working file and returns `None` when bytes match the last
@@ -371,13 +367,15 @@ reads a changed working file (never decoding unchanged bytes), decodes with
 the active codec, and enforces the frozen `vision` flag by rejecting edits
 whose decoded messages carry image attachments. A valid edit replaces prior
 history with the decoded native messages while preserving the tail appended
-since the last sync (`history[saved_len..]`), appends the `[harness]` loaded
-note, bumps generation, updates adoption bookkeeping for last-good recovery,
-records `ContextEditLoaded`, and atomically rewrites the working file.
+since the last sync (the tail after the internal saved-length mark), appends
+the `[harness]` loaded note, advances the conversation change counter, updates
+adoption bookkeeping for last-good recovery, records `ContextEditLoaded`, and
+atomically rewrites the working file.
 Malformed, structurally invalid, or vision-disallowed edits go through
 `reject_edit`: the previous history is kept, a `[harness]` rejection note with
-the reason is appended, generation bumps, `ContextEditRejected` is recorded,
-and the working file is rewritten so the bad edit is not re-read. Initial-load
+the reason is appended, the conversation change counter advances,
+`ContextEditRejected` is recorded, and the working file is rewritten so the bad
+edit is not re-read. Initial-load
 decode failures return `EditOutcome::Corrupted { reason }` without mutating
 history; the caller hands that reason to `recover_corrupted_working_file`,
 which restores last-good while preserving items appended during the current
@@ -390,8 +388,8 @@ owns the provider-rejection decision and single-retry guard. It restores
 last-good only for a provider context-validation rejection of a pending edit
 when the guard is unused; context-overflow errors and unrelated bad requests
 never revert. On revert it preserves the current turn's tail, appends the
-cause-specific `[harness]` note, bumps generation, records
-`ContextEditReverted` then `ContextRestored`, and rewrites the working file
+cause-specific `[harness]` note, advances the conversation change counter,
+records `ContextEditReverted` then `ContextRestored`, and rewrites the working file
 (and last-good) through `sync`. The agent clears `usage_base` whenever edit
 state or history changed and remains the owner of live history and loop retry
 mechanics.
@@ -410,9 +408,10 @@ working-file hash mismatch or in-memory generation change before the archive is
 written returns `EditWon`; a concurrent edit after the archive is written rolls
 back by removing the archive. On success it archives the original context
 atomically, replaces the summarized prefix with the formatted summary message
-plus the kept recent tail, bumps generation, clears `usage_base` and pending
-edit bookkeeping, records `ContextCompacted`, and rewrites the working and
-last-good files through `sync`. The pure planner/serializer/validator/formatter
+plus the kept recent tail, advances the conversation change counter, clears
+`usage_base` and pending edit bookkeeping, records `ContextCompacted`, and
+rewrites the working and last-good files through `sync`. The pure
+planner/serializer/validator/formatter
 stay in `src/compaction.rs`.
 
 ### attachment.rs
@@ -775,8 +774,9 @@ runtime passes the active codec and frozen provider `vision` flag to
 `WorkingContext::adopt_edit_if_changed`, which operates on the owned history.
 Unchanged files are not parsed. The module owns the behavior:
 - Valid edit: the decoded array replaces the earlier history, while items
-  appended since the last sync (the tail after `context_saved_len` in the owned
-  conversation, e.g. the current prompt, assistant narration, and tool results)
+  appended since the last sync (the tail after the internal saved-length mark
+  in the owned conversation, e.g. the current prompt, assistant narration, and
+  tool results)
   are preserved after it. Native
   image parts inserted into the file are decoded into `ChatMessage::attachments`
   and appear as native image parts in the next request; a later edit removing

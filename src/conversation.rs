@@ -49,7 +49,7 @@ impl Conversation {
     }
 
     /// Advances on every mutation; read-only operations leave it unchanged.
-    pub fn generation(&self) -> u64 {
+    pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
