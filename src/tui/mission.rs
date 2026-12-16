@@ -121,12 +121,12 @@ pub fn cards(tabs: &[AgentTab]) -> Vec<MissionCard> {
         .map(|tab| {
             // Prefer the live runtime counter once it exists; fall back to the
             // tab's last reported event before a turn has started.
+            let snapshot = tab.transcript_snapshot();
             let turns = tab
                 .runtime
                 .as_ref()
                 .map(|runtime| runtime.turns_used())
-                .unwrap_or(tab.turns_used);
-            let snapshot = tab.transcript_snapshot();
+                .unwrap_or(snapshot.turns_used);
             MissionCard {
                 tab_id: tab.id,
                 name: tab.name.clone(),
@@ -774,22 +774,33 @@ mod tests {
     #[test]
     fn every_tab_appears_as_a_card_and_values_agree_with_the_rail() {
         let mut app = with_tabs(3);
-        app.tabs[0].tokens_in = 12_345;
-        app.tabs[0].tokens_out = 678;
-        app.tabs[0].turns_used = 4;
+        app.tabs[0].session_mut().seed_telemetry(
+            12_345,
+            678,
+            None,
+            0,
+            4,
+            Duration::from_millis(1500),
+        );
         app.tabs[0].turn_cap = 100;
-        app.tabs[0].usage_reported = true;
-        app.tabs[0].elapsed = Some(Duration::from_millis(1500));
-        app.tabs[1].tokens_in = 2_000;
-        app.tabs[1].tokens_out = 90;
+        app.tabs[1].session_mut().seed_telemetry(
+            2_000,
+            90,
+            None,
+            0,
+            0,
+            Duration::from_millis(2500),
+        );
         app.tabs[1].turn_cap = 100;
-        app.tabs[1].usage_reported = true;
-        app.tabs[1].elapsed = Some(Duration::from_millis(2500));
-        app.tabs[2].tokens_in = 4_000;
-        app.tabs[2].tokens_out = 180;
+        app.tabs[2].session_mut().seed_telemetry(
+            4_000,
+            180,
+            None,
+            0,
+            0,
+            Duration::from_millis(3500),
+        );
         app.tabs[2].turn_cap = 100;
-        app.tabs[2].usage_reported = true;
-        app.tabs[2].elapsed = Some(Duration::from_millis(3500));
 
         let cards = app.mission_cards();
         assert_eq!(cards.len(), app.tabs.len());
@@ -1048,19 +1059,30 @@ mod tests {
     #[test]
     fn mission_overlay_snapshot() {
         let mut app = with_tabs(3);
-        app.tabs[0].tokens_in = 22_000;
-        app.tabs[0].tokens_out = 1_400;
-        app.tabs[0].turns_used = 2;
-        app.tabs[0].usage_reported = true;
-        app.tabs[0].elapsed = Some(Duration::from_millis(3400));
-        app.tabs[1].tokens_in = 2_000;
-        app.tabs[1].tokens_out = 90;
-        app.tabs[1].usage_reported = true;
-        app.tabs[1].elapsed = Some(Duration::from_millis(2500));
-        app.tabs[2].tokens_in = 4_000;
-        app.tabs[2].tokens_out = 180;
-        app.tabs[2].usage_reported = true;
-        app.tabs[2].elapsed = Some(Duration::from_millis(3500));
+        app.tabs[0].session_mut().seed_telemetry(
+            22_000,
+            1_400,
+            None,
+            0,
+            2,
+            Duration::from_millis(3400),
+        );
+        app.tabs[1].session_mut().seed_telemetry(
+            2_000,
+            90,
+            None,
+            0,
+            0,
+            Duration::from_millis(2500),
+        );
+        app.tabs[2].session_mut().seed_telemetry(
+            4_000,
+            180,
+            None,
+            0,
+            0,
+            Duration::from_millis(3500),
+        );
         app.handle_key(key(KeyCode::F(3)));
         let text = draw(&mut app, 120, 40);
         insta::assert_snapshot!("mission_overlay_120x40", text);

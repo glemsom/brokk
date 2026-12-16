@@ -71,7 +71,7 @@ use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
-use crate::tui::tab_session::TabSession;
+use crate::tui::tab_session::{TabEventStatus, TabSession};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
     Hitbox, HitboxAction, InteractionRegistry, LinkTarget, TranscriptArtifact, TranscriptRow,
@@ -225,25 +225,9 @@ pub struct AgentTab {
     /// Model configured for this tab (spawn-frozen for subagents).
     pub model: String,
     pub context_window: usize,
-    /// Tokens currently in this tab's context (last reported input + output).
-    pub context_used: usize,
-    /// Cumulative cached tokens reported for this tab's own turns.
-    pub cached_tokens: Option<u64>,
-    /// Agent turns (provider requests) used by this tab.
-    pub turns_used: u32,
     pub turn_cap: u32,
     /// Skills invoked by this tab, as `(name, source marker U/W)`.
     pub skills: Vec<(String, char)>,
-    /// Cumulative input tokens reported for this tab's own turns.
-    pub tokens_in: u64,
-    /// Cumulative output tokens reported for this tab's own turns.
-    pub tokens_out: u64,
-    /// Whether this tab's provider has reported usage.
-    pub usage_reported: bool,
-    /// First usage instant for this tab's measured elapsed window.
-    pub run_started: Option<Instant>,
-    /// Measured elapsed time for this tab, once usage arrives.
-    pub elapsed: Option<Duration>,
 }
 
 impl std::fmt::Debug for AgentTab {
@@ -276,16 +260,8 @@ impl AgentTab {
             session_dir: PathBuf::new(),
             model: String::new(),
             context_window: 0,
-            context_used: 0,
-            cached_tokens: None,
-            turns_used: 0,
             turn_cap: 0,
             skills: Vec::new(),
-            tokens_in: 0,
-            tokens_out: 0,
-            usage_reported: false,
-            run_started: None,
-            elapsed: None,
         }
     }
 
@@ -341,8 +317,9 @@ impl AgentTab {
 
     /// This tab's cumulative input tokens, or `—` before usage arrives.
     pub fn tokens_in_line(&self) -> String {
-        if self.usage_reported {
-            trust_panel::format_token_count(self.tokens_in)
+        let snapshot = self.transcript_snapshot();
+        if snapshot.usage_reported {
+            trust_panel::format_token_count(snapshot.tokens_in)
         } else {
             "—".to_string()
         }
@@ -350,8 +327,9 @@ impl AgentTab {
 
     /// This tab's cumulative output tokens, or `—` before usage arrives.
     pub fn tokens_out_line(&self) -> String {
-        if self.usage_reported {
-            trust_panel::format_token_count(self.tokens_out)
+        let snapshot = self.transcript_snapshot();
+        if snapshot.usage_reported {
+            trust_panel::format_token_count(snapshot.tokens_out)
         } else {
             "—".to_string()
         }
@@ -359,7 +337,8 @@ impl AgentTab {
 
     /// This tab's measured elapsed time, or `—` before usage arrives.
     pub fn elapsed_line(&self) -> String {
-        self.elapsed
+        self.transcript_snapshot()
+            .elapsed
             .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
             .unwrap_or_else(|| "—".to_string())
     }
@@ -1012,6 +991,7 @@ impl App {
     pub fn active_trust(&self) -> TrustInfo {
         let shared = &self.trust;
         let tab = self.active();
+        let snapshot = tab.transcript_snapshot();
         TrustInfo {
             agent_name: tab.name.clone(),
             model: tab.model.clone(),
@@ -1022,17 +1002,17 @@ impl App {
             session_id: tab.session_id.clone(),
             session_dir: tab.session_dir.clone(),
             context_window: tab.context_window,
-            context_used: tab.context_used,
-            tokens_in: tab.tokens_in,
-            tokens_out: tab.tokens_out,
-            cached_tokens: tab.cached_tokens,
-            turns_used: tab.turns_used,
+            context_used: snapshot.context_used,
+            tokens_in: snapshot.tokens_in,
+            tokens_out: snapshot.tokens_out,
+            cached_tokens: snapshot.cached_tokens,
+            turns_used: snapshot.turns_used,
             turn_cap: tab.turn_cap,
             instructions: shared.instructions.clone(),
             skills: tab.skills.clone(),
             writable_paths: shared.writable_paths.clone(),
-            usage_reported: tab.usage_reported,
-            elapsed: tab.elapsed,
+            usage_reported: snapshot.usage_reported,
+            elapsed: snapshot.elapsed,
         }
     }
 
@@ -2695,10 +2675,7 @@ impl App {
         }
 
         self.tabs[index].cancel = Some(handle.cancel.clone());
-        self.tabs[index]
-            .session_mut()
-            .set_status(TabStatus::Running);
-        self.tabs[index].run_started = Some(Instant::now());
+        self.tabs[index].session_mut().begin_turn(Instant::now());
         self.chrome_interrupted = false;
         if index == self.active_tab {
             self.set_status("thinking…", Duration::from_secs(2));
@@ -2741,134 +2718,60 @@ impl App {
             return;
         };
         let is_active = index == self.active_tab;
-        let is_done = matches!(event, AgentEvent::Done);
-        let mut scroll = false;
-
-        match event {
-            AgentEvent::Status(text) => {
-                if is_active {
-                    self.set_status(text, Duration::from_secs(2));
-                }
-            }
-            AgentEvent::TurnStarted(turn) => {
-                self.tabs[index].turns_used = turn;
-            }
-            AgentEvent::TextDelta(delta) => {
-                self.tabs[index].session_mut().append_delta(&delta);
-                scroll = true;
-            }
-            AgentEvent::AssistantComplete(text) => {
-                let block_index = self.tabs[index].session_mut().commit_assistant(&text);
-                if let Some(block_index) = block_index {
-                    self.attach_markdown_images(index, block_index, &text);
-                }
-                scroll = true;
-            }
-            AgentEvent::ToolCallStarted {
-                call_id,
-                command,
-                timeout_secs,
-            } => {
-                self.tabs[index]
-                    .session_mut()
-                    .start_tool_call(call_id, command, timeout_secs);
-                scroll = true;
-            }
-            AgentEvent::ToolCallFinished { call_id, outcome } => {
-                self.tabs[index]
-                    .session_mut()
-                    .finish_tool_call(&call_id, outcome);
-                scroll = true;
-            }
-            AgentEvent::Usage(usage) => {
-                // All usage metrics are per-tab. The rail, mission control, and
-                // the active-agent view read this same state, so one tab's
-                // report can never overwrite another's context gauge.
-                let now = Instant::now();
-                let tab = &mut self.tabs[index];
-                let started = *tab.run_started.get_or_insert(now);
-                tab.usage_reported = true;
-                tab.elapsed = Some(started.elapsed());
-                tab.tokens_in = tab.tokens_in.saturating_add(usage.input_tokens);
-                tab.tokens_out = tab.tokens_out.saturating_add(usage.output_tokens);
-                if let Some(cached) = usage.cached_tokens {
-                    tab.cached_tokens = Some(tab.cached_tokens.unwrap_or(0).saturating_add(cached));
-                }
-                tab.context_used = usage.input_tokens.saturating_add(usage.output_tokens) as usize;
-            }
-            AgentEvent::UsageWithPurpose { usage, purpose } => {
-                // Compaction summary calls are real spend and must reach the
-                // trust rail, but their request size must not overwrite the
-                // task's context gauge.
-                let now = Instant::now();
-                let tab = &mut self.tabs[index];
-                let started = *tab.run_started.get_or_insert(now);
-                tab.usage_reported = true;
-                tab.elapsed = Some(started.elapsed());
-                tab.tokens_in = tab.tokens_in.saturating_add(usage.input_tokens);
-                tab.tokens_out = tab.tokens_out.saturating_add(usage.output_tokens);
-                if let Some(cached) = usage.cached_tokens {
-                    tab.cached_tokens = Some(tab.cached_tokens.unwrap_or(0).saturating_add(cached));
-                }
-                if purpose == crate::provider::UsagePurpose::Normal {
-                    tab.context_used =
-                        usage.input_tokens.saturating_add(usage.output_tokens) as usize;
-                }
-            }
-            AgentEvent::Error(message) => {
-                self.tabs[index].session_mut().record_error(message.clone());
-                if is_active {
-                    let first = message.lines().next().unwrap_or(&message);
-                    self.set_status(format!("error: {first}"), Duration::from_secs(5));
-                }
-                scroll = is_active;
-            }
-            AgentEvent::Notice(message) => {
-                if message == "interrupted" {
-                    self.chrome_interrupted = true;
-                }
-                self.tabs[index]
-                    .session_mut()
-                    .record_notice(message.clone());
-                if is_active {
-                    self.set_status(message, Duration::from_secs(4));
-                }
-                scroll = is_active;
-            }
-            AgentEvent::Done => {
-                let (turns_used, queued) = {
-                    let tab = &mut self.tabs[index];
-                    tab.cancel = None;
-                    tab.session_mut().finish_turn();
-                    let queued = tab.queue.pop_front();
-                    if let Some(message) = &queued {
-                        tab.session_mut().push_block_with_attachments(
-                            BlockKind::User,
-                            user_block_body(&message.text, &message.attachments),
-                            message.attachments.clone(),
-                        );
+        let runtime_turns = self.tabs[index]
+            .runtime
+            .as_ref()
+            .map(AgentRuntime::turns_used);
+        let outcome =
+            self.tabs[index]
+                .session_mut()
+                .apply_event(event, Instant::now(), runtime_turns);
+        if is_active {
+            if let Some(status) = outcome.status {
+                match status {
+                    TabEventStatus::Info(text) => {
+                        self.set_status(text, Duration::from_secs(2));
                     }
-                    if let Some(started) = tab.run_started {
-                        tab.elapsed = Some(started.elapsed());
+                    TabEventStatus::Error(message) => {
+                        let first = message.lines().next().unwrap_or(&message);
+                        self.set_status(format!("error: {first}"), Duration::from_secs(5));
                     }
-                    (tab.runtime.as_ref().map(AgentRuntime::turns_used), queued)
-                };
-                if let Some(turns_used) = turns_used {
-                    self.tabs[index].turns_used = turns_used;
+                    TabEventStatus::Notice(message) => {
+                        self.set_status(message, Duration::from_secs(4));
+                    }
                 }
-                if let Some(message) = queued {
-                    self.pending_dispatches.push((id, message));
-                }
-                scroll = is_active;
             }
         }
-
-        if scroll && is_active && self.follow_tail {
+        if let Some(assistant) = outcome.assistant {
+            self.attach_markdown_images(index, assistant.block_index, &assistant.text);
+        }
+        if outcome.interrupted {
+            self.chrome_interrupted = true;
+        }
+        if outcome.turn_finished {
+            let queued = {
+                let tab = &mut self.tabs[index];
+                tab.cancel = None;
+                let queued = tab.queue.pop_front();
+                if let Some(message) = &queued {
+                    tab.session_mut().push_block_with_attachments(
+                        BlockKind::User,
+                        user_block_body(&message.text, &message.attachments),
+                        message.attachments.clone(),
+                    );
+                }
+                queued
+            };
+            if let Some(message) = queued {
+                self.pending_dispatches.push((id, message));
+            }
+        }
+        if outcome.scroll && is_active && self.follow_tail {
             self.scroll_to_end();
         }
         // A follow-up turn on an already-finished job is settled by its own
         // `Done`; the manager's one-shot `Finished` event is long gone.
-        if is_done && self.tabs[index].job_finished {
+        if outcome.turn_finished && self.tabs[index].job_finished {
             self.consider_auto_close(id);
         }
     }
@@ -9202,14 +9105,15 @@ mod tests {
             "$ rg --files\n  ✓ exit 0 · 812 bytes · 24 lines\n  src/main.rs\n  src/tui/mod.rs"
                 .to_string(),
         );
-        app.tabs[0].tokens_in = 46_900;
-        app.tabs[0].tokens_out = 8_200;
-        app.tabs[0].cached_tokens = Some(40_600);
-        app.tabs[0].context_used = 55_100;
-        app.tabs[0].turns_used = 14;
+        app.tabs[0].session_mut().seed_telemetry(
+            46_900,
+            8_200,
+            Some(40_600),
+            55_100,
+            14,
+            Duration::from_secs(10),
+        );
         app.tabs[0].turn_cap = 50;
-        app.tabs[0].usage_reported = true;
-        app.tabs[0].elapsed = Some(Duration::from_secs(10));
         app
     }
 

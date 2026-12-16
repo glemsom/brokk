@@ -6,13 +6,16 @@
 //! [`TabSessionSnapshot`].
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use ratatui::style::Style;
 
 use super::theme;
 use super::transcript::{tool_block_body, tool_call_failed, RetryCall, ToolCard};
+use crate::agent::AgentEvent;
 use crate::attachment::Attachment;
 use crate::bash::BashOutcome;
+use crate::provider::{Usage, UsagePurpose};
 
 /// The type of a transcript block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,8 +84,46 @@ impl TabStatus {
     }
 }
 
-/// Read-only view of one tab's transcript state for rendering and mission
-/// control. It borrows the session for one frame; it cannot mutate state.
+/// Footer status requested by an applied agent event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabEventStatus {
+    /// Transient informational status (2s in the shell).
+    Info(String),
+    /// Error status; the shell takes the first line for the footer (5s).
+    Error(String),
+    /// Non-fatal notice (4s).
+    Notice(String),
+}
+
+/// An assistant completion whose local markdown images still need attaching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedAssistant {
+    pub block_index: usize,
+    pub text: String,
+}
+
+/// Explicit app-level effects of applying one agent event to a tab session.
+///
+/// The shell uses this to update footer status, scroll, chrome interruption,
+/// queue dispatch, and auto-close eligibility without matching on event
+/// variants or reading tab-session internals.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TabEventOutcome {
+    /// Footer status to apply when this tab is active.
+    pub status: Option<TabEventStatus>,
+    /// Request to follow the tail when this tab is active.
+    pub scroll: bool,
+    /// Mark the terminal chrome interrupted (interrupt notice).
+    pub interrupted: bool,
+    /// The turn completed; the shell clears cancellation, dispatches the queue,
+    /// and checks auto-close eligibility.
+    pub turn_finished: bool,
+    /// Assistant block whose local markdown images need recording.
+    pub assistant: Option<CompletedAssistant>,
+}
+
+/// Read-only view of one tab's transcript and usage state for rendering,
+/// mission control, and telemetry surfaces.
 #[derive(Debug, Clone, Copy)]
 pub struct TabSessionSnapshot<'a> {
     pub blocks: &'a [TranscriptBlock],
@@ -95,6 +136,13 @@ pub struct TabSessionSnapshot<'a> {
     pub status: TabStatus,
     pub revision: u64,
     pub active_tool_calls: usize,
+    pub context_used: usize,
+    pub cached_tokens: Option<u64>,
+    pub turns_used: u32,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub usage_reported: bool,
+    pub elapsed: Option<Duration>,
 }
 
 impl<'a> TabSessionSnapshot<'a> {
@@ -168,6 +216,14 @@ pub struct TabSession {
     last_activity: Option<String>,
     status: TabStatus,
     revision: u64,
+    context_used: usize,
+    cached_tokens: Option<u64>,
+    turns_used: u32,
+    tokens_in: u64,
+    tokens_out: u64,
+    usage_reported: bool,
+    run_started: Option<Instant>,
+    elapsed: Option<Duration>,
 }
 
 impl Default for TabSession {
@@ -189,6 +245,14 @@ impl TabSession {
             last_activity: None,
             status: TabStatus::Idle,
             revision: 0,
+            context_used: 0,
+            cached_tokens: None,
+            turns_used: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            usage_reported: false,
+            run_started: None,
+            elapsed: None,
         }
     }
 
@@ -206,7 +270,129 @@ impl TabSession {
             status: self.status,
             revision: self.revision,
             active_tool_calls: self.tool_blocks.len(),
+            context_used: self.context_used,
+            cached_tokens: self.cached_tokens,
+            turns_used: self.turns_used,
+            tokens_in: self.tokens_in,
+            tokens_out: self.tokens_out,
+            usage_reported: self.usage_reported,
+            elapsed: self.elapsed,
         }
+    }
+
+    /// Starts a new turn on this tab: marks running and anchors the measured
+    /// elapsed window at `now`.
+    pub fn begin_turn(&mut self, now: Instant) {
+        self.run_started = Some(now);
+        self.set_status(TabStatus::Running);
+    }
+
+    /// Applies one agent turn event to this tab and returns the app-level
+    /// effects the shell still needs to perform.
+    pub fn apply_event(
+        &mut self,
+        event: AgentEvent,
+        now: Instant,
+        runtime_turns: Option<u32>,
+    ) -> TabEventOutcome {
+        let mut outcome = TabEventOutcome::default();
+        match event {
+            AgentEvent::Status(text) => {
+                outcome.status = Some(TabEventStatus::Info(text));
+            }
+            AgentEvent::TurnStarted(turn) => {
+                self.turns_used = turn;
+            }
+            AgentEvent::TextDelta(delta) => {
+                self.append_delta(&delta);
+                outcome.scroll = true;
+            }
+            AgentEvent::AssistantComplete(text) => {
+                if let Some(block_index) = self.commit_assistant(&text) {
+                    outcome.assistant = Some(CompletedAssistant { block_index, text });
+                }
+                outcome.scroll = true;
+            }
+            AgentEvent::ToolCallStarted {
+                call_id,
+                command,
+                timeout_secs,
+            } => {
+                self.start_tool_call(call_id, command, timeout_secs);
+                outcome.scroll = true;
+            }
+            AgentEvent::ToolCallFinished {
+                call_id,
+                outcome: finished,
+            } => {
+                self.finish_tool_call(&call_id, finished);
+                outcome.scroll = true;
+            }
+            AgentEvent::Usage(usage) => {
+                self.record_usage(usage, UsagePurpose::Normal, now);
+            }
+            AgentEvent::UsageWithPurpose { usage, purpose } => {
+                self.record_usage(usage, purpose, now);
+            }
+            AgentEvent::Error(message) => {
+                self.record_error(message.clone());
+                outcome.status = Some(TabEventStatus::Error(message));
+                outcome.scroll = true;
+            }
+            AgentEvent::Notice(message) => {
+                if message == "interrupted" {
+                    outcome.interrupted = true;
+                }
+                self.record_notice(message.clone());
+                outcome.status = Some(TabEventStatus::Notice(message));
+                outcome.scroll = true;
+            }
+            AgentEvent::Done => {
+                if let Some(turns) = runtime_turns {
+                    self.turns_used = turns;
+                }
+                if let Some(started) = self.run_started {
+                    self.elapsed = Some(now.saturating_duration_since(started));
+                }
+                self.finish_turn();
+                outcome.scroll = true;
+                outcome.turn_finished = true;
+            }
+        }
+        outcome
+    }
+
+    fn record_usage(&mut self, usage: Usage, purpose: UsagePurpose, now: Instant) {
+        let started = *self.run_started.get_or_insert(now);
+        self.usage_reported = true;
+        self.elapsed = Some(now.saturating_duration_since(started));
+        self.tokens_in = self.tokens_in.saturating_add(usage.input_tokens);
+        self.tokens_out = self.tokens_out.saturating_add(usage.output_tokens);
+        if let Some(cached) = usage.cached_tokens {
+            self.cached_tokens = Some(self.cached_tokens.unwrap_or(0).saturating_add(cached));
+        }
+        if purpose == UsagePurpose::Normal {
+            self.context_used = usage.input_tokens.saturating_add(usage.output_tokens) as usize;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_telemetry(
+        &mut self,
+        tokens_in: u64,
+        tokens_out: u64,
+        cached_tokens: Option<u64>,
+        context_used: usize,
+        turns_used: u32,
+        elapsed: Duration,
+    ) {
+        self.tokens_in = tokens_in;
+        self.tokens_out = tokens_out;
+        self.cached_tokens = cached_tokens;
+        self.context_used = context_used;
+        self.turns_used = turns_used;
+        self.elapsed = Some(elapsed);
+        self.usage_reported = true;
     }
 
     fn bump(&mut self) {
@@ -831,6 +1017,281 @@ mod tests {
         let revision = snapshot.revision;
         session.clear_transcript();
         assert_eq!(session.snapshot().revision, revision);
+    }
+
+    #[test]
+    fn status_event_returns_info_status_without_mutating_transcript() {
+        let mut session = TabSession::new();
+        let revision = session.snapshot().revision;
+        let outcome = session.apply_event(
+            AgentEvent::Status("thinking".to_string()),
+            Instant::now(),
+            None,
+        );
+        assert_eq!(
+            outcome,
+            TabEventOutcome {
+                status: Some(TabEventStatus::Info("thinking".to_string())),
+                ..TabEventOutcome::default()
+            }
+        );
+        assert_eq!(session.snapshot().revision, revision);
+    }
+
+    #[test]
+    fn turn_started_updates_the_turn_total() {
+        let mut session = TabSession::new();
+        let outcome = session.apply_event(AgentEvent::TurnStarted(3), Instant::now(), None);
+        assert_eq!(outcome, TabEventOutcome::default());
+        assert_eq!(session.snapshot().turns_used, 3);
+    }
+
+    #[test]
+    fn text_delta_and_assistant_complete_apply_streaming_events() {
+        let mut session = TabSession::new();
+        let delta = session.apply_event(
+            AgentEvent::TextDelta("partial ".to_string()),
+            Instant::now(),
+            None,
+        );
+        assert!(delta.scroll);
+        assert_eq!(delta.status, None);
+        assert_eq!(session.snapshot().streaming, Some("partial "));
+
+        let complete = session.apply_event(
+            AgentEvent::AssistantComplete("partial answer".to_string()),
+            Instant::now(),
+            None,
+        );
+        assert!(complete.scroll);
+        assert_eq!(
+            complete.assistant,
+            Some(CompletedAssistant {
+                block_index: 0,
+                text: "partial answer".to_string(),
+            })
+        );
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.streaming, None);
+        assert_eq!(snapshot.blocks[0].body, "partial answer");
+        assert_eq!(snapshot.activity_line(), Some("partial answer"));
+    }
+
+    #[test]
+    fn tool_events_apply_cards_retries_and_activity() {
+        let mut session = TabSession::new();
+        let started = session.apply_event(
+            AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_string(),
+                command: "false\necho".to_string(),
+                timeout_secs: 30,
+            },
+            Instant::now(),
+            None,
+        );
+        assert!(started.scroll);
+        let snapshot = session.snapshot();
+        assert!(snapshot.has_active_tool_calls());
+        assert_eq!(snapshot.activity_line(), Some("false"));
+        assert!(snapshot.tool_cards.get(&0).unwrap().is_running());
+
+        let finished = session.apply_event(
+            AgentEvent::ToolCallFinished {
+                call_id: "call-1".to_string(),
+                outcome: outcome(101),
+            },
+            Instant::now(),
+            None,
+        );
+        assert!(finished.scroll);
+        let snapshot = session.snapshot();
+        assert!(!snapshot.has_active_tool_calls());
+        assert!(snapshot.blocks[0].body.contains("exit 101"));
+        assert!(snapshot.can_retry("call-1"));
+        assert_eq!(snapshot.retry_call("call-1").unwrap().summary(), "exit 101");
+    }
+
+    #[test]
+    fn error_and_notice_events_return_status_scroll_and_interruption() {
+        let mut session = TabSession::new();
+        let error = session.apply_event(
+            AgentEvent::Error("boom\nsecond line".to_string()),
+            Instant::now(),
+            None,
+        );
+        assert_eq!(
+            error.status,
+            Some(TabEventStatus::Error("boom\nsecond line".to_string()))
+        );
+        assert!(error.scroll);
+        assert!(!error.interrupted);
+        assert!(!error.turn_finished);
+        assert_eq!(session.snapshot().status, TabStatus::Failed);
+        assert_eq!(session.snapshot().blocks[0].kind, BlockKind::Error);
+        assert_eq!(session.snapshot().activity_line(), Some("boom"));
+
+        let interrupted = session.apply_event(
+            AgentEvent::Notice("interrupted".to_string()),
+            Instant::now(),
+            None,
+        );
+        assert!(interrupted.interrupted);
+        assert!(interrupted.scroll);
+        assert_eq!(
+            interrupted.status,
+            Some(TabEventStatus::Notice("interrupted".to_string()))
+        );
+        assert_eq!(session.snapshot().blocks[1].kind, BlockKind::Notice);
+        assert_eq!(session.snapshot().activity_line(), Some("interrupted"));
+
+        let notice = session.apply_event(
+            AgentEvent::Notice("turn cap reached".to_string()),
+            Instant::now(),
+            None,
+        );
+        assert!(!notice.interrupted);
+        assert_eq!(
+            notice.status,
+            Some(TabEventStatus::Notice("turn cap reached".to_string()))
+        );
+    }
+
+    #[test]
+    fn done_event_finishes_turn_elapsed_and_runtime_turn_total() {
+        let start = Instant::now();
+        let mut session = TabSession::new();
+        session.begin_turn(start);
+        assert_eq!(session.snapshot().status, TabStatus::Running);
+        session.apply_event(AgentEvent::TurnStarted(2), start, None);
+        let outcome = session.apply_event(
+            AgentEvent::Done,
+            start + Duration::from_millis(1500),
+            Some(5),
+        );
+        assert!(outcome.turn_finished);
+        assert!(outcome.scroll);
+        assert_eq!(outcome.status, None);
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.status, TabStatus::Done);
+        assert_eq!(snapshot.turns_used, 5);
+        assert_eq!(snapshot.elapsed, Some(Duration::from_millis(1500)));
+    }
+
+    #[test]
+    fn done_event_preserves_a_sticky_failure() {
+        let start = Instant::now();
+        let mut session = TabSession::new();
+        session.begin_turn(start);
+        session.apply_event(AgentEvent::Error("boom".to_string()), start, None);
+        let outcome = session.apply_event(AgentEvent::Done, start, None);
+        assert!(outcome.turn_finished);
+        assert_eq!(session.snapshot().status, TabStatus::Failed);
+    }
+
+    #[test]
+    fn usage_events_accumulate_totals_and_compaction_keeps_the_task_gauge() {
+        let start = Instant::now();
+        let mut session = TabSession::new();
+        session.begin_turn(start);
+        let revision = session.snapshot().revision;
+
+        let outcome = session.apply_event(
+            AgentEvent::Usage(Usage {
+                input_tokens: 1_000,
+                output_tokens: 200,
+                cached_tokens: Some(100),
+            }),
+            start + Duration::from_millis(500),
+            None,
+        );
+        assert_eq!(outcome, TabEventOutcome::default());
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.tokens_in, 1_000);
+        assert_eq!(snapshot.tokens_out, 200);
+        assert_eq!(snapshot.cached_tokens, Some(100));
+        assert_eq!(snapshot.context_used, 1_200);
+        assert!(snapshot.usage_reported);
+        assert_eq!(snapshot.elapsed, Some(Duration::from_millis(500)));
+
+        session.apply_event(
+            AgentEvent::UsageWithPurpose {
+                usage: Usage {
+                    input_tokens: 600,
+                    output_tokens: 40,
+                    cached_tokens: Some(50),
+                },
+                purpose: UsagePurpose::Compaction,
+            },
+            start + Duration::from_millis(1_500),
+            None,
+        );
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.tokens_in, 1_600);
+        assert_eq!(snapshot.tokens_out, 240);
+        assert_eq!(snapshot.cached_tokens, Some(150));
+        assert_eq!(
+            snapshot.context_used, 1_200,
+            "compaction spend must not overwrite the task context gauge"
+        );
+        assert_eq!(snapshot.elapsed, Some(Duration::from_millis(1_500)));
+        assert_eq!(
+            snapshot.revision, revision,
+            "usage does not reparse transcript"
+        );
+
+        session.apply_event(
+            AgentEvent::UsageWithPurpose {
+                usage: Usage {
+                    input_tokens: 300,
+                    output_tokens: 50,
+                    cached_tokens: Some(25),
+                },
+                purpose: UsagePurpose::Normal,
+            },
+            start + Duration::from_secs(2),
+            None,
+        );
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.tokens_in, 1_900);
+        assert_eq!(snapshot.tokens_out, 290);
+        assert_eq!(snapshot.cached_tokens, Some(175));
+        assert_eq!(snapshot.context_used, 350);
+        assert_eq!(snapshot.elapsed, Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn usage_without_cached_tokens_and_without_begin_turn_anchors_at_first_usage() {
+        let first = Instant::now();
+        let mut session = TabSession::new();
+        session.apply_event(
+            AgentEvent::Usage(Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cached_tokens: None,
+            }),
+            first,
+            None,
+        );
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.cached_tokens, None);
+        assert_eq!(snapshot.elapsed, Some(Duration::ZERO));
+        assert_eq!(snapshot.context_used, 15);
+
+        session.apply_event(
+            AgentEvent::Usage(Usage {
+                input_tokens: 2,
+                output_tokens: 1,
+                cached_tokens: Some(4),
+            }),
+            first + Duration::from_secs(3),
+            None,
+        );
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.tokens_in, 12);
+        assert_eq!(snapshot.tokens_out, 6);
+        assert_eq!(snapshot.cached_tokens, Some(4));
+        assert_eq!(snapshot.context_used, 3);
+        assert_eq!(snapshot.elapsed, Some(Duration::from_secs(3)));
     }
 
     #[test]

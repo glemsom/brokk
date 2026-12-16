@@ -931,20 +931,29 @@ independent totals starting at zero.
 
 ### Tab session
 
-`src/tui/tab_session.rs` owns one agent tab's transcript state: blocks,
-streaming assistant text, live tool-call cards and their internal call/block
-maps, block attachments, expanded calls, retry calls, tracked activity,
-lifecycle status (`TabStatus`), and the wrapping monotonic `revision` used by
-the transcript render cache. The shell, controller, transcript renderer,
-mission control, and overlays mutate state only through `TabSession` and read
-it only through `TabSessionSnapshot`; the raw fields stay private.
+`src/tui/tab_session.rs` owns one agent tab's transcript and turn-usage state:
+blocks, streaming assistant text, live tool-call cards and their internal
+call/block maps, block attachments, expanded calls, retry calls, tracked
+activity, lifecycle status (`TabStatus`), the wrapping monotonic `revision`
+used by the transcript render cache, and per-tab usage counters
+(`tokens_in`, `tokens_out`, `cached_tokens`, `turns_used`, `context_used`,
+`usage_reported`, and elapsed time). The shell, controller, transcript
+renderer, mission control, and overlays mutate state only through `TabSession`
+and read it only through `TabSessionSnapshot`; the raw fields stay private.
 
 ```rust
-pub struct TabSession { /* private transcript state */ }
+pub struct TabSession { /* private transcript + usage state */ }
 
 impl TabSession {
     pub fn new() -> Self;
     pub fn snapshot(&self) -> TabSessionSnapshot<'_>;
+    pub fn begin_turn(&mut self, now: Instant);
+    pub fn apply_event(
+        &mut self,
+        event: AgentEvent,
+        now: Instant,
+        runtime_turns: Option<u32>,
+    ) -> TabEventOutcome;
     pub fn push_block(&mut self, kind: BlockKind, body: impl Into<String>) -> usize;
     pub fn push_block_with_attachments(
         &mut self, kind: BlockKind, body: impl Into<String>, attachments: Vec<Attachment>,
@@ -968,6 +977,16 @@ impl TabSession {
     pub fn finish_turn(&mut self);
 }
 
+pub enum TabEventStatus { Info(String), Error(String), Notice(String) }
+pub struct CompletedAssistant { pub block_index: usize, pub text: String }
+pub struct TabEventOutcome {
+    pub status: Option<TabEventStatus>,
+    pub scroll: bool,
+    pub interrupted: bool,
+    pub turn_finished: bool,
+    pub assistant: Option<CompletedAssistant>,
+}
+
 pub struct TabSessionSnapshot<'a> {
     pub blocks: &'a [TranscriptBlock],
     pub streaming: Option<&'a str>,
@@ -979,6 +998,13 @@ pub struct TabSessionSnapshot<'a> {
     pub status: TabStatus,
     pub revision: u64,
     pub active_tool_calls: usize,
+    pub context_used: usize,
+    pub cached_tokens: Option<u64>,
+    pub turns_used: u32,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub usage_reported: bool,
+    pub elapsed: Option<Duration>,
 }
 
 impl<'a> TabSessionSnapshot<'a> {
@@ -993,22 +1019,40 @@ impl<'a> TabSessionSnapshot<'a> {
 ```
 
 The snapshot is a read-only borrow for one frame and is the only read seam for
-production shell, controller, transcript, mission-control, and overlay code.
-Transcript rendering (`transcript::build_transcript_rows_from_snapshot*`)
+production shell, controller, transcript, mission-control, overlay, and
+telemetry code. Transcript rendering (`transcript::build_transcript_rows_from_snapshot*`)
 builds its artifact from the snapshot plus the tab's busy bit, and mission
-cards read the same snapshot for status and activity. Every mutation goes
-through `TabSession`; operations that change transcript state advance
-`revision`, while no-op operations (unknown tool-call completion, identical
-status writes, no-op expansion changes, and already-settled turn completion)
-do not. `clear_welcome` clears only blocks and block attachments like the
+cards read the same snapshot for status, activity, and telemetry.
+
+Every agent event enters `TabSession::apply_event`; the shell no longer
+matches event variants against tab fields. `TabEventOutcome` carries the
+app-level effects the shell still owns: footer status kind/text, active-tab
+scroll request, interrupt-notice chrome flag, turn-completion marker for queue
+dispatch and auto-close eligibility, and a committed assistant block needing
+local markdown-image attachment. Turn events apply streamed text, assistant
+completion, tool cards/retries/activity, errors, notices, completion, turn
+counts, and usage. Usage accumulates `tokens_in`/`tokens_out`/`cached_tokens`
+with saturating adds, updates elapsed from the turn's start anchor, sets the
+context gauge only for `UsagePurpose::Normal`, and still adds compaction spend
+totals without overwriting the task context gauge. `AgentEvent::Done` uses the
+runtime turn total when supplied and updates elapsed; `begin_turn` anchors the
+elapsed window and marks the tab running. Frozen model, context-window, and
+turn-cap fields remain on `AgentTab` for the telemetry-unification slice.
+
+Every mutation goes through `TabSession`; operations that change transcript
+state advance `revision`, while no-op operations (unknown tool-call completion,
+identical status writes, no-op expansion changes, and already-settled turn
+completion) do not. Usage-only and turn-count events do not reparse the
+transcript. `clear_welcome` clears only blocks and block attachments like the
 legacy welcome clear; `remove_first_block` drops stale index-0 entries and
 rebases all index-keyed state (including `block:<index>` expansion keys).
 `undo_user_block` retains the legacy failed-submit restore behavior (pop the
 matching block only, without touching attachments or revision). `AgentTab`
-keeps tab identity, runtime, cancellation, queue, and telemetry fields and
-exposes `session_mut()` for mutations and `transcript_snapshot()` for reads.
-Behavior tests for streaming, completion, tool cards, retries, attachments,
-expansion, activity, status, and revision live beside the module.
+keeps tab identity, runtime, cancellation, queue, and frozen telemetry fields
+and exposes `session_mut()` for mutations and `transcript_snapshot()` for reads.
+Behavior tests for every event variant, usage accumulation, streaming,
+completion, tool cards, retries, attachments, expansion, activity, status, and
+revision live beside the module.
 
 ### tui
 
