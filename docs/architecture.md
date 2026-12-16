@@ -32,11 +32,12 @@ architecture as implemented; product behavior lives in
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
-| `src/working_context.rs` | editable working-context files, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
+| `src/working_context.rs` | editable working-context files, owned conversation history, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
 | `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
+| `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
 | `src/agent.rs` | agent loop, turn state, streaming, interrupt, isolated compaction summary call and retry disposition |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
@@ -65,6 +66,39 @@ architecture as implemented; product behavior lives in
 These are the minimal shared shapes. Add fields additively; update this
 document when you change a shared type. Implementers may add helper methods
 freely.
+
+### conversation.rs
+
+`Conversation` is the single owner of live message history and its change
+counter. It starts at generation 0 from an optional initial-context string
+(seeded as the first `Role::User` message when non-empty); construction does
+not advance the counter. Every mutation operation advances the counter
+internally and reads never do; there is no public generation accessor and no
+manual bump operation, and callers cannot mutate the message vector directly.
+
+```rust
+pub struct Conversation { /* messages: Vec<ChatMessage>, generation: u64 */ }
+
+impl Conversation {
+    pub fn new(initial_context: impl Into<String>) -> Self;
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+    pub fn messages(&self) -> &[ChatMessage];
+    pub fn snapshot(&self) -> Vec<ChatMessage>;
+    pub fn append_user_message(&mut self, content: impl Into<String>);
+    pub fn append_user_message_with_images(
+        &mut self, content: impl Into<String>, attachments: Vec<ImagePart>,
+    );
+    pub fn append_system_note(&mut self, content: impl Into<String>);
+    pub fn append_tool_result(&mut self, call_id: impl Into<String>, content: impl Into<String>);
+    pub fn commit_assistant_segment(&mut self, content: impl Into<String>, tool_calls: Vec<ToolCall>);
+    pub fn replace_history(&mut self, messages: Vec<ChatMessage>);
+}
+```
+
+`replace_history` covers model-edit adoption and compaction; callers take any
+preserved tail from `messages()` or `snapshot()` before replacing. The counter
+saturates at `u64::MAX`.
 
 ### config.rs
 
@@ -269,65 +303,55 @@ impl CompactionOutcome {
     pub fn usage(&self) -> Option<Usage>;
 }
 
-pub struct WorkingContext { /* opaque file/snapshot/codec/rejection bookkeeping */ }
+pub struct WorkingContext { /* opaque file/snapshot/codec/rejection bookkeeping + owned Conversation */ }
 
 impl WorkingContext {
-    pub fn new(saved_len: usize) -> Self;
-    pub fn bump_generation(&mut self);
-    pub fn generation(&self) -> u64;
-    pub fn file_hash(&self) -> Option<u64>;
-    pub fn saved_len(&self) -> usize;
-    pub fn last_good_len(&self) -> usize;
-    pub fn edit_pending(&self) -> bool;
-    pub fn rejection_retried(&self) -> bool;
-    pub fn clear_edit_pending(&mut self);
+    pub fn new(conversation: Conversation) -> Self;
+    pub fn conversation(&self) -> &Conversation;
+    pub fn conversation_mut(&mut self) -> &mut Conversation;
     pub fn accept_provider_result<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &[ChatMessage], codec: &C,
+        &mut self, session: &Session, codec: &C,
     ) -> bool; // resets retry guard; promotes a pending edit to last-good
     pub fn read_changed_file(&self, session: &Session) -> Option<ChangedWorkingFile>;
     pub fn adopt_edit_if_changed<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
-        vision: bool,
+        &mut self, session: &Session, codec: &C, vision: bool,
     ) -> EditOutcome;
     pub fn reject_edit<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
-        reason: &str,
+        &mut self, session: &Session, codec: &C, reason: &str,
     );
     pub fn revert_rejected_edit_if_needed<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
-        error_message: &str,
+        &mut self, session: &Session, codec: &C, error_message: &str,
     ) -> bool; // provider rejection decision, retry guard, restore, events, file rewrite
     pub fn recover_corrupted_working_file<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
-        reason: &str,
+        &mut self, session: &Session, codec: &C, reason: &str,
     ); // corrupted initial-load restore; falls back to reject_edit
-    pub fn sync<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &[ChatMessage], codec: &C,
-    );
+    pub fn sync<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C);
     pub fn reserialize_if_codec_changed<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &[ChatMessage], codec: &C,
-        provider_config: &ProviderConfig,
+        &mut self, session: &Session, codec: &C, provider_config: &ProviderConfig,
     ) -> bool;
-    pub fn begin_compaction(
-        &self, session: &Session, history: &[ChatMessage],
-    ) -> CompactionBegin;
+    pub fn begin_compaction(&self, session: &Session) -> CompactionBegin;
     pub fn finish_compaction<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &mut Vec<ChatMessage>,
-        usage_base: &mut Option<(u64, usize)>, codec: &C,
+        &mut self, session: &Session, usage_base: &mut Option<(u64, usize)>, codec: &C,
         job: CompactionJob, summary: CompactionSummary,
     ) -> CompactionOutcome;
 }
-
-pub fn working_file_hash(session: &Session) -> Option<u64>;
-pub fn read_last_good_file(session: &Session) -> std::io::Result<Vec<u8>>;
-pub fn write_archive<C: ContextCodec + ?Sized>(
-    session: &Session, history: &[ChatMessage], codec: &C,
-) -> std::io::Result<PathBuf>;
-pub fn remove_archive(path: &Path) -> std::io::Result<()>;
 ```
 
+`WorkingContext` is the single owner of the live `Conversation` and all
+working-context bookkeeping (working-file hash, saved length, last-good
+length, pending-edit and rejection-retry state, preserved tail, codec identity,
+and archive/restore orchestration). Its constructor seeds the internal
+saved-length mark from the conversation length. The agent loop reads and
+mutates history only through `conversation()`/`conversation_mut()`, and no
+lifecycle operation accepts a separate history argument from the caller; the
+file and archive helpers are private to the module. Every history mutation
+through `Conversation` advances its internal change counter, so no caller bumps
+a generation manually and there is no public generation accessor on either
+`Conversation` or `WorkingContext`. Compaction observes races against in-memory
+mutations only through that internal counter and the working-file hash.
+
 `sync` atomically rewrites the working file and records its hash and length;
-it advances the last-good snapshot only while `edit_pending` is false. Writing
+it advances the last-good snapshot only while no model edit is pending. Writing
 the working file updates bookkeeping even if the last-good write fails; any
 sync failure is a logged warning, never a turn error. `read_changed_file`
 hashes the on-disk working file and returns `None` when bytes match the last
@@ -343,13 +367,15 @@ reads a changed working file (never decoding unchanged bytes), decodes with
 the active codec, and enforces the frozen `vision` flag by rejecting edits
 whose decoded messages carry image attachments. A valid edit replaces prior
 history with the decoded native messages while preserving the tail appended
-since the last sync (`history[saved_len..]`), appends the `[harness]` loaded
-note, bumps generation, updates adoption bookkeeping for last-good recovery,
-records `ContextEditLoaded`, and atomically rewrites the working file.
+since the last sync (the tail after the internal saved-length mark), appends
+the `[harness]` loaded note, advances the conversation change counter, updates
+adoption bookkeeping for last-good recovery, records `ContextEditLoaded`, and
+atomically rewrites the working file.
 Malformed, structurally invalid, or vision-disallowed edits go through
 `reject_edit`: the previous history is kept, a `[harness]` rejection note with
-the reason is appended, generation bumps, `ContextEditRejected` is recorded,
-and the working file is rewritten so the bad edit is not re-read. Initial-load
+the reason is appended, the conversation change counter advances,
+`ContextEditRejected` is recorded, and the working file is rewritten so the bad
+edit is not re-read. Initial-load
 decode failures return `EditOutcome::Corrupted { reason }` without mutating
 history; the caller hands that reason to `recover_corrupted_working_file`,
 which restores last-good while preserving items appended during the current
@@ -362,11 +388,11 @@ owns the provider-rejection decision and single-retry guard. It restores
 last-good only for a provider context-validation rejection of a pending edit
 when the guard is unused; context-overflow errors and unrelated bad requests
 never revert. On revert it preserves the current turn's tail, appends the
-cause-specific `[harness]` note, bumps generation, records
-`ContextEditReverted` then `ContextRestored`, and rewrites the working file
+cause-specific `[harness]` note, advances the conversation change counter,
+records `ContextEditReverted` then `ContextRestored`, and rewrites the working file
 (and last-good) through `sync`. The agent clears `usage_base` whenever edit
-state or history changed and remains the owner of live history and loop retry
-mechanics.
+state or history changed and owns loop retry mechanics; `WorkingContext` owns
+live history.
 
 Compaction orchestration is a two-step seam so the agent supplies the isolated
 provider summary call without owning context files or race checks.
@@ -382,9 +408,10 @@ working-file hash mismatch or in-memory generation change before the archive is
 written returns `EditWon`; a concurrent edit after the archive is written rolls
 back by removing the archive. On success it archives the original context
 atomically, replaces the summarized prefix with the formatted summary message
-plus the kept recent tail, bumps generation, clears `usage_base` and pending
-edit bookkeeping, records `ContextCompacted`, and rewrites the working and
-last-good files through `sync`. The pure planner/serializer/validator/formatter
+plus the kept recent tail, advances the conversation change counter, clears
+`usage_base` and pending edit bookkeeping, records `ContextCompacted`, and
+rewrites the working and last-good files through `sync`. The pure
+planner/serializer/validator/formatter
 stay in `src/compaction.rs`.
 
 ### attachment.rs
@@ -740,14 +767,17 @@ delivered/current catalog state.
 
 Each runtime delegates its session's editable working context to
 `src/working_context.rs`, which owns the files, bookkeeping, and model-edit
-adoption/rejection described under "working_context.rs" above. At every
-provider-call boundary and after each round (including after tool calls,
-before the meter note is appended) the runtime passes the live history, active
-codec, and frozen provider `vision` flag to `WorkingContext::adopt_edit_if_changed`.
+adoption/rejection described under "working_context.rs" above, and which owns
+the runtime's live `Conversation`. At every provider-call boundary and after
+each round (including after tool calls, before the meter note is appended) the
+runtime passes the active codec and frozen provider `vision` flag to
+`WorkingContext::adopt_edit_if_changed`, which operates on the owned history.
 Unchanged files are not parsed. The module owns the behavior:
 - Valid edit: the decoded array replaces the earlier history, while items
-  appended since the last sync (`history[context_saved_len..]`, e.g. the current
-  prompt, assistant narration, and tool results) are preserved after it. Native
+  appended since the last sync (the tail after the internal saved-length mark
+  in the owned conversation, e.g. the current prompt, assistant narration, and
+  tool results)
+  are preserved after it. Native
   image parts inserted into the file are decoded into `ChatMessage::attachments`
   and appear as native image parts in the next request; a later edit removing
   them removes them from the next request. A short `Role::System` `[harness]`
@@ -820,9 +850,11 @@ and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
 `WorkingContext::begin_compaction`/`finish_compaction` own validation, race
 checks, archive and file effects, state reset, and the `ContextCompacted` audit
 event; the agent only supplies the isolated summary result and handles its
-retry/disposition. Concurrent model edits or in-memory history mutations during
-the summary call win: compaction discards its result without archiving or
-replacing, and the next loop iteration adopts the edit. A provider overflow
+retry/disposition. Concurrent model edits or in-memory conversation mutations
+during the summary call win: every `Conversation` mutation advances the
+generation, so compaction detects the race without any explicit bump and
+discards its result without archiving or replacing, and the next loop iteration
+adopts the edit. A provider overflow
 error triggers the same compaction path and retries the provider call once on
 success; failure keeps the original context and surfaces the normal stop/error
 backstop.

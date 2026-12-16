@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::compaction;
 use crate::config::{Config, ProviderConfig};
+use crate::conversation::Conversation;
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
 
 use crate::estimator::{
@@ -131,7 +132,6 @@ pub struct AgentHandle {
 
 #[derive(Debug)]
 struct AgentState {
-    history: Vec<ChatMessage>,
     /// Agent turns (provider requests) started by this runtime.
     turns_used: u32,
     busy: bool,
@@ -172,20 +172,12 @@ impl AgentRuntime {
         let next_seq = next_output_sequence(&params.session);
         let system_prompt = system_prompt.into();
         // Seed the runtime's history with its single harness-generated initial
-        // context message. Pushing it at construction (before any user prompt
-        // or skill injection) guarantees it is first in every provider request,
-        // and it never becomes a UI block or audit transcript event.
-        let mut history = Vec::new();
-        if !params.initial_context.is_empty() {
-            history.push(ChatMessage::text(
-                Role::User,
-                params.initial_context.clone(),
-            ));
-        }
-        let saved_len = history.len();
+        // context message. Constructing the conversation places it first in
+        // every provider request, and it never becomes a UI block or audit
+        // transcript event.
+        let conversation = Conversation::new(params.initial_context.clone());
         Self {
             inner: Arc::new(Mutex::new(AgentState {
-                history,
                 turns_used: 0,
                 busy: false,
                 next_seq,
@@ -194,7 +186,7 @@ impl AgentRuntime {
                 started: Instant::now(),
                 delivered_catalog: params.skills_catalog.clone(),
                 current_catalog: params.skills_catalog.clone(),
-                working: WorkingContext::new(saved_len),
+                working: WorkingContext::new(conversation),
             })),
             params: Box::new(params),
             system_prompt: Arc::new(Mutex::new(system_prompt)),
@@ -236,8 +228,10 @@ impl AgentRuntime {
     /// message precedes the user's turn in the next provider request.
     pub fn inject_user_message(&self, content: impl Into<String>) {
         let mut state = self.lock();
-        state.history.push(ChatMessage::text(Role::User, content));
-        state.working.bump_generation();
+        state
+            .working
+            .conversation_mut()
+            .append_user_message(content);
     }
 
     /// Starts one user turn.
@@ -303,7 +297,7 @@ impl AgentRuntime {
     }
 
     pub fn history(&self) -> Vec<ChatMessage> {
-        self.lock().history.clone()
+        self.lock().working.conversation().snapshot()
     }
 
     /// Agent turns (provider requests) started this session.
@@ -324,7 +318,7 @@ impl AgentRuntime {
 
 impl AgentState {
     fn sync_context(&mut self, session: &Session, provider: &dyn Provider) {
-        self.working.sync(session, &self.history, provider);
+        self.working.sync(session, provider);
     }
 
     fn adopt_context_edit_if_changed(
@@ -335,15 +329,14 @@ impl AgentState {
     ) {
         let Self {
             working,
-            history,
             usage_base,
             ..
         } = self;
-        match working.adopt_edit_if_changed(session, history, provider, vision) {
+        match working.adopt_edit_if_changed(session, provider, vision) {
             EditOutcome::Unchanged => {}
             EditOutcome::Adopted | EditOutcome::Rejected => *usage_base = None,
             EditOutcome::Corrupted { reason } => {
-                working.recover_corrupted_working_file(session, history, provider, &reason);
+                working.recover_corrupted_working_file(session, provider, &reason);
                 *usage_base = None;
             }
         }
@@ -357,12 +350,10 @@ impl AgentState {
     ) -> bool {
         let Self {
             working,
-            history,
             usage_base,
             ..
         } = self;
-        let reverted =
-            working.revert_rejected_edit_if_needed(session, history, provider, error_message);
+        let reverted = working.revert_rejected_edit_if_needed(session, provider, error_message);
         if reverted {
             *usage_base = None;
         }
@@ -370,10 +361,8 @@ impl AgentState {
     }
 
     fn accept_provider_result(&mut self, session: &Session, provider: &dyn Provider) {
-        let Self {
-            working, history, ..
-        } = self;
-        working.accept_provider_result(session, history, provider);
+        let Self { working, .. } = self;
+        working.accept_provider_result(session, provider);
     }
 
     /// Appends one compact harness catalog-update note if the latest observed
@@ -387,8 +376,7 @@ impl AgentState {
             return;
         }
         let note = crate::prompt::catalog_update_note(&self.current_catalog);
-        self.history.push(ChatMessage::text(Role::System, note));
-        self.working.bump_generation();
+        self.working.conversation_mut().append_system_note(note);
         self.delivered_catalog = self.current_catalog.clone();
     }
 
@@ -398,7 +386,7 @@ impl AgentState {
         if let Some(usage) = usage {
             self.usage_totals.apply(&usage);
             let total = usage.input_tokens.saturating_add(usage.output_tokens);
-            self.usage_base = Some((total, self.history.len()));
+            self.usage_base = Some((total, self.working.conversation().len()));
         }
     }
 
@@ -417,23 +405,25 @@ impl AgentState {
     /// formatted number depends on its own token count, it iterates until the
     /// rendered line and estimate agree.
     fn append_meter_note(&mut self, system: &str, context_window: usize) {
-        let base_estimate = context_estimate(&self.history, system, self.usage_base);
+        let base_estimate = context_estimate(
+            self.working.conversation().messages(),
+            system,
+            self.usage_base,
+        );
         let elapsed = self.started.elapsed();
         let mut context_tokens = base_estimate;
         for _ in 0..8 {
             let line = self.render_status_line(context_tokens, context_window, elapsed);
-            let note = ChatMessage::text(Role::System, line);
+            let note = ChatMessage::text(Role::System, line.clone());
             let next = base_estimate + estimate_messages_tokens(std::slice::from_ref(&note));
             if next == context_tokens {
-                self.history.push(note);
-                self.working.bump_generation();
+                self.working.conversation_mut().append_system_note(line);
                 return;
             }
             context_tokens = next;
         }
         let line = self.render_status_line(context_tokens, context_window, elapsed);
-        self.history.push(ChatMessage::text(Role::System, line));
-        self.working.bump_generation();
+        self.working.conversation_mut().append_system_note(line);
     }
 
     fn render_status_line(
@@ -575,13 +565,13 @@ async fn drive_turn(
         // turn's user prompt. In-flight providers never see mid-turn changes.
         state.deliver_catalog_update();
         if attachments.is_empty() {
-            state.history.push(ChatMessage::text(Role::User, prompt));
+            state.working.conversation_mut().append_user_message(prompt);
         } else {
             state
-                .history
-                .push(ChatMessage::user_with_images(prompt, attachments.to_vec()));
+                .working
+                .conversation_mut()
+                .append_user_message_with_images(prompt, attachments.to_vec());
         }
-        state.working.bump_generation();
     }
     params
         .session
@@ -596,15 +586,8 @@ async fn drive_turn(
     // schema is never interpreted as the new format.
     {
         let mut state = lock_state(inner);
-        let AgentState {
-            working, history, ..
-        } = &mut *state;
-        working.reserialize_if_codec_changed(
-            &params.session,
-            history,
-            provider.as_ref(),
-            &provider_config,
-        );
+        let AgentState { working, .. } = &mut *state;
+        working.reserialize_if_codec_changed(&params.session, provider.as_ref(), &provider_config);
     }
 
     let mut loop_state = TurnLoopState::new();
@@ -623,7 +606,7 @@ async fn drive_turn(
         let model = provider_config.model.clone();
         let (history, usage_base) = {
             let state = lock_state(inner);
-            (state.history.clone(), state.usage_base)
+            (state.working.conversation().snapshot(), state.usage_base)
         };
 
         let system = lock_prompt(system_prompt);
@@ -1012,9 +995,7 @@ async fn attempt_compaction(
 ) -> CompactionOutcome {
     let begin = {
         let state = lock_state(inner);
-        state
-            .working
-            .begin_compaction(&params.session, &state.history)
+        state.working.begin_compaction(&params.session)
     };
     let job = match begin {
         CompactionBegin::Ready(job) => job,
@@ -1037,18 +1018,10 @@ async fn attempt_compaction(
         let mut state = lock_state(inner);
         let AgentState {
             working,
-            history,
             usage_base,
             ..
         } = &mut *state;
-        working.finish_compaction(
-            &params.session,
-            history,
-            usage_base,
-            provider.as_ref(),
-            job,
-            summary,
-        )
+        working.finish_compaction(&params.session, usage_base, provider.as_ref(), job, summary)
     };
     if let Some(usage) = outcome.usage() {
         {
@@ -1131,9 +1104,9 @@ async fn run_tool_call(
     {
         let mut state = lock_state(inner);
         state
-            .history
-            .push(ChatMessage::tool_result(&call_id, &outcome.output));
-        state.working.bump_generation();
+            .working
+            .conversation_mut()
+            .append_tool_result(call_id.as_str(), outcome.output.as_str());
     }
     let _ = tx.send(AgentEvent::ToolCallFinished { call_id, outcome });
     Ok(())
@@ -1179,9 +1152,9 @@ fn invalid_tool_call(
     {
         let mut state = lock_state(inner);
         state
-            .history
-            .push(ChatMessage::tool_result(&call_id, &message));
-        state.working.bump_generation();
+            .working
+            .conversation_mut()
+            .append_tool_result(call_id.as_str(), message.as_str());
     }
     let _ = tx.send(AgentEvent::ToolCallFinished { call_id, outcome });
     Ok(())
@@ -1222,14 +1195,10 @@ fn commit_assistant_segment(
     };
     {
         let mut state = lock_state(inner);
-        state.history.push(ChatMessage {
-            role: Role::Assistant,
-            content: content.clone(),
-            tool_calls: calls.to_vec(),
-            tool_call_id: None,
-            attachments: Vec::new(),
-        });
-        state.working.bump_generation();
+        state
+            .working
+            .conversation_mut()
+            .commit_assistant_segment(content.clone(), calls.to_vec());
     }
     // The transcript records every committed segment, including an
     // interruption with no text (its marker is the whole record). The UI is
