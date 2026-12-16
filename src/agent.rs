@@ -31,15 +31,15 @@ use tokio_util::sync::CancellationToken;
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{Config, ProviderConfig};
-use crate::meter::{format_status_line, MeterSnapshot, UsageTotals, HARNESS_PREFIX};
+use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
 
 use crate::estimator::{
     compaction_eligible, compaction_threshold, context_estimate, context_percent,
     context_threshold, estimate_messages_tokens,
 };
 use crate::provider::{
-    is_provider_context_overflow, is_provider_context_rejection, ChatMessage, Provider,
-    ProviderRequest, Role, StreamEvent, ToolCall, ToolDefinition, Usage, UsagePurpose,
+    is_provider_context_overflow, ChatMessage, Provider, ProviderRequest, Role, StreamEvent,
+    ToolCall, ToolDefinition, Usage, UsagePurpose,
 };
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent};
@@ -330,23 +330,48 @@ impl AgentState {
         session: &Session,
         provider: &dyn Provider,
         vision: bool,
-    ) -> EditOutcome {
+    ) {
         let Self {
             working,
             history,
             usage_base,
             ..
         } = self;
-        let outcome = working.adopt_edit_if_changed(session, history, provider, vision);
-        if matches!(outcome, EditOutcome::Adopted | EditOutcome::Rejected) {
-            *usage_base = None;
+        match working.adopt_edit_if_changed(session, history, provider, vision) {
+            EditOutcome::Unchanged => {}
+            EditOutcome::Adopted | EditOutcome::Rejected => *usage_base = None,
+            EditOutcome::Corrupted { reason } => {
+                working.recover_corrupted_working_file(session, history, provider, &reason);
+                *usage_base = None;
+            }
         }
-        outcome
     }
 
-    fn write_last_good_context(&mut self, session: &Session, provider: &dyn Provider) {
-        self.working
-            .write_last_good(session, &self.history, provider);
+    fn revert_rejected_edit(
+        &mut self,
+        session: &Session,
+        provider: &dyn Provider,
+        error_message: &str,
+    ) -> bool {
+        let Self {
+            working,
+            history,
+            usage_base,
+            ..
+        } = self;
+        let reverted =
+            working.revert_rejected_edit_if_needed(session, history, provider, error_message);
+        if reverted {
+            *usage_base = None;
+        }
+        reverted
+    }
+
+    fn accept_provider_result(&mut self, session: &Session, provider: &dyn Provider) {
+        let Self {
+            working, history, ..
+        } = self;
+        working.accept_provider_result(session, history, provider);
     }
 
     /// Appends one compact harness catalog-update note if the latest observed
@@ -761,18 +786,9 @@ async fn drive_turn(
             if compaction_retried {
                 continue;
             }
-            let should_revert = !overflow && is_provider_context_rejection(message) && {
-                let state = lock_state(inner);
-                state.working.edit_pending() && !state.working.rejection_retried()
-            };
-            if should_revert
-                && restore_last_good_context(
-                    params,
-                    inner,
-                    provider.as_ref(),
-                    RestoreCause::ProviderRejectedEdit(message),
-                )
-            {
+            let reverted =
+                lock_state(inner).revert_rejected_edit(&params.session, provider.as_ref(), message);
+            if reverted {
                 loop_state.retry = LoopRetry::EditReverted;
                 continue;
             }
@@ -860,14 +876,8 @@ async fn finish_round(
     // A provider that completed accepted whatever context was sent, including
     // a pending model edit. Advance last-good now (before any tool call can
     // adopt another unverified edit) and reset the rejection retry guard.
-    let accepted_pending = if matches!(&end, RoundEnd::Completed) {
-        let mut state = lock_state(inner);
-        state.working.accept_provider_result()
-    } else {
-        false
-    };
-    if accepted_pending {
-        lock_state(inner).write_last_good_context(&params.session, provider);
+    if matches!(&end, RoundEnd::Completed) {
+        lock_state(inner).accept_provider_result(&params.session, provider);
     }
 
     let disposition = match end {
@@ -1107,7 +1117,6 @@ async fn attempt_compaction(
         state.working.bump_generation();
         state.usage_base = None;
         state.working.clear_edit_pending();
-        state.working.set_rejection_retried(false);
     }
 
     let usage = summary.usage.unwrap_or_default();
@@ -1123,129 +1132,15 @@ async fn attempt_compaction(
     CompactionOutcome::Compacted
 }
 
-/// Which recovery path is restoring the last-good working-context snapshot.
-#[derive(Debug, Clone, Copy)]
-enum RestoreCause<'a> {
-    /// The provider rejected an adopted model edit; preserve the current turn
-    /// tail captured when that edit was adopted and record the retry guard.
-    ProviderRejectedEdit(&'a str),
-    /// The working file was corrupted while loading/resuming; preserve items
-    /// appended during this runtime's current turn.
-    CorruptedWorkingFile(&'a str),
-}
-
-/// Restores the last-good snapshot, appends the cause-specific harness note and
-/// audit events, and rewrites the working file. Returns false if last-good
-/// cannot be read/decoded so the caller can surface the normal failure.
-fn restore_last_good_context(
-    params: &AgentParams,
-    inner: &Arc<Mutex<AgentState>>,
-    provider: &dyn Provider,
-    cause: RestoreCause<'_>,
-) -> bool {
-    let baseline = match working_context::read_last_good_file(&params.session) {
-        Ok(bytes) => match provider.decode_context(&bytes) {
-            Ok(messages) => messages,
-            Err(error) => {
-                tracing::warn!(%error, "last-good context file is invalid; cannot restore");
-                return false;
-            }
-        },
-        Err(error) => {
-            tracing::warn!(%error, "cannot read last-good context file; cannot restore");
-            return false;
-        }
-    };
-    let note = match cause {
-        RestoreCause::ProviderRejectedEdit(reason) => format!(
-            "{HARNESS_PREFIX} context edit reverted: provider rejected edited context ({reason}); last-good context restored"
-        ),
-        RestoreCause::CorruptedWorkingFile(reason) => format!(
-            "{HARNESS_PREFIX} working context corrupted: {reason}; last-good context restored"
-        ),
-    };
-    {
-        let mut state = lock_state(inner);
-        let tail = match cause {
-            RestoreCause::ProviderRejectedEdit(_) => {
-                let tail = state.working.take_preserved_tail();
-                state.working.clear_edit_pending();
-                state.working.set_rejection_retried(true);
-                tail
-            }
-            RestoreCause::CorruptedWorkingFile(_) => {
-                let saved_len = state.working.saved_len().min(state.history.len());
-                let tail = state.history[saved_len..].to_vec();
-                state.working.clear_edit_pending();
-                state.working.set_rejection_retried(false);
-                tail
-            }
-        };
-        let mut history = baseline;
-        history.extend(tail);
-        history.push(ChatMessage::text(Role::System, note));
-        state.history = history;
-        state.working.bump_generation();
-        state.usage_base = None;
-    }
-    match cause {
-        RestoreCause::ProviderRejectedEdit(reason) => {
-            params
-                .session
-                .record_or_warn(&TranscriptEvent::context_edit_reverted(reason));
-            params
-                .session
-                .record_or_warn(&TranscriptEvent::context_restored(format!(
-                    "provider rejected edited context: {reason}"
-                )));
-        }
-        RestoreCause::CorruptedWorkingFile(reason) => {
-            params
-                .session
-                .record_or_warn(&TranscriptEvent::context_restored(format!(
-                    "corrupted working context: {reason}"
-                )));
-        }
-    }
-    lock_state(inner).sync_context(&params.session, provider);
-    true
-}
-
 /// Detects a model edit to the working-context file by byte hash and delegates
-/// adoption or rejection to the working-context module. Initial-load decode
-/// failures still fall back to last-good recovery here.
+/// adoption, rejection, and corrupted-file recovery to the working-context module.
 fn adopt_context_edit_if_changed(
     params: &AgentParams,
     inner: &Arc<Mutex<AgentState>>,
     provider: &dyn Provider,
     vision: bool,
-) -> bool {
-    let outcome =
-        lock_state(inner).adopt_context_edit_if_changed(&params.session, provider, vision);
-    match outcome {
-        EditOutcome::Unchanged => false,
-        EditOutcome::Adopted | EditOutcome::Rejected => true,
-        EditOutcome::Corrupted { reason } => {
-            if restore_last_good_context(
-                params,
-                inner,
-                provider,
-                RestoreCause::CorruptedWorkingFile(&reason),
-            ) {
-                return true;
-            }
-            let mut state = lock_state(inner);
-            let AgentState {
-                working,
-                history,
-                usage_base,
-                ..
-            } = &mut *state;
-            working.reject_edit(&params.session, history, provider, &reason);
-            *usage_base = None;
-            true
-        }
-    }
+) {
+    lock_state(inner).adopt_context_edit_if_changed(&params.session, provider, vision)
 }
 
 async fn run_tool_call(

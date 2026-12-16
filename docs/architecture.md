@@ -32,7 +32,7 @@ architecture as implemented; product behavior lives in
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
-| `src/working_context.rs` | editable working-context files, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, and model-edit adoption/rejection |
+| `src/working_context.rs` | editable working-context files, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, model-edit adoption/rejection, and last-good recovery including provider-rejection retry |
 | `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
@@ -213,7 +213,8 @@ start empty. No activation state is global.
 named by `Session` (`context.json`, `context.last-good.json`,
 `context.codec.json`, and `context.archive-<id>.json`): atomic writes, byte
 hashing, sync bookkeeping, snapshot gating, archive writes, codec identity
-sidecars, and model-edit adoption/rejection. Wire-format encoding/decoding
+sidecars, model-edit adoption/rejection, and last-good recovery including the
+provider-rejection retry decision and guard. Wire-format encoding/decoding
 stays at the provider boundary through the narrow `ContextCodec` seam, which
 every `Provider` satisfies via its `encode_context`/`decode_context` methods.
 
@@ -248,11 +249,10 @@ impl WorkingContext {
     pub fn last_good_len(&self) -> usize;
     pub fn edit_pending(&self) -> bool;
     pub fn rejection_retried(&self) -> bool;
-    pub fn set_rejection_retried(&mut self, retried: bool);
-    pub fn take_preserved_tail(&mut self) -> Vec<ChatMessage>;
     pub fn clear_edit_pending(&mut self);
-    pub fn mark_edit_adopted(&mut self, preserved_tail: Vec<ChatMessage>);
-    pub fn accept_provider_result(&mut self) -> bool; // true when a pending edit advanced
+    pub fn accept_provider_result<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, history: &[ChatMessage], codec: &C,
+    ) -> bool; // resets retry guard; promotes a pending edit to last-good
     pub fn read_changed_file(&self, session: &Session) -> Option<ChangedWorkingFile>;
     pub fn adopt_edit_if_changed<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
@@ -262,10 +262,15 @@ impl WorkingContext {
         &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
         reason: &str,
     );
+    pub fn revert_rejected_edit_if_needed<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
+        error_message: &str,
+    ) -> bool; // provider rejection decision, retry guard, restore, events, file rewrite
+    pub fn recover_corrupted_working_file<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, history: &mut Vec<ChatMessage>, codec: &C,
+        reason: &str,
+    ); // corrupted initial-load restore; falls back to reject_edit
     pub fn sync<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, history: &[ChatMessage], codec: &C,
-    );
-    pub fn write_last_good<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, history: &[ChatMessage], codec: &C,
     );
     pub fn reserialize_if_codec_changed<C: ContextCodec + ?Sized>(
@@ -307,9 +312,22 @@ Malformed, structurally invalid, or vision-disallowed edits go through
 the reason is appended, generation bumps, `ContextEditRejected` is recorded,
 and the working file is rewritten so the bad edit is not re-read. Initial-load
 decode failures return `EditOutcome::Corrupted { reason }` without mutating
-history so the agent can try last-good recovery; if recovery is unavailable it
-calls `reject_edit`. The agent clears `usage_base` for adopted/rejected
-outcomes and remains the owner of live history and recovery orchestration.
+history; the caller hands that reason to `recover_corrupted_working_file`,
+which restores last-good while preserving items appended during the current
+turn, or falls back to `reject_edit` when no usable snapshot exists.
+
+`accept_provider_result` is called after a provider round completes
+successfully: it resets the rejection retry guard and, when an edit is pending,
+promotes the current history to last-good. `revert_rejected_edit_if_needed`
+owns the provider-rejection decision and single-retry guard. It restores
+last-good only for a provider context-validation rejection of a pending edit
+when the guard is unused; context-overflow errors and unrelated bad requests
+never revert. On revert it preserves the current turn's tail, appends the
+cause-specific `[harness]` note, bumps generation, records
+`ContextEditReverted` then `ContextRestored`, and rewrites the working file
+(and last-good) through `sync`. The agent clears `usage_base` whenever edit
+state or history changed and remains the owner of live history and loop retry
+mechanics.
 
 ### attachment.rs
 
@@ -699,22 +717,26 @@ The harness also keeps a separate last accepted context snapshot at
 `Session::context_last_good_path()`, written atomically alongside the working
 file whenever the live history contains no unverified model edit. Adopting a
 valid edit does not advance last-good until the provider completes a call with
-that context; only then does the edit become last-good. If the provider rejects
-an adopted edit with an API validation failure (conservative, mutually
+that context; only then does `WorkingContext::accept_provider_result` promote
+the edit to last-good and reset the rejection retry guard. If the provider
+rejects an adopted edit with an API validation failure (conservative, mutually
 exclusive classifier over provider error text: message/tool-shape validation
 wording such as invalid role, message, content, or tool call; generic HTTP
-400/422 errors and context-overflow errors are excluded), the runtime
-restores last-good while preserving the current turn's appended items, appends a
-`Role::System` `[harness]` note containing the rejection reason, records
+400/422 errors and context-overflow errors are excluded),
+`WorkingContext::revert_rejected_edit_if_needed` restores last-good while
+preserving the current turn's appended items, appends a `Role::System`
+`[harness]` note containing the rejection reason, records
 `ContextEditReverted` and `ContextRestored`, rewrites the working file, and
-retries the provider call once within the same turn (no extra `TurnStarted`,
-turn slot, assistant commit, usage application, or meter note). A rejection of
-the restored context is not retried again and surfaces through the normal
-`Error` + `Done` path. Context-overflow errors take precedence over edit
-rejection: they drive compaction/stop and never revert a pending edit. If the
-working file is corrupted when loading/resuming a runtime (and the codec sidecar
-still matches), the runtime falls back to last-good (preserving items appended
-during the current turn) and records `ContextRestored`.
+consumes the single retry guard so the agent can retry the provider call once
+within the same turn (no extra `TurnStarted`, turn slot, assistant commit,
+usage application, or meter note). A rejection of the restored context is not
+retried again and surfaces through the normal `Error` + `Done` path.
+Context-overflow errors take precedence over edit rejection: they drive
+compaction/stop and never revert a pending edit. If the working file is
+corrupted when loading/resuming a runtime (and the codec sidecar still
+matches), `WorkingContext::recover_corrupted_working_file` falls back to
+last-good (preserving items appended during the current turn) and records
+`ContextRestored`.
 
 The runtime atomically writes the current conversation (excluding system prompt
 and tool definitions) after each round so the file matches what will be sent

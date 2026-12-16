@@ -6,7 +6,10 @@
 
 use crate::config::{ProviderConfig, WireFormat};
 use crate::meter::HARNESS_PREFIX;
-use crate::provider::{ChatMessage, ContextCodecError, Provider, Role};
+use crate::provider::{
+    is_provider_context_overflow, is_provider_context_rejection, ChatMessage, ContextCodecError,
+    Provider, Role,
+};
 use crate::session::{Session, TranscriptEvent};
 
 /// The narrow codec seam the working-context module encodes and decodes with.
@@ -71,6 +74,17 @@ pub struct WorkingContext {
     generation: u64,
 }
 
+/// Which recovery path is restoring the last-good working-context snapshot.
+#[derive(Debug, Clone, Copy)]
+enum RestoreCause<'a> {
+    /// The provider rejected an adopted model edit; preserve the current turn
+    /// tail captured when that edit was adopted and record the retry guard.
+    ProviderRejectedEdit(&'a str),
+    /// The working file was corrupted while loading/resuming; preserve items
+    /// appended during this runtime's current turn.
+    CorruptedWorkingFile(&'a str),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CodecIdentity {
     provider: String,
@@ -121,32 +135,34 @@ impl WorkingContext {
         self.rejection_retried
     }
 
-    pub fn set_rejection_retried(&mut self, retried: bool) {
-        self.rejection_retried = retried;
-    }
-
-    pub fn take_preserved_tail(&mut self) -> Vec<ChatMessage> {
-        std::mem::take(&mut self.preserved_tail)
-    }
-
+    /// Clears pending-edit recovery bookkeeping so the next sync can advance
+    /// last-good from the current history (used after compaction).
     pub fn clear_edit_pending(&mut self) {
         self.edit_pending = false;
         self.preserved_tail.clear();
+        self.rejection_retried = false;
     }
 
-    pub fn mark_edit_adopted(&mut self, preserved_tail: Vec<ChatMessage>) {
+    fn mark_edit_adopted(&mut self, preserved_tail: Vec<ChatMessage>) {
         self.edit_pending = true;
         self.preserved_tail = preserved_tail;
         self.rejection_retried = false;
     }
 
-    /// Records a completed provider call. Returns true when it accepted a
-    /// pending model edit, which may now advance the last-good snapshot.
-    pub fn accept_provider_result(&mut self) -> bool {
+    /// Records a completed provider call. Resets the rejection retry guard and
+    /// promotes a pending edit to last-good. Returns true when a pending edit
+    /// was promoted.
+    pub fn accept_provider_result<C: ContextCodec + ?Sized>(
+        &mut self,
+        session: &Session,
+        history: &[ChatMessage],
+        codec: &C,
+    ) -> bool {
         self.rejection_retried = false;
         if self.edit_pending {
             self.edit_pending = false;
             self.preserved_tail.clear();
+            self.write_last_good(session, history, codec);
             true
         } else {
             false
@@ -188,7 +204,7 @@ impl WorkingContext {
 
     /// Writes the current history to the last-good snapshot without touching
     /// the live working-file hash/length bookkeeping.
-    pub fn write_last_good<C: ContextCodec + ?Sized>(
+    fn write_last_good<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
         history: &[ChatMessage],
@@ -290,6 +306,108 @@ impl WorkingContext {
         self.bump_generation();
         session.record_or_warn(&TranscriptEvent::context_edit_rejected(reason));
         self.sync(session, history, codec);
+    }
+
+    /// Reverts a pending model edit when the provider rejected the edited
+    /// context and the single retry guard has not been consumed. Context
+    /// overflow and unrelated bad requests never revert.
+    pub fn revert_rejected_edit_if_needed<C: ContextCodec + ?Sized>(
+        &mut self,
+        session: &Session,
+        history: &mut Vec<ChatMessage>,
+        codec: &C,
+        error_message: &str,
+    ) -> bool {
+        if is_provider_context_overflow(error_message)
+            || !is_provider_context_rejection(error_message)
+            || !self.edit_pending
+            || self.rejection_retried
+        {
+            return false;
+        }
+        self.restore_last_good(
+            session,
+            history,
+            codec,
+            RestoreCause::ProviderRejectedEdit(error_message),
+        )
+    }
+
+    /// Falls back to `reject_edit` when no usable last-good snapshot exists.
+    pub fn recover_corrupted_working_file<C: ContextCodec + ?Sized>(
+        &mut self,
+        session: &Session,
+        history: &mut Vec<ChatMessage>,
+        codec: &C,
+        reason: &str,
+    ) {
+        if !self.restore_last_good(
+            session,
+            history,
+            codec,
+            RestoreCause::CorruptedWorkingFile(reason),
+        ) {
+            self.reject_edit(session, history, codec, reason);
+        }
+    }
+
+    fn restore_last_good<C: ContextCodec + ?Sized>(
+        &mut self,
+        session: &Session,
+        history: &mut Vec<ChatMessage>,
+        codec: &C,
+        cause: RestoreCause<'_>,
+    ) -> bool {
+        let baseline = match read_last_good_file(session) {
+            Ok(bytes) => match codec.decode_context(&bytes) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    tracing::warn!(%error, "last-good context file is invalid; cannot restore");
+                    return false;
+                }
+            },
+            Err(error) => {
+                tracing::warn!(%error, "cannot read last-good context file; cannot restore");
+                return false;
+            }
+        };
+        let (note, tail) = match cause {
+            RestoreCause::ProviderRejectedEdit(reason) => {
+                self.edit_pending = false;
+                self.rejection_retried = true;
+                session.record_or_warn(&TranscriptEvent::context_edit_reverted(reason));
+                session.record_or_warn(&TranscriptEvent::context_restored(format!(
+                    "provider rejected edited context: {reason}"
+                )));
+                (
+                    format!(
+                        "{HARNESS_PREFIX} context edit reverted: provider rejected edited context ({reason}); last-good context restored"
+                    ),
+                    std::mem::take(&mut self.preserved_tail),
+                )
+            }
+            RestoreCause::CorruptedWorkingFile(reason) => {
+                let saved_len = self.saved_len.min(history.len());
+                let tail = history[saved_len..].to_vec();
+                self.clear_edit_pending();
+                session.record_or_warn(&TranscriptEvent::context_restored(format!(
+                    "corrupted working context: {reason}"
+                )));
+                (
+                    format!(
+                        "{HARNESS_PREFIX} working context corrupted: {reason}; last-good context restored"
+                    ),
+                    tail,
+                )
+            }
+        };
+        let mut restored = baseline;
+        restored.extend(tail);
+        restored.push(ChatMessage::text(Role::System, note));
+        *history = restored;
+        self.bump_generation();
+        self.sync(session, history, codec);
+        true
     }
 
     /// Unchanged or unreadable files are a no-op.
@@ -442,6 +560,7 @@ fn encode_context_bytes<C: ContextCodec + ?Sized>(codec: &C, history: &[ChatMess
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meter::HARNESS_PREFIX;
     use crate::provider::Role;
 
     struct FakeCodec {
@@ -928,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn last_good_snapshot_advances_only_without_pending_edit() {
+    fn accepted_provider_result_promotes_pending_edit_to_last_good_and_resets_guard() {
         let tmp = tempfile::tempdir().unwrap();
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
@@ -937,32 +1056,230 @@ mod tests {
         context.sync(&session, &before, &codec);
 
         let edited = vec![ChatMessage::text(Role::User, "edited")];
-        context.bump_generation();
-        context.mark_edit_adopted(Vec::new());
-        context.sync(&session, &edited, &codec);
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
+        )
+        .unwrap();
+        let mut history = before.clone();
+        assert_eq!(
+            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            EditOutcome::Adopted
+        );
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+                .unwrap(),
+            before,
+            "adoption alone must not advance last-good"
+        );
+
+        assert!(context.accept_provider_result(&session, &history, &codec));
+        assert!(!context.edit_pending());
+        assert!(!context.rejection_retried());
+        assert_eq!(context.last_good_len(), history.len());
+        assert_eq!(
+            codec
+                .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+                .unwrap(),
+            history
+        );
+        assert!(!context.accept_provider_result(&session, &history, &codec));
+    }
+
+    #[test]
+    fn provider_rejected_edit_reverts_to_last_good_preserving_tail_and_retrying_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let baseline = vec![
+            ChatMessage::text(Role::User, "one"),
+            ChatMessage::text(Role::Assistant, "first"),
+        ];
+        let mut context = WorkingContext::new(baseline.len());
+        context.sync(&session, &baseline, &codec);
+
+        let mut history = baseline.clone();
+        history.push(ChatMessage::text(Role::User, "two"));
+        let edited = vec![ChatMessage::text(Role::User, "edited question")];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            EditOutcome::Adopted
+        );
+        assert!(context.edit_pending());
+
+        let reason = "provider returned HTTP 400: invalid_request_error: invalid role sequence";
+        assert!(context.revert_rejected_edit_if_needed(&session, &mut history, &codec, reason));
+        assert!(!context.edit_pending());
+        assert!(context.rejection_retried());
+        assert_eq!(history[0].content, "one");
+        assert_eq!(history[1].content, "first");
+        assert_eq!(history[2].content, "two");
+        assert_eq!(history[3].role, Role::System);
+        assert_eq!(
+            history[3].content,
+            format!(
+                "{HARNESS_PREFIX} context edit reverted: provider rejected edited context ({reason}); last-good context restored"
+            )
+        );
+        assert!(!history
+            .iter()
+            .any(|message| message.content == "edited question"));
         assert_eq!(
             codec
                 .decode_context(&std::fs::read(session.context_path()).unwrap())
                 .unwrap(),
-            edited
+            history
         );
+        let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
+        let types = transcript
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            types,
+            [
+                "context_edit_loaded",
+                "context_edit_reverted",
+                "context_restored"
+            ]
+        );
+        assert!(transcript.contains(&format!("provider rejected edited context: {reason}")));
+
+        let after_first = history.clone();
+        assert!(!context.revert_rejected_edit_if_needed(&session, &mut history, &codec, reason));
+        assert_eq!(history, after_first);
+
+        assert!(!context.accept_provider_result(&session, &history, &codec));
+        assert!(!context.rejection_retried());
+    }
+
+    #[test]
+    fn overflow_and_unrelated_bad_requests_do_not_revert_pending_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let baseline = vec![ChatMessage::text(Role::User, "one")];
+        let mut context = WorkingContext::new(baseline.len());
+        context.sync(&session, &baseline, &codec);
+
+        let mut history = baseline.clone();
+        let edited = vec![ChatMessage::text(Role::User, "edited question")];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            context.adopt_edit_if_changed(&session, &mut history, &codec, true),
+            EditOutcome::Adopted
+        );
+        let before_attempt = history.clone();
+
+        assert!(!context.revert_rejected_edit_if_needed(
+            &session,
+            &mut history,
+            &codec,
+            "provider returned HTTP 400: context_length_exceeded: maximum context length exceeded"
+        ));
+        assert_eq!(history, before_attempt);
+        assert!(context.edit_pending());
+        assert!(!context.rejection_retried());
+
+        assert!(!context.revert_rejected_edit_if_needed(
+            &session,
+            &mut history,
+            &codec,
+            "provider returned HTTP 400: invalid_request_error: model does not exist"
+        ));
+        assert_eq!(history, before_attempt);
+        assert!(context.edit_pending());
+        let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
+        assert!(!transcript.contains("\"type\":\"context_edit_reverted\""));
+        assert!(!transcript.contains("\"type\":\"context_restored\""));
         assert_eq!(
             codec
                 .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
                 .unwrap(),
-            before
+            baseline
         );
 
-        assert!(context.accept_provider_result());
-        context.write_last_good(&session, &edited, &codec);
-        assert_eq!(context.last_good_len(), 1);
+        assert!(context.revert_rejected_edit_if_needed(
+            &session,
+            &mut history,
+            &codec,
+            "provider returned HTTP 400: invalid_request_error: invalid role sequence"
+        ));
+        assert!(!history
+            .iter()
+            .any(|message| message.content == "edited question"));
+    }
+
+    #[test]
+    fn corrupted_working_file_falls_back_to_last_good_and_preserves_current_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let baseline = vec![
+            ChatMessage::text(Role::User, "initial"),
+            ChatMessage::text(Role::User, "one"),
+            ChatMessage::text(Role::Assistant, "first"),
+        ];
+        let mut writer = WorkingContext::new(0);
+        writer.sync(&session, &baseline, &codec);
+        std::fs::write(session.context_path(), "not json").unwrap();
+
+        let mut history = vec![
+            ChatMessage::text(Role::User, "initial"),
+            ChatMessage::text(Role::User, "two"),
+        ];
+        let mut context = WorkingContext::new(1);
+        let outcome = context.adopt_edit_if_changed(&session, &mut history, &codec, true);
+        let EditOutcome::Corrupted { reason } = outcome else {
+            panic!("expected corrupted initial load, got {outcome:?}");
+        };
+        context.recover_corrupted_working_file(&session, &mut history, &codec, &reason);
+
+        assert_eq!(history.len(), baseline.len() + 2);
+        assert_eq!(history[..baseline.len()], baseline[..]);
+        assert_eq!(history[baseline.len()].content, "two");
+        assert_eq!(
+            history.last().unwrap().content,
+            format!(
+                "{HARNESS_PREFIX} working context corrupted: {reason}; last-good context restored"
+            )
+        );
+        assert!(!context.edit_pending());
+        assert!(!context.rejection_retried());
+        assert_eq!(context.generation(), 1);
         assert_eq!(
             codec
-                .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+                .decode_context(&std::fs::read(session.context_path()).unwrap())
                 .unwrap(),
-            edited
+            history
         );
-        assert!(!context.accept_provider_result());
+        let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
+        let types = transcript
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(types, ["context_restored"]);
+        assert!(transcript.contains(&format!("corrupted working context: {reason}")));
     }
 
     #[test]
