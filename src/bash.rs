@@ -68,9 +68,10 @@ const READ_CHUNK: usize = 64 * 1024;
 
 /// The `bash` tool definition registered with the LLM provider.
 ///
-/// Exactly one function named `bash`, with a required `command` string and an
-/// optional per-call `timeout` in seconds. The description is the model's only
-/// documentation of cwd, capture, timeouts, and exit codes.
+/// Exactly one function named `bash`, with required `command` and
+/// `description` strings and an optional per-call `timeout` in seconds. The
+/// description is the model's only documentation of cwd, capture, timeouts,
+/// exit codes, and how to write the human-readable call description.
 pub fn tool_definition() -> serde_json::Value {
     static VIEW: OnceLock<serde_json::Value> = OnceLock::new();
     VIEW.get_or_init(|| {
@@ -98,12 +99,20 @@ fn build_tool() -> ToolDefinition {
     and the maximum is {max_timeout} seconds; choose a timeout that fits the workload, \
     and a timeout kills the whole process group and reports exit code 124. Exit codes \
     are reported to you (0 success, non-zero failure); a process killed by a signal is \
-    reported as 'killed by signal <n>'."
+    reported as 'killed by signal <n>'. Every call must include `description`: one short \
+    plain-language sentence, in the user's language and active voice, ~5-10 words, saying \
+    what the command does for a person who cannot see it. Never echo flags, paths, or \
+    command text — describe the intent and effect. Examples: `git status` -> \"Show \
+    working tree status\"; `git reset --hard origin/main` -> \"Discard local changes and \
+    match remote main\"."
     );
     let timeout_description = format!(
         "Per-call timeout in seconds, from 1 to {max_timeout} seconds. \
     Defaults to {DEFAULT_TIMEOUT_SECS} seconds. Choose only what the workload needs."
     );
+    let description_description =
+        "Required. Short plain-language sentence describing what the command does; see the \
+    tool description for the writing guidance.";
     ToolDefinition {
         name: "bash".to_string(),
         description,
@@ -114,6 +123,10 @@ fn build_tool() -> ToolDefinition {
                     "type": "string",
                     "description": "The bash command to execute."
                 },
+                "description": {
+                    "type": "string",
+                    "description": description_description
+                },
                 "timeout": {
                     "type": "integer",
                     "description": timeout_description,
@@ -121,7 +134,7 @@ fn build_tool() -> ToolDefinition {
                     "maximum": MAX_TIMEOUT_SECS
                 }
             },
-            "required": ["command"],
+            "required": ["command", "description"],
             "additionalProperties": false
         }),
     }
@@ -149,14 +162,20 @@ fn format_number_with_commas(value: u64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BashCall {
     pub command: String,
+    pub description: String,
     /// Optional per-call timeout in seconds; clamped to `1..=86_400`.
     pub timeout: Option<u64>,
 }
 
 impl BashCall {
-    pub fn new(command: impl Into<String>, timeout: Option<u64>) -> Self {
+    pub fn new(
+        command: impl Into<String>,
+        description: impl Into<String>,
+        timeout: Option<u64>,
+    ) -> Self {
         Self {
             command: command.into(),
+            description: description.into(),
             timeout,
         }
     }
@@ -513,7 +532,7 @@ mod tests {
             execute(
                 &self.sandbox,
                 &self.session,
-                &BashCall::new(command, timeout),
+                &BashCall::new(command, "", timeout),
                 seq,
                 CancellationToken::new(),
             )
@@ -534,6 +553,44 @@ mod tests {
     }
 
     #[test]
+    fn tool_definition_requires_description_with_writing_guidance() {
+        let definition = tool_definition();
+        let parameters = &definition["function"]["parameters"];
+
+        assert_eq!(parameters["properties"]["description"]["type"], "string");
+        assert_eq!(
+            parameters["required"],
+            serde_json::json!(["command", "description"])
+        );
+
+        let tool_description = definition["function"]["description"]
+            .as_str()
+            .expect("tool description string");
+        for phrase in [
+            "description",
+            "active voice",
+            "user's language",
+            "5-10 words",
+            "Never echo flags, paths, or command text",
+            "Show working tree status",
+            "Discard local changes and match remote main",
+        ] {
+            assert!(
+                tool_description.contains(phrase),
+                "missing {phrase:?}: {tool_description}"
+            );
+        }
+
+        let parameter_description = parameters["properties"]["description"]["description"]
+            .as_str()
+            .expect("description parameter description");
+        assert!(
+            parameter_description.contains("tool description"),
+            "parameter description should point to the tool description: {parameter_description}"
+        );
+    }
+
+    #[test]
     fn tool_definition_has_one_bash_function_with_command_and_timeout() {
         let definition = tool_definition();
 
@@ -543,7 +600,10 @@ mod tests {
         assert_eq!(parameters["type"], "object");
         assert_eq!(parameters["properties"]["command"]["type"], "string");
         assert_eq!(parameters["properties"]["timeout"]["type"], "integer");
-        assert_eq!(parameters["required"], serde_json::json!(["command"]));
+        assert_eq!(
+            parameters["required"],
+            serde_json::json!(["command", "description"])
+        );
         assert_eq!(parameters["additionalProperties"], false);
 
         assert_eq!(parameters["properties"]["timeout"]["minimum"], 1);
@@ -816,7 +876,7 @@ mod tests {
             execute(
                 &sandbox,
                 &session,
-                &BashCall::new("echo partial; sleep 30", Some(60)),
+                &BashCall::new("echo partial; sleep 30", "", Some(60)),
                 0,
                 task_cancel,
             )
@@ -873,7 +933,7 @@ mod tests {
         let first = execute(
             &fixture.sandbox,
             &fixture.session,
-            &BashCall::new("echo one", None),
+            &BashCall::new("echo one", "", None),
             0,
             CancellationToken::new(),
         )
@@ -882,7 +942,7 @@ mod tests {
         let second = execute(
             &fixture.sandbox,
             &fixture.session,
-            &BashCall::new("echo two", None),
+            &BashCall::new("echo two", "", None),
             1,
             CancellationToken::new(),
         )
@@ -1035,19 +1095,28 @@ mod tests {
 
     #[test]
     fn effective_timeout_defaults_and_clamps() {
-        assert_eq!(BashCall::new("true", None).effective_timeout_secs(), 120);
-        assert_eq!(BashCall::new("true", Some(0)).effective_timeout_secs(), 1);
-        assert_eq!(BashCall::new("true", Some(7)).effective_timeout_secs(), 7);
         assert_eq!(
-            BashCall::new("true", Some(86_400)).effective_timeout_secs(),
+            BashCall::new("true", "", None).effective_timeout_secs(),
+            120
+        );
+        assert_eq!(
+            BashCall::new("true", "", Some(0)).effective_timeout_secs(),
+            1
+        );
+        assert_eq!(
+            BashCall::new("true", "", Some(7)).effective_timeout_secs(),
+            7
+        );
+        assert_eq!(
+            BashCall::new("true", "", Some(86_400)).effective_timeout_secs(),
             86_400
         );
         assert_eq!(
-            BashCall::new("true", Some(86_401)).effective_timeout_secs(),
+            BashCall::new("true", "", Some(86_401)).effective_timeout_secs(),
             86_400
         );
         assert_eq!(
-            BashCall::new("true", Some(99_999)).effective_timeout_secs(),
+            BashCall::new("true", "", Some(99_999)).effective_timeout_secs(),
             86_400
         );
     }

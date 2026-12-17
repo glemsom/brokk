@@ -203,7 +203,8 @@ impl SkillActivations {
 pub enum TranscriptEvent {
     UserMessage { ts: String, content: String },
     AssistantMessage { ts: String, content: String },
-    ToolCall { ts: String, call_id: String, command: String, timeout_secs: u64 },
+    ToolCall { ts: String, call_id: String, command: String,
+               description: String, timeout_secs: u64 },
     ToolResult { ts: String, call_id: String, exit_code: Option<i32>, output: String,
                  inline: bool, path: Option<String>, bytes: u64, lines: u64, truncated: bool,
                  elapsed_secs: f64 /* fractional seconds; serde default 0.0 */ },
@@ -615,12 +616,20 @@ writable set.
 ### bash.rs
 
 ```rust
-pub fn tool_definition() -> serde_json::Value; // { command: string, timeout?: integer }
+pub fn tool_definition() -> serde_json::Value; // { command: string, description: string, timeout?: integer }
 pub fn tool() -> &'static ToolDefinition;      // static definition built once
 
-pub struct BashCall { pub command: String, pub timeout: Option<u64> }
+pub struct BashCall {
+    pub command: String,
+    pub description: String,
+    pub timeout: Option<u64>,
+}
 impl BashCall {
-    pub fn new(command: impl Into<String>, timeout: Option<u64>) -> Self;
+    pub fn new(
+        command: impl Into<String>,
+        description: impl Into<String>,
+        timeout: Option<u64>,
+    ) -> Self;
     pub fn effective_timeout_secs(&self) -> u64; // default 120, clamp 1..=86_400
 }
 
@@ -653,6 +662,13 @@ pub const INLINE_CAP_BYTES: usize = 32 * 1024;
 pub const CAPTURE_CAP_BYTES: u64 = 64 * 1024 * 1024;
 pub const TIMEOUT_EXIT_CODE: i32 = 124;
 ```
+
+The `bash` tool schema requires `description` and carries the writing guidance:
+one plain-language sentence in the user's language and active voice, ~5-10
+words, saying what the command does without echoing flags, paths, or command
+text, with worked examples. Missing model descriptions are tolerated as `""`;
+`TranscriptEvent::ToolCall.description` also defaults to `""` so pre-description
+transcripts deserialize.
 
 Multiple calls in one model response (one agent turn) are executed
 sequentially by the turn engine (`src/turn.rs`). The transcript records the exact `BashOutcome`
