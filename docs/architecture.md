@@ -375,15 +375,24 @@ since the last sync (the tail after the internal saved-length mark), appends
 the `[harness]` loaded note, advances the conversation change counter, updates
 adoption bookkeeping for last-good recovery, records `ContextEditLoaded`, and
 atomically rewrites the working file.
-Malformed, structurally invalid, or vision-disallowed edits go through
-`reject_edit`: the previous history is kept, a `[harness]` rejection note with
-the reason is appended, the conversation change counter advances,
+Malformed, structurally invalid, vision-disallowed, or injected-system edits go
+through `reject_edit`: the previous history is kept, a `[harness]` rejection
+note with the reason is appended, the conversation change counter advances,
 `ContextEditRejected` is recorded, and the working file is rewritten so the bad
-edit is not re-read. Initial-load
-decode failures return `EditOutcome::Corrupted { reason }` without mutating
-history; the caller hands that reason to `recover_corrupted_working_file`,
-which restores last-good while preserving items appended during the current
-turn, or falls back to `reject_edit` when no usable snapshot exists.
+edit is not re-read. An injected-system edit is one whose decoded messages
+contain a `Role::System` message whose content does not start with
+`HARNESS_PREFIX` (`[harness]`); harness-authored system notes remain adoptable.
+The check runs on decoded `ChatMessage`s in this format-agnostic path, so both
+Chat and Responses wire formats are covered without per-provider duplication.
+The `[harness]` content marker is a policy heuristic over decoded messages, not
+a security boundary. When an injected-system message appears on an initial load
+(no recorded working-file hash), it is treated as a corrupted initial working
+file rather than rejected against the fresh in-memory conversation: initial-load
+decode failures and injected-system messages return
+`EditOutcome::Corrupted { reason }` without mutating history, and the caller
+hands that reason to `recover_corrupted_working_file`, which restores last-good
+while preserving items appended during the current turn, or falls back to
+`reject_edit` when no usable snapshot exists.
 
 `accept_provider_result` is called after a provider round completes
 successfully: it resets the rejection retry guard and, when an edit is pending,
@@ -802,6 +811,16 @@ Unchanged files are not parsed. The module owns the behavior:
   rejected at adoption (same path as a malformed edit) with a `[harness]` note
   explaining that vision is disabled, previous context kept, `ContextEditRejected`
   recorded, and the working file restored so the edit is not re-read in a loop.
+- Injected system message: an edit whose decoded messages contain a
+  `Role::System` message not authored by the harness (content without the
+  `[harness]` prefix) is refused before any provider request through the same
+  rejection path, keeping the previous context and restoring the working file so
+  the unauthorised system note cannot persist or loop. On an initial load it is
+  treated like a corrupted working file and restores last-good (falling back to
+  `reject_edit` only when no usable last-good exists) so the fresh runtime does
+  not overwrite prior history. Harness-authored system notes still adopt
+  normally. The check is format-agnostic over decoded `ChatMessage`s, covering
+  both Chat and Responses.
 - Malformed or structurally invalid edit: the previous context is kept, a
   `[harness]` rejection note with the reason is appended, `ContextEditRejected`
   is recorded, and the file is atomically rewritten from the previous history so
