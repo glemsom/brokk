@@ -835,6 +835,7 @@ impl TurnEngine {
         let _ = self.events.send(AgentEvent::ToolCallStarted {
             call_id: call_id.clone(),
             command: parsed.command.clone(),
+            description: parsed.description.clone(),
             timeout_secs,
         });
         self.params
@@ -890,6 +891,7 @@ impl TurnEngine {
         let _ = self.events.send(AgentEvent::ToolCallStarted {
             call_id: call_id.clone(),
             command: command.clone(),
+            description: String::new(),
             timeout_secs,
         });
         self.params
@@ -1340,7 +1342,7 @@ mod tests {
     async fn run_tool_call_records_description_in_transcript() {
         let fixture = Fixture::new();
         let state = Arc::new(Mutex::new(state_with(Conversation::new("seed"))));
-        let (engine, _events) = fixture.engine(state, unused_provider_factory());
+        let (engine, mut events) = fixture.engine(state, unused_provider_factory());
 
         engine
             .run_tool_call(ToolCall {
@@ -1352,6 +1354,18 @@ mod tests {
             })
             .await
             .unwrap();
+
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            AgentEvent::ToolCallStarted {
+                call_id,
+                command,
+                description,
+                timeout_secs: 30,
+            } if call_id == "call-1"
+                && command == "pwd"
+                && description == "Show current directory"
+        ));
 
         let text = std::fs::read_to_string(fixture.session.transcript_path()).unwrap();
         let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
@@ -1382,9 +1396,11 @@ mod tests {
             AgentEvent::ToolCallStarted {
                 ref call_id,
                 ref command,
+                ref description,
                 timeout_secs,
             } if call_id == "call-1"
                 && command == "bad"
+                && description.is_empty()
                 && timeout_secs == crate::sandbox::DEFAULT_TIMEOUT_SECS
         ));
         match events.try_recv().unwrap() {

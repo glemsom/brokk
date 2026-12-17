@@ -797,7 +797,7 @@ pub enum AgentEvent {
     TurnStarted(u32), // cumulative agent turns in this runtime
     TextDelta(String),
     AssistantComplete(String),
-    ToolCallStarted { call_id: String, command: String, timeout_secs: u64 },
+    ToolCallStarted { call_id: String, command: String, description: String, timeout_secs: u64 },
     ToolCallFinished { call_id: String, outcome: BashOutcome },
     Usage(Usage),
     UsageWithPurpose { usage: Usage, purpose: UsagePurpose },
@@ -1948,7 +1948,10 @@ call in every state is `ToolCallPresentation::CompactRow`.
 - A call renders as one dim, unframed row while collapsed:
   `⌘ rg --files · ✓ 0.3s · 24 lines`,
   `⌘ cargo test · ● running 1.2s`, or
-  `⌘ cargo build · ✖ exit 101 · 2.5s`. The status badge comes from
+  `⌘ cargo build · ✖ exit 101 · 2.5s`. The leading label is the call's
+  plain-language description when present; a call without one falls back to the
+  command's first line exactly as before. The raw command stays the copy/expand
+  target. The status badge comes from
   `compact_status_text`: a wordless `✓` for success, `● running` while live,
   and failures that name the reason (`✖ exit N`, `✖ signal N`,
   `✖ timed out`, `✖ interrupted`). Only a quiet success carries a result hint
@@ -1964,13 +1967,16 @@ call in every state is `ToolCallPresentation::CompactRow`.
   the elevated surface, using the same `markdown.rs` card-frame helper (top
   border, body row, bottom border) as fenced code cards, with a symmetric
   two-cell inset on both sides. The card renders:
-  - one header row carrying `⌘ bash`, the live status badge, elapsed time, and
-    (when there is room) the timeout: `● running 1.2s`, `✓ exit 0 · 1.2s`,
-    `✖ exit 1 · 2.5s`, or the interrupted/timed-out/signal variants. Only the
+  - one header row carrying the leading label, the live status badge, elapsed
+    time, and (when there is room) the timeout: `● running 1.2s`,
+    `✓ exit 0 · 1.2s`, `✖ exit 1 · 2.5s`, or the interrupted/timed-out/signal
+    variants. The label is `⌘ bash` when the call has no description and the
+    description (clipped to keep the badge visible) when it has one. Only the
     badge is semantically coloured — success uses the healthy palette, nonzero
     exits the error palette, and interrupted/timed-out/signal states the muted
     palette — while the frame stays neutral;
-  - the exact command as the first body row with a `$ ` prompt;
+  - the exact command as the first body row with a `$ ` prompt, unchanged and
+    still the click-to-copy target;
   - the outcome-shaped output as ordinary selectable rows, wrapped inside
     the card's inner width so the right border never breaks. Inline output shows
     every line; non-inline output shows only its `→ path` pointer; empty output
@@ -1983,8 +1989,10 @@ with no outcome yet, so the row can always be restored. Actions live on the card
 edges. `[copy cmd]` sits on the header's right edge; `[↻ retry]` joins it only
 for a failed call whose turn has ended. The header degrades on narrow terminals
 by dropping the timeout and right-edge actions and, before the status badge
-itself, the `⌘ bash` identity prefix; clipped runs end in an ellipsis. The
-status badge is the last thing to go. The command rows keep their exact-copy
+itself, the leading label: calls without a description drop the `⌘ bash`
+identity prefix, while described calls clip the description with an ellipsis
+and drop it only when no room remains. The status badge is the last thing to go.
+The command rows keep their exact-copy
 hitbox, so clicking the command still copies the raw command byte-for-byte
 without the prompt, gutters, borders, or escapes.
 
