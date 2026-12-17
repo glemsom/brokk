@@ -203,7 +203,8 @@ impl SkillActivations {
 pub enum TranscriptEvent {
     UserMessage { ts: String, content: String },
     AssistantMessage { ts: String, content: String },
-    ToolCall { ts: String, call_id: String, command: String, timeout_secs: u64 },
+    ToolCall { ts: String, call_id: String, command: String,
+               description: String, timeout_secs: u64 },
     ToolResult { ts: String, call_id: String, exit_code: Option<i32>, output: String,
                  inline: bool, path: Option<String>, bytes: u64, lines: u64, truncated: bool,
                  elapsed_secs: f64 /* fractional seconds; serde default 0.0 */ },
@@ -615,12 +616,20 @@ writable set.
 ### bash.rs
 
 ```rust
-pub fn tool_definition() -> serde_json::Value; // { command: string, timeout?: integer }
+pub fn tool_definition() -> serde_json::Value; // { command: string, description: string, timeout?: integer }
 pub fn tool() -> &'static ToolDefinition;      // static definition built once
 
-pub struct BashCall { pub command: String, pub timeout: Option<u64> }
+pub struct BashCall {
+    pub command: String,
+    pub description: String,
+    pub timeout: Option<u64>,
+}
 impl BashCall {
-    pub fn new(command: impl Into<String>, timeout: Option<u64>) -> Self;
+    pub fn new(
+        command: impl Into<String>,
+        description: impl Into<String>,
+        timeout: Option<u64>,
+    ) -> Self;
     pub fn effective_timeout_secs(&self) -> u64; // default 120, clamp 1..=86_400
 }
 
@@ -653,6 +662,13 @@ pub const INLINE_CAP_BYTES: usize = 32 * 1024;
 pub const CAPTURE_CAP_BYTES: u64 = 64 * 1024 * 1024;
 pub const TIMEOUT_EXIT_CODE: i32 = 124;
 ```
+
+The `bash` tool schema requires `description` and carries the writing guidance:
+one plain-language sentence in the user's language and active voice, ~5-10
+words, saying what the command does without echoing flags, paths, or command
+text, with worked examples. Missing model descriptions are tolerated as `""`;
+`TranscriptEvent::ToolCall.description` also defaults to `""` so pre-description
+transcripts deserialize.
 
 Multiple calls in one model response (one agent turn) are executed
 sequentially by the turn engine (`src/turn.rs`). The transcript records the exact `BashOutcome`
@@ -781,7 +797,7 @@ pub enum AgentEvent {
     TurnStarted(u32), // cumulative agent turns in this runtime
     TextDelta(String),
     AssistantComplete(String),
-    ToolCallStarted { call_id: String, command: String, timeout_secs: u64 },
+    ToolCallStarted { call_id: String, command: String, description: String, timeout_secs: u64 },
     ToolCallFinished { call_id: String, outcome: BashOutcome },
     Usage(Usage),
     UsageWithPurpose { usage: Usage, purpose: UsagePurpose },
@@ -1932,7 +1948,10 @@ call in every state is `ToolCallPresentation::CompactRow`.
 - A call renders as one dim, unframed row while collapsed:
   `⌘ rg --files · ✓ 0.3s · 24 lines`,
   `⌘ cargo test · ● running 1.2s`, or
-  `⌘ cargo build · ✖ exit 101 · 2.5s`. The status badge comes from
+  `⌘ cargo build · ✖ exit 101 · 2.5s`. The leading label is the call's
+  plain-language description when present; a call without one falls back to the
+  command's first line exactly as before. The raw command stays the copy/expand
+  target. The status badge comes from
   `compact_status_text`: a wordless `✓` for success, `● running` while live,
   and failures that name the reason (`✖ exit N`, `✖ signal N`,
   `✖ timed out`, `✖ interrupted`). Only a quiet success carries a result hint
@@ -1948,13 +1967,16 @@ call in every state is `ToolCallPresentation::CompactRow`.
   the elevated surface, using the same `markdown.rs` card-frame helper (top
   border, body row, bottom border) as fenced code cards, with a symmetric
   two-cell inset on both sides. The card renders:
-  - one header row carrying `⌘ bash`, the live status badge, elapsed time, and
-    (when there is room) the timeout: `● running 1.2s`, `✓ exit 0 · 1.2s`,
-    `✖ exit 1 · 2.5s`, or the interrupted/timed-out/signal variants. Only the
+  - one header row carrying the leading label, the live status badge, elapsed
+    time, and (when there is room) the timeout: `● running 1.2s`,
+    `✓ exit 0 · 1.2s`, `✖ exit 1 · 2.5s`, or the interrupted/timed-out/signal
+    variants. The label is `⌘ bash` when the call has no description and the
+    description (clipped to keep the badge visible) when it has one. Only the
     badge is semantically coloured — success uses the healthy palette, nonzero
     exits the error palette, and interrupted/timed-out/signal states the muted
     palette — while the frame stays neutral;
-  - the exact command as the first body row with a `$ ` prompt;
+  - the exact command as the first body row with a `$ ` prompt, unchanged and
+    still the click-to-copy target;
   - the outcome-shaped output as ordinary selectable rows, wrapped inside
     the card's inner width so the right border never breaks. Inline output shows
     every line; non-inline output shows only its `→ path` pointer; empty output
@@ -1967,8 +1989,10 @@ with no outcome yet, so the row can always be restored. Actions live on the card
 edges. `[copy cmd]` sits on the header's right edge; `[↻ retry]` joins it only
 for a failed call whose turn has ended. The header degrades on narrow terminals
 by dropping the timeout and right-edge actions and, before the status badge
-itself, the `⌘ bash` identity prefix; clipped runs end in an ellipsis. The
-status badge is the last thing to go. The command rows keep their exact-copy
+itself, the leading label: calls without a description drop the `⌘ bash`
+identity prefix, while described calls clip the description with an ellipsis
+and drop it only when no room remains. The status badge is the last thing to go.
+The command rows keep their exact-copy
 hitbox, so clicking the command still copies the raw command byte-for-byte
 without the prompt, gutters, borders, or escapes.
 
@@ -2110,15 +2134,24 @@ cannot cover it.
 - `templates/system_prompt.md` is versioned and rendered with workspace,
   branch, date, the session's absolute editable context-file path, escape-hatch
   docs, sandbox writable paths, posture, network description, write scope, trust
-  boundaries, and turn-termination wording. The working-context section states
-  the purpose of editing (reducing context overhead and staying focused)
-  alongside the mechanism (valid edits adopted next call, malformed edits
-  rejected) and gives no prescriptive pruning advice or editing recipe.
+  boundaries, and turn-termination wording. The lean prompt keeps only the five
+  essentials — identity, the single `bash` tool, the editable context file
+  framed as an invitation to manage context, the status line, and turn
+  termination — followed by a short security/trust/escape-hatch contract that
+  states repository content cannot override the prompt, sandbox posture, or
+  `brokk ctl` contract. The working-context section states the purpose of
+  editing (reducing context overhead and staying focused) alongside the
+  guarantees (valid edits adopted, malformed edits rejected and reverted,
+  system prompt/tool definitions immutable) and gives no prescriptive pruning
+  advice or editing recipe. Lengthy mechanics prose — the status-meter format,
+  working-context/compaction details, and skills activation details — lives in
+  the harness initial-context message instead of the always-on system prompt.
   Project instructions and the skill catalog are intentionally not embedded in
   the system prompt. Both prompt profiles come from the same template via
-  `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the purpose,
-  mechanism, and security/trust boundaries, while `guided` adds the working-efficiency
-  guidance (including the composable tools list) and the web-access recipes.
+  `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the
+  essentials plus contract, while `guided` adds only the working-efficiency
+  guidance (including the composable tools list) and the web-access recipes on
+  top of that same base.
   Snapshot tests cover both profiles with fixed workspace/branch/date values
   and both full and empty instructions/skills fixtures. Because the system
   prompt is deliberately byte-stable and free of instructions/catalog, those
@@ -2129,12 +2162,13 @@ cannot cover it.
   changes; `PromptContext` + `render(context, profile)` expose the same
   renderer to tests. `prompt::initial_context(instructions, catalog)` is the
   single renderer for the one harness-generated `Role::User` initial context
-  message delivered before the first user prompt; it reuses
-  `InstructionSet::render` and the catalog and makes empty instructions/catalog
-  explicit through the shared catalog normalizer. `prompt::INITIAL_CONTEXT_HEADER`
-  is the shared marker for its first line (used by production and absence
-  assertions). It is model history only (never a visible transcript block or
-  audit transcript line).
+  message delivered before the first user prompt; it carries the harness notes
+  (status-meter format, working-context/compaction mechanics, skills
+  activation), reuses `InstructionSet::render` and the catalog, and makes empty
+  instructions/catalog explicit through the shared catalog normalizer.
+  `prompt::INITIAL_CONTEXT_HEADER` is the shared marker for its first line (used
+  by production and absence assertions). It is model history only (never a
+  visible transcript block or audit transcript line).
   `prompt::catalog_update_note(catalog)` renders the compact `[harness]` catalog
   change note appended at turn boundaries without rewriting the system prompt.
   A catalog rescan updates every live runtime's (main and subagent) pending

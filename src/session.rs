@@ -281,6 +281,8 @@ pub enum TranscriptEvent {
         ts: String,
         call_id: String,
         command: String,
+        #[serde(default)]
+        description: String,
         timeout_secs: u64,
     },
     ToolResult {
@@ -387,12 +389,14 @@ impl TranscriptEvent {
     pub fn tool_call(
         call_id: impl Into<String>,
         command: impl Into<String>,
+        description: impl Into<String>,
         timeout_secs: u64,
     ) -> Self {
         Self::ToolCall {
             ts: now(),
             call_id: call_id.into(),
             command: command.into(),
+            description: description.into(),
             timeout_secs,
         }
     }
@@ -671,7 +675,7 @@ mod tests {
             ),
             (
                 "tool_call",
-                TranscriptEvent::tool_call("call-1", "echo hi", 120),
+                TranscriptEvent::tool_call("call-1", "echo hi", "Print greeting", 120),
             ),
             (
                 "tool_result",
@@ -752,7 +756,7 @@ mod tests {
         let events = [
             TranscriptEvent::user_message("u"),
             TranscriptEvent::assistant_message("a"),
-            TranscriptEvent::tool_call("id", "true", 1),
+            TranscriptEvent::tool_call("id", "true", "", 1),
             TranscriptEvent::tool_result("id", None, "", false, None, 0, 0, false, 0.0),
             TranscriptEvent::skill_invoked("s", "/p", "workspace", 0),
             TranscriptEvent::attachment("id", "image/png", 1, 2, 3, "/p", "paste"),
@@ -866,6 +870,44 @@ mod tests {
                 summary_input_tokens: 120,
                 summary_output_tokens: 30,
                 summary_cached_tokens: None,
+            }
+        );
+    }
+
+    #[test]
+    fn tool_call_records_description_and_round_trips() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let event =
+            TranscriptEvent::tool_call("call-1", "git status", "Show working tree status", 120);
+        session.record(&event).unwrap();
+
+        let lines = read_lines(&session.transcript_path());
+        let value: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(value["type"], "tool_call");
+        assert_eq!(value["call_id"], "call-1");
+        assert_eq!(value["command"], "git status");
+        assert_eq!(value["description"], "Show working tree status");
+        assert_eq!(value["timeout_secs"], 120);
+
+        let parsed: TranscriptEvent = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(parsed, event);
+    }
+
+    #[test]
+    fn old_tool_call_without_description_deserializes_with_empty_default() {
+        let line = r#"{"type":"tool_call","ts":"2026-12-12T10:00:00.000Z","call_id":"call-old","command":"pwd","timeout_secs":120}"#;
+
+        let event: TranscriptEvent = serde_json::from_str(line).unwrap();
+
+        assert_eq!(
+            event,
+            TranscriptEvent::ToolCall {
+                ts: "2026-12-12T10:00:00.000Z".to_string(),
+                call_id: "call-old".to_string(),
+                command: "pwd".to_string(),
+                description: String::new(),
+                timeout_secs: 120,
             }
         );
     }

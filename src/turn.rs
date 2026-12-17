@@ -835,6 +835,7 @@ impl TurnEngine {
         let _ = self.events.send(AgentEvent::ToolCallStarted {
             call_id: call_id.clone(),
             command: parsed.command.clone(),
+            description: parsed.description.clone(),
             timeout_secs,
         });
         self.params
@@ -842,6 +843,7 @@ impl TurnEngine {
             .record_or_warn(&TranscriptEvent::tool_call(
                 &call_id,
                 &parsed.command,
+                &parsed.description,
                 timeout_secs,
             ));
 
@@ -889,6 +891,7 @@ impl TurnEngine {
         let _ = self.events.send(AgentEvent::ToolCallStarted {
             call_id: call_id.clone(),
             command: command.clone(),
+            description: String::new(),
             timeout_secs,
         });
         self.params
@@ -896,6 +899,7 @@ impl TurnEngine {
             .record_or_warn(&TranscriptEvent::tool_call(
                 &call_id,
                 &command,
+                "",
                 timeout_secs,
             ));
 
@@ -996,6 +1000,8 @@ struct RoundWork<'a> {
 struct BashArguments {
     command: String,
     #[serde(default)]
+    description: String,
+    #[serde(default)]
     timeout: Option<u64>,
 }
 
@@ -1005,7 +1011,7 @@ fn parse_bash_call(arguments: &str) -> Result<BashCall, String> {
     if args.command.trim().is_empty() {
         return Err("bash command is empty".to_string());
     }
-    Ok(BashCall::new(args.command, args.timeout))
+    Ok(BashCall::new(args.command, args.description, args.timeout))
 }
 
 fn next_output_sequence(session: &Session) -> usize {
@@ -1222,6 +1228,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_bash_call_accepts_command_timeout_and_description() {
+        let call = parse_bash_call(
+            r#"{"command":"ls -la","timeout":5,"description":"List workspace files"}"#,
+        )
+        .unwrap();
+        assert_eq!(call.command, "ls -la");
+        assert_eq!(call.timeout, Some(5));
+        assert_eq!(call.description, "List workspace files");
+    }
+
+    #[test]
+    fn parse_bash_call_tolerates_missing_description_with_empty_label() {
+        let call = parse_bash_call(r#"{"command":"pwd"}"#).unwrap();
+        assert_eq!(call.description, "");
+    }
+
+    #[test]
     fn parse_bash_call_rejects_invalid_json_and_blank_commands() {
         let error = parse_bash_call("not json").unwrap_err();
         assert!(error.contains("invalid bash arguments"), "{error}");
@@ -1316,6 +1339,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_tool_call_records_description_in_transcript() {
+        let fixture = Fixture::new();
+        let state = Arc::new(Mutex::new(state_with(Conversation::new("seed"))));
+        let (engine, mut events) = fixture.engine(state, unused_provider_factory());
+
+        engine
+            .run_tool_call(ToolCall {
+                id: "call-1".to_string(),
+                name: "bash".to_string(),
+                arguments:
+                    r#"{"command":"pwd","timeout":30,"description":"Show current directory"}"#
+                        .to_string(),
+            })
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            AgentEvent::ToolCallStarted {
+                call_id,
+                command,
+                description,
+                timeout_secs: 30,
+            } if call_id == "call-1"
+                && command == "pwd"
+                && description == "Show current directory"
+        ));
+
+        let text = std::fs::read_to_string(fixture.session.transcript_path()).unwrap();
+        let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(first["type"], "tool_call");
+        assert_eq!(first["call_id"], "call-1");
+        assert_eq!(first["command"], "pwd");
+        assert_eq!(first["description"], "Show current directory");
+        assert_eq!(first["timeout_secs"], 30);
+    }
+
+    #[tokio::test]
     async fn invalid_tool_call_records_feedback_and_emits_tool_events() {
         let fixture = Fixture::new();
         let state = Arc::new(Mutex::new(state_with(Conversation::new("seed"))));
@@ -1335,9 +1396,11 @@ mod tests {
             AgentEvent::ToolCallStarted {
                 ref call_id,
                 ref command,
+                ref description,
                 timeout_secs,
             } if call_id == "call-1"
                 && command == "bad"
+                && description.is_empty()
                 && timeout_secs == crate::sandbox::DEFAULT_TIMEOUT_SECS
         ));
         match events.try_recv().unwrap() {

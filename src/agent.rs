@@ -62,6 +62,8 @@ pub enum AgentEvent {
     ToolCallStarted {
         call_id: String,
         command: String,
+        /// Plain-language call description; empty when the model omitted it.
+        description: String,
         /// Effective timeout in seconds.
         timeout_secs: u64,
     },

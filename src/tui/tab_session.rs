@@ -953,9 +953,10 @@ impl TabSession {
             AgentEvent::ToolCallStarted {
                 call_id,
                 command,
+                description,
                 timeout_secs,
             } => {
-                self.start_tool_call(call_id, command, timeout_secs);
+                self.start_tool_call_with_description(call_id, command, description, timeout_secs);
                 outcome.scroll = true;
             }
             AgentEvent::ToolCallFinished {
@@ -1198,6 +1199,16 @@ impl TabSession {
         command: impl Into<String>,
         timeout_secs: u64,
     ) -> usize {
+        self.start_tool_call_with_description(call_id, command, "", timeout_secs)
+    }
+
+    pub fn start_tool_call_with_description(
+        &mut self,
+        call_id: impl Into<String>,
+        command: impl Into<String>,
+        description: impl Into<String>,
+        timeout_secs: u64,
+    ) -> usize {
         let call_id = call_id.into();
         let command = command.into();
         let block_index = self.push_raw_block(
@@ -1206,8 +1217,10 @@ impl TabSession {
         );
         self.tool_blocks.insert(call_id.clone(), block_index);
         self.last_activity = Some(command.lines().next().unwrap_or_default().to_string());
-        self.tool_cards
-            .insert(block_index, ToolCard::new(call_id, command, timeout_secs));
+        self.tool_cards.insert(
+            block_index,
+            ToolCard::new(call_id, command, timeout_secs).with_description(description),
+        );
         self.bump();
         block_index
     }
@@ -1739,12 +1752,35 @@ mod tests {
     }
 
     #[test]
+    fn tool_started_event_carries_description_to_the_live_card() {
+        let mut session = TabSession::new();
+        session.apply_event(
+            AgentEvent::ToolCallStarted {
+                call_id: "call-1".to_string(),
+                command: "git reset --hard origin/main".to_string(),
+                description: "Discard all local changes and match remote main".to_string(),
+                timeout_secs: 30,
+            },
+            Instant::now(),
+            None,
+        );
+        let snapshot = session.snapshot();
+        let card = snapshot.tool_cards.get(&0).unwrap();
+        assert_eq!(card.command, "git reset --hard origin/main");
+        assert_eq!(
+            card.description,
+            "Discard all local changes and match remote main"
+        );
+    }
+
+    #[test]
     fn tool_events_apply_cards_retries_and_activity() {
         let mut session = TabSession::new();
         let started = session.apply_event(
             AgentEvent::ToolCallStarted {
                 call_id: "call-1".to_string(),
                 command: "false\necho".to_string(),
+                description: String::new(),
                 timeout_secs: 30,
             },
             Instant::now(),

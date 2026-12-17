@@ -7512,6 +7512,7 @@ mod tests {
             AgentEvent::ToolCallStarted {
                 call_id: call_id.to_string(),
                 command: command.to_string(),
+                description: String::new(),
                 timeout_secs: 120,
             },
         );
@@ -7569,6 +7570,7 @@ mod tests {
             AgentEvent::ToolCallStarted {
                 call_id: "call-1".to_string(),
                 command: "cargo test".to_string(),
+                description: String::new(),
                 timeout_secs: 120,
             },
         );
@@ -7821,6 +7823,7 @@ mod tests {
             AgentEvent::ToolCallStarted {
                 call_id: "c1".to_string(),
                 command: "echo hello".to_string(),
+                description: String::new(),
                 timeout_secs: 120,
             },
         );
@@ -9383,6 +9386,44 @@ mod tests {
         insta::assert_snapshot!(
             "tool_card_quiet_success_narrow_60x24",
             draw(&mut narrow, 60, 24)
+        );
+    }
+
+    #[test]
+    fn described_tool_card_snapshots_cover_wide_narrow_and_expanded() {
+        let described_card = || {
+            let mut card = ToolCard::new("call-described", "git reset --hard origin/main", 120)
+                .with_description("Discard all local changes and match remote main")
+                .with_fixed_elapsed(Duration::from_millis(400));
+            card.finish(tool_outcome_with_lines(3, 0));
+            card
+        };
+
+        let mut wide = tool_card_app(described_card());
+        insta::assert_snapshot!("tool_card_described_120x30", draw(&mut wide, 120, 30));
+
+        let mut narrow = tool_card_app(described_card());
+        insta::assert_snapshot!(
+            "tool_card_described_narrow_60x24",
+            draw(&mut narrow, 60, 24)
+        );
+
+        let mut expanded = tool_card_app(described_card());
+        expanded.tabs[0]
+            .session_mut()
+            .expand_call("call-described".to_string());
+        insta::assert_snapshot!(
+            "tool_card_described_expanded_120x40",
+            draw(&mut expanded, 120, 40)
+        );
+
+        let mut expanded_narrow = tool_card_app(described_card());
+        expanded_narrow.tabs[0]
+            .session_mut()
+            .expand_call("call-described".to_string());
+        insta::assert_snapshot!(
+            "tool_card_described_expanded_narrow_60x24",
+            draw(&mut expanded_narrow, 60, 24)
         );
     }
 

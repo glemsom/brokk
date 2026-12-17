@@ -86,6 +86,11 @@ pub struct ToolCard {
     pub call_id: String,
     /// The exact command, copied without the `$ ` prompt or card chrome.
     pub command: String,
+    /// The description from [`ToolCallStarted`], used as the card label when
+    /// non-blank.
+    ///
+    /// [`ToolCallStarted`]: crate::agent::AgentEvent::ToolCallStarted
+    pub description: String,
     /// Effective timeout advertised when the call started.
     pub timeout_secs: u64,
     /// When the call started, recorded from [`ToolCallStarted`].
@@ -104,11 +109,33 @@ impl ToolCard {
         Self {
             call_id: call_id.into(),
             command: command.into(),
+            description: String::new(),
             timeout_secs,
             started: Instant::now(),
             fixed_elapsed: None,
             outcome: None,
         }
+    }
+
+    /// Blank descriptions are treated as absent when rendered.
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
+    }
+
+    /// The first trimmed description line, or `None` when none was supplied.
+    pub(crate) fn description_label(&self) -> Option<&str> {
+        let description = self.description.trim();
+        if description.is_empty() {
+            return None;
+        }
+        Some(description.lines().next().unwrap_or_default().trim())
+    }
+
+    /// The primary label: description when present, else the command's first line.
+    pub(crate) fn label(&self) -> &str {
+        self.description_label()
+            .unwrap_or_else(|| self.command.lines().next().unwrap_or(""))
     }
 
     /// Pins the elapsed time for deterministic rendering/snapshots.
@@ -414,7 +441,7 @@ fn append_compact_tool_row(
 ) {
     let status_kind = tool_status_kind(card);
     let status = compact_status_text(status_kind, &format_elapsed(card.elapsed(now)));
-    let command = card.command.lines().next().unwrap_or("");
+    let label = card.label();
     let hint = card
         .outcome
         .as_ref()
@@ -424,7 +451,7 @@ fn append_compact_tool_row(
         artifact,
         width,
         CompactCallRow {
-            command,
+            command: label,
             status: &status,
             status_style: tool_status_style(status_kind),
             hint: hint.as_deref(),
@@ -1207,14 +1234,35 @@ fn append_tool_card_rows(
         ));
     }
 
-    // The identity prefix is dropped before the status when the left edge runs
-    // out of room, so the badge is the last thing to go.
+    // The label yields before the status when the left edge runs out of room,
+    // so the badge is the last thing to go.
     let status_width = status_text.width();
-    let name = "⌘ bash · ";
+    let left_width = markdown::card_left_width(width, &right);
     let mut left = Vec::new();
-    if name.width() + status_width <= markdown::card_left_width(width, &right) {
-        left.push(markdown::CardPiece::new("⌘ bash", theme::accent_bold()));
-        left.push(markdown::CardPiece::new(" · ", theme::border()));
+    match card.description_label() {
+        None => {
+            let name = "⌘ bash · ";
+            if name.width() + status_width <= left_width {
+                left.push(markdown::CardPiece::new("⌘ bash", theme::accent_bold()));
+                left.push(markdown::CardPiece::new(" · ", theme::border()));
+            }
+        }
+        Some(description) => {
+            let available_left = if right.is_empty() {
+                left_width.saturating_sub(1)
+            } else {
+                left_width
+            };
+            let fixed = "⌘ ".width() + " · ".width() + status_width;
+            if available_left > fixed {
+                let label = markdown::clip_to_width(description, available_left - fixed);
+                left.push(markdown::CardPiece::new(
+                    format!("⌘ {label}"),
+                    theme::accent_bold(),
+                ));
+                left.push(markdown::CardPiece::new(" · ", theme::border()));
+            }
+        }
     }
     left.push(markdown::CardPiece::new(status_text, status_style));
     if card.is_running() && width >= HEADER_TIMEOUT_MIN_WIDTH {
@@ -2178,6 +2226,85 @@ mod tests {
 
     fn numbered_lines(count: usize) -> Vec<String> {
         (0..count).map(|i| format!("line {i}")).collect()
+    }
+
+    #[test]
+    fn described_call_uses_description_as_its_collapsed_label() {
+        let mut card = ToolCard::new("call-described", "git reset --hard origin/main", 120)
+            .with_description("Discard all local changes and match remote main")
+            .with_fixed_elapsed(Duration::from_millis(300));
+        card.finish(outcome_with_lines(&numbered_lines(3), 0));
+        let tab = tool_tab(card);
+
+        let rows = build_transcript_rows(&tab, 100).plain_rows();
+
+        assert_eq!(
+            rows[0],
+            "⌘ Discard all local changes and match remote main · ✓ 0.3s · 3 lines"
+        );
+        assert!(!rows[0].contains("git reset"), "{rows:#?}");
+    }
+
+    #[test]
+    fn whitespace_padded_description_is_normalized_and_whitespace_only_falls_back() {
+        let mut card = ToolCard::new("call-padded", "rg --files src", 120)
+            .with_description("  Discard all local changes and match remote main  ")
+            .with_fixed_elapsed(Duration::from_millis(300));
+        card.finish(outcome_with_lines(&numbered_lines(3), 0));
+        let mut tab = tool_tab(card);
+        let rows = build_transcript_rows(&tab, 100).plain_rows();
+        assert_eq!(
+            rows[0],
+            "⌘ Discard all local changes and match remote main · ✓ 0.3s · 3 lines"
+        );
+
+        tab.session_mut().expand_call("call-padded".to_string());
+        let rows = build_transcript_rows(&tab, 100).plain_rows();
+        let header = rows.iter().find(|row| row.contains('╭')).unwrap();
+        assert!(
+            header.contains("⌘ Discard all local changes and match remote main ·"),
+            "{rows:#?}"
+        );
+
+        let mut blank = ToolCard::new("call-blank", "rg --files src", 120)
+            .with_description(" \n  ")
+            .with_fixed_elapsed(Duration::from_millis(300));
+        blank.finish(outcome_with_lines(&numbered_lines(3), 0));
+        let mut tab = tool_tab(blank);
+        let rows = build_transcript_rows(&tab, 100).plain_rows();
+        assert_eq!(rows[0], "⌘ rg --files src · ✓ 0.3s · 3 lines");
+
+        tab.session_mut().expand_call("call-blank".to_string());
+        let rows = build_transcript_rows(&tab, 100).plain_rows();
+        let header = rows.iter().find(|row| row.contains('╭')).unwrap();
+        assert!(header.contains("⌘ bash ·"), "{rows:#?}");
+    }
+
+    #[test]
+    fn described_call_keeps_the_raw_command_as_the_card_body_and_copy_target() {
+        let command = "git reset --hard origin/main";
+        let mut card = ToolCard::new("call-described", command, 120)
+            .with_description("Discard all local changes and match remote main")
+            .with_fixed_elapsed(Duration::from_millis(300));
+        card.finish(outcome_with_lines(&numbered_lines(3), 0));
+        let mut tab = tool_tab(card);
+        tab.session_mut().expand_call("call-described".to_string());
+
+        let artifact = build_transcript_rows(&tab, 100);
+        let rows = artifact.plain_rows();
+        let header = rows.iter().find(|row| row.contains('╭')).unwrap();
+        assert!(
+            header.contains("⌘ Discard all local changes and match remote main"),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains(&format!("$ {command}"))),
+            "{rows:#?}"
+        );
+        assert!(artifact.hitboxes.iter().any(|hitbox| {
+            hitbox.action == HitboxAction::Copy(command.to_string())
+                && rows[hitbox.rect.y as usize].contains(command)
+        }));
     }
 
     #[test]
