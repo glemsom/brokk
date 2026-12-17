@@ -7872,6 +7872,55 @@ mod tests {
     }
 
     #[test]
+    fn working_context_notices_render_in_active_transcript_for_main_and_subagent_tabs() {
+        let mut app = sample_app();
+        let main_id = app.tabs[0].id;
+        let messages = [
+            "working context rewritten: 12 -> 8 messages",
+            "working context rewrite refused: user messages must be preserved",
+            "last-resort compaction: 12 -> 8 messages",
+        ];
+        for message in messages {
+            app.apply_agent_event(main_id, AgentEvent::Notice(message.to_string()));
+        }
+        let bodies: Vec<String> = app.tabs[0]
+            .transcript_snapshot()
+            .blocks
+            .iter()
+            .filter(|block| block.kind == BlockKind::Notice)
+            .map(|block| block.body.clone())
+            .collect();
+        assert_eq!(bodies, messages);
+
+        let text = draw(&mut app, 180, 50);
+        for message in messages {
+            assert!(text.contains(message), "missing {message:?} in:\n{text}");
+        }
+
+        let info = subagent_info(&app, "job-notice", "inspect the context notices");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        app.apply_subagent_event(SubagentUiEvent::Event {
+            id: "job-notice".to_string(),
+            event: AgentEvent::Notice("last-resort compaction: 9 -> 4 messages".to_string()),
+        });
+        app.activate_tab(1);
+        let text = draw(&mut app, 180, 50);
+        assert!(
+            text.contains("last-resort compaction: 9 -> 4 messages"),
+            "subagent notice must render in its active transcript:\n{text}"
+        );
+        assert!(
+            !app.tabs[0]
+                .transcript_snapshot()
+                .blocks
+                .iter()
+                .any(|block| block.kind == BlockKind::Notice
+                    && block.body == "last-resort compaction: 9 -> 4 messages"),
+            "subagent notice must not render on the main tab"
+        );
+    }
+
+    #[test]
     fn compaction_usage_adds_trust_spend_without_overwriting_the_context_gauge() {
         let mut app = sample_app();
         let id = app.tabs[0].id;

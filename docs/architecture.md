@@ -232,7 +232,11 @@ detected, rejected/reverted, the runtime restores last-good, or last-resort
 compaction succeeds; old transcripts without them remain readable.
 `ContextCompacted` records the original-context archive reference and the
 summary call's provider-reported usage. `context.last-good.json` and archive
-snapshots are session-scoped recovery artifacts.
+snapshots (`context.archive-<id>.json`, written before an adopted rewrite or a
+successful last-resort compaction and decodable by the active codec) are
+session-scoped recovery artifacts. The adoption archive is discoverable by that
+naming convention in the session directory; `ContextEditLoaded` records only
+the loaded message count.
 
 `Attachment` records metadata and the stored path only; image bytes are never
 embedded in the transcript.
@@ -313,6 +317,7 @@ impl WorkingContext {
     pub fn new(conversation: Conversation) -> Self;
     pub fn conversation(&self) -> &Conversation;
     pub fn conversation_mut(&mut self) -> &mut Conversation;
+    pub fn take_notices(&mut self) -> Vec<String>; // queued user-facing notices for AgentEvent::Notice
     pub fn accept_provider_result<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, codec: &C,
     ) -> bool; // resets retry guard; promotes a pending edit to last-good
@@ -363,27 +368,81 @@ synced hash (or are missing/unreadable), so unchanged turns skip decoding.
 `reserialize_if_codec_changed` compares the active provider identity (provider
 name, wire format, model, base URL) with the in-memory/disk sidecar and, on a
 change, updates the sidecar and re-serializes history into the new native
-schema before any edit check. Archive snapshots are written in the active
-codec schema and can be removed when a concurrent edit wins.
+schema before any edit check. Archive snapshots are written atomically in the
+active codec schema under `Session::context_archive_path` (for an adopted
+rewrite or a successful last-resort compaction); a concurrent edit can remove a
+compaction archive when it wins the compaction race.
 
 `adopt_edit_if_changed` owns model-edit detection, adoption, and rejection. It
 reads a changed working file (never decoding unchanged bytes), decodes with
 the active codec, and enforces the frozen `vision` flag by rejecting edits
-whose decoded messages carry image attachments. A valid edit replaces prior
-history with the decoded native messages while preserving the tail appended
-since the last sync (the tail after the internal saved-length mark), appends
-the `[harness]` loaded note, advances the conversation change counter, updates
-adoption bookkeeping for last-good recovery, records `ContextEditLoaded`, and
-atomically rewrites the working file.
-Malformed, structurally invalid, or vision-disallowed edits go through
-`reject_edit`: the previous history is kept, a `[harness]` rejection note with
-the reason is appended, the conversation change counter advances,
-`ContextEditRejected` is recorded, and the working file is rewritten so the bad
-edit is not re-read. Initial-load
-decode failures return `EditOutcome::Corrupted { reason }` without mutating
-history; the caller hands that reason to `recover_corrupted_working_file`,
-which restores last-good while preserving items appended during the current
-turn, or falls back to `reject_edit` when no usable snapshot exists.
+whose decoded messages carry image attachments. A valid edit first archives
+the pre-adoption history it is replacing with the existing atomic archive
+writer in the active codec schema, at `Session::context_archive_path`
+(`context.archive-<id>.json` in the session directory). Mid-session the
+archived history is the pre-adoption in-memory conversation, including the
+current-turn tail; on an initial load it is the decodable last-good baseline
+plus the current-turn tail when available, falling back to the fresh in-memory
+conversation. An archive write failure fails closed (rejection mid-session,
+corrupted-initial-load outcome on load) instead of replacing prior history. The
+valid edit then replaces prior history with the decoded native messages while
+preserving the tail appended since the last sync (the tail after the internal
+saved-length mark), appends the `[harness]` loaded note, advances the
+conversation change counter, updates adoption bookkeeping for last-good
+recovery, records `ContextEditLoaded`, and atomically rewrites the working
+file. Unchanged working files, rejected edits, refused validation,
+corrupted-initial-load outcomes, and last-good recovery never write an archive.
+Malformed, structurally invalid, vision-disallowed, injected-system, or
+provenance-violating edits go through `reject_edit`: the previous history is
+kept, a `[harness]` rejection note with the reason is appended, the conversation
+change counter advances, `ContextEditRejected` is recorded, and the working file
+is rewritten so the bad edit is not re-read. An injected-system edit is one
+whose decoded messages contain a `Role::System` message whose content does not
+start with `HARNESS_PREFIX` (`[harness]`); harness-authored system notes remain
+adoptable. Provenance checks run over the candidate post-adoption history
+(decoded edit plus the preserved tail): a rewrite may not drop user-role
+messages relative to the prior history (matched by content and multiplicity,
+with the rejection reason stating how many user messages would be lost without
+echoing their content), and every `Role::Tool` result must reference a `tool_call_id` whose
+matching assistant tool call precedes it (otherwise the reason names the
+orphaned tool results and call ids). On an initial load, the prior-history
+baseline is the decodable last-good snapshot plus the current-turn tail when
+available (falling back to the fresh in-memory conversation when last-good is
+missing or unusable), because the persisted prior user turns are not yet in
+memory. Old assistant/tool turns
+remain freely prunable when each call and its result are dropped together. All
+checks run on decoded `ChatMessage`s in this format-agnostic path, so both Chat
+and Responses wire formats are covered without per-provider duplication. The
+`[harness]` content marker is a policy heuristic over decoded messages, not a
+security boundary. When an injected-system or provenance violation appears on an
+initial load (no recorded working-file hash), it is treated as a corrupted
+initial working file rather than rejected against the fresh in-memory
+conversation: initial-load decode failures and validation failures return
+`EditOutcome::Corrupted { reason }` without mutating history, and the caller
+hands that reason to `recover_corrupted_working_file`, which restores last-good
+while preserving items appended during the current turn, or falls back to
+`reject_edit` when no usable snapshot exists.
+
+User-facing working-context notices travel through the existing notice
+channel rather than a new event kind. Adoption, refusal (including
+injected-system/provenance/vision/malformed rejections, initial-load recovery,
+and provider-rejected reverts), and successful last-resort compaction each
+append an existing `TranscriptEvent::Notice` line so the audit transcript stays
+append-only, and queue the same string for the turn engine to emit as
+`AgentEvent::Notice` through `take_notices`. An adopted rewrite states the
+working-context message counts before and after (`working context rewritten:
+N -> M messages`). `before` is the persisted prior working-context length: on
+initial load the decodable last-good baseline when available (falling back to
+the pre-adoption in-memory conversation), and mid-session the saved
+working-file length capped to the current conversation, excluding the
+current-turn tail. `after` is the adopted rewrite's decoded message count,
+excluding the preserved current-turn tail and harness edit-loaded note; a
+refusal carries the factual, count-based refusal
+reason without quoting message content; a successful compaction is
+labelled `last-resort compaction: N -> M messages` so it is distinguishable
+from a model's own rewrite. The notices are quiet and factual, never carry the
+rewritten message content, and render in the active main or subagent tab
+transcript through the existing tab-session notice path.
 
 `accept_provider_result` is called after a provider round completes
 successfully: it resets the rejection retry guard and, when an edit is pending,
@@ -410,8 +469,9 @@ or the transcript, while the outcome still carries reported usage for the
 turn engine to account and emit as `UsageWithPurpose { purpose: Compaction }`. A
 working-file hash mismatch or in-memory generation change before the archive is
 written returns `EditWon`; a concurrent edit after the archive is written rolls
-back by removing the archive. On success it archives the original context
-atomically, replaces the summarized prefix with the formatted summary message
+back by removing the archive. On success it writes exactly one atomic archive
+of the original context (independent of any earlier adoption archive), replaces
+the summarized prefix with the formatted summary message
 plus the kept recent tail, advances the conversation change counter, clears
 `usage_base` and pending edit bookkeeping, records `ContextCompacted`, and
 rewrites the working and last-good files through `sync`. The pure
@@ -802,6 +862,31 @@ Unchanged files are not parsed. The module owns the behavior:
   rejected at adoption (same path as a malformed edit) with a `[harness]` note
   explaining that vision is disabled, previous context kept, `ContextEditRejected`
   recorded, and the working file restored so the edit is not re-read in a loop.
+- Injected system message: an edit whose decoded messages contain a
+  `Role::System` message not authored by the harness (content without the
+  `[harness]` prefix) is refused before any provider request through the same
+  rejection path, keeping the previous context and restoring the working file so
+  the unauthorised system note cannot persist or loop. On an initial load it is
+  treated like a corrupted working file and restores last-good (falling back to
+  `reject_edit` only when no usable last-good exists) so the fresh runtime does
+  not overwrite prior history. Harness-authored system notes still adopt
+  normally. The check is format-agnostic over decoded `ChatMessage`s, covering
+  both Chat and Responses.
+- Provenance guard: an edit that removes or rewrites the user's own messages
+  relative to the prior in-memory history, or that leaves a tool result
+  referencing a call id with no preceding matching assistant tool call, is
+  refused before any provider request through the same rejection path. The
+  reason states how many user messages were lost (without quoting their
+  content) or which tool results and call ids are orphaned, the previous
+  context and last-good snapshot are kept,
+  and `ContextEditRejected` is recorded. Paired pruning of old assistant
+  tool-call turns together with their tool results is still adopted. On an
+  initial load the provenance baseline is the decodable last-good snapshot plus
+  the current-turn tail when available (falling back to the fresh in-memory
+  conversation otherwise), and validation failures use the corruption/recovery
+  path (restore last-good, falling back to `reject_edit` when no usable
+  snapshot exists). The checks are format-agnostic over decoded `ChatMessage`s, covering
+  both Chat and Responses.
 - Malformed or structurally invalid edit: the previous context is kept, a
   `[harness]` rejection note with the reason is appended, `ContextEditRejected`
   is recorded, and the file is atomically rewritten from the previous history so
@@ -843,8 +928,13 @@ last-good (preserving items appended during the current turn) and records
 The runtime atomically writes the current conversation (excluding system prompt
 and tool definitions) after each round so the file matches what will be sent
 next. Harness edit notes are model context only: they are never UI transcript
-blocks or fake user/assistant audit lines. Each subagent runtime has its own
-session and therefore its own independent working-context file and prompt path.
+blocks or fake user/assistant audit lines. Working-context outcomes drained
+from `WorkingContext::take_notices` are emitted as `AgentEvent::Notice` on the
+existing notice channel; the corresponding `TranscriptEvent::Notice` line is
+appended by `working_context`, and the existing tab-session path renders the
+notice in the active main or subagent transcript. Each subagent runtime has its
+own session and therefore its own independent working-context file and prompt
+path.
 
 Last-resort compaction is a fallback, not a default threshold policy. It is
 attempted only when the next request estimate reaches the compaction threshold
@@ -2021,12 +2111,13 @@ cannot cover it.
   branch, date, the session's absolute editable context-file path, escape-hatch
   docs, sandbox writable paths, posture, network description, write scope, trust
   boundaries, and turn-termination wording. The working-context section states
-  the mechanism only (valid edits adopted next call, malformed edits rejected)
-  and gives no prescriptive pruning advice.
+  the purpose of editing (reducing context overhead and staying focused)
+  alongside the mechanism (valid edits adopted next call, malformed edits
+  rejected) and gives no prescriptive pruning advice or editing recipe.
   Project instructions and the skill catalog are intentionally not embedded in
   the system prompt. Both prompt profiles come from the same template via
-  `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the mechanism
-  and security/trust boundaries, while `guided` adds the working-efficiency
+  `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the purpose,
+  mechanism, and security/trust boundaries, while `guided` adds the working-efficiency
   guidance (including the composable tools list) and the web-access recipes.
   Snapshot tests cover both profiles with fixed workspace/branch/date values
   and both full and empty instructions/skills fixtures. Because the system

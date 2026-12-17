@@ -11,7 +11,7 @@
 //! - `context.json` — editable model working-context file (not the audit log)
 //! - `context.last-good.json` — recovery copy of the last accepted context
 //! - `context.codec.json` — sidecar metadata naming the codec that wrote it
-//! - `context.archive-<id>.json` — archived context snapshots (e.g. compaction)
+//! - `context.archive-<id>.json` — archived context snapshots (adopted rewrites and last-resort compaction)
 //! - `skills.json` — skill identities already activated in this session
 
 use std::collections::BTreeSet;
@@ -332,7 +332,8 @@ pub enum TranscriptEvent {
         ts: String,
         message: String,
     },
-    /// A valid model edit to the editable working context was loaded.
+    /// A valid model edit to the editable working context was loaded after the
+    /// pre-adoption history was archived under `context.archive-<id>.json`.
     ContextEditLoaded {
         ts: String,
         messages: u64,
