@@ -348,6 +348,9 @@ pub struct LayoutAreas {
     pub trust: Rect,
     /// Composer panel including its border.
     pub composer_input: Rect,
+    /// Composer body rows the layout was built for. `render` re-measures the
+    /// composer at this layout's width and re-runs when the two disagree.
+    pub composer_rows: u16,
     /// One-row pending-message chip above the composer (zero height when the
     /// queue is empty).
     pub queue_chip: Rect,
@@ -3083,13 +3086,19 @@ pub fn layout_with_chrome(
         composer_input,
         queue_chip,
         footer,
+        composer_rows,
     }
+}
+
+/// Text columns the composer gets at this layout: the panel between its
+/// borders, or 1 when it is too narrow to render, so measurement stays finite.
+fn inner_width(areas: &LayoutAreas) -> u16 {
+    Block::bordered().inner(areas.composer_input).width.max(1)
 }
 
 /// Renders one frame and records the layout and copyable rows on `app`.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.viewport = frame.area();
-    let rows_wanted = app.composer.rows();
     let attachment_rows = u16::from(!app.attachments.is_empty());
     let queue_rows = u16::from(app.active().transcript_snapshot().has_queued_messages());
     let chip_rows = attachment_rows + queue_rows;
@@ -3098,16 +3107,23 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // No rows are spent above or below the shell. Text-only terminals keep
     // the flush composition.
     let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
-    let mut areas = layout_with_chrome(
-        frame.area(),
-        rows_wanted,
-        chip_rows,
-        if pixel_chrome {
-            ShellMode::Chrome
-        } else {
-            ShellMode::Flush
-        },
-    );
+    let shell_mode = if pixel_chrome {
+        ShellMode::Chrome
+    } else {
+        ShellMode::Flush
+    };
+    // The composer's height comes from a measurement that needs its width, and
+    // that width comes from a layout its own height feeds. Re-running the layout
+    // until the row count settles resolves both; the composer soft-wraps, so one
+    // long line can change how many rows the panel wants.
+    let mut areas = layout_with_chrome(frame.area(), 0, chip_rows, shell_mode);
+    for _ in 0..3 {
+        let rows_wanted = app.composer.rows(inner_width(&areas));
+        if areas.composer_rows == rows_wanted {
+            break;
+        }
+        areas = layout_with_chrome(frame.area(), rows_wanted, chip_rows, shell_mode);
+    }
     frame.render_widget(
         Block::default().style(Style::default().bg(theme::BG)),
         frame.area(),
@@ -5910,33 +5926,44 @@ mod tests {
     }
 
     #[test]
-    fn composer_input_uses_the_full_width_and_cursor_reaches_the_right_edge() {
+    fn the_first_frame_measures_at_the_real_width_not_a_placeholder() {
+        let mut app = sample_app();
+        // A single draw: the composer has never been laid out, so a stale width
+        // would measure everything as one column and grab the full eight rows.
+        let text = draw(&mut app, 80, 24);
+        // Three wrapped rows plus the footer hint line inside the panel.
+        assert_eq!(app.layout.composer_input.height, 4, "{text}");
+    }
+
+    #[test]
+    fn a_line_longer_than_the_composer_wraps_instead_of_scrolling_sideways() {
         let mut app = sample_app();
         app.composer.insert_text(&"x".repeat(200));
         let text = draw(&mut app, 80, 24);
+
         let input = app.layout.composer_input;
-        let line = text
+        let rows: Vec<&str> = text
             .lines()
-            .nth(input.y as usize + 1)
-            .expect("composer first row");
-
-        let inner: Vec<char> = line
-            .chars()
-            .skip(input.x as usize + 1)
-            .take(input.width as usize - 2)
+            .skip(input.y as usize + 1)
+            .take(input.height as usize - 2)
             .collect();
-        let text_cells = &inner[..inner.len() - 1];
-        assert!(
-            text_cells.iter().all(|ch| *ch != ' '),
-            "the input line fills the full composer width: {line}"
-        );
+        // Three rows of 77/77/46 characters: the panel grew to hold the wraps,
+        // so nothing is cut off and nothing pans sideways.
+        assert_eq!(rows.len(), 3, "wrapped rows: {rows:?}");
+        assert_eq!(rows[0].chars().filter(|c| *c == 'x').count(), 77);
+        assert_eq!(rows[2].chars().filter(|c| *c == 'x').count(), 46);
 
+        // The wrapped tail is on a later row, not off the right edge.
         let cursor = app
             .composer
             .textarea()
             .rendered_cursor_position()
             .expect("cursor is visible");
-        assert_eq!(cursor.x, input.x + input.width - 2, "cursor at right edge");
+        assert_eq!(cursor.y, input.y + 3, "cursor on the third row");
+
+        // Wrapping is presentational: the submitted text has no newline.
+        assert_eq!(app.composer.text(), "x".repeat(200));
+        assert_eq!(app.composer.textarea().lines().len(), 1);
     }
 
     #[test]

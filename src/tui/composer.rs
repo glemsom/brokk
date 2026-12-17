@@ -2,7 +2,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::Style;
-use tui_textarea::{CursorMove, CursorRenderMode, Input, TextArea};
+use tui_textarea::{CursorMove, CursorRenderMode, Input, TextArea, WrapMode};
 
 use super::theme;
 
@@ -21,6 +21,11 @@ pub struct Composer {
 }
 
 impl Composer {
+    /// Smallest composer body, in rows.
+    const MIN_ROWS: u16 = 2;
+    /// Largest composer body, in rows. Past this the textarea scrolls.
+    const MAX_ROWS: u16 = 8;
+
     /// Creates the composer with the brand style and placeholder.
     pub fn new() -> Self {
         let mut textarea = TextArea::default();
@@ -29,6 +34,9 @@ impl Composer {
         textarea.set_style(Style::default().fg(theme::TEXT).bg(theme::PANEL));
         textarea.set_cursor_line_style(Style::default().bg(theme::CURSOR_LINE));
         textarea.set_cursor_render_mode(CursorRenderMode::Hidden);
+        // Typing past the right edge wraps onto a new row instead of scrolling
+        // the line sideways, so the text stays anchored at the left border.
+        textarea.set_wrap_mode(WrapMode::WordOrGlyph);
         Self { textarea }
     }
 
@@ -121,10 +129,21 @@ impl Composer {
         self.textarea.is_empty()
     }
 
-    /// Number of terminal rows the textarea wants: one per line, clamped to
-    /// two to eight rows.
-    pub fn rows(&self) -> u16 {
-        (self.textarea.lines().len() as u16).clamp(2, 8)
+    /// Number of terminal rows the textarea wants at `width`, clamped to
+    /// [`Composer::MIN_ROWS`]..=`Composer::MAX_ROWS`.
+    ///
+    /// Counts soft-wrapped rows, not logical lines: without wrapping, one long
+    /// line would render past the bottom border and lose its tail. Past the cap
+    /// the panel stops growing and the textarea scrolls vertically, following
+    /// the cursor.
+    ///
+    /// `measure` takes `&mut self` to cache the measurement against `width`, so
+    /// callers must have a mutable composer.
+    pub fn rows(&mut self, width: u16) -> u16 {
+        self.textarea
+            .measure(width)
+            .content_rows
+            .clamp(Self::MIN_ROWS, Self::MAX_ROWS)
     }
 
     /// The textarea widget for rendering.
@@ -192,15 +211,41 @@ mod tests {
     #[test]
     fn rows_grow_with_content_and_clamp_at_eight() {
         let mut composer = Composer::new();
-        assert_eq!(composer.rows(), 2);
+        assert_eq!(composer.rows(100), 2);
 
         type_text(&mut composer, "one");
-        assert_eq!(composer.rows(), 2);
+        assert_eq!(composer.rows(100), 2);
 
         for _ in 0..10 {
             composer.handle_key(key(KeyCode::Enter, KeyModifiers::SHIFT));
         }
-        assert_eq!(composer.rows(), 8);
+        assert_eq!(composer.rows(100), 8);
+    }
+
+    #[test]
+    fn one_long_line_wraps_to_more_rows_without_adding_a_newline() {
+        let mut composer = Composer::new();
+        type_text(&mut composer, &"x".repeat(50));
+
+        // 50 characters at 20 columns is three rows, all from one logical line.
+        assert_eq!(composer.rows(20), 3);
+        assert_eq!(composer.text(), "x".repeat(50));
+        assert_eq!(composer.textarea().lines().len(), 1);
+    }
+
+    #[test]
+    fn a_wrapping_line_shorter_than_the_width_does_not_grow_the_panel() {
+        let mut composer = Composer::new();
+        type_text(&mut composer, "short");
+        assert_eq!(composer.rows(40), 2);
+    }
+
+    #[test]
+    fn wrap_mode_is_on_so_typing_past_the_edge_wraps() {
+        assert_eq!(
+            Composer::new().textarea().wrap_mode(),
+            WrapMode::WordOrGlyph
+        );
     }
 
     #[test]
