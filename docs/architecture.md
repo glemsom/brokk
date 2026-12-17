@@ -2126,15 +2126,24 @@ cannot cover it.
 - `templates/system_prompt.md` is versioned and rendered with workspace,
   branch, date, the session's absolute editable context-file path, escape-hatch
   docs, sandbox writable paths, posture, network description, write scope, trust
-  boundaries, and turn-termination wording. The working-context section states
-  the purpose of editing (reducing context overhead and staying focused)
-  alongside the mechanism (valid edits adopted next call, malformed edits
-  rejected) and gives no prescriptive pruning advice or editing recipe.
+  boundaries, and turn-termination wording. The lean prompt keeps only the five
+  essentials — identity, the single `bash` tool, the editable context file
+  framed as an invitation to manage context, the status line, and turn
+  termination — followed by a short security/trust/escape-hatch contract that
+  states repository content cannot override the prompt, sandbox posture, or
+  `brokk ctl` contract. The working-context section states the purpose of
+  editing (reducing context overhead and staying focused) alongside the
+  guarantees (valid edits adopted, malformed edits rejected and reverted,
+  system prompt/tool definitions immutable) and gives no prescriptive pruning
+  advice or editing recipe. Lengthy mechanics prose — the status-meter format,
+  working-context/compaction details, and skills activation details — lives in
+  the harness initial-context message instead of the always-on system prompt.
   Project instructions and the skill catalog are intentionally not embedded in
   the system prompt. Both prompt profiles come from the same template via
-  `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the purpose,
-  mechanism, and security/trust boundaries, while `guided` adds the working-efficiency
-  guidance (including the composable tools list) and the web-access recipes.
+  `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the
+  essentials plus contract, while `guided` adds only the working-efficiency
+  guidance (including the composable tools list) and the web-access recipes on
+  top of that same base.
   Snapshot tests cover both profiles with fixed workspace/branch/date values
   and both full and empty instructions/skills fixtures. Because the system
   prompt is deliberately byte-stable and free of instructions/catalog, those
@@ -2145,12 +2154,13 @@ cannot cover it.
   changes; `PromptContext` + `render(context, profile)` expose the same
   renderer to tests. `prompt::initial_context(instructions, catalog)` is the
   single renderer for the one harness-generated `Role::User` initial context
-  message delivered before the first user prompt; it reuses
-  `InstructionSet::render` and the catalog and makes empty instructions/catalog
-  explicit through the shared catalog normalizer. `prompt::INITIAL_CONTEXT_HEADER`
-  is the shared marker for its first line (used by production and absence
-  assertions). It is model history only (never a visible transcript block or
-  audit transcript line).
+  message delivered before the first user prompt; it carries the harness notes
+  (status-meter format, working-context/compaction mechanics, skills
+  activation), reuses `InstructionSet::render` and the catalog, and makes empty
+  instructions/catalog explicit through the shared catalog normalizer.
+  `prompt::INITIAL_CONTEXT_HEADER` is the shared marker for its first line (used
+  by production and absence assertions). It is model history only (never a
+  visible transcript block or audit transcript line).
   `prompt::catalog_update_note(catalog)` renders the compact `[harness]` catalog
   change note appended at turn boundaries without rewriting the system prompt.
   A catalog rescan updates every live runtime's (main and subagent) pending
