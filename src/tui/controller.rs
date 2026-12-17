@@ -109,13 +109,12 @@ impl App {
         // the rail can never disagree with the mount and environment passed to
         // bwrap.
         self.trust.ssh_forwarding = self.deps.sandbox.forwards_ssh_agent();
-        // Rebuild only from workspace/sandbox/profile: the stable system
+        // Rebuild only from workspace/sandbox: the stable system
         // prompt never embeds project instructions or the skills catalog.
         self.deps.system_prompt = crate::prompt::system_prompt(
             &self.deps.workspace,
             &self.deps.sandbox,
             &self.deps.session.context_path(),
-            config.prompt_profile,
         );
 
         for tab in &mut self.tabs {

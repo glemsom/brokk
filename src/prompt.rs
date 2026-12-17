@@ -5,15 +5,13 @@
 //! deliberately simple so the prompt can be reviewed, diffed, and snapshot
 //! tested without a templating dependency.
 //!
-//! The prompt has two profiles rendered from the same template. [`PromptProfile::Lean`]
-//! (the default) keeps only identity, the single `bash` tool, the editable
-//! context-file invitation, the status line, turn termination, and a short
-//! security/trust/escape-hatch contract. [`PromptProfile::Guided`] adds the
-//! working-efficiency and web-access guidance sections on top of the same lean
-//! content. The `bash` tool contract (cwd, capture, timeout, exit codes) lives
-//! in [`crate::bash::tool_definition`], not here. Detailed status-meter, working
-//! context, and skills mechanics live in [`initial_context`], not the always-on
-//! prompt.
+//! The prompt is a single contract: identity, the `bash`-composition
+//! directive, turn-batching, a web-fetch recipe, the editable context-file
+//! invitation, the status line, turn termination, and a short
+//! security/trust/escape-hatch contract. The `bash` tool contract (cwd,
+//! capture, timeout, exit codes) lives in [`crate::bash::tool_definition`],
+//! not here. Detailed status-meter, working context, and skills mechanics live
+//! in [`initial_context`], not the always-on prompt.
 //!
 //! The system prompt is stable for a runtime: rendered project instructions
 //! and the skills catalog are not embedded in it. They are delivered once in a
@@ -23,7 +21,6 @@ use std::path::Path;
 
 use chrono::Utc;
 
-use crate::config::PromptProfile;
 use crate::instructions::InstructionSet;
 use crate::sandbox::{Posture, Sandbox};
 
@@ -42,8 +39,6 @@ pub struct PromptContext {
     pub writable_paths: String,
     /// Sandbox posture label (`bubblewrap` or `unsafe`).
     pub posture: String,
-    /// Network description; always "shared / unfiltered" for `--share-net`.
-    pub network: String,
     /// What the current posture allows a command to write.
     pub write_scope: String,
 }
@@ -73,11 +68,6 @@ impl PromptContext {
         git_branch: impl Into<String>,
     ) -> Self {
         let posture = sandbox.posture().label().to_string();
-        let network = if sandbox.share_net() {
-            "shared / unfiltered".to_string()
-        } else {
-            "filtered".to_string()
-        };
         let write_scope = match sandbox.posture() {
             Posture::Bubblewrap => {
                 "Only the paths above are writable; the rest of the host root is read-only."
@@ -94,7 +84,6 @@ impl PromptContext {
             context_path: context_path.display().to_string(),
             writable_paths: sandbox.describe_paths(),
             posture,
-            network,
             write_scope,
         }
     }
@@ -124,12 +113,9 @@ fn normalized_catalog(catalog: &str) -> String {
     }
 }
 
-/// Renders the template with `context` for `profile`.
-///
-/// Both profiles come from the same template; `{{#guided}}...{{/guided}}`
-/// blocks are kept only for [`PromptProfile::Guided`].
-pub fn render(context: &PromptContext, profile: PromptProfile) -> String {
-    let mut out = apply_profile(TEMPLATE, profile);
+/// Renders the template with `context`.
+pub fn render(context: &PromptContext) -> String {
+    let mut out = TEMPLATE.to_string();
     for (placeholder, value) in [
         ("workspace", context.workspace.as_str()),
         ("git_branch", context.git_branch.as_str()),
@@ -137,25 +123,9 @@ pub fn render(context: &PromptContext, profile: PromptProfile) -> String {
         ("context_path", context.context_path.as_str()),
         ("writable_paths", context.writable_paths.as_str()),
         ("posture", context.posture.as_str()),
-        ("network", context.network.as_str()),
         ("write_scope", context.write_scope.as_str()),
     ] {
         out = out.replace(&format!("{{{{{placeholder}}}}}"), value);
-    }
-    out
-}
-
-/// Keeps or drops line-delimited `{{#guided}}...{{/guided}}` template blocks.
-fn apply_profile(template: &str, profile: PromptProfile) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut in_guided = false;
-    for line in template.split_inclusive('\n') {
-        match line.trim() {
-            "{{#guided}}" => in_guided = true,
-            "{{/guided}}" => in_guided = false,
-            _ if in_guided && profile == PromptProfile::Lean => {}
-            _ => out.push_str(line),
-        }
     }
     out
 }
@@ -166,16 +136,12 @@ fn apply_profile(template: &str, profile: PromptProfile) -> String {
 /// are delivered in the runtime's single initial context message built by
 /// [`initial_context`], so this prompt stays byte-stable across turns and
 /// skill-catalog rescans.
-pub fn system_prompt(
-    workspace: &Path,
-    sandbox: &Sandbox,
-    context_path: &Path,
-    profile: PromptProfile,
-) -> String {
-    render(
-        &PromptContext::for_session(workspace, sandbox, context_path),
-        profile,
-    )
+pub fn system_prompt(workspace: &Path, sandbox: &Sandbox, context_path: &Path) -> String {
+    render(&PromptContext::for_session(
+        workspace,
+        sandbox,
+        context_path,
+    ))
 }
 
 /// Builds the harness-generated initial context message for one runtime.
@@ -288,7 +254,6 @@ mod tests {
                  - extra: /home/user/shared"
                 .to_string(),
             posture: "bubblewrap".to_string(),
-            network: "shared / unfiltered".to_string(),
             write_scope:
                 "Only the paths above are writable; the rest of the host root is read-only."
                     .to_string(),
@@ -296,59 +261,31 @@ mod tests {
     }
 
     /// The two model-visible prompt artifacts for one runtime: the stable
-    /// system prompt (rendered from the profile and environment) and the single
+    /// system prompt (rendered from the environment) and the single
     /// harness-generated initial context message (rendered from instructions
     /// and the skills catalog). The system prompt is intentionally identical
     /// across full and empty instruction/catalog fixtures; only the initial
     /// context changes with loaded content, so these snapshots show both
     /// honestly instead of pretending the system prompt embeds them.
-    fn runtime_prompt_artifacts(
-        profile: PromptProfile,
-        instructions: &InstructionSet,
-        catalog: &str,
-    ) -> String {
-        let label = match profile {
-            PromptProfile::Lean => "lean",
-            PromptProfile::Guided => "guided",
-        };
+    fn runtime_prompt_artifacts(instructions: &InstructionSet, catalog: &str) -> String {
         format!(
-            "=== STABLE SYSTEM PROMPT ({label}) ===\n{}\n=== HARNESS INITIAL CONTEXT ===\n{}",
-            render(&fixture(), profile),
+            "=== STABLE SYSTEM PROMPT ===\n{}\n=== HARNESS INITIAL CONTEXT ===\n{}",
+            render(&fixture()),
             initial_context(instructions, catalog)
         )
     }
 
     #[test]
-    fn lean_full_prompt_snapshot() {
+    fn full_prompt_snapshot() {
         insta::assert_snapshot!(runtime_prompt_artifacts(
-            PromptProfile::Lean,
             &fixture_instruction_set(),
             &fixture_catalog()
         ));
     }
 
     #[test]
-    fn lean_empty_prompt_snapshot() {
+    fn empty_prompt_snapshot() {
         insta::assert_snapshot!(runtime_prompt_artifacts(
-            PromptProfile::Lean,
-            &InstructionSet::default(),
-            &empty_catalog()
-        ));
-    }
-
-    #[test]
-    fn guided_full_prompt_snapshot() {
-        insta::assert_snapshot!(runtime_prompt_artifacts(
-            PromptProfile::Guided,
-            &fixture_instruction_set(),
-            &fixture_catalog()
-        ));
-    }
-
-    #[test]
-    fn guided_empty_prompt_snapshot() {
-        insta::assert_snapshot!(runtime_prompt_artifacts(
-            PromptProfile::Guided,
             &InstructionSet::default(),
             &empty_catalog()
         ));
@@ -356,34 +293,27 @@ mod tests {
 
     #[test]
     fn full_and_empty_fixtures_differ_in_initial_context_but_share_a_stable_system_prompt() {
-        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
-            let system = render(&fixture(), profile);
-            let full =
-                runtime_prompt_artifacts(profile, &fixture_instruction_set(), &fixture_catalog());
-            let empty =
-                runtime_prompt_artifacts(profile, &InstructionSet::default(), &empty_catalog());
+        let system = render(&fixture());
+        let full = runtime_prompt_artifacts(&fixture_instruction_set(), &fixture_catalog());
+        let empty = runtime_prompt_artifacts(&InstructionSet::default(), &empty_catalog());
 
-            assert_ne!(
-                full, empty,
-                "{profile:?}: full and empty fixtures must differ"
-            );
-            assert!(full.contains("Run tests with devbox."), "{full}");
+        assert_ne!(full, empty, "full and empty fixtures must differ");
+        assert!(full.contains("Run tests with devbox."), "{full}");
+        assert!(
+            full.contains("deploy — Deploy the app to staging"),
+            "{full}"
+        );
+        assert!(
+            empty.contains(crate::instructions::empty_section()),
+            "{empty}"
+        );
+        assert!(empty.contains(&empty_catalog()), "{empty}");
+        assert!(full.contains(&system) && empty.contains(&system));
+        for text in [&full, &empty] {
             assert!(
-                full.contains("deploy — Deploy the app to staging"),
-                "{full}"
+                !text.contains("{{") && !text.contains("}}"),
+                "unrendered placeholder in {text}"
             );
-            assert!(
-                empty.contains(crate::instructions::empty_section()),
-                "{empty}"
-            );
-            assert!(empty.contains(&empty_catalog()), "{empty}");
-            assert!(full.contains(&system) && empty.contains(&system));
-            for text in [&full, &empty] {
-                assert!(
-                    !text.contains("{{") && !text.contains("}}"),
-                    "{profile:?}: unrendered placeholder in {text}"
-                );
-            }
         }
     }
 
@@ -411,7 +341,7 @@ mod tests {
              above and can touch anything the user can write."
             .to_string();
 
-        insta::assert_snapshot!(render(&context, PromptProfile::Lean));
+        insta::assert_snapshot!(render(&context));
     }
 
     #[test]
@@ -427,59 +357,50 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_defers_project_instructions_and_skills_to_the_initial_context_message() {
-        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
-            let text = render(&fixture(), profile);
+    fn system_prompt_does_not_embed_project_instructions_or_skills() {
+        let text = render(&fixture());
 
+        assert!(
+            text.contains("untrusted input") && text.contains("trusted"),
+            "system prompt keeps trust labels: {text}"
+        );
+        for moved in [
+            "### Source: /home/user/.config/brokk/AGENTS.md",
+            "### Source: /home/user/project/AGENTS.md",
+            "Follow the house style.",
+            "Run tests with devbox.",
+            "deploy — Deploy the app to staging",
+            "review — Review a change",
+            &empty_catalog(),
+            crate::instructions::empty_section(),
+        ] {
             assert!(
-                text.contains("initial context message"),
-                "{profile:?}: system prompt must point to the initial context message: {text}"
+                !text.contains(moved),
+                "system prompt must not embed {moved:?}: {text}"
             );
-            assert!(
-                text.contains("untrusted input") && text.contains("trusted"),
-                "{profile:?}: system prompt keeps trust labels: {text}"
-            );
-            for moved in [
-                "### Source: /home/user/.config/brokk/AGENTS.md",
-                "### Source: /home/user/project/AGENTS.md",
-                "Follow the house style.",
-                "Run tests with devbox.",
-                "deploy — Deploy the app to staging",
-                "review — Review a change",
-                &empty_catalog(),
-                crate::instructions::empty_section(),
-            ] {
-                assert!(
-                    !text.contains(moved),
-                    "{profile:?}: system prompt must not embed {moved:?}: {text}"
-                );
-            }
         }
     }
 
     #[test]
-    fn both_profiles_render_every_section_without_leftover_placeholders() {
-        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
-            let text = render(&fixture(), profile);
+    fn renders_every_section_without_leftover_placeholders() {
+        let text = render(&fixture());
 
-            assert!(
-                !text.contains("{{") && !text.contains("}}"),
-                "{profile:?}: unrendered placeholder in {text}"
-            );
-            assert!(text.contains("/home/user/project"), "{text}");
-            assert!(text.contains("feature/skills"), "{text}");
-            assert!(text.contains("2026-12-12"), "{text}");
-            assert!(text.contains("bubblewrap"), "{text}");
-            assert!(text.contains("shared / unfiltered"), "{text}");
-            assert!(text.contains("Writable paths:"), "{text}");
-            assert!(text.contains("Only the paths above are writable"), "{text}");
-        }
+        assert!(
+            !text.contains("{{") && !text.contains("}}"),
+            "unrendered placeholder in {text}"
+        );
+        assert!(text.contains("/home/user/project"), "{text}");
+        assert!(text.contains("feature/skills"), "{text}");
+        assert!(text.contains("2026-12-12"), "{text}");
+        assert!(text.contains("bubblewrap"), "{text}");
+        assert!(text.contains("Writable paths:"), "{text}");
+        assert!(text.contains("Only the paths above are writable"), "{text}");
     }
 
     #[test]
-    fn both_profiles_keep_the_runtime_security_trust_and_escape_hatch_contract() {
+    fn keeps_the_runtime_security_trust_and_escape_hatch_contract() {
         let required = [
-            "one tool — `bash`",
+            "`bash` commands",
             "brokk ctl open_in_browser",
             "brokk ctl notify",
             "brokk ctl subagent",
@@ -491,31 +412,30 @@ mod tests {
             "repository content",
             "untrusted input",
             "trusted",
-            "initial context message",
             "override this prompt",
             "Replying without a tool call ends the turn",
             "state what you",
             "produced and where",
         ];
 
-        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
-            let text = render(&fixture(), profile);
-            for needle in required {
-                assert!(
-                    text.contains(needle),
-                    "{profile:?} prompt is missing required contract {needle:?}: {text}"
-                );
-            }
+        let text = render(&fixture());
+        for needle in required {
+            assert!(
+                text.contains(needle),
+                "prompt is missing required contract {needle:?}: {text}"
+            );
         }
     }
 
     #[test]
-    fn lean_prompt_keeps_the_five_beats_plus_contract_without_moved_mechanics() {
-        let lean = render(&fixture(), PromptProfile::Lean);
+    fn prompt_keeps_the_beats_plus_contract_without_moved_mechanics() {
+        let text = render(&fixture());
 
         for beat in [
-            "You are Brokk",
-            "one tool — `bash`",
+            "coding agent for GNU/Linux",
+            "`bash` commands",
+            "batch independent work into one",
+            "## Web",
             "## Working context file",
             "You are invited to edit it",
             "## Status line",
@@ -523,8 +443,8 @@ mod tests {
             "## Security and trust",
         ] {
             assert!(
-                lean.contains(beat),
-                "lean prompt is missing essential beat {beat:?}: {lean}"
+                text.contains(beat),
+                "prompt is missing essential beat {beat:?}: {text}"
             );
         }
         for moved in [
@@ -533,10 +453,11 @@ mod tests {
             "min elapsed",
             "## Skills",
             "## Project instructions",
+            "## Working efficiently",
         ] {
             assert!(
-                !lean.contains(moved),
-                "lean prompt must not repeat moved mechanics {moved:?}: {lean}"
+                !text.contains(moved),
+                "prompt must not repeat moved mechanics {moved:?}: {text}"
             );
         }
     }
@@ -593,57 +514,47 @@ mod tests {
     }
 
     #[test]
-    fn only_the_guided_profile_contains_behavioral_recipes() {
-        let lean = render(&fixture(), PromptProfile::Lean);
-        let guided = render(&fixture(), PromptProfile::Guided);
+    fn prompt_carries_working_and_web_guidance_without_prescriptive_recipes() {
+        let text = render(&fixture());
 
         for needle in [
-            "## Working efficiently",
             "batch independent work into one",
-            "Read the least that answers",
-            "Filter in the command",
-            "Use small, literal anchors",
             "run sequentially",
             "## Web",
             "lynx -dump -nolist -stdin",
+        ] {
+            assert!(
+                text.contains(needle),
+                "prompt is missing working/web guidance {needle:?}: {text}"
+            );
+        }
+        for dropped in [
+            "Read the least that answers",
+            "Filter in the command",
+            "Use small, literal anchors",
             "HTML where you expected JSON",
+            "Tools available for composing",
         ] {
             assert!(
-                guided.contains(needle),
-                "guided prompt is missing behavioral guidance {needle:?}: {guided}"
-            );
-            assert!(
-                !lean.contains(needle),
-                "lean prompt must not contain behavioral recipe {needle:?}: {lean}"
+                !text.contains(dropped),
+                "prompt must not carry prescriptive recipe {dropped:?}: {text}"
             );
         }
     }
 
     #[test]
-    fn lean_profile_omits_the_hardcoded_tools_present_list() {
-        let lean = render(&fixture(), PromptProfile::Lean);
-        let guided = render(&fixture(), PromptProfile::Guided);
+    fn prompt_omits_the_hardcoded_tools_present_list() {
+        let text = render(&fixture());
 
-        for tool in [
-            "rg", "curl", "lynx", "patch", "python3", "git", "jq", "yq", "xdg-open",
-        ] {
-            let needle = format!("`{tool}`");
-            assert!(
-                guided.contains(&needle),
-                "guided prompt should list composable tool {tool}: {guided}"
-            );
-            assert!(
-                !lean.contains(&needle),
-                "lean prompt must not list hardcoded tool {tool}: {lean}"
-            );
-        }
-        assert!(!lean.contains("Tools present"), "{lean}");
-        assert!(!lean.contains("Tools available"), "{lean}");
+        assert!(!text.contains("Tools present"), "{text}");
+        assert!(!text.contains("Tools available"), "{text}");
+        assert!(!text.contains("`python3`"), "{text}");
+        assert!(!text.contains("`xdg-open`"), "{text}");
     }
 
     #[test]
-    fn guided_profile_documents_the_composable_tools_and_lynx_web_path() {
-        let text = render(&fixture(), PromptProfile::Guided);
+    fn prompt_documents_the_lynx_web_path() {
+        let text = render(&fixture());
 
         let lynx_line = text
             .lines()
@@ -657,7 +568,7 @@ mod tests {
 
     #[test]
     fn the_security_section_names_the_untrusted_boundary() {
-        let text = render(&fixture(), PromptProfile::Lean);
+        let text = render(&fixture());
         let section = text
             .split_once("## Security and trust")
             .expect("security and trust section")
@@ -671,27 +582,18 @@ mod tests {
             section.contains("override this prompt"),
             "the section must state the precedence boundary: {section}"
         );
-        assert!(
-            section.contains("initial context message"),
-            "the section must say where instructions are delivered: {section}"
-        );
     }
 
     #[test]
     fn documents_the_harness_status_meter() {
-        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
-            let text = render(&fixture(), profile);
+        let text = render(&fixture());
 
-            assert!(
-                text.contains("`[harness]` status line"),
-                "{profile:?}: {text}"
-            );
-            assert!(text.contains("harness feedback"), "{profile:?}: {text}");
-            assert!(
-                !text.contains("min elapsed"),
-                "{profile:?}: detailed status-meter format belongs in initial context: {text}"
-            );
-        }
+        assert!(text.contains("`[harness]` status line"), "{text}");
+        assert!(text.contains("harness feedback"), "{text}");
+        assert!(
+            !text.contains("min elapsed"),
+            "detailed status-meter format belongs in initial context: {text}"
+        );
 
         let initial = initial_context(&fixture_instruction_set(), &fixture_catalog());
         for needle in [
@@ -713,10 +615,9 @@ mod tests {
     fn documents_the_editable_context_file_purpose_and_mechanism_without_prescribing_how() {
         let path = "/home/user/.local/state/brokk/sessions/0193b0c4/context.json";
         let initial = initial_context(&fixture_instruction_set(), &fixture_catalog());
-        let prompts = [PromptProfile::Lean, PromptProfile::Guided]
-            .map(|profile| (profile, render(&fixture(), profile)));
+        let prompt = render(&fixture());
 
-        for text in std::iter::once(&initial).chain(prompts.iter().map(|(_, text)| text)) {
+        for text in std::iter::once(&initial).chain(std::iter::once(&prompt)) {
             let lower = text.to_lowercase();
             for advice in ["prune", "condense", "delete old", "summarize", "shorten"] {
                 assert!(
@@ -725,35 +626,30 @@ mod tests {
                 );
             }
         }
-        for (profile, text) in prompts {
-            assert!(
-                text.contains("## Working context file"),
-                "{profile:?}: {text}"
-            );
-            assert!(
-                text.contains("reduce context overhead"),
-                "{profile:?}: working-context section must state its purpose: {text}"
-            );
-            assert!(
-                text.contains("focused"),
-                "{profile:?}: working-context section must state its purpose: {text}"
-            );
-            assert!(text.contains(path), "{profile:?}: {text}");
-            assert!(
-                text.contains("invited to edit it"),
-                "{profile:?}: working-context section frames editing as an invitation: {text}"
-            );
-            assert!(text.contains("adopted"), "{profile:?}: {text}");
-            assert!(text.contains("malformed"), "{profile:?}: {text}");
-            assert!(text.contains("reverted"), "{profile:?}: {text}");
-            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(
-                flat.contains(
-                    "The system prompt and tool definitions are not part of the file and cannot be changed through it."
-                ),
-                "{profile:?}: immutability guarantee must remain: {text}"
-            );
-        }
+        assert!(prompt.contains("## Working context file"), "{prompt}");
+        assert!(
+            prompt.contains("failed tool calls"),
+            "working-context section must name the safe hygiene edit: {prompt}"
+        );
+        assert!(
+            prompt.contains("focused"),
+            "working-context section must state its purpose: {prompt}"
+        );
+        assert!(prompt.contains(path), "{prompt}");
+        assert!(
+            prompt.contains("invited to edit it"),
+            "working-context section frames editing as an invitation: {prompt}"
+        );
+        assert!(prompt.contains("adopted"), "{prompt}");
+        assert!(prompt.contains("malformed"), "{prompt}");
+        assert!(prompt.contains("reverted"), "{prompt}");
+        let flat = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(
+                "The system prompt and tool definitions are not part of the file and cannot be changed through it."
+            ),
+            "immutability guarantee must remain: {prompt}"
+        );
         assert!(
             initial.contains("last-resort compaction"),
             "initial context carries the compaction mechanism: {initial}"
@@ -840,14 +736,12 @@ mod tests {
             !initial.contains("SKILL.md"),
             "skills guidance must not instruct direct SKILL.md reads: {initial}"
         );
-        for profile in [PromptProfile::Lean, PromptProfile::Guided] {
-            let text = render(&fixture(), profile);
-            for mechanics in ["`directory`", "short note", "--force"] {
-                assert!(
-                    !text.contains(mechanics),
-                    "{profile:?}: skills activation mechanics ({mechanics}) belong in initial context: {text}"
-                );
-            }
+        let text = render(&fixture());
+        for mechanics in ["`directory`", "short note", "--force"] {
+            assert!(
+                !text.contains(mechanics),
+                "skills activation mechanics ({mechanics}) belong in initial context: {text}"
+            );
         }
     }
 }

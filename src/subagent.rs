@@ -282,14 +282,9 @@ impl SubagentManager {
             .map_err(|error| CtlError::method(format!("cannot start subagent ctl: {error}")))?;
 
         // Snapshot the config at spawn time: a later settings change belongs to
-        // the main agent and must not leak into this job. The prompt profile is
-        // inherited from this frozen config.
-        let system_prompt = crate::prompt::system_prompt(
-            &self.params.workspace,
-            &sandbox,
-            &session.context_path(),
-            config.prompt_profile,
-        );
+        // the main agent and must not leak into this job.
+        let system_prompt =
+            crate::prompt::system_prompt(&self.params.workspace, &sandbox, &session.context_path());
         // Each subagent gets its own fresh initial context message built from
         // the spawn-frozen instruction set and the current shared skills
         // catalog; it never shares or mutates the parent runtime's history.
@@ -1348,14 +1343,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subagents_inherit_the_configured_prompt_profile() {
+    async fn subagents_render_the_full_system_prompt() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        let config = Arc::new(RwLock::new(Config {
-            prompt_profile: crate::config::PromptProfile::Guided,
-            ..Default::default()
-        }));
+        let config = Arc::new(RwLock::new(Config::default()));
         let provider = RecordingProvider::new();
         let factory_provider = provider.clone();
         let provider_factory: ProviderFactory =
@@ -1383,7 +1375,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let system = &requests[0].system;
-        assert!(system.contains("## Working efficiently"), "{system}");
+        assert!(system.contains("batch independent work"), "{system}");
         assert!(system.contains("## Web"), "{system}");
     }
 
@@ -1499,7 +1491,7 @@ mod tests {
             );
             assert_eq!(request.messages[0].content, expected_context);
             assert!(
-                request.system.contains("initial context message"),
+                request.system.contains("## Security and trust"),
                 "{}",
                 request.system
             );
@@ -1555,7 +1547,6 @@ mod tests {
             &harness.workspace,
             &parent_sandbox,
             &parent_session.context_path(),
-            crate::config::PromptProfile::Lean,
         );
         let parent = AgentRuntime::new(
             AgentParams {
@@ -1694,7 +1685,7 @@ mod tests {
             requests[3].messages
         );
         for request in &requests {
-            assert!(request.system.contains("initial context message"));
+            assert!(request.system.contains("## Security and trust"));
             assert!(!request.system.contains("review — Review a change"));
             assert!(!request
                 .system

@@ -115,11 +115,9 @@ pub struct Config {
     pub skills: SkillsConfig,
     pub instructions: InstructionsConfig,
     pub subagent_auto_close: AutoCloseMode, // Off | Successful | All
-    pub prompt_profile: PromptProfile,      // Lean | Guided, default Lean
 }
 
 pub enum AutoCloseMode { Off, Successful, All } // serde snake_case, default Off
-pub enum PromptProfile { Lean, Guided } // serde snake_case, default Lean
 
 pub struct ProviderConfig {
     pub name: String,
@@ -159,11 +157,6 @@ files keep loading.
 subagent tabs whose turn completed without error or interruption; `all` also
 closes failed and cancelled tabs. The main tab is never eligible, and this is a
 UI-only policy: the `SubagentManager` keeps every job and answer.
-
-`prompt_profile` selects the system-prompt variant. `lean` is the default and
-old config files without the field load as `lean`; `guided` is opt-in. Unknown
-values are rejected as config parse errors. Subagents render their prompt from
-the spawn-frozen config, so they inherit the configured profile.
 
 `Config::load()` reads `~/.config/brokk/config.toml` (respecting the
 `BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
@@ -2133,33 +2126,30 @@ cannot cover it.
 
 - `templates/system_prompt.md` is versioned and rendered with workspace,
   branch, date, the session's absolute editable context-file path, escape-hatch
-  docs, sandbox writable paths, posture, network description, write scope, trust
-  boundaries, and turn-termination wording. The lean prompt keeps only the five
-  essentials — identity, the single `bash` tool, the editable context file
-  framed as an invitation to manage context, the status line, and turn
-  termination — followed by a short security/trust/escape-hatch contract that
-  states repository content cannot override the prompt, sandbox posture, or
+  docs, sandbox writable paths, posture, write scope, trust boundaries, and
+  turn-termination wording. It is a single contract: identity and the
+  `bash`-composition directive, a turn-batching line (`bash` calls run
+  sequentially, so batch independent work), a web-fetch recipe, the editable
+  context file framed as an invitation to manage context, the status line,
+  turn termination, and a short security/trust/escape-hatch contract stating
+  repository content cannot override the prompt, sandbox posture, or
   `brokk ctl` contract. The working-context section states the purpose of
-  editing (reducing context overhead and staying focused) alongside the
-  guarantees (valid edits adopted, malformed edits rejected and reverted,
-  system prompt/tool definitions immutable) and gives no prescriptive pruning
-  advice or editing recipe. Lengthy mechanics prose — the status-meter format,
-  working-context/compaction details, and skills activation details — lives in
-  the harness initial-context message instead of the always-on system prompt.
-  Project instructions and the skill catalog are intentionally not embedded in
-  the system prompt. Both prompt profiles come from the same template via
-  `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the
-  essentials plus contract, while `guided` adds only the working-efficiency
-  guidance (including the composable tools list) and the web-access recipes on
-  top of that same base.
-  Snapshot tests cover both profiles with fixed workspace/branch/date values
-  and both full and empty instructions/skills fixtures. Because the system
-  prompt is deliberately byte-stable and free of instructions/catalog, those
-  profile snapshots compose the stable system prompt with the matching initial
-  context message so full and empty fixtures reflect real rendered output and
-  visibly differ. `prompt::system_prompt(workspace, sandbox, context_path, profile)` renders
-  the stable system prompt at startup and on explicit workspace/sandbox/profile
-  changes; `PromptContext` + `render(context, profile)` expose the same
+  editing (keeping the next turn focused, e.g. dropping failed tool calls and
+  dead ends) alongside the guarantees (valid edits adopted, malformed edits
+  rejected and reverted, system prompt/tool definitions immutable) and gives no
+  prescriptive pruning advice or editing recipe. Lengthy mechanics prose — the
+  status-meter format, working-context/compaction details, and skills
+  activation details — lives in the harness initial-context message instead of
+  the always-on system prompt. Project instructions and the skill catalog are
+  intentionally not embedded in the system prompt.
+  Snapshot tests cover the prompt with fixed workspace/branch/date values and
+  both full and empty instructions/skills fixtures. Because the system prompt
+  is deliberately byte-stable and free of instructions/catalog, those
+  snapshots compose the stable system prompt with the matching initial context
+  message so full and empty fixtures reflect real rendered output and visibly
+  differ. `prompt::system_prompt(workspace, sandbox, context_path)` renders
+  the stable system prompt at startup and on explicit workspace/sandbox
+  changes; `PromptContext` + `render(context)` expose the same
   renderer to tests. `prompt::initial_context(instructions, catalog)` is the
   single renderer for the one harness-generated `Role::User` initial context
   message delivered before the first user prompt; it carries the harness notes

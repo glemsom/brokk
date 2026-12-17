@@ -11355,10 +11355,6 @@ mod tests {
         app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
 
         assert!(
-            app.deps.system_prompt.contains("initial context message"),
-            "the system prompt points to the initial context message"
-        );
-        assert!(
             !app.deps.system_prompt.contains("Run tests with devbox."),
             "the instruction body is not embedded in the system prompt"
         );
@@ -11428,7 +11424,6 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         config.sandbox.extra_writable_paths.push(extra.clone());
-        config.prompt_profile = crate::config::PromptProfile::Guided;
         app.save_settings(config);
 
         let main_prompt = app.tabs[0]
@@ -11439,10 +11434,6 @@ mod tests {
         assert!(
             main_prompt.contains(&extra.display().to_string()),
             "main prompt follows saved sandbox: {main_prompt}"
-        );
-        assert!(
-            main_prompt.contains("## Working efficiently"),
-            "main prompt follows saved profile: {main_prompt}"
         );
         let subagent_prompt = app.tabs[1]
             .transcript_snapshot()
@@ -11462,7 +11453,6 @@ mod tests {
             &app.deps.workspace,
             &app.deps.sandbox,
             &app.deps.session.context_path(),
-            crate::config::PromptProfile::Lean,
         );
         let provider = RequestRecordingProvider::new();
         let factory_provider = provider.clone();
@@ -11561,7 +11551,7 @@ mod tests {
 
         let requests = provider.requests();
         assert_eq!(requests.len(), 3);
-        assert!(requests[2].system.contains("initial context message"));
+        assert!(requests[2].system.contains("## Security and trust"));
         assert!(!requests[2]
             .system
             .contains("deploy — Deploy the app to staging"));
@@ -11672,7 +11662,6 @@ mod tests {
             &app.deps.workspace,
             &app.deps.sandbox,
             &app.deps.session.context_path(),
-            crate::config::PromptProfile::Lean,
         );
         let provider = RequestRecordingProvider::new();
         let factory_provider = provider.clone();
@@ -11705,7 +11694,7 @@ mod tests {
         assert_eq!(requests.len(), 2);
         for request in &requests {
             assert_eq!(request.system, first_system);
-            assert!(request.system.contains("initial context message"));
+            assert!(request.system.contains("## Security and trust"));
             assert!(!request.system.contains("Run tests with devbox."));
             assert!(!request
                 .system
@@ -11774,7 +11763,6 @@ mod tests {
             &app.deps.workspace,
             &app.deps.sandbox,
             &app.deps.session.context_path(),
-            crate::config::PromptProfile::Lean,
         );
         let provider = RequestRecordingProvider::new();
         let factory_provider = provider.clone();
@@ -11814,7 +11802,6 @@ mod tests {
         let requests = provider.requests();
         assert_eq!(requests.len(), 3);
         let stable_system = requests[0].system.clone();
-        assert!(stable_system.contains("initial context message"));
         for request in &requests {
             assert_eq!(
                 request.system, stable_system,
