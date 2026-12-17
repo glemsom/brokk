@@ -375,20 +375,32 @@ since the last sync (the tail after the internal saved-length mark), appends
 the `[harness]` loaded note, advances the conversation change counter, updates
 adoption bookkeeping for last-good recovery, records `ContextEditLoaded`, and
 atomically rewrites the working file.
-Malformed, structurally invalid, vision-disallowed, or injected-system edits go
-through `reject_edit`: the previous history is kept, a `[harness]` rejection
-note with the reason is appended, the conversation change counter advances,
-`ContextEditRejected` is recorded, and the working file is rewritten so the bad
-edit is not re-read. An injected-system edit is one whose decoded messages
-contain a `Role::System` message whose content does not start with
-`HARNESS_PREFIX` (`[harness]`); harness-authored system notes remain adoptable.
-The check runs on decoded `ChatMessage`s in this format-agnostic path, so both
-Chat and Responses wire formats are covered without per-provider duplication.
-The `[harness]` content marker is a policy heuristic over decoded messages, not
-a security boundary. When an injected-system message appears on an initial load
-(no recorded working-file hash), it is treated as a corrupted initial working
-file rather than rejected against the fresh in-memory conversation: initial-load
-decode failures and injected-system messages return
+Malformed, structurally invalid, vision-disallowed, injected-system, or
+provenance-violating edits go through `reject_edit`: the previous history is
+kept, a `[harness]` rejection note with the reason is appended, the conversation
+change counter advances, `ContextEditRejected` is recorded, and the working file
+is rewritten so the bad edit is not re-read. An injected-system edit is one
+whose decoded messages contain a `Role::System` message whose content does not
+start with `HARNESS_PREFIX` (`[harness]`); harness-authored system notes remain
+adoptable. Provenance checks run over the candidate post-adoption history
+(decoded edit plus the preserved tail): a rewrite may not drop user-role
+messages relative to the prior history (matched by content and multiplicity,
+with the rejection reason naming how many and which user messages would be
+lost), and every `Role::Tool` result must reference a `tool_call_id` whose
+matching assistant tool call precedes it (otherwise the reason names the
+orphaned tool results and call ids). On an initial load, the prior-history
+baseline is the decodable last-good snapshot plus the current-turn tail when
+available (falling back to the fresh in-memory conversation when last-good is
+missing or unusable), because the persisted prior user turns are not yet in
+memory. Old assistant/tool turns
+remain freely prunable when each call and its result are dropped together. All
+checks run on decoded `ChatMessage`s in this format-agnostic path, so both Chat
+and Responses wire formats are covered without per-provider duplication. The
+`[harness]` content marker is a policy heuristic over decoded messages, not a
+security boundary. When an injected-system or provenance violation appears on an
+initial load (no recorded working-file hash), it is treated as a corrupted
+initial working file rather than rejected against the fresh in-memory
+conversation: initial-load decode failures and validation failures return
 `EditOutcome::Corrupted { reason }` without mutating history, and the caller
 hands that reason to `recover_corrupted_working_file`, which restores last-good
 while preserving items appended during the current turn, or falls back to
@@ -820,6 +832,20 @@ Unchanged files are not parsed. The module owns the behavior:
   `reject_edit` only when no usable last-good exists) so the fresh runtime does
   not overwrite prior history. Harness-authored system notes still adopt
   normally. The check is format-agnostic over decoded `ChatMessage`s, covering
+  both Chat and Responses.
+- Provenance guard: an edit that removes or rewrites the user's own messages
+  relative to the prior in-memory history, or that leaves a tool result
+  referencing a call id with no preceding matching assistant tool call, is
+  refused before any provider request through the same rejection path. The
+  reason states how many/what user messages were lost or which tool results and
+  call ids are orphaned, the previous context and last-good snapshot are kept,
+  and `ContextEditRejected` is recorded. Paired pruning of old assistant
+  tool-call turns together with their tool results is still adopted. On an
+  initial load the provenance baseline is the decodable last-good snapshot plus
+  the current-turn tail when available (falling back to the fresh in-memory
+  conversation otherwise), and validation failures use the corruption/recovery
+  path (restore last-good, falling back to `reject_edit` when no usable
+  snapshot exists). The checks are format-agnostic over decoded `ChatMessage`s, covering
   both Chat and Responses.
 - Malformed or structurally invalid edit: the previous context is kept, a
   `[harness]` rejection note with the reason is appended, `ContextEditRejected`

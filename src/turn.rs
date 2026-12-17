@@ -1245,7 +1245,7 @@ mod tests {
         state.usage_base = Some((42, 1));
         std::fs::write(
             fixture.session.context_path(),
-            r#"{"messages":[{"role":"user","content":"edited"}]}"#,
+            r#"{"messages":[{"role":"user","content":"old"},{"role":"user","content":"edited"}]}"#,
         )
         .unwrap();
 

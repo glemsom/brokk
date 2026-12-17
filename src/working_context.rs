@@ -300,6 +300,29 @@ impl WorkingContext {
                 let history_len = self.conversation.len();
                 let saved_len = self.saved_len.min(history_len);
                 let tail = self.conversation.messages()[saved_len..].to_vec();
+                let mut candidate = messages.clone();
+                candidate.extend(tail.iter().cloned());
+                // On initial load the fresh in-memory conversation lacks the
+                // persisted user turns; compare against last-good plus the
+                // current-turn tail instead.
+                let persisted_baseline = if initial_load {
+                    read_decodable_last_good(session, codec).map(|mut history| {
+                        history.extend(tail.iter().cloned());
+                        history
+                    })
+                } else {
+                    None
+                };
+                let prior = persisted_baseline
+                    .as_deref()
+                    .unwrap_or_else(|| self.conversation.messages());
+                if let Err(reason) = validate_edit_provenance(prior, &candidate) {
+                    if initial_load {
+                        return EditOutcome::Corrupted { reason };
+                    }
+                    self.reject_edit(session, codec, &reason);
+                    return EditOutcome::Rejected;
+                }
                 let recovery_tail = if self.edit_pending {
                     let mut combined = std::mem::take(&mut self.preserved_tail);
                     combined.extend(tail.iter().cloned());
@@ -623,6 +646,27 @@ fn read_last_good_file(session: &Session) -> std::io::Result<Vec<u8>> {
     std::fs::read(session.context_last_good_path())
 }
 
+fn read_decodable_last_good<C: ContextCodec + ?Sized>(
+    session: &Session,
+    codec: &C,
+) -> Option<Vec<ChatMessage>> {
+    let bytes = match read_last_good_file(session) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read last-good context file");
+            return None;
+        }
+    };
+    match codec.decode_context(&bytes) {
+        Ok(messages) => Some(messages),
+        Err(error) => {
+            tracing::warn!(%error, "last-good context file is invalid");
+            None
+        }
+    }
+}
+
 fn write_archive<C: ContextCodec + ?Sized>(
     session: &Session,
     history: &[ChatMessage],
@@ -701,6 +745,72 @@ fn is_injected_system_message(message: &ChatMessage) -> bool {
     message.role == Role::System && !message.content.starts_with(HARNESS_PREFIX)
 }
 
+/// Rejects rewrites that erase user turns or orphan tool results. Assistant
+/// and paired tool turns remain freely prunable.
+fn validate_edit_provenance(prior: &[ChatMessage], edited: &[ChatMessage]) -> Result<(), String> {
+    let mut prior_users: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for message in prior.iter().filter(|message| message.role == Role::User) {
+        *prior_users.entry(message.content.as_str()).or_default() += 1;
+    }
+    let mut edited_users: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for message in edited.iter().filter(|message| message.role == Role::User) {
+        *edited_users.entry(message.content.as_str()).or_default() += 1;
+    }
+    let mut total_lost = 0usize;
+    let mut missing = Vec::new();
+    for (content, count) in prior_users {
+        let kept = edited_users.get(content).copied().unwrap_or(0);
+        if kept < count {
+            let lost = count - kept;
+            total_lost += lost;
+            missing.push((content, lost));
+        }
+    }
+    if total_lost > 0 {
+        let details = missing
+            .iter()
+            .map(|(content, lost)| {
+                let preview: String = content.chars().take(60).collect();
+                if *lost == 1 {
+                    format!("{preview:?}")
+                } else {
+                    format!("{preview:?} x{lost}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "edit would remove {total_lost} user message(s) from the working context (missing: {details}); user messages must be preserved"
+        ));
+    }
+
+    let mut seen_calls = std::collections::BTreeSet::<&str>::new();
+    let mut orphaned = Vec::new();
+    for message in edited {
+        if message.role == Role::Assistant {
+            for call in &message.tool_calls {
+                seen_calls.insert(call.id.as_str());
+            }
+        } else if message.role == Role::Tool {
+            match message.tool_call_id.as_deref() {
+                Some(id) if seen_calls.contains(id) => {}
+                Some(id) => orphaned.push(id.to_string()),
+                None => orphaned.push("<missing>".to_string()),
+            }
+        }
+    }
+    if !orphaned.is_empty() {
+        return Err(format!(
+            "edit leaves {} orphaned tool result(s) referencing call id(s) {} with no preceding matching assistant tool call; tool calls and their results must be pruned together",
+            orphaned.len(),
+            orphaned.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 fn encode_context_bytes<C: ContextCodec + ?Sized>(codec: &C, history: &[ChatMessage]) -> Vec<u8> {
     let value = codec.encode_context(history);
     let fallback = match codec.wire_format() {
@@ -766,10 +876,25 @@ mod tests {
                             })).collect::<Vec<_>>(),
                         })
                     };
-                    serde_json::json!({
+                    let mut item = serde_json::json!({
                         "role": message.role.as_str(),
                         "content": content,
-                    })
+                    });
+                    if !message.tool_calls.is_empty() {
+                        item["tool_calls"] = serde_json::json!(message
+                            .tool_calls
+                            .iter()
+                            .map(|call| serde_json::json!({
+                                "id": call.id,
+                                "name": call.name,
+                                "arguments": call.arguments,
+                            }))
+                            .collect::<Vec<_>>());
+                    }
+                    if let Some(call_id) = &message.tool_call_id {
+                        item["tool_call_id"] = serde_json::json!(call_id);
+                    }
+                    item
                 })
                 .collect::<Vec<_>>();
             serde_json::json!({ self.envelope: items })
@@ -829,11 +954,45 @@ mod tests {
                         }
                         _ => return Err(ContextCodecError::new("invalid content")),
                     };
+                    let tool_calls = item["tool_calls"]
+                        .as_array()
+                        .map(|calls| {
+                            calls
+                                .iter()
+                                .map(|call| {
+                                    Ok(crate::provider::ToolCall {
+                                        id: call["id"]
+                                            .as_str()
+                                            .ok_or_else(|| {
+                                                ContextCodecError::new("invalid tool call id")
+                                            })?
+                                            .to_string(),
+                                        name: call["name"]
+                                            .as_str()
+                                            .ok_or_else(|| {
+                                                ContextCodecError::new("invalid tool call name")
+                                            })?
+                                            .to_string(),
+                                        arguments: call["arguments"]
+                                            .as_str()
+                                            .ok_or_else(|| {
+                                                ContextCodecError::new(
+                                                    "invalid tool call arguments",
+                                                )
+                                            })?
+                                            .to_string(),
+                                    })
+                                })
+                                .collect::<Result<Vec<_>, ContextCodecError>>()
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    let tool_call_id = item["tool_call_id"].as_str().map(str::to_string);
                     Ok(ChatMessage {
                         role,
                         content,
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
+                        tool_calls,
+                        tool_call_id,
                         attachments,
                     })
                 })
@@ -874,7 +1033,7 @@ mod tests {
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
         let synced = vec![
-            ChatMessage::text(Role::User, "old"),
+            ChatMessage::text(Role::User, "curated"),
             ChatMessage::text(Role::Assistant, "old reply"),
         ];
         let mut context = working_context(synced);
@@ -892,6 +1051,9 @@ mod tests {
             .append_user_message("current prompt");
         context
             .conversation_mut()
+            .commit_assistant_segment("running", assistant_with_call("call_1").tool_calls);
+        context
+            .conversation_mut()
             .append_tool_result("call_1", "tool result");
         let outcome = context.adopt_edit_if_changed(&session, &codec, true);
 
@@ -899,9 +1061,10 @@ mod tests {
         assert_eq!(outcome, EditOutcome::Adopted);
         assert_eq!(history[0].content, "curated");
         assert_eq!(history[1].content, "current prompt");
-        assert_eq!(history[2].content, "tool result");
-        assert_eq!(history[3].role, Role::System);
-        assert!(history[3].content.contains("context edit loaded"));
+        assert_eq!(history[2].content, "running");
+        assert_eq!(history[3].content, "tool result");
+        assert_eq!(history[4].role, Role::System);
+        assert!(history[4].content.contains("context edit loaded"));
     }
 
     #[test]
@@ -909,7 +1072,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
-        let before = vec![ChatMessage::text(Role::User, "before")];
+        let before = vec![ChatMessage::text(Role::User, "curated question")];
         let mut context = working_context(before);
         context.sync(&session, &codec);
 
@@ -954,7 +1117,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
-        let before = vec![ChatMessage::text(Role::User, "before")];
+        let before = vec![ChatMessage::text(Role::User, "look")];
         let mut context = working_context(before);
         context.sync(&session, &codec);
         let image = crate::provider::ImagePart {
@@ -1126,7 +1289,7 @@ mod tests {
             let mut context = working_context(before);
             context.sync(&session, &codec);
             let curated = vec![
-                ChatMessage::text(Role::User, "curated question"),
+                ChatMessage::text(Role::User, "before"),
                 ChatMessage::text(
                     Role::System,
                     format!("{HARNESS_PREFIX} turn 2 | context 100/200 tokens (50%)"),
@@ -1383,6 +1546,527 @@ mod tests {
         );
     }
 
+    fn assistant_with_call(call_id: &str) -> ChatMessage {
+        ChatMessage {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: vec![crate::provider::ToolCall {
+                id: call_id.to_string(),
+                name: "bash".to_string(),
+                arguments: r#"{"command":"ls"}"#.to_string(),
+            }],
+            tool_call_id: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn edit_erasing_or_rewriting_user_messages_is_rejected_in_both_wire_formats() {
+        for codec in [FakeCodec::chat(), FakeCodec::responses()] {
+            for (label, edited) in [
+                (
+                    "erased",
+                    vec![ChatMessage::text(Role::Assistant, "rewritten")],
+                ),
+                (
+                    "rewritten",
+                    vec![ChatMessage::text(Role::User, "rewritten question")],
+                ),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let session = Session::create_in(tmp.path()).unwrap();
+                let before = vec![
+                    ChatMessage::text(Role::User, "keep my question"),
+                    ChatMessage::text(Role::Assistant, "reply"),
+                ];
+                let mut context = working_context(before.clone());
+                context.sync(&session, &codec);
+                std::fs::write(
+                    session.context_path(),
+                    serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
+                )
+                .unwrap();
+
+                let outcome = context.adopt_edit_if_changed(&session, &codec, true);
+
+                assert_eq!(outcome, EditOutcome::Rejected, "{} {label}", codec.name());
+                let history = context.conversation().snapshot();
+                assert_eq!(
+                    history[..before.len()],
+                    before[..],
+                    "{} {label}",
+                    codec.name()
+                );
+                let note = history.last().unwrap();
+                assert_eq!(note.role, Role::System);
+                assert!(
+                    note.content.starts_with("[harness] context edit rejected:"),
+                    "{} {label}: {note:?}",
+                    codec.name()
+                );
+                assert!(
+                    note.content.contains("1 user message"),
+                    "{} {label}: {}",
+                    codec.name(),
+                    note.content
+                );
+                assert!(
+                    note.content.contains("keep my question"),
+                    "{} {label}: {}",
+                    codec.name(),
+                    note.content
+                );
+                assert!(
+                    history
+                        .iter()
+                        .all(|message| !message.content.contains("rewritten")),
+                    "{} {label}",
+                    codec.name()
+                );
+                assert_eq!(
+                    transcript_types(&session),
+                    ["context_edit_rejected"],
+                    "{} {label}",
+                    codec.name()
+                );
+                let working = std::fs::read(session.context_path()).unwrap();
+                assert_eq!(
+                    codec.decode_context(&working).unwrap(),
+                    history,
+                    "{} {label}",
+                    codec.name()
+                );
+                assert_eq!(
+                    codec
+                        .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+                        .unwrap(),
+                    history,
+                    "{} {label}",
+                    codec.name()
+                );
+                assert_eq!(
+                    context.adopt_edit_if_changed(&session, &codec, true),
+                    EditOutcome::Unchanged,
+                    "{} {label}",
+                    codec.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edit_leaving_orphaned_tool_results_is_rejected_in_both_wire_formats() {
+        for codec in [FakeCodec::chat(), FakeCodec::responses()] {
+            let tmp = tempfile::tempdir().unwrap();
+            let session = Session::create_in(tmp.path()).unwrap();
+            let before = vec![
+                ChatMessage::text(Role::User, "run it"),
+                assistant_with_call("call_1"),
+                ChatMessage::tool_result("call_1", "result"),
+            ];
+            let mut context = working_context(before.clone());
+            context.sync(&session, &codec);
+            let edited = vec![
+                ChatMessage::text(Role::User, "run it"),
+                ChatMessage::tool_result("call_1", "orphaned result"),
+            ];
+            std::fs::write(
+                session.context_path(),
+                serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
+            )
+            .unwrap();
+
+            let outcome = context.adopt_edit_if_changed(&session, &codec, true);
+
+            assert_eq!(outcome, EditOutcome::Rejected, "{}", codec.name());
+            let history = context.conversation().snapshot();
+            assert_eq!(history[..before.len()], before[..], "{}", codec.name());
+            let note = history.last().unwrap();
+            assert_eq!(note.role, Role::System);
+            assert!(
+                note.content.starts_with("[harness] context edit rejected:"),
+                "{}: {note:?}",
+                codec.name()
+            );
+            assert!(
+                note.content.contains("orphaned tool result"),
+                "{}: {}",
+                codec.name(),
+                note.content
+            );
+            assert!(
+                note.content.contains("call_1"),
+                "{}: {}",
+                codec.name(),
+                note.content
+            );
+            assert!(
+                history
+                    .iter()
+                    .all(|message| !message.content.contains("orphaned result")),
+                "{}",
+                codec.name()
+            );
+            assert_eq!(
+                transcript_types(&session),
+                ["context_edit_rejected"],
+                "{}",
+                codec.name()
+            );
+            let working = std::fs::read(session.context_path()).unwrap();
+            assert_eq!(
+                codec.decode_context(&working).unwrap(),
+                history,
+                "{}",
+                codec.name()
+            );
+            assert_eq!(
+                codec
+                    .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+                    .unwrap(),
+                history,
+                "{}",
+                codec.name()
+            );
+        }
+    }
+
+    #[test]
+    fn tool_result_before_matching_assistant_call_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let before = vec![ChatMessage::text(Role::User, "run it")];
+        let mut context = working_context(before.clone());
+        context.sync(&session, &codec);
+        let edited = vec![
+            ChatMessage::text(Role::User, "run it"),
+            ChatMessage::tool_result("call_1", "early result"),
+            assistant_with_call("call_1"),
+        ];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
+        )
+        .unwrap();
+
+        let outcome = context.adopt_edit_if_changed(&session, &codec, true);
+
+        assert_eq!(outcome, EditOutcome::Rejected);
+        assert_eq!(
+            context.conversation().snapshot()[..before.len()],
+            before[..]
+        );
+        let note = context.conversation().snapshot().last().unwrap().clone();
+        assert!(note.content.contains("orphaned tool result"), "{note:?}");
+        assert!(note.content.contains("call_1"), "{note:?}");
+    }
+
+    #[test]
+    fn paired_pruning_of_old_tool_turns_is_adopted_in_both_wire_formats() {
+        for codec in [FakeCodec::chat(), FakeCodec::responses()] {
+            let tmp = tempfile::tempdir().unwrap();
+            let session = Session::create_in(tmp.path()).unwrap();
+            let before = vec![
+                ChatMessage::text(Role::User, "keep this question"),
+                assistant_with_call("call_old"),
+                ChatMessage::tool_result("call_old", "old result"),
+                ChatMessage::text(Role::Assistant, "old answer"),
+            ];
+            let mut context = working_context(before);
+            context.sync(&session, &codec);
+            let edited = vec![
+                ChatMessage::text(Role::User, "keep this question"),
+                ChatMessage::text(Role::Assistant, "recent answer"),
+            ];
+            std::fs::write(
+                session.context_path(),
+                serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
+            )
+            .unwrap();
+
+            let outcome = context.adopt_edit_if_changed(&session, &codec, true);
+
+            assert_eq!(outcome, EditOutcome::Adopted, "{}", codec.name());
+            let history = context.conversation().snapshot();
+            assert_eq!(history[0], edited[0], "{}", codec.name());
+            assert_eq!(history[1], edited[1], "{}", codec.name());
+            assert!(history
+                .iter()
+                .all(|message| message.tool_call_id.is_none() && message.tool_calls.is_empty()));
+            assert_eq!(transcript_types(&session), ["context_edit_loaded"]);
+            assert_eq!(
+                codec
+                    .decode_context(&std::fs::read(session.context_path()).unwrap())
+                    .unwrap(),
+                history,
+                "{}",
+                codec.name()
+            );
+        }
+    }
+
+    #[test]
+    fn initial_load_erased_user_messages_restores_last_good() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let previous = vec![
+            ChatMessage::text(Role::User, "initial context"),
+            ChatMessage::text(Role::User, "earlier question"),
+            ChatMessage::text(Role::Assistant, "earlier answer"),
+        ];
+        let mut writer = working_context(previous.clone());
+        writer.sync(&session, &codec);
+        let erased = vec![
+            ChatMessage::text(Role::User, "initial context"),
+            ChatMessage::text(Role::Assistant, "rewritten"),
+        ];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&erased)).unwrap(),
+        )
+        .unwrap();
+
+        let mut resumed =
+            WorkingContext::new(Conversation::from_messages(vec![ChatMessage::text(
+                Role::User,
+                "initial context",
+            )]));
+        resumed
+            .conversation_mut()
+            .append_user_message("current prompt");
+        let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
+
+        let EditOutcome::Corrupted { reason } = outcome else {
+            panic!("expected corrupted initial load, got {outcome:?}");
+        };
+        assert!(reason.contains("user message"), "{reason}");
+        assert!(reason.contains("earlier question"), "{reason}");
+        assert_eq!(
+            resumed.conversation().snapshot(),
+            vec![
+                ChatMessage::text(Role::User, "initial context"),
+                ChatMessage::text(Role::User, "current prompt"),
+            ],
+            "initial validation failure must not mutate history"
+        );
+        resumed.recover_corrupted_working_file(&session, &codec, &reason);
+
+        let history = resumed.conversation().snapshot();
+        assert_eq!(history[..previous.len()], previous[..]);
+        assert_eq!(history[previous.len()].content, "current prompt");
+        let note = history.last().unwrap();
+        assert_eq!(note.role, Role::System);
+        assert!(note.content.starts_with(HARNESS_PREFIX));
+        assert!(note.content.contains("last-good context restored"));
+        assert!(history
+            .iter()
+            .all(|message| !message.content.contains("rewritten")));
+        assert_eq!(transcript_types(&session), ["context_restored"]);
+        let working = std::fs::read(session.context_path()).unwrap();
+        assert_eq!(codec.decode_context(&working).unwrap(), history);
+        assert_eq!(
+            resumed.adopt_edit_if_changed(&session, &codec, true),
+            EditOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn initial_load_erased_user_messages_falls_back_to_reject_without_last_good() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let erased = vec![ChatMessage::text(Role::Assistant, "rewritten")];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&erased)).unwrap(),
+        )
+        .unwrap();
+
+        let mut resumed =
+            WorkingContext::new(Conversation::from_messages(vec![ChatMessage::text(
+                Role::User,
+                "initial context",
+            )]));
+        resumed
+            .conversation_mut()
+            .append_user_message("current prompt");
+        let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
+
+        let EditOutcome::Corrupted { reason } = outcome else {
+            panic!("expected corrupted initial load, got {outcome:?}");
+        };
+        assert!(reason.contains("user message"), "{reason}");
+        resumed.recover_corrupted_working_file(&session, &codec, &reason);
+
+        let history = resumed.conversation().snapshot();
+        assert_eq!(history[0].content, "initial context");
+        assert_eq!(history[1].content, "current prompt");
+        let note = history.last().unwrap();
+        assert_eq!(note.role, Role::System);
+        assert!(note.content.contains("context edit rejected"));
+        assert!(note.content.contains("user message"));
+        assert!(history
+            .iter()
+            .all(|message| !message.content.contains("rewritten")));
+        assert_eq!(transcript_types(&session), ["context_edit_rejected"]);
+        let working = std::fs::read(session.context_path()).unwrap();
+        assert_eq!(codec.decode_context(&working).unwrap(), history);
+    }
+
+    #[test]
+    fn initial_load_orphaned_tool_result_restores_last_good() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let previous = vec![
+            ChatMessage::text(Role::User, "initial context"),
+            ChatMessage::text(Role::User, "earlier question"),
+            ChatMessage::text(Role::Assistant, "earlier answer"),
+        ];
+        let mut writer = working_context(previous.clone());
+        writer.sync(&session, &codec);
+        let orphaned = vec![
+            ChatMessage::text(Role::User, "initial context"),
+            ChatMessage::text(Role::User, "earlier question"),
+            ChatMessage::tool_result("call_missing", "stale tool output"),
+        ];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&orphaned)).unwrap(),
+        )
+        .unwrap();
+
+        let mut resumed =
+            WorkingContext::new(Conversation::from_messages(vec![ChatMessage::text(
+                Role::User,
+                "initial context",
+            )]));
+        resumed
+            .conversation_mut()
+            .append_user_message("current prompt");
+        let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
+
+        let EditOutcome::Corrupted { reason } = outcome else {
+            panic!("expected corrupted initial load, got {outcome:?}");
+        };
+        assert!(reason.contains("orphaned tool result"), "{reason}");
+        assert!(reason.contains("call_missing"), "{reason}");
+        assert_eq!(
+            resumed.conversation().snapshot(),
+            vec![
+                ChatMessage::text(Role::User, "initial context"),
+                ChatMessage::text(Role::User, "current prompt"),
+            ]
+        );
+        resumed.recover_corrupted_working_file(&session, &codec, &reason);
+
+        let history = resumed.conversation().snapshot();
+        assert_eq!(history[..previous.len()], previous[..]);
+        assert_eq!(history[previous.len()].content, "current prompt");
+        let note = history.last().unwrap();
+        assert_eq!(note.role, Role::System);
+        assert!(note.content.starts_with(HARNESS_PREFIX));
+        assert!(note.content.contains("last-good context restored"));
+        assert!(history
+            .iter()
+            .all(|message| !message.content.contains("stale tool output")));
+        assert_eq!(transcript_types(&session), ["context_restored"]);
+        let working = std::fs::read(session.context_path()).unwrap();
+        assert_eq!(codec.decode_context(&working).unwrap(), history);
+        assert!(!String::from_utf8_lossy(&working).contains("stale tool output"));
+    }
+
+    #[test]
+    fn initial_load_edit_preserving_last_good_users_is_adopted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let previous = vec![
+            ChatMessage::text(Role::User, "initial context"),
+            ChatMessage::text(Role::User, "earlier question"),
+            ChatMessage::text(Role::Assistant, "earlier answer"),
+        ];
+        let mut writer = working_context(previous);
+        writer.sync(&session, &codec);
+        let edited = vec![
+            ChatMessage::text(Role::User, "initial context"),
+            ChatMessage::text(Role::User, "earlier question"),
+            ChatMessage::text(Role::Assistant, "curated answer"),
+        ];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
+        )
+        .unwrap();
+
+        let mut resumed =
+            WorkingContext::new(Conversation::from_messages(vec![ChatMessage::text(
+                Role::User,
+                "initial context",
+            )]));
+        resumed
+            .conversation_mut()
+            .append_user_message("current prompt");
+        let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
+
+        assert_eq!(outcome, EditOutcome::Adopted);
+        let history = resumed.conversation().snapshot();
+        assert_eq!(history[..edited.len()], edited[..]);
+        assert_eq!(history[edited.len()].content, "current prompt");
+        let note = history.last().unwrap();
+        assert_eq!(note.role, Role::System);
+        assert!(note.content.contains("context edit loaded"));
+        assert_eq!(transcript_types(&session), ["context_edit_loaded"]);
+        let working = std::fs::read(session.context_path()).unwrap();
+        assert_eq!(codec.decode_context(&working).unwrap(), history);
+    }
+
+    #[test]
+    fn initial_load_orphaned_tool_result_falls_back_to_reject_without_last_good() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let orphaned = vec![
+            ChatMessage::text(Role::User, "initial context"),
+            ChatMessage::tool_result("call_missing", "stale tool output"),
+        ];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&orphaned)).unwrap(),
+        )
+        .unwrap();
+
+        let mut resumed =
+            WorkingContext::new(Conversation::from_messages(vec![ChatMessage::text(
+                Role::User,
+                "initial context",
+            )]));
+        resumed
+            .conversation_mut()
+            .append_user_message("current prompt");
+        let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
+
+        let EditOutcome::Corrupted { reason } = outcome else {
+            panic!("expected corrupted initial load, got {outcome:?}");
+        };
+        assert!(reason.contains("orphaned tool result"), "{reason}");
+        resumed.recover_corrupted_working_file(&session, &codec, &reason);
+
+        let history = resumed.conversation().snapshot();
+        assert_eq!(history[0].content, "initial context");
+        assert_eq!(history[1].content, "current prompt");
+        let note = history.last().unwrap();
+        assert_eq!(note.role, Role::System);
+        assert!(note.content.contains("context edit rejected"));
+        assert!(note.content.contains("orphaned tool result"));
+        assert_eq!(transcript_types(&session), ["context_edit_rejected"]);
+        let working = std::fs::read(session.context_path()).unwrap();
+        assert_eq!(codec.decode_context(&working).unwrap(), history);
+        assert!(!String::from_utf8_lossy(&working).contains("stale tool output"));
+    }
+
     #[test]
     fn malformed_edit_is_rejected_with_reason_note_and_working_file_restored() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1540,7 +2224,10 @@ mod tests {
         let mut context = working_context(before.clone());
         context.sync(&session, &codec);
 
-        let edited = vec![ChatMessage::text(Role::User, "edited")];
+        let edited = vec![
+            ChatMessage::text(Role::User, "before"),
+            ChatMessage::text(Role::Assistant, "edited"),
+        ];
         std::fs::write(
             session.context_path(),
             serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
@@ -1582,7 +2269,10 @@ mod tests {
         context.sync(&session, &codec);
 
         context.conversation_mut().append_user_message("two");
-        let edited = vec![ChatMessage::text(Role::User, "edited question")];
+        let edited = vec![
+            ChatMessage::text(Role::User, "one"),
+            ChatMessage::text(Role::Assistant, "edited answer"),
+        ];
         std::fs::write(
             session.context_path(),
             serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
@@ -1608,7 +2298,7 @@ mod tests {
         );
         assert!(!history
             .iter()
-            .any(|message| message.content == "edited question"));
+            .any(|message| message.content == "edited answer"));
         assert_eq!(
             codec
                 .decode_context(&std::fs::read(session.context_path()).unwrap())
@@ -1651,7 +2341,10 @@ mod tests {
         let mut context = working_context(baseline.clone());
         context.sync(&session, &codec);
 
-        let edited = vec![ChatMessage::text(Role::User, "edited question")];
+        let edited = vec![
+            ChatMessage::text(Role::User, "one"),
+            ChatMessage::text(Role::Assistant, "edited answer"),
+        ];
         std::fs::write(
             session.context_path(),
             serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
@@ -1695,7 +2388,7 @@ mod tests {
             .conversation()
             .messages()
             .iter()
-            .any(|message| message.content == "edited question"));
+            .any(|message| message.content == "edited answer"));
     }
 
     #[test]
@@ -2243,7 +2936,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session = Session::create_in(tmp.path()).unwrap();
         let codec = FakeCodec::chat();
-        let baseline = vec![ChatMessage::text(Role::User, "baseline")];
+        let baseline = vec![compaction_history()[0].clone()];
         let mut context = working_context(baseline);
         context.sync(&session, &codec);
 
@@ -2261,7 +2954,7 @@ mod tests {
             codec
                 .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
                 .unwrap(),
-            vec![ChatMessage::text(Role::User, "baseline")],
+            vec![compaction_history()[0].clone()],
             "adoption alone must not advance last-good"
         );
 
