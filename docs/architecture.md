@@ -232,7 +232,11 @@ detected, rejected/reverted, the runtime restores last-good, or last-resort
 compaction succeeds; old transcripts without them remain readable.
 `ContextCompacted` records the original-context archive reference and the
 summary call's provider-reported usage. `context.last-good.json` and archive
-snapshots are session-scoped recovery artifacts.
+snapshots (`context.archive-<id>.json`, written before an adopted rewrite or a
+successful last-resort compaction and decodable by the active codec) are
+session-scoped recovery artifacts. The adoption archive is discoverable by that
+naming convention in the session directory; `ContextEditLoaded` records only
+the loaded message count.
 
 `Attachment` records metadata and the stored path only; image bytes are never
 embedded in the transcript.
@@ -364,18 +368,30 @@ synced hash (or are missing/unreadable), so unchanged turns skip decoding.
 `reserialize_if_codec_changed` compares the active provider identity (provider
 name, wire format, model, base URL) with the in-memory/disk sidecar and, on a
 change, updates the sidecar and re-serializes history into the new native
-schema before any edit check. Archive snapshots are written in the active
-codec schema and can be removed when a concurrent edit wins.
+schema before any edit check. Archive snapshots are written atomically in the
+active codec schema under `Session::context_archive_path` (for an adopted
+rewrite or a successful last-resort compaction); a concurrent edit can remove a
+compaction archive when it wins the compaction race.
 
 `adopt_edit_if_changed` owns model-edit detection, adoption, and rejection. It
 reads a changed working file (never decoding unchanged bytes), decodes with
 the active codec, and enforces the frozen `vision` flag by rejecting edits
-whose decoded messages carry image attachments. A valid edit replaces prior
-history with the decoded native messages while preserving the tail appended
-since the last sync (the tail after the internal saved-length mark), appends
-the `[harness]` loaded note, advances the conversation change counter, updates
-adoption bookkeeping for last-good recovery, records `ContextEditLoaded`, and
-atomically rewrites the working file.
+whose decoded messages carry image attachments. A valid edit first archives
+the pre-adoption history it is replacing with the existing atomic archive
+writer in the active codec schema, at `Session::context_archive_path`
+(`context.archive-<id>.json` in the session directory). Mid-session the
+archived history is the pre-adoption in-memory conversation, including the
+current-turn tail; on an initial load it is the decodable last-good baseline
+plus the current-turn tail when available, falling back to the fresh in-memory
+conversation. An archive write failure fails closed (rejection mid-session,
+corrupted-initial-load outcome on load) instead of replacing prior history. The
+valid edit then replaces prior history with the decoded native messages while
+preserving the tail appended since the last sync (the tail after the internal
+saved-length mark), appends the `[harness]` loaded note, advances the
+conversation change counter, updates adoption bookkeeping for last-good
+recovery, records `ContextEditLoaded`, and atomically rewrites the working
+file. Unchanged working files, rejected edits, refused validation,
+corrupted-initial-load outcomes, and last-good recovery never write an archive.
 Malformed, structurally invalid, vision-disallowed, injected-system, or
 provenance-violating edits go through `reject_edit`: the previous history is
 kept, a `[harness]` rejection note with the reason is appended, the conversation
@@ -453,8 +469,9 @@ or the transcript, while the outcome still carries reported usage for the
 turn engine to account and emit as `UsageWithPurpose { purpose: Compaction }`. A
 working-file hash mismatch or in-memory generation change before the archive is
 written returns `EditWon`; a concurrent edit after the archive is written rolls
-back by removing the archive. On success it archives the original context
-atomically, replaces the summarized prefix with the formatted summary message
+back by removing the archive. On success it writes exactly one atomic archive
+of the original context (independent of any earlier adoption archive), replaces
+the summarized prefix with the formatted summary message
 plus the kept recent tail, advances the conversation change counter, clears
 `usage_base` and pending edit bookkeeping, records `ContextCompacted`, and
 rewrites the working and last-good files through `sync`. The pure

@@ -4803,8 +4803,8 @@ mod tests {
             edited,
         );
         let runtime = harness.runtime(provider.clone());
-        runtime.inject_user_message(old_a);
-        runtime.inject_user_message(old_b);
+        runtime.inject_user_message(old_a.clone());
+        runtime.inject_user_message(old_b.clone());
 
         let mut handle = runtime
             .spawn_turn("trigger compaction".to_string())
@@ -4828,7 +4828,22 @@ mod tests {
             .history()
             .iter()
             .any(|message| message.content == "model curated context"));
-        assert!(archive_files(&harness).is_empty());
+        let archives = archive_files(&harness);
+        assert_eq!(
+            archives.len(),
+            1,
+            "the rolled-back compaction archive is gone; only the adoption archive remains"
+        );
+        let archived =
+            crate::provider::chat::decode_context(&std::fs::read(&archives[0]).unwrap()).unwrap();
+        assert!(archived
+            .iter()
+            .any(|message| message.content == "trigger compaction"));
+        assert!(archived.iter().any(|message| message.content == old_a));
+        assert!(archived.iter().any(|message| message.content == old_b));
+        assert!(!archived
+            .iter()
+            .any(|message| message.content == "model curated context"));
         let types = harness.transcript_types();
         assert!(
             types.iter().any(|kind| kind == "context_edit_loaded"),
