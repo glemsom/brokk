@@ -645,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn documents_the_editable_context_file_as_a_mechanism_without_pruning_advice() {
+    fn documents_the_editable_context_file_purpose_and_mechanism_without_prescribing_how() {
         let path = "/home/user/.local/state/brokk/sessions/0193b0c4/context.json";
         for profile in [PromptProfile::Lean, PromptProfile::Guided] {
             let text = render(&fixture(), profile);
@@ -653,10 +653,25 @@ mod tests {
                 text.contains("## Working context file"),
                 "{profile:?}: {text}"
             );
+            assert!(
+                text.contains("reduce context overhead"),
+                "{profile:?}: working-context section must state its purpose: {text}"
+            );
+            assert!(
+                text.contains("focused"),
+                "{profile:?}: working-context section must state its purpose: {text}"
+            );
             assert!(text.contains(path), "{profile:?}: {text}");
             assert!(text.contains("adopted"), "{profile:?}: {text}");
             assert!(text.contains("malformed"), "{profile:?}: {text}");
             assert!(text.contains("reverted"), "{profile:?}: {text}");
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains(
+                    "The system prompt and tool definitions are not part of the file and cannot be changed through it."
+                ),
+                "{profile:?}: immutability guarantee must remain: {text}"
+            );
             assert!(
                 text.contains("last-resort compaction"),
                 "{profile:?}: {text}"

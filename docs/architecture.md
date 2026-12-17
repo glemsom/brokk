@@ -2111,12 +2111,13 @@ cannot cover it.
   branch, date, the session's absolute editable context-file path, escape-hatch
   docs, sandbox writable paths, posture, network description, write scope, trust
   boundaries, and turn-termination wording. The working-context section states
-  the mechanism only (valid edits adopted next call, malformed edits rejected)
-  and gives no prescriptive pruning advice.
+  the purpose of editing (reducing context overhead and staying focused)
+  alongside the mechanism (valid edits adopted next call, malformed edits
+  rejected) and gives no prescriptive pruning advice or editing recipe.
   Project instructions and the skill catalog are intentionally not embedded in
   the system prompt. Both prompt profiles come from the same template via
-  `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the mechanism
-  and security/trust boundaries, while `guided` adds the working-efficiency
+  `{{#guided}}...{{/guided}}` blocks: `lean` (default) keeps only the purpose,
+  mechanism, and security/trust boundaries, while `guided` adds the working-efficiency
   guidance (including the composable tools list) and the web-access recipes.
   Snapshot tests cover both profiles with fixed workspace/branch/date values
   and both full and empty instructions/skills fixtures. Because the system
