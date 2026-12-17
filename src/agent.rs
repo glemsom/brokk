@@ -2454,11 +2454,60 @@ mod tests {
                 "assistant_message",
                 "user_message",
                 "context_edit_loaded",
+                "notice",
                 "assistant_message",
             ]
         );
         assert_eq!(harness.decoded_context(), runtime.history());
         assert_eq!(harness.decoded_context()[2].content, "curated question");
+    }
+
+    #[tokio::test]
+    async fn adopted_context_edit_emits_notice_with_counts_through_notice_channel() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![text_delta("first"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("one".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+        let transcript_before = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+
+        let mut edited = context_users(&runtime);
+        edited.push(ChatMessage::text(Role::User, "curated question"));
+        edited.push(ChatMessage::text(Role::Assistant, "curated answer"));
+        harness.write_context(&edited_context(WireFormat::Chat, &edited));
+
+        let mut second = runtime.spawn_turn("two".to_string()).unwrap();
+        let events = drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let notices: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Notice(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices, ["working context rewritten: 4 -> 4 messages"]);
+        assert!(
+            runtime
+                .history()
+                .iter()
+                .any(|message| message.content == "two"),
+            "the current-turn prompt stays in the preserved tail"
+        );
+        assert!(!notices[0].contains("curated"));
+        let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+        assert!(
+            transcript.starts_with(&transcript_before),
+            "audit transcript must stay append-only: {transcript}"
+        );
+        assert!(transcript.contains("\"type\":\"notice\",\"ts\":"));
+        assert!(transcript.contains("working context rewritten: 4 -> 4 messages"));
     }
 
     #[tokio::test]
@@ -2735,6 +2784,16 @@ mod tests {
             "restored context must not duplicate the initial context: {messages:?}"
         );
         assert_eq!(events.last(), Some(&AgentEvent::Done), "{events:?}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Notice(message)
+                    if message.starts_with("working context rewrite refused: ")
+                        && message.contains("system-role message")
+                        && message.contains("last-good context restored")
+            )),
+            "{events:?}"
+        );
         assert_eq!(second_runtime.history(), harness.decoded_context());
         let types = harness.transcript_types();
         assert!(
@@ -2822,6 +2881,23 @@ mod tests {
                 "{label}: erased-user rewrite must not reach the provider: {messages:?}"
             );
             assert_eq!(events.last(), Some(&AgentEvent::Done), "{label}");
+            let notices: Vec<&str> = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::Notice(message) => Some(message.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(notices.len(), 1, "{label}: {notices:?}");
+            assert!(
+                notices[0].starts_with("working context rewrite refused: "),
+                "{label}: {notices:?}"
+            );
+            assert!(notices[0].contains("user message"), "{label}: {notices:?}");
+            assert!(
+                !notices[0].contains("curated answer"),
+                "{label}: notice must not leak rewrite content: {notices:?}"
+            );
             let types = harness.transcript_types();
             assert!(
                 types.iter().any(|kind| kind == "context_edit_rejected"),
@@ -3149,6 +3225,24 @@ mod tests {
                 .any(|event| matches!(event, AgentEvent::Error(_))),
             "{events:?}"
         );
+        let notices: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Notice(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices[0].starts_with("working context rewritten: "),
+            "{notices:?}"
+        );
+        assert!(
+            notices[1]
+                .starts_with("working context rewrite refused: provider rejected edited context"),
+            "{notices:?}"
+        );
+        assert!(notices[1].contains("invalid_request_error"), "{notices:?}");
         assert_eq!(
             events
                 .iter()
@@ -3169,8 +3263,10 @@ mod tests {
                 "assistant_message",
                 "user_message",
                 "context_edit_loaded",
+                "notice",
                 "context_edit_reverted",
                 "context_restored",
+                "notice",
                 "assistant_message",
             ]
         );
@@ -3534,6 +3630,7 @@ mod tests {
                 "assistant_message",
                 "user_message",
                 "context_edit_loaded",
+                "notice",
                 "assistant_message",
             ]
         );
@@ -4397,11 +4494,31 @@ mod tests {
             .iter()
             .any(|event| matches!(event, AgentEvent::AssistantComplete(text) if text == &summary)));
         assert!(events.contains(&AgentEvent::AssistantComplete("continued".to_string())));
+        let notices: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Notice(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with("last-resort compaction: ")
+                && notices[0].contains(" -> ")
+                && notices[0].ends_with(" messages"),
+            "{notices:?}"
+        );
+        assert!(!notices[0].contains("rewritten"), "{notices:?}");
 
         let types = harness.transcript_types();
         assert_eq!(
             types,
-            ["user_message", "context_compacted", "assistant_message"]
+            [
+                "user_message",
+                "context_compacted",
+                "notice",
+                "assistant_message"
+            ]
         );
         let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
         let compacted = transcript
@@ -4641,7 +4758,12 @@ mod tests {
         )));
         assert_eq!(
             harness.transcript_types(),
-            ["user_message", "context_compacted", "assistant_message"]
+            [
+                "user_message",
+                "context_compacted",
+                "notice",
+                "assistant_message"
+            ]
         );
         assert_eq!(archive_files(&harness).len(), 1);
         assert_eq!(harness.decoded_context(), runtime.history());

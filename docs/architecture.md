@@ -313,6 +313,7 @@ impl WorkingContext {
     pub fn new(conversation: Conversation) -> Self;
     pub fn conversation(&self) -> &Conversation;
     pub fn conversation_mut(&mut self) -> &mut Conversation;
+    pub fn take_notices(&mut self) -> Vec<String>; // queued user-facing notices for AgentEvent::Notice
     pub fn accept_provider_result<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, codec: &C,
     ) -> bool; // resets retry guard; promotes a pending edit to last-good
@@ -385,8 +386,8 @@ start with `HARNESS_PREFIX` (`[harness]`); harness-authored system notes remain
 adoptable. Provenance checks run over the candidate post-adoption history
 (decoded edit plus the preserved tail): a rewrite may not drop user-role
 messages relative to the prior history (matched by content and multiplicity,
-with the rejection reason naming how many and which user messages would be
-lost), and every `Role::Tool` result must reference a `tool_call_id` whose
+with the rejection reason stating how many user messages would be lost without
+echoing their content), and every `Role::Tool` result must reference a `tool_call_id` whose
 matching assistant tool call precedes it (otherwise the reason names the
 orphaned tool results and call ids). On an initial load, the prior-history
 baseline is the decodable last-good snapshot plus the current-turn tail when
@@ -405,6 +406,27 @@ conversation: initial-load decode failures and validation failures return
 hands that reason to `recover_corrupted_working_file`, which restores last-good
 while preserving items appended during the current turn, or falls back to
 `reject_edit` when no usable snapshot exists.
+
+User-facing working-context notices travel through the existing notice
+channel rather than a new event kind. Adoption, refusal (including
+injected-system/provenance/vision/malformed rejections, initial-load recovery,
+and provider-rejected reverts), and successful last-resort compaction each
+append an existing `TranscriptEvent::Notice` line so the audit transcript stays
+append-only, and queue the same string for the turn engine to emit as
+`AgentEvent::Notice` through `take_notices`. An adopted rewrite states the
+working-context message counts before and after (`working context rewritten:
+N -> M messages`). `before` is the persisted prior working-context length: on
+initial load the decodable last-good baseline when available (falling back to
+the pre-adoption in-memory conversation), and mid-session the saved
+working-file length capped to the current conversation, excluding the
+current-turn tail. `after` is the adopted rewrite's decoded message count,
+excluding the preserved current-turn tail and harness edit-loaded note; a
+refusal carries the factual, count-based refusal
+reason without quoting message content; a successful compaction is
+labelled `last-resort compaction: N -> M messages` so it is distinguishable
+from a model's own rewrite. The notices are quiet and factual, never carry the
+rewritten message content, and render in the active main or subagent tab
+transcript through the existing tab-session notice path.
 
 `accept_provider_result` is called after a provider round completes
 successfully: it resets the rejection retry guard and, when an edit is pending,
@@ -837,8 +859,9 @@ Unchanged files are not parsed. The module owns the behavior:
   relative to the prior in-memory history, or that leaves a tool result
   referencing a call id with no preceding matching assistant tool call, is
   refused before any provider request through the same rejection path. The
-  reason states how many/what user messages were lost or which tool results and
-  call ids are orphaned, the previous context and last-good snapshot are kept,
+  reason states how many user messages were lost (without quoting their
+  content) or which tool results and call ids are orphaned, the previous
+  context and last-good snapshot are kept,
   and `ContextEditRejected` is recorded. Paired pruning of old assistant
   tool-call turns together with their tool results is still adopted. On an
   initial load the provenance baseline is the decodable last-good snapshot plus
@@ -888,8 +911,13 @@ last-good (preserving items appended during the current turn) and records
 The runtime atomically writes the current conversation (excluding system prompt
 and tool definitions) after each round so the file matches what will be sent
 next. Harness edit notes are model context only: they are never UI transcript
-blocks or fake user/assistant audit lines. Each subagent runtime has its own
-session and therefore its own independent working-context file and prompt path.
+blocks or fake user/assistant audit lines. Working-context outcomes drained
+from `WorkingContext::take_notices` are emitted as `AgentEvent::Notice` on the
+existing notice channel; the corresponding `TranscriptEvent::Notice` line is
+appended by `working_context`, and the existing tab-session path renders the
+notice in the active main or subagent transcript. Each subagent runtime has its
+own session and therefore its own independent working-context file and prompt
+path.
 
 Last-resort compaction is a fallback, not a default threshold policy. It is
 attempted only when the next request estimate reaches the compaction threshold

@@ -391,6 +391,32 @@ impl TurnEngine {
         let _ = self.events.send(AgentEvent::Notice(message));
     }
 
+    fn emit_notices(&self, notices: Vec<String>) {
+        for message in notices {
+            let _ = self.events.send(AgentEvent::Notice(message));
+        }
+    }
+
+    fn adopt_context_edit_if_changed(&self, provider: &dyn Provider, vision: bool) {
+        let notices = {
+            let mut state = self.lock_state();
+            state.adopt_context_edit_if_changed(&self.params.session, provider, vision);
+            state.working.take_notices()
+        };
+        self.emit_notices(notices);
+    }
+
+    fn revert_rejected_edit(&self, provider: &dyn Provider, error_message: &str) -> bool {
+        let (reverted, notices) = {
+            let mut state = self.lock_state();
+            let reverted =
+                state.revert_rejected_edit(&self.params.session, provider, error_message);
+            (reverted, state.working.take_notices())
+        };
+        self.emit_notices(notices);
+        reverted
+    }
+
     async fn run_turn(self, prompt: String, attachments: Vec<ImagePart>) {
         let result = self.drive_turn(&prompt, &attachments).await;
 
@@ -476,11 +502,7 @@ impl TurnEngine {
             // then write the current conversation so the working file matches
             // what will be sent (including any prompt/note appended since the
             // last turn).
-            self.lock_state().adopt_context_edit_if_changed(
-                &self.params.session,
-                provider.as_ref(),
-                provider_config.vision,
-            );
+            self.adopt_context_edit_if_changed(provider.as_ref(), provider_config.vision);
             self.lock_state()
                 .working
                 .sync(&self.params.session, provider.as_ref());
@@ -590,11 +612,7 @@ impl TurnEngine {
                 if compaction_retried {
                     continue;
                 }
-                let reverted = self.lock_state().revert_rejected_edit(
-                    &self.params.session,
-                    provider.as_ref(),
-                    message,
-                );
+                let reverted = self.revert_rejected_edit(provider.as_ref(), message);
                 if reverted {
                     loop_state.retry = LoopRetry::EditReverted;
                     continue;
@@ -700,8 +718,7 @@ impl TurnEngine {
 
         // A tool call may have edited the working-context file. Detect it
         // before the harness rewrites the file with the meter note below.
-        self.lock_state()
-            .adopt_context_edit_if_changed(&self.params.session, provider, vision);
+        self.adopt_context_edit_if_changed(provider, vision);
         {
             let system = self.system_prompt_string();
             let mut state = self.lock_state();
@@ -771,21 +788,23 @@ impl TurnEngine {
         let summary = self
             .request_summary(provider, provider_config, job.summary_input().to_string())
             .await;
-        let outcome = {
+        let (outcome, notices) = {
             let mut state = self.lock_state();
             let AgentState {
                 working,
                 usage_base,
                 ..
             } = &mut *state;
-            working.finish_compaction(
+            let outcome = working.finish_compaction(
                 &self.params.session,
                 usage_base,
                 provider.as_ref(),
                 job,
                 summary,
-            )
+            );
+            (outcome, working.take_notices())
         };
+        self.emit_notices(notices);
         if let Some(usage) = outcome.usage() {
             self.lock_state().apply_compaction_usage(usage);
             let _ = self.events.send(AgentEvent::UsageWithPurpose {

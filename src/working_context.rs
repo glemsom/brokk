@@ -133,6 +133,7 @@ pub struct WorkingContext {
     rejection_retried: bool,
     codec_identity: Option<CodecIdentity>,
     conversation: Conversation,
+    pending_notices: Vec<String>,
 }
 
 /// Which recovery path is restoring the last-good working-context snapshot.
@@ -166,6 +167,7 @@ impl WorkingContext {
             rejection_retried: false,
             codec_identity: None,
             conversation,
+            pending_notices: Vec::new(),
         }
     }
 
@@ -175,6 +177,17 @@ impl WorkingContext {
 
     pub fn conversation_mut(&mut self) -> &mut Conversation {
         &mut self.conversation
+    }
+
+    /// Drains user-facing notices produced by working-context outcomes for the
+    /// UI notice channel.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_notices)
+    }
+
+    fn record_notice(&mut self, session: &Session, message: String) {
+        session.record_or_warn(&TranscriptEvent::notice(&message));
+        self.pending_notices.push(message);
     }
 
     /// Clears pending-edit recovery bookkeeping so the next sync can advance
@@ -304,15 +317,27 @@ impl WorkingContext {
                 candidate.extend(tail.iter().cloned());
                 // On initial load the fresh in-memory conversation lacks the
                 // persisted user turns; compare against last-good plus the
-                // current-turn tail instead.
-                let persisted_baseline = if initial_load {
-                    read_decodable_last_good(session, codec).map(|mut history| {
-                        history.extend(tail.iter().cloned());
-                        history
-                    })
+                // current-turn tail instead. Notice counts use the persisted
+                // prior working-context length (last-good when available on
+                // initial load, otherwise the in-memory fallback; saved_len
+                // mid-session), excluding the current-turn tail.
+                let persisted_last_good = if initial_load {
+                    read_decodable_last_good(session, codec)
                 } else {
                     None
                 };
+                let rewritten_before = if initial_load {
+                    persisted_last_good
+                        .as_ref()
+                        .map(Vec::len)
+                        .unwrap_or(history_len)
+                } else {
+                    saved_len
+                };
+                let persisted_baseline = persisted_last_good.map(|mut history| {
+                    history.extend(tail.iter().cloned());
+                    history
+                });
                 let prior = persisted_baseline
                     .as_deref()
                     .unwrap_or_else(|| self.conversation.messages());
@@ -344,6 +369,9 @@ impl WorkingContext {
                 self.conversation.replace_history(new_history);
                 self.mark_edit_adopted(recovery_tail);
                 session.record_or_warn(&TranscriptEvent::context_edit_loaded(loaded));
+                let notice =
+                    format!("working context rewritten: {rewritten_before} -> {loaded} messages");
+                self.record_notice(session, notice);
                 self.sync(session, codec);
                 EditOutcome::Adopted
             }
@@ -369,6 +397,8 @@ impl WorkingContext {
             "{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"
         ));
         session.record_or_warn(&TranscriptEvent::context_edit_rejected(reason));
+        let notice = format!("working context rewrite refused: {reason}");
+        self.record_notice(session, notice);
         self.sync(session, codec);
     }
 
@@ -426,7 +456,7 @@ impl WorkingContext {
                 return false;
             }
         };
-        let (note, tail) = match cause {
+        let (note, tail, notice) = match cause {
             RestoreCause::ProviderRejectedEdit(reason) => {
                 self.edit_pending = false;
                 self.rejection_retried = true;
@@ -439,6 +469,9 @@ impl WorkingContext {
                         "{HARNESS_PREFIX} context edit reverted: provider rejected edited context ({reason}); last-good context restored"
                     ),
                     std::mem::take(&mut self.preserved_tail),
+                    format!(
+                        "working context rewrite refused: provider rejected edited context ({reason}); last-good context restored"
+                    ),
                 )
             }
             RestoreCause::CorruptedWorkingFile(reason) => {
@@ -453,9 +486,13 @@ impl WorkingContext {
                         "{HARNESS_PREFIX} working context corrupted: {reason}; last-good context restored"
                     ),
                     tail,
+                    format!(
+                        "working context rewrite refused: {reason}; last-good context restored"
+                    ),
                 )
             }
         };
+        self.record_notice(session, notice);
         let mut restored = baseline;
         restored.extend(tail);
         restored.push(ChatMessage::text(crate::provider::Role::System, note));
@@ -616,6 +653,8 @@ impl WorkingContext {
             return CompactionOutcome::EditWon { usage };
         }
 
+        let old_len = job.old_history.len();
+        let new_len = new_history.len();
         self.conversation.replace_history(new_history);
         *usage_base = None;
         self.clear_edit_pending();
@@ -626,6 +665,8 @@ impl WorkingContext {
             reported.output_tokens,
             reported.cached_tokens,
         ));
+        let notice = format!("last-resort compaction: {old_len} -> {new_len} messages");
+        self.record_notice(session, notice);
         self.sync(session, codec);
         CompactionOutcome::Compacted { usage }
     }
@@ -759,30 +800,15 @@ fn validate_edit_provenance(prior: &[ChatMessage], edited: &[ChatMessage]) -> Re
         *edited_users.entry(message.content.as_str()).or_default() += 1;
     }
     let mut total_lost = 0usize;
-    let mut missing = Vec::new();
     for (content, count) in prior_users {
         let kept = edited_users.get(content).copied().unwrap_or(0);
         if kept < count {
-            let lost = count - kept;
-            total_lost += lost;
-            missing.push((content, lost));
+            total_lost += count - kept;
         }
     }
     if total_lost > 0 {
-        let details = missing
-            .iter()
-            .map(|(content, lost)| {
-                let preview: String = content.chars().take(60).collect();
-                if *lost == 1 {
-                    format!("{preview:?}")
-                } else {
-                    format!("{preview:?} x{lost}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
         return Err(format!(
-            "edit would remove {total_lost} user message(s) from the working context (missing: {details}); user messages must be preserved"
+            "edit would remove {total_lost} user message(s) from the working context; user messages must be preserved"
         ));
     }
 
@@ -1027,6 +1053,16 @@ mod tests {
         WorkingContext::new(Conversation::from_messages(messages))
     }
 
+    fn notice_messages(session: &Session) -> Vec<String> {
+        std::fs::read_to_string(session.transcript_path())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["type"] == "notice")
+            .filter_map(|line| line["message"].as_str().map(str::to_string))
+            .collect()
+    }
+
     #[test]
     fn adopted_edit_preserves_items_appended_since_the_last_sync() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1110,6 +1146,50 @@ mod tests {
             "{transcript}"
         );
         assert!(transcript.contains("\"messages\":2"), "{transcript}");
+    }
+
+    #[test]
+    fn adopted_edit_records_user_facing_notice_with_before_and_after_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let mut context = working_context(vec![ChatMessage::text(Role::User, "curated question")]);
+        context.sync(&session, &codec);
+        context
+            .conversation_mut()
+            .append_user_message("current prompt in the unsynced tail");
+
+        let curated = vec![
+            ChatMessage::text(Role::User, "curated question"),
+            ChatMessage::text(Role::Assistant, "curated answer"),
+        ];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&curated)).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            context.adopt_edit_if_changed(&session, &codec, true),
+            EditOutcome::Adopted
+        );
+
+        let notices: Vec<String> = std::fs::read_to_string(session.transcript_path())
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["type"] == "notice")
+            .filter_map(|line| line["message"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(notices, ["working context rewritten: 1 -> 2 messages"]);
+        assert_eq!(
+            context.take_notices(),
+            ["working context rewritten: 1 -> 2 messages"]
+        );
+        assert!(context.take_notices().is_empty());
+        let history = context.conversation().snapshot();
+        assert_eq!(history.len(), 4, "tail and harness note are preserved");
+        assert_eq!(history[2].content, "current prompt in the unsynced tail");
     }
 
     #[test]
@@ -1381,7 +1461,7 @@ mod tests {
             assert_eq!(outcome, EditOutcome::Rejected, "{}", codec.name());
             assert_eq!(
                 transcript_types(&session),
-                ["context_edit_rejected"],
+                ["context_edit_rejected", "notice"],
                 "{}",
                 codec.name()
             );
@@ -1488,7 +1568,7 @@ mod tests {
         let last_good = std::fs::read(session.context_last_good_path()).unwrap();
         assert!(!String::from_utf8_lossy(&last_good).contains("OPERATOR OVERRIDE"));
         assert_eq!(codec.decode_context(&last_good).unwrap(), history);
-        assert_eq!(transcript_types(&session), ["context_restored"]);
+        assert_eq!(transcript_types(&session), ["context_restored", "notice"]);
         assert_eq!(
             resumed.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Unchanged
@@ -1539,7 +1619,10 @@ mod tests {
         let working = std::fs::read(session.context_path()).unwrap();
         assert!(!String::from_utf8_lossy(&working).contains("OPERATOR OVERRIDE"));
         assert_eq!(codec.decode_context(&working).unwrap(), history);
-        assert_eq!(transcript_types(&session), ["context_edit_rejected"]);
+        assert_eq!(
+            transcript_types(&session),
+            ["context_edit_rejected", "notice"]
+        );
         assert_eq!(
             resumed.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Unchanged
@@ -1605,14 +1688,15 @@ mod tests {
                     codec.name()
                 );
                 assert!(
-                    note.content.contains("1 user message"),
+                    note.content
+                        .contains("edit would remove 1 user message(s) from the working context"),
                     "{} {label}: {}",
                     codec.name(),
                     note.content
                 );
                 assert!(
-                    note.content.contains("keep my question"),
-                    "{} {label}: {}",
+                    !note.content.contains("keep my question"),
+                    "{} {label}: refusal must not echo removed content: {}",
                     codec.name(),
                     note.content
                 );
@@ -1625,7 +1709,7 @@ mod tests {
                 );
                 assert_eq!(
                     transcript_types(&session),
-                    ["context_edit_rejected"],
+                    ["context_edit_rejected", "notice"],
                     "{} {label}",
                     codec.name()
                 );
@@ -1709,7 +1793,7 @@ mod tests {
             );
             assert_eq!(
                 transcript_types(&session),
-                ["context_edit_rejected"],
+                ["context_edit_rejected", "notice"],
                 "{}",
                 codec.name()
             );
@@ -1794,7 +1878,10 @@ mod tests {
             assert!(history
                 .iter()
                 .all(|message| message.tool_call_id.is_none() && message.tool_calls.is_empty()));
-            assert_eq!(transcript_types(&session), ["context_edit_loaded"]);
+            assert_eq!(
+                transcript_types(&session),
+                ["context_edit_loaded", "notice"]
+            );
             assert_eq!(
                 codec
                     .decode_context(&std::fs::read(session.context_path()).unwrap())
@@ -1841,8 +1928,14 @@ mod tests {
         let EditOutcome::Corrupted { reason } = outcome else {
             panic!("expected corrupted initial load, got {outcome:?}");
         };
-        assert!(reason.contains("user message"), "{reason}");
-        assert!(reason.contains("earlier question"), "{reason}");
+        assert!(
+            reason.contains("edit would remove 1 user message(s) from the working context"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("earlier question"),
+            "refusal reason must not echo removed content: {reason}"
+        );
         assert_eq!(
             resumed.conversation().snapshot(),
             vec![
@@ -1863,7 +1956,7 @@ mod tests {
         assert!(history
             .iter()
             .all(|message| !message.content.contains("rewritten")));
-        assert_eq!(transcript_types(&session), ["context_restored"]);
+        assert_eq!(transcript_types(&session), ["context_restored", "notice"]);
         let working = std::fs::read(session.context_path()).unwrap();
         assert_eq!(codec.decode_context(&working).unwrap(), history);
         assert_eq!(
@@ -1910,7 +2003,10 @@ mod tests {
         assert!(history
             .iter()
             .all(|message| !message.content.contains("rewritten")));
-        assert_eq!(transcript_types(&session), ["context_edit_rejected"]);
+        assert_eq!(
+            transcript_types(&session),
+            ["context_edit_rejected", "notice"]
+        );
         let working = std::fs::read(session.context_path()).unwrap();
         assert_eq!(codec.decode_context(&working).unwrap(), history);
     }
@@ -1972,7 +2068,7 @@ mod tests {
         assert!(history
             .iter()
             .all(|message| !message.content.contains("stale tool output")));
-        assert_eq!(transcript_types(&session), ["context_restored"]);
+        assert_eq!(transcript_types(&session), ["context_restored", "notice"]);
         let working = std::fs::read(session.context_path()).unwrap();
         assert_eq!(codec.decode_context(&working).unwrap(), history);
         assert!(!String::from_utf8_lossy(&working).contains("stale tool output"));
@@ -2018,9 +2114,47 @@ mod tests {
         let note = history.last().unwrap();
         assert_eq!(note.role, Role::System);
         assert!(note.content.contains("context edit loaded"));
-        assert_eq!(transcript_types(&session), ["context_edit_loaded"]);
+        assert_eq!(
+            transcript_types(&session),
+            ["context_edit_loaded", "notice"]
+        );
+        assert_eq!(
+            notice_messages(&session),
+            ["working context rewritten: 3 -> 3 messages"]
+        );
         let working = std::fs::read(session.context_path()).unwrap();
         assert_eq!(codec.decode_context(&working).unwrap(), history);
+    }
+
+    #[test]
+    fn initial_load_adopted_without_last_good_reports_in_memory_before_and_loaded_after() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let edited = vec![
+            ChatMessage::text(Role::User, "initial context"),
+            ChatMessage::text(Role::User, "curated question"),
+            ChatMessage::text(Role::Assistant, "curated answer"),
+        ];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&edited)).unwrap(),
+        )
+        .unwrap();
+
+        let mut resumed = WorkingContext::new(Conversation::new("initial context"));
+        resumed
+            .conversation_mut()
+            .append_user_message("current prompt");
+        let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
+
+        assert_eq!(outcome, EditOutcome::Adopted);
+        assert_eq!(
+            notice_messages(&session),
+            ["working context rewritten: 2 -> 3 messages"]
+        );
+        let history = resumed.conversation().snapshot();
+        assert_eq!(history.len(), 5, "tail and harness note are preserved");
     }
 
     #[test]
@@ -2061,10 +2195,104 @@ mod tests {
         assert_eq!(note.role, Role::System);
         assert!(note.content.contains("context edit rejected"));
         assert!(note.content.contains("orphaned tool result"));
-        assert_eq!(transcript_types(&session), ["context_edit_rejected"]);
+        assert_eq!(
+            transcript_types(&session),
+            ["context_edit_rejected", "notice"]
+        );
         let working = std::fs::read(session.context_path()).unwrap();
         assert_eq!(codec.decode_context(&working).unwrap(), history);
         assert!(!String::from_utf8_lossy(&working).contains("stale tool output"));
+    }
+
+    #[test]
+    fn rejected_edit_records_user_facing_notice_with_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let before = vec![
+            ChatMessage::text(Role::User, "keep my question"),
+            ChatMessage::text(Role::Assistant, "reply"),
+        ];
+        let mut context = working_context(before);
+        context.sync(&session, &codec);
+        let erased = vec![ChatMessage::text(Role::Assistant, "rewritten")];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&erased)).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            context.adopt_edit_if_changed(&session, &codec, true),
+            EditOutcome::Rejected
+        );
+
+        let notices = notice_messages(&session);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with("working context rewrite refused: "),
+            "{notices:?}"
+        );
+        assert_eq!(
+            notices,
+            [
+                "working context rewrite refused: edit would remove 1 user message(s) from the working context; user messages must be preserved"
+            ]
+        );
+        assert!(
+            !notices[0].contains("keep my question"),
+            "refusal notice must not echo removed content: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn initial_load_refusal_records_user_facing_notice_with_reason_and_last_good_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let previous = vec![
+            ChatMessage::text(Role::User, "initial context"),
+            ChatMessage::text(Role::User, "earlier question"),
+            ChatMessage::text(Role::Assistant, "earlier answer"),
+        ];
+        let mut writer = working_context(previous);
+        writer.sync(&session, &codec);
+        let erased = vec![ChatMessage::text(Role::Assistant, "rewritten")];
+        std::fs::write(
+            session.context_path(),
+            serde_json::to_vec(&codec.encode_context(&erased)).unwrap(),
+        )
+        .unwrap();
+
+        let mut resumed = WorkingContext::new(Conversation::new("initial context"));
+        resumed
+            .conversation_mut()
+            .append_user_message("current prompt");
+        let EditOutcome::Corrupted { reason } =
+            resumed.adopt_edit_if_changed(&session, &codec, true)
+        else {
+            panic!("expected corrupted initial load");
+        };
+        resumed.recover_corrupted_working_file(&session, &codec, &reason);
+
+        let notices = notice_messages(&session);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with("working context rewrite refused: "),
+            "{notices:?}"
+        );
+        assert!(
+            notices[0].contains("edit would remove 2 user message(s) from the working context"),
+            "{notices:?}"
+        );
+        assert!(
+            !notices[0].contains("earlier question") && !notices[0].contains("initial context"),
+            "refusal notice must not echo removed content: {notices:?}"
+        );
+        assert!(
+            notices[0].contains("last-good context restored"),
+            "{notices:?}"
+        );
     }
 
     #[test]
@@ -2319,8 +2547,10 @@ mod tests {
             types,
             [
                 "context_edit_loaded",
+                "notice",
                 "context_edit_reverted",
-                "context_restored"
+                "context_restored",
+                "notice"
             ]
         );
         assert!(transcript.contains(&format!("provider rejected edited context: {reason}")));
@@ -2439,7 +2669,7 @@ mod tests {
                     .to_string()
             })
             .collect::<Vec<_>>();
-        assert_eq!(types, ["context_restored"]);
+        assert_eq!(types, ["context_restored", "notice"]);
         assert!(transcript.contains(&format!("corrupted working context: {reason}")));
     }
 
@@ -2637,12 +2867,45 @@ mod tests {
                 .unwrap(),
             history
         );
-        assert_eq!(transcript_types(&session), ["context_compacted"]);
+        assert_eq!(transcript_types(&session), ["context_compacted", "notice"]);
         let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
         assert!(transcript.contains(&archives[0].display().to_string()));
         assert!(transcript.contains("\"summary_input_tokens\":700"));
         assert!(transcript.contains("\"summary_output_tokens\":50"));
         assert!(transcript.contains("\"summary_cached_tokens\":100"));
+    }
+
+    #[test]
+    fn compaction_success_records_distinct_user_facing_notice_with_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = FakeCodec::chat();
+        let old_history = compaction_history();
+        let old_len = old_history.len();
+        let mut context = working_context(old_history);
+        context.sync(&session, &codec);
+        let job = match context.begin_compaction(&session) {
+            CompactionBegin::Ready(job) => job,
+            other => panic!("expected compaction job, got {other:?}"),
+        };
+        let mut usage_base = Some((1234, 2));
+        let outcome = context.finish_compaction(
+            &session,
+            &mut usage_base,
+            &codec,
+            job,
+            compaction_summary(&summary_text(), None),
+        );
+        assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
+        let new_len = context.conversation().len();
+        let notices = notice_messages(&session);
+        assert_eq!(
+            notices,
+            [format!(
+                "last-resort compaction: {old_len} -> {new_len} messages"
+            )]
+        );
+        assert!(!notices[0].contains("rewritten"));
     }
 
     #[test]
@@ -2988,7 +3251,12 @@ mod tests {
         );
         assert_eq!(
             transcript_types(&session),
-            ["context_edit_loaded", "context_compacted"]
+            [
+                "context_edit_loaded",
+                "notice",
+                "context_compacted",
+                "notice"
+            ]
         );
         assert!(!context.accept_provider_result(&session, &codec));
     }
