@@ -572,7 +572,7 @@ fn render_posture(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chr
     );
 }
 
-fn model_line(info: &TrustInfo) -> Line<'static> {
+fn model_name_line(info: &TrustInfo) -> Line<'static> {
     Line::from(vec![
         Span::styled("Model  ", theme::muted()),
         Span::styled(info.telemetry.model.clone(), theme::accent_bold()),
@@ -687,15 +687,8 @@ fn model_left(info: &TrustInfo) -> Vec<Span<'static>> {
     ]
 }
 
-fn speed_right(info: &TrustInfo) -> Vec<Span<'static>> {
-    info.telemetry
-        .tok_per_sec_line()
-        .map(|rate| vec![Span::styled(rate, theme::accent())])
-        .unwrap_or_default()
-}
-
-fn model_speed_line(info: &TrustInfo, width: u16) -> Line<'static> {
-    edge_line(model_left(info), speed_right(info), width)
+fn model_rail_line(info: &TrustInfo, width: u16) -> Line<'static> {
+    edge_line(model_left(info), Vec::new(), width)
 }
 
 fn cache_chip(info: &TrustInfo) -> Option<Vec<Span<'static>>> {
@@ -715,17 +708,32 @@ fn cache_line(info: &TrustInfo, width: u16) -> Line<'static> {
 fn token_groups(info: &TrustInfo, include_cache: bool) -> Vec<Vec<Span<'static>>> {
     let mut groups = vec![
         vec![
-            Span::styled("in ", theme::muted()),
-            Span::styled(info.telemetry.tokens_in_line(), theme::accent_bold()),
+            Span::styled("last in ", theme::muted()),
+            Span::styled(info.telemetry.last_turn_input_line(), theme::accent_bold()),
         ],
         vec![
             Span::styled("out ", theme::muted()),
-            Span::styled(info.telemetry.tokens_out_line(), theme::accent_bold()),
+            Span::styled(info.telemetry.last_turn_output_line(), theme::accent_bold()),
         ],
     ];
     if include_cache {
         groups.extend(cache_chip(info));
     }
+    groups
+}
+
+fn session_token_groups(info: &TrustInfo) -> Vec<Vec<Span<'static>>> {
+    let mut groups = vec![
+        vec![
+            Span::styled("total in ", theme::muted()),
+            Span::styled(info.telemetry.tokens_in_line(), theme::accent()),
+        ],
+        vec![
+            Span::styled("out ", theme::muted()),
+            Span::styled(info.telemetry.tokens_out_line(), theme::accent()),
+        ],
+    ];
+    groups.extend(cache_chip(info));
     groups
 }
 
@@ -743,12 +751,9 @@ fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
     let turn_fraction = info.telemetry.turns_fraction();
     let context_color = context_color(context_fraction);
     let turns_color = turns_color(turn_fraction);
-    let turns_summary = match info.telemetry.tok_per_sec_line() {
-        Some(rate) => format!("{} · {rate}", turns_left_text(info)),
-        None => turns_left_text(info),
-    };
+    let turns_summary = turns_left_text(info);
     vec![
-        model_line(info),
+        model_name_line(info),
         dual_text_line(
             "CONTEXT".to_string(),
             gauge_style(context_color),
@@ -777,8 +782,8 @@ fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
             theme::muted(),
             width,
         ),
-        Line::from(""),
-        packed_line(&token_groups(info, true), width),
+        packed_line(&session_token_groups(info), width),
+        packed_line(&token_groups(info, false), width),
     ]
 }
 
@@ -794,7 +799,7 @@ fn layout_full(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
         turns_left_text(info)
     );
     let mut lines = vec![
-        model_speed_line(info, width),
+        model_rail_line(info, width),
         gauge_header(
             "CONTEXT",
             &info.telemetry.context_percent_line(),
@@ -838,7 +843,7 @@ fn layout_compact(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static
         turns_left_text(info)
     );
     let mut lines = vec![
-        model_speed_line(info, width),
+        model_rail_line(info, width),
         gauge_header(
             "CONTEXT",
             &info.telemetry.context_percent_line(),
@@ -869,23 +874,7 @@ fn layout_tiny(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> 
     let context_color = context_color(context_fraction);
     let turns_color = turns_color(turn_fraction);
     let left = model_left(info);
-    let mut right = cache_chip(info).unwrap_or_default();
-    let speed = speed_right(info);
-    if !speed.is_empty() {
-        let combined = spans_width(&right)
-            + usize::from(!right.is_empty())
-            + spans_width(&speed)
-            + spans_width(&left)
-            + 1;
-        if combined <= width as usize {
-            if !right.is_empty() {
-                right.push(Span::raw(" "));
-            }
-            right.extend(speed);
-        } else if right.is_empty() {
-            right = speed;
-        }
-    }
+    let right = cache_chip(info).unwrap_or_default();
     let mut lines = vec![edge_line(left, right, width)];
     let context_value = if info.telemetry.context_usage_percent().is_some() && width >= 34 {
         info.telemetry.context_summary_line()
@@ -1289,6 +1278,8 @@ mod tests {
                 context_used: 0,
                 tokens_in: 0,
                 tokens_out: 0,
+                last_turn_input_tokens: None,
+                last_turn_output_tokens: None,
                 cached_tokens: None,
                 turns_used: 0,
                 turn_cap: 250,
@@ -1317,6 +1308,8 @@ mod tests {
         info.telemetry.context_used = 55_100;
         info.telemetry.tokens_in = 48_200;
         info.telemetry.tokens_out = 8_200;
+        info.telemetry.last_turn_input_tokens = Some(1_200);
+        info.telemetry.last_turn_output_tokens = Some(240);
         info.telemetry.cached_tokens = Some(40_600);
         info.telemetry.turns_used = 14;
         info.telemetry.turn_cap = 50;
@@ -1429,7 +1422,6 @@ mod tests {
         assert_eq!(info.telemetry.tokens_out_line(), "—");
         assert_eq!(info.telemetry.context_usage_percent(), None);
         assert_eq!(info.telemetry.context_line(), "Context Window   — / 200.0k");
-        assert_eq!(info.telemetry.tok_per_sec_line(), None);
     }
 
     #[test]
@@ -1460,18 +1452,22 @@ mod tests {
     }
 
     #[test]
-    fn derived_metrics_need_reported_usage_and_elapsed_time() {
-        let mut info = info("bubblewrap");
-        assert_eq!(info.telemetry.tok_per_sec(), None);
-
-        info.telemetry.tokens_out = 820;
-        info.telemetry.usage_reported = true;
-        assert_eq!(info.telemetry.tok_per_sec(), None, "no elapsed time");
-
-        info.telemetry.elapsed = Some(Duration::from_secs(10));
-        assert_eq!(
-            info.telemetry.tok_per_sec_line().as_deref(),
-            Some("82 tok/s")
+    fn rail_shows_last_turn_usage_without_token_speed() {
+        let mut info = populated();
+        info.telemetry.last_turn_input_tokens = Some(1_200);
+        info.telemetry.last_turn_output_tokens = Some(240);
+        let text = draw(&info, 120, 40);
+        assert!(
+            text.contains("last in 1.2k"),
+            "last-turn input is shown: {text}"
+        );
+        assert!(
+            text.contains("out 240"),
+            "last-turn output is shown: {text}"
+        );
+        assert!(
+            !text.contains("tok/s"),
+            "misleading speed is absent: {text}"
         );
     }
 
@@ -1747,9 +1743,11 @@ mod tests {
         info.telemetry.context_used = 199_800;
         info.telemetry.tokens_in = 250_000;
         info.telemetry.tokens_out = 50_000;
+        info.telemetry.last_turn_input_tokens = Some(250_000);
+        info.telemetry.last_turn_output_tokens = Some(50_000);
         let text = draw(&info, 80, 24);
         assert!(
-            text.contains("in 250.0k · out 50.0k"),
+            text.contains("last in 250.0k · out 50.0k"),
             "large values fit the compact row: {text}"
         );
     }

@@ -18,7 +18,7 @@ expression: text
 │                                                                                      │  │╰──────────────────────────╯│
 │   workspace  /tmp/br╭ ⚑ mission control · 3 agents ────────────────────────────────────────────╮                     │
 │                     │▸ main (main orchestrator)                                            idle│ETRY · main ────────╮│
-│                     │  turns 2 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │ gpt-5     412 tok/s││
+│                     │  turns 2 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │ gpt-5              ││
 │                     │  last  Brokk is ready.                                                   │T               0.0%││
 │                     │  worker1 (subagent)                                                done ×│0.0k     200.0k free││
 │                     │  turns 0 / 250 · tokens in 2.0k out 90 · elapsed 2.5s                    │▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││

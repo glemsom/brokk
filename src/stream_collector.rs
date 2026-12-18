@@ -108,9 +108,6 @@ async fn collect_stream_with_timeout(
                         // Gateways may repeat cumulative usage per chunk; keep
                         // only the latest snapshot for this round.
                         usage = Some(reported);
-                        if let CollectorMode::Turn { sink } = &mut mode {
-                            sink.usage(reported);
-                        }
                     }
                     Some(Ok(StreamEvent::Done)) => completed = true,
                     Some(Err(error)) => {
@@ -128,12 +125,18 @@ async fn collect_stream_with_timeout(
     }
     // The stream may end (its sender drops) in the same tick the token fires.
     let cancelled = cancelled_by_select || cancel.is_cancelled();
-    let end = match mode {
+    let end = match &mut mode {
         CollectorMode::Turn { .. } => classify_turn(task_result, stream_error, cancelled),
         CollectorMode::Summary => {
             classify_summary(task_result, stream_error, cancelled_by_select, cancelled)
         }
     };
+
+    // Providers may repeat cumulative usage snapshots during a stream. Forward
+    // only the final snapshot so consumers account for each round once.
+    if let (CollectorMode::Turn { sink }, Some(usage)) = (&mut mode, usage) {
+        sink.usage(usage);
+    }
 
     CollectedStream {
         text,
@@ -358,6 +361,11 @@ mod tests {
                 StreamEvent::TextDelta("lo".to_string()),
                 StreamEvent::Refusal("cannot help".to_string()),
                 StreamEvent::Usage(recorded_usage()),
+                StreamEvent::Usage(Usage {
+                    input_tokens: 20,
+                    output_tokens: 9,
+                    cached_tokens: Some(5),
+                }),
                 StreamEvent::ToolCall(ToolCall {
                     id: "call-1".to_string(),
                     name: "bash".to_string(),
@@ -373,8 +381,13 @@ mod tests {
 
         assert_eq!(collected.text, "hello");
         assert_eq!(sink.text_deltas, vec!["hel", "lo"]);
-        assert_eq!(sink.usages, vec![recorded_usage()]);
-        assert_eq!(collected.usage, Some(recorded_usage()));
+        let latest_usage = Usage {
+            input_tokens: 20,
+            output_tokens: 9,
+            cached_tokens: Some(5),
+        };
+        assert_eq!(sink.usages, vec![latest_usage]);
+        assert_eq!(collected.usage, Some(latest_usage));
         assert_eq!(collected.calls.len(), 1);
         assert!(collected.refused);
         assert!(collected.completed);

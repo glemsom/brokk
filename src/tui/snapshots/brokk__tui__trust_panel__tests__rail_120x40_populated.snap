@@ -18,13 +18,13 @@ expression: "draw(&populated(), 120, 40)"
                                                                                           │╰──────────────────────────╯│
                                                                                           │                            │
                                                                                           │╭ TELEMETRY · main ────────╮│
-                                                                                          ││Model  gpt-5     820 tok/s││
+                                                                                          ││Model  gpt-5              ││
                                                                                           ││CONTEXT              27.6%││
                                                                                           ││55.1k / 200.0k 144.9k free││
                                                                                           ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
                                                                                           ││TURNS    14 / 50 · 36 left││
                                                                                           ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-                                                                                          ││in 48.2k · out 8.2k       ││
+                                                                                          ││last in 1.2k · out 240    ││
                                                                                           ││cache 84%                 ││
                                                                                           │╰──────────────────────────╯│
                                                                                           │╭ SESSION & VCS PROVENANCE ╮│

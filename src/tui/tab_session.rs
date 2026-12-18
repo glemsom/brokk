@@ -251,6 +251,8 @@ pub struct TabTelemetry {
     pub context_used: usize,
     pub tokens_in: u64,
     pub tokens_out: u64,
+    pub last_turn_input_tokens: Option<u64>,
+    pub last_turn_output_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub turns_used: u32,
     pub turn_cap: u32,
@@ -363,6 +365,28 @@ impl TabTelemetry {
         }
     }
 
+    /// Input tokens reported by the provider for the most recently started turn.
+    pub fn last_turn_input_line(&self) -> String {
+        self.last_turn_input_tokens
+            .map(format_token_count)
+            .unwrap_or_else(|| "—".to_string())
+    }
+
+    /// Output tokens reported by the provider for the most recently started turn.
+    pub fn last_turn_output_line(&self) -> String {
+        self.last_turn_output_tokens
+            .map(format_token_count)
+            .unwrap_or_else(|| "—".to_string())
+    }
+
+    pub fn last_turn_line(&self) -> String {
+        format!(
+            "last in {} · out {}",
+            self.last_turn_input_line(),
+            self.last_turn_output_line()
+        )
+    }
+
     pub fn elapsed_line(&self) -> String {
         self.elapsed
             .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
@@ -407,20 +431,6 @@ impl TabTelemetry {
     pub fn context_left_line(&self) -> Option<String> {
         self.has_usage()
             .then(|| format_tokens(self.context_window.saturating_sub(self.context_used)))
-    }
-
-    /// Output tokens per second over the measured usage window.
-    pub fn tok_per_sec(&self) -> Option<f64> {
-        if !self.has_usage() || self.tokens_out == 0 {
-            return None;
-        }
-        let seconds = self.elapsed?.as_secs_f64();
-        (seconds > 0.0).then(|| self.tokens_out as f64 / seconds)
-    }
-
-    /// `92 tok/s`, or `None` when it cannot be derived.
-    pub fn tok_per_sec_line(&self) -> Option<String> {
-        self.tok_per_sec().map(|rate| format!("{rate:.0} tok/s"))
     }
 
     /// A short session id for narrow rails.
@@ -939,6 +949,8 @@ impl TabSession {
             }
             AgentEvent::TurnStarted(turn) => {
                 self.telemetry.turns_used = turn;
+                self.telemetry.last_turn_input_tokens = None;
+                self.telemetry.last_turn_output_tokens = None;
             }
             AgentEvent::TextDelta(delta) => {
                 self.append_delta(&delta);
@@ -1034,6 +1046,18 @@ impl TabSession {
         if purpose == UsagePurpose::Normal {
             self.telemetry.context_used =
                 usage.input_tokens.saturating_add(usage.output_tokens) as usize;
+            self.telemetry.last_turn_input_tokens = Some(
+                self.telemetry
+                    .last_turn_input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(usage.input_tokens),
+            );
+            self.telemetry.last_turn_output_tokens = Some(
+                self.telemetry
+                    .last_turn_output_tokens
+                    .unwrap_or(0)
+                    .saturating_add(usage.output_tokens),
+            );
         }
     }
 
@@ -1046,6 +1070,8 @@ impl TabSession {
     pub(crate) fn seed_telemetry(&mut self, seed: TelemetrySeed) {
         self.telemetry.tokens_in = seed.tokens_in;
         self.telemetry.tokens_out = seed.tokens_out;
+        self.telemetry.last_turn_input_tokens = Some(seed.tokens_in);
+        self.telemetry.last_turn_output_tokens = Some(seed.tokens_out);
         self.telemetry.cached_tokens = seed.cached_tokens;
         self.telemetry.context_used = seed.context_used;
         self.telemetry.turns_used = seed.turns_used;
@@ -2311,7 +2337,7 @@ mod tests {
         assert_eq!(telemetry.context_left_line(), None);
         assert_eq!(telemetry.turns_ratio(), "0 / 50");
         assert_eq!(telemetry.turns_line(), "Turns / Session Cap   0 / 50");
-        assert_eq!(telemetry.tok_per_sec_line(), None);
+        assert_eq!(telemetry.last_turn_line(), "last in — · out —");
 
         session.apply_event(
             AgentEvent::Status("refresh".to_string()),
@@ -2345,7 +2371,7 @@ mod tests {
         assert_eq!(telemetry.context_fraction(), 0.006);
         assert_eq!(telemetry.context_ratio_line(), "1.2k / 200.0k");
         assert_eq!(telemetry.elapsed_line(), "2.0s");
-        assert_eq!(telemetry.tok_per_sec_line().as_deref(), Some("100 tok/s"));
+        assert_eq!(telemetry.last_turn_line(), "last in 1.0k · out 200");
         assert_eq!(telemetry.turns_ratio(), "4 / 50");
         assert_eq!(telemetry.turns_left(), 46);
 
@@ -2367,6 +2393,30 @@ mod tests {
         assert_eq!(telemetry.context_used, 1_200);
         assert_eq!(telemetry.context_percent_line(), "0.6%");
         assert_eq!(telemetry.elapsed_line(), "3.0s");
+        assert_eq!(telemetry.last_turn_line(), "last in 1.0k · out 200");
+
+        session.apply_event(
+            AgentEvent::TurnStarted(5),
+            start + Duration::from_secs(4),
+            None,
+        );
+        assert_eq!(
+            session.snapshot().telemetry().last_turn_line(),
+            "last in — · out —"
+        );
+        session.apply_event(
+            AgentEvent::Usage(Usage {
+                input_tokens: 30,
+                output_tokens: 10,
+                cached_tokens: None,
+            }),
+            start + Duration::from_secs(5),
+            None,
+        );
+        let telemetry = session.snapshot().telemetry();
+        assert_eq!(telemetry.last_turn_line(), "last in 30 · out 10");
+        assert_eq!(telemetry.tokens_in_line(), "1.6k");
+        assert_eq!(telemetry.tokens_out_line(), "250");
     }
 
     #[test]
@@ -2390,7 +2440,7 @@ mod tests {
         assert_eq!(telemetry.context_percent_line(), "—");
         assert_eq!(telemetry.context_ratio_line(), "— / 1.0k");
         assert_eq!(telemetry.context_left_line(), None);
-        assert_eq!(telemetry.tok_per_sec_line(), None);
+        assert_eq!(telemetry.last_turn_line(), "last in — · out —");
 
         telemetry.usage_reported = true;
         assert!(telemetry.has_usage());
