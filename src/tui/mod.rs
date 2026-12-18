@@ -3680,7 +3680,7 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         return;
     }
 
-    let left = if busy {
+    let mut left = if busy {
         const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         // Reduced motion keeps a static working marker instead of animating
         // the spinner, while still telling the user the turn is live.
@@ -3728,6 +3728,17 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
             Span::styled(" files", theme::muted()),
         ])
     };
+
+    if !app.active().is_main() {
+        left.spans.push(Span::styled(
+            if footer.width >= 90 {
+                "  ·  Ctrl+W close tab"
+            } else {
+                "  ·  ^W close"
+            },
+            theme::muted(),
+        ));
+    }
 
     let right = if footer.width >= 140 {
         "Esc interrupt · Ctrl+C quit · Ctrl+K commands · Ctrl+S settings · F6 copy "
@@ -6544,6 +6555,26 @@ mod tests {
                 .nth(footer.y as usize)
                 .unwrap_or_else(|| panic!("footer row at {width}x{height}"));
             assert!(row.contains(hint), "{width}x{height}: {row}");
+        }
+    }
+
+    #[test]
+    fn footer_shows_close_tab_hint_only_for_subagent_tabs() {
+        let mut main = sample_app();
+        let main_text = draw(&mut main, 120, 40);
+        assert!(!main_text.contains("Ctrl+W close"), "{main_text}");
+
+        let mut worker = sample_app();
+        let worker_id = spawn_finished_worker(&mut worker, "footer-worker", "worker");
+        worker.activate_tab_id(worker_id);
+        worker.status = None;
+        for (width, hint) in [
+            (180, "Ctrl+W close tab"),
+            (120, "Ctrl+W close tab"),
+            (80, "^W close"),
+        ] {
+            let text = draw(&mut worker, width, 40);
+            assert!(text.contains(hint), "{width} columns: {text}");
         }
     }
 

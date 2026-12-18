@@ -1416,8 +1416,9 @@ The TUI owns:
   key while open (filter text never reaches the composer, picker, or transcript),
   closes on Esc, and dispatches the same actions as the direct shortcuts. The
   "Close tab" entry mirrors `Ctrl+W`.
-- `Ctrl+W` closes the active subagent tab. The main orchestrator tab is never
-  closable from any surface.
+- `Ctrl+W` closes the active subagent tab. The composer footer hints this
+  shortcut only while a subagent tab is active. The main orchestrator tab is
+  never closable from any surface.
 - `F3` mission control (`tui/mission.rs`): a centered overlay listing every
   agent tab as a card, plus capped completion/failure toasts for subagents.
   Selecting a card (click or Up/Down + Enter) focuses that tab and closes the
