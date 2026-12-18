@@ -38,6 +38,13 @@ pub const FAINT: Color = Color::Rgb(0x8c, 0x98, 0xab);
 pub const ACCENT: Color = Color::Rgb(0x2e, 0xe6, 0xf6);
 /// Softer accent for secondary highlights.
 pub const ACCENT_DIM: Color = Color::Rgb(0x22, 0x9d, 0xb5);
+/// Cooler, deeper accent for the human's voice in the transcript.
+///
+/// The two speakers must never share a hue: `ACCENT` belongs to Brokk's own
+/// turns, so the user gets a distinct blue-cyan that still sits inside the
+/// brand family instead of reading as a warning colour.
+pub const USER: Color = Color::Rgb(0x6d, 0xa8, 0xdc);
+
 /// Violet used for context/window telemetry.
 pub const CONTEXT: Color = Color::Rgb(0xb1, 0x8c, 0xff);
 /// Healthy / sandboxed / success.
@@ -171,6 +178,22 @@ pub fn accent_bold() -> Style {
 /// Dimmer accent used for gutters and code-adjacent chrome.
 pub fn accent_dim() -> Style {
     Style::default().fg(ACCENT_DIM)
+}
+
+/// Brokk's voice in the transcript: the brand accent, always bold so the
+/// marker and name stay legible against the body text they introduce.
+pub fn assistant() -> Style {
+    accent_bold()
+}
+
+/// The human's voice in the transcript: the cooler [`USER`] hue.
+pub fn user() -> Style {
+    Style::default().fg(USER).add_modifier(Modifier::BOLD)
+}
+
+/// The gutter that follows a user turn's body.
+pub fn user_gutter() -> Style {
+    Style::default().fg(USER)
 }
 
 pub fn healthy() -> Style {

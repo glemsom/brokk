@@ -30,6 +30,13 @@ use super::{AgentTab, BlockKind};
 use crate::attachment::Attachment;
 use crate::bash::BashOutcome;
 
+/// The glyph that marks every `bash` call. The tool card header, the compact
+/// call row, and a replayed block's expanded header all paint this one glyph.
+const TOOL_GLYPH: &str = "⌘";
+/// Columns of the dim rule that follows a speaker name. A fixed run is
+/// clipped by the frame edge, so it costs no measurement per header.
+const RULE_WIDTH: usize = 256;
+
 /// Minimum card width that keeps the header's right-edge copy action.
 const HEADER_ACTIONS_MIN_WIDTH: usize = 60;
 /// Minimum card width that keeps the retry action on a failed call.
@@ -388,7 +395,7 @@ fn append_compact_call_row(
     } = row;
     let row_index = artifact.rows.len();
     let width = width.max(1);
-    let prefix = "⌘ ";
+    let prefix = format!("{TOOL_GLYPH} ");
     let separator = " · ";
     let base = prefix.width() + separator.width() + status.width();
 
@@ -700,6 +707,101 @@ fn centered_row(mut spans: Vec<Span<'static>>, width: usize) -> TranscriptRow {
     spans_row(spans)
 }
 
+/// One voice in the transcript: the identity every block of that speaker
+/// paints.
+///
+/// A block's header shows [`Speaker::marker`] and [`Speaker::label`], and the
+/// body's rail reuses [`Speaker::gutter`], so the glyph, the name, and the rail
+/// can never disagree about who is talking. The header's copy text is the name
+/// on its own, so a drag across it copies `YOU`/`BROKK` rather than a bare
+/// glyph plus a rule of dashes.
+struct Speaker {
+    /// One-cell glyph naming the voice.
+    marker: &'static str,
+    /// Name shown after the marker; the header row's copy text.
+    label: &'static str,
+    /// Style shared by the marker and the name.
+    style: Style,
+    /// Style of the rail drawn beside the block's body.
+    gutter: Style,
+}
+
+impl Speaker {
+    fn of(kind: BlockKind, body: &str) -> Self {
+        match kind {
+            // Brokk's own turns carry the brand accent, and the answer is the
+            // content: no rail beside it.
+            BlockKind::Assistant => Self {
+                marker: "◆",
+                label: "BROKK",
+                style: theme::assistant(),
+                gutter: theme::border(),
+            },
+            // The human writes, so their voice is a cooler hue and their words
+            // stay brighter than their rail.
+            BlockKind::User => Self {
+                marker: "❯",
+                label: "YOU",
+                style: theme::user(),
+                gutter: theme::user_gutter(),
+            },
+            // The opening turn explains itself: the brand voice, with no
+            // answer to it.
+            BlockKind::Welcome => Self {
+                marker: "✦",
+                label: "BROKK",
+                style: theme::assistant(),
+                gutter: theme::border(),
+            },
+            BlockKind::Tool => Self {
+                marker: TOOL_GLYPH,
+                label: "BASH",
+                style: theme::accent_bold(),
+                gutter: theme::accent_dim(),
+            },
+            BlockKind::Error => {
+                let (marker, label) = error_kind(body);
+                Self {
+                    marker,
+                    label,
+                    style: theme::error().add_modifier(Modifier::BOLD),
+                    gutter: theme::error(),
+                }
+            }
+            BlockKind::Notice => Self {
+                marker: "•",
+                label: "NOTICE",
+                style: theme::warn().add_modifier(Modifier::BOLD),
+                gutter: theme::warn(),
+            },
+            BlockKind::Skill => Self {
+                marker: "✦",
+                label: "SKILL",
+                style: theme::context().add_modifier(Modifier::BOLD),
+                gutter: theme::context(),
+            },
+        }
+    }
+}
+
+/// Builds one speaker header: a marker, the name, and a dim rule that fills
+/// the line behind them.
+///
+/// The rule is its own span so the header still reads as a labelled section on
+/// terminals where pixel chrome hides cell backgrounds.
+fn speaker_row(marker: &str, label: &str, style: Style) -> TranscriptRow {
+    let rule = Style::default().fg(theme::BORDER).dim();
+    let mut row = TranscriptRow::from_spans(vec![
+        Span::styled(format!("{marker} "), style),
+        Span::styled(label.to_string(), style),
+        Span::styled(" ", theme::border()),
+        Span::styled("─".repeat(RULE_WIDTH), rule),
+    ]);
+    // The rule is chrome, so the header copies its name alone.
+    row.text = label.to_string();
+    row
+}
+
 const WORDMARK: [&str; 5] = [
     "  ██████  ██████   ██████  ██   ██ ██   ██  ",
     "  ██   ██ ██   ██ ██    ██ ██  ██  ██  ██   ",
@@ -827,9 +929,11 @@ pub fn welcome_rows(
     TranscriptArtifact::from_rows(rows)
 }
 
-/// Classifies an error for the block header. Provider, network, and harness
-/// failures read differently but stay calm — never a raw stack dump.
-pub(crate) fn error_heading(message: &str) -> &'static str {
+/// Classifies an error into the marker and name its speaker header paints.
+///
+/// Provider, network, and harness failures read differently but stay calm —
+/// never a raw stack dump.
+pub(crate) fn error_kind(message: &str) -> (&'static str, &'static str) {
     let lower = message.to_ascii_lowercase();
     if lower.contains("network")
         || lower.contains("connect")
@@ -838,7 +942,7 @@ pub(crate) fn error_heading(message: &str) -> &'static str {
         || lower.contains("timeout")
         || lower.contains("offline")
     {
-        "⇅ network error"
+        ("⇅", "NETWORK ERROR")
     } else if lower.contains("provider")
         || lower.contains("api ")
         || lower.contains("model")
@@ -846,15 +950,15 @@ pub(crate) fn error_heading(message: &str) -> &'static str {
         || lower.contains("unauthorized")
         || lower.contains("context window")
     {
-        "◆ provider error"
+        ("◆", "PROVIDER ERROR")
     } else if lower.contains("sandbox")
         || lower.contains("bwrap")
         || lower.contains("harness")
         || lower.contains("socket")
     {
-        "⚙ harness error"
+        ("⚙", "HARNESS ERROR")
     } else {
-        "✖ error"
+        ("✖", "ERROR")
     }
 }
 
@@ -951,53 +1055,16 @@ fn append_attachment_rows(
 }
 
 fn append_block_rows(artifact: &mut TranscriptArtifact, kind: BlockKind, body: &str, width: usize) {
-    let (header, header_style, body_style, gutter_style) = match kind {
-        BlockKind::Welcome => (
-            "✦ brokk",
-            theme::accent_bold(),
-            theme::text(),
-            theme::border(),
-        ),
-        BlockKind::User => (
-            "▸ you",
-            theme::accent_bold(),
-            theme::text(),
-            theme::accent_dim(),
-        ),
-        BlockKind::Assistant => (
-            "◆ brokk",
-            theme::accent_bold(),
-            theme::text(),
-            theme::border(),
-        ),
-        BlockKind::Tool => (
-            "⌘ bash",
-            theme::accent_bold(),
-            theme::faint(),
-            theme::accent_dim(),
-        ),
-        BlockKind::Error => (
-            error_heading(body),
-            theme::error().add_modifier(Modifier::BOLD),
-            theme::text(),
-            theme::error(),
-        ),
-        BlockKind::Notice => (
-            "• notice",
-            theme::warn().add_modifier(Modifier::BOLD),
-            theme::warn(),
-            theme::warn(),
-        ),
-        BlockKind::Skill => (
-            "✦ skill",
-            theme::context().add_modifier(Modifier::BOLD),
-            theme::context(),
-            theme::context(),
-        ),
-    };
-    artifact.rows.push(plain_row(header, header_style));
+    let speaker = Speaker::of(kind, body);
+    // Markdown is the assistant's body alone; every other block is plain text
+    // beside its speaker's rail.
+    let rich = kind == BlockKind::Assistant;
+    let body_style = if rich { theme::text() } else { theme::body() };
+    artifact
+        .rows
+        .push(speaker_row(speaker.marker, speaker.label, speaker.style));
 
-    if kind == BlockKind::Assistant {
+    if rich {
         for markdown::MarkdownRow {
             spans,
             copy,
@@ -1060,10 +1127,15 @@ fn append_block_rows(artifact: &mut TranscriptArtifact, kind: BlockKind, body: &
     } else {
         for line in body.split('\n') {
             for wrapped in wrap_text(line, width.saturating_sub(2)) {
-                artifact.rows.push(spans_row(vec![
-                    Span::styled("│ ", gutter_style),
-                    Span::styled(wrapped, body_style),
-                ]));
+                // The rail is chrome beside the words, so the row's copy text
+                // carries the words alone: a drag across a block pastes the
+                // block, not a column of `│`.
+                let mut row = spans_row(vec![
+                    Span::styled("│ ", speaker.gutter),
+                    Span::styled(wrapped.clone(), body_style),
+                ]);
+                row.text = wrapped;
+                artifact.rows.push(row);
             }
         }
     }
@@ -1241,9 +1313,12 @@ fn append_tool_card_rows(
     let mut left = Vec::new();
     match card.description_label() {
         None => {
-            let name = "⌘ bash · ";
+            let name = format!("{TOOL_GLYPH} bash · ");
             if name.width() + status_width <= left_width {
-                left.push(markdown::CardPiece::new("⌘ bash", theme::accent_bold()));
+                left.push(markdown::CardPiece::new(
+                    format!("{TOOL_GLYPH} bash"),
+                    theme::accent_bold(),
+                ));
                 left.push(markdown::CardPiece::new(" · ", theme::border()));
             }
         }
@@ -1253,11 +1328,11 @@ fn append_tool_card_rows(
             } else {
                 left_width
             };
-            let fixed = "⌘ ".width() + " · ".width() + status_width;
+            let fixed = TOOL_GLYPH.width() + " · ".width() + status_width;
             if available_left > fixed {
                 let label = markdown::clip_to_width(description, available_left - fixed);
                 left.push(markdown::CardPiece::new(
-                    format!("⌘ {label}"),
+                    format!("{TOOL_GLYPH} {label}"),
                     theme::accent_bold(),
                 ));
                 left.push(markdown::CardPiece::new(" · ", theme::border()));
@@ -1795,6 +1870,63 @@ mod tests {
             priority,
             z,
         }
+    }
+
+    /// The conversation must read as a dialogue: every block names its voice,
+    /// and the two speakers never share a hue.
+    #[test]
+    fn every_block_names_its_speaker_and_each_voice_owns_its_hue() {
+        let voices = [
+            (BlockKind::User, "❯ YOU"),
+            (BlockKind::Assistant, "◆ BROKK"),
+            (BlockKind::Welcome, "✦ BROKK"),
+            (BlockKind::Tool, "⌘ BASH"),
+            (BlockKind::Notice, "• NOTICE"),
+            (BlockKind::Skill, "✦ SKILL"),
+        ];
+        let mut hues = std::collections::HashSet::new();
+        for (kind, heading) in voices {
+            let speaker = Speaker::of(kind, "something went wrong");
+            assert_eq!(
+                format!("{} {}", speaker.marker, speaker.label),
+                heading,
+                "{kind:?} must be headed {heading}"
+            );
+            hues.insert(speaker.style.fg.unwrap());
+        }
+        // An unclassified failure keeps its own voice rather than borrowing
+        // one of the others.
+        let failure = Speaker::of(BlockKind::Error, "something went wrong");
+        assert_eq!(format!("{} {}", failure.marker, failure.label), "✖ ERROR");
+        hues.insert(failure.style.fg.unwrap());
+
+        // Only the two conversation voices must never share a hue; the
+        // machine-side blocks are deliberately quieter relatives of them.
+        let conversational = [BlockKind::User, BlockKind::Assistant]
+            .into_iter()
+            .map(|kind| Speaker::of(kind, "x").style.fg.unwrap())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            conversational.len(),
+            2,
+            "the two speakers must never share a hue: {conversational:?}"
+        );
+        assert!(
+            hues.len() >= conversational.len() + 2,
+            "every voice should stay distinct: {hues:?}"
+        );
+    }
+
+    /// A speaker's rail is chrome, not content: a drag across a block copies
+    /// the block's words, never a column of `│`.
+    #[test]
+    fn a_guttered_block_copies_its_words_without_the_rail() {
+        let mut artifact = TranscriptArtifact::default();
+        append_block_rows(&mut artifact, BlockKind::User, "fix the tests", 80);
+
+        assert_eq!(artifact.rows[0].text, "YOU");
+        assert_eq!(artifact.rows[1].text, "fix the tests");
+        assert!(artifact.rows[1].spans[0].content.starts_with('│'));
     }
 
     #[test]

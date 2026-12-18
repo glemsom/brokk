@@ -81,7 +81,7 @@ use crate::tui::trust_panel::TrustInfo;
 pub use crate::tui::tab_session::{BlockKind, QueuedMessage, TabStatus, TranscriptBlock};
 pub use crate::tui::transcript::{build_transcript_rows, tool_block_body, wrap_text};
 #[cfg(test)]
-pub(crate) use crate::tui::transcript::{error_heading, plain_row, wrap_line_spans};
+pub(crate) use crate::tui::transcript::{error_kind, plain_row, wrap_line_spans};
 
 /// A model-initiated `brokk ctl skill` activation, tagged with the session
 /// that invoked it so the rail updates the owning agent tab.
@@ -9667,15 +9667,18 @@ mod tests {
     #[test]
     fn errors_are_classified_for_calm_distinct_headers() {
         assert_eq!(
-            error_heading("network connection timed out"),
-            "⇅ network error"
+            error_kind("network connection timed out"),
+            ("⇅", "NETWORK ERROR")
         );
         assert_eq!(
-            error_heading("provider returned HTTP 500"),
-            "◆ provider error"
+            error_kind("provider returned HTTP 500"),
+            ("◆", "PROVIDER ERROR")
         );
-        assert_eq!(error_heading("sandbox failed to start"), "⚙ harness error");
-        assert_eq!(error_heading("something odd"), "✖ error");
+        assert_eq!(
+            error_kind("sandbox failed to start"),
+            ("⚙", "HARNESS ERROR")
+        );
+        assert_eq!(error_kind("something odd"), ("✖", "ERROR"));
     }
 
     #[test]
