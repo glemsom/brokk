@@ -1323,6 +1323,143 @@ mod tests {
             .any(|message| message.role == Role::System));
     }
 
+    #[tokio::test]
+    async fn turn_engine_adopts_and_rejects_model_edits_while_preserving_tail() {
+        let fixture = Fixture::new();
+        let baseline = vec![
+            ChatMessage::text(Role::User, "initial question"),
+            ChatMessage::text(Role::Assistant, "initial answer"),
+        ];
+        let state = Arc::new(Mutex::new(state_with(Conversation::from_messages(
+            baseline,
+        ))));
+        let sync_codec = ScriptedProvider::new(Vec::new());
+        let provider_config = fixture.config.read().unwrap().provider.clone();
+        {
+            let mut state = state.lock().unwrap();
+            state.working.reserialize_if_codec_changed(
+                &fixture.session,
+                &sync_codec,
+                &provider_config,
+            );
+        }
+
+        let adopted_edit = vec![
+            ChatMessage::text(Role::User, "initial question"),
+            ChatMessage::text(Role::Assistant, "initial answer"),
+            ChatMessage::text(Role::Assistant, "edited answer"),
+        ];
+        std::fs::write(
+            fixture.session.context_path(),
+            crate::working_context::encode_context_bytes(&sync_codec, &adopted_edit),
+        )
+        .unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::TextDelta("adopted reply".to_string()),
+            StreamEvent::Done,
+        ]]));
+        let adopt_requests = provider.clone();
+        let provider: Arc<dyn Provider> = provider;
+        let factory: ProviderFactory = Arc::new(move |_, _| Ok(provider.clone()));
+        let (engine, _events) = fixture.engine(state.clone(), factory);
+        engine.run_turn("follow up".to_string(), Vec::new()).await;
+
+        let history = state.lock().unwrap().working.conversation().snapshot();
+        let edited_pos = history
+            .iter()
+            .position(|message| message.content == "edited answer")
+            .expect("adopted model edit");
+        let follow_up_pos = history
+            .iter()
+            .position(|message| message.content == "follow up")
+            .expect("prompt appended after last sync");
+        assert!(
+            edited_pos < follow_up_pos,
+            "adopted edit keeps the tail after it"
+        );
+        assert!(history
+            .iter()
+            .any(|message| message.content.contains("context edit loaded")));
+        assert!(history
+            .iter()
+            .any(|message| message.content == "adopted reply"));
+        {
+            let requests = adopt_requests
+                .requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0]
+                .messages
+                .iter()
+                .any(|message| message.content == "edited answer"));
+            assert!(requests[0]
+                .messages
+                .iter()
+                .any(|message| message.content == "follow up"));
+        }
+
+        let rejected_edit = vec![ChatMessage::text(Role::Assistant, "smuggled rewrite")];
+        std::fs::write(
+            fixture.session.context_path(),
+            crate::working_context::encode_context_bytes(&sync_codec, &rejected_edit),
+        )
+        .unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::TextDelta("reply after rejection".to_string()),
+            StreamEvent::Done,
+        ]]));
+        let reject_requests = provider.clone();
+        let provider: Arc<dyn Provider> = provider;
+        let factory: ProviderFactory = Arc::new(move |_, _| Ok(provider.clone()));
+        let (engine, _events) = fixture.engine(state.clone(), factory);
+        engine
+            .run_turn("second follow up".to_string(), Vec::new())
+            .await;
+
+        let history = state.lock().unwrap().working.conversation().snapshot();
+        assert!(!history
+            .iter()
+            .any(|message| message.content == "smuggled rewrite"));
+        let second_prompt_pos = history
+            .iter()
+            .position(|message| message.content == "second follow up")
+            .expect("second prompt preserved");
+        let rejected_note_pos = history
+            .iter()
+            .position(|message| message.content.contains("context edit rejected"))
+            .expect("rejection note");
+        assert!(
+            second_prompt_pos < rejected_note_pos,
+            "the current-turn tail stays ahead of the rejection note"
+        );
+        assert!(history
+            .iter()
+            .any(|message| message.content == "edited answer"));
+        assert!(history
+            .iter()
+            .any(|message| message.content == "reply after rejection"));
+        {
+            let requests = reject_requests
+                .requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0]
+                .messages
+                .iter()
+                .any(|message| message.content == "second follow up"));
+            assert!(requests[0]
+                .messages
+                .iter()
+                .any(|message| message.content.contains("context edit rejected")));
+            assert!(!requests[0]
+                .messages
+                .iter()
+                .any(|message| message.content == "smuggled rewrite"));
+        }
+    }
+
     #[test]
     fn loop_state_marks_retries_as_the_same_turn() {
         let mut loop_state = TurnLoopState::new();

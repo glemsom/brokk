@@ -32,8 +32,8 @@ architecture as implemented; product behavior lives in
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
-| `src/working_context.rs` | editable working-context files, owned conversation history, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
-| `src/codec_identity.rs` | provider/wire-format codec identity sidecar and working-file re-serialization on identity change |
+| `src/working_context.rs` | editable working-context files plus shared crate-internal atomic-write, hashing, encoding, and context-write helpers; owned conversation history; last-good and archive snapshots; sync bookkeeping; model-edit adoption/rejection; last-good recovery including provider-rejection retry; and compaction state transitions/file effects |
+| `src/codec_identity.rs` | provider/wire-format codec identity sidecar; delegates working-file re-serialization and last-good bookkeeping to the shared context-write helper |
 | `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
@@ -357,8 +357,11 @@ through `conversation()` and performs user, assistant, tool-result, and
 system-note mutations only through the working context's narrow mutation
 methods (which wrap `Conversation`'s own mutations); it never obtains a mutable
 reference to the underlying conversation, and no lifecycle operation accepts a
-separate history argument from the caller. The file and archive helpers are
-private to the module. Every history mutation through `Conversation` advances
+separate history argument from the caller. File and archive helpers stay
+private to the module except the crate-internal atomic-write, hashing,
+encoding, and shared context-write helper (`write_context_files`) consumed by
+`codec_identity`, so working/last-good writing and warning behavior have one
+implementation. Every history mutation through `Conversation` advances
 its internal change counter, so no caller bumps a generation manually and there
 is no public generation accessor on either `Conversation` or `WorkingContext`.
 Compaction observes races against in-memory mutations only through that
@@ -489,10 +492,9 @@ stay in `src/compaction.rs`.
 ### codec_identity.rs
 
 `codec_identity` owns the provider identity sidecar (`context.codec.json`) and
-re-serializes the working file into the active codec's native schema when the
-provider name, wire format, model, or base URL changes. The working context
-delegates to a `CodecIdentityStore` and applies only the returned bookkeeping
-to its hash, saved-length, and last-good state.
+detects provider name, wire format, model, or base URL changes. The working
+context delegates to a `CodecIdentityStore` and applies only the returned
+bookkeeping to its hash, saved-length, and last-good state.
 
 ```rust
 pub struct ResyncOutcome {
@@ -513,7 +515,8 @@ impl CodecIdentityStore {
 
 A fresh store reads the sidecar lazily from disk, so provider/wire-format
 switches are detected after a crash/resume; a malformed sidecar is treated as
-stale. On change it updates the sidecar and atomically rewrites the working
+stale. On change it updates the sidecar and calls the shared
+`working_context::write_context_files` helper to atomically rewrite the working
 file in the active schema before any edit check, advancing last-good only when
 requested (no pending unverified edit) and the working-file write succeeds.
 An unchanged identity writes nothing.
@@ -526,11 +529,8 @@ context orchestrates when validation runs and turns a violation into either an
 initial-load `Corrupted` outcome or the rejection/last-good path.
 
 ```rust
-pub enum EditViolationKind { InjectedSystem, VisionDisabled, Provenance }
-
-pub struct EditViolation { /* kind + factual reason */ }
+pub struct EditViolation { /* internal kind + factual reason */ }
 impl EditViolation {
-    pub fn kind(&self) -> EditViolationKind;
     pub fn reason(&self) -> &str;
     pub fn corrupts_initial_load(&self) -> bool; // injected system or provenance
 }

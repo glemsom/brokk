@@ -1,17 +1,15 @@
-//! Edit-validation policy for decoded working-context messages.
+//! See `docs/architecture.md` (edit_validation.rs contract).
 
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, Role};
 
-/// Which policy check refused a candidate edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditViolationKind {
+enum EditViolationKind {
     InjectedSystem,
     VisionDisabled,
     Provenance,
 }
 
-/// A refused edit candidate with its user-facing factual reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditViolation {
     kind: EditViolationKind,
@@ -19,10 +17,6 @@ pub struct EditViolation {
 }
 
 impl EditViolation {
-    pub fn kind(&self) -> EditViolationKind {
-        self.kind
-    }
-
     pub fn reason(&self) -> &str {
         &self.reason
     }
@@ -38,7 +32,6 @@ impl EditViolation {
     }
 }
 
-/// Policy checks run over a decoded edit before it can be adopted.
 pub struct EditValidator {
     vision: bool,
 }
@@ -48,8 +41,6 @@ impl EditValidator {
         Self { vision }
     }
 
-    /// Checks the decoded edit itself: injected system messages and the
-    /// frozen provider vision gate.
     pub fn validate_decoded(&self, decoded: &[ChatMessage]) -> Result<(), EditViolation> {
         if decoded.iter().any(|message| {
             message.role == Role::System && !message.content.starts_with(HARNESS_PREFIX)
@@ -75,8 +66,6 @@ impl EditValidator {
         Ok(())
     }
 
-    /// Checks the candidate post-adoption history (decoded edit plus
-    /// preserved tail) against the prior history.
     pub fn validate_provenance(
         &self,
         prior: &[ChatMessage],
@@ -195,7 +184,7 @@ mod tests {
                 .validate_decoded(&smuggled)
                 .unwrap_err();
             assert_eq!(
-                violation.kind(),
+                violation.kind,
                 EditViolationKind::InjectedSystem,
                 "{wire:?}"
             );
@@ -231,7 +220,7 @@ mod tests {
                 .validate_decoded(&with_image)
                 .unwrap_err();
             assert_eq!(
-                violation.kind(),
+                violation.kind,
                 EditViolationKind::VisionDisabled,
                 "{wire:?}"
             );
@@ -263,7 +252,7 @@ mod tests {
                 let violation = EditValidator::new(true)
                     .validate_provenance(&prior, &edited)
                     .unwrap_err();
-                assert_eq!(violation.kind(), EditViolationKind::Provenance, "{wire:?}");
+                assert_eq!(violation.kind, EditViolationKind::Provenance, "{wire:?}");
                 assert!(violation
                     .reason()
                     .contains("edit would remove 1 user message(s)"));
@@ -302,7 +291,7 @@ mod tests {
             let violation = validator
                 .validate_provenance(&prior, &orphaned)
                 .unwrap_err();
-            assert_eq!(violation.kind(), EditViolationKind::Provenance, "{wire:?}");
+            assert_eq!(violation.kind, EditViolationKind::Provenance, "{wire:?}");
             assert!(violation.reason().contains("orphaned tool result"));
             assert!(violation.reason().contains("call_old"));
 
@@ -314,7 +303,7 @@ mod tests {
             let violation = validator
                 .validate_provenance(&prior, &premature)
                 .unwrap_err();
-            assert_eq!(violation.kind(), EditViolationKind::Provenance, "{wire:?}");
+            assert_eq!(violation.kind, EditViolationKind::Provenance, "{wire:?}");
             assert!(violation.reason().contains("orphaned tool result"));
             assert!(violation.reason().contains("call_old"));
         }

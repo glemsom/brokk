@@ -1,17 +1,28 @@
-//! Provider/wire-format codec identity sidecar and working-file reserialization.
+//! See `docs/architecture.md` (codec_identity.rs contract).
 
 use crate::config::{ProviderConfig, WireFormat};
 use crate::provider::ChatMessage;
 use crate::session::Session;
-use crate::working_context::{atomic_write, encode_context_bytes, hash_bytes, ContextCodec};
+use crate::working_context::{
+    atomic_write, write_context_files, ContextCodec, ContextWriteOutcome,
+};
 
-/// Bookkeeping from one working-file reserialization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResyncOutcome {
-    /// Hash of the freshly written working file, or `None` when the write failed.
+    /// `None` when the working-file write failed.
     pub working_hash: Option<u64>,
     pub history_len: usize,
     pub advanced_last_good: bool,
+}
+
+impl From<ContextWriteOutcome> for ResyncOutcome {
+    fn from(outcome: ContextWriteOutcome) -> Self {
+        Self {
+            working_hash: outcome.working_hash,
+            history_len: outcome.history_len,
+            advanced_last_good: outcome.advanced_last_good,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -33,9 +44,6 @@ impl CodecIdentityStore {
         Self::default()
     }
 
-    /// Re-serializes `history` into `codec`'s native schema and updates the
-    /// codec sidecar when the active provider identity (provider name, wire
-    /// format, model, base URL) differs from the cached or on-disk identity.
     pub fn reserialize_if_changed<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
@@ -66,37 +74,7 @@ impl CodecIdentityStore {
         self.identity = Some(identity.clone());
         write_codec_identity(session, &identity);
 
-        let bytes = encode_context_bytes(codec, history);
-        let history_len = history.len();
-        match atomic_write(&session.context_path(), &bytes) {
-            Ok(()) => {
-                let working_hash = hash_bytes(&bytes);
-                let advanced_last_good = if advance_last_good {
-                    match atomic_write(&session.context_last_good_path(), &bytes) {
-                        Ok(()) => true,
-                        Err(error) => {
-                            tracing::warn!(%error, "failed to write last-good context file");
-                            false
-                        }
-                    }
-                } else {
-                    false
-                };
-                Some(ResyncOutcome {
-                    working_hash: Some(working_hash),
-                    history_len,
-                    advanced_last_good,
-                })
-            }
-            Err(error) => {
-                tracing::warn!(%error, "failed to write editable context file");
-                Some(ResyncOutcome {
-                    working_hash: None,
-                    history_len,
-                    advanced_last_good: false,
-                })
-            }
-        }
+        Some(write_context_files(session, codec, history, advance_last_good).into())
     }
 }
 

@@ -273,14 +273,8 @@ impl WorkingContext {
     /// the live working-file hash/length bookkeeping.
     fn write_last_good<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C) {
         let history_len = self.conversation.len();
-        let bytes = encode_context_bytes(codec, self.conversation.messages());
-        match atomic_write(&session.context_last_good_path(), &bytes) {
-            Ok(()) => {
-                self.last_good_len = history_len;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "failed to write last-good context file");
-            }
+        if write_last_good_only(session, codec, self.conversation.messages()) {
+            self.last_good_len = history_len;
         }
     }
 
@@ -535,28 +529,18 @@ impl WorkingContext {
 
     /// Last-good is not advanced while an unverified model edit is pending.
     pub fn sync<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C) {
-        let history_len = self.conversation.len();
-        let bytes = encode_context_bytes(codec, self.conversation.messages());
-        let hash = hash_bytes(&bytes);
-        match atomic_write(&session.context_path(), &bytes) {
-            Ok(()) => {
-                self.file_hash = Some(hash);
-                self.saved_len = history_len;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "failed to write editable context file");
-                return;
-            }
+        let outcome = write_context_files(
+            session,
+            codec,
+            self.conversation.messages(),
+            !self.edit_pending,
+        );
+        if outcome.working_hash.is_some() {
+            self.file_hash = outcome.working_hash;
+            self.saved_len = outcome.history_len;
         }
-        if !self.edit_pending {
-            match atomic_write(&session.context_last_good_path(), &bytes) {
-                Ok(()) => {
-                    self.last_good_len = history_len;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "failed to write last-good context file");
-                }
-            }
+        if outcome.advanced_last_good {
+            self.last_good_len = outcome.history_len;
         }
     }
 
@@ -775,6 +759,62 @@ pub(crate) fn encode_context_bytes<C: ContextCodec + ?Sized>(
     let mut bytes = serde_json::to_vec_pretty(&value).unwrap_or_else(|_| fallback.to_vec());
     bytes.push(b'\n');
     bytes
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContextWriteOutcome {
+    pub(crate) working_hash: Option<u64>,
+    pub(crate) history_len: usize,
+    pub(crate) advanced_last_good: bool,
+}
+
+/// Writes the working file and, when requested, the last-good snapshot from
+/// one encoding. A working-file failure skips last-good so the snapshots never
+/// advance independently.
+pub(crate) fn write_context_files<C: ContextCodec + ?Sized>(
+    session: &Session,
+    codec: &C,
+    history: &[ChatMessage],
+    advance_last_good: bool,
+) -> ContextWriteOutcome {
+    let bytes = encode_context_bytes(codec, history);
+    let history_len = history.len();
+    let working_hash = match atomic_write(&session.context_path(), &bytes) {
+        Ok(()) => Some(hash_bytes(&bytes)),
+        Err(error) => {
+            tracing::warn!(%error, "failed to write editable context file");
+            return ContextWriteOutcome {
+                working_hash: None,
+                history_len,
+                advanced_last_good: false,
+            };
+        }
+    };
+    let advanced_last_good = advance_last_good && write_last_good_bytes(session, &bytes);
+    ContextWriteOutcome {
+        working_hash,
+        history_len,
+        advanced_last_good,
+    }
+}
+
+fn write_last_good_only<C: ContextCodec + ?Sized>(
+    session: &Session,
+    codec: &C,
+    history: &[ChatMessage],
+) -> bool {
+    let bytes = encode_context_bytes(codec, history);
+    write_last_good_bytes(session, &bytes)
+}
+
+fn write_last_good_bytes(session: &Session, bytes: &[u8]) -> bool {
+    match atomic_write(&session.context_last_good_path(), bytes) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "failed to write last-good context file");
+            false
+        }
+    }
 }
 
 #[cfg(test)]
