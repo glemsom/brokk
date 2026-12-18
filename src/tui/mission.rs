@@ -535,35 +535,29 @@ impl App {
 
     /// Handles one key while mission control owns input.
     pub fn handle_mission_key(&mut self, key: KeyEvent) -> AppAction {
-        match key.code {
-            KeyCode::Esc | KeyCode::F(3) => self.mission.close(),
-            KeyCode::Up | KeyCode::Char('p') => self.mission.move_selection(-1, self.tabs.len()),
-            KeyCode::Down | KeyCode::Char('n') => self.mission.move_selection(1, self.tabs.len()),
-            KeyCode::Home => self.mission.selected = 0,
-            KeyCode::End => {
-                self.mission.selected = self.tabs.len().saturating_sub(1);
-            }
-            KeyCode::Enter => {
-                if let Some(index) = self.mission.selected_tab(self.tabs.len()) {
-                    if let Some(id) = self.tab_id_at(index) {
-                        self.mission.close();
-                        self.activate_tab_id(id);
-                    }
-                }
-            }
-            KeyCode::Char('X') => {
-                self.close_finished_tabs();
-            }
-            KeyCode::Char('x') | KeyCode::Delete => {
-                if let Some(index) = self.mission.selected_tab(self.tabs.len()) {
-                    if let Some(id) = self.tab_id_at(index) {
-                        self.close_tab(id);
-                    }
-                }
-            }
-            _ => {}
-        }
-        AppAction::None
+        use crate::tui::input::Command;
+        let command = match key.code {
+            KeyCode::Esc | KeyCode::F(3) => Command::CloseMission,
+            KeyCode::Up | KeyCode::Char('p') => Command::MissionMove(-1),
+            KeyCode::Down | KeyCode::Char('n') => Command::MissionMove(1),
+            KeyCode::Home => Command::MissionHome,
+            KeyCode::End => Command::MissionEnd,
+            KeyCode::Enter => self
+                .mission
+                .selected_tab(self.tabs.len())
+                .and_then(|index| self.tab_id_at(index))
+                .map(Command::MissionCard)
+                .unwrap_or(Command::None),
+            KeyCode::Char('X') => Command::CloseFinishedTabs,
+            KeyCode::Char('x') | KeyCode::Delete => self
+                .mission
+                .selected_tab(self.tabs.len())
+                .and_then(|index| self.tab_id_at(index))
+                .map(Command::CloseTab)
+                .unwrap_or(Command::None),
+            _ => Command::None,
+        };
+        self.apply_command(command)
     }
 
     /// Handles one mouse event while mission control owns input. Only card

@@ -19,17 +19,13 @@ pub struct FinishedSubagent {
 
 impl App {
     pub(crate) fn apply_settings_action(&mut self, action: Option<SettingsAction>) -> AppAction {
-        match action {
-            Some(SettingsAction::Close) => {
-                self.settings = None;
-                AppAction::None
-            }
-            Some(SettingsAction::Save(config)) => {
-                self.save_settings(*config);
-                AppAction::None
-            }
-            Some(SettingsAction::None) | None => AppAction::None,
-        }
+        use crate::tui::input::Command;
+        let command = match action {
+            Some(SettingsAction::Close) => Command::CloseSettings,
+            Some(SettingsAction::Save(config)) => Command::SaveSettings(config),
+            Some(SettingsAction::None) | None => Command::None,
+        };
+        self.apply_command(command)
     }
 
     /// Persists and applies a settings config without resetting the session.

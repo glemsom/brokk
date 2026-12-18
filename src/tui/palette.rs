@@ -22,31 +22,11 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::tui::theme;
 
-/// One thing the palette can do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaletteAction {
-    NextTab,
-    PreviousTab,
-    MainTab,
-    MissionControl,
-    /// Close the active subagent tab (`Ctrl+W`).
-    CloseTab,
-    /// Copy the visible transcript rows.
-    CopyTranscript,
-    /// Copy the session GUID.
-    CopySessionId,
-    /// Copy the session temp directory.
-    CopySessionTemp,
-    ScrollTop,
-    ScrollBottom,
-    PageUp,
-    PageDown,
-    Settings,
-    Quit,
-}
+/// One thing the palette can do, shared with every other input surface.
+pub use crate::tui::input::Command as PaletteAction;
 
 /// A static palette entry: group, label, shortcut hint, and action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteEntry {
     /// Group heading the entry renders under.
     pub group: &'static str,
@@ -86,7 +66,7 @@ const ENTRIES: &[PaletteEntry] = &[
         group: "Navigation",
         label: "Close tab",
         shortcut: "Ctrl+W",
-        action: PaletteAction::CloseTab,
+        action: PaletteAction::CloseActiveTab,
     },
     PaletteEntry {
         group: "Session",
@@ -153,7 +133,7 @@ pub struct PaletteMatch {
 }
 
 /// What the palette did with one key press.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteOutcome {
     /// The key only moved the selection or edited the query.
     None,
@@ -193,7 +173,7 @@ impl CommandPalette {
         self.matches = ENTRIES
             .iter()
             .map(|entry| PaletteMatch {
-                entry: *entry,
+                entry: entry.clone(),
                 label_indices: Vec::new(),
             })
             .collect();
@@ -234,7 +214,7 @@ impl CommandPalette {
                 PaletteOutcome::None
             }
             KeyCode::Enter => match self.selected_match() {
-                Some(hit) => PaletteOutcome::Run(hit.entry.action),
+                Some(hit) => PaletteOutcome::Run(hit.entry.action.clone()),
                 None => PaletteOutcome::None,
             },
             KeyCode::Backspace => {
@@ -259,7 +239,7 @@ impl CommandPalette {
             self.matches = ENTRIES
                 .iter()
                 .map(|entry| PaletteMatch {
-                    entry: *entry,
+                    entry: entry.clone(),
                     label_indices: Vec::new(),
                 })
                 .collect();
@@ -296,7 +276,7 @@ impl CommandPalette {
         self.matches = scored
             .into_iter()
             .map(|(order, _, label_indices)| PaletteMatch {
-                entry: ENTRIES[order],
+                entry: ENTRIES[order].clone(),
                 label_indices,
             })
             .collect();
@@ -585,7 +565,7 @@ mod tests {
         assert_eq!(hit.entry.shortcut, "Ctrl+W");
         assert_eq!(
             palette.handle_key(key(KeyCode::Enter)),
-            PaletteOutcome::Run(PaletteAction::CloseTab)
+            PaletteOutcome::Run(PaletteAction::CloseActiveTab)
         );
     }
 

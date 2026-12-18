@@ -54,7 +54,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
-| `src/tui/input.rs` | modal input ownership: one decision for which surface owns key, mouse, and paste input |
+| `src/tui/input.rs` | modal input ownership and the single `Command` seam: one decision for which surface owns key, mouse, and paste input, and one dispatcher for keyboard, palette, and hitbox intents |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/tab_session.rs` | per-tab transcript session state, mutation interface, render snapshot, and render-cache revision |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
@@ -1452,6 +1452,15 @@ The TUI owns:
   transcript while an overlay is open. Paste is consumed whenever settings,
   mission control, the skill picker, or the palette owns input, so pasted text
   never leaks into the composer.
+- `tui/input.rs` also owns the single `Command` type. Direct shortcuts, palette
+  entries (`PaletteAction` is an alias), and hitbox actions (`HitboxAction` is
+  an alias) normalize to it, and `App::apply_command` performs the state
+  transition in one place, returning only the residual terminal/async outcome
+  (`Copy`, `OpenLink`, `ReadClipboard`, `Quit`, `Submit`, `InvokeSkill`).
+  `App::finish_command` is the one place a failed turn start recovers: it
+  restores the composer text, appends the error block, and sets the status for
+  both keyboard and mouse paths. Tests assert the returned command/outcome and
+  state at the `App` seam without terminal side effects.
 - `tui/controller.rs` owns settings application/persistence, subagent bridge
   routing, and queued-message dispatch to keep `tui/mod.rs` focused on layout,
   rendering, and input. Known debt: transcript rendering, layout, and input

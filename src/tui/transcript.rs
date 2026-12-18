@@ -520,39 +520,10 @@ pub enum LinkTarget {
 }
 
 /// What activating a hitbox does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HitboxAction {
-    /// Copy already-rendered plain text.
-    Copy(String),
-    OpenLink(LinkTarget),
-    /// Expand a collapsible region keyed by stable identity.
-    Expand {
-        /// Stable expansion key.
-        key: String,
-    },
-    /// Collapse a collapsible region keyed by stable identity.
-    Collapse {
-        /// Stable expansion key.
-        key: String,
-    },
-    /// Retry a failed tool call.
-    Retry {
-        /// Stable provider tool-call id.
-        call_id: String,
-    },
-    /// Switch to a tab with this stable identity.
-    ActivateTab(super::TabId),
-    FocusToast(super::mission::ToastId),
-    /// Focus a mission-control card with this stable tab identity.
-    MissionCard(super::TabId),
-    /// Close the tab with this stable identity from mission control.
-    CloseTab(super::TabId),
-    /// Open the zoom overlay for an inline attachment.
-    ZoomImage {
-        /// Stable attachment id.
-        id: String,
-    },
-}
+///
+/// Hitbox actions are commands too: activation feeds the same dispatcher as
+/// keyboard and palette input.
+pub use crate::tui::input::Command as HitboxAction;
 
 /// A clickable rectangle in either transcript or screen space.
 #[derive(Debug, Clone, PartialEq, Eq)]

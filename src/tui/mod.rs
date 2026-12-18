@@ -67,7 +67,7 @@ use crate::tui::composer::{Composer, ComposerAction};
 use crate::tui::effects::{ChromeSnapshot, ChromeState, PointerShape, TerminalChrome};
 use crate::tui::inline_images::{InlineImage, InlineImageController, ZoomImage};
 use crate::tui::mission::{MissionControl, ToastStack};
-use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
+use crate::tui::palette::{CommandPalette, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position, Selection};
 use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
@@ -360,30 +360,9 @@ pub struct LayoutAreas {
 }
 
 /// What input handling asks the event loop to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppAction {
-    /// Nothing beyond the state change.
-    None,
-    /// Quit the TUI.
-    Quit,
-    /// Copy this plain text with OSC 52.
-    Copy(String),
-    /// Start a turn with this prompt.
-    Submit(String),
-    /// Invoke a slash-command skill, passing the trailing text.
-    InvokeSkill {
-        skill: Skill,
-        /// Text typed after `/<name>`.
-        args: String,
-    },
-    /// Open a safe link through the host opener.
-    OpenLink(LinkTarget),
-    /// Ask the terminal for clipboard image data through the effects seam.
-    ReadClipboard {
-        /// MIME types to request, in preference order.
-        mime_types: Vec<String>,
-    },
-}
+///
+/// Every input surface shares the one [`input::Command`] vocabulary.
+pub use crate::tui::input::Command as AppAction;
 
 /// Transcript hitboxes that keyboard traversal can reach, ordered visually.
 fn transcript_focus_targets(hitboxes: &[Hitbox]) -> Vec<Hitbox> {
@@ -1046,106 +1025,6 @@ impl App {
         self.settings = Some(SettingsPane::new(&config));
     }
 
-    /// Runs one navigation/command action from both the palette and the
-    /// direct keyboard shortcut.
-    ///
-    /// This is the single dispatch point, so the two paths cannot diverge.
-    /// Navigation and scroll entries mutate app state directly; copy and quit
-    /// entries return the same [`AppAction`] variants their shortcuts use so
-    /// the event loop performs the side effect.
-    fn apply_app_action(&mut self, action: PaletteAction) -> AppAction {
-        match action {
-            PaletteAction::NextTab => {
-                let next = (self.active_tab + 1) % self.tabs.len();
-                self.activate_tab(next);
-                AppAction::None
-            }
-            PaletteAction::PreviousTab => {
-                let previous = if self.active_tab == 0 {
-                    self.tabs.len() - 1
-                } else {
-                    self.active_tab - 1
-                };
-                self.activate_tab(previous);
-                AppAction::None
-            }
-            PaletteAction::MainTab => {
-                self.activate_tab(0);
-                AppAction::None
-            }
-            PaletteAction::CopyTranscript => {
-                let text = self.rendered_rows.join("\n");
-                if text.is_empty() {
-                    self.set_status("nothing to copy yet", Duration::from_secs(2));
-                    AppAction::None
-                } else {
-                    let rows = self.rendered_rows.len();
-                    self.set_status(
-                        format!("✔ copied {rows} transcript rows"),
-                        Duration::from_millis(1500),
-                    );
-                    AppAction::Copy(text)
-                }
-            }
-            PaletteAction::CopySessionId => {
-                self.copy_trust_value(trust_panel::CopyField::SessionGuid)
-            }
-            PaletteAction::CopySessionTemp => {
-                self.copy_trust_value(trust_panel::CopyField::SessionTemp)
-            }
-            PaletteAction::ScrollTop => {
-                self.scroll = 0;
-                self.follow_tail = false;
-                AppAction::None
-            }
-            PaletteAction::ScrollBottom => {
-                self.scroll_to_end();
-                AppAction::None
-            }
-            PaletteAction::PageUp => {
-                let step = self.layout.main_inner.height.max(1) as isize;
-                self.scroll_by(-step);
-                AppAction::None
-            }
-            PaletteAction::PageDown => {
-                let step = self.layout.main_inner.height.max(1) as isize;
-                self.scroll_by(step);
-                AppAction::None
-            }
-            PaletteAction::Settings => {
-                self.open_settings();
-                AppAction::None
-            }
-            PaletteAction::MissionControl => {
-                self.open_mission_control();
-                AppAction::None
-            }
-            PaletteAction::CloseTab => {
-                let id = self.active().id;
-                self.close_tab(id);
-                AppAction::None
-            }
-            PaletteAction::Quit => {
-                self.quit = true;
-                AppAction::Quit
-            }
-        }
-    }
-
-    /// Copies one trust-rail provenance value and focuses it.
-    ///
-    /// Shared by the palette entries and the F6/Ctrl+Y keyboard path so their
-    /// focus and status text cannot diverge.
-    fn copy_trust_value(&mut self, field: trust_panel::CopyField) -> AppAction {
-        self.trust_copy_focus = Some(field);
-        let value = self.active_trust().copy_value(field);
-        self.set_status(
-            format!("✔ copied {}", field.label()),
-            Duration::from_millis(1500),
-        );
-        AppAction::Copy(value)
-    }
-
     /// Resets the per-view state after the active tab or its position changes.
     /// Shared by tab activation and removal so the two paths cannot diverge.
     fn reset_tab_view(&mut self, clear_images: bool, close_picker: bool) {
@@ -1355,12 +1234,13 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
+        use input::Command;
         if key.kind == crossterm::event::KeyEventKind::Release {
-            return AppAction::None;
+            return Command::None;
         }
 
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            return self.apply_app_action(PaletteAction::Quit);
+            return self.apply_command(Command::Quit);
         }
 
         match self.input_owner(input::InputKind::Key) {
@@ -1369,38 +1249,25 @@ impl App {
                 return self.apply_settings_action(action);
             }
             Some(input::InputSurface::SkillPicker) => {
-                return match self.picker.handle_key(key) {
-                    PickerAction::None => AppAction::None,
-                    PickerAction::Cancel => {
-                        self.picker.close();
-                        self.composer.set_text("");
-                        AppAction::None
-                    }
-                    PickerAction::Select(name) => {
-                        self.picker.close();
-                        self.composer.set_text(&format!("/{name} "));
-                        AppAction::None
-                    }
-                    PickerAction::Unknown(query) => {
-                        self.picker.close();
-                        self.composer.set_text(&format!("/{query}"));
-                        let message = format!("unknown skill: /{query}");
-                        self.push_block(BlockKind::Error, message.clone());
-                        self.set_status(message, Duration::from_secs(5));
-                        AppAction::None
-                    }
+                let command = match self.picker.handle_key(key) {
+                    PickerAction::None => Command::None,
+                    PickerAction::Cancel => Command::SkillPickerCancel,
+                    PickerAction::Select(name) => Command::SkillPickerSelect(name),
+                    PickerAction::Unknown(query) => Command::SkillPickerUnknown(query),
                 };
+                return self.apply_command(command);
             }
             Some(input::InputSurface::CommandPalette) => {
                 return match self.palette.handle_key(key) {
-                    PaletteOutcome::None => AppAction::None,
-                    PaletteOutcome::Close => {
-                        self.palette.close();
-                        AppAction::None
-                    }
+                    PaletteOutcome::None => Command::None,
+                    PaletteOutcome::Close => self.apply_command(Command::ClosePalette),
                     PaletteOutcome::Run(action) => {
-                        self.palette.close();
-                        self.apply_app_action(action)
+                        let closed = self.apply_command(Command::ClosePalette);
+                        if closed != Command::None {
+                            closed
+                        } else {
+                            self.apply_command(action)
+                        }
                     }
                 };
             }
@@ -1410,36 +1277,31 @@ impl App {
             Some(input::InputSurface::Zoom) | None => {}
         }
         if key.code == KeyCode::F(3) {
-            return self.apply_app_action(PaletteAction::MissionControl);
+            return self.apply_command(Command::MissionControl);
         }
 
         // Ordinary keys are composed in the composer.
         if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.autocomplete.close();
-            self.clear_inline_images();
-            self.palette.open();
-            return AppAction::None;
+            return self.apply_command(Command::OpenPalette);
         }
 
         // Ctrl+V explicitly requests clipboard image data from the terminal.
         // Bracketed text paste stays on the ordinary paste path.
         if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.set_status("reading clipboard…", Duration::from_secs(2));
-            return AppAction::ReadClipboard {
+            return self.apply_command(Command::ReadClipboard {
                 mime_types: vec![
                     "image/png".to_string(),
                     "image/jpeg".to_string(),
                     "image/gif".to_string(),
                     "image/webp".to_string(),
                 ],
-            };
+            });
         }
 
         // Ctrl+X removes the most recently attached image. It is always
         // consumed so the control key never leaks into the textarea.
         if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.remove_last_attachment();
-            return AppAction::None;
+            return self.apply_command(Command::RemoveAttachment);
         }
 
         // The `@` popup owns navigation/acceptance keys while it is open.
@@ -1447,35 +1309,32 @@ impl App {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
                 KeyCode::Esc => {
-                    self.autocomplete.close();
-                    return AppAction::None;
+                    return self.apply_command(Command::CloseAutocomplete);
                 }
                 KeyCode::Up => {
                     self.autocomplete.move_selection(-1);
-                    return AppAction::None;
+                    return Command::None;
                 }
                 KeyCode::Down => {
                     self.autocomplete.move_selection(1);
-                    return AppAction::None;
+                    return Command::None;
                 }
                 KeyCode::Char('p') if ctrl => {
                     self.autocomplete.move_selection(-1);
-                    return AppAction::None;
+                    return Command::None;
                 }
                 KeyCode::Char('n') if ctrl => {
                     self.autocomplete.move_selection(1);
-                    return AppAction::None;
+                    return Command::None;
                 }
                 KeyCode::Tab => {
-                    self.accept_autocomplete();
-                    return AppAction::None;
+                    return self.apply_command(Command::AcceptAutocomplete);
                 }
                 KeyCode::Enter
                     if !key.modifiers.contains(KeyModifiers::SHIFT)
                         && self.autocomplete.selected_match().is_some() =>
                 {
-                    self.accept_autocomplete();
-                    return AppAction::None;
+                    return self.apply_command(Command::AcceptAutocomplete);
                 }
                 _ => {}
             }
@@ -1484,7 +1343,7 @@ impl App {
         if key.code == KeyCode::F(2)
             || (key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
-            return self.apply_app_action(PaletteAction::Settings);
+            return self.apply_command(Command::Settings);
         }
 
         // Tooltips and transcript keyboard focus are dismissed before any
@@ -1494,11 +1353,11 @@ impl App {
             if self.hover_tab_index.is_some() || self.hover_tab_rect.is_some() {
                 self.hover_tab_index = None;
                 self.hover_tab_rect = None;
-                return AppAction::None;
+                return Command::None;
             }
             if self.transcript_focus.is_some() {
                 self.transcript_focus = None;
-                return AppAction::None;
+                return Command::None;
             }
         }
 
@@ -1508,11 +1367,11 @@ impl App {
             match key.code {
                 KeyCode::Left => {
                     self.move_transcript_focus(-1);
-                    return AppAction::None;
+                    return Command::None;
                 }
                 KeyCode::Right => {
                     self.move_transcript_focus(1);
-                    return AppAction::None;
+                    return Command::None;
                 }
                 _ => {}
             }
@@ -1528,49 +1387,44 @@ impl App {
 
         match key.code {
             KeyCode::PageUp => {
-                return self.apply_app_action(PaletteAction::PageUp);
+                return self.apply_command(Command::PageUp);
             }
             KeyCode::PageDown => {
-                return self.apply_app_action(PaletteAction::PageDown);
+                return self.apply_command(Command::PageDown);
             }
             KeyCode::Home => {
-                return self.apply_app_action(PaletteAction::ScrollTop);
+                return self.apply_command(Command::ScrollTop);
             }
             KeyCode::End => {
-                return self.apply_app_action(PaletteAction::ScrollBottom);
+                return self.apply_command(Command::ScrollBottom);
             }
             KeyCode::F(1) => {
-                return self.apply_app_action(PaletteAction::MainTab);
+                return self.apply_command(Command::MainTab);
             }
             KeyCode::F(6) => {
                 self.cycle_trust_copy_focus();
-                return AppAction::None;
+                return Command::None;
             }
             KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(field) = self.trust_copy_focus {
-                    return self.copy_trust_value(field);
+                    return self.apply_command(Command::CopyTrust(field));
                 }
-                return AppAction::None;
+                return Command::None;
             }
             KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return self.apply_app_action(PaletteAction::CloseTab);
+                return self.apply_command(Command::CloseActiveTab);
             }
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return self.apply_app_action(PaletteAction::NextTab);
+                return self.apply_command(Command::NextTab);
             }
             KeyCode::BackTab if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return self.apply_app_action(PaletteAction::PreviousTab);
+                return self.apply_command(Command::PreviousTab);
             }
             KeyCode::Esc => {
-                if self.zoom.take().is_some() {
-                    self.zoom_rect = None;
-                    return AppAction::None;
+                if self.zoom.is_some() {
+                    return self.apply_command(Command::CloseZoom);
                 }
-                if self.tabs[self.active_tab].session_mut().interrupt_turn() {
-                    self.chrome_interrupted = true;
-                    self.set_status("interrupting…", Duration::from_secs(2));
-                }
-                return AppAction::None;
+                return self.apply_command(Command::InterruptTurn);
             }
             _ => {}
         }
@@ -1582,8 +1436,7 @@ impl App {
             && key.modifiers.is_empty()
             && self.composer.is_empty()
         {
-            self.open_skill_picker();
-            return AppAction::None;
+            return self.apply_command(Command::OpenSkillPicker);
         }
 
         // Never start a second concurrent turn: queue the message and let the
@@ -1592,53 +1445,12 @@ impl App {
             && !key.modifiers.contains(KeyModifiers::SHIFT)
             && self.active().is_busy()
         {
-            let text = self.composer.take_text();
-            let attachments = std::mem::take(&mut self.attachments);
-            self.autocomplete.close();
-            if !text.trim().is_empty() || !attachments.is_empty() {
-                self.enqueue_message(text, attachments);
-            }
-            return AppAction::None;
+            return self.apply_command(Command::QueueComposer);
         }
 
         match self.composer.handle_key(key) {
-            ComposerAction::Handled => {
-                self.sync_autocomplete();
-                AppAction::None
-            }
-            ComposerAction::Submit(text) => {
-                self.autocomplete.close();
-                // Slash commands are a main-tab affordance. A subagent tab sends
-                // `/...` literally as follow-up text.
-                if self.active_tab == 0 && self.attachments.is_empty() {
-                    if let Some((name, args)) = parse_skill_command(&text) {
-                        return match self.resolve_skill(name) {
-                            Some(skill) => AppAction::InvokeSkill {
-                                skill,
-                                args: args.to_string(),
-                            },
-                            None => {
-                                // Unknown skill: keep the typed text, send nothing.
-                                self.composer.set_text(&text);
-                                let message = format!("unknown skill: /{name}");
-                                self.push_block(BlockKind::Error, message.clone());
-                                self.set_status(message, Duration::from_secs(5));
-                                AppAction::None
-                            }
-                        };
-                    }
-                }
-                if !text.trim().is_empty() || !self.attachments.is_empty() {
-                    let recorded = self.attachments.clone();
-                    self.tabs[self.active_tab]
-                        .session_mut()
-                        .submit_message(&text, recorded);
-                    self.scroll_to_end();
-                    AppAction::Submit(text)
-                } else {
-                    AppAction::None
-                }
-            }
+            ComposerAction::Handled => self.apply_command(Command::SyncAutocomplete),
+            ComposerAction::Submit(text) => self.apply_command(Command::Submit(text)),
         }
     }
 
@@ -2002,8 +1814,7 @@ impl App {
         // away from the tail detaches the view and reaching the tail re-attaches
         // it through [`App::scroll_by`], the rule PgUp/PgDn already follow.
         if let Some(delta) = wheel_delta(mouse.kind) {
-            self.scroll_by(delta * WHEEL_SCROLL_ROWS);
-            return AppAction::None;
+            return self.apply_command(input::Command::ScrollRows(delta * WHEEL_SCROLL_ROWS));
         }
         match self.input_owner(input::InputKind::Mouse) {
             Some(input::InputSurface::CommandPalette) | Some(input::InputSurface::SkillPicker) => {
@@ -2018,7 +1829,7 @@ impl App {
             }
             Some(input::InputSurface::Zoom) => {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                    self.close_zoom();
+                    return self.apply_command(input::Command::CloseZoom);
                 }
                 return AppAction::None;
             }
@@ -2083,13 +1894,8 @@ impl App {
                 self.selection.finish();
                 let text = selected_text(&self.rendered_rows, &self.selection);
                 if !text.is_empty() {
-                    let chars = text.chars().count();
-                    self.set_status(
-                        format!("✔ copied {chars} chars to clipboard"),
-                        Duration::from_millis(1500),
-                    );
                     self.pending_hitbox = None;
-                    return AppAction::Copy(text);
+                    return self.apply_command(input::Command::Copy(text));
                 }
                 // A press with no drag over a transcript hitbox activates it.
                 if let Some(hit) = self.pending_hitbox.take() {
@@ -2105,91 +1911,21 @@ impl App {
     }
 
     fn activate_hitbox(&mut self, hit: &Hitbox) -> AppAction {
-        match &hit.action {
+        use input::Command;
+        let command = match &hit.action {
             HitboxAction::Copy(value) => {
-                if let Some(copy) = self
+                match self
                     .trust_copy_hitboxes
                     .iter()
                     .find(|copy| copy.rect == hit.rect && copy.value == *value)
-                    .cloned()
                 {
-                    self.trust_copy_focus = Some(copy.field);
-                    self.set_status(
-                        format!("✔ copied {}", copy.field.label()),
-                        Duration::from_millis(1500),
-                    );
-                } else {
-                    let chars = value.chars().count();
-                    self.set_status(
-                        format!("✔ copied {chars} chars to clipboard"),
-                        Duration::from_millis(1500),
-                    );
+                    Some(copy) => Command::CopyTrust(copy.field),
+                    None => Command::Copy(value.clone()),
                 }
-                AppAction::Copy(value.clone())
             }
-            HitboxAction::ActivateTab(id) => {
-                self.activate_tab_id(*id);
-                AppAction::None
-            }
-            HitboxAction::Expand { key } => {
-                self.tabs[self.active_tab]
-                    .session_mut()
-                    .expand_call(key.clone());
-                if self.follow_tail {
-                    self.scroll_to_end();
-                }
-                AppAction::None
-            }
-            HitboxAction::Collapse { key } => {
-                self.tabs[self.active_tab].session_mut().collapse_call(key);
-                if self.follow_tail {
-                    self.scroll_to_end();
-                }
-                AppAction::None
-            }
-            HitboxAction::ZoomImage { id } => {
-                self.open_zoom(id);
-                AppAction::None
-            }
-            HitboxAction::OpenLink(target) => {
-                let raw = match target {
-                    LinkTarget::Url(url) => url.clone(),
-                    LinkTarget::File(path) => path.display().to_string(),
-                };
-                if crate::ctl::methods::safe_target(&raw).is_none() {
-                    self.set_status("ignored unsafe link", Duration::from_secs(4));
-                    return AppAction::None;
-                }
-                AppAction::OpenLink(target.clone())
-            }
-            HitboxAction::Retry { call_id } => self.retry_failed_call(call_id),
-            HitboxAction::MissionCard(id) => {
-                self.mission.close();
-                self.activate_tab_id(*id);
-                AppAction::None
-            }
-            HitboxAction::CloseTab(id) => {
-                self.close_tab(*id);
-                AppAction::None
-            }
-            HitboxAction::FocusToast(id) => {
-                if let Some(toast) = self.toasts.dismiss(*id) {
-                    let target = toast.target_tab;
-                    if self.tab_index(target).is_some() {
-                        self.activate_tab_id(target);
-                    } else {
-                        // The tab was auto-closed after the toast was raised.
-                        // Its answer still lives in the subagent manager.
-                        self.activate_tab(0);
-                        self.set_status(
-                            "subagent tab auto-closed · result is available to the main agent",
-                            Duration::from_secs(4),
-                        );
-                    }
-                }
-                AppAction::None
-            }
-        }
+            action => action.clone(),
+        };
+        self.apply_command(command)
     }
 
     fn hovered_copy_field(&self) -> Option<trust_panel::CopyField> {
@@ -2290,55 +2026,6 @@ impl App {
             self.pointer_shape = desired;
             effects.emit(effects::Effect::SetPointerShape(desired));
         }
-    }
-
-    /// Handles a retry request for a failed tool call.
-    ///
-    /// The UI never executes the command. It records a notice, then either
-    /// starts a normal turn with a visible user message or, if the tab became
-    /// busy after the card was drawn, enqueues the message for the existing
-    /// `Done` dispatch path. Either way the retry prompt goes through the same
-    /// `start_turn_in` loop as a typed message, so Esc cancels it normally.
-    fn retry_failed_call(&mut self, call_id: &str) -> AppAction {
-        let index = self.active_tab;
-        let Some(retry) = self.tabs[index]
-            .transcript_snapshot()
-            .retry_call(call_id)
-            .cloned()
-        else {
-            return AppAction::None;
-        };
-        let prompt = retry.prompt();
-        let notice = format!("↻ retry requested · {call_id} · {}", retry.summary());
-        {
-            let welcome = self.tabs[index].transcript_snapshot().is_welcome();
-            let session = self.tabs[index].session_mut();
-            if welcome {
-                session.remove_first_block();
-            }
-            session.push_block(BlockKind::Notice, notice.clone());
-        }
-        if index == 0 {
-            let _ = self
-                .deps
-                .session
-                .record(&crate::session::TranscriptEvent::notice(notice));
-        }
-
-        if self.tabs[index].is_busy() {
-            self.enqueue_message(prompt, Vec::new());
-            self.set_status(
-                "retry queued · dispatches when the turn ends",
-                Duration::from_secs(3),
-            );
-            return AppAction::None;
-        }
-
-        self.tabs[index]
-            .session_mut()
-            .push_user_message(prompt.clone());
-        self.scroll_to_end();
-        AppAction::Submit(prompt)
     }
 
     /// Rebuilds the frame-level registry from the transcript artifact and the
@@ -2772,47 +2459,12 @@ async fn event_loop(
             maybe = terminal_events.next() => {
                 match maybe {
                     Some(Ok(Event::Key(key))) => {
-                        match app.handle_key(key) {
-                            AppAction::Copy(text) => write_clipboard(&text)?,
-                            AppAction::OpenLink(target) => open_link(app, &target),
-                            AppAction::Submit(prompt) => {
-                                if let Err(error) = app.start_turn(prompt.clone(), ui_tx) {
-                                    app.restore_after_failed_submit(prompt);
-                                    app.push_block(BlockKind::Error, error.to_string());
-                                    app.set_status("could not start turn", Duration::from_secs(4));
-                                }
-                            }
-                            AppAction::InvokeSkill { skill, args } => {
-                                if let Err(error) = app.invoke_skill(skill, args, ui_tx) {
-                                    app.picker.close();
-                                    app.push_block(BlockKind::Error, error.to_string());
-                                    app.set_status("could not start turn", Duration::from_secs(4));
-                                }
-                            }
-                            AppAction::ReadClipboard { mime_types } => {
-                                effects.emit(effects::Effect::ReadClipboard { mime_types });
-                            }
-                            AppAction::Quit | AppAction::None => {}
-                        }
+                        let command = app.handle_key(key);
+                        dispatch_terminal_command(app, command, ui_tx, effects)?;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
-                        match app.handle_mouse(mouse) {
-                            AppAction::Copy(text) => write_clipboard(&text)?,
-                            AppAction::OpenLink(target) => open_link(app, &target),
-                            // Transcript controls (retry) submit through the
-                            // same normal-turn path as typed messages.
-                            AppAction::Submit(prompt) => {
-                                if let Err(error) = app.start_turn(prompt.clone(), ui_tx) {
-                                    app.restore_after_failed_submit(prompt);
-                                    app.push_block(BlockKind::Error, error.to_string());
-                                    app.set_status("could not start turn", Duration::from_secs(4));
-                                }
-                            }
-                            AppAction::ReadClipboard { mime_types } => {
-                                effects.emit(effects::Effect::ReadClipboard { mime_types });
-                            }
-                            AppAction::Quit | AppAction::InvokeSkill { .. } | AppAction::None => {}
-                        }
+                        let command = app.handle_mouse(mouse);
+                        dispatch_terminal_command(app, command, ui_tx, effects)?;
                     }
                     Some(Ok(Event::Paste(text))) => app.handle_paste(&text),
                     Some(Ok(Event::Resize(_, _))) => app.handle_resize(),
@@ -2856,6 +2508,27 @@ async fn event_loop(
         app.sync_chrome(effects, now);
         app.sync_link_preview(effects);
         app.tick_chrome(effects, now);
+    }
+    Ok(())
+}
+
+/// Applies the one command seam's async and terminal side effects. Shared by
+/// keyboard and mouse event arms so submit recovery has one implementation.
+fn dispatch_terminal_command(
+    app: &mut App,
+    command: AppAction,
+    ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
+    effects: &mut effects::Effects,
+) -> anyhow::Result<()> {
+    let outcome = app.finish_command(command, ui_tx);
+    match outcome {
+        AppAction::Copy(text) => write_clipboard(&text)?,
+        AppAction::OpenLink(target) => open_link(app, &target),
+        AppAction::ReadClipboard { mime_types } => {
+            effects.emit(effects::Effect::ReadClipboard { mime_types });
+        }
+        AppAction::Quit | AppAction::None => {}
+        _ => {}
     }
     Ok(())
 }
@@ -6567,7 +6240,7 @@ mod tests {
         direct.handle_key(key(KeyCode::Tab, KeyModifiers::CONTROL));
         let mut via_palette = sample_app();
         via_palette.tabs.push(AgentTab::new("sub", "subagent"));
-        via_palette.apply_app_action(PaletteAction::NextTab);
+        via_palette.apply_command(AppAction::NextTab);
         assert_eq!(direct.active_tab, via_palette.active_tab);
         assert_eq!(direct.active_tab, 1);
 
@@ -6579,7 +6252,7 @@ mod tests {
         let mut via_palette = sample_app();
         via_palette.scroll = 5;
         via_palette.follow_tail = false;
-        via_palette.apply_app_action(PaletteAction::ScrollTop);
+        via_palette.apply_command(AppAction::ScrollTop);
         assert_eq!(direct.scroll, via_palette.scroll);
         assert_eq!(direct.is_following_tail(), via_palette.is_following_tail());
 
@@ -6587,7 +6260,7 @@ mod tests {
         let mut direct = sample_app();
         let direct_action = direct.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         let mut via_palette = sample_app();
-        let palette_action = via_palette.apply_app_action(PaletteAction::Quit);
+        let palette_action = via_palette.apply_command(AppAction::Quit);
         assert_eq!(direct_action, AppAction::Quit);
         assert_eq!(direct_action, palette_action);
         assert!(direct.quit && via_palette.quit);
@@ -6597,9 +6270,49 @@ mod tests {
         direct.trust_copy_focus = Some(trust_panel::CopyField::SessionGuid);
         let direct_action = direct.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
         let mut via_palette = sample_app();
-        let palette_action = via_palette.apply_app_action(PaletteAction::CopySessionId);
+        let palette_action = via_palette.apply_command(AppAction::CopySessionId);
         assert_eq!(direct_action, palette_action);
         assert_eq!(direct.trust_copy_focus, via_palette.trust_copy_focus);
+    }
+
+    #[test]
+    fn one_command_seam_applies_keyboard_palette_and_hitbox_intents() {
+        use crate::tui::input::Command;
+
+        // Navigation intent, whether built by a key, a palette entry, or a
+        // hitbox, applies through the same command dispatcher.
+        let mut app = sample_app();
+        app.tabs.push(AgentTab::new("researcher", "subagent"));
+        assert_eq!(app.apply_command(Command::NextTab), Command::None);
+        assert_eq!(app.active_tab, 1);
+
+        let mut via_key = sample_app();
+        via_key.tabs.push(AgentTab::new("researcher", "subagent"));
+        assert_eq!(
+            via_key.handle_key(key(KeyCode::Tab, KeyModifiers::CONTROL)),
+            Command::None
+        );
+        assert_eq!(via_key.active_tab, 1);
+
+        // A transcript hitbox activation produces the same command outcome
+        // as the keyboard shortcut for the same intent.
+        let mut via_hitbox = sample_app();
+        let target = AgentTab::new("worker", "subagent");
+        let id = target.id;
+        via_hitbox.tabs.push(target);
+        let hit = Hitbox {
+            rect: ratatui::layout::Rect::new(0, 0, 2, 1),
+            action: HitboxAction::ActivateTab(id),
+            priority: PRIORITY_CONTROL,
+            z: 1,
+        };
+        assert_eq!(via_hitbox.activate_hitbox(&hit), Command::None);
+        assert_eq!(via_hitbox.active_tab, 1);
+
+        // Quit is an app-state mutation plus a terminal side-effect outcome.
+        let mut quitting = sample_app();
+        assert_eq!(quitting.apply_command(Command::Quit), Command::Quit);
+        assert!(quitting.quit);
     }
 
     #[test]
@@ -7870,6 +7583,60 @@ mod tests {
         assert_eq!(messages[0], "first");
         assert!(messages[1].contains("Command:\nfalse"), "{messages:?}");
         assert!(messages[1].contains("Failure: exit 101"), "{messages:?}");
+    }
+
+    #[tokio::test]
+    async fn failed_turn_start_recovers_through_the_single_command_seam() {
+        use crate::tui::input::Command;
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+        app.composer.insert_text("first");
+        let first = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(first, Command::Submit("first".to_string()));
+        assert_eq!(app.finish_command(first, &tx), Command::None);
+        for _ in 0..100 {
+            if provider.count() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(app.tabs[0].is_busy());
+
+        // A submit command whose turn cannot start (the tab is already busy)
+        // fails at the shared finish seam, not in the key or mouse handler.
+        let command = app.apply_command(Command::Submit("second".to_string()));
+        assert_eq!(command, Command::Submit("second".to_string()));
+        assert_eq!(app.finish_command(command, &tx), Command::None);
+
+        assert_eq!(app.composer.text(), "second", "composer text is restored");
+        let blocks = app.tabs[0].transcript_snapshot().blocks;
+        assert!(
+            !blocks
+                .iter()
+                .any(|block| block.kind == BlockKind::User && block.body == "second"),
+            "failed submit user block is undone: {blocks:?}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block.kind == BlockKind::Error
+                    && block.body.contains("already running")),
+            "the failure is surfaced: {blocks:?}"
+        );
+        assert_eq!(
+            app.status.as_ref().map(|line| line.text.as_str()),
+            Some("could not start turn")
+        );
+
+        provider.release.notify_one();
+        let _ = drain_turn(&mut app, &mut rx).await;
     }
 
     #[tokio::test]
