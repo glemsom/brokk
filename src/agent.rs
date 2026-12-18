@@ -1192,6 +1192,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_call_without_narration_is_sent_with_its_result() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::responses(vec![
+            Script::Events(vec![
+                tool_call("call-1", "echo inspected"),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("done"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider.clone());
+        let mut handle = runtime.spawn_turn("inspect".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let requests = provider.requests();
+        let input = crate::provider::responses::build_request_body("test", &requests[1]);
+        let items = input["input"].as_array().unwrap();
+        let call = items
+            .iter()
+            .position(|item| item["type"] == "function_call" && item["call_id"] == "call-1")
+            .expect("assistant function call");
+        let result = items
+            .iter()
+            .position(|item| item["type"] == "function_call_output" && item["call_id"] == "call-1")
+            .expect("function call output");
+        assert!(
+            call < result,
+            "function call must precede its output: {items:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn two_tool_calls_in_one_response_run_sequentially() {
         let harness = Harness::new(Posture::Unsafe);
         let provider = MockProvider::new(vec![

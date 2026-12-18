@@ -948,12 +948,11 @@ impl TurnEngine {
     /// results).
     fn commit_assistant_segment(&self, text: &str, interrupted: bool, calls: &[ToolCall]) {
         let trimmed = text.trim();
-        if trimmed.is_empty() && !interrupted {
-            // Nothing was said and no calls follow: no segment to commit.
+        if trimmed.is_empty() && !interrupted && calls.is_empty() {
             return;
         }
 
-        let content = if trimmed.is_empty() {
+        let content = if trimmed.is_empty() && interrupted {
             INTERRUPTED_MARKER.to_string()
         } else if interrupted {
             format!("{text}\n\n{INTERRUPTED_MARKER}")
@@ -970,9 +969,11 @@ impl TurnEngine {
         // The transcript records every committed segment, including an
         // interruption with no text (its marker is the whole record). The UI
         // is only told about text that was actually said.
-        self.params
-            .session
-            .record_or_warn(&TranscriptEvent::assistant_message(&content));
+        if !trimmed.is_empty() || interrupted {
+            self.params
+                .session
+                .record_or_warn(&TranscriptEvent::assistant_message(&content));
+        }
         if !trimmed.is_empty() {
             let _ = self
                 .events
