@@ -39,6 +39,7 @@ architecture as implemented; product behavior lives in
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
+| `src/edit_validation.rs` | edit-validation policy over decoded messages: injected-system, vision-gate, and provenance checks |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine |
 | `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, isolated compaction summary call and retry disposition |
@@ -378,8 +379,9 @@ compaction archive when it wins the compaction race.
 
 `adopt_edit_if_changed` owns model-edit detection, adoption, and rejection. It
 reads a changed working file (never decoding unchanged bytes), decodes with
-the active codec, and enforces the frozen `vision` flag by rejecting edits
-whose decoded messages carry image attachments. A valid edit first archives
+the active codec, and delegates injected-system, vision-gate, and provenance
+policy to `EditValidator`, rejecting edits whose decoded messages carry image
+attachments while vision is disabled or that violate those checks. A valid edit first archives
 the pre-adoption history it is replacing with the existing atomic archive
 writer in the active codec schema, at `Session::context_archive_path`
 (`context.archive-<id>.json` in the session directory). Mid-session the
@@ -480,6 +482,40 @@ plus the kept recent tail, advances the conversation change counter, clears
 rewrites the working and last-good files through `sync`. The pure
 planner/serializer/validator/formatter
 stay in `src/compaction.rs`.
+
+### edit_validation.rs
+
+`edit_validation` owns the pure edit-validation policy over decoded
+`ChatMessage`s; it never reads files or assumes a wire format. The working
+context orchestrates when validation runs and turns a violation into either an
+initial-load `Corrupted` outcome or the rejection/last-good path.
+
+```rust
+pub enum EditViolationKind { InjectedSystem, VisionDisabled, Provenance }
+
+pub struct EditViolation { /* kind + factual reason */ }
+impl EditViolation {
+    pub fn kind(&self) -> EditViolationKind;
+    pub fn reason(&self) -> &str;
+    pub fn corrupts_initial_load(&self) -> bool; // injected system or provenance
+}
+
+pub struct EditValidator { /* frozen vision flag */ }
+impl EditValidator {
+    pub fn new(vision: bool) -> Self;
+    pub fn validate_decoded(&self, decoded: &[ChatMessage]) -> Result<(), EditViolation>;
+    pub fn validate_provenance(
+        &self, prior: &[ChatMessage], candidate: &[ChatMessage],
+    ) -> Result<(), EditViolation>;
+}
+```
+
+`validate_decoded` rejects decoded edits containing a non-harness
+`Role::System` message or, when `vision` is false, any image attachments.
+`validate_provenance` rejects candidates that drop/rewrite prior user messages
+or orphan tool results, while still allowing paired assistant-tool pruning.
+Both checks operate on decoded native messages and therefore cover both Chat
+and Responses wire formats.
 
 ### attachment.rs
 

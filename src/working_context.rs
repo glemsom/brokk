@@ -3,6 +3,7 @@
 use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{ProviderConfig, WireFormat};
 use crate::conversation::Conversation;
+use crate::edit_validation::EditValidator;
 use crate::estimator::estimate_messages_tokens;
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{
@@ -313,26 +314,14 @@ impl WorkingContext {
 
         match codec.decode_context(&bytes) {
             Ok(messages) => {
-                if messages.iter().any(is_injected_system_message) {
-                    let reason = "a system-role message was not authored by the harness; only [harness] system notes are allowed";
-                    if initial_load {
+                let validator = EditValidator::new(vision);
+                if let Err(violation) = validator.validate_decoded(&messages) {
+                    if initial_load && violation.corrupts_initial_load() {
                         return EditOutcome::Corrupted {
-                            reason: reason.to_string(),
+                            reason: violation.reason().to_string(),
                         };
                     }
-                    self.reject_edit(session, codec, reason);
-                    return EditOutcome::Rejected;
-                }
-                if !vision
-                    && messages
-                        .iter()
-                        .any(|message| !message.attachments.is_empty())
-                {
-                    self.reject_edit(
-                        session,
-                        codec,
-                        "vision is disabled for this provider; image parts are not allowed",
-                    );
+                    self.reject_edit(session, codec, violation.reason());
                     return EditOutcome::Rejected;
                 }
                 let loaded = messages.len();
@@ -367,11 +356,13 @@ impl WorkingContext {
                 let prior = persisted_baseline
                     .as_deref()
                     .unwrap_or_else(|| self.conversation.messages());
-                if let Err(reason) = validate_edit_provenance(prior, &candidate) {
+                if let Err(violation) = validator.validate_provenance(prior, &candidate) {
                     if initial_load {
-                        return EditOutcome::Corrupted { reason };
+                        return EditOutcome::Corrupted {
+                            reason: violation.reason().to_string(),
+                        };
                     }
-                    self.reject_edit(session, codec, &reason);
+                    self.reject_edit(session, codec, violation.reason());
                     return EditOutcome::Rejected;
                 }
                 if let Err(error) = write_archive(session, prior, codec) {
@@ -814,61 +805,6 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&temp);
     }
     result
-}
-
-fn is_injected_system_message(message: &ChatMessage) -> bool {
-    message.role == Role::System && !message.content.starts_with(HARNESS_PREFIX)
-}
-
-/// Rejects rewrites that erase user turns or orphan tool results. Assistant
-/// and paired tool turns remain freely prunable.
-fn validate_edit_provenance(prior: &[ChatMessage], edited: &[ChatMessage]) -> Result<(), String> {
-    let mut prior_users: std::collections::BTreeMap<&str, usize> =
-        std::collections::BTreeMap::new();
-    for message in prior.iter().filter(|message| message.role == Role::User) {
-        *prior_users.entry(message.content.as_str()).or_default() += 1;
-    }
-    let mut edited_users: std::collections::BTreeMap<&str, usize> =
-        std::collections::BTreeMap::new();
-    for message in edited.iter().filter(|message| message.role == Role::User) {
-        *edited_users.entry(message.content.as_str()).or_default() += 1;
-    }
-    let mut total_lost = 0usize;
-    for (content, count) in prior_users {
-        let kept = edited_users.get(content).copied().unwrap_or(0);
-        if kept < count {
-            total_lost += count - kept;
-        }
-    }
-    if total_lost > 0 {
-        return Err(format!(
-            "edit would remove {total_lost} user message(s) from the working context; user messages must be preserved"
-        ));
-    }
-
-    let mut seen_calls = std::collections::BTreeSet::<&str>::new();
-    let mut orphaned = Vec::new();
-    for message in edited {
-        if message.role == Role::Assistant {
-            for call in &message.tool_calls {
-                seen_calls.insert(call.id.as_str());
-            }
-        } else if message.role == Role::Tool {
-            match message.tool_call_id.as_deref() {
-                Some(id) if seen_calls.contains(id) => {}
-                Some(id) => orphaned.push(id.to_string()),
-                None => orphaned.push("<missing>".to_string()),
-            }
-        }
-    }
-    if !orphaned.is_empty() {
-        return Err(format!(
-            "edit leaves {} orphaned tool result(s) referencing call id(s) {} with no preceding matching assistant tool call; tool calls and their results must be pruned together",
-            orphaned.len(),
-            orphaned.join(", ")
-        ));
-    }
-    Ok(())
 }
 
 fn encode_context_bytes<C: ContextCodec + ?Sized>(codec: &C, history: &[ChatMessage]) -> Vec<u8> {

@@ -8,6 +8,7 @@ pub mod compaction;
 pub mod config;
 pub mod conversation;
 pub mod ctl;
+pub mod edit_validation;
 pub mod error;
 pub mod estimator;
 pub mod instructions;
