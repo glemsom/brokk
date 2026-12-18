@@ -14,7 +14,7 @@ expression: text
             Enter send  ·  @ files  ·  / skills             
                                                             
          workspace  /tmp/brokk-tui-tests/workspace          
-               sandbox  bubblewrap · isolated               
+              sandbox  bubblewrap · read-only               
                                                             
                                                             
                                                             

@@ -16,7 +16,7 @@ expression: text
 │                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││
 │                 Enter send    @ files    / skills    ⇧Enter newline                  │  ││Writable  workspace + tmp ││
 │                                                                                      │  │╰──────────────────────────╯│
-│   workspace  /tmp/br╭ ⚑ mission control · 3 agents ────────────────────────────────────────────╮                     │
+│workspace  /home/glem╭ ⚑ mission control · 3 agents ────────────────────────────────────────────╮                     │
 │                     │▸ main (main orchestrator)                                            idle│ETRY · main ────────╮│
 │                     │  turns 2 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │ gpt-5              ││
 │                     │  last  Brokk is ready.                                                   │T               0.0%││
@@ -24,7 +24,7 @@ expression: text
 │                     │  turns 0 / 250 · tokens in 2.0k out 90 · elapsed 2.5s                    │▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
 │                     │  last  worker 1 result line                                              │  2 / 250 · 248 left││
 │                     │  worker2 (subagent)                                                done ×│▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
-│                     │  turns 0 / 250 · tokens in 4.0k out 180 · elapsed 3.5s                   │0k · out 1.4k       ││
+│                     │  turns 0 / 250 · tokens in 4.0k out 180 · elapsed 3.5s                   │n 22.0k · out 1.4k  ││
 │                     │  last  worker 2 result line                                              │                    ││
 │                     ╰ ↑↓ select · Enter focus · x/Delete/× close · X close finished · Esc ─────╯────────────────────╯│
 │                                                                                      │  │╭ SESSION & VCS PROVENANCE ╮│

@@ -3205,6 +3205,9 @@ mod tests {
             .session_mut()
             .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
         app.trust.git_branch = "main".to_string();
+        // The splash prints the workspace path; pin it so snapshots survive
+        // running under the sandbox, where the real temp path is session-scoped.
+        app.deps.workspace = PathBuf::from("/tmp/brokk-tui-tests/workspace");
         app
     }
 

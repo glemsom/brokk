@@ -4,7 +4,7 @@ expression: "draw(&mut expanded_narrow, 60, 24)"
 ---
   ▸ main                                                    
 ╭──────────────────────────────────────────────────────────╮
-│  ╭─ ⌘ Discard all local changes a… · ✓ exit 0 · 0.4s ─╮  │
+│  ╭─ ⌘ Discard all local changes an… · ✓ exit 0 · 0.… ─╮  │
 │  │ $ git reset --hard origin/main                     │  │
 │  │                                                    │  │
 │  │ output line 0                                      │  │

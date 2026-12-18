@@ -861,8 +861,10 @@ pub fn welcome_rows(
     };
     rows.push(centered_row(hints.spans, width));
     rows.push(blank_row());
+    // The sandbox guarantee is write-scope, not isolation: the host root is
+    // read-only, but network, processes, and host reads are not hidden.
     let posture_text = if posture.eq_ignore_ascii_case("bubblewrap") {
-        "bubblewrap · isolated"
+        "bubblewrap · read-only"
     } else {
         "unsafe · no sandbox"
     };
