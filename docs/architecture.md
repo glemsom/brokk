@@ -1532,10 +1532,17 @@ The TUI owns:
 
 `tui/effects.rs` is the only place that turns intent into non-cell escape
 sequences. Render code and modules emit `Effect` values; they never write raw
-escapes. `Effects` gates each effect on the probed `Capabilities` and on
-`manage_colors`, then hands it to an `EffectSink`. Production uses
-`TerminalSink` (stdout); tests use `RecordingSink` and assert exact sequences
-through the pure `sequence_for(&Effect, &Capabilities)` builder.
+escapes. `Effects::new` takes an explicit resolved `PixelMode`; `Effects` gates
+each effect on the probed `Capabilities`, that `PixelMode`, and `manage_colors`,
+then hands it to an `EffectSink`. Production uses `TerminalSink` (stdout); tests
+use `RecordingSink` and assert exact sequences through the pure
+`sequence_for(&Effect, &Capabilities, PixelMode)` builder. One shared support
+predicate feeds both `sequence_for` and `Effects::emit`. `Effects` keeps no
+independent graphics-enabled flag: `TerminalGuard::enter` receives the
+configured `GraphicsMode` policy and resolves it at construction and when
+probed capabilities arrive, and every frame's flush hands the seam the frame's
+resolved `PixelMode`, so policy and capability cannot drift between planning and
+emission.
 
 Graphics intent is structured (`Effect::Graphics(GraphicsEffect::{Transmit,
 Place, Delete, DeletePlacement})` with `GraphicsPlacement::{Absolute, Sliced,
@@ -1579,15 +1586,35 @@ family (Kitty/Ghostty) because the protocol has no independent query; they are
 recorded as advisory, not inferred from unrelated replies. Empty, malformed, or
 timed-out replies degrade to `Capabilities::text_only()` (the detected
 multiplexer is still recorded) and are logged through `tracing` without the raw
-replies, so no secrets leak. `is_graphics_usable()` is `kitty_graphics &&
-multiplexer.is_none()`.
+replies, so no secrets leak. `is_graphics_usable()` is `kitty_graphics && multiplexer.is_none()`.
+
+```rust
+pub enum PixelMode { Active, TextOnly }
+impl PixelMode {
+    pub fn resolve(policy: GraphicsMode, caps: &Capabilities) -> Self;
+    pub fn is_active(self) -> bool;
+}
+```
+
+`PixelMode` is the one resolved pixel gate: policy (`terminal.graphics ==
+Auto`) AND usable capability. `App::render` resolves it once per frame and
+passes the decision to every render helper (shell, top rail, main transcript,
+zoom, composer, chrome planning, and inline images), so no render site
+re-derives the conjunction. `ChromeController::update`/`update_face` and
+`InlineImageController::update_inline`/`update_zoom` take that `PixelMode`
+instead of re-checking capabilities, and `flush_graphics` hands the resolved
+decision to the effects seam each frame/flush.
 
 The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 `EndSynchronizedOutput` when the profile supports it. The clean-exit guard and
 panic hook both run the same idempotent cleanup: default fg/bg restore, ANSI
 palette / cursor / selection restore to the exact captured originals (or a
-terminal reset sequence when the query did not answer), and `CleanupGraphics`
-(a no-op until graphics placements exist). Running cleanup twice is safe.
+terminal reset sequence when the query did not answer), and `CleanupGraphics`,
+all gated by the same resolved `PixelMode` so graphics-off policy or unusable
+capabilities emit no graphics cleanup escape. `TerminalGuard` resolves that mode
+from the configured policy and probed capabilities, and each frame syncs it
+into the guard's panic state, so a live graphics-off toggle also suppresses
+panic teardown graphics. Running cleanup twice is safe.
 
 Terminal chrome is a small state machine in `tui/effects.rs` rather than render
 code. `App::chrome_state()` derives one of `Idle`, `Thinking`, `BashRunning`,
@@ -1617,14 +1644,15 @@ effects on `Capabilities`, while title/notification sequences are best-effort
 informational escapes that text-only terminals ignore.
 
 The configuration policy is a separate gate from the probed capability profile.
-`terminal.graphics = "off"` omits the Kitty graphics query at startup, suppresses
-`Effect::Graphics`/`Effect::CleanupGraphics` even on a capable terminal, and makes
-`App` plan no shell chrome, inline image, zoom, or face placement. Saving the
-toggle takes effect live: turning it off lets the next frame delete existing
-placements before suppression starts, and turning it on reuses the already-probed
-profile after the normal chrome debounce, so no restart is needed. A terminal in
-tmux/zellij uses the same text path because the multiplexer keeps
-`is_graphics_usable()` false. `terminal.motion = "reduced"` freezes the busy
+`terminal.graphics = "off"` omits the Kitty graphics query at startup, supplies
+`PixelMode::TextOnly` so `Effect::Graphics`/`Effect::CleanupGraphics` are
+suppressed even on a capable terminal, and makes `App` plan no shell chrome,
+inline image, zoom, or face placement. Saving the toggle takes effect live on
+the next frame's resolved `PixelMode`: turning it off lets that frame's flush
+emit its teardown deletes before pinning the effects seam to `TextOnly`, and
+turning it on reuses the already-probed profile after the normal chrome
+debounce, so no restart is needed. A terminal in tmux/zellij uses the same text
+path because the multiplexer keeps `is_graphics_usable()` false. `terminal.motion = "reduced"` freezes the busy
 spinner (the last glyph stays put instead of animating); it does not change
 transcript layout, streaming, or image placement. `terminal.notifications` is
 read from the shared config on each chrome snapshot, so disabling it stops
@@ -1789,13 +1817,16 @@ Identifier and cache rules:
 
 Integration rules:
 
-- `App` holds the controller plus the probed `Capabilities`. `render` re-plans
-  chrome after layout; the event loop drains `take_effects()` and emits each as
-  `Effect::Graphics` *after* `terminal.draw` and before ending synchronized
-  output. Render code never writes escapes.
-- With graphics off (policy) or unusable (capability/multiplexer) the controller
-  holds no placements and emits nothing; every surface keeps its existing text
-  layout and border. The two gates are independent, so a capable terminal can be
+- `App` holds the controllers, the probed `Capabilities`, and the frame's
+  resolved `PixelMode`. `render` resolves the mode once, re-plans chrome after
+  layout, and passes the same decision to both controllers; the event loop
+  drains `take_effects()` and emits each as `Effect::Graphics` *after*
+  `terminal.draw` and before ending synchronized output. Render code never
+  writes escapes.
+- With `PixelMode::TextOnly` (graphics policy off or unusable
+  capability/multiplexer) the controller holds no placements and emits nothing;
+  every surface keeps its existing text layout and border. Policy and
+  capability resolve together once per frame, so a capable terminal can be
   configured off and re-enabled without a restart.
 - The trust-rail face is placed through this same layer
   (`ChromeController::update_face`, key `chrome:face`, z=-3) using the embedded
@@ -2448,8 +2479,10 @@ busy glow.
   Auto-close covers all three config modes, inactive and deferred active tabs,
   follow-up cancellation, queued turns, failed/cancelled turns, and toast
   fallback to main.
-- Degradation regressions: graphics off on a capable profile, runtime
-  graphics re-enable, reduced motion spinner, live color-management toggles,
+- Degradation regressions: resolved `PixelMode` gate across controller, inline
+  image, and effects surfaces, graphics off/on live toggles (including
+  turn-off teardown, pre-first-frame cleanup, live panic-state sync, and
+  post-off suppression), reduced motion spinner, live color-management toggles,
   notification gating/rate limiting, image culling/cache reuse, overlay chrome
   replacement/restore, and cleanup idempotence (including no graphics escape on
   a text-only profile).

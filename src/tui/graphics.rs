@@ -14,9 +14,9 @@
 //! Safety rules:
 //! - Every sequence is built by a pure function, so tests assert exact bytes.
 //! - All builders use `q=2` (no terminal replies).
-//! - [`ChromeController`] does nothing when `capabilities.is_graphics_usable()`
-//!   is false, so text-only terminals and multiplexers keep the existing rail
-//!   with no pixel escapes.
+//! - [`ChromeController`] does nothing when the resolved pixel mode is
+//!   `TextOnly`, so text-only terminals and multiplexers keep the existing
+//!   rail with no pixel escapes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
@@ -28,7 +28,7 @@ use std::sync::{
 use ratatui::layout::Rect;
 
 use super::effects::{
-    Capabilities, CellSize, Effect, GraphicsEffect, GraphicsPlacement, ImageSourceRect,
+    CellSize, Effect, GraphicsEffect, GraphicsPlacement, ImageSourceRect, PixelMode,
 };
 use super::inline_images::fit_cells;
 use super::theme;
@@ -1711,11 +1711,12 @@ impl ChromeController {
 
     /// Requests the desired chrome for this frame.
     ///
-    /// `None` (or unusable capabilities) removes every placement immediately.
-    /// A changed spec is held for [`DEBOUNCE_FRAMES`] stable frames before the
-    /// PNG is regenerated, so a drag-resize never paints stretched chrome.
-    pub fn update(&mut self, spec: Option<ChromeSpec>, caps: &Capabilities) {
-        if !caps.is_graphics_usable() {
+    /// `TextOnly` (including unusable capabilities) removes every placement
+    /// immediately. A changed spec is held for [`DEBOUNCE_FRAMES`] stable
+    /// frames before the PNG is regenerated, so a drag-resize never paints
+    /// stretched chrome.
+    pub fn update(&mut self, spec: Option<ChromeSpec>, pixel_mode: PixelMode) {
+        if !pixel_mode.is_active() {
             self.hide();
             return;
         }
@@ -1756,17 +1757,17 @@ impl ChromeController {
     /// Places the trust-rail face through the same graphics layer as chrome.
     ///
     /// The embedded PNG bytes are loaded here (never by render code), the
-    /// placement sits at `z = -3` so ordinary cells still own text, and an
-    /// unusable profile removes any previous face so the text placeholder
+    /// placement sits at `z = -3` so ordinary cells still own text, and a
+    /// `TextOnly` mode removes any previous face so the text placeholder
     /// remains the fallback.
     ///
     /// `rect` is the rail rows reserved for the portrait, not the image size:
     /// the image is fitted inside it with its aspect ratio intact and centred,
     /// so a wide rail never stretches the face across the full width.
-    pub fn update_face(&mut self, rect: Option<Rect>, caps: &Capabilities) {
+    pub fn update_face(&mut self, rect: Option<Rect>, pixel_mode: PixelMode) {
         let key = GraphicKey::new(CHROME_FACE_KEY);
         match rect {
-            Some(rect) if caps.is_graphics_usable() && rect.width > 0 && rect.height > 0 => {
+            Some(rect) if pixel_mode.is_active() && rect.width > 0 && rect.height > 0 => {
                 let (w, h) = fit_cells(
                     assets::FACE_WIDTH,
                     assets::FACE_HEIGHT,
@@ -1870,7 +1871,10 @@ impl ChromeController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::effects::{Capabilities, RecordingSink};
+    use crate::tui::effects::{
+        active_test_pixel_mode as active_mode, text_test_pixel_mode as text_mode, Capabilities,
+        RecordingSink,
+    };
 
     fn key(name: &str) -> GraphicKey {
         GraphicKey::new(name)
@@ -1888,8 +1892,12 @@ mod tests {
     }
 
     fn graphics_text(effect: &GraphicsEffect) -> String {
-        crate::tui::effects::sequence_for(&Effect::Graphics(effect.clone()), &graphical_caps())
-            .unwrap_or_default()
+        crate::tui::effects::sequence_for(
+            &Effect::Graphics(effect.clone()),
+            &graphical_caps(),
+            active_mode(),
+        )
+        .unwrap_or_default()
     }
 
     fn spec(width: u16, height: u16) -> ChromeSpec {
@@ -2162,7 +2170,8 @@ mod tests {
             id: 7,
             png: vec![0u8; 6000],
         });
-        let joined = crate::tui::effects::sequence_for(&effect, &graphical_caps()).unwrap();
+        let joined =
+            crate::tui::effects::sequence_for(&effect, &graphical_caps(), active_mode()).unwrap();
         let sequences: Vec<&str> = joined
             .split_inclusive("\x1b\\")
             .filter(|part| !part.is_empty())
@@ -2191,7 +2200,8 @@ mod tests {
             z: -1,
             mode: absolute(20, 10, 30, 8).to_graphics(),
         });
-        let sequence = crate::tui::effects::sequence_for(&effect, &graphical_caps()).unwrap();
+        let sequence =
+            crate::tui::effects::sequence_for(&effect, &graphical_caps(), active_mode()).unwrap();
         assert!(
             sequence.contains("\x1b[11;21H"),
             "moves to the cell: {sequence}"
@@ -2220,7 +2230,8 @@ mod tests {
             z: 0,
             mode: mode.to_graphics(),
         });
-        let sequence = crate::tui::effects::sequence_for(&effect, &graphical_caps()).unwrap();
+        let sequence =
+            crate::tui::effects::sequence_for(&effect, &graphical_caps(), active_mode()).unwrap();
         assert!(
             sequence.contains("\x1b[7;5H"),
             "moves to the cell: {sequence}"
@@ -2236,7 +2247,7 @@ mod tests {
     fn delete_and_clear_sequences_are_quiet() {
         let delete = Effect::Graphics(GraphicsEffect::Delete { id: 9 });
         assert_eq!(
-            crate::tui::effects::sequence_for(&delete, &graphical_caps()).as_deref(),
+            crate::tui::effects::sequence_for(&delete, &graphical_caps(), active_mode()).as_deref(),
             Some("\x1b_Ga=d,d=i,i=9,q=2\x1b\\")
         );
     }
@@ -2246,7 +2257,7 @@ mod tests {
         let mut controller = ChromeController::default();
         let rect = Rect::new(80, 2, 20, 8);
 
-        controller.update_face(Some(rect), &Capabilities::text_only());
+        controller.update_face(Some(rect), text_mode());
         assert!(
             controller.take_effects().is_empty(),
             "text-only terminals never plan a pixel face"
@@ -2256,7 +2267,7 @@ mod tests {
             .placements()
             .all(|placement| placement.key.0 != CHROME_FACE_KEY));
 
-        controller.update_face(Some(rect), &graphical_caps());
+        controller.update_face(Some(rect), active_mode());
         let face = controller
             .layer()
             .placements()
@@ -2299,11 +2310,11 @@ mod tests {
 
         // Re-planning the same rectangle reuses the id and emits nothing.
         controller.take_effects();
-        controller.update_face(Some(rect), &graphical_caps());
+        controller.update_face(Some(rect), active_mode());
         assert!(controller.take_effects().is_empty());
 
         // Losing graphics removes the placement; the text fallback takes over.
-        controller.update_face(None, &graphical_caps());
+        controller.update_face(None, active_mode());
         assert!(controller
             .layer()
             .placements()
@@ -2321,7 +2332,7 @@ mod tests {
         // A wide, short reservation was the stretched case: the old code
         // filled it edge to edge, distorting the portrait horizontally.
         let rect = Rect::new(80, 2, 24, 8);
-        controller.update_face(Some(rect), &graphical_caps());
+        controller.update_face(Some(rect), active_mode());
         let face = controller
             .layer()
             .placements()
@@ -2350,21 +2361,57 @@ mod tests {
     }
 
     #[test]
+    fn chrome_controller_consumes_resolved_pixel_mode() {
+        let caps = graphical_caps();
+        let active =
+            crate::tui::effects::PixelMode::resolve(crate::config::GraphicsMode::Auto, &caps);
+        let policy_off =
+            crate::tui::effects::PixelMode::resolve(crate::config::GraphicsMode::Off, &caps);
+        let rect = Rect::new(80, 2, 20, 8);
+
+        let mut controller = ChromeController::default();
+        controller.update(Some(spec(40, 20)), policy_off);
+        controller.update(Some(spec(40, 20)), policy_off);
+        controller.update_face(Some(rect), policy_off);
+        assert_eq!(
+            controller.layer().placement_count(),
+            0,
+            "resolved TextOnly suppresses chrome even on capable caps"
+        );
+        assert!(
+            controller
+                .layer()
+                .placements()
+                .all(|placement| placement.key.0 != CHROME_FACE_KEY),
+            "resolved TextOnly suppresses the face even on capable caps"
+        );
+
+        controller.update(Some(spec(40, 20)), active);
+        controller.update(Some(spec(40, 20)), active);
+        controller.update_face(Some(rect), active);
+        assert_eq!(controller.layer().placement_count(), 2);
+        assert!(controller
+            .layer()
+            .placements()
+            .any(|placement| placement.key.0 == CHROME_FACE_KEY));
+    }
+
+    #[test]
     fn chrome_controller_no_ops_when_graphics_are_unusable() {
         let mut controller = ChromeController::default();
-        controller.update(Some(spec(40, 20)), &Capabilities::text_only());
+        controller.update(Some(spec(40, 20)), text_mode());
         assert_eq!(controller.layer().placement_count(), 0);
         assert!(controller.take_effects().is_empty());
 
-        controller.update(Some(spec(40, 20)), &graphical_caps());
+        controller.update(Some(spec(40, 20)), active_mode());
         assert_eq!(controller.layer().placement_count(), 0, "debounce");
-        controller.update(Some(spec(40, 20)), &graphical_caps());
+        controller.update(Some(spec(40, 20)), active_mode());
         assert_eq!(controller.layer().placement_count(), 1);
         assert!(!controller.take_effects().is_empty());
 
         // Going text-only removes the placement without emitting pixel work
         // through the controller (the effects seam handles global cleanup).
-        controller.update(Some(spec(40, 20)), &Capabilities::text_only());
+        controller.update(Some(spec(40, 20)), text_mode());
         assert_eq!(controller.layer().placement_count(), 0);
     }
 
@@ -2375,8 +2422,8 @@ mod tests {
         controller.revalidate(Rect::new(0, 0, 120, 40));
         assert!(controller.take_effects().is_empty());
 
-        controller.update(Some(spec(40, 20)), &graphical_caps());
-        controller.update(Some(spec(40, 20)), &graphical_caps());
+        controller.update(Some(spec(40, 20)), active_mode());
+        controller.update(Some(spec(40, 20)), active_mode());
         assert!(controller.is_applied());
         controller.take_effects();
         let applied: Vec<_> = controller
@@ -2406,7 +2453,7 @@ mod tests {
         assert_eq!(places, applied, "the applied plan is re-placed as it was");
 
         // Once hidden there is no applied plan, so a clear re-places nothing.
-        controller.update(None, &graphical_caps());
+        controller.update(None, active_mode());
         controller.take_effects();
         controller.revalidate(Rect::new(0, 0, 120, 40));
         assert!(controller.take_effects().is_empty());
@@ -2415,8 +2462,8 @@ mod tests {
     #[test]
     fn chrome_controller_does_not_revalidate_a_stale_viewport() {
         let mut controller = ChromeController::default();
-        controller.update(Some(spec(40, 20)), &graphical_caps());
-        controller.update(Some(spec(40, 20)), &graphical_caps());
+        controller.update(Some(spec(40, 20)), active_mode());
+        controller.update(Some(spec(40, 20)), active_mode());
         assert!(controller.is_applied());
         controller.take_effects();
 
@@ -2437,14 +2484,14 @@ mod tests {
     #[test]
     fn chrome_controller_debounces_resizes_and_clears_on_hide() {
         let mut controller = ChromeController::default();
-        controller.update(Some(spec(40, 20)), &graphical_caps());
-        controller.update(Some(spec(40, 20)), &graphical_caps());
+        controller.update(Some(spec(40, 20)), active_mode());
+        controller.update(Some(spec(40, 20)), active_mode());
         assert!(controller.is_applied());
         let first = controller.take_effects();
         assert!(!first.is_empty());
 
         // A new size clears the old card immediately and waits.
-        controller.update(Some(spec(42, 20)), &graphical_caps());
+        controller.update(Some(spec(42, 20)), active_mode());
         assert!(!controller.is_applied());
         let cleared = controller.take_effects();
         assert!(
@@ -2453,11 +2500,11 @@ mod tests {
             ),
             "{cleared:?}"
         );
-        controller.update(Some(spec(42, 20)), &graphical_caps());
+        controller.update(Some(spec(42, 20)), active_mode());
         assert!(controller.is_applied());
 
         // Hiding (tab switch/overlay) removes every placement.
-        controller.update(None, &graphical_caps());
+        controller.update(None, active_mode());
         assert_eq!(controller.layer().placement_count(), 0);
         assert!(!controller.take_effects().is_empty());
     }
@@ -3337,11 +3384,15 @@ mod tests {
     #[test]
     fn chrome_effects_flow_through_recording_sink() {
         let caps = graphical_caps();
-        let mut effects =
-            crate::tui::effects::Effects::new(Box::new(RecordingSink::default()), caps, false);
+        let mut effects = crate::tui::effects::Effects::new(
+            Box::new(RecordingSink::default()),
+            caps,
+            active_mode(),
+            false,
+        );
         let mut controller = ChromeController::default();
-        controller.update(Some(spec(20, 10)), &effects.capabilities().clone());
-        controller.update(Some(spec(20, 10)), &effects.capabilities().clone());
+        controller.update(Some(spec(20, 10)), active_mode());
+        controller.update(Some(spec(20, 10)), active_mode());
         for effect in controller.take_effects() {
             effects.emit(effect);
         }

@@ -524,6 +524,8 @@ pub struct App {
     /// Probed terminal capabilities; pixel chrome stays off until this says
     /// graphics are usable.
     capabilities: effects::Capabilities,
+    /// Resolved pixel-mode gate computed once per rendered frame.
+    pixel_mode: effects::PixelMode,
     /// Pixel chrome state (debounce + graphics layer).
     chrome: graphics::ChromeController,
     /// Set when the terminal cleared the screen (resize or an explicit clear);
@@ -633,6 +635,7 @@ impl App {
             viewport: Rect::default(),
             spinner: 0,
             capabilities: effects::Capabilities::text_only(),
+            pixel_mode: effects::PixelMode::TextOnly,
             chrome: graphics::ChromeController::with_allocator(
                 graphics::DEFAULT_BUDGET_BYTES,
                 image_ids.clone(),
@@ -656,15 +659,21 @@ impl App {
         self.capabilities = capabilities;
     }
 
-    /// Whether the user has allowed pixel graphics (`terminal.graphics`).
-    fn graphics_enabled(&self) -> bool {
-        self.deps
+    /// Resolves the pixel-mode gate from the current policy and capabilities.
+    fn resolve_pixel_mode(&self) -> effects::PixelMode {
+        let policy = self
+            .deps
             .config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .terminal
-            .graphics
-            == GraphicsMode::Auto
+            .graphics;
+        effects::PixelMode::resolve(policy, &self.capabilities)
+    }
+
+    /// The pixel-mode decision consumed by the last rendered frame.
+    pub fn pixel_mode(&self) -> effects::PixelMode {
+        self.pixel_mode
     }
 
     /// Whether the user asked for reduced motion (`terminal.motion`).
@@ -721,9 +730,9 @@ impl App {
     /// The shell plan covers every tab; an open overlay replaces it with a
     /// dimmed backdrop plus an elevated card. Either way the controller
     /// debounces changes and reuses unchanged image ids.
-    fn update_chrome(&mut self) {
+    fn update_chrome(&mut self, pixel_mode: effects::PixelMode) {
         let palette = graphics::ChromePalette::brand();
-        let spec = if !self.graphics_enabled() {
+        let spec = if !pixel_mode.is_active() {
             // `graphics = "off"` is a policy, not just a capability fallback:
             // no new pixel chrome is planned even on a capable terminal.
             None
@@ -752,22 +761,29 @@ impl App {
             .cell_size
             .unwrap_or(graphics::DEFAULT_CELL_SIZE);
         self.chrome.set_cell_size(cell);
-        self.chrome.update(spec, &self.capabilities);
-        let face_rect = if self.graphics_enabled() && !self.overlay_open() {
+        self.chrome.update(spec, pixel_mode);
+        let face_rect = if pixel_mode.is_active() && !self.overlay_open() {
             self.face_rect
         } else {
             None
         };
-        self.chrome.update_face(face_rect, &self.capabilities);
+        self.chrome.update_face(face_rect, pixel_mode);
     }
 
     pub fn flush_graphics(&mut self, effects: &mut effects::Effects) {
+        // Canonical turn-off ordering lives in docs/architecture.md
+        // ("terminal profile + effects seam"): enable before placing, emit
+        // this frame's teardown deletes, then pin the seam to the decision.
+        if self.pixel_mode.is_active() {
+            effects.set_pixel_mode(self.pixel_mode);
+        }
         for effect in self.chrome.take_effects() {
             effects.emit(effect);
         }
         for effect in self.inline.take_effects() {
             effects.emit(effect);
         }
+        effects.set_pixel_mode(self.pixel_mode);
     }
 
     /// Handles a terminal resize event.
@@ -806,8 +822,8 @@ impl App {
     }
 
     /// Whether inline images may be drawn for the current UI state.
-    fn inline_visible(&self) -> bool {
-        self.graphics_enabled()
+    fn inline_visible(&self, pixel_mode: effects::PixelMode) -> bool {
+        pixel_mode.is_active()
             && self.settings.is_none()
             && !self.palette.open
             && !self.mission.open
@@ -815,13 +831,13 @@ impl App {
     }
 
     /// Re-plans inline images after the transcript layout is known.
-    fn update_inline_images(&mut self) {
+    fn update_inline_images(&mut self, pixel_mode: effects::PixelMode) {
         let cell = self
             .capabilities
             .cell_size
             .unwrap_or(graphics::DEFAULT_CELL_SIZE);
         self.inline.set_cell_size(cell);
-        if !self.inline_visible() {
+        if !self.inline_visible(pixel_mode) {
             self.inline.hide();
             return;
         }
@@ -829,16 +845,12 @@ impl App {
             let rect = self.zoom_rect.unwrap_or_else(|| {
                 inline_images::zoom_rect(&zoom.attachment, self.layout.main, cell)
             });
-            self.inline.update_zoom(zoom, rect, &self.capabilities);
+            self.inline.update_zoom(zoom, rect, pixel_mode);
             return;
         }
         let images = self.inline_images.clone();
-        self.inline.update_inline(
-            &images,
-            self.scroll,
-            self.layout.main_inner,
-            &self.capabilities,
-        );
+        self.inline
+            .update_inline(&images, self.scroll, self.layout.main_inner, pixel_mode);
     }
 
     pub fn open_zoom(&mut self, id: &str) -> bool {
@@ -2636,18 +2648,16 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let (manage_colors, graphics_allowed) = {
+    let (manage_colors, graphics_policy) = {
         let config = deps
             .config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            config.terminal.manage_colors,
-            config.terminal.graphics == GraphicsMode::Auto,
-        )
+        (config.terminal.manage_colors, config.terminal.graphics)
     };
+    let graphics_allowed = graphics_policy == GraphicsMode::Auto;
 
-    let mut guard = TerminalGuard::enter(manage_colors)?;
+    let mut guard = TerminalGuard::enter(manage_colors, graphics_policy)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -2675,7 +2685,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         &mut ui_rx,
         &mut subagent_events,
         &mut skill_invocations,
-        guard.effects_mut(),
+        &mut guard,
     )
     .await;
     guard.restore();
@@ -2742,13 +2752,13 @@ async fn event_loop(
     ui_rx: &mut UiEvents,
     subagent_rx: &mut Option<SubagentEvents>,
     skill_rx: &mut Option<SkillInvocations>,
-    effects: &mut effects::Effects,
+    guard: &mut TerminalGuard,
 ) -> anyhow::Result<()> {
     let mut terminal_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    app.start_chrome(effects, Instant::now());
+    app.start_chrome(guard.effects_mut(), Instant::now());
 
     loop {
         // Settings can toggle color ownership mid-session; apply the latest
@@ -2760,17 +2770,13 @@ async fn event_loop(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .terminal
             .manage_colors;
-        effects.set_manage_colors(manage_colors);
+        guard.effects_mut().set_manage_colors(manage_colors);
 
-        // Wrap every draw in synchronized output when the terminal supports
-        // it, so streaming updates never tear. Revalidation of graphics that a
-        // resize cleared happens inside the draw window (see `draw_frame`).
-        let draw_result = draw_frame(terminal, app, effects);
-        // Apply the graphics policy after this frame's flush: turning graphics
-        // off lets the frame that hid the placements delete them first, and
-        // turning them on is ready before the next debounced placement.
-        effects.set_graphics_enabled(app.graphics_enabled());
+        // `draw_frame` owns synchronized framing and resolves/flushes graphics;
+        // see docs/architecture.md ("terminal profile + effects seam").
+        let draw_result = draw_frame(terminal, app, guard.effects_mut());
         draw_result?;
+        guard.set_pixel_mode(app.pixel_mode());
         if app.quit {
             break;
         }
@@ -2797,7 +2803,9 @@ async fn event_loop(
                                 }
                             }
                             AppAction::ReadClipboard { mime_types } => {
-                                effects.emit(effects::Effect::ReadClipboard { mime_types });
+                                guard
+                                    .effects_mut()
+                                    .emit(effects::Effect::ReadClipboard { mime_types });
                             }
                             AppAction::Quit | AppAction::None => {}
                         }
@@ -2816,7 +2824,9 @@ async fn event_loop(
                                 }
                             }
                             AppAction::ReadClipboard { mime_types } => {
-                                effects.emit(effects::Effect::ReadClipboard { mime_types });
+                                guard
+                                    .effects_mut()
+                                    .emit(effects::Effect::ReadClipboard { mime_types });
                             }
                             AppAction::Quit | AppAction::InvokeSkill { .. } | AppAction::None => {}
                         }
@@ -2839,7 +2849,7 @@ async fn event_loop(
                 if let Some(event) = maybe {
                     if let Some(finished) = app.apply_subagent_event(event) {
                         let now = Instant::now();
-                        app.notify_subagent_finished(&finished, effects, now);
+                        app.notify_subagent_finished(&finished, guard.effects_mut(), now);
                     }
                     app.dispatch_pending(ui_tx);
                 }
@@ -2858,11 +2868,11 @@ async fn event_loop(
             _ = tick.tick() => {}
         }
         app.tick();
-        app.sync_pointer(effects);
+        app.sync_pointer(guard.effects_mut());
         let now = Instant::now();
-        app.sync_chrome(effects, now);
-        app.sync_link_preview(effects);
-        app.tick_chrome(effects, now);
+        app.sync_chrome(guard.effects_mut(), now);
+        app.sync_link_preview(guard.effects_mut());
+        app.tick_chrome(guard.effects_mut(), now);
     }
     Ok(())
 }
@@ -3099,6 +3109,8 @@ fn inner_width(areas: &LayoutAreas) -> u16 {
 /// Renders one frame and records the layout and copyable rows on `app`.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.viewport = frame.area();
+    let pixel_mode = app.resolve_pixel_mode();
+    app.pixel_mode = pixel_mode;
     let attachment_rows = u16::from(!app.attachments.is_empty());
     let queue_rows = u16::from(app.active().transcript_snapshot().has_queued_messages());
     let chip_rows = attachment_rows + queue_rows;
@@ -3106,7 +3118,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // side at comfortable sizes, so the cards' shadows can fade sideways.
     // No rows are spent above or below the shell. Text-only terminals keep
     // the flush composition.
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let shell_mode = if pixel_chrome {
         ShellMode::Chrome
     } else {
@@ -3129,8 +3141,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         frame.area(),
     );
 
-    render_top_rail(frame, &mut areas, app);
-    render_main(frame, &mut areas, app);
+    render_top_rail(frame, &mut areas, app, pixel_mode);
+    render_main(frame, &mut areas, app, pixel_mode);
     let trust_highlight = app.trust_copy_focus.or_else(|| app.hovered_copy_field());
     // The face is a pixel surface too, but it now goes through the shared
     // graphics layer. With graphics off (or unusable) the rail keeps its text
@@ -3144,14 +3156,14 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.trust_copy_hitboxes =
         trust_panel::render(frame, &rail_plan, &rail_info, trust_highlight, pixel_chrome);
     app.rail_cards = rail_plan.cards;
-    render_composer(frame, &areas, app);
+    render_composer(frame, &areas, app, pixel_mode);
     render_tab_tooltip(frame, app);
     render_skill_picker(frame, &areas, app, overlay_selection);
     app.autocomplete
         .render(frame, autocomplete_anchor(&areas), overlay_selection);
     app.toast_hitboxes = mission::render_toasts(frame, areas.main, &app.toasts);
     if app.zoom.is_some() {
-        render_zoom(frame, frame.area(), app);
+        render_zoom(frame, frame.area(), app, pixel_mode);
     } else {
         app.zoom_rect = None;
     }
@@ -3186,8 +3198,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // controls (mission cards, toasts) are registered this frame.
     app.compose_interaction(frame.area());
     app.layout = areas;
-    app.update_chrome();
-    app.update_inline_images();
+    app.update_chrome(pixel_mode);
+    app.update_inline_images(pixel_mode);
 }
 
 /// The right-aligned workspace/branch chip, if the rail can afford it.
@@ -3204,12 +3216,17 @@ fn workspace_chip(app: &App) -> Option<String> {
     })
 }
 
-fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
+fn render_top_rail(
+    frame: &mut Frame<'_>,
+    areas: &mut LayoutAreas,
+    app: &mut App,
+    pixel_mode: effects::PixelMode,
+) {
     let area = areas.top_rail;
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let rail = Block::default().style(theme::elevated());
     frame.render_widget(rail, area);
 
@@ -3385,12 +3402,17 @@ fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
     );
 }
 
-fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
+fn render_main(
+    frame: &mut Frame<'_>,
+    areas: &mut LayoutAreas,
+    app: &mut App,
+    pixel_mode: effects::PixelMode,
+) {
     let area = areas.main;
     if area.width < 4 || area.height < 3 {
         return;
     }
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let inner = Block::bordered().inner(area);
     if pixel_chrome {
         // The pixel card owns the outline; keep the border cells blank so the
@@ -3440,7 +3462,6 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         .map(|card| now.saturating_duration_since(card.started).as_secs())
         .max()
         .unwrap_or(0);
-    let draw_pixel_images = app.graphics_enabled() && app.capabilities.is_graphics_usable();
     let key = TranscriptCacheKey {
         tab: tab_index,
         width,
@@ -3503,11 +3524,11 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
                 index,
                 &app.selection,
                 hover,
-                draw_pixel_images,
+                pixel_chrome,
             )
         })
         .collect();
-    if draw_pixel_images {
+    if pixel_chrome {
         // The pixel image covers the reserved block; blank the text placeholder
         // so it never bleeds through transparent parts of the image.
         for image in &artifact.images {
@@ -3536,7 +3557,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
 /// Draws the centered zoom overlay and records the inner rect for pixel
 /// placement. The overlay owns only this frame; scroll, selection, and tab
 /// state are untouched.
-fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App, pixel_mode: effects::PixelMode) {
     let Some(zoom) = app.zoom.as_ref() else {
         return;
     };
@@ -3564,7 +3585,7 @@ fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     frame.render_widget(Clear, outer);
     frame.render_widget(block, outer);
     if inner.width > 0 && inner.height > 0 {
-        if app.graphics_enabled() && app.capabilities.is_graphics_usable() {
+        if pixel_mode.is_active() {
             app.zoom_rect = Some(inner);
         } else {
             let lines = vec![
@@ -3607,7 +3628,12 @@ fn status_style(text: &str) -> Style {
 ///
 /// The transcript never embeds image bytes; the visible block names each
 /// attachment and its stored origin.
-fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
+fn render_composer(
+    frame: &mut Frame<'_>,
+    areas: &LayoutAreas,
+    app: &mut App,
+    pixel_mode: effects::PixelMode,
+) {
     let area = areas.composer_input;
     if area.width < 8 || area.height < 2 {
         return;
@@ -3636,7 +3662,7 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         app,
     );
 
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let inner = Block::bordered().inner(area);
     if pixel_chrome {
         // The pixel card is the composer's only border; the cell border would
@@ -4559,8 +4585,13 @@ mod tests {
 
     fn flush_graphics(app: &mut App) -> Vec<effects::Effect> {
         let caps = app.capabilities.clone();
-        let mut emitter =
-            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, false);
+        let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+        let mut emitter = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps,
+            mode,
+            false,
+        );
         app.flush_graphics(&mut emitter);
         emitter.recording_effects().unwrap().to_vec()
     }
@@ -4570,7 +4601,8 @@ mod tests {
             kitty_graphics: true,
             ..effects::Capabilities::default()
         };
-        effects::sequence_for(effect, &caps).unwrap_or_default()
+        let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+        effects::sequence_for(effect, &caps, mode).unwrap_or_default()
     }
 
     fn chrome_surfaces(app: &App) -> Vec<(String, u32)> {
@@ -4634,8 +4666,13 @@ mod tests {
         app: &mut App,
     ) -> Vec<effects::Effect> {
         let caps = app.capabilities.clone();
-        let mut emitter =
-            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, false);
+        let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+        let mut emitter = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps,
+            mode,
+            false,
+        );
         draw_frame(terminal, app, &mut emitter).unwrap();
         emitter.recording_effects().unwrap().to_vec()
     }
@@ -5301,6 +5338,95 @@ mod tests {
     }
 
     #[test]
+    fn app_resolves_one_pixel_mode_per_frame_from_policy_and_capabilities() {
+        let mut app = graphical_app();
+        draw(&mut app, 120, 40);
+        assert_eq!(app.pixel_mode(), effects::PixelMode::Active);
+
+        app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
+        draw(&mut app, 120, 40);
+        assert_eq!(
+            app.pixel_mode(),
+            effects::PixelMode::TextOnly,
+            "policy off resolves text-only even on a capable terminal"
+        );
+
+        app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Auto;
+        draw(&mut app, 120, 40);
+        assert_eq!(
+            app.pixel_mode(),
+            effects::PixelMode::Active,
+            "policy auto re-enables pixels without a restart"
+        );
+
+        let mut text_only = sample_app();
+        draw(&mut text_only, 120, 40);
+        assert_eq!(
+            text_only.pixel_mode(),
+            effects::PixelMode::TextOnly,
+            "unusable capabilities resolve text-only even with policy auto"
+        );
+    }
+
+    #[test]
+    fn pixel_mode_toggle_off_deletes_placements_then_suppresses_escapes() {
+        let mut app = graphical_app();
+        let attachment = test_attachment(&app, "toggle-off", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let caps = app.capabilities.clone();
+        let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+        let mut emitter = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps,
+            mode,
+            false,
+        );
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        assert!(
+            app.chrome().layer().placement_count() > 0,
+            "chrome is placed before toggling off"
+        );
+
+        app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
+        let before = emitter.recording_effects().unwrap().len();
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        let toggled = &emitter.recording_effects().unwrap()[before..];
+        assert!(
+            toggled.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(
+                    effects::GraphicsEffect::Delete { .. }
+                        | effects::GraphicsEffect::DeletePlacement { .. }
+                )
+            )),
+            "the turn-off frame deletes existing placements: {toggled:?}"
+        );
+        assert_eq!(emitter.pixel_mode(), effects::PixelMode::TextOnly);
+
+        let before = emitter.recording_effects().unwrap().len();
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        let steady = &emitter.recording_effects().unwrap()[before..];
+        assert!(
+            steady.iter().all(|effect| !matches!(
+                effect,
+                effects::Effect::Graphics(_) | effects::Effect::CleanupGraphics
+            )),
+            "subsequent frames stay free of graphics escapes: {steady:?}"
+        );
+        emitter.cleanup();
+        let after_cleanup = &emitter.recording_effects().unwrap()[before..];
+        assert!(
+            after_cleanup.iter().all(|effect| !matches!(
+                effect,
+                effects::Effect::Graphics(_) | effects::Effect::CleanupGraphics
+            )),
+            "cleanup suppresses graphics once the resolved mode is text-only: {after_cleanup:?}"
+        );
+    }
+
+    #[test]
     fn graphics_off_suppresses_chrome_and_inline_pixels_on_a_capable_terminal() {
         let mut app = graphical_app();
         app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
@@ -5601,8 +5727,13 @@ mod tests {
         assert_eq!(app.inline_controller().placement_count(), 1);
 
         let caps = app.capabilities.clone();
-        let mut emitter =
-            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, false);
+        let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+        let mut emitter = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps,
+            mode,
+            false,
+        );
         app.flush_graphics(&mut emitter);
         emitter.cleanup();
         let recorded = emitter.recording_effects().unwrap();
@@ -5749,7 +5880,10 @@ mod tests {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| render_composer(frame, &layout, &mut app))
+            .draw(|frame| {
+                let mode = app.pixel_mode();
+                render_composer(frame, &layout, &mut app, mode)
+            })
             .unwrap();
         let corner = &terminal.backend().buffer()[(area.x, area.y)];
         assert_eq!(
@@ -6912,8 +7046,12 @@ mod tests {
             pointer_shapes: true,
             ..effects::Capabilities::default()
         };
-        let mut supported =
-            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, true);
+        let mut supported = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps,
+            effects::PixelMode::TextOnly,
+            true,
+        );
         app.sync_pointer(&mut supported);
         let recorded = supported.recording_effects().unwrap().to_vec();
         assert!(
@@ -6946,6 +7084,7 @@ mod tests {
         let mut unsupported = effects::Effects::new(
             Box::new(effects::RecordingSink::default()),
             effects::Capabilities::text_only(),
+            effects::PixelMode::TextOnly,
             true,
         );
         app.sync_pointer(&mut unsupported);
@@ -8297,6 +8436,7 @@ mod tests {
                 focus_reporting: true,
                 ..effects::Capabilities::default()
             },
+            effects::PixelMode::TextOnly,
             true,
         );
         let mut app = sample_app();
@@ -10800,6 +10940,7 @@ mod tests {
                 focus_reporting: true,
                 ..effects::Capabilities::default()
             },
+            effects::PixelMode::TextOnly,
             true,
         );
         assert!(app.notify_subagent_finished(&finished, &mut emitter, Instant::now()));

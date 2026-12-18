@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::layout::Rect;
 
-use super::effects::{Capabilities, CellSize};
+use super::effects::{CellSize, PixelMode};
 use super::graphics::{
     GraphicKey, GraphicsLayer, ImageIdAllocator, PlacementMode, SourceRect, DEFAULT_BUDGET_BYTES,
     DEFAULT_CELL_SIZE,
@@ -193,9 +193,9 @@ impl InlineImageController {
         images: &[InlineImage],
         scroll: usize,
         area: Rect,
-        caps: &Capabilities,
+        pixel_mode: PixelMode,
     ) {
-        if !caps.is_graphics_usable() || area.width == 0 || area.height == 0 {
+        if !pixel_mode.is_active() || area.width == 0 || area.height == 0 {
             self.clear();
             return;
         }
@@ -238,8 +238,8 @@ impl InlineImageController {
 
     /// Places the zoom image centered in `rect` at positive z, removing every
     /// inline placement so the transcript cannot show through.
-    pub fn update_zoom(&mut self, zoom: &ZoomImage, rect: Rect, caps: &Capabilities) {
-        if !caps.is_graphics_usable() || rect.width == 0 || rect.height == 0 {
+    pub fn update_zoom(&mut self, zoom: &ZoomImage, rect: Rect, pixel_mode: PixelMode) {
+        if !pixel_mode.is_active() || rect.width == 0 || rect.height == 0 {
             self.clear();
             return;
         }
@@ -548,7 +548,10 @@ impl WidthExt for str {
 mod tests {
     use super::*;
     use crate::attachment::AttachmentOrigin;
-    use crate::tui::effects::RecordingSink;
+    use crate::tui::effects::{
+        active_test_pixel_mode as active_mode, text_test_pixel_mode as text_mode, Capabilities,
+        RecordingSink,
+    };
     use std::path::PathBuf;
 
     fn attachment(id: &str, width: u32, height: u32) -> Attachment {
@@ -581,7 +584,7 @@ mod tests {
     }
 
     fn graphics_text(effect: &super::super::effects::Effect) -> String {
-        super::super::effects::sequence_for(effect, &graphical()).unwrap_or_default()
+        super::super::effects::sequence_for(effect, &graphical(), active_mode()).unwrap_or_default()
     }
 
     #[test]
@@ -706,7 +709,7 @@ mod tests {
         let area = Rect::new(0, 0, 40, 10);
         let mut controller = InlineImageController::default();
         controller.set_cell_size(cell());
-        controller.update_inline(&images, 0, area, &graphical());
+        controller.update_inline(&images, 0, area, active_mode());
         assert_eq!(controller.placement_count(), 1);
         let first_effects = controller.take_effects();
         assert!(
@@ -720,7 +723,7 @@ mod tests {
 
         // Scrolling down places the second image and culls the first.
         let effects = {
-            controller.update_inline(&images, 20, area, &graphical());
+            controller.update_inline(&images, 20, area, active_mode());
             controller.take_effects()
         };
         assert_eq!(controller.placement_count(), 1);
@@ -732,7 +735,7 @@ mod tests {
 
         // Scrolling back reuses the cached id and never retransmits the first.
         let effects = {
-            controller.update_inline(&images, 0, area, &graphical());
+            controller.update_inline(&images, 0, area, active_mode());
             controller.take_effects()
         };
         assert_eq!(controller.placement_count(), 1);
@@ -768,7 +771,7 @@ mod tests {
         let area = Rect::new(0, 0, 40, 10);
         let mut controller = InlineImageController::default();
         controller.set_cell_size(cell());
-        controller.update_inline(&[image], 0, area, &graphical());
+        controller.update_inline(&[image], 0, area, active_mode());
         controller.take_effects();
         let placed = controller
             .layer()
@@ -815,12 +818,12 @@ mod tests {
         let area = Rect::new(0, 0, 40, 10);
         let mut controller = InlineImageController::default();
         controller.set_cell_size(cell());
-        controller.update_inline(&[image], 0, area, &graphical());
+        controller.update_inline(&[image], 0, area, active_mode());
         controller.take_effects();
 
         let zoom = ZoomImage::new(attachment.clone());
         let zoom_rect = Rect::new(5, 2, 20, 6);
-        controller.update_zoom(&zoom, zoom_rect, &graphical());
+        controller.update_zoom(&zoom, zoom_rect, active_mode());
         let effects = controller.take_effects();
         assert_eq!(controller.placement_count(), 1);
         assert!(effects.iter().any(|effect| matches!(
@@ -831,7 +834,7 @@ mod tests {
         assert!(controller.is_visible(&zoom_key(&attachment, 20, 6)));
 
         // Closing the zoom re-places the inline slice.
-        controller.update_inline(&[], 0, area, &graphical());
+        controller.update_inline(&[], 0, area, active_mode());
         assert_eq!(controller.placement_count(), 0);
     }
 
@@ -852,7 +855,7 @@ mod tests {
         let area = Rect::new(0, 0, 40, 10);
         let mut controller = InlineImageController::default();
         controller.set_cell_size(cell());
-        controller.update_inline(&[image], 0, area, &graphical());
+        controller.update_inline(&[image], 0, area, active_mode());
         controller.take_effects();
 
         controller.clear();
@@ -865,6 +868,49 @@ mod tests {
         )));
         controller.clear();
         assert!(controller.take_effects().is_empty(), "idempotent");
+    }
+
+    #[test]
+    fn inline_image_controller_consumes_resolved_pixel_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut attachment = attachment("gate", 40, 20);
+        let path = dir.path().join("gate.png");
+        std::fs::write(&path, b"png-gate").unwrap();
+        attachment.path = path;
+        let image = InlineImage {
+            attachment: attachment.clone(),
+            top_row: 0,
+            rows: 4,
+            reserved_rows: 4,
+            display_width: 10,
+        };
+        let caps = graphical();
+        let off =
+            super::super::effects::PixelMode::resolve(crate::config::GraphicsMode::Off, &caps);
+        let active =
+            super::super::effects::PixelMode::resolve(crate::config::GraphicsMode::Auto, &caps);
+        let area = Rect::new(0, 0, 40, 10);
+
+        let mut controller = InlineImageController::default();
+        controller.set_cell_size(cell());
+        controller.update_inline(std::slice::from_ref(&image), 0, area, off);
+        assert_eq!(
+            controller.placement_count(),
+            0,
+            "resolved TextOnly suppresses inline images even on capable caps"
+        );
+        assert!(controller.take_effects().is_empty());
+
+        let zoom = ZoomImage::new(attachment);
+        controller.update_zoom(&zoom, Rect::new(5, 2, 20, 6), off);
+        assert_eq!(
+            controller.placement_count(),
+            0,
+            "resolved TextOnly suppresses the zoom image"
+        );
+
+        controller.update_inline(&[image], 0, area, active);
+        assert_eq!(controller.placement_count(), 1);
     }
 
     #[test]
@@ -882,12 +928,7 @@ mod tests {
             display_width: 10,
         };
         let mut controller = InlineImageController::default();
-        controller.update_inline(
-            &[image],
-            0,
-            Rect::new(0, 0, 40, 10),
-            &Capabilities::text_only(),
-        );
+        controller.update_inline(&[image], 0, Rect::new(0, 0, 40, 10), text_mode());
         assert_eq!(controller.placement_count(), 0);
         assert!(controller.take_effects().is_empty());
     }
@@ -918,7 +959,7 @@ mod tests {
         };
         let mut controller = InlineImageController::default();
         controller.set_cell_size(cell());
-        controller.update_inline(&[image], 0, Rect::new(0, 0, 40, 10), &graphical());
+        controller.update_inline(&[image], 0, Rect::new(0, 0, 40, 10), active_mode());
         let mut sink = RecordingSink::default();
         for effect in controller.take_effects() {
             super::super::effects::EffectSink::emit(&mut sink, &effect).unwrap();
