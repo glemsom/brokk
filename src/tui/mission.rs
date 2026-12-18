@@ -22,7 +22,6 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -33,7 +32,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::tui::theme;
 use crate::tui::transcript::{Hitbox, HitboxAction, PRIORITY_OVERLAY};
 
-use super::{AgentTab, App, AppAction, BlockKind};
+use super::{AgentTab, App, BlockKind};
 
 /// Maximum number of toasts visible at once. Older toasts are dropped first.
 pub const MAX_TOASTS: usize = 3;
@@ -515,78 +514,9 @@ fn fit(text: &str, width: usize) -> String {
 }
 
 impl App {
-    /// Opens mission control over the current tabs.
-    pub fn open_mission_control(&mut self) {
-        self.autocomplete.close();
-        self.clear_inline_images();
-        self.toasts.set_hover(None, Instant::now());
-        self.mission.open(self.tabs.len(), self.active_tab);
-    }
-
-    /// Closes mission control.
-    pub fn close_mission_control(&mut self) {
-        self.mission.close();
-    }
-
     /// The card list for the current tabs/trust state.
     pub fn mission_cards(&self) -> Vec<MissionCard> {
         cards(&self.tabs)
-    }
-
-    /// Handles one key while mission control owns input.
-    pub fn handle_mission_key(&mut self, key: KeyEvent) -> AppAction {
-        match key.code {
-            KeyCode::Esc | KeyCode::F(3) => self.mission.close(),
-            KeyCode::Up | KeyCode::Char('p') => self.mission.move_selection(-1, self.tabs.len()),
-            KeyCode::Down | KeyCode::Char('n') => self.mission.move_selection(1, self.tabs.len()),
-            KeyCode::Home => self.mission.selected = 0,
-            KeyCode::End => {
-                self.mission.selected = self.tabs.len().saturating_sub(1);
-            }
-            KeyCode::Enter => {
-                if let Some(index) = self.mission.selected_tab(self.tabs.len()) {
-                    if let Some(id) = self.tab_id_at(index) {
-                        self.mission.close();
-                        self.activate_tab_id(id);
-                    }
-                }
-            }
-            KeyCode::Char('X') => {
-                self.close_finished_tabs();
-            }
-            KeyCode::Char('x') | KeyCode::Delete => {
-                if let Some(index) = self.mission.selected_tab(self.tabs.len()) {
-                    if let Some(id) = self.tab_id_at(index) {
-                        self.close_tab(id);
-                    }
-                }
-            }
-            _ => {}
-        }
-        AppAction::None
-    }
-
-    /// Handles one mouse event while mission control owns input. Only card
-    /// hits do anything; clicks elsewhere are ignored so no selection starts
-    /// behind the overlay.
-    pub fn handle_mission_mouse(&mut self, mouse: MouseEvent) -> AppAction {
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
-            return AppAction::None;
-        }
-        let hit = self
-            .interaction
-            .hit(mouse.column, mouse.row)
-            .filter(|hit| {
-                matches!(
-                    hit.action,
-                    HitboxAction::MissionCard(_) | HitboxAction::CloseTab(_)
-                )
-            })
-            .cloned();
-        match hit {
-            Some(hit) => self.activate_hitbox(&hit),
-            None => AppAction::None,
-        }
     }
 
     /// Raises the completion/failure toast for a finished subagent tab.
@@ -668,7 +598,9 @@ mod tests {
     use crate::tui::tab_session::TelemetrySeed;
     use crate::tui::AgentTab;
     use crate::tui::{render, TuiDeps};
-    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::Terminal;
@@ -769,13 +701,13 @@ mod tests {
     #[test]
     fn f3_opens_and_esc_closes_mission_control() {
         let mut app = app();
-        assert!(!app.mission.open);
+        assert!(!app.input.mission.open);
 
         app.handle_key(key(KeyCode::F(3)));
-        assert!(app.mission.open);
+        assert!(app.input.mission.open);
 
         app.handle_key(key(KeyCode::Esc));
-        assert!(!app.mission.open);
+        assert!(!app.input.mission.open);
     }
 
     #[test]
@@ -863,10 +795,10 @@ mod tests {
         app.handle_key(key(KeyCode::F(3)));
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Down));
-        assert_eq!(app.mission.selected, 2);
+        assert_eq!(app.input.mission.selected, 2);
 
         app.handle_key(key(KeyCode::Enter));
-        assert!(!app.mission.open);
+        assert!(!app.input.mission.open);
         assert_eq!(app.active_tab, 2);
     }
 
@@ -875,22 +807,22 @@ mod tests {
         let mut app = with_tabs(2);
         app.handle_key(key(KeyCode::F(3)));
         app.handle_key(key(KeyCode::Up));
-        assert_eq!(app.mission.selected, 0);
+        assert_eq!(app.input.mission.selected, 0);
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Down));
-        assert_eq!(app.mission.selected, 1);
+        assert_eq!(app.input.mission.selected, 1);
     }
 
     #[test]
     fn single_tab_case_opens_and_activates_main() {
         let mut app = app();
         app.handle_key(key(KeyCode::F(3)));
-        assert!(app.mission.open);
+        assert!(app.input.mission.open);
         assert_eq!(app.mission_cards().len(), 1);
 
         app.handle_key(key(KeyCode::Enter));
-        assert!(!app.mission.open);
+        assert!(!app.input.mission.open);
         assert_eq!(app.active_tab, 0);
     }
 
@@ -911,7 +843,7 @@ mod tests {
         app.handle_mouse(mouse);
 
         assert_eq!(app.active_tab, 1);
-        assert!(!app.mission.open);
+        assert!(!app.input.mission.open);
     }
 
     #[test]
@@ -932,18 +864,21 @@ mod tests {
     fn palette_mission_entry_opens_the_overlay() {
         let mut app = app();
         app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
-        assert!(app.palette.open);
+        assert!(app.input.palette.open);
         for ch in "mission".chars() {
             app.handle_key(key(KeyCode::Char(ch)));
         }
         assert_eq!(
-            app.palette.selected_match().map(|hit| hit.entry.label),
+            app.input
+                .palette
+                .selected_match()
+                .map(|hit| hit.entry.label),
             Some("Mission control")
         );
         app.handle_key(key(KeyCode::Enter));
 
-        assert!(!app.palette.open);
-        assert!(app.mission.open);
+        assert!(!app.input.palette.open);
+        assert!(app.input.mission.open);
     }
 
     #[test]

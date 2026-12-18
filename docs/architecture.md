@@ -32,13 +32,15 @@ architecture as implemented; product behavior lives in
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
-| `src/working_context.rs` | editable working-context files, owned conversation history, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
+| `src/working_context.rs` | editable working-context files, owned conversation history, last-good and archive snapshots, sync bookkeeping, shared crate-internal file helpers, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
+| `src/codec_identity.rs` | provider/wire-format codec identity sidecar and crash-safe working-file reserialization ordering |
 | `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
+| `src/edit_validation.rs` | edit-validation policy over decoded messages: injected-system, vision-gate, and provenance checks |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine |
 | `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, isolated compaction summary call and retry disposition |
@@ -54,7 +56,8 @@ architecture as implemented; product behavior lives in
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
-| `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
+| `src/tui/input.rs` | input owner: modal/overlay state plus key/mouse/paste dispatch, modal ownership decision, and the single `Command` seam for keyboard, palette, and hitbox intents |
+| `src/tui/terminal.rs` | alternate screen, raw mode, brand color ownership, mouse/bracketed-paste setup, panic/exit guard |
 | `src/tui/tab_session.rs` | per-tab transcript session state, mutation interface, render snapshot, and render-cache revision |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/tui/markdown.rs` | brand markdown styling, code/diff cards, width-aware tables, and safe local image references |
@@ -310,7 +313,13 @@ pub struct WorkingContext { /* opaque file/snapshot/codec/rejection bookkeeping 
 impl WorkingContext {
     pub fn new(conversation: Conversation) -> Self;
     pub fn conversation(&self) -> &Conversation;
-    pub fn conversation_mut(&mut self) -> &mut Conversation;
+    pub fn append_user_message(&mut self, content: impl Into<String>);
+    pub fn append_user_message_with_images(
+        &mut self, content: impl Into<String>, attachments: Vec<ImagePart>,
+    );
+    pub fn append_system_note(&mut self, content: impl Into<String>);
+    pub fn append_tool_result(&mut self, call_id: impl Into<String>, content: impl Into<String>);
+    pub fn commit_assistant_segment(&mut self, content: impl Into<String>, tool_calls: Vec<ToolCall>);
     pub fn take_notices(&mut self) -> Vec<String>; // queued user-facing notices for AgentEvent::Notice
     pub fn accept_provider_result<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, codec: &C,
@@ -344,33 +353,42 @@ impl WorkingContext {
 working-context bookkeeping (working-file hash, saved length, last-good
 length, pending-edit and rejection-retry state, preserved tail, codec identity,
 and archive/restore orchestration). Its constructor seeds the internal
-saved-length mark from the conversation length. The turn engine reads and
-mutates history only through `conversation()`/`conversation_mut()`, and no
-lifecycle operation accepts a separate history argument from the caller; the
-file and archive helpers are private to the module. Every history mutation
-through `Conversation` advances its internal change counter, so no caller bumps
-a generation manually and there is no public generation accessor on either
-`Conversation` or `WorkingContext`. Compaction observes races against in-memory
-mutations only through that internal counter and the working-file hash.
+saved-length mark from the conversation length. The turn engine reads history
+through `conversation()` and performs user, assistant, tool-result, and
+system-note mutations only through the working context's narrow mutation
+methods (which wrap `Conversation`'s own mutations); it never obtains a mutable
+reference to the underlying conversation, and no lifecycle operation accepts a
+separate history argument from the caller. File and archive helpers stay
+private to the module except crate-internal helpers shared with
+`codec_identity`. Every history mutation through `Conversation` advances
+its internal change counter, so no caller bumps a generation manually and there
+is no public generation accessor on either `Conversation` or `WorkingContext`.
+Compaction observes races against in-memory mutations only through that
+internal counter and the working-file hash.
 
-`sync` atomically rewrites the working file and records its hash and length;
-it advances the last-good snapshot only while no model edit is pending. Writing
-the working file updates bookkeeping even if the last-good write fails; any
-sync failure is a logged warning, never a turn error. `read_changed_file`
-hashes the on-disk working file and returns `None` when bytes match the last
-synced hash (or are missing/unreadable), so unchanged turns skip decoding.
-`reserialize_if_codec_changed` compares the active provider identity (provider
-name, wire format, model, base URL) with the in-memory/disk sidecar and, on a
-change, updates the sidecar and re-serializes history into the new native
-schema before any edit check. Archive snapshots are written atomically in the
-active codec schema under `Session::context_archive_path` (for an adopted
-rewrite or a successful last-resort compaction); a concurrent edit can remove a
-compaction archive when it wins the compaction race.
+`write_context_files` is the single context-write path: it encodes history once
+and atomically writes the working file, then writes last-good only when
+requested and the working write succeeded; a working-file failure skips
+last-good so the snapshots never advance independently, and failed writes are
+logged warnings, never turn errors. `sync` uses it with last-good advance
+enabled only while no model edit is pending and records the returned
+hash/length; a last-good failure does not undo working-file bookkeeping.
+`write_last_good` shares its last-good write and warning path.
+`read_changed_file` hashes the on-disk working file and returns `None` when
+bytes match the last synced hash (or are missing/unreadable), so unchanged
+turns skip decoding. `reserialize_if_codec_changed` delegates identity
+detection, sidecar I/O, and re-serialization to `CodecIdentityStore` (see
+`codec_identity.rs`).
+Archive snapshots are written atomically in the active codec schema under
+`Session::context_archive_path` (for an adopted rewrite or a successful
+last-resort compaction); a concurrent edit can remove a compaction archive when
+it wins the compaction race.
 
 `adopt_edit_if_changed` owns model-edit detection, adoption, and rejection. It
 reads a changed working file (never decoding unchanged bytes), decodes with
-the active codec, and enforces the frozen `vision` flag by rejecting edits
-whose decoded messages carry image attachments. A valid edit first archives
+the active codec, and delegates injected-system, vision-gate, and provenance
+policy to `EditValidator`, rejecting edits whose decoded messages carry image
+attachments while vision is disabled or that violate those checks. A valid edit first archives
 the pre-adoption history it is replacing with the existing atomic archive
 writer in the active codec schema, at `Session::context_archive_path`
 (`context.archive-<id>.json` in the session directory). Mid-session the
@@ -471,6 +489,72 @@ plus the kept recent tail, advances the conversation change counter, clears
 rewrites the working and last-good files through `sync`. The pure
 planner/serializer/validator/formatter
 stay in `src/compaction.rs`.
+
+### codec_identity.rs
+
+`codec_identity` owns the provider identity sidecar (`context.codec.json`) and
+detects provider name, wire format, model, or base URL changes. The working
+context delegates to a `CodecIdentityStore` and applies only the returned
+bookkeeping to its hash, saved-length, and last-good state.
+
+```rust
+pub struct ResyncOutcome {
+    pub working_hash: Option<u64>, // None when the working-file write failed
+    pub history_len: usize,
+    pub advanced_last_good: bool,
+}
+
+pub struct CodecIdentityStore { /* cached or on-disk identity */ }
+impl CodecIdentityStore {
+    pub fn new() -> Self;
+    pub fn reserialize_if_changed<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, codec: &C, provider_config: &ProviderConfig,
+        history: &[ChatMessage], advance_last_good: bool,
+    ) -> Option<ResyncOutcome>; // None when identity is unchanged
+}
+```
+
+A fresh store reads the sidecar lazily from disk, so provider/wire-format
+switches are detected after a crash/resume; a malformed sidecar is treated as
+stale. On change it invokes `write_context_files` (described under
+`working_context.rs` above) to re-serialize the working file before any edit
+check. Only after the working write succeeds does it update the in-memory
+identity and persist the sidecar, so a failed working write leaves the old
+sidecar for retry; a crash after the working rewrite but before the sidecar
+write makes the next resume detect a mismatch and re-serialize idempotently.
+A sidecar write failure is logged and does not roll back the working rewrite.
+An unchanged identity writes nothing.
+
+### edit_validation.rs
+
+`edit_validation` owns the pure edit-validation policy over decoded
+`ChatMessage`s; it never reads files or assumes a wire format. The working
+context orchestrates when validation runs and turns a violation into either an
+initial-load `Corrupted` outcome or the rejection/last-good path.
+
+```rust
+pub struct EditViolation { /* internal kind + factual reason */ }
+impl EditViolation {
+    pub fn reason(&self) -> &str;
+    pub fn corrupts_initial_load(&self) -> bool; // injected system or provenance
+}
+
+pub struct EditValidator { /* frozen vision flag */ }
+impl EditValidator {
+    pub fn new(vision: bool) -> Self;
+    pub fn validate_decoded(&self, decoded: &[ChatMessage]) -> Result<(), EditViolation>;
+    pub fn validate_provenance(
+        &self, prior: &[ChatMessage], candidate: &[ChatMessage],
+    ) -> Result<(), EditViolation>;
+}
+```
+
+`validate_decoded` rejects decoded edits containing a non-harness
+`Role::System` message or, when `vision` is false, any image attachments.
+`validate_provenance` rejects candidates that drop/rewrite prior user messages
+or orphan tool results, while still allowing paired assistant-tool pruning.
+Both checks operate on decoded native messages and therefore cover both Chat
+and Responses wire formats.
 
 ### attachment.rs
 
@@ -1442,20 +1526,94 @@ The TUI owns:
   every ownership sequence.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill; follow-up text messages still work.
+- `tui/input.rs` owns the modal and anchored-overlay state (`InputOwner`:
+  settings, palette, mission control, skill picker, `@` autocomplete, zoom) and
+  the dispatch interface for key, mouse, and paste input. The shell renders
+  from `App::input` and no longer keeps independent modal flags for dispatch.
+  Adding a modal surface changes only this owner (state, ownership table, key /
+  pointer handling) plus its renderer.
+
+```rust
+pub struct InputOwner {
+    pub settings: Option<SettingsPane>,
+    pub palette: CommandPalette,
+    pub mission: MissionControl,
+    pub picker: SkillPicker,
+    pub autocomplete: Autocomplete,
+    pub zoom: Option<ZoomImage>,
+    pub zoom_rect: Option<Rect>,
+}
+impl InputOwner {
+    pub fn modal_owner(&self, kind: InputKind) -> Option<InputSurface>;
+    pub fn overlay_open(&self) -> bool;       // frame-dimming overlays; not zoom
+    pub fn composer_focused(&self) -> bool;   // same unobscured-shell predicate
+    pub fn overlay_card(&self, viewport: Rect, layout: &LayoutAreas, tab_count: usize) -> Option<Rect>;
+    pub fn open_settings(&mut self, config: &Config);
+    pub fn open_palette(&mut self);
+    pub fn open_mission_control(&mut self, tab_count: usize, active_tab: usize);
+    pub fn open_skill_picker(&mut self, loader: &mut SkillLoader);
+    pub fn open_zoom(&mut self, attachment: Attachment);
+    pub fn handle_key(&mut self, key: KeyEvent, ctx: &InputContext<'_>) -> Option<Command>;
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, ctx: &InputContext<'_>) -> Option<Command>;
+    pub fn handle_paste(&mut self, text: &str) -> Command; // None consumed, PasteText forwarded
+}
+```
+
+  `InputContext` carries the shell-owned `tab_ids`, resolved pointer `hitbox`,
+  and Esc focus/hover flags so dispatch decisions stay in `tui/input.rs`. The priority order lives in that
+  one owner: settings, skill picker, command palette, mission control,
+  autocomplete, zoom for keys (autocomplete and zoom claim only their own
+  keys); palette, settings, mission control, zoom for mouse presses (the skill
+  picker is not mouse-modal); settings, skill picker, palette, mission control
+  for paste. Every modality consults it instead of re-encoding the ladder.
+  Mouse wheel scrolling is the deliberate exception and still moves the active
+  transcript while an overlay is open. Paste is consumed whenever settings,
+  mission control, the skill picker, or the palette owns input, so pasted text
+  never leaks into the composer. Zoom is an input overlay rendered on the
+  shell, not a frame-dimming overlay, so `overlay_open` excludes it; the shell
+  renders composer focus and inline visibility from `composer_focused`.
+  Modal transitions (`open_settings`, `open_mission_control`, `open_palette`,
+  `open_skill_picker`, `open_zoom`) live on `InputOwner`; shell methods are thin
+  wrappers for graphics/loader side effects. `InputOwner::handle_key` and
+  `handle_mouse` return command outcomes for modal open/close and shell-visible
+  transitions, leaving component-local editing state (palette query, settings
+  edit/selection, picker filter) in those component handlers. Zoom keys also
+  dispatch through `InputOwner::handle_key`; Esc passes through its
+  hover/transcript-focus precedence via `InputContext`. Modal behavior is
+  testable directly through `InputOwner` without constructing a shell.
+- `tui/input.rs` also owns the single `Command` type. Direct shortcuts, palette
+  entries (`PaletteAction` is an alias), hitbox actions (`HitboxAction` is an
+  alias), and input-state transitions (hover, selection, pending hitbox,
+  autocomplete movement, trust-copy focus, transcript focus, composer key
+  input, paste) normalize to it. `App::apply_command` performs every shell and
+  input state transition routed through commands in one place (components keep
+  their own local editing state), returning only the residual terminal/async outcome
+  (`Copy`, `OpenLink`, `ReadClipboard`, `Quit`, `Submit`, `InvokeSkill`).
+  `App::finish_command` is the one place a failed turn start recovers: it
+  restores the composer text, appends the error block, and sets the status for
+  both keyboard and mouse paths. Tests assert the returned command/outcome and
+  state at the `App` seam without terminal side effects.
 - `tui/controller.rs` owns settings application/persistence, subagent bridge
   routing, and queued-message dispatch to keep `tui/mod.rs` focused on layout,
-  rendering, and input. Known debt: transcript rendering, layout, and input
-  mapping still live in `tui/mod.rs`; splitting them further is intentionally
+  rendering, and event-loop sequencing. Known debt: transcript rendering and
+  layout still live in `tui/mod.rs`; splitting them further is intentionally
   deferred.
 
 ### terminal profile + effects seam
 
 `tui/effects.rs` is the only place that turns intent into non-cell escape
 sequences. Render code and modules emit `Effect` values; they never write raw
-escapes. `Effects` gates each effect on the probed `Capabilities` and on
-`manage_colors`, then hands it to an `EffectSink`. Production uses
-`TerminalSink` (stdout); tests use `RecordingSink` and assert exact sequences
-through the pure `sequence_for(&Effect, &Capabilities)` builder.
+escapes. `Effects::new` takes an explicit resolved `PixelMode`; `Effects` gates
+each effect on the probed `Capabilities`, that `PixelMode`, and `manage_colors`,
+then hands it to an `EffectSink`. Production uses `TerminalSink` (stdout); tests
+use `RecordingSink` and assert exact sequences through the pure
+`sequence_for(&Effect, &Capabilities, PixelMode)` builder. One shared support
+predicate feeds both `sequence_for` and `Effects::emit`. `Effects` keeps no
+independent graphics-enabled flag: `TerminalGuard::enter` receives the
+configured `GraphicsMode` policy and resolves it at construction and when
+probed capabilities arrive, and every frame's flush hands the seam the frame's
+resolved `PixelMode`, so policy and capability cannot drift between planning and
+emission.
 
 Graphics intent is structured (`Effect::Graphics(GraphicsEffect::{Transmit,
 Place, Delete, DeletePlacement})` with `GraphicsPlacement::{Absolute, Sliced,
@@ -1499,15 +1657,35 @@ family (Kitty/Ghostty) because the protocol has no independent query; they are
 recorded as advisory, not inferred from unrelated replies. Empty, malformed, or
 timed-out replies degrade to `Capabilities::text_only()` (the detected
 multiplexer is still recorded) and are logged through `tracing` without the raw
-replies, so no secrets leak. `is_graphics_usable()` is `kitty_graphics &&
-multiplexer.is_none()`.
+replies, so no secrets leak. `is_graphics_usable()` is `kitty_graphics && multiplexer.is_none()`.
+
+```rust
+pub enum PixelMode { Active, TextOnly }
+impl PixelMode {
+    pub fn resolve(policy: GraphicsMode, caps: &Capabilities) -> Self;
+    pub fn is_active(self) -> bool;
+}
+```
+
+`PixelMode` is the one resolved pixel gate: policy (`terminal.graphics ==
+Auto`) AND usable capability. `App::render` resolves it once per frame and
+passes the decision to every render helper (shell, top rail, main transcript,
+zoom, composer, chrome planning, and inline images), so no render site
+re-derives the conjunction. `ChromeController::update`/`update_face` and
+`InlineImageController::update_inline`/`update_zoom` take that `PixelMode`
+instead of re-checking capabilities, and `flush_graphics` hands the resolved
+decision to the effects seam each frame/flush.
 
 The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 `EndSynchronizedOutput` when the profile supports it. The clean-exit guard and
 panic hook both run the same idempotent cleanup: default fg/bg restore, ANSI
 palette / cursor / selection restore to the exact captured originals (or a
-terminal reset sequence when the query did not answer), and `CleanupGraphics`
-(a no-op until graphics placements exist). Running cleanup twice is safe.
+terminal reset sequence when the query did not answer), and `CleanupGraphics`,
+all gated by the same resolved `PixelMode` so graphics-off policy or unusable
+capabilities emit no graphics cleanup escape. `TerminalGuard` resolves that mode
+from the configured policy and probed capabilities, and each frame syncs it
+into the guard's panic state, so a live graphics-off toggle also suppresses
+panic teardown graphics. Running cleanup twice is safe.
 
 Terminal chrome is a small state machine in `tui/effects.rs` rather than render
 code. `App::chrome_state()` derives one of `Idle`, `Thinking`, `BashRunning`,
@@ -1537,14 +1715,15 @@ effects on `Capabilities`, while title/notification sequences are best-effort
 informational escapes that text-only terminals ignore.
 
 The configuration policy is a separate gate from the probed capability profile.
-`terminal.graphics = "off"` omits the Kitty graphics query at startup, suppresses
-`Effect::Graphics`/`Effect::CleanupGraphics` even on a capable terminal, and makes
-`App` plan no shell chrome, inline image, zoom, or face placement. Saving the
-toggle takes effect live: turning it off lets the next frame delete existing
-placements before suppression starts, and turning it on reuses the already-probed
-profile after the normal chrome debounce, so no restart is needed. A terminal in
-tmux/zellij uses the same text path because the multiplexer keeps
-`is_graphics_usable()` false. `terminal.motion = "reduced"` freezes the busy
+`terminal.graphics = "off"` omits the Kitty graphics query at startup, supplies
+`PixelMode::TextOnly` so `Effect::Graphics`/`Effect::CleanupGraphics` are
+suppressed even on a capable terminal, and makes `App` plan no shell chrome,
+inline image, zoom, or face placement. Saving the toggle takes effect live on
+the next frame's resolved `PixelMode`: turning it off lets that frame's flush
+emit its teardown deletes before pinning the effects seam to `TextOnly`, and
+turning it on reuses the already-probed profile after the normal chrome
+debounce, so no restart is needed. A terminal in tmux/zellij uses the same text
+path because the multiplexer keeps `is_graphics_usable()` false. `terminal.motion = "reduced"` freezes the busy
 spinner (the last glyph stays put instead of animating); it does not change
 transcript layout, streaming, or image placement. `terminal.notifications` is
 read from the shared config on each chrome snapshot, so disabling it stops
@@ -1709,13 +1888,16 @@ Identifier and cache rules:
 
 Integration rules:
 
-- `App` holds the controller plus the probed `Capabilities`. `render` re-plans
-  chrome after layout; the event loop drains `take_effects()` and emits each as
-  `Effect::Graphics` *after* `terminal.draw` and before ending synchronized
-  output. Render code never writes escapes.
-- With graphics off (policy) or unusable (capability/multiplexer) the controller
-  holds no placements and emits nothing; every surface keeps its existing text
-  layout and border. The two gates are independent, so a capable terminal can be
+- `App` holds the controllers, the probed `Capabilities`, and the frame's
+  resolved `PixelMode`. `render` resolves the mode once, re-plans chrome after
+  layout, and passes the same decision to both controllers; the event loop
+  drains `take_effects()` and emits each as `Effect::Graphics` *after*
+  `terminal.draw` and before ending synchronized output. Render code never
+  writes escapes.
+- With `PixelMode::TextOnly` (graphics policy off or unusable
+  capability/multiplexer) the controller holds no placements and emits nothing;
+  every surface keeps its existing text layout and border. Policy and
+  capability resolve together once per frame, so a capable terminal can be
   configured off and re-enabled without a restart.
 - The trust-rail face is placed through this same layer
   (`ChromeController::update_face`, key `chrome:face`, z=-3) using the embedded
@@ -1811,8 +1993,8 @@ size, so streaming text never changes the image's shape or position.
 - Placements are cleared on tab switch, settings/palette/picker open, zoom
   open/close, and controller reset. Clean exit and panic still rely on the
   shared effects `CleanupGraphics` delete-all sequence.
-- The zoom overlay is drawn as a centered text block; when graphics are usable
-  the same source is placed at positive z inside the overlay. `Esc` or any left
+- The zoom overlay is drawn as a centered text block; when the resolved pixel
+  mode is active the same source is placed at positive z inside the overlay. `Esc` or any left
   click closes it and is consumed by the overlay, so transcript scroll,
   selection, and the active tab are untouched. Inline image blocks are part of
   keyboard focus traversal (`Alt+Left`/`Alt+Right`), and `Enter` on a focused
@@ -1822,7 +2004,7 @@ size, so streaming text never changes the image's shape or position.
   type, byte size, and pixel dimensions, with a `click to zoom · open · copy`
   hint. Zoom covers the whole block; the `open` and `copy` words carry
   higher-z transcript hitboxes that call the same safe host opener
-  (`LinkTarget::File`) and plain `AppAction::Copy` path. They are ordinary
+  (`LinkTarget::File`) and plain `Command::Copy` path. They are ordinary
   transcript hitboxes, so drag-selection still wins and copy text never gains
   image metadata. Animated attachments add one `motion is not preserved (first
   frame)` row; downscale/animation notes otherwise come from `Attachment.note`.
@@ -1879,7 +2061,7 @@ link never hands an arbitrary scheme or shell fragment to the host. Links inside
 fenced code/diff cards stay plain text. Copy text remains exactly the visible
 plain rows: no escape sequences and no hidden URL metadata.
 
-Activation returns `AppAction::OpenLink(LinkTarget)`; the event loop opens it
+Activation returns `Command::OpenLink(LinkTarget)`; the event loop opens it
 through `xdg-open` spawned directly (no shell) and turns failures into a
 non-fatal footer status.
 
@@ -2028,7 +2210,7 @@ Activating the hitbox goes through the interaction registry and
 `Notice` in the tab (and in the main session transcript), then starts a normal
 agent turn with a visible user message containing the original command and a
 compact failure summary (exit code, signal, timeout, or interrupt, plus the
-first few output lines). It uses the same `start_turn_in`/`AppAction::Submit`
+first few output lines). It uses the same `start_turn_in`/`Command::Submit`
 path as typed input, so the agent records the `UserMessage`. If the tab became
 busy after the card was drawn, the retry message is pushed onto the existing
 per-tab queue and dispatched on the next `Done`, never as a duplicate
@@ -2058,7 +2240,7 @@ Cards are derived from the same state the rail and trust panel render:
   same per-agent values; there is no cross-tab aggregate in the rail.
 
 The overlay is a centered elevated card, dimmed through the existing overlay
-chrome plan when graphics are usable, and identical in text-only mode. Card
+chrome plan when the resolved pixel mode is active, and identical in text-only mode. Card
 rows are ordinary cells; the renderer returns `MissionRects { cards, close_rects }`,
 each paired with a stable `TabId`. `App::compose_interaction` registers card
 rectangles as `HitboxAction::MissionCard(TabId)` and non-main close affordances
@@ -2368,8 +2550,10 @@ busy glow.
   Auto-close covers all three config modes, inactive and deferred active tabs,
   follow-up cancellation, queued turns, failed/cancelled turns, and toast
   fallback to main.
-- Degradation regressions: graphics off on a capable profile, runtime
-  graphics re-enable, reduced motion spinner, live color-management toggles,
+- Degradation regressions: resolved `PixelMode` gate across controller, inline
+  image, and effects surfaces, graphics off/on live toggles (including
+  turn-off teardown, pre-first-frame cleanup, live panic-state sync, and
+  post-off suppression), reduced motion spinner, live color-management toggles,
   notification gating/rate limiting, image culling/cache reuse, overlay chrome
   replacement/restore, and cleanup idempotence (including no graphics escape on
   a text-only profile).

@@ -22,6 +22,7 @@ pub mod controller;
 pub mod effects;
 pub mod graphics;
 pub mod inline_images;
+pub mod input;
 pub mod markdown;
 pub mod mission;
 pub mod palette;
@@ -40,9 +41,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{Event, EventStream, MouseEventKind};
 use futures::StreamExt;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Alignment, Rect};
@@ -54,22 +53,18 @@ use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
-use crate::attachment::{
-    self, Attachment, AttachmentOrigin, ClipboardPush, KittyClipboardAssembler,
-};
+use crate::attachment::{self, Attachment, AttachmentOrigin, KittyClipboardAssembler};
 use crate::config::{AutoCloseMode, Config, GraphicsMode, MotionMode};
 use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
 use crate::tui::autocomplete::Autocomplete;
-use crate::tui::composer::{Composer, ComposerAction};
+use crate::tui::composer::Composer;
 use crate::tui::effects::{ChromeSnapshot, ChromeState, PointerShape, TerminalChrome};
-use crate::tui::inline_images::{InlineImage, InlineImageController, ZoomImage};
-use crate::tui::mission::{MissionControl, ToastStack};
-use crate::tui::palette::{CommandPalette, PaletteAction, PaletteOutcome};
-use crate::tui::selection::{selected_text, Position, Selection};
-use crate::tui::settings::SettingsPane;
-use crate::tui::skill_picker::{PickerAction, SkillPicker};
+use crate::tui::inline_images::{InlineImage, InlineImageController};
+use crate::tui::mission::ToastStack;
+use crate::tui::selection::{Position, Selection};
+use crate::tui::skill_picker::SkillPicker;
 use crate::tui::tab_session::{TabEventStatus, TabSession, TabTelemetry};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
@@ -359,30 +354,9 @@ pub struct LayoutAreas {
 }
 
 /// What input handling asks the event loop to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppAction {
-    /// Nothing beyond the state change.
-    None,
-    /// Quit the TUI.
-    Quit,
-    /// Copy this plain text with OSC 52.
-    Copy(String),
-    /// Start a turn with this prompt.
-    Submit(String),
-    /// Invoke a slash-command skill, passing the trailing text.
-    InvokeSkill {
-        skill: Skill,
-        /// Text typed after `/<name>`.
-        args: String,
-    },
-    /// Open a safe link through the host opener.
-    OpenLink(LinkTarget),
-    /// Ask the terminal for clipboard image data through the effects seam.
-    ReadClipboard {
-        /// MIME types to request, in preference order.
-        mime_types: Vec<String>,
-    },
-}
+///
+/// Every input surface shares the one [`input::Command`] vocabulary.
+pub use crate::tui::input::Command as AppAction;
 
 /// Transcript hitboxes that keyboard traversal can reach, ordered visually.
 fn transcript_focus_targets(hitboxes: &[Hitbox]) -> Vec<Hitbox> {
@@ -444,11 +418,7 @@ pub struct App {
     pub attachments: Vec<Attachment>,
     /// Reassembles Kitty clipboard chunks across paste events.
     clipboard: KittyClipboardAssembler,
-    pub picker: SkillPicker,
-    /// `Ctrl+K` command palette.
-    pub palette: CommandPalette,
-    /// `@` file/folder picker anchored above the composer.
-    pub autocomplete: Autocomplete,
+    pub input: input::InputOwner,
     /// Queued messages that became due when their tab's turn ended; the event
     /// loop drains these and calls [`App::start_turn_in`]. Subagent tabs use the
     /// same seam. Targets are stable tab identities, never rail positions.
@@ -503,10 +473,6 @@ pub struct App {
     /// when that turn settles; main is never added here.
     closing_tabs: HashSet<TabId>,
     pub status: Option<StatusLine>,
-    /// Open settings overlay, if any.
-    pub settings: Option<SettingsPane>,
-    /// `F3` mission-control overlay.
-    pub mission: MissionControl,
     /// Capped subagent completion/failure toasts.
     pub toasts: ToastStack,
     /// Card rectangles drawn by mission control on the last frame, with the
@@ -524,6 +490,7 @@ pub struct App {
     /// Probed terminal capabilities; pixel chrome stays off until this says
     /// graphics are usable.
     capabilities: effects::Capabilities,
+    pixel_mode: effects::PixelMode,
     /// Pixel chrome state (debounce + graphics layer).
     chrome: graphics::ChromeController,
     /// Set when the terminal cleared the screen (resize or an explicit clear);
@@ -533,9 +500,6 @@ pub struct App {
     inline: InlineImageController,
     /// Image blocks reserved by the last rendered transcript.
     pub inline_images: Vec<InlineImage>,
-    pub zoom: Option<ZoomImage>,
-    /// Screen rectangle of the zoom overlay from the last frame.
-    pub zoom_rect: Option<Rect>,
     /// Terminal chrome state machine (title, progress, notifications).
     pub terminal_chrome: TerminalChrome,
     /// Set when Esc interrupted the active turn; cleared by the next turn.
@@ -585,7 +549,7 @@ impl App {
         );
         tab.session_mut()
             .update_limits(model, context_window, turn_cap);
-        let autocomplete = Autocomplete::new(deps.workspace.clone());
+        let input = input::InputOwner::new(Autocomplete::new(deps.workspace.clone()));
         // Chrome, the trust face, inline images, and zoom share one terminal
         // image-id namespace so their placements can never collide.
         let image_ids = graphics::ImageIdAllocator::new();
@@ -596,9 +560,7 @@ impl App {
             composer: Composer::new(),
             attachments: Vec::new(),
             clipboard: KittyClipboardAssembler::new(),
-            picker: SkillPicker::new(),
-            palette: CommandPalette::new(),
-            autocomplete,
+            input,
             pending_dispatches: Vec::new(),
             trust,
             trust_copy_hitboxes: Vec::new(),
@@ -624,8 +586,6 @@ impl App {
             subagent_tabs: HashMap::new(),
             closing_tabs: HashSet::new(),
             status: None,
-            settings: None,
-            mission: MissionControl::new(),
             toasts: ToastStack::new(),
             mission_card_rects: Vec::new(),
             mission_close_rects: Vec::new(),
@@ -633,6 +593,7 @@ impl App {
             viewport: Rect::default(),
             spinner: 0,
             capabilities: effects::Capabilities::text_only(),
+            pixel_mode: effects::PixelMode::TextOnly,
             chrome: graphics::ChromeController::with_allocator(
                 graphics::DEFAULT_BUDGET_BYTES,
                 image_ids.clone(),
@@ -643,8 +604,6 @@ impl App {
                 image_ids,
             ),
             inline_images: Vec::new(),
-            zoom: None,
-            zoom_rect: None,
             terminal_chrome: TerminalChrome::new(notifications),
             chrome_interrupted: false,
             link_preview: None,
@@ -656,15 +615,20 @@ impl App {
         self.capabilities = capabilities;
     }
 
-    /// Whether the user has allowed pixel graphics (`terminal.graphics`).
-    fn graphics_enabled(&self) -> bool {
-        self.deps
+    /// Resolves the pixel-mode gate from the current policy and capabilities.
+    fn resolve_pixel_mode(&self) -> effects::PixelMode {
+        let policy = self
+            .deps
             .config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .terminal
-            .graphics
-            == GraphicsMode::Auto
+            .graphics;
+        effects::PixelMode::resolve(policy, &self.capabilities)
+    }
+
+    pub fn pixel_mode(&self) -> effects::PixelMode {
+        self.pixel_mode
     }
 
     /// Whether the user asked for reduced motion (`terminal.motion`).
@@ -685,34 +649,7 @@ impl App {
 
     /// Whether any modal or anchored overlay owns the frame right now.
     fn overlay_open(&self) -> bool {
-        self.settings.is_some()
-            || self.palette.open
-            || self.mission.open
-            || self.picker.open
-            || self.autocomplete.is_open()
-    }
-
-    /// The card rectangle of the topmost overlay, matching what its renderer
-    /// draws. `None` when the frame is too small for a card.
-    fn overlay_card(&self) -> Option<Rect> {
-        if self.mission.open {
-            return mission::overlay_area(self.viewport, self.tabs.len());
-        }
-        if let Some(settings) = &self.settings {
-            return settings.popup_area(self.viewport);
-        }
-        if self.palette.open {
-            return palette::overlay_area(self.viewport, &self.palette);
-        }
-        if self.autocomplete.is_open() {
-            let anchor = autocomplete_anchor(&self.layout);
-            let area = self.autocomplete.popup_area(anchor);
-            return (area.width >= 12 && area.height >= 3).then_some(area);
-        }
-        if self.picker.open {
-            return skill_picker_area(&self.layout, &self.picker);
-        }
-        None
+        self.input.overlay_open()
     }
 
     /// Re-plans pixel chrome after the layout is known. Pure state update; the
@@ -721,23 +658,25 @@ impl App {
     /// The shell plan covers every tab; an open overlay replaces it with a
     /// dimmed backdrop plus an elevated card. Either way the controller
     /// debounces changes and reuses unchanged image ids.
-    fn update_chrome(&mut self) {
+    fn update_chrome(&mut self, pixel_mode: effects::PixelMode) {
         let palette = graphics::ChromePalette::brand();
-        let spec = if !self.graphics_enabled() {
+        let spec = if !pixel_mode.is_active() {
             // `graphics = "off"` is a policy, not just a capability fallback:
             // no new pixel chrome is planned even on a capable terminal.
             None
         } else if self.overlay_open() {
             Some(graphics::plan_overlay_chrome(
                 self.viewport,
-                self.overlay_card().unwrap_or_default(),
+                self.input
+                    .overlay_card(self.viewport, &self.layout, self.tabs.len())
+                    .unwrap_or_default(),
                 palette,
             ))
         } else {
             let hints = graphics::ShellChromeHints {
                 active_tab: self.active_tab_rect(),
                 hovered_tab: self.hover_tab_rect,
-                composer_focused: !self.picker.open,
+                composer_focused: self.input.composer_focused(),
                 composer_busy: self.active().is_busy(),
                 rail_cards: self.rail_cards.clone(),
             };
@@ -752,22 +691,29 @@ impl App {
             .cell_size
             .unwrap_or(graphics::DEFAULT_CELL_SIZE);
         self.chrome.set_cell_size(cell);
-        self.chrome.update(spec, &self.capabilities);
-        let face_rect = if self.graphics_enabled() && !self.overlay_open() {
+        self.chrome.update(spec, pixel_mode);
+        let face_rect = if pixel_mode.is_active() && !self.overlay_open() {
             self.face_rect
         } else {
             None
         };
-        self.chrome.update_face(face_rect, &self.capabilities);
+        self.chrome.update_face(face_rect, pixel_mode);
     }
 
     pub fn flush_graphics(&mut self, effects: &mut effects::Effects) {
+        // Canonical turn-off ordering lives in docs/architecture.md
+        // ("terminal profile + effects seam"): enable before placing, emit
+        // this frame's teardown deletes, then pin the seam to the decision.
+        if self.pixel_mode.is_active() {
+            effects.set_pixel_mode(self.pixel_mode);
+        }
         for effect in self.chrome.take_effects() {
             effects.emit(effect);
         }
         for effect in self.inline.take_effects() {
             effects.emit(effect);
         }
+        effects.set_pixel_mode(self.pixel_mode);
     }
 
     /// Handles a terminal resize event.
@@ -806,70 +752,31 @@ impl App {
     }
 
     /// Whether inline images may be drawn for the current UI state.
-    fn inline_visible(&self) -> bool {
-        self.graphics_enabled()
-            && self.settings.is_none()
-            && !self.palette.open
-            && !self.mission.open
-            && !self.picker.open
+    fn inline_visible(&self, pixel_mode: effects::PixelMode) -> bool {
+        pixel_mode.is_active() && self.input.composer_focused()
     }
 
     /// Re-plans inline images after the transcript layout is known.
-    fn update_inline_images(&mut self) {
+    fn update_inline_images(&mut self, pixel_mode: effects::PixelMode) {
         let cell = self
             .capabilities
             .cell_size
             .unwrap_or(graphics::DEFAULT_CELL_SIZE);
         self.inline.set_cell_size(cell);
-        if !self.inline_visible() {
+        if !self.inline_visible(pixel_mode) {
             self.inline.hide();
             return;
         }
-        if let Some(zoom) = &self.zoom {
-            let rect = self.zoom_rect.unwrap_or_else(|| {
+        if let Some(zoom) = &self.input.zoom {
+            let rect = self.input.zoom_rect.unwrap_or_else(|| {
                 inline_images::zoom_rect(&zoom.attachment, self.layout.main, cell)
             });
-            self.inline.update_zoom(zoom, rect, &self.capabilities);
+            self.inline.update_zoom(zoom, rect, pixel_mode);
             return;
         }
         let images = self.inline_images.clone();
-        self.inline.update_inline(
-            &images,
-            self.scroll,
-            self.layout.main_inner,
-            &self.capabilities,
-        );
-    }
-
-    pub fn open_zoom(&mut self, id: &str) -> bool {
-        let attachment = self
-            .active()
-            .transcript_snapshot()
-            .find_attachment(id)
-            .cloned();
-        match attachment {
-            Some(attachment) => {
-                self.zoom = Some(ZoomImage::new(attachment));
-                self.zoom_rect = None;
-                true
-            }
-            None => {
-                self.set_status("image is no longer available", Duration::from_secs(3));
-                false
-            }
-        }
-    }
-
-    /// Closes the zoom overlay without touching transcript scroll, selection,
-    /// or tab state.
-    pub fn close_zoom(&mut self) {
-        if self.zoom.take().is_some() {
-            self.zoom_rect = None;
-        }
-    }
-
-    pub fn zoom_open(&self) -> bool {
-        self.zoom.is_some()
+        self.inline
+            .update_inline(&images, self.scroll, self.layout.main_inner, pixel_mode);
     }
 
     /// Drops every inline placement immediately (tab switch/overlay/explicit
@@ -1033,118 +940,6 @@ impl App {
         });
     }
 
-    /// Opens the settings overlay over a snapshot of the shared config.
-    pub fn open_settings(&mut self) {
-        self.clear_inline_images();
-        let config = self
-            .deps
-            .config
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        self.settings = Some(SettingsPane::new(&config));
-    }
-
-    /// Runs one navigation/command action from both the palette and the
-    /// direct keyboard shortcut.
-    ///
-    /// This is the single dispatch point, so the two paths cannot diverge.
-    /// Navigation and scroll entries mutate app state directly; copy and quit
-    /// entries return the same [`AppAction`] variants their shortcuts use so
-    /// the event loop performs the side effect.
-    fn apply_app_action(&mut self, action: PaletteAction) -> AppAction {
-        match action {
-            PaletteAction::NextTab => {
-                let next = (self.active_tab + 1) % self.tabs.len();
-                self.activate_tab(next);
-                AppAction::None
-            }
-            PaletteAction::PreviousTab => {
-                let previous = if self.active_tab == 0 {
-                    self.tabs.len() - 1
-                } else {
-                    self.active_tab - 1
-                };
-                self.activate_tab(previous);
-                AppAction::None
-            }
-            PaletteAction::MainTab => {
-                self.activate_tab(0);
-                AppAction::None
-            }
-            PaletteAction::CopyTranscript => {
-                let text = self.rendered_rows.join("\n");
-                if text.is_empty() {
-                    self.set_status("nothing to copy yet", Duration::from_secs(2));
-                    AppAction::None
-                } else {
-                    let rows = self.rendered_rows.len();
-                    self.set_status(
-                        format!("✔ copied {rows} transcript rows"),
-                        Duration::from_millis(1500),
-                    );
-                    AppAction::Copy(text)
-                }
-            }
-            PaletteAction::CopySessionId => {
-                self.copy_trust_value(trust_panel::CopyField::SessionGuid)
-            }
-            PaletteAction::CopySessionTemp => {
-                self.copy_trust_value(trust_panel::CopyField::SessionTemp)
-            }
-            PaletteAction::ScrollTop => {
-                self.scroll = 0;
-                self.follow_tail = false;
-                AppAction::None
-            }
-            PaletteAction::ScrollBottom => {
-                self.scroll_to_end();
-                AppAction::None
-            }
-            PaletteAction::PageUp => {
-                let step = self.layout.main_inner.height.max(1) as isize;
-                self.scroll_by(-step);
-                AppAction::None
-            }
-            PaletteAction::PageDown => {
-                let step = self.layout.main_inner.height.max(1) as isize;
-                self.scroll_by(step);
-                AppAction::None
-            }
-            PaletteAction::Settings => {
-                self.open_settings();
-                AppAction::None
-            }
-            PaletteAction::MissionControl => {
-                self.open_mission_control();
-                AppAction::None
-            }
-            PaletteAction::CloseTab => {
-                let id = self.active().id;
-                self.close_tab(id);
-                AppAction::None
-            }
-            PaletteAction::Quit => {
-                self.quit = true;
-                AppAction::Quit
-            }
-        }
-    }
-
-    /// Copies one trust-rail provenance value and focuses it.
-    ///
-    /// Shared by the palette entries and the F6/Ctrl+Y keyboard path so their
-    /// focus and status text cannot diverge.
-    fn copy_trust_value(&mut self, field: trust_panel::CopyField) -> AppAction {
-        self.trust_copy_focus = Some(field);
-        let value = self.active_trust().copy_value(field);
-        self.set_status(
-            format!("✔ copied {}", field.label()),
-            Duration::from_millis(1500),
-        );
-        AppAction::Copy(value)
-    }
-
     /// Resets the per-view state after the active tab or its position changes.
     /// Shared by tab activation and removal so the two paths cannot diverge.
     fn reset_tab_view(&mut self, clear_images: bool, close_picker: bool) {
@@ -1159,7 +954,7 @@ impl App {
         self.hover_tab_index = None;
         self.hover_tab_rect = None;
         if close_picker {
-            self.picker.close();
+            self.input.picker.close();
         }
     }
 
@@ -1304,8 +1099,12 @@ impl App {
                 self.reset_tab_view(true, close_picker);
             }
         }
-        if self.mission.open {
-            self.mission.selected = self.mission.selected.min(self.tabs.len().saturating_sub(1));
+        if self.input.mission.open {
+            self.input.mission.selected = self
+                .input
+                .mission
+                .selected
+                .min(self.tabs.len().saturating_sub(1));
         }
         Some(removed)
     }
@@ -1351,321 +1150,6 @@ impl App {
             None => "trust copy focus cleared".to_string(),
         };
         self.set_status(text, Duration::from_secs(3));
-    }
-
-    pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
-        if key.kind == crossterm::event::KeyEventKind::Release {
-            return AppAction::None;
-        }
-
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            return self.apply_app_action(PaletteAction::Quit);
-        }
-
-        if self.settings.is_some() {
-            let action = self.settings.as_mut().map(|pane| pane.handle_key(key));
-            return self.apply_settings_action(action);
-        }
-
-        // The `/` picker owns every key while it is open so filter text never
-        // leaks into the composer.
-        if self.picker.open {
-            return match self.picker.handle_key(key) {
-                PickerAction::None => AppAction::None,
-                PickerAction::Cancel => {
-                    self.picker.close();
-                    self.composer.set_text("");
-                    AppAction::None
-                }
-                PickerAction::Select(name) => {
-                    self.picker.close();
-                    self.composer.set_text(&format!("/{name} "));
-                    AppAction::None
-                }
-                PickerAction::Unknown(query) => {
-                    self.picker.close();
-                    self.composer.set_text(&format!("/{query}"));
-                    let message = format!("unknown skill: /{query}");
-                    self.push_block(BlockKind::Error, message.clone());
-                    self.set_status(message, Duration::from_secs(5));
-                    AppAction::None
-                }
-            };
-        }
-
-        // The command palette owns every key while it is open so filter text
-        // never reaches the composer, picker, or transcript.
-        if self.palette.open {
-            return match self.palette.handle_key(key) {
-                PaletteOutcome::None => AppAction::None,
-                PaletteOutcome::Close => {
-                    self.palette.close();
-                    AppAction::None
-                }
-                PaletteOutcome::Run(action) => {
-                    self.palette.close();
-                    self.apply_app_action(action)
-                }
-            };
-        }
-
-        // Mission control is modal once open: it owns navigation, activation,
-        // and Esc. F3 opens it from any non-modal state.
-        if self.mission.open {
-            return self.handle_mission_key(key);
-        }
-        if key.code == KeyCode::F(3) {
-            return self.apply_app_action(PaletteAction::MissionControl);
-        }
-
-        // Ordinary keys are composed in the composer.
-        if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.autocomplete.close();
-            self.clear_inline_images();
-            self.palette.open();
-            return AppAction::None;
-        }
-
-        // Ctrl+V explicitly requests clipboard image data from the terminal.
-        // Bracketed text paste stays on the ordinary paste path.
-        if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.set_status("reading clipboard…", Duration::from_secs(2));
-            return AppAction::ReadClipboard {
-                mime_types: vec![
-                    "image/png".to_string(),
-                    "image/jpeg".to_string(),
-                    "image/gif".to_string(),
-                    "image/webp".to_string(),
-                ],
-            };
-        }
-
-        // Ctrl+X removes the most recently attached image. It is always
-        // consumed so the control key never leaks into the textarea.
-        if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.remove_last_attachment();
-            return AppAction::None;
-        }
-
-        // The `@` popup owns navigation/acceptance keys while it is open.
-        if self.autocomplete.is_open() {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            match key.code {
-                KeyCode::Esc => {
-                    self.autocomplete.close();
-                    return AppAction::None;
-                }
-                KeyCode::Up => {
-                    self.autocomplete.move_selection(-1);
-                    return AppAction::None;
-                }
-                KeyCode::Down => {
-                    self.autocomplete.move_selection(1);
-                    return AppAction::None;
-                }
-                KeyCode::Char('p') if ctrl => {
-                    self.autocomplete.move_selection(-1);
-                    return AppAction::None;
-                }
-                KeyCode::Char('n') if ctrl => {
-                    self.autocomplete.move_selection(1);
-                    return AppAction::None;
-                }
-                KeyCode::Tab => {
-                    self.accept_autocomplete();
-                    return AppAction::None;
-                }
-                KeyCode::Enter
-                    if !key.modifiers.contains(KeyModifiers::SHIFT)
-                        && self.autocomplete.selected_match().is_some() =>
-                {
-                    self.accept_autocomplete();
-                    return AppAction::None;
-                }
-                _ => {}
-            }
-        }
-
-        if key.code == KeyCode::F(2)
-            || (key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL))
-        {
-            return self.apply_app_action(PaletteAction::Settings);
-        }
-
-        // Tooltips and transcript keyboard focus are dismissed before any
-        // global shortcut runs, so Esc never interrupts a turn just to close
-        // a hover affordance.
-        if key.code == KeyCode::Esc {
-            if self.hover_tab_index.is_some() || self.hover_tab_rect.is_some() {
-                self.hover_tab_index = None;
-                self.hover_tab_rect = None;
-                return AppAction::None;
-            }
-            if self.transcript_focus.is_some() {
-                self.transcript_focus = None;
-                return AppAction::None;
-            }
-        }
-
-        // Alt+Left/Right walks interactive transcript controls. The composer
-        // only sees ordinary text keys, so typing still works while focused.
-        if key.modifiers.contains(KeyModifiers::ALT) {
-            match key.code {
-                KeyCode::Left => {
-                    self.move_transcript_focus(-1);
-                    return AppAction::None;
-                }
-                KeyCode::Right => {
-                    self.move_transcript_focus(1);
-                    return AppAction::None;
-                }
-                _ => {}
-            }
-        }
-
-        // Enter activates the focused transcript control instead of submitting.
-        if key.code == KeyCode::Enter && self.transcript_focus.is_some() {
-            if let Some(hit) = self.focused_transcript_hitbox() {
-                return self.activate_hitbox(&hit);
-            }
-            self.transcript_focus = None;
-        }
-
-        match key.code {
-            KeyCode::PageUp => {
-                return self.apply_app_action(PaletteAction::PageUp);
-            }
-            KeyCode::PageDown => {
-                return self.apply_app_action(PaletteAction::PageDown);
-            }
-            KeyCode::Home => {
-                return self.apply_app_action(PaletteAction::ScrollTop);
-            }
-            KeyCode::End => {
-                return self.apply_app_action(PaletteAction::ScrollBottom);
-            }
-            KeyCode::F(1) => {
-                return self.apply_app_action(PaletteAction::MainTab);
-            }
-            KeyCode::F(6) => {
-                self.cycle_trust_copy_focus();
-                return AppAction::None;
-            }
-            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if let Some(field) = self.trust_copy_focus {
-                    return self.copy_trust_value(field);
-                }
-                return AppAction::None;
-            }
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return self.apply_app_action(PaletteAction::CloseTab);
-            }
-            KeyCode::Tab if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return self.apply_app_action(PaletteAction::NextTab);
-            }
-            KeyCode::BackTab if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return self.apply_app_action(PaletteAction::PreviousTab);
-            }
-            KeyCode::Esc => {
-                if self.zoom.take().is_some() {
-                    self.zoom_rect = None;
-                    return AppAction::None;
-                }
-                if self.tabs[self.active_tab].session_mut().interrupt_turn() {
-                    self.chrome_interrupted = true;
-                    self.set_status("interrupting…", Duration::from_secs(2));
-                }
-                return AppAction::None;
-            }
-            _ => {}
-        }
-
-        // `/` at the start of an empty composer opens the skill picker — but
-        // only on the main tab. On subagent tabs `/` is ordinary text.
-        if self.active_tab == 0
-            && key.code == KeyCode::Char('/')
-            && key.modifiers.is_empty()
-            && self.composer.is_empty()
-        {
-            self.open_skill_picker();
-            return AppAction::None;
-        }
-
-        // Never start a second concurrent turn: queue the message and let the
-        // tab's `Done` event dispatch it.
-        if key.code == KeyCode::Enter
-            && !key.modifiers.contains(KeyModifiers::SHIFT)
-            && self.active().is_busy()
-        {
-            let text = self.composer.take_text();
-            let attachments = std::mem::take(&mut self.attachments);
-            self.autocomplete.close();
-            if !text.trim().is_empty() || !attachments.is_empty() {
-                self.enqueue_message(text, attachments);
-            }
-            return AppAction::None;
-        }
-
-        match self.composer.handle_key(key) {
-            ComposerAction::Handled => {
-                self.sync_autocomplete();
-                AppAction::None
-            }
-            ComposerAction::Submit(text) => {
-                self.autocomplete.close();
-                // Slash commands are a main-tab affordance. A subagent tab sends
-                // `/...` literally as follow-up text.
-                if self.active_tab == 0 && self.attachments.is_empty() {
-                    if let Some((name, args)) = parse_skill_command(&text) {
-                        return match self.resolve_skill(name) {
-                            Some(skill) => AppAction::InvokeSkill {
-                                skill,
-                                args: args.to_string(),
-                            },
-                            None => {
-                                // Unknown skill: keep the typed text, send nothing.
-                                self.composer.set_text(&text);
-                                let message = format!("unknown skill: /{name}");
-                                self.push_block(BlockKind::Error, message.clone());
-                                self.set_status(message, Duration::from_secs(5));
-                                AppAction::None
-                            }
-                        };
-                    }
-                }
-                if !text.trim().is_empty() || !self.attachments.is_empty() {
-                    let recorded = self.attachments.clone();
-                    self.tabs[self.active_tab]
-                        .session_mut()
-                        .submit_message(&text, recorded);
-                    self.scroll_to_end();
-                    AppAction::Submit(text)
-                } else {
-                    AppAction::None
-                }
-            }
-        }
-    }
-
-    /// Opens the `/` picker, rescanning the loader first.
-    ///
-    /// Only the main tab has slash-command UI; subagent tabs return without
-    /// opening anything.
-    pub fn open_skill_picker(&mut self) {
-        if self.active_tab != 0 {
-            return;
-        }
-        self.clear_inline_images();
-        let catalog = {
-            let mut loader = self
-                .deps
-                .skills
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.picker.open(&mut loader);
-            loader.catalog()
-        };
-        self.broadcast_skill_catalog(catalog);
     }
 
     /// Records the current skills catalog on every live runtime (main and
@@ -1758,12 +1242,12 @@ impl App {
     /// Refreshes the `@` picker from the composer's current line/cursor.
     fn sync_autocomplete(&mut self) {
         let line = self.composer.line_before_cursor();
-        self.autocomplete.refresh(&line);
+        self.input.autocomplete.refresh(&line);
     }
 
     /// Replaces the active `@query` with the highlighted path plus a space.
     fn accept_autocomplete(&mut self) {
-        if let Some((start_col, path)) = self.autocomplete.accept() {
+        if let Some((start_col, path)) = self.input.autocomplete.accept() {
             let (_, column) = self.composer.cursor();
             if column >= start_col {
                 self.composer
@@ -1938,267 +1422,6 @@ impl App {
         })
     }
 
-    /// Handles a bracketed paste.
-    ///
-    /// Kitty clipboard replies are chunked `OSC 5522` packets; image chunks are
-    /// stored as attachments, and anything else remains ordinary text paste.
-    pub fn handle_paste(&mut self, text: &str) {
-        // The palette is modal: pasted text must not land in the composer.
-        if self.palette.open {
-            return;
-        }
-        // Terminals that advertise drag-and-drop deliver a path or `file://` URL
-        // as a bracketed paste. Route it through the same validation/storage
-        // path as a clipboard image instead of inserting the raw path as text.
-        if let Some(drop) = attachment::normalize_drop_paths(text) {
-            if drop.paths.is_empty() && drop.explicit {
-                self.set_status(
-                    format!(
-                        "dropped file is not a supported image — use PNG, JPEG, GIF, or WebP · {}",
-                        attachment::LIMITS_HINT
-                    ),
-                    Duration::from_secs(5),
-                );
-                return;
-            }
-            let _ = self.attach_image_paths(&drop.paths, AttachmentOrigin::DragDrop);
-            return;
-        }
-        match self.clipboard.push(text) {
-            ClipboardPush::Ignored => {}
-            ClipboardPush::Pending => return,
-            ClipboardPush::Complete(clipboard) => {
-                let mime = clipboard.mime.as_deref();
-                if mime.is_some_and(|mime| mime.starts_with("image/")) {
-                    let _ = self.attach_image_bytes(&clipboard.data, mime);
-                } else {
-                    // A text/plain clipboard reply is still a normal paste.
-                    self.composer
-                        .insert_text(&String::from_utf8_lossy(&clipboard.data));
-                    self.sync_autocomplete();
-                }
-                return;
-            }
-            ClipboardPush::Error(error) => {
-                self.set_status(format!("clipboard: {error}"), Duration::from_secs(5));
-                return;
-            }
-        }
-        self.composer.insert_text(text);
-        self.sync_autocomplete();
-    }
-
-    /// Handles one mouse event.
-    ///
-    /// Resolution order is explicit: a mouse wheel is resolved first and scrolls
-    /// the active tab's transcript wherever the pointer lands, so it still works
-    /// with an open overlay; then an overlay owns the frame for every other press;
-    /// then the shared interaction registry resolves active controls and
-    /// transcript hitboxes by precedence. Drag-selection starts only on a press,
-    /// never on hover, and a drag always copies instead of activating a
-    /// transcript hitbox under the pointer.
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> AppAction {
-        // The wheel is the pointer form of PgUp/PgDn and is resolved before every
-        // overlay: it scrolls the active tab's transcript wherever the pointer
-        // lands, so a wheel over mission control, settings, or the palette still
-        // scrolls. It never starts a selection and never activates the control
-        // under the pointer. A notch moves [`WHEEL_SCROLL_ROWS`] rows; scrolling
-        // away from the tail detaches the view and reaching the tail re-attaches
-        // it through [`App::scroll_by`], the rule PgUp/PgDn already follow.
-        if let Some(delta) = wheel_delta(mouse.kind) {
-            self.scroll_by(delta * WHEEL_SCROLL_ROWS);
-            return AppAction::None;
-        }
-        // The palette is modal for the keyboard; ignore pointer input so a
-        // click never starts a transcript selection behind it.
-        if self.palette.open {
-            return AppAction::None;
-        }
-        if self.settings.is_some() {
-            let action = self.settings.as_mut().map(|pane| pane.handle_mouse(mouse));
-            return self.apply_settings_action(action);
-        }
-        // Mission control is modal for the pointer too: only card hits act.
-        if self.mission.open {
-            return self.handle_mission_mouse(mouse);
-        }
-        // The zoom overlay is modal for pointer input: any left click dismisses
-        // it and is consumed so it cannot start a transcript selection behind
-        // the image.
-        if self.zoom.is_some() {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                self.close_zoom();
-            }
-            return AppAction::None;
-        }
-
-        let layout = self.layout;
-        let point = (mouse.column, mouse.row).into();
-        match mouse.kind {
-            MouseEventKind::Moved => {
-                // Hover is visual only. It updates highlight/tooltip state and
-                // never starts selection or captures the drag.
-                self.hover_toast_at(mouse.column, mouse.row, Instant::now());
-                let hit = self.interaction.hit(mouse.column, mouse.row).cloned();
-                self.hover_hitbox = hit.clone();
-                if let Some((id, rect)) = hit.as_ref().and_then(|hit| match &hit.action {
-                    HitboxAction::ActivateTab(id) => Some((*id, hit.rect)),
-                    _ => None,
-                }) {
-                    self.hover_tab_index = self.tab_index(id);
-                    self.hover_tab_rect = Some(rect);
-                } else {
-                    self.hover_tab_index = None;
-                    self.hover_tab_rect = None;
-                }
-                return AppAction::None;
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(hit) = self.interaction.hit(mouse.column, mouse.row).cloned() {
-                    if hit.priority <= PRIORITY_TRANSCRIPT {
-                        // A transcript hitbox is activated on release so a
-                        // drag that starts on it still selects text.
-                        self.pending_hitbox = None;
-                        if layout.main_inner.contains(point) {
-                            let pos = self.position_at(mouse.column, mouse.row);
-                            self.selection.start(pos);
-                            self.pending_hitbox = Some(hit);
-                        } else {
-                            self.selection.clear();
-                        }
-                    } else {
-                        self.pending_hitbox = None;
-                        return self.activate_hitbox(&hit);
-                    }
-                } else if layout.main_inner.contains(point) {
-                    self.pending_hitbox = None;
-                    let pos = self.position_at(mouse.column, mouse.row);
-                    self.selection.start(pos);
-                } else {
-                    self.pending_hitbox = None;
-                    self.selection.clear();
-                }
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if self.selection.dragging && layout.main_inner.width > 0 {
-                    let pos = self.position_at_clamped(mouse.column, mouse.row);
-                    self.selection.drag_to(pos);
-                    self.pending_hitbox = None;
-                }
-            }
-            MouseEventKind::Up(MouseButton::Left) if self.selection.dragging => {
-                self.selection.finish();
-                let text = selected_text(&self.rendered_rows, &self.selection);
-                if !text.is_empty() {
-                    let chars = text.chars().count();
-                    self.set_status(
-                        format!("✔ copied {chars} chars to clipboard"),
-                        Duration::from_millis(1500),
-                    );
-                    self.pending_hitbox = None;
-                    return AppAction::Copy(text);
-                }
-                // A press with no drag over a transcript hitbox activates it.
-                if let Some(hit) = self.pending_hitbox.take() {
-                    return self.activate_hitbox(&hit);
-                }
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                self.pending_hitbox = None;
-            }
-            _ => {}
-        }
-        AppAction::None
-    }
-
-    fn activate_hitbox(&mut self, hit: &Hitbox) -> AppAction {
-        match &hit.action {
-            HitboxAction::Copy(value) => {
-                if let Some(copy) = self
-                    .trust_copy_hitboxes
-                    .iter()
-                    .find(|copy| copy.rect == hit.rect && copy.value == *value)
-                    .cloned()
-                {
-                    self.trust_copy_focus = Some(copy.field);
-                    self.set_status(
-                        format!("✔ copied {}", copy.field.label()),
-                        Duration::from_millis(1500),
-                    );
-                } else {
-                    let chars = value.chars().count();
-                    self.set_status(
-                        format!("✔ copied {chars} chars to clipboard"),
-                        Duration::from_millis(1500),
-                    );
-                }
-                AppAction::Copy(value.clone())
-            }
-            HitboxAction::ActivateTab(id) => {
-                self.activate_tab_id(*id);
-                AppAction::None
-            }
-            HitboxAction::Expand { key } => {
-                self.tabs[self.active_tab]
-                    .session_mut()
-                    .expand_call(key.clone());
-                if self.follow_tail {
-                    self.scroll_to_end();
-                }
-                AppAction::None
-            }
-            HitboxAction::Collapse { key } => {
-                self.tabs[self.active_tab].session_mut().collapse_call(key);
-                if self.follow_tail {
-                    self.scroll_to_end();
-                }
-                AppAction::None
-            }
-            HitboxAction::ZoomImage { id } => {
-                self.open_zoom(id);
-                AppAction::None
-            }
-            HitboxAction::OpenLink(target) => {
-                let raw = match target {
-                    LinkTarget::Url(url) => url.clone(),
-                    LinkTarget::File(path) => path.display().to_string(),
-                };
-                if crate::ctl::methods::safe_target(&raw).is_none() {
-                    self.set_status("ignored unsafe link", Duration::from_secs(4));
-                    return AppAction::None;
-                }
-                AppAction::OpenLink(target.clone())
-            }
-            HitboxAction::Retry { call_id } => self.retry_failed_call(call_id),
-            HitboxAction::MissionCard(id) => {
-                self.mission.close();
-                self.activate_tab_id(*id);
-                AppAction::None
-            }
-            HitboxAction::CloseTab(id) => {
-                self.close_tab(*id);
-                AppAction::None
-            }
-            HitboxAction::FocusToast(id) => {
-                if let Some(toast) = self.toasts.dismiss(*id) {
-                    let target = toast.target_tab;
-                    if self.tab_index(target).is_some() {
-                        self.activate_tab_id(target);
-                    } else {
-                        // The tab was auto-closed after the toast was raised.
-                        // Its answer still lives in the subagent manager.
-                        self.activate_tab(0);
-                        self.set_status(
-                            "subagent tab auto-closed · result is available to the main agent",
-                            Duration::from_secs(4),
-                        );
-                    }
-                }
-                AppAction::None
-            }
-        }
-    }
-
     fn hovered_copy_field(&self) -> Option<trust_panel::CopyField> {
         let hit = self.hover_hitbox.as_ref()?;
         self.trust_copy_hitboxes
@@ -2297,55 +1520,6 @@ impl App {
             self.pointer_shape = desired;
             effects.emit(effects::Effect::SetPointerShape(desired));
         }
-    }
-
-    /// Handles a retry request for a failed tool call.
-    ///
-    /// The UI never executes the command. It records a notice, then either
-    /// starts a normal turn with a visible user message or, if the tab became
-    /// busy after the card was drawn, enqueues the message for the existing
-    /// `Done` dispatch path. Either way the retry prompt goes through the same
-    /// `start_turn_in` loop as a typed message, so Esc cancels it normally.
-    fn retry_failed_call(&mut self, call_id: &str) -> AppAction {
-        let index = self.active_tab;
-        let Some(retry) = self.tabs[index]
-            .transcript_snapshot()
-            .retry_call(call_id)
-            .cloned()
-        else {
-            return AppAction::None;
-        };
-        let prompt = retry.prompt();
-        let notice = format!("↻ retry requested · {call_id} · {}", retry.summary());
-        {
-            let welcome = self.tabs[index].transcript_snapshot().is_welcome();
-            let session = self.tabs[index].session_mut();
-            if welcome {
-                session.remove_first_block();
-            }
-            session.push_block(BlockKind::Notice, notice.clone());
-        }
-        if index == 0 {
-            let _ = self
-                .deps
-                .session
-                .record(&crate::session::TranscriptEvent::notice(notice));
-        }
-
-        if self.tabs[index].is_busy() {
-            self.enqueue_message(prompt, Vec::new());
-            self.set_status(
-                "retry queued · dispatches when the turn ends",
-                Duration::from_secs(3),
-            );
-            return AppAction::None;
-        }
-
-        self.tabs[index]
-            .session_mut()
-            .push_user_message(prompt.clone());
-        self.scroll_to_end();
-        AppAction::Submit(prompt)
     }
 
     /// Rebuilds the frame-level registry from the transcript artifact and the
@@ -2636,18 +1810,16 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let (manage_colors, graphics_allowed) = {
+    let (manage_colors, graphics_policy) = {
         let config = deps
             .config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            config.terminal.manage_colors,
-            config.terminal.graphics == GraphicsMode::Auto,
-        )
+        (config.terminal.manage_colors, config.terminal.graphics)
     };
+    let graphics_allowed = graphics_policy == GraphicsMode::Auto;
 
-    let mut guard = TerminalGuard::enter(manage_colors)?;
+    let mut guard = TerminalGuard::enter(manage_colors, graphics_policy)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -2675,7 +1847,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         &mut ui_rx,
         &mut subagent_events,
         &mut skill_invocations,
-        guard.effects_mut(),
+        &mut guard,
     )
     .await;
     guard.restore();
@@ -2742,13 +1914,13 @@ async fn event_loop(
     ui_rx: &mut UiEvents,
     subagent_rx: &mut Option<SubagentEvents>,
     skill_rx: &mut Option<SkillInvocations>,
-    effects: &mut effects::Effects,
+    guard: &mut TerminalGuard,
 ) -> anyhow::Result<()> {
     let mut terminal_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    app.start_chrome(effects, Instant::now());
+    app.start_chrome(guard.effects_mut(), Instant::now());
 
     loop {
         // Settings can toggle color ownership mid-session; apply the latest
@@ -2760,17 +1932,13 @@ async fn event_loop(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .terminal
             .manage_colors;
-        effects.set_manage_colors(manage_colors);
+        guard.effects_mut().set_manage_colors(manage_colors);
 
-        // Wrap every draw in synchronized output when the terminal supports
-        // it, so streaming updates never tear. Revalidation of graphics that a
-        // resize cleared happens inside the draw window (see `draw_frame`).
-        let draw_result = draw_frame(terminal, app, effects);
-        // Apply the graphics policy after this frame's flush: turning graphics
-        // off lets the frame that hid the placements delete them first, and
-        // turning them on is ready before the next debounced placement.
-        effects.set_graphics_enabled(app.graphics_enabled());
+        // `draw_frame` owns synchronized framing and resolves/flushes graphics;
+        // see docs/architecture.md ("terminal profile + effects seam").
+        let draw_result = draw_frame(terminal, app, guard.effects_mut());
         draw_result?;
+        guard.set_pixel_mode(app.pixel_mode());
         if app.quit {
             break;
         }
@@ -2779,47 +1947,12 @@ async fn event_loop(
             maybe = terminal_events.next() => {
                 match maybe {
                     Some(Ok(Event::Key(key))) => {
-                        match app.handle_key(key) {
-                            AppAction::Copy(text) => write_clipboard(&text)?,
-                            AppAction::OpenLink(target) => open_link(app, &target),
-                            AppAction::Submit(prompt) => {
-                                if let Err(error) = app.start_turn(prompt.clone(), ui_tx) {
-                                    app.restore_after_failed_submit(prompt);
-                                    app.push_block(BlockKind::Error, error.to_string());
-                                    app.set_status("could not start turn", Duration::from_secs(4));
-                                }
-                            }
-                            AppAction::InvokeSkill { skill, args } => {
-                                if let Err(error) = app.invoke_skill(skill, args, ui_tx) {
-                                    app.picker.close();
-                                    app.push_block(BlockKind::Error, error.to_string());
-                                    app.set_status("could not start turn", Duration::from_secs(4));
-                                }
-                            }
-                            AppAction::ReadClipboard { mime_types } => {
-                                effects.emit(effects::Effect::ReadClipboard { mime_types });
-                            }
-                            AppAction::Quit | AppAction::None => {}
-                        }
+                        let command = app.handle_key(key);
+                        dispatch_terminal_command(app, command, ui_tx, guard.effects_mut())?;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
-                        match app.handle_mouse(mouse) {
-                            AppAction::Copy(text) => write_clipboard(&text)?,
-                            AppAction::OpenLink(target) => open_link(app, &target),
-                            // Transcript controls (retry) submit through the
-                            // same normal-turn path as typed messages.
-                            AppAction::Submit(prompt) => {
-                                if let Err(error) = app.start_turn(prompt.clone(), ui_tx) {
-                                    app.restore_after_failed_submit(prompt);
-                                    app.push_block(BlockKind::Error, error.to_string());
-                                    app.set_status("could not start turn", Duration::from_secs(4));
-                                }
-                            }
-                            AppAction::ReadClipboard { mime_types } => {
-                                effects.emit(effects::Effect::ReadClipboard { mime_types });
-                            }
-                            AppAction::Quit | AppAction::InvokeSkill { .. } | AppAction::None => {}
-                        }
+                        let command = app.handle_mouse(mouse);
+                        dispatch_terminal_command(app, command, ui_tx, guard.effects_mut())?;
                     }
                     Some(Ok(Event::Paste(text))) => app.handle_paste(&text),
                     Some(Ok(Event::Resize(_, _))) => app.handle_resize(),
@@ -2839,7 +1972,7 @@ async fn event_loop(
                 if let Some(event) = maybe {
                     if let Some(finished) = app.apply_subagent_event(event) {
                         let now = Instant::now();
-                        app.notify_subagent_finished(&finished, effects, now);
+                        app.notify_subagent_finished(&finished, guard.effects_mut(), now);
                     }
                     app.dispatch_pending(ui_tx);
                 }
@@ -2858,11 +1991,32 @@ async fn event_loop(
             _ = tick.tick() => {}
         }
         app.tick();
-        app.sync_pointer(effects);
+        app.sync_pointer(guard.effects_mut());
         let now = Instant::now();
-        app.sync_chrome(effects, now);
-        app.sync_link_preview(effects);
-        app.tick_chrome(effects, now);
+        app.sync_chrome(guard.effects_mut(), now);
+        app.sync_link_preview(guard.effects_mut());
+        app.tick_chrome(guard.effects_mut(), now);
+    }
+    Ok(())
+}
+
+/// Applies the one command seam's async and terminal side effects. Shared by
+/// keyboard and mouse event arms so submit recovery has one implementation.
+fn dispatch_terminal_command(
+    app: &mut App,
+    command: AppAction,
+    ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
+    effects: &mut effects::Effects,
+) -> anyhow::Result<()> {
+    let outcome = app.finish_command(command, ui_tx);
+    match outcome {
+        AppAction::Copy(text) => write_clipboard(&text)?,
+        AppAction::OpenLink(target) => open_link(app, &target),
+        AppAction::ReadClipboard { mime_types } => {
+            effects.emit(effects::Effect::ReadClipboard { mime_types });
+        }
+        AppAction::Quit | AppAction::None => {}
+        _ => {}
     }
     Ok(())
 }
@@ -3099,6 +2253,8 @@ fn inner_width(areas: &LayoutAreas) -> u16 {
 /// Renders one frame and records the layout and copyable rows on `app`.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.viewport = frame.area();
+    let pixel_mode = app.resolve_pixel_mode();
+    app.pixel_mode = pixel_mode;
     let attachment_rows = u16::from(!app.attachments.is_empty());
     let queue_rows = u16::from(app.active().transcript_snapshot().has_queued_messages());
     let chip_rows = attachment_rows + queue_rows;
@@ -3106,7 +2262,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // side at comfortable sizes, so the cards' shadows can fade sideways.
     // No rows are spent above or below the shell. Text-only terminals keep
     // the flush composition.
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let shell_mode = if pixel_chrome {
         ShellMode::Chrome
     } else {
@@ -3129,8 +2285,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         frame.area(),
     );
 
-    render_top_rail(frame, &mut areas, app);
-    render_main(frame, &mut areas, app);
+    render_top_rail(frame, &mut areas, app, pixel_mode);
+    render_main(frame, &mut areas, app, pixel_mode);
     let trust_highlight = app.trust_copy_focus.or_else(|| app.hovered_copy_field());
     // The face is a pixel surface too, but it now goes through the shared
     // graphics layer. With graphics off (or unusable) the rail keeps its text
@@ -3144,28 +2300,35 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.trust_copy_hitboxes =
         trust_panel::render(frame, &rail_plan, &rail_info, trust_highlight, pixel_chrome);
     app.rail_cards = rail_plan.cards;
-    render_composer(frame, &areas, app);
+    render_composer(frame, &areas, app, pixel_mode);
     render_tab_tooltip(frame, app);
     render_skill_picker(frame, &areas, app, overlay_selection);
-    app.autocomplete
+    app.input
+        .autocomplete
         .render(frame, autocomplete_anchor(&areas), overlay_selection);
     app.toast_hitboxes = mission::render_toasts(frame, areas.main, &app.toasts);
-    if app.zoom.is_some() {
-        render_zoom(frame, frame.area(), app);
+    if app.input.zoom.is_some() {
+        render_zoom(frame, frame.area(), app, pixel_mode);
     } else {
-        app.zoom_rect = None;
+        app.input.zoom_rect = None;
     }
     let overlay_area = frame.area();
-    palette::render(frame, overlay_area, &app.palette, overlay_selection);
-    if app.settings.is_some() {
+    palette::render(frame, overlay_area, &app.input.palette, overlay_selection);
+    if app.input.settings.is_some() {
         let area = frame.area();
-        if let Some(settings) = app.settings.as_mut() {
+        if let Some(settings) = app.input.settings.as_mut() {
             settings.render(frame, area, overlay_selection);
         }
     }
-    if app.mission.open {
+    if app.input.mission.open {
         let cards = app.mission_cards();
-        let rects = mission::render(frame, overlay_area, &app.mission, &cards, overlay_selection);
+        let rects = mission::render(
+            frame,
+            overlay_area,
+            &app.input.mission,
+            &cards,
+            overlay_selection,
+        );
         app.mission_card_rects = rects.cards;
         app.mission_close_rects = rects.close_rects;
     } else {
@@ -3175,8 +2338,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // The composer owns the terminal cursor while it is the active input.
     // Overlays that consume keystrokes suppress it; the autocomplete popup does
     // not, because typing continues in the composer underneath it.
-    let composer_focused =
-        app.settings.is_none() && !app.palette.open && !app.mission.open && !app.picker.open;
+    let composer_focused = app.input.composer_focused();
     if composer_focused {
         if let Some(position) = app.composer.textarea().rendered_cursor_position() {
             frame.set_cursor_position(position);
@@ -3186,8 +2348,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // controls (mission cards, toasts) are registered this frame.
     app.compose_interaction(frame.area());
     app.layout = areas;
-    app.update_chrome();
-    app.update_inline_images();
+    app.update_chrome(pixel_mode);
+    app.update_inline_images(pixel_mode);
 }
 
 /// The right-aligned workspace/branch chip, if the rail can afford it.
@@ -3204,12 +2366,17 @@ fn workspace_chip(app: &App) -> Option<String> {
     })
 }
 
-fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
+fn render_top_rail(
+    frame: &mut Frame<'_>,
+    areas: &mut LayoutAreas,
+    app: &mut App,
+    pixel_mode: effects::PixelMode,
+) {
     let area = areas.top_rail;
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let rail = Block::default().style(theme::elevated());
     frame.render_widget(rail, area);
 
@@ -3337,7 +2504,11 @@ fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App
 }
 
 fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
-    if app.settings.is_some() || app.palette.open || app.picker.open || app.autocomplete.is_open() {
+    if app.input.settings.is_some()
+        || app.input.palette.open
+        || app.input.picker.open
+        || app.input.autocomplete.is_open()
+    {
         return;
     }
     let Some(index) = app.hover_tab_index else {
@@ -3385,12 +2556,17 @@ fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
     );
 }
 
-fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
+fn render_main(
+    frame: &mut Frame<'_>,
+    areas: &mut LayoutAreas,
+    app: &mut App,
+    pixel_mode: effects::PixelMode,
+) {
     let area = areas.main;
     if area.width < 4 || area.height < 3 {
         return;
     }
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let inner = Block::bordered().inner(area);
     if pixel_chrome {
         // The pixel card owns the outline; keep the border cells blank so the
@@ -3440,7 +2616,6 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         .map(|card| now.saturating_duration_since(card.started).as_secs())
         .max()
         .unwrap_or(0);
-    let draw_pixel_images = app.graphics_enabled() && app.capabilities.is_graphics_usable();
     let key = TranscriptCacheKey {
         tab: tab_index,
         width,
@@ -3503,11 +2678,11 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
                 index,
                 &app.selection,
                 hover,
-                draw_pixel_images,
+                pixel_chrome,
             )
         })
         .collect();
-    if draw_pixel_images {
+    if pixel_chrome {
         // The pixel image covers the reserved block; blank the text placeholder
         // so it never bleeds through transparent parts of the image.
         for image in &artifact.images {
@@ -3536,8 +2711,8 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
 /// Draws the centered zoom overlay and records the inner rect for pixel
 /// placement. The overlay owns only this frame; scroll, selection, and tab
 /// state are untouched.
-fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
-    let Some(zoom) = app.zoom.as_ref() else {
+fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App, pixel_mode: effects::PixelMode) {
+    let Some(zoom) = app.input.zoom.as_ref() else {
         return;
     };
     if area.width < 8 || area.height < 5 {
@@ -3564,8 +2739,8 @@ fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     frame.render_widget(Clear, outer);
     frame.render_widget(block, outer);
     if inner.width > 0 && inner.height > 0 {
-        if app.graphics_enabled() && app.capabilities.is_graphics_usable() {
-            app.zoom_rect = Some(inner);
+        if pixel_mode.is_active() {
+            app.input.zoom_rect = Some(inner);
         } else {
             let lines = vec![
                 Line::from(Span::styled(
@@ -3583,7 +2758,7 @@ fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                     .style(Style::default().bg(theme::PANEL)),
                 inner,
             );
-            app.zoom_rect = None;
+            app.input.zoom_rect = None;
         }
     }
 }
@@ -3607,7 +2782,12 @@ fn status_style(text: &str) -> Style {
 ///
 /// The transcript never embeds image bytes; the visible block names each
 /// attachment and its stored origin.
-fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
+fn render_composer(
+    frame: &mut Frame<'_>,
+    areas: &LayoutAreas,
+    app: &mut App,
+    pixel_mode: effects::PixelMode,
+) {
     let area = areas.composer_input;
     if area.width < 8 || area.height < 2 {
         return;
@@ -3636,7 +2816,7 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         app,
     );
 
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let inner = Block::bordered().inner(area);
     if pixel_chrome {
         // The pixel card is the composer's only border; the cell border would
@@ -3646,8 +2826,7 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         // Text mode mirrors the pixel rim: an idle composer keeps the neutral
         // steel border, focus moves it to the accent, and a running turn makes
         // it brighter still.
-        let focused =
-            app.settings.is_none() && !app.palette.open && !app.mission.open && !app.picker.open;
+        let focused = app.input.composer_focused();
         let border_style = if focused && app.active().is_busy() {
             theme::accent_bold()
         } else if focused {
@@ -3804,18 +2983,19 @@ fn skill_picker_area(areas: &LayoutAreas, picker: &SkillPicker) -> Option<Rect> 
 
 /// Draws the `/` skill picker over the bottom of the conversation window.
 fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App, highlight: Style) {
-    let Some(area) = skill_picker_area(areas, &app.picker) else {
+    let Some(area) = skill_picker_area(areas, &app.input.picker) else {
         return;
     };
     frame.render_widget(Clear, area);
 
-    let items: Vec<ListItem> = if app.picker.matches.is_empty() {
+    let items: Vec<ListItem> = if app.input.picker.matches.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
             "  no matching skills — Esc closes ",
             theme::muted(),
         )))]
     } else {
-        app.picker
+        app.input
+            .picker
             .matches
             .iter()
             .map(|skill| {
@@ -3823,15 +3003,15 @@ fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App, hi
                     Span::styled(format!("{:<20}", skill.name), theme::accent_bold()),
                     Span::styled(skill.description.clone(), theme::muted()),
                 ];
-                if app.picker.is_shadowed(&skill.name) {
+                if app.input.picker.is_shadowed(&skill.name) {
                     spans.push(Span::styled("  override (W over U)", theme::warn()));
                 }
                 ListItem::new(Line::from(spans))
             })
             .collect()
     };
-    let matches = app.picker.matches.len();
-    let meta = if app.picker.query.is_empty() {
+    let matches = app.input.picker.matches.len();
+    let meta = if app.input.picker.query.is_empty() {
         format!(
             "{matches} {} ",
             if matches == 1 { "match" } else { "matches" }
@@ -3839,7 +3019,7 @@ fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App, hi
     } else {
         format!(
             "{} · {matches} {} ",
-            app.picker.query,
+            app.input.picker.query,
             if matches == 1 { "match" } else { "matches" }
         )
     };
@@ -3862,11 +3042,12 @@ fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App, hi
         .highlight_style(highlight)
         .highlight_symbol("▸ ");
     let mut state = ListState::default();
-    if !app.picker.matches.is_empty() {
+    if !app.input.picker.matches.is_empty() {
         state.select(Some(
-            app.picker
+            app.input
+                .picker
                 .selected
-                .min(app.picker.matches.len().saturating_sub(1)),
+                .min(app.input.picker.matches.len().saturating_sub(1)),
         ));
     }
     frame.render_stateful_widget(list, area, &mut state);
@@ -3963,9 +3144,12 @@ fn skill_block_body(skill: &Skill) -> String {
 mod tests {
     use super::*;
     use crate::provider::{Provider, ProviderRequest, StreamEvent, ToolCall};
+    use crate::tui::inline_images::ZoomImage;
     use crate::tui::tab_session::TelemetrySeed;
     use crate::tui::transcript::{RetryCall, ToolCard};
-    use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::style::Color;
@@ -4121,7 +3305,7 @@ mod tests {
 
     fn autocomplete_app(dir: &std::path::Path) -> App {
         let mut app = sample_app();
-        app.autocomplete = Autocomplete::new(dir);
+        app.input.autocomplete = Autocomplete::new(dir);
         app
     }
 
@@ -4559,8 +3743,13 @@ mod tests {
 
     fn flush_graphics(app: &mut App) -> Vec<effects::Effect> {
         let caps = app.capabilities.clone();
-        let mut emitter =
-            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, false);
+        let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+        let mut emitter = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps,
+            mode,
+            false,
+        );
         app.flush_graphics(&mut emitter);
         emitter.recording_effects().unwrap().to_vec()
     }
@@ -4570,7 +3759,8 @@ mod tests {
             kitty_graphics: true,
             ..effects::Capabilities::default()
         };
-        effects::sequence_for(effect, &caps).unwrap_or_default()
+        let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+        effects::sequence_for(effect, &caps, mode).unwrap_or_default()
     }
 
     fn chrome_surfaces(app: &App) -> Vec<(String, u32)> {
@@ -4634,8 +3824,13 @@ mod tests {
         app: &mut App,
     ) -> Vec<effects::Effect> {
         let caps = app.capabilities.clone();
-        let mut emitter =
-            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, false);
+        let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+        let mut emitter = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps,
+            mode,
+            false,
+        );
         draw_frame(terminal, app, &mut emitter).unwrap();
         emitter.recording_effects().unwrap().to_vec()
     }
@@ -5038,7 +4233,7 @@ mod tests {
 
         // Opening an overlay removes the shell immediately, then replaces it
         // with a dimmed backdrop plus an elevated card.
-        app.palette.open = true;
+        app.input.palette.open = true;
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 0);
         let effects = flush_graphics(&mut app);
@@ -5060,7 +4255,7 @@ mod tests {
             .any(|placement| placement.key.0 == graphics::CHROME_OVERLAY_CARD_KEY));
 
         // Closing the overlay restores the shell after the debounce.
-        app.palette.close();
+        app.input.palette.close();
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 1);
         draw(&mut app, 120, 40);
@@ -5218,10 +4413,10 @@ mod tests {
     #[test]
     fn every_overlay_gets_a_dimmed_backdrop_and_an_elevated_card() {
         let mut palette_app = graphical_app();
-        palette_app.palette.open = true;
+        palette_app.input.palette.open = true;
         draw(&mut palette_app, 120, 40);
         draw(&mut palette_app, 120, 40);
-        let card = palette::overlay_area(palette_app.viewport, &palette_app.palette).unwrap();
+        let card = palette::overlay_area(palette_app.viewport, &palette_app.input.palette).unwrap();
         assert_overlay_chrome(&palette_app, "palette", card);
 
         let mut settings_app = graphical_app();
@@ -5229,6 +4424,7 @@ mod tests {
         draw(&mut settings_app, 120, 40);
         draw(&mut settings_app, 120, 40);
         let card = settings_app
+            .input
             .settings
             .as_ref()
             .unwrap()
@@ -5237,20 +4433,21 @@ mod tests {
         assert_overlay_chrome(&settings_app, "settings", card);
 
         let mut picker_app = graphical_app();
-        picker_app.picker.open = true;
+        picker_app.input.picker.open = true;
         draw(&mut picker_app, 120, 40);
         draw(&mut picker_app, 120, 40);
-        let card = skill_picker_area(&picker_app.layout, &picker_app.picker).unwrap();
+        let card = skill_picker_area(&picker_app.layout, &picker_app.input.picker).unwrap();
         assert_overlay_chrome(&picker_app, "picker", card);
 
         let files = file_tree();
         let mut autocomplete_app = graphical_app();
-        autocomplete_app.autocomplete = Autocomplete::new(files.path());
+        autocomplete_app.input.autocomplete = Autocomplete::new(files.path());
         type_text(&mut autocomplete_app, "@s");
-        assert!(autocomplete_app.autocomplete.is_open());
+        assert!(autocomplete_app.input.autocomplete.is_open());
         draw(&mut autocomplete_app, 120, 40);
         draw(&mut autocomplete_app, 120, 40);
         let card = autocomplete_app
+            .input
             .autocomplete
             .popup_area(autocomplete_anchor(&autocomplete_app.layout));
         assert_overlay_chrome(&autocomplete_app, "autocomplete", card);
@@ -5298,6 +4495,95 @@ mod tests {
         draw(&mut app, 120, 40);
         assert_eq!(app.chrome().layer().placement_count(), 0);
         assert!(flush_graphics(&mut app).is_empty());
+    }
+
+    #[test]
+    fn app_resolves_one_pixel_mode_per_frame_from_policy_and_capabilities() {
+        let mut app = graphical_app();
+        draw(&mut app, 120, 40);
+        assert_eq!(app.pixel_mode(), effects::PixelMode::Active);
+
+        app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
+        draw(&mut app, 120, 40);
+        assert_eq!(
+            app.pixel_mode(),
+            effects::PixelMode::TextOnly,
+            "policy off resolves text-only even on a capable terminal"
+        );
+
+        app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Auto;
+        draw(&mut app, 120, 40);
+        assert_eq!(
+            app.pixel_mode(),
+            effects::PixelMode::Active,
+            "policy auto re-enables pixels without a restart"
+        );
+
+        let mut text_only = sample_app();
+        draw(&mut text_only, 120, 40);
+        assert_eq!(
+            text_only.pixel_mode(),
+            effects::PixelMode::TextOnly,
+            "unusable capabilities resolve text-only even with policy auto"
+        );
+    }
+
+    #[test]
+    fn pixel_mode_toggle_off_deletes_placements_then_suppresses_escapes() {
+        let mut app = graphical_app();
+        let attachment = test_attachment(&app, "toggle-off", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let caps = app.capabilities.clone();
+        let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+        let mut emitter = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps,
+            mode,
+            false,
+        );
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        assert!(
+            app.chrome().layer().placement_count() > 0,
+            "chrome is placed before toggling off"
+        );
+
+        app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
+        let before = emitter.recording_effects().unwrap().len();
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        let toggled = &emitter.recording_effects().unwrap()[before..];
+        assert!(
+            toggled.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(
+                    effects::GraphicsEffect::Delete { .. }
+                        | effects::GraphicsEffect::DeletePlacement { .. }
+                )
+            )),
+            "the turn-off frame deletes existing placements: {toggled:?}"
+        );
+        assert_eq!(emitter.pixel_mode(), effects::PixelMode::TextOnly);
+
+        let before = emitter.recording_effects().unwrap().len();
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        let steady = &emitter.recording_effects().unwrap()[before..];
+        assert!(
+            steady.iter().all(|effect| !matches!(
+                effect,
+                effects::Effect::Graphics(_) | effects::Effect::CleanupGraphics
+            )),
+            "subsequent frames stay free of graphics escapes: {steady:?}"
+        );
+        emitter.cleanup();
+        let after_cleanup = &emitter.recording_effects().unwrap()[before..];
+        assert!(
+            after_cleanup.iter().all(|effect| !matches!(
+                effect,
+                effects::Effect::Graphics(_) | effects::Effect::CleanupGraphics
+            )),
+            "cleanup suppresses graphics once the resolved mode is text-only: {after_cleanup:?}"
+        );
     }
 
     #[test]
@@ -5353,7 +4639,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
 
-        assert!(app.settings.is_none(), "{:?}", app.settings);
+        assert!(app.input.settings.is_none(), "{:?}", app.input.settings);
         assert_eq!(
             app.deps.config.read().unwrap().terminal.graphics,
             GraphicsMode::Off
@@ -5488,7 +4774,7 @@ mod tests {
         );
 
         // Opening an overlay removes inline placements immediately.
-        app.palette.open = true;
+        app.input.palette.open = true;
         draw(&mut app, 120, 40);
         assert_eq!(app.inline_controller().placement_count(), 0);
         let effects = flush_graphics(&mut app);
@@ -5501,7 +4787,7 @@ mod tests {
         );
 
         // A tab switch clears the controller and its cache.
-        app.palette.open = false;
+        app.input.palette.open = false;
         draw(&mut app, 120, 40);
         assert_eq!(app.inline_controller().placement_count(), 1);
         app.tabs.push(AgentTab::new("sub", "subagent"));
@@ -5601,8 +4887,13 @@ mod tests {
         assert_eq!(app.inline_controller().placement_count(), 1);
 
         let caps = app.capabilities.clone();
-        let mut emitter =
-            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, false);
+        let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+        let mut emitter = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps,
+            mode,
+            false,
+        );
         app.flush_graphics(&mut emitter);
         emitter.cleanup();
         let recorded = emitter.recording_effects().unwrap();
@@ -5744,12 +5035,15 @@ mod tests {
 
         // Render just the composer so the overlay's own cells cannot mask the
         // border style under test.
-        app.palette.open = true;
+        app.input.palette.open = true;
         let layout = app.layout;
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| render_composer(frame, &layout, &mut app))
+            .draw(|frame| {
+                let mode = app.pixel_mode();
+                render_composer(frame, &layout, &mut app, mode)
+            })
             .unwrap();
         let corner = &terminal.backend().buffer()[(area.x, area.y)];
         assert_eq!(
@@ -6073,13 +5367,13 @@ mod tests {
             app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE)),
             AppAction::None
         );
-        assert!(app.picker.open);
-        assert_eq!(app.picker.matches.len(), 1);
+        assert!(app.input.picker.open);
+        assert_eq!(app.input.picker.matches.len(), 1);
 
         app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert!(!app.picker.open);
+        assert!(!app.input.picker.open);
         assert_eq!(app.composer.text(), "/deploy ");
     }
 
@@ -6103,7 +5397,7 @@ mod tests {
         for ch in "/deploy fix".chars() {
             app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
         }
-        assert!(!app.picker.open, "subagent tabs have no skill picker");
+        assert!(!app.input.picker.open, "subagent tabs have no skill picker");
         assert_eq!(app.composer.text(), "/deploy fix");
 
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -6114,12 +5408,12 @@ mod tests {
     fn switching_away_from_main_closes_an_open_picker() {
         let mut app = app_with_fixture_skill();
         app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
-        assert!(app.picker.open);
+        assert!(app.input.picker.open);
 
         let info = subagent_info(&app, "job-switch", "other");
         app.apply_subagent_event(SubagentUiEvent::Spawned(info));
         app.activate_tab(1);
-        assert!(!app.picker.open);
+        assert!(!app.input.picker.open);
     }
 
     #[tokio::test]
@@ -6161,7 +5455,7 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(action, AppAction::None);
-        assert!(!app.picker.open);
+        assert!(!app.input.picker.open);
         assert_eq!(app.composer.text(), "/zzz");
         assert!(app.tabs[0]
             .transcript_snapshot()
@@ -6334,13 +5628,13 @@ mod tests {
 
         let action = app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
         assert_eq!(action, AppAction::None);
-        assert!(app.palette.open);
-        assert_eq!(app.palette.matches.len(), 14);
+        assert!(app.input.palette.open);
+        assert_eq!(app.input.palette.matches.len(), 14);
         assert!(app.composer.is_empty());
 
         let action = app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(action, AppAction::None);
-        assert!(!app.palette.open);
+        assert!(!app.input.palette.open);
     }
 
     #[test]
@@ -6352,30 +5646,452 @@ mod tests {
         type_text(&mut app, "/next tab settings zzz");
         app.handle_paste("pasted text");
         assert_eq!(app.composer.text(), "draft stays put");
-        assert!(!app.picker.open, "the `/` picker must not open");
-        assert!(!app.autocomplete.is_open());
-        assert!(app.palette.open);
+        assert!(!app.input.picker.open, "the `/` picker must not open");
+        assert!(!app.input.autocomplete.is_open());
+        assert!(app.input.palette.open);
 
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.composer.text(), "draft stays put");
     }
 
     #[test]
+    fn paste_is_consumed_by_every_modal_surface() {
+        // Settings: paste never leaks into the composer behind the pane.
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(app.input.settings.is_some());
+        app.handle_paste("pasted behind settings");
+        assert!(app.composer.is_empty(), "settings owns paste");
+
+        // Mission control: same modal ownership.
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
+        assert!(app.input.mission.open);
+        app.handle_paste("pasted behind mission control");
+        assert!(app.composer.is_empty(), "mission control owns paste");
+
+        // The `/` skill picker: filter text must not receive pasted text either.
+        let mut app = app_with_fixture_skill();
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.input.picker.open);
+        app.handle_paste("pasted behind picker");
+        assert!(app.composer.is_empty(), "skill picker owns paste");
+        assert_eq!(
+            app.input.picker.query, "",
+            "picker filter text is untouched"
+        );
+    }
+
+    fn assert_modal_surface_owns_input(app: &mut App, surface: &str) {
+        app.composer.insert_text("draft");
+        app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_paste("pasted text");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.composer.text(),
+            "draft",
+            "{surface} must keep keys and paste away from the composer"
+        );
+        assert!(
+            app.selection.is_empty(),
+            "{surface} must consume pointer presses"
+        );
+    }
+
+    #[test]
+    fn every_modal_surface_owns_key_mouse_and_paste_input() {
+        let mut app = sample_app();
+        app.open_settings();
+        assert_modal_surface_owns_input(&mut app, "settings");
+
+        let mut app = sample_app();
+        app.open_mission_control();
+        assert_modal_surface_owns_input(&mut app, "mission control");
+
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(app.input.palette.open);
+        assert_modal_surface_owns_input(&mut app, "palette");
+
+        let mut app = app_with_fixture_skill();
+        app.open_skill_picker();
+        assert!(app.input.picker.open);
+        assert_modal_surface_owns_input(&mut app, "skill picker");
+    }
+
+    #[test]
+    fn input_owner_interface_owns_modal_dispatch_without_a_shell() {
+        use crate::tui::input::{Command, InputContext, InputOwner};
+
+        let mut input = InputOwner::new(Autocomplete::new(PathBuf::from(".")));
+        let ctx = InputContext::default();
+
+        // Modal transitions and dispatch decisions live on the owner and
+        // return commands; the shell's dispatcher applies them.
+        input.open_palette();
+        assert!(input.palette.open);
+        assert_eq!(input.handle_paste("ignored"), Command::None);
+        assert_eq!(
+            input.handle_mouse(mouse_down(1, 1), &InputContext::pointer(None)),
+            Some(Command::None)
+        );
+        assert_eq!(
+            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &ctx),
+            Some(Command::ClosePalette)
+        );
+        input.palette.close();
+
+        input.open_settings(&Config::default());
+        assert!(input.settings.is_some());
+        assert_eq!(
+            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &ctx),
+            Some(Command::CloseSettings)
+        );
+
+        input.settings = None;
+        input.open_mission_control(2, 0);
+        assert!(input.mission.open);
+        let first = AgentTab::new("first", "role").id;
+        let second = AgentTab::new("second", "role").id;
+        let tabs = [first, second];
+        let ctx = InputContext::keys(&tabs);
+        assert_eq!(
+            input.handle_key(key(KeyCode::Down, KeyModifiers::NONE), &ctx),
+            Some(Command::MissionMove(1))
+        );
+        assert_eq!(
+            input.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), &ctx),
+            Some(Command::MissionCard(first))
+        );
+        input.mission.selected = 1;
+        assert_eq!(
+            input.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), &ctx),
+            Some(Command::MissionCard(second))
+        );
+
+        input.picker.open = true;
+        assert_eq!(input.handle_paste("ignored"), Command::None);
+
+        let mut idle = InputOwner::new(Autocomplete::new(PathBuf::from(".")));
+        assert_eq!(
+            idle.handle_paste("hello"),
+            Command::PasteText("hello".to_string())
+        );
+    }
+
+    #[test]
+    fn modal_owner_decision_covers_autocomplete_and_zoom() {
+        use crate::tui::input::{InputKind, InputSurface};
+
+        let dir = file_tree();
+        let mut app = autocomplete_app(dir.path());
+        type_text(&mut app, "@s");
+        assert!(app.input.autocomplete.is_open());
+        assert_eq!(
+            app.input.modal_owner(InputKind::Key),
+            Some(InputSurface::Autocomplete)
+        );
+        assert_eq!(app.input.modal_owner(InputKind::Mouse), None);
+        assert_eq!(app.input.modal_owner(InputKind::Paste), None);
+
+        let mut app = sample_app();
+        let attachment = test_attachment(&app, "zoom-owner", 80, 40);
+        app.input.zoom = Some(ZoomImage::new(attachment));
+        assert_eq!(
+            app.input.modal_owner(InputKind::Key),
+            Some(InputSurface::Zoom)
+        );
+        assert_eq!(
+            app.input.modal_owner(InputKind::Mouse),
+            Some(InputSurface::Zoom)
+        );
+        assert_eq!(app.input.modal_owner(InputKind::Paste), None);
+    }
+
+    #[test]
+    fn skill_picker_does_not_own_mouse_so_mission_and_zoom_keep_baseline_priority() {
+        use crate::tui::input::{InputKind, InputSurface};
+
+        // Skill picker + zoom: zoom still owns the pointer click, and the
+        // picker stays open because it is not modal for the mouse.
+        let mut app = sample_app();
+        let attachment = test_attachment(&app, "picker-zoom-overlap", 80, 40);
+        app.input.picker.open = true;
+        app.input.zoom = Some(ZoomImage::new(attachment));
+        assert_eq!(
+            app.input.modal_owner(InputKind::Key),
+            Some(InputSurface::SkillPicker)
+        );
+        assert_eq!(
+            app.input.modal_owner(InputKind::Mouse),
+            Some(InputSurface::Zoom)
+        );
+        assert_eq!(
+            app.input.modal_owner(InputKind::Paste),
+            Some(InputSurface::SkillPicker)
+        );
+        assert_eq!(app.handle_mouse(mouse_down(40, 10)), AppAction::None);
+        assert!(!app.zoom_open(), "zoom click still closes the zoom overlay");
+        assert!(app.input.picker.open, "the picker never owns mouse input");
+
+        // Skill picker + mission control: mission still owns card clicks.
+        let mut app = sample_app();
+        let mut worker = AgentTab::new("worker", "subagent");
+        worker.session_mut().set_status(TabStatus::Done);
+        app.tabs.push(worker);
+        app.input.picker.open = true;
+        app.open_mission_control();
+        assert!(app.input.mission.open);
+        assert!(app.input.picker.open);
+        assert_eq!(
+            app.input.modal_owner(InputKind::Mouse),
+            Some(InputSurface::MissionControl)
+        );
+        let _ = draw(&mut app, 120, 40);
+        let rect = app.mission_card_rects[1].0;
+        app.handle_mouse(mouse_down(rect.x + 1, rect.y + 1));
+        assert_eq!(app.active_tab, 1, "mission card click still activates");
+        assert!(!app.input.mission.open);
+    }
+
+    #[test]
+    fn input_owner_owns_zoom_key_dispatch() {
+        use crate::tui::input::{Command, InputContext, InputKind, InputOwner, InputSurface};
+
+        let app = sample_app();
+        let attachment = test_attachment(&app, "zoom-key-owner", 80, 40);
+        let mut input = InputOwner::new(Autocomplete::new(PathBuf::from(".")));
+        input.zoom = Some(ZoomImage::new(attachment));
+        assert_eq!(input.modal_owner(InputKind::Key), Some(InputSurface::Zoom));
+
+        let ctx = InputContext::default();
+        assert_eq!(
+            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &ctx),
+            Some(Command::CloseZoom)
+        );
+        assert_eq!(
+            input.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE), &ctx),
+            None,
+            "non-Esc keys pass through the zoom input owner"
+        );
+
+        let hover_ctx = InputContext {
+            hover_pending: true,
+            ..InputContext::default()
+        };
+        assert_eq!(
+            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &hover_ctx),
+            Some(Command::DismissHoverTab)
+        );
+        let focus_ctx = InputContext {
+            transcript_focus: true,
+            ..InputContext::default()
+        };
+        assert_eq!(
+            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &focus_ctx),
+            Some(Command::ClearTranscriptFocus)
+        );
+    }
+
+    #[test]
+    fn zoom_key_routing_preserves_composer_input_and_escape_precedence() {
+        let mut app = sample_app();
+        let attachment = test_attachment(&app, "zoom-key-behavior", 80, 40);
+        app.input.zoom = Some(ZoomImage::new(attachment));
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert_eq!(app.composer.text(), "a");
+        assert!(app.zoom_open(), "typing does not dismiss zoom");
+
+        app.hover_tab_index = Some(0);
+        app.hover_tab_rect = Some(Rect::new(0, 0, 2, 1));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert!(app.hover_tab_index.is_none());
+        assert!(
+            app.zoom_open(),
+            "Esc dismisses hover before the zoom overlay"
+        );
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert!(!app.zoom_open(), "Esc closes zoom through the input owner");
+    }
+
+    #[test]
+    fn inline_input_mutations_are_commands_applied_without_terminal_effects() {
+        use crate::tui::input::Command;
+
+        let mut app = sample_app();
+        app.hover_tab_index = Some(0);
+        app.hover_tab_rect = Some(Rect::new(0, 0, 2, 1));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            Command::None
+        );
+        assert_eq!(app.hover_tab_index, None);
+        assert_eq!(app.hover_tab_rect, None);
+
+        let _ = draw(&mut app, 120, 40);
+        app.transcript_focus = Some(0);
+        assert_eq!(
+            app.apply_command(Command::ClearTranscriptFocus),
+            Command::None
+        );
+        assert_eq!(app.transcript_focus, None);
+
+        let rect = app.tab_hitboxes[0].0;
+        assert_eq!(
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Command::None
+        );
+        assert!(app.hover_hitbox.is_some());
+        assert_eq!(app.hover_tab_index, Some(0));
+
+        assert_eq!(app.apply_command(Command::DismissHoverTab), Command::None);
+        assert_eq!(app.hover_tab_index, None);
+        app.tabs[0]
+            .session_mut()
+            .push_block(BlockKind::Assistant, "```rust\nlet x = 1;\n```".to_string());
+        let _ = draw(&mut app, 120, 40);
+        assert_eq!(
+            app.apply_command(Command::MoveTranscriptFocus(1)),
+            Command::None
+        );
+        assert!(app.transcript_focus.is_some());
+        assert_eq!(
+            app.apply_command(Command::ClearTranscriptFocus),
+            Command::None
+        );
+        assert_eq!(app.transcript_focus, None);
+        assert_eq!(
+            app.apply_command(Command::CycleTrustCopyFocus),
+            Command::None
+        );
+        assert!(app.trust_copy_focus.is_some());
+
+        // Selection and pending hitbox state also dispatch through commands.
+        app.selection.clear();
+        app.pending_hitbox = None;
+        let position = crate::tui::selection::Position::new(2, 3);
+        assert_eq!(
+            app.apply_command(Command::SelectionStart {
+                position: Some(position),
+                pending: None,
+            }),
+            Command::None
+        );
+        assert!(app.selection.dragging);
+        assert_eq!(app.apply_command(Command::SelectionFinish), Command::None);
+        assert!(!app.selection.dragging);
+        assert_eq!(
+            app.apply_command(Command::ClearPendingHitbox),
+            Command::None
+        );
+        assert!(app.pending_hitbox.is_none());
+
+        // Composer typing goes through the composer command and syncs the
+        // autocomplete without any terminal side effect.
+        let dir = file_tree();
+        let mut app = autocomplete_app(dir.path());
+        type_text(&mut app, "@s");
+        assert!(app.input.autocomplete.is_open());
+        let before = app.input.autocomplete.selected_index();
+        assert_eq!(
+            app.handle_key(key(KeyCode::Down, KeyModifiers::NONE)),
+            Command::None
+        );
+        assert_ne!(app.input.autocomplete.selected_index(), before);
+    }
+
+    #[test]
+    fn input_owner_exposes_frame_overlay_and_composer_predicates() {
+        use crate::tui::input::InputOwner;
+
+        let mut input = InputOwner::new(Autocomplete::new(PathBuf::from(".")));
+        assert!(!input.overlay_open());
+        assert!(input.composer_focused());
+        input.palette.open();
+        assert!(input.overlay_open());
+        assert!(!input.composer_focused());
+        input.palette.close();
+
+        // Zoom is an input overlay rendered on the shell, not a frame overlay.
+        input.zoom = Some(ZoomImage::new(test_attachment_for_owner()));
+        assert!(input
+            .modal_owner(crate::tui::input::InputKind::Mouse)
+            .is_some());
+        assert!(!input.overlay_open());
+        assert!(input.composer_focused());
+    }
+
+    fn test_attachment_for_owner() -> Attachment {
+        let app = sample_app();
+        test_attachment(&app, "owner-predicate", 10, 10)
+    }
+
+    fn mouse_down(column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn modal_priority_for_keys_and_mouse_is_unchanged_when_surfaces_overlap() {
+        use crate::tui::input::{InputKind, InputSurface};
+        let mut app = sample_app();
+        app.input.palette.open();
+        app.open_settings();
+        assert_eq!(
+            app.input.modal_owner(InputKind::Key),
+            Some(InputSurface::Settings)
+        );
+        assert_eq!(
+            app.input.modal_owner(InputKind::Mouse),
+            Some(InputSurface::CommandPalette)
+        );
+        assert_eq!(
+            app.input.modal_owner(InputKind::Paste),
+            Some(InputSurface::Settings)
+        );
+    }
+
+    #[test]
     fn ctrl_k_does_not_open_over_settings_or_the_skill_picker() {
         let mut app = sample_app();
         app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
-        assert!(app.settings.is_some());
+        assert!(app.input.settings.is_some());
         app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
-        assert!(!app.palette.open, "settings keeps input ownership");
-        assert!(app.settings.is_some());
+        assert!(!app.input.palette.open, "settings keeps input ownership");
+        assert!(app.input.settings.is_some());
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
         let mut app = app_with_fixture_skill();
         app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
-        assert!(app.picker.open);
+        assert!(app.input.picker.open);
         app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
-        assert!(!app.palette.open, "the picker keeps input ownership");
-        assert!(app.picker.open);
+        assert!(!app.input.palette.open, "the picker keeps input ownership");
+        assert!(app.input.picker.open);
     }
 
     #[test]
@@ -6388,7 +6104,7 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(action, AppAction::None);
-        assert!(!app.palette.open);
+        assert!(!app.input.palette.open);
         assert_eq!(app.active_tab, 1);
         assert_eq!(app.active().transcript_snapshot().name, "researcher");
     }
@@ -6429,7 +6145,7 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(action, AppAction::Copy(expected));
-        assert!(!app.palette.open);
+        assert!(!app.input.palette.open);
     }
 
     #[test]
@@ -6450,8 +6166,8 @@ mod tests {
             app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
             AppAction::None
         );
-        assert!(app.settings.is_some());
-        assert!(!app.palette.open);
+        assert!(app.input.settings.is_some());
+        assert!(!app.input.palette.open);
     }
 
     #[test]
@@ -6487,7 +6203,7 @@ mod tests {
         direct.handle_key(key(KeyCode::Tab, KeyModifiers::CONTROL));
         let mut via_palette = sample_app();
         via_palette.tabs.push(AgentTab::new("sub", "subagent"));
-        via_palette.apply_app_action(PaletteAction::NextTab);
+        via_palette.apply_command(AppAction::NextTab);
         assert_eq!(direct.active_tab, via_palette.active_tab);
         assert_eq!(direct.active_tab, 1);
 
@@ -6499,7 +6215,7 @@ mod tests {
         let mut via_palette = sample_app();
         via_palette.scroll = 5;
         via_palette.follow_tail = false;
-        via_palette.apply_app_action(PaletteAction::ScrollTop);
+        via_palette.apply_command(AppAction::ScrollTop);
         assert_eq!(direct.scroll, via_palette.scroll);
         assert_eq!(direct.is_following_tail(), via_palette.is_following_tail());
 
@@ -6507,7 +6223,7 @@ mod tests {
         let mut direct = sample_app();
         let direct_action = direct.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         let mut via_palette = sample_app();
-        let palette_action = via_palette.apply_app_action(PaletteAction::Quit);
+        let palette_action = via_palette.apply_command(AppAction::Quit);
         assert_eq!(direct_action, AppAction::Quit);
         assert_eq!(direct_action, palette_action);
         assert!(direct.quit && via_palette.quit);
@@ -6517,9 +6233,49 @@ mod tests {
         direct.trust_copy_focus = Some(trust_panel::CopyField::SessionGuid);
         let direct_action = direct.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
         let mut via_palette = sample_app();
-        let palette_action = via_palette.apply_app_action(PaletteAction::CopySessionId);
+        let palette_action = via_palette.apply_command(AppAction::CopySessionId);
         assert_eq!(direct_action, palette_action);
         assert_eq!(direct.trust_copy_focus, via_palette.trust_copy_focus);
+    }
+
+    #[test]
+    fn one_command_seam_applies_keyboard_palette_and_hitbox_intents() {
+        use crate::tui::input::Command;
+
+        // Navigation intent, whether built by a key, a palette entry, or a
+        // hitbox, applies through the same command dispatcher.
+        let mut app = sample_app();
+        app.tabs.push(AgentTab::new("researcher", "subagent"));
+        assert_eq!(app.apply_command(Command::NextTab), Command::None);
+        assert_eq!(app.active_tab, 1);
+
+        let mut via_key = sample_app();
+        via_key.tabs.push(AgentTab::new("researcher", "subagent"));
+        assert_eq!(
+            via_key.handle_key(key(KeyCode::Tab, KeyModifiers::CONTROL)),
+            Command::None
+        );
+        assert_eq!(via_key.active_tab, 1);
+
+        // A transcript hitbox activation produces the same command outcome
+        // as the keyboard shortcut for the same intent.
+        let mut via_hitbox = sample_app();
+        let target = AgentTab::new("worker", "subagent");
+        let id = target.id;
+        via_hitbox.tabs.push(target);
+        let hit = Hitbox {
+            rect: ratatui::layout::Rect::new(0, 0, 2, 1),
+            action: HitboxAction::ActivateTab(id),
+            priority: PRIORITY_CONTROL,
+            z: 1,
+        };
+        assert_eq!(via_hitbox.activate_hitbox(&hit), Command::None);
+        assert_eq!(via_hitbox.active_tab, 1);
+
+        // Quit is an app-state mutation plus a terminal side-effect outcome.
+        let mut quitting = sample_app();
+        assert_eq!(quitting.apply_command(Command::Quit), Command::Quit);
+        assert!(quitting.quit);
     }
 
     #[test]
@@ -6912,8 +6668,12 @@ mod tests {
             pointer_shapes: true,
             ..effects::Capabilities::default()
         };
-        let mut supported =
-            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, true);
+        let mut supported = effects::Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps,
+            effects::PixelMode::TextOnly,
+            true,
+        );
         app.sync_pointer(&mut supported);
         let recorded = supported.recording_effects().unwrap().to_vec();
         assert!(
@@ -6946,6 +6706,7 @@ mod tests {
         let mut unsupported = effects::Effects::new(
             Box::new(effects::RecordingSink::default()),
             effects::Capabilities::text_only(),
+            effects::PixelMode::TextOnly,
             true,
         );
         app.sync_pointer(&mut unsupported);
@@ -7220,7 +6981,7 @@ mod tests {
 
         // With an overlay open, the wheel still scrolls instead of being swallowed
         // by the modal card, and it still selects nothing behind it.
-        app.palette.open = true;
+        app.input.palette.open = true;
         for (column, row) in [
             (centre.0, centre.1),
             (inner.x, inner.y),
@@ -7245,7 +7006,7 @@ mod tests {
             );
         }
 
-        app.palette.open = false;
+        app.input.palette.open = false;
         // Scrolling is never selection, and a notch never changes the pointer
         // state the drag-copy path owns.
         assert!(
@@ -7793,6 +7554,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_turn_start_recovers_through_the_single_command_seam() {
+        use crate::tui::input::Command;
+        let provider = ScriptedProvider::new();
+        let mut deps = fixed_deps();
+        deps.provider_factory = {
+            let provider = provider.clone();
+            Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+        };
+        let mut app = App::new(deps);
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+        app.composer.insert_text("first");
+        let first = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(first, Command::Submit("first".to_string()));
+        assert_eq!(app.finish_command(first, &tx), Command::None);
+        for _ in 0..100 {
+            if provider.count() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(app.tabs[0].is_busy());
+
+        // A submit command whose turn cannot start (the tab is already busy)
+        // fails at the shared finish seam, not in the key or mouse handler.
+        let command = app.apply_command(Command::Submit("second".to_string()));
+        assert_eq!(command, Command::Submit("second".to_string()));
+        assert_eq!(app.finish_command(command, &tx), Command::None);
+
+        assert_eq!(app.composer.text(), "second", "composer text is restored");
+        let blocks = app.tabs[0].transcript_snapshot().blocks;
+        assert!(
+            !blocks
+                .iter()
+                .any(|block| block.kind == BlockKind::User && block.body == "second"),
+            "failed submit user block is undone: {blocks:?}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block.kind == BlockKind::Error
+                    && block.body.contains("already running")),
+            "the failure is surfaced: {blocks:?}"
+        );
+        assert_eq!(
+            app.status.as_ref().map(|line| line.text.as_str()),
+            Some("could not start turn")
+        );
+
+        provider.release.notify_one();
+        let _ = drain_turn(&mut app, &mut rx).await;
+    }
+
+    #[tokio::test]
     async fn esc_cancels_a_retried_turn_like_any_other_turn() {
         let provider = ScriptedProvider::new();
         let mut deps = fixed_deps();
@@ -8297,6 +8112,7 @@ mod tests {
                 focus_reporting: true,
                 ..effects::Capabilities::default()
             },
+            effects::PixelMode::TextOnly,
             true,
         );
         let mut app = sample_app();
@@ -8480,9 +8296,10 @@ mod tests {
         let _ = draw(&mut app, 120, 40);
 
         type_text(&mut app, "look at @src/ma");
-        assert!(app.autocomplete.is_open(), "popup should be open");
-        assert_eq!(app.autocomplete.query(), "src/ma");
+        assert!(app.input.autocomplete.is_open(), "popup should be open");
+        assert_eq!(app.input.autocomplete.query(), "src/ma");
         assert!(app
+            .input
             .autocomplete
             .matches_slice()
             .iter()
@@ -8491,7 +8308,7 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
 
         assert_eq!(action, AppAction::None);
-        assert!(!app.autocomplete.is_open());
+        assert!(!app.input.autocomplete.is_open());
         assert_eq!(app.composer.text(), "look at @src/main.rs ");
         assert!(app.composer.text().ends_with(' '));
     }
@@ -8506,7 +8323,7 @@ mod tests {
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
         assert_eq!(action, AppAction::None);
-        assert!(!app.autocomplete.is_open());
+        assert!(!app.input.autocomplete.is_open());
         assert_eq!(app.composer.text(), "@src/main.rs ");
         assert!(app.tabs[0]
             .transcript_snapshot()
@@ -8522,18 +8339,18 @@ mod tests {
         let _ = draw(&mut app, 120, 40);
         type_text(&mut app, "@src");
         let before = app.composer.text();
-        let first = app.autocomplete.selected_index();
+        let first = app.input.autocomplete.selected_index();
 
         app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(key(KeyCode::Char('n'), KeyModifiers::CONTROL));
 
-        assert_ne!(app.autocomplete.selected_index(), first);
+        assert_ne!(app.input.autocomplete.selected_index(), first);
         assert_eq!(app.composer.text(), before);
 
         app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(app.autocomplete.selected_index(), 1);
+        assert_eq!(app.input.autocomplete.selected_index(), 1);
         app.handle_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
-        assert_eq!(app.autocomplete.selected_index(), 0);
+        assert_eq!(app.input.autocomplete.selected_index(), 0);
     }
 
     #[test]
@@ -8543,13 +8360,13 @@ mod tests {
         let _ = draw(&mut app, 120, 40);
 
         type_text(&mut app, "@src");
-        assert!(app.autocomplete.is_open());
+        assert!(app.input.autocomplete.is_open());
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(!app.autocomplete.is_open());
+        assert!(!app.input.autocomplete.is_open());
         assert_eq!(app.composer.text(), "@src");
 
         type_text(&mut app, " ");
-        assert!(!app.autocomplete.is_open());
+        assert!(!app.input.autocomplete.is_open());
         assert_eq!(app.composer.text(), "@src ");
     }
 
@@ -8561,7 +8378,7 @@ mod tests {
 
         type_text(&mut app, "mail me@src");
 
-        assert!(!app.autocomplete.is_open());
+        assert!(!app.input.autocomplete.is_open());
     }
 
     #[test]
@@ -8570,7 +8387,7 @@ mod tests {
         let mut app = autocomplete_app(dir.path());
         app.composer = Composer::with_text("see @src/");
         let line = app.composer.line_before_cursor();
-        app.autocomplete.refresh(&line);
+        app.input.autocomplete.refresh(&line);
 
         let text = draw(&mut app, 100, 30);
         insta::assert_snapshot!("composer_autocomplete_popup", text);
@@ -8589,7 +8406,7 @@ mod tests {
         let mut app = autocomplete_app(dir);
         app.composer = Composer::with_text(text);
         let line = app.composer.line_before_cursor();
-        app.autocomplete.refresh(&line);
+        app.input.autocomplete.refresh(&line);
         app
     }
 
@@ -8609,7 +8426,7 @@ mod tests {
         let buffer = draw_buffer(&mut app, 100, 30);
 
         let anchor = autocomplete_anchor(&app.layout);
-        let popup = app.autocomplete.popup_area(anchor);
+        let popup = app.input.autocomplete.popup_area(anchor);
         let legal = [theme::ELEVATED, theme::ACCENT];
 
         let mut foreign = Vec::new();
@@ -8659,14 +8476,14 @@ mod tests {
     fn autocomplete_selection_is_legible_over_pixel_chrome() {
         let dir = file_tree();
         let mut app = graphical_app();
-        app.autocomplete = Autocomplete::new(dir.path());
+        app.input.autocomplete = Autocomplete::new(dir.path());
         app.composer = Composer::with_text("see @src/");
         let line = app.composer.line_before_cursor();
-        app.autocomplete.refresh(&line);
+        app.input.autocomplete.refresh(&line);
         let buffer = draw_buffer(&mut app, 100, 30);
 
         let anchor = autocomplete_anchor(&app.layout);
-        let popup = app.autocomplete.popup_area(anchor);
+        let popup = app.input.autocomplete.popup_area(anchor);
         let row = popup.y + 1;
 
         let mut checked = 0usize;
@@ -8701,10 +8518,10 @@ mod tests {
     #[test]
     fn command_palette_paints_only_its_own_surfaces() {
         let mut app = sample_app();
-        app.palette.open();
+        app.input.palette.open();
         let buffer = draw_buffer(&mut app, 100, 30);
 
-        let overlay = palette::overlay_area(buffer.area, &app.palette).expect("overlay open");
+        let overlay = palette::overlay_area(buffer.area, &app.input.palette).expect("overlay open");
         let legal = [theme::ELEVATED, theme::ACCENT];
 
         let mut foreign = 0usize;
@@ -8789,11 +8606,11 @@ mod tests {
     #[test]
     fn command_palette_selection_is_legible_over_pixel_chrome() {
         let mut app = graphical_app();
-        app.palette.open();
+        app.input.palette.open();
         type_text(&mut app, "copy");
         let buffer = draw_buffer(&mut app, 100, 30);
 
-        let overlay = palette::overlay_area(buffer.area, &app.palette).expect("overlay open");
+        let overlay = palette::overlay_area(buffer.area, &app.input.palette).expect("overlay open");
         // The first inner row is the group heading; the selected match follows.
         let row = overlay.y + 2;
         assert_foreground_selection(
@@ -8815,13 +8632,14 @@ mod tests {
             } else {
                 sample_app()
             };
-            app.palette.open();
+            app.input.palette.open();
             type_text(&mut app, "copy");
             let buffer = draw_buffer(&mut app, 100, 30);
 
-            let overlay = palette::overlay_area(buffer.area, &app.palette).expect("overlay open");
+            let overlay =
+                palette::overlay_area(buffer.area, &app.input.palette).expect("overlay open");
             let row = overlay.y + 2;
-            let selected = app.palette.selected_match().expect("selected match");
+            let selected = app.input.palette.selected_match().expect("selected match");
             let label_start = overlay.x + 1 + 2;
 
             for (index, ch) in selected.entry.label.chars().enumerate() {
@@ -8872,7 +8690,7 @@ mod tests {
         app.open_skill_picker();
         let buffer = draw_buffer(&mut app, 120, 40);
 
-        let area = skill_picker_area(&app.layout, &app.picker).expect("picker open");
+        let area = skill_picker_area(&app.layout, &app.input.picker).expect("picker open");
         let row = area.y + 1;
         assert_foreground_selection(
             &buffer,
@@ -8890,6 +8708,7 @@ mod tests {
         let buffer = draw_buffer(&mut app, 120, 40);
 
         let popup = app
+            .input
             .settings
             .as_ref()
             .expect("settings open")
@@ -8925,10 +8744,10 @@ mod tests {
     #[test]
     fn overlays_keep_the_accent_bar_without_pixel_chrome() {
         let mut palette_app = sample_app();
-        palette_app.palette.open();
+        palette_app.input.palette.open();
         let palette_buffer = draw_buffer(&mut palette_app, 100, 30);
-        let overlay =
-            palette::overlay_area(palette_buffer.area, &palette_app.palette).expect("palette");
+        let overlay = palette::overlay_area(palette_buffer.area, &palette_app.input.palette)
+            .expect("palette");
         let label = &palette_buffer[(overlay.x + 1 + 2, overlay.y + 2)];
         assert_eq!(label.style().bg, Some(theme::ACCENT), "palette label");
         assert_eq!(label.style().fg, Some(theme::BG), "palette label");
@@ -8937,6 +8756,7 @@ mod tests {
         settings_app.open_settings();
         let settings_buffer = draw_buffer(&mut settings_app, 120, 40);
         let popup = settings_app
+            .input
             .settings
             .as_ref()
             .expect("settings open")
@@ -8958,7 +8778,7 @@ mod tests {
         picker_app.open_skill_picker();
         let picker_buffer = draw_buffer(&mut picker_app, 120, 40);
         let picker =
-            skill_picker_area(&picker_app.layout, &picker_app.picker).expect("picker open");
+            skill_picker_area(&picker_app.layout, &picker_app.input.picker).expect("picker open");
         let marker = &picker_buffer[(picker.x + 1, picker.y + 1)];
         assert_eq!(marker.style().bg, Some(theme::ACCENT), "picker marker");
         assert_eq!(marker.style().fg, Some(theme::BG), "picker marker");
@@ -10800,6 +10620,7 @@ mod tests {
                 focus_reporting: true,
                 ..effects::Capabilities::default()
             },
+            effects::PixelMode::TextOnly,
             true,
         );
         assert!(app.notify_subagent_finished(&finished, &mut emitter, Instant::now()));
@@ -10927,7 +10748,10 @@ mod tests {
         app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
         type_text(&mut app, "close tab");
         assert_eq!(
-            app.palette.selected_match().map(|hit| hit.entry.label),
+            app.input
+                .palette
+                .selected_match()
+                .map(|hit| hit.entry.label),
             Some("Close tab")
         );
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -10963,7 +10787,7 @@ mod tests {
                 reserved_rows: 1,
                 display_width: 1,
             });
-        app.zoom = Some(crate::tui::inline_images::ZoomImage::new(attachment));
+        app.input.zoom = Some(crate::tui::inline_images::ZoomImage::new(attachment));
 
         app.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
 
@@ -10979,7 +10803,7 @@ mod tests {
             app.inline_images.is_empty(),
             "inline image state is cleared"
         );
-        assert!(app.zoom.is_none(), "zoom overlay is cleared");
+        assert!(app.input.zoom.is_none(), "zoom overlay is cleared");
 
         app.apply_agent_event(tab_id, AgentEvent::Done);
 
@@ -11033,11 +10857,11 @@ mod tests {
 
         app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
         app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.mission.selected, 1);
+        assert_eq!(app.input.mission.selected, 1);
         app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
         assert_eq!(app.tab_index(first), None);
         assert!(app.tab_index(second).is_some());
-        assert!(app.mission.open);
+        assert!(app.input.mission.open);
 
         app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
         app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE));
@@ -11099,7 +10923,10 @@ mod tests {
 
         assert_eq!(app.tab_index(removed), None);
         assert_eq!(app.tabs[app.active_tab].id, survivor);
-        assert!(app.mission.open, "closing a card must not activate it");
+        assert!(
+            app.input.mission.open,
+            "closing a card must not activate it"
+        );
     }
 
     #[test]
@@ -11289,6 +11116,7 @@ mod tests {
     fn settings_navigate_to(app: &mut App, target: crate::tui::settings::Target) {
         for _ in 0..64 {
             if app
+                .input
                 .settings
                 .as_ref()
                 .is_some_and(|pane| pane.selected_target() == target)
@@ -11308,12 +11136,12 @@ mod tests {
         app.deps.config_path = Some(path.clone());
 
         app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
-        assert!(app.settings.is_some());
+        assert!(app.input.settings.is_some());
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(app.settings.is_none());
+        assert!(app.input.settings.is_none());
 
         app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
-        assert!(app.settings.is_some());
+        assert!(app.input.settings.is_some());
 
         // Edit the model, then Esc: the working copy is discarded.
         settings_navigate_to(&mut app, crate::tui::settings::Target::Model);
@@ -11323,7 +11151,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
 
-        assert!(app.settings.is_none());
+        assert!(app.input.settings.is_none());
         assert_eq!(app.deps.config.read().unwrap().provider.model, "gpt-5");
         assert!(!path.exists());
     }
@@ -11347,7 +11175,7 @@ mod tests {
         app.handle_key(key(KeyCode::Right, KeyModifiers::NONE));
         app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
 
-        assert!(app.settings.is_none());
+        assert!(app.input.settings.is_none());
         assert_eq!(
             app.deps.config.read().unwrap().subagent_auto_close,
             AutoCloseMode::Successful
@@ -11442,7 +11270,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
 
-        assert!(app.settings.is_none(), "{:?}", app.settings);
+        assert!(app.input.settings.is_none(), "{:?}", app.input.settings);
         assert_eq!(
             app.deps.sandbox.writable().extras,
             vec![extra.clone()],
@@ -11980,7 +11808,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
 
-        assert!(app.settings.is_none());
+        assert!(app.input.settings.is_none());
         assert_eq!(app.deps.config.read().unwrap().provider.model, "next-model");
 
         let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();

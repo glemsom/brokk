@@ -1,13 +1,15 @@
 //! See `docs/architecture.md` (working_context.rs contract).
 
+use crate::codec_identity::CodecIdentityStore;
 use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{ProviderConfig, WireFormat};
 use crate::conversation::Conversation;
+use crate::edit_validation::EditValidator;
 use crate::estimator::estimate_messages_tokens;
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{
     is_provider_context_overflow, is_provider_context_rejection, ChatMessage, ContextCodecError,
-    Provider, Role, Usage,
+    ImagePart, Provider, ToolCall, Usage,
 };
 use crate::session::{Session, TranscriptEvent};
 
@@ -131,7 +133,7 @@ pub struct WorkingContext {
     edit_pending: bool,
     preserved_tail: Vec<ChatMessage>,
     rejection_retried: bool,
-    codec_identity: Option<CodecIdentity>,
+    codec_identity: CodecIdentityStore,
     conversation: Conversation,
     pending_notices: Vec<String>,
 }
@@ -147,14 +149,6 @@ enum RestoreCause<'a> {
     CorruptedWorkingFile(&'a str),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct CodecIdentity {
-    provider: String,
-    wire_format: WireFormat,
-    model: String,
-    base_url: String,
-}
-
 impl WorkingContext {
     pub fn new(conversation: Conversation) -> Self {
         let saved_len = conversation.len();
@@ -165,7 +159,7 @@ impl WorkingContext {
             edit_pending: false,
             preserved_tail: Vec::new(),
             rejection_retried: false,
-            codec_identity: None,
+            codec_identity: CodecIdentityStore::new(),
             conversation,
             pending_notices: Vec::new(),
         }
@@ -175,8 +169,34 @@ impl WorkingContext {
         &self.conversation
     }
 
-    pub fn conversation_mut(&mut self) -> &mut Conversation {
-        &mut self.conversation
+    pub fn append_user_message(&mut self, content: impl Into<String>) {
+        self.conversation.append_user_message(content);
+    }
+
+    pub fn append_user_message_with_images(
+        &mut self,
+        content: impl Into<String>,
+        attachments: Vec<ImagePart>,
+    ) {
+        self.conversation
+            .append_user_message_with_images(content, attachments);
+    }
+
+    pub fn append_system_note(&mut self, content: impl Into<String>) {
+        self.conversation.append_system_note(content);
+    }
+
+    pub fn append_tool_result(&mut self, call_id: impl Into<String>, content: impl Into<String>) {
+        self.conversation.append_tool_result(call_id, content);
+    }
+
+    pub fn commit_assistant_segment(
+        &mut self,
+        content: impl Into<String>,
+        tool_calls: Vec<ToolCall>,
+    ) {
+        self.conversation
+            .commit_assistant_segment(content, tool_calls);
     }
 
     /// Drains user-facing notices produced by working-context outcomes for the
@@ -230,43 +250,31 @@ impl WorkingContext {
         codec: &C,
         provider_config: &ProviderConfig,
     ) -> bool {
-        let identity = CodecIdentity {
-            provider: codec.name().to_string(),
-            wire_format: codec.wire_format(),
-            model: provider_config.model.clone(),
-            base_url: provider_config.base_url.clone(),
+        let Some(outcome) = self.codec_identity.reserialize_if_changed(
+            session,
+            codec,
+            provider_config,
+            self.conversation.messages(),
+            !self.edit_pending,
+        ) else {
+            return false;
         };
-        let stored = match self.codec_identity.clone() {
-            Some(existing) => Some(existing),
-            None => {
-                let from_disk = read_codec_identity(&session.context_codec_path());
-                if let Some(existing) = &from_disk {
-                    self.codec_identity = Some(existing.clone());
-                }
-                from_disk
-            }
-        };
-        let changed = stored.as_ref() != Some(&identity);
-        if changed {
-            self.codec_identity = Some(identity.clone());
-            write_codec_identity(session, &identity);
-            self.sync(session, codec);
+        if outcome.working_hash.is_some() {
+            self.file_hash = outcome.working_hash;
+            self.saved_len = outcome.history_len;
         }
-        changed
+        if outcome.advanced_last_good {
+            self.last_good_len = outcome.history_len;
+        }
+        true
     }
 
     /// Writes the current history to the last-good snapshot without touching
     /// the live working-file hash/length bookkeeping.
     fn write_last_good<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C) {
         let history_len = self.conversation.len();
-        let bytes = encode_context_bytes(codec, self.conversation.messages());
-        match atomic_write(&session.context_last_good_path(), &bytes) {
-            Ok(()) => {
-                self.last_good_len = history_len;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "failed to write last-good context file");
-            }
+        if write_last_good_only(session, codec, self.conversation.messages()) {
+            self.last_good_len = history_len;
         }
     }
 
@@ -287,26 +295,14 @@ impl WorkingContext {
 
         match codec.decode_context(&bytes) {
             Ok(messages) => {
-                if messages.iter().any(is_injected_system_message) {
-                    let reason = "a system-role message was not authored by the harness; only [harness] system notes are allowed";
-                    if initial_load {
+                let validator = EditValidator::new(vision);
+                if let Err(violation) = validator.validate_decoded(&messages) {
+                    if initial_load && violation.corrupts_initial_load() {
                         return EditOutcome::Corrupted {
-                            reason: reason.to_string(),
+                            reason: violation.reason().to_string(),
                         };
                     }
-                    self.reject_edit(session, codec, reason);
-                    return EditOutcome::Rejected;
-                }
-                if !vision
-                    && messages
-                        .iter()
-                        .any(|message| !message.attachments.is_empty())
-                {
-                    self.reject_edit(
-                        session,
-                        codec,
-                        "vision is disabled for this provider; image parts are not allowed",
-                    );
+                    self.reject_edit(session, codec, violation.reason());
                     return EditOutcome::Rejected;
                 }
                 let loaded = messages.len();
@@ -341,11 +337,13 @@ impl WorkingContext {
                 let prior = persisted_baseline
                     .as_deref()
                     .unwrap_or_else(|| self.conversation.messages());
-                if let Err(reason) = validate_edit_provenance(prior, &candidate) {
+                if let Err(violation) = validator.validate_provenance(prior, &candidate) {
                     if initial_load {
-                        return EditOutcome::Corrupted { reason };
+                        return EditOutcome::Corrupted {
+                            reason: violation.reason().to_string(),
+                        };
                     }
-                    self.reject_edit(session, codec, &reason);
+                    self.reject_edit(session, codec, violation.reason());
                     return EditOutcome::Rejected;
                 }
                 if let Err(error) = write_archive(session, prior, codec) {
@@ -531,28 +529,18 @@ impl WorkingContext {
 
     /// Last-good is not advanced while an unverified model edit is pending.
     pub fn sync<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C) {
-        let history_len = self.conversation.len();
-        let bytes = encode_context_bytes(codec, self.conversation.messages());
-        let hash = hash_bytes(&bytes);
-        match atomic_write(&session.context_path(), &bytes) {
-            Ok(()) => {
-                self.file_hash = Some(hash);
-                self.saved_len = history_len;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "failed to write editable context file");
-                return;
-            }
+        let outcome = write_context_files(
+            session,
+            codec,
+            self.conversation.messages(),
+            !self.edit_pending,
+        );
+        if outcome.working_hash.is_some() {
+            self.file_hash = outcome.working_hash;
+            self.saved_len = outcome.history_len;
         }
-        if !self.edit_pending {
-            match atomic_write(&session.context_last_good_path(), &bytes) {
-                Ok(()) => {
-                    self.last_good_len = history_len;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "failed to write last-good context file");
-                }
-            }
+        if outcome.advanced_last_good {
+            self.last_good_len = outcome.history_len;
         }
     }
 
@@ -732,38 +720,7 @@ fn remove_archive(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
-fn read_codec_identity(path: &std::path::Path) -> Option<CodecIdentity> {
-    match std::fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<CodecIdentity>(&bytes) {
-            Ok(identity) => Some(identity),
-            Err(error) => {
-                tracing::warn!(%error, "malformed context codec metadata; treating as stale");
-                None
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            tracing::warn!(%error, "failed to read context codec metadata");
-            None
-        }
-    }
-}
-
-fn write_codec_identity(session: &Session, identity: &CodecIdentity) {
-    let mut bytes = match serde_json::to_vec_pretty(identity) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::warn!(%error, "failed to serialize context codec metadata");
-            return;
-        }
-    };
-    bytes.push(b'\n');
-    if let Err(error) = atomic_write(&session.context_codec_path(), &bytes) {
-        tracing::warn!(%error, "failed to write context codec metadata");
-    }
-}
-
-fn hash_bytes(bytes: &[u8]) -> u64 {
+pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
     use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hasher.write(bytes);
@@ -771,7 +728,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 /// Writes `bytes` to `path` via a sibling temp file and atomic rename.
-fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
     })?;
@@ -790,62 +747,10 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-fn is_injected_system_message(message: &ChatMessage) -> bool {
-    message.role == Role::System && !message.content.starts_with(HARNESS_PREFIX)
-}
-
-/// Rejects rewrites that erase user turns or orphan tool results. Assistant
-/// and paired tool turns remain freely prunable.
-fn validate_edit_provenance(prior: &[ChatMessage], edited: &[ChatMessage]) -> Result<(), String> {
-    let mut prior_users: std::collections::BTreeMap<&str, usize> =
-        std::collections::BTreeMap::new();
-    for message in prior.iter().filter(|message| message.role == Role::User) {
-        *prior_users.entry(message.content.as_str()).or_default() += 1;
-    }
-    let mut edited_users: std::collections::BTreeMap<&str, usize> =
-        std::collections::BTreeMap::new();
-    for message in edited.iter().filter(|message| message.role == Role::User) {
-        *edited_users.entry(message.content.as_str()).or_default() += 1;
-    }
-    let mut total_lost = 0usize;
-    for (content, count) in prior_users {
-        let kept = edited_users.get(content).copied().unwrap_or(0);
-        if kept < count {
-            total_lost += count - kept;
-        }
-    }
-    if total_lost > 0 {
-        return Err(format!(
-            "edit would remove {total_lost} user message(s) from the working context; user messages must be preserved"
-        ));
-    }
-
-    let mut seen_calls = std::collections::BTreeSet::<&str>::new();
-    let mut orphaned = Vec::new();
-    for message in edited {
-        if message.role == Role::Assistant {
-            for call in &message.tool_calls {
-                seen_calls.insert(call.id.as_str());
-            }
-        } else if message.role == Role::Tool {
-            match message.tool_call_id.as_deref() {
-                Some(id) if seen_calls.contains(id) => {}
-                Some(id) => orphaned.push(id.to_string()),
-                None => orphaned.push("<missing>".to_string()),
-            }
-        }
-    }
-    if !orphaned.is_empty() {
-        return Err(format!(
-            "edit leaves {} orphaned tool result(s) referencing call id(s) {} with no preceding matching assistant tool call; tool calls and their results must be pruned together",
-            orphaned.len(),
-            orphaned.join(", ")
-        ));
-    }
-    Ok(())
-}
-
-fn encode_context_bytes<C: ContextCodec + ?Sized>(codec: &C, history: &[ChatMessage]) -> Vec<u8> {
+pub(crate) fn encode_context_bytes<C: ContextCodec + ?Sized>(
+    codec: &C,
+    history: &[ChatMessage],
+) -> Vec<u8> {
     let value = codec.encode_context(history);
     let fallback = match codec.wire_format() {
         WireFormat::Chat => br#"{"messages":[]}"#.as_slice(),
@@ -854,6 +759,62 @@ fn encode_context_bytes<C: ContextCodec + ?Sized>(codec: &C, history: &[ChatMess
     let mut bytes = serde_json::to_vec_pretty(&value).unwrap_or_else(|_| fallback.to_vec());
     bytes.push(b'\n');
     bytes
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContextWriteOutcome {
+    pub(crate) working_hash: Option<u64>,
+    pub(crate) history_len: usize,
+    pub(crate) advanced_last_good: bool,
+}
+
+/// Writes the working file and, when requested, the last-good snapshot from
+/// one encoding. A working-file failure skips last-good so the snapshots never
+/// advance independently.
+pub(crate) fn write_context_files<C: ContextCodec + ?Sized>(
+    session: &Session,
+    codec: &C,
+    history: &[ChatMessage],
+    advance_last_good: bool,
+) -> ContextWriteOutcome {
+    let bytes = encode_context_bytes(codec, history);
+    let history_len = history.len();
+    let working_hash = match atomic_write(&session.context_path(), &bytes) {
+        Ok(()) => Some(hash_bytes(&bytes)),
+        Err(error) => {
+            tracing::warn!(%error, "failed to write editable context file");
+            return ContextWriteOutcome {
+                working_hash: None,
+                history_len,
+                advanced_last_good: false,
+            };
+        }
+    };
+    let advanced_last_good = advance_last_good && write_last_good_bytes(session, &bytes);
+    ContextWriteOutcome {
+        working_hash,
+        history_len,
+        advanced_last_good,
+    }
+}
+
+fn write_last_good_only<C: ContextCodec + ?Sized>(
+    session: &Session,
+    codec: &C,
+    history: &[ChatMessage],
+) -> bool {
+    let bytes = encode_context_bytes(codec, history);
+    write_last_good_bytes(session, &bytes)
+}
+
+fn write_last_good_bytes(session: &Session, bytes: &[u8]) -> bool {
+    match atomic_write(&session.context_last_good_path(), bytes) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "failed to write last-good context file");
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1072,6 +1033,42 @@ mod tests {
     }
 
     #[test]
+    fn working_context_exposes_narrow_history_mutations() {
+        let mut context = working_context(vec![ChatMessage::text(Role::User, "seed")]);
+        let image = crate::provider::ImagePart {
+            mime: "image/png".to_string(),
+            data_base64: "aGVsbG8=".to_string(),
+        };
+        let call = crate::provider::ToolCall {
+            id: "call_1".to_string(),
+            name: "bash".to_string(),
+            arguments: r#"{"command":"ls"}"#.to_string(),
+        };
+
+        context.append_user_message("prompt");
+        context.append_user_message_with_images("look", vec![image.clone()]);
+        context.append_system_note("[harness] note");
+        context.commit_assistant_segment("reply", vec![call.clone()]);
+        context.append_tool_result("call_1", "output");
+
+        let history = context.conversation().snapshot();
+        assert_eq!(history.len(), 6);
+        assert_eq!(history[1].role, Role::User);
+        assert_eq!(history[1].content, "prompt");
+        assert_eq!(history[2].role, Role::User);
+        assert_eq!(history[2].content, "look");
+        assert_eq!(history[2].attachments, vec![image]);
+        assert_eq!(history[3].role, Role::System);
+        assert_eq!(history[3].content, "[harness] note");
+        assert_eq!(history[4].role, Role::Assistant);
+        assert_eq!(history[4].content, "reply");
+        assert_eq!(history[4].tool_calls, vec![call]);
+        assert_eq!(history[5].role, Role::Tool);
+        assert_eq!(history[5].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(history[5].content, "output");
+    }
+
+    #[test]
     fn adopted_edit_preserves_items_appended_since_the_last_sync() {
         let tmp = tempfile::tempdir().unwrap();
         let session = Session::create_in(tmp.path()).unwrap();
@@ -1090,15 +1087,9 @@ mod tests {
         )
         .unwrap();
 
-        context
-            .conversation_mut()
-            .append_user_message("current prompt");
-        context
-            .conversation_mut()
-            .commit_assistant_segment("running", assistant_with_call("call_1").tool_calls);
-        context
-            .conversation_mut()
-            .append_tool_result("call_1", "tool result");
+        context.append_user_message("current prompt");
+        context.commit_assistant_segment("running", assistant_with_call("call_1").tool_calls);
+        context.append_tool_result("call_1", "tool result");
         let outcome = context.adopt_edit_if_changed(&session, &codec, true);
 
         let history = context.conversation().snapshot();
@@ -1163,9 +1154,7 @@ mod tests {
         let codec = FakeCodec::chat();
         let mut context = working_context(vec![ChatMessage::text(Role::User, "curated question")]);
         context.sync(&session, &codec);
-        context
-            .conversation_mut()
-            .append_user_message("current prompt in the unsynced tail");
+        context.append_user_message("current prompt in the unsynced tail");
 
         let curated = vec![
             ChatMessage::text(Role::User, "curated question"),
@@ -1443,7 +1432,7 @@ mod tests {
             ];
             let mut context = working_context(baseline.clone());
             context.sync(&session, &codec);
-            context.conversation_mut().append_user_message("continue");
+            context.append_user_message("continue");
 
             let smuggled = vec![
                 ChatMessage::text(Role::User, "earlier question"),
@@ -1494,9 +1483,7 @@ mod tests {
             check_no_override(&context, &codec);
 
             for turn in 2..=7 {
-                context
-                    .conversation_mut()
-                    .commit_assistant_segment(format!("later reply {turn}"), Vec::new());
+                context.commit_assistant_segment(format!("later reply {turn}"), Vec::new());
                 context.sync(&session, &codec);
                 assert_eq!(
                     context.adopt_edit_if_changed(&session, &codec, true),
@@ -1548,9 +1535,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -1603,9 +1588,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -1928,9 +1911,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -1990,9 +1971,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -2047,9 +2026,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -2110,9 +2087,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         assert_eq!(outcome, EditOutcome::Adopted);
@@ -2151,9 +2126,7 @@ mod tests {
         .unwrap();
 
         let mut resumed = WorkingContext::new(Conversation::new("initial context"));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         assert_eq!(outcome, EditOutcome::Adopted);
@@ -2185,9 +2158,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -2273,9 +2244,7 @@ mod tests {
         .unwrap();
 
         let mut resumed = WorkingContext::new(Conversation::new("initial context"));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let EditOutcome::Corrupted { reason } =
             resumed.adopt_edit_if_changed(&session, &codec, true)
         else {
@@ -2451,9 +2420,7 @@ mod tests {
         let codec = FakeCodec::chat();
         let mut context = working_context(vec![ChatMessage::text(Role::User, "original question")]);
         context.sync(&session, &codec);
-        context
-            .conversation_mut()
-            .append_user_message("current prompt in the unsynced tail");
+        context.append_user_message("current prompt in the unsynced tail");
         let prior = context.conversation().snapshot();
         let edited = vec![
             ChatMessage::text(Role::User, "original question"),
@@ -2504,9 +2471,7 @@ mod tests {
         .unwrap();
 
         let mut resumed = WorkingContext::new(Conversation::new("initial context"));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         assert_eq!(
             resumed.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Adopted
@@ -2541,9 +2506,7 @@ mod tests {
         .unwrap();
 
         let mut resumed = WorkingContext::new(Conversation::new("initial context"));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let expected = resumed.conversation().snapshot();
         assert_eq!(
             resumed.adopt_edit_if_changed(&session, &codec, true),
@@ -2638,9 +2601,7 @@ mod tests {
         std::fs::write(session.context_path(), "not json").unwrap();
 
         let mut resumed = WorkingContext::new(Conversation::new("initial context"));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let EditOutcome::Corrupted { reason } =
             resumed.adopt_edit_if_changed(&session, &codec, true)
         else {
@@ -2771,7 +2732,7 @@ mod tests {
         let mut context = working_context(baseline.clone());
         context.sync(&session, &codec);
 
-        context.conversation_mut().append_user_message("two");
+        context.append_user_message("two");
         let edited = vec![
             ChatMessage::text(Role::User, "one"),
             ChatMessage::text(Role::Assistant, "edited answer"),
@@ -2911,7 +2872,7 @@ mod tests {
         std::fs::write(session.context_path(), "not json").unwrap();
 
         let mut context = working_context(vec![ChatMessage::text(Role::User, "initial")]);
-        context.conversation_mut().append_user_message("two");
+        context.append_user_message("two");
         let outcome = context.adopt_edit_if_changed(&session, &codec, true);
         let EditOutcome::Corrupted { reason } = outcome else {
             panic!("expected corrupted initial load, got {outcome:?}");
@@ -2959,14 +2920,17 @@ mod tests {
 
         assert!(context.read_changed_file(&session).is_none());
 
-        let edited = codec.encode_context(&[ChatMessage::text(Role::User, "curated")]);
+        let edited = codec.encode_context(&[
+            ChatMessage::text(Role::User, "hello"),
+            ChatMessage::text(Role::User, "curated"),
+        ]);
         std::fs::write(session.context_path(), serde_json::to_vec(&edited).unwrap()).unwrap();
         let changed = context.read_changed_file(&session).expect("changed file");
         assert!(!changed.initial_load);
         let curated = codec.decode_context(&changed.bytes).unwrap();
-        assert_eq!(curated[0].content, "curated");
+        assert_eq!(curated[1].content, "curated");
 
-        context.conversation_mut().replace_history(curated);
+        context.append_user_message("curated");
         context.sync(&session, &codec);
         assert!(context.read_changed_file(&session).is_none());
         assert_eq!(
@@ -3246,9 +3210,7 @@ mod tests {
             CompactionBegin::Ready(job) => job,
             other => panic!("expected compaction job, got {other:?}"),
         };
-        context
-            .conversation_mut()
-            .append_system_note("[harness] concurrent in-memory note");
+        context.append_system_note("[harness] concurrent in-memory note");
         let mutated = context.conversation().snapshot();
 
         let mut usage_base = None;
