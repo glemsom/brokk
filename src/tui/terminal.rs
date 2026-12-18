@@ -26,8 +26,9 @@ use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::style::Color;
 
-use super::effects::{self, Capabilities, Effect, Effects, ProgressState, TerminalSink};
+use super::effects::{self, Capabilities, Effect, Effects, PixelMode, ProgressState, TerminalSink};
 use super::theme;
+use crate::config::GraphicsMode;
 
 /// Which of the terminal's default colors a sequence refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +392,7 @@ fn teardown_sequences(colors: SavedColors) -> String {
 struct PanicState {
     colors: SavedColors,
     caps: Capabilities,
+    pixel_mode: PixelMode,
 }
 
 /// The live terminal state, shared with the panic hook.
@@ -399,10 +401,14 @@ static PANIC_STATE: Mutex<Option<PanicState>> = Mutex::new(None);
 /// The one cleanup effect set shared by clean exit and the panic hook.
 ///
 /// Colors restore only when they were managed; progress, focus reporting, an
-/// open hyperlink, and graphics cleanup are always requested so an interrupted
-/// process cannot leave terminal state behind. `Effects` gates the unsupported
-/// ones, exactly like the clean-exit path.
-pub(crate) fn cleanup_effects(colors: SavedColors, caps: &Capabilities) -> Vec<Effect> {
+/// open hyperlink, and graphics cleanup are requested and filtered through the
+/// resolved `PixelMode`, so graphics-off policy and unusable capabilities emit
+/// no graphics cleanup escapes. Clean exit and panic use the same set.
+pub(crate) fn cleanup_effects(
+    colors: SavedColors,
+    caps: &Capabilities,
+    pixel_mode: PixelMode,
+) -> Vec<Effect> {
     let mut cleanup = Vec::new();
     if colors.managed {
         for (slot, saved) in [
@@ -427,7 +433,6 @@ pub(crate) fn cleanup_effects(colors: SavedColors, caps: &Capabilities) -> Vec<E
     cleanup.push(Effect::SetFocusReporting(false));
     cleanup.push(Effect::ResetHyperlink);
     cleanup.push(Effect::CleanupGraphics);
-    let pixel_mode = effects::PixelMode::resolve(crate::config::GraphicsMode::Auto, caps);
     cleanup.retain(|effect| effects::sequence_for(effect, caps, pixel_mode).is_some());
     cleanup
 }
@@ -439,9 +444,8 @@ fn panic_teardown_sequences(state: Option<PanicState>) -> String {
         return structural_teardown_sequences();
     };
     let mut out = structural_teardown_sequences();
-    let pixel_mode = effects::PixelMode::resolve(crate::config::GraphicsMode::Auto, &state.caps);
-    for effect in cleanup_effects(state.colors, &state.caps) {
-        if let Some(sequence) = effects::sequence_for(&effect, &state.caps, pixel_mode) {
+    for effect in cleanup_effects(state.colors, &state.caps, state.pixel_mode) {
+        if let Some(sequence) = effects::sequence_for(&effect, &state.caps, state.pixel_mode) {
             out.push_str(&sequence);
         }
     }
@@ -536,6 +540,7 @@ pub struct TerminalGuard {
     keyboard_enhanced: bool,
     restored: bool,
     effects: Effects,
+    graphics_policy: GraphicsMode,
 }
 
 impl TerminalGuard {
@@ -543,16 +548,15 @@ impl TerminalGuard {
     ///
     /// When `manage_colors` is false the OSC 10/11 takeover is skipped
     /// entirely (including the query). Non-cell escapes flow through
-    /// [`Effects`]; capabilities start text-only until [`Self::set_capabilities`]
-    /// stores the probe result.
-    pub fn enter(manage_colors: bool) -> io::Result<Self> {
+    /// [`Effects`]; the emitter starts with the resolved pixel mode for the
+    /// configured `graphics_policy` and text-only capabilities, and
+    /// [`Self::set_capabilities`] re-resolves it when the probe finishes.
+    pub fn enter(manage_colors: bool, graphics_policy: GraphicsMode) -> io::Result<Self> {
         install_panic_hook();
 
-        let mut effects = Effects::new(
-            Box::new(TerminalSink),
-            Capabilities::text_only(),
-            manage_colors,
-        );
+        let caps = Capabilities::text_only();
+        let pixel_mode = PixelMode::resolve(graphics_policy, &caps);
+        let mut effects = Effects::new(Box::new(TerminalSink), caps, pixel_mode, manage_colors);
 
         let saved = if manage_colors {
             let captured = query_default_colors();
@@ -566,6 +570,7 @@ impl TerminalGuard {
             *shared = Some(PanicState {
                 colors: saved,
                 caps: effects.capabilities().clone(),
+                pixel_mode: effects.pixel_mode(),
             });
         }
 
@@ -598,6 +603,7 @@ impl TerminalGuard {
                 keyboard_enhanced,
                 restored: false,
                 effects,
+                graphics_policy,
             }),
             Err(error) => {
                 let mut stdout = io::stdout();
@@ -613,10 +619,24 @@ impl TerminalGuard {
     }
 
     pub fn set_capabilities(&mut self, caps: Capabilities) {
+        let pixel_mode = PixelMode::resolve(self.graphics_policy, &caps);
         self.effects.set_capabilities(caps.clone());
+        self.effects.set_pixel_mode(pixel_mode);
         if let Ok(mut shared) = PANIC_STATE.lock() {
             if let Some(state) = shared.as_mut() {
                 state.caps = caps;
+                state.pixel_mode = pixel_mode;
+            }
+        }
+    }
+
+    /// Applies the frame's resolved pixel-mode decision to both the emitter
+    /// and the panic teardown state.
+    pub fn set_pixel_mode(&mut self, pixel_mode: PixelMode) {
+        self.effects.set_pixel_mode(pixel_mode);
+        if let Ok(mut shared) = PANIC_STATE.lock() {
+            if let Some(state) = shared.as_mut() {
+                state.pixel_mode = pixel_mode;
             }
         }
     }
@@ -666,6 +686,8 @@ impl Drop for TerminalGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static PANIC_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn parses_rgb_with_bel_terminator() {
@@ -785,6 +807,7 @@ mod tests {
         let mut emitter = Effects::new(
             Box::new(effects::RecordingSink::default()),
             Capabilities::text_only(),
+            PixelMode::TextOnly,
             true,
         );
         let saved = SavedColors {
@@ -870,6 +893,7 @@ mod tests {
         let state = PanicState {
             colors,
             caps: Capabilities::text_only(),
+            pixel_mode: PixelMode::TextOnly,
         };
         let seq = panic_teardown_sequences(Some(state));
         assert!(seq.contains("\x1b[?1049l"));
@@ -886,10 +910,144 @@ mod tests {
                 focus_reporting: true,
                 ..Capabilities::default()
             },
+            pixel_mode: PixelMode::TextOnly,
         };
         let seq = panic_teardown_sequences(Some(state));
         assert!(seq.contains("\x1b]9;4;0\x07"));
         assert!(seq.contains("\x1b[?1004l"));
+    }
+
+    #[test]
+    fn graphics_policy_off_suppresses_cleanup_and_panic_graphics_on_capable_caps() {
+        let caps = Capabilities {
+            kitty_graphics: true,
+            progress_osc: true,
+            ..Capabilities::default()
+        };
+        let policy_off = PixelMode::resolve(GraphicsMode::Off, &caps);
+        let cleanup = cleanup_effects(SavedColors::default(), &caps, policy_off);
+        assert!(
+            cleanup
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Graphics(_) | Effect::CleanupGraphics)),
+            "graphics-off cleanup emits no graphics escapes: {cleanup:?}"
+        );
+
+        let state = PanicState {
+            colors: SavedColors::default(),
+            caps,
+            pixel_mode: policy_off,
+        };
+        let seq = panic_teardown_sequences(Some(state));
+        assert!(
+            !seq.contains("\x1b_G"),
+            "graphics-off panic teardown emits no graphics escape: {seq:?}"
+        );
+    }
+
+    #[test]
+    fn effects_constructed_with_off_policy_suppress_cleanup_before_first_draw() {
+        let caps = Capabilities {
+            kitty_graphics: true,
+            progress_osc: true,
+            ..Capabilities::default()
+        };
+        let pixel_mode = PixelMode::resolve(GraphicsMode::Off, &caps);
+        let mut emitter = Effects::new(
+            Box::new(effects::RecordingSink::default()),
+            caps,
+            pixel_mode,
+            false,
+        );
+        emitter.cleanup();
+        let recorded = emitter.recording_effects().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Graphics(_) | Effect::CleanupGraphics)),
+            "cleanup before any draw follows the configured policy: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn guard_resolves_probed_caps_with_configured_policy_before_first_draw() {
+        let _panic_guard = PANIC_STATE_TEST_LOCK.lock().unwrap();
+        let caps = Capabilities {
+            kitty_graphics: true,
+            progress_osc: true,
+            ..Capabilities::default()
+        };
+        {
+            let mut shared = PANIC_STATE.lock().unwrap();
+            *shared = Some(PanicState {
+                colors: SavedColors::default(),
+                caps: Capabilities::text_only(),
+                pixel_mode: PixelMode::TextOnly,
+            });
+        }
+        let mut guard = TerminalGuard {
+            keyboard_enhanced: false,
+            restored: true,
+            effects: Effects::new(
+                Box::new(effects::RecordingSink::default()),
+                Capabilities::text_only(),
+                PixelMode::TextOnly,
+                false,
+            ),
+            graphics_policy: GraphicsMode::Off,
+        };
+        guard.set_capabilities(caps);
+        assert_eq!(guard.effects().pixel_mode(), PixelMode::TextOnly);
+        guard.effects_mut().cleanup();
+        let recorded = guard.effects_mut().recording_effects().unwrap().to_vec();
+        let panic_mode = PANIC_STATE.lock().unwrap().as_ref().unwrap().pixel_mode;
+        *PANIC_STATE.lock().unwrap() = None;
+        assert!(
+            recorded
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Graphics(_) | Effect::CleanupGraphics)),
+            "cleanup before the first draw follows graphics=off on capable caps: {recorded:?}"
+        );
+        assert_eq!(panic_mode, PixelMode::TextOnly);
+    }
+
+    #[test]
+    fn live_pixel_mode_toggle_updates_panic_teardown() {
+        let _panic_guard = PANIC_STATE_TEST_LOCK.lock().unwrap();
+        let caps = Capabilities {
+            kitty_graphics: true,
+            progress_osc: true,
+            ..Capabilities::default()
+        };
+        let active = PixelMode::resolve(GraphicsMode::Auto, &caps);
+        let off = PixelMode::resolve(GraphicsMode::Off, &caps);
+        {
+            let mut shared = PANIC_STATE.lock().unwrap();
+            *shared = Some(PanicState {
+                colors: SavedColors::default(),
+                caps: caps.clone(),
+                pixel_mode: active,
+            });
+        }
+        let mut guard = TerminalGuard {
+            keyboard_enhanced: false,
+            restored: true,
+            effects: Effects::new(
+                Box::new(effects::RecordingSink::default()),
+                caps,
+                active,
+                false,
+            ),
+            graphics_policy: GraphicsMode::Auto,
+        };
+        guard.set_pixel_mode(off);
+        let state = PANIC_STATE.lock().unwrap().clone();
+        *PANIC_STATE.lock().unwrap() = None;
+        let seq = panic_teardown_sequences(state);
+        assert!(
+            !seq.contains("\x1b_G"),
+            "panic teardown after live toggle-off emits no graphics escape: {seq:?}"
+        );
     }
 
     #[test]
@@ -898,6 +1056,7 @@ mod tests {
         let state = PanicState {
             colors: SavedColors::default(),
             caps: Capabilities::text_only(),
+            pixel_mode: PixelMode::TextOnly,
         };
         let seq = panic_teardown_sequences(Some(state));
         assert!(!seq.contains("\x1b]9;4;"));
@@ -935,9 +1094,11 @@ mod tests {
             selection_bg: Some(Rgb::new(13, 14, 15)),
             managed: true,
         };
+        let active = PixelMode::resolve(GraphicsMode::Auto, &caps);
         let mut emitter = Effects::new(
             Box::new(effects::RecordingSink::default()),
             caps.clone(),
+            active,
             true,
         );
         emitter.set_default_color(
@@ -964,7 +1125,7 @@ mod tests {
         emitter.cleanup();
         let clean_exit = emitter.recording_effects().unwrap()[before..].to_vec();
 
-        assert_eq!(clean_exit, cleanup_effects(saved, &caps));
+        assert_eq!(clean_exit, cleanup_effects(saved, &caps, active));
     }
 
     #[test]

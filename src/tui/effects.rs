@@ -159,6 +159,16 @@ impl PixelMode {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn active_test_pixel_mode() -> PixelMode {
+    PixelMode::Active
+}
+
+#[cfg(test)]
+pub(crate) fn text_test_pixel_mode() -> PixelMode {
+    PixelMode::TextOnly
+}
+
 /// Environment inputs that shape the probe profile.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProbeEnv {
@@ -868,12 +878,11 @@ impl EffectSink for TerminalSink {
     }
 }
 
-/// Builds the escape sequence for `effect` when `caps` allow it.
-///
-/// Pure: tests assert exact bytes without a terminal. `manage_colors` is an
-/// [`Effects`] concern, so color builders always return a sequence here.
-pub fn sequence_for(effect: &Effect, caps: &Capabilities, pixel_mode: PixelMode) -> Option<String> {
-    let supported = match effect {
+/// Whether `effect` is supported by the terminal profile and resolved pixel
+/// gate. This is the one capability/graphics decision shared by
+/// [`sequence_for`] and [`Effects::emit`].
+fn effect_supported_by(effect: &Effect, caps: &Capabilities, pixel_mode: PixelMode) -> bool {
+    match effect {
         Effect::BeginSynchronizedOutput | Effect::EndSynchronizedOutput => caps.synchronized_output,
         Effect::SetProgress(_) => caps.progress_osc,
         Effect::SetPointerShape(_) => caps.pointer_shapes,
@@ -884,8 +893,16 @@ pub fn sequence_for(effect: &Effect, caps: &Capabilities, pixel_mode: PixelMode)
             caps.hyperlinks
         }
         _ => true,
-    };
-    if supported {
+    }
+}
+
+/// Builds the escape sequence for `effect` when `caps` and `pixel_mode` allow
+/// it.
+///
+/// Pure: tests assert exact bytes without a terminal. `manage_colors` is an
+/// [`Effects`] concern, so color builders always return a sequence here.
+pub fn sequence_for(effect: &Effect, caps: &Capabilities, pixel_mode: PixelMode) -> Option<String> {
+    if effect_supported_by(effect, caps, pixel_mode) {
         sequence_unchecked(effect)
     } else {
         None
@@ -1124,12 +1141,10 @@ pub struct Effects {
 }
 
 impl Effects {
-    pub fn new(sink: Box<dyn EffectSink>, caps: Capabilities, manage_colors: bool) -> Self {
-        let pixel_mode = PixelMode::resolve(GraphicsMode::Auto, &caps);
-        Self::with_pixel_mode(sink, caps, pixel_mode, manage_colors)
-    }
-
-    pub fn with_pixel_mode(
+    /// Creates an emitter with an explicit resolved pixel mode. Callers derive
+    /// the mode from the configured graphics policy and probed capabilities
+    /// (`PixelMode::resolve`) and update it per frame/flush.
+    pub fn new(
         sink: Box<dyn EffectSink>,
         caps: Capabilities,
         pixel_mode: PixelMode,
@@ -1341,9 +1356,6 @@ impl Effects {
 
     fn supports(&self, effect: &Effect) -> bool {
         match effect {
-            Effect::BeginSynchronizedOutput | Effect::EndSynchronizedOutput => {
-                self.caps.synchronized_output
-            }
             Effect::SetDefaultColor { .. }
             | Effect::RestoreDefaultColor { .. }
             | Effect::SetPaletteColor { .. }
@@ -1352,15 +1364,7 @@ impl Effects {
             | Effect::RestoreCursorColor(_)
             | Effect::SetSelectionColors { .. }
             | Effect::RestoreSelectionColors { .. } => self.manage_colors,
-            Effect::SetProgress(_) => self.caps.progress_osc,
-            Effect::SetPointerShape(_) => self.caps.pointer_shapes,
-            Effect::SetFocusReporting(_) => self.caps.focus_reporting,
-            Effect::Graphics(_) | Effect::CleanupGraphics => self.pixel_mode.is_active(),
-            Effect::ReadClipboard { .. } => self.caps.clipboard_paste,
-            Effect::Hyperlink { .. } | Effect::ResetHyperlink | Effect::HyperlinkPreview { .. } => {
-                self.caps.hyperlinks
-            }
-            _ => true,
+            _ => effect_supported_by(effect, &self.caps, self.pixel_mode),
         }
     }
 
@@ -1429,7 +1433,13 @@ mod tests {
     }
 
     fn recording(caps: Capabilities, manage_colors: bool) -> Effects {
-        Effects::new(Box::new(RecordingSink::default()), caps, manage_colors)
+        let pixel_mode = PixelMode::resolve(GraphicsMode::Auto, &caps);
+        Effects::new(
+            Box::new(RecordingSink::default()),
+            caps,
+            pixel_mode,
+            manage_colors,
+        )
     }
 
     fn build_sequence(effect: &Effect, caps: &Capabilities) -> Option<String> {

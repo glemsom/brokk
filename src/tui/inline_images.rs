@@ -548,7 +548,10 @@ impl WidthExt for str {
 mod tests {
     use super::*;
     use crate::attachment::AttachmentOrigin;
-    use crate::tui::effects::{Capabilities, RecordingSink};
+    use crate::tui::effects::{
+        active_test_pixel_mode as active_mode, text_test_pixel_mode as text_mode, Capabilities,
+        RecordingSink,
+    };
     use std::path::PathBuf;
 
     fn attachment(id: &str, width: u32, height: u32) -> Attachment {
@@ -578,17 +581,6 @@ mod tests {
             cell_size: Some(cell()),
             ..Capabilities::default()
         }
-    }
-
-    fn active_mode() -> PixelMode {
-        PixelMode::resolve(crate::config::GraphicsMode::Auto, &graphical())
-    }
-
-    fn text_mode() -> PixelMode {
-        PixelMode::resolve(
-            crate::config::GraphicsMode::Auto,
-            &Capabilities::text_only(),
-        )
     }
 
     fn graphics_text(effect: &super::super::effects::Effect) -> String {

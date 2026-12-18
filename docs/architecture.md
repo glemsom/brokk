@@ -1452,13 +1452,17 @@ The TUI owns:
 
 `tui/effects.rs` is the only place that turns intent into non-cell escape
 sequences. Render code and modules emit `Effect` values; they never write raw
-escapes. `Effects` gates each effect on the probed `Capabilities`, the resolved
-`PixelMode`, and `manage_colors`, then hands it to an `EffectSink`. Production
-uses `TerminalSink` (stdout); tests use `RecordingSink` and assert exact
-sequences through the pure `sequence_for(&Effect, &Capabilities, PixelMode)`
-builder. `Effects` keeps no independent graphics-enabled flag: every frame's
-flush hands it the resolved `PixelMode`, so policy and capability cannot drift
-between planning and emission.
+escapes. `Effects::new` takes an explicit resolved `PixelMode`; `Effects` gates
+each effect on the probed `Capabilities`, that `PixelMode`, and `manage_colors`,
+then hands it to an `EffectSink`. Production uses `TerminalSink` (stdout); tests
+use `RecordingSink` and assert exact sequences through the pure
+`sequence_for(&Effect, &Capabilities, PixelMode)` builder. One shared support
+predicate feeds both `sequence_for` and `Effects::emit`. `Effects` keeps no
+independent graphics-enabled flag: `TerminalGuard::enter` receives the
+configured `GraphicsMode` policy and resolves it at construction and when
+probed capabilities arrive, and every frame's flush hands the seam the frame's
+resolved `PixelMode`, so policy and capability cannot drift between planning and
+emission.
 
 Graphics intent is structured (`Effect::Graphics(GraphicsEffect::{Transmit,
 Place, Delete, DeletePlacement})` with `GraphicsPlacement::{Absolute, Sliced,
@@ -1525,8 +1529,12 @@ The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 `EndSynchronizedOutput` when the profile supports it. The clean-exit guard and
 panic hook both run the same idempotent cleanup: default fg/bg restore, ANSI
 palette / cursor / selection restore to the exact captured originals (or a
-terminal reset sequence when the query did not answer), and `CleanupGraphics`
-(a no-op until graphics placements exist). Running cleanup twice is safe.
+terminal reset sequence when the query did not answer), and `CleanupGraphics`,
+all gated by the same resolved `PixelMode` so graphics-off policy or unusable
+capabilities emit no graphics cleanup escape. `TerminalGuard` resolves that mode
+from the configured policy and probed capabilities, and each frame syncs it
+into the guard's panic state, so a live graphics-off toggle also suppresses
+panic teardown graphics. Running cleanup twice is safe.
 
 Terminal chrome is a small state machine in `tui/effects.rs` rather than render
 code. `App::chrome_state()` derives one of `Idle`, `Thinking`, `BashRunning`,
@@ -2393,10 +2401,11 @@ busy glow.
   fallback to main.
 - Degradation regressions: resolved `PixelMode` gate across controller, inline
   image, and effects surfaces, graphics off/on live toggles (including
-  turn-off teardown and post-off suppression), reduced motion spinner, live
-  color-management toggles, notification gating/rate limiting, image
-  culling/cache reuse, overlay chrome replacement/restore, and cleanup
-  idempotence (including no graphics escape on a text-only profile).
+  turn-off teardown, pre-first-frame cleanup, live panic-state sync, and
+  post-off suppression), reduced motion spinner, live color-management toggles,
+  notification gating/rate limiting, image culling/cache reuse, overlay chrome
+  replacement/restore, and cleanup idempotence (including no graphics escape on
+  a text-only profile).
 - devbox configuration and toolchain pinning.
 
 Manual real-terminal acceptance lives in `docs/kitty-smoke.md`; CI cannot verify

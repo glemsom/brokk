@@ -15,9 +15,8 @@
 //! - Every sequence is built by a pure function, so tests assert exact bytes.
 //! - All builders use `q=2` (no terminal replies).
 //! - [`ChromeController`] does nothing when the resolved pixel mode is
-//!   `TextOnly`
-//!   is false, so text-only terminals and multiplexers keep the existing rail
-//!   with no pixel escapes.
+//!   `TextOnly`, so text-only terminals and multiplexers keep the existing
+//!   rail with no pixel escapes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
@@ -1872,7 +1871,10 @@ impl ChromeController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::effects::{Capabilities, RecordingSink};
+    use crate::tui::effects::{
+        active_test_pixel_mode as active_mode, text_test_pixel_mode as text_mode, Capabilities,
+        RecordingSink,
+    };
 
     fn key(name: &str) -> GraphicKey {
         GraphicKey::new(name)
@@ -1887,17 +1889,6 @@ mod tests {
             kitty_graphics: true,
             ..Capabilities::default()
         }
-    }
-
-    fn active_mode() -> PixelMode {
-        PixelMode::resolve(crate::config::GraphicsMode::Auto, &graphical_caps())
-    }
-
-    fn text_mode() -> PixelMode {
-        PixelMode::resolve(
-            crate::config::GraphicsMode::Auto,
-            &Capabilities::text_only(),
-        )
     }
 
     fn graphics_text(effect: &GraphicsEffect) -> String {
@@ -3393,8 +3384,12 @@ mod tests {
     #[test]
     fn chrome_effects_flow_through_recording_sink() {
         let caps = graphical_caps();
-        let mut effects =
-            crate::tui::effects::Effects::new(Box::new(RecordingSink::default()), caps, false);
+        let mut effects = crate::tui::effects::Effects::new(
+            Box::new(RecordingSink::default()),
+            caps,
+            active_mode(),
+            false,
+        );
         let mut controller = ChromeController::default();
         controller.update(Some(spec(20, 10)), active_mode());
         controller.update(Some(spec(20, 10)), active_mode());
