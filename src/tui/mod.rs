@@ -761,22 +761,29 @@ impl App {
             .cell_size
             .unwrap_or(graphics::DEFAULT_CELL_SIZE);
         self.chrome.set_cell_size(cell);
-        self.chrome.update(spec, &self.capabilities);
+        self.chrome.update(spec, pixel_mode);
         let face_rect = if pixel_mode.is_active() && !self.overlay_open() {
             self.face_rect
         } else {
             None
         };
-        self.chrome.update_face(face_rect, &self.capabilities);
+        self.chrome.update_face(face_rect, pixel_mode);
     }
 
     pub fn flush_graphics(&mut self, effects: &mut effects::Effects) {
+        // Enabling must be visible to this frame's placements. Turning pixels
+        // off lets the frame that hides them emit its teardown deletes first,
+        // then pins the seam to the frame's resolved decision.
+        if self.pixel_mode.is_active() {
+            effects.set_pixel_mode(self.pixel_mode);
+        }
         for effect in self.chrome.take_effects() {
             effects.emit(effect);
         }
         for effect in self.inline.take_effects() {
             effects.emit(effect);
         }
+        effects.set_pixel_mode(self.pixel_mode);
     }
 
     /// Handles a terminal resize event.
@@ -838,16 +845,12 @@ impl App {
             let rect = self.zoom_rect.unwrap_or_else(|| {
                 inline_images::zoom_rect(&zoom.attachment, self.layout.main, cell)
             });
-            self.inline.update_zoom(zoom, rect, &self.capabilities);
+            self.inline.update_zoom(zoom, rect, pixel_mode);
             return;
         }
         let images = self.inline_images.clone();
-        self.inline.update_inline(
-            &images,
-            self.scroll,
-            self.layout.main_inner,
-            &self.capabilities,
-        );
+        self.inline
+            .update_inline(&images, self.scroll, self.layout.main_inner, pixel_mode);
     }
 
     pub fn open_zoom(&mut self, id: &str) -> bool {
@@ -2774,11 +2777,10 @@ async fn event_loop(
         // Wrap every draw in synchronized output when the terminal supports
         // it, so streaming updates never tear. Revalidation of graphics that a
         // resize cleared happens inside the draw window (see `draw_frame`).
+        // `draw_frame` syncs the effects seam from the frame's resolved
+        // `PixelMode` before flushing, so turning graphics off deletes existing
+        // placements on that frame and suppresses later ones.
         let draw_result = draw_frame(terminal, app, effects);
-        // Apply the graphics policy after this frame's flush: turning graphics
-        // off lets the frame that hid the placements delete them first, and
-        // turning them on is ready before the next debounced placement.
-        effects.set_graphics_enabled(app.pixel_mode().is_active());
         draw_result?;
         if app.quit {
             break;
@@ -4596,7 +4598,8 @@ mod tests {
             kitty_graphics: true,
             ..effects::Capabilities::default()
         };
-        effects::sequence_for(effect, &caps).unwrap_or_default()
+        let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+        effects::sequence_for(effect, &caps, mode).unwrap_or_default()
     }
 
     fn chrome_surfaces(app: &App) -> Vec<(String, u32)> {
@@ -5354,6 +5357,59 @@ mod tests {
             text_only.pixel_mode(),
             effects::PixelMode::TextOnly,
             "unusable capabilities resolve text-only even with policy auto"
+        );
+    }
+
+    #[test]
+    fn pixel_mode_toggle_off_deletes_placements_then_suppresses_escapes() {
+        let mut app = graphical_app();
+        let attachment = test_attachment(&app, "toggle-off", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let caps = app.capabilities.clone();
+        let mut emitter =
+            effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, false);
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        assert!(
+            app.chrome().layer().placement_count() > 0,
+            "chrome is placed before toggling off"
+        );
+
+        app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
+        let before = emitter.recording_effects().unwrap().len();
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        let toggled = &emitter.recording_effects().unwrap()[before..];
+        assert!(
+            toggled.iter().any(|effect| matches!(
+                effect,
+                effects::Effect::Graphics(
+                    effects::GraphicsEffect::Delete { .. }
+                        | effects::GraphicsEffect::DeletePlacement { .. }
+                )
+            )),
+            "the turn-off frame deletes existing placements: {toggled:?}"
+        );
+        assert_eq!(emitter.pixel_mode(), effects::PixelMode::TextOnly);
+
+        let before = emitter.recording_effects().unwrap().len();
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        let steady = &emitter.recording_effects().unwrap()[before..];
+        assert!(
+            steady.iter().all(|effect| !matches!(
+                effect,
+                effects::Effect::Graphics(_) | effects::Effect::CleanupGraphics
+            )),
+            "subsequent frames stay free of graphics escapes: {steady:?}"
+        );
+        emitter.cleanup();
+        let after_cleanup = &emitter.recording_effects().unwrap()[before..];
+        assert!(
+            after_cleanup.iter().all(|effect| !matches!(
+                effect,
+                effects::Effect::Graphics(_) | effects::Effect::CleanupGraphics
+            )),
+            "cleanup suppresses graphics once the resolved mode is text-only: {after_cleanup:?}"
         );
     }
 

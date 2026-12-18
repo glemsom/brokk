@@ -314,9 +314,11 @@ fn color_restore_sequences(colors: SavedColors, caps: &Capabilities) -> String {
         (ColorSlot::Foreground, colors.foreground),
         (ColorSlot::Background, colors.background),
     ] {
-        if let Some(sequence) =
-            effects::sequence_for(&Effect::RestoreDefaultColor { slot, saved }, caps)
-        {
+        if let Some(sequence) = effects::sequence_for(
+            &Effect::RestoreDefaultColor { slot, saved },
+            caps,
+            effects::PixelMode::TextOnly,
+        ) {
             out.push_str(&sequence);
         }
     }
@@ -327,12 +329,16 @@ fn color_restore_sequences(colors: SavedColors, caps: &Capabilities) -> String {
                 color: saved,
             },
             caps,
+            effects::PixelMode::TextOnly,
         ) {
             out.push_str(&sequence);
         }
     }
-    if let Some(sequence) = effects::sequence_for(&Effect::RestoreCursorColor(colors.cursor), caps)
-    {
+    if let Some(sequence) = effects::sequence_for(
+        &Effect::RestoreCursorColor(colors.cursor),
+        caps,
+        effects::PixelMode::TextOnly,
+    ) {
         out.push_str(&sequence);
     }
     if let Some(sequence) = effects::sequence_for(
@@ -341,6 +347,7 @@ fn color_restore_sequences(colors: SavedColors, caps: &Capabilities) -> String {
             bg: colors.selection_bg,
         },
         caps,
+        effects::PixelMode::TextOnly,
     ) {
         out.push_str(&sequence);
     }
@@ -420,7 +427,8 @@ pub(crate) fn cleanup_effects(colors: SavedColors, caps: &Capabilities) -> Vec<E
     cleanup.push(Effect::SetFocusReporting(false));
     cleanup.push(Effect::ResetHyperlink);
     cleanup.push(Effect::CleanupGraphics);
-    cleanup.retain(|effect| effects::sequence_for(effect, caps).is_some());
+    let pixel_mode = effects::PixelMode::resolve(crate::config::GraphicsMode::Auto, caps);
+    cleanup.retain(|effect| effects::sequence_for(effect, caps, pixel_mode).is_some());
     cleanup
 }
 
@@ -431,8 +439,9 @@ fn panic_teardown_sequences(state: Option<PanicState>) -> String {
         return structural_teardown_sequences();
     };
     let mut out = structural_teardown_sequences();
+    let pixel_mode = effects::PixelMode::resolve(crate::config::GraphicsMode::Auto, &state.caps);
     for effect in cleanup_effects(state.colors, &state.caps) {
-        if let Some(sequence) = effects::sequence_for(&effect, &state.caps) {
+        if let Some(sequence) = effects::sequence_for(&effect, &state.caps, pixel_mode) {
             out.push_str(&sequence);
         }
     }

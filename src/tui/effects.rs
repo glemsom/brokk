@@ -2,8 +2,9 @@
 //! intent into non-cell escape sequences.
 //!
 //! Render code never writes escapes. It emits [`Effect`] values through
-//! [`Effects`], which gates each effect on the probed [`Capabilities`] and on
-//! `manage_colors`, then hands it to an [`EffectSink`]. Production uses
+//! [`Effects`], which gates each effect on the probed [`Capabilities`], the
+//! frame's resolved [`PixelMode`], and `manage_colors`, then hands it to an
+//! [`EffectSink`]. Production uses
 //! [`TerminalSink`]; tests use [`RecordingSink`] and assert behavior without a
 //! real terminal.
 //!
@@ -326,9 +327,10 @@ pub fn probe() -> Capabilities {
 ///
 /// When `graphics` is `false`, the graphics query is not written. The profile
 /// still records the environment's family so a later settings change can enable
-/// pixel graphics without restarting; [`Effects::set_graphics_enabled`] and the
-/// app-level policy keep every graphics sequence suppressed until then. This is
-/// how `terminal.graphics = "off"` keeps even the startup probe text-only.
+/// pixel graphics without restarting; [`Effects::set_pixel_mode`] and the
+/// per-frame resolved mode keep every graphics sequence suppressed until then.
+/// This is how `terminal.graphics = "off"` keeps even the startup probe
+/// text-only.
 pub fn probe_with_graphics(graphics: bool) -> Capabilities {
     let env = ProbeEnv::from_process();
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -870,13 +872,13 @@ impl EffectSink for TerminalSink {
 ///
 /// Pure: tests assert exact bytes without a terminal. `manage_colors` is an
 /// [`Effects`] concern, so color builders always return a sequence here.
-pub fn sequence_for(effect: &Effect, caps: &Capabilities) -> Option<String> {
+pub fn sequence_for(effect: &Effect, caps: &Capabilities, pixel_mode: PixelMode) -> Option<String> {
     let supported = match effect {
         Effect::BeginSynchronizedOutput | Effect::EndSynchronizedOutput => caps.synchronized_output,
         Effect::SetProgress(_) => caps.progress_osc,
         Effect::SetPointerShape(_) => caps.pointer_shapes,
         Effect::SetFocusReporting(_) => caps.focus_reporting,
-        Effect::Graphics(_) | Effect::CleanupGraphics => caps.is_graphics_usable(),
+        Effect::Graphics(_) | Effect::CleanupGraphics => pixel_mode.is_active(),
         Effect::ReadClipboard { .. } => caps.clipboard_paste,
         Effect::Hyperlink { .. } | Effect::ResetHyperlink | Effect::HyperlinkPreview { .. } => {
             caps.hyperlinks
@@ -1101,8 +1103,8 @@ fn effect_kind(effect: &Effect) -> &'static str {
 pub struct Effects {
     sink: Box<dyn EffectSink>,
     caps: Capabilities,
+    pixel_mode: PixelMode,
     manage_colors: bool,
-    graphics_enabled: bool,
     cleaned: bool,
     saved_defaults: [Option<Rgb>; 2],
     dirty_defaults: [bool; 2],
@@ -1123,11 +1125,21 @@ pub struct Effects {
 
 impl Effects {
     pub fn new(sink: Box<dyn EffectSink>, caps: Capabilities, manage_colors: bool) -> Self {
+        let pixel_mode = PixelMode::resolve(GraphicsMode::Auto, &caps);
+        Self::with_pixel_mode(sink, caps, pixel_mode, manage_colors)
+    }
+
+    pub fn with_pixel_mode(
+        sink: Box<dyn EffectSink>,
+        caps: Capabilities,
+        pixel_mode: PixelMode,
+        manage_colors: bool,
+    ) -> Self {
         Self {
             sink,
             caps,
+            pixel_mode,
             manage_colors,
-            graphics_enabled: true,
             cleaned: false,
             saved_defaults: [None, None],
             dirty_defaults: [false, false],
@@ -1156,18 +1168,18 @@ impl Effects {
         self.caps = caps;
     }
 
-    /// Applies the live `terminal.graphics` policy.
+    /// Applies the frame's resolved pixel-mode decision.
     ///
-    /// Capability support and policy are separate: a capable terminal can still
-    /// be configured to emit no pixel escapes. Callers should let the frame
-    /// delete existing placements before turning this off, then leave it off so
-    /// no new graphics escape is written.
-    pub fn set_graphics_enabled(&mut self, enabled: bool) {
-        self.graphics_enabled = enabled;
+    /// Capability support and policy are resolved together by
+    /// [`PixelMode::resolve`]; this seam consumes that decision without keeping
+    /// an independent graphics flag. Callers let the frame that turns pixels
+    /// off delete existing placements before this suppresses future ones.
+    pub fn set_pixel_mode(&mut self, pixel_mode: PixelMode) {
+        self.pixel_mode = pixel_mode;
     }
 
-    pub fn graphics_enabled(&self) -> bool {
-        self.graphics_enabled
+    pub fn pixel_mode(&self) -> PixelMode {
+        self.pixel_mode
     }
 
     /// Applies a live `terminal.manage_colors` change.
@@ -1343,9 +1355,7 @@ impl Effects {
             Effect::SetProgress(_) => self.caps.progress_osc,
             Effect::SetPointerShape(_) => self.caps.pointer_shapes,
             Effect::SetFocusReporting(_) => self.caps.focus_reporting,
-            Effect::Graphics(_) | Effect::CleanupGraphics => {
-                self.caps.is_graphics_usable() && self.graphics_enabled
-            }
+            Effect::Graphics(_) | Effect::CleanupGraphics => self.pixel_mode.is_active(),
             Effect::ReadClipboard { .. } => self.caps.clipboard_paste,
             Effect::Hyperlink { .. } | Effect::ResetHyperlink | Effect::HyperlinkPreview { .. } => {
                 self.caps.hyperlinks
@@ -1420,6 +1430,10 @@ mod tests {
 
     fn recording(caps: Capabilities, manage_colors: bool) -> Effects {
         Effects::new(Box::new(RecordingSink::default()), caps, manage_colors)
+    }
+
+    fn build_sequence(effect: &Effect, caps: &Capabilities) -> Option<String> {
+        sequence_for(effect, caps, PixelMode::resolve(GraphicsMode::Auto, caps))
     }
 
     fn effects(emitter: &mut Effects) -> &[Effect] {
@@ -1518,15 +1532,15 @@ mod tests {
             ..Capabilities::default()
         };
         assert_eq!(
-            sequence_for(&Effect::BeginSynchronizedOutput, &caps).as_deref(),
+            build_sequence(&Effect::BeginSynchronizedOutput, &caps).as_deref(),
             Some("\x1b[?2026h")
         );
         assert_eq!(
-            sequence_for(&Effect::EndSynchronizedOutput, &caps).as_deref(),
+            build_sequence(&Effect::EndSynchronizedOutput, &caps).as_deref(),
             Some("\x1b[?2026l")
         );
         assert_eq!(
-            sequence_for(&Effect::BeginSynchronizedOutput, &Capabilities::text_only()),
+            build_sequence(&Effect::BeginSynchronizedOutput, &Capabilities::text_only()),
             None
         );
     }
@@ -1561,7 +1575,7 @@ mod tests {
     fn sequence_for_default_colors_sets_and_restores() {
         let caps = Capabilities::text_only();
         assert_eq!(
-            sequence_for(
+            build_sequence(
                 &Effect::SetDefaultColor {
                     slot: ColorSlot::Foreground,
                     color: Rgb::new(1, 2, 3),
@@ -1572,7 +1586,7 @@ mod tests {
             Some("\x1b]10;rgb:0101/0202/0303\x1b\\")
         );
         assert_eq!(
-            sequence_for(
+            build_sequence(
                 &Effect::RestoreDefaultColor {
                     slot: ColorSlot::Background,
                     saved: None,
@@ -1585,40 +1599,62 @@ mod tests {
     }
 
     #[test]
-    fn sequence_for_graphics_cleanup_requires_usable_graphics() {
+    fn sequence_for_graphics_cleanup_requires_active_pixel_mode() {
         let text = Capabilities::text_only();
-        assert_eq!(sequence_for(&Effect::CleanupGraphics, &text), None);
+        let text_mode = PixelMode::resolve(GraphicsMode::Auto, &text);
+        assert_eq!(
+            sequence_for(&Effect::CleanupGraphics, &text, text_mode),
+            None
+        );
         let graphical = Capabilities {
             kitty_graphics: true,
             ..Capabilities::default()
         };
+        let policy_off = PixelMode::resolve(GraphicsMode::Off, &graphical);
         assert_eq!(
-            sequence_for(&Effect::CleanupGraphics, &graphical).as_deref(),
+            sequence_for(&Effect::CleanupGraphics, &graphical, policy_off),
+            None
+        );
+        let active = PixelMode::resolve(GraphicsMode::Auto, &graphical);
+        assert_eq!(
+            sequence_for(&Effect::CleanupGraphics, &graphical, active).as_deref(),
             Some("\x1b_Ga=d,d=A\x1b\\")
         );
     }
 
     #[test]
-    fn graphics_policy_suppresses_pixel_escapes_even_on_a_capable_terminal() {
+    fn resolved_pixel_mode_gates_graphics_escapes_even_on_a_capable_terminal() {
         let caps = Capabilities {
             kitty_graphics: true,
             ..Capabilities::default()
         };
-        let mut emitter = recording(caps, false);
-        emitter.set_graphics_enabled(false);
-        emitter.emit(Effect::Graphics(GraphicsEffect::Delete { id: 1 }));
-        emitter.cleanup();
+        let mut policy_off = recording(caps.clone(), false);
+        policy_off.set_pixel_mode(PixelMode::resolve(GraphicsMode::Off, &caps));
+        policy_off.emit(Effect::Graphics(GraphicsEffect::Delete { id: 1 }));
+        policy_off.cleanup();
         assert!(
-            effects(&mut emitter).is_empty(),
-            "graphics off writes no pixel escapes: {:?}",
-            effects(&mut emitter)
+            effects(&mut policy_off).is_empty(),
+            "graphics-off policy writes no pixel escapes: {:?}",
+            effects(&mut policy_off)
         );
 
-        emitter.set_graphics_enabled(true);
-        emitter.emit(Effect::Graphics(GraphicsEffect::Delete { id: 2 }));
+        let text = Capabilities::text_only();
+        let mut unusable = recording(text.clone(), false);
+        unusable.set_pixel_mode(PixelMode::resolve(GraphicsMode::Auto, &text));
+        unusable.emit(Effect::Graphics(GraphicsEffect::Delete { id: 2 }));
+        unusable.cleanup();
+        assert!(
+            effects(&mut unusable).is_empty(),
+            "unusable capabilities write no pixel escapes: {:?}",
+            effects(&mut unusable)
+        );
+
+        let mut active = recording(caps.clone(), false);
+        active.set_pixel_mode(PixelMode::resolve(GraphicsMode::Auto, &caps));
+        active.emit(Effect::Graphics(GraphicsEffect::Delete { id: 3 }));
         assert!(matches!(
-            effects(&mut emitter).last(),
-            Some(Effect::Graphics(GraphicsEffect::Delete { id: 2 }))
+            effects(&mut active).last(),
+            Some(Effect::Graphics(GraphicsEffect::Delete { id: 3 }))
         ));
     }
 
@@ -1892,7 +1928,7 @@ mod tests {
         let effect = Effect::ReadClipboard {
             mime_types: vec!["image/png".to_string(), "image/jpeg".to_string()],
         };
-        let sequence = sequence_for(&effect, &caps).expect("clipboard read is supported");
+        let sequence = build_sequence(&effect, &caps).expect("clipboard read is supported");
         let encoded = base64::engine::general_purpose::STANDARD.encode(b"image/png image/jpeg");
         assert_eq!(sequence, format!("\x1b]5522;type=read;{encoded}\x1b\\"));
 
@@ -1901,11 +1937,11 @@ mod tests {
         };
         let encoded = base64::engine::general_purpose::STANDARD.encode(b".");
         assert_eq!(
-            sequence_for(&listing, &caps).as_deref(),
+            build_sequence(&listing, &caps).as_deref(),
             Some(format!("\x1b]5522;type=read;{encoded}\x1b\\").as_str())
         );
         assert_eq!(
-            sequence_for(&effect, &Capabilities::text_only()),
+            build_sequence(&effect, &Capabilities::text_only()),
             None,
             "text-only terminals never write a clipboard read"
         );
@@ -1918,7 +1954,7 @@ mod tests {
             ..Capabilities::default()
         };
         assert_eq!(
-            sequence_for(
+            build_sequence(
                 &Effect::Hyperlink {
                     url: "https://example.com/a".to_string()
                 },
@@ -1928,7 +1964,7 @@ mod tests {
             Some("\x1b]8;;https://example.com/a\x1b\\")
         );
         assert_eq!(
-            sequence_for(&Effect::ResetHyperlink, &caps).as_deref(),
+            build_sequence(&Effect::ResetHyperlink, &caps).as_deref(),
             Some("\x1b]8;;\x1b\\")
         );
         let preview = Effect::HyperlinkPreview {
@@ -1937,11 +1973,11 @@ mod tests {
             x: 2,
             y: 4,
         };
-        let sequence = sequence_for(&preview, &caps).unwrap();
+        let sequence = build_sequence(&preview, &caps).unwrap();
         assert!(sequence.starts_with("\x1b7\x1b[5;3H\x1b]8;;https://example.com/a\x1b\\"));
         assert!(sequence.ends_with("↗ example\x1b]8;;\x1b\\\x1b8"));
 
-        assert_eq!(sequence_for(&preview, &Capabilities::text_only()), None);
+        assert_eq!(build_sequence(&preview, &Capabilities::text_only()), None);
     }
 
     #[test]
@@ -2023,23 +2059,23 @@ mod tests {
     fn sequence_for_title_progress_notify_and_focus() {
         let caps = chrome_caps();
         assert_eq!(
-            sequence_for(&Effect::SetTitle("brokk · main".to_string()), &caps).as_deref(),
+            build_sequence(&Effect::SetTitle("brokk · main".to_string()), &caps).as_deref(),
             Some("\x1b]0;brokk · main\x07")
         );
         assert_eq!(
-            sequence_for(&Effect::SetProgress(ProgressState::Indeterminate), &caps).as_deref(),
+            build_sequence(&Effect::SetProgress(ProgressState::Indeterminate), &caps).as_deref(),
             Some("\x1b]9;4;3\x07")
         );
         assert_eq!(
-            sequence_for(&Effect::SetProgress(ProgressState::Error), &caps).as_deref(),
+            build_sequence(&Effect::SetProgress(ProgressState::Error), &caps).as_deref(),
             Some("\x1b]9;4;2;0\x07")
         );
         assert_eq!(
-            sequence_for(&Effect::SetProgress(ProgressState::Clear), &caps).as_deref(),
+            build_sequence(&Effect::SetProgress(ProgressState::Clear), &caps).as_deref(),
             Some("\x1b]9;4;0\x07")
         );
         assert_eq!(
-            sequence_for(
+            build_sequence(
                 &Effect::Notify {
                     title: "brokk · main".to_string(),
                     body: "turn complete".to_string(),
@@ -2050,11 +2086,11 @@ mod tests {
             Some("\x1b]9;brokk · main: turn complete\x07")
         );
         assert_eq!(
-            sequence_for(&Effect::SetFocusReporting(true), &caps).as_deref(),
+            build_sequence(&Effect::SetFocusReporting(true), &caps).as_deref(),
             Some("\x1b[?1004h")
         );
         assert_eq!(
-            sequence_for(&Effect::SetFocusReporting(false), &caps).as_deref(),
+            build_sequence(&Effect::SetFocusReporting(false), &caps).as_deref(),
             Some("\x1b[?1004l")
         );
     }
