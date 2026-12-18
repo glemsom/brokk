@@ -244,12 +244,19 @@ pub fn selection(pixel_chrome: bool) -> Style {
 }
 
 /// Hover highlight for clickable transcript controls. Reads as interactive
-/// without competing with the bright selection colour.
-pub fn hover() -> Style {
-    Style::default()
-        .fg(BG)
-        .bg(ACCENT_DIM)
-        .add_modifier(Modifier::BOLD)
+/// without competing with the bright selection colour. Pixel chrome hides cell
+/// backgrounds, so graphical hover retains the text style and uses an accent
+/// underline instead.
+pub fn hover(base: Style, pixel_chrome: bool) -> Style {
+    if pixel_chrome {
+        base.underline_color(ACCENT)
+            .add_modifier(Modifier::UNDERLINED)
+    } else {
+        Style::default()
+            .fg(BG)
+            .bg(ACCENT_DIM)
+            .add_modifier(Modifier::BOLD)
+    }
 }
 
 pub fn panel() -> Style {
@@ -395,6 +402,26 @@ mod tests {
         assert_eq!(SELECTION_BG, ACCENT);
         assert_eq!(SELECTION_FG, BG);
         assert_ne!(SELECTION_FG, SELECTION_BG);
+    }
+
+    #[test]
+    fn hover_retains_text_foreground_under_pixel_chrome() {
+        let base = Style::default().fg(MUTED);
+        let style = hover(base, true);
+
+        assert_eq!(style.fg, Some(MUTED));
+        assert_eq!(style.bg, None);
+        assert_eq!(style.underline_color, Some(ACCENT));
+        assert!(style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn text_mode_hover_uses_a_filled_accent_surface() {
+        let style = hover(Style::default().fg(TEXT), false);
+
+        assert_eq!(style.fg, Some(BG));
+        assert_eq!(style.bg, Some(ACCENT_DIM));
+        assert!(style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]

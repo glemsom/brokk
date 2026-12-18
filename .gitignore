@@ -2,3 +2,4 @@
 /.devbox
 /.venv
 *.log
+copilot-test.toml

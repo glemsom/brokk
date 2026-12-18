@@ -1680,7 +1680,7 @@ fn row_char_style(selected: bool, hovered: bool, base: Style, pixel_chrome: bool
     if selected {
         theme::selection(pixel_chrome)
     } else if hovered {
-        theme::hover()
+        theme::hover(base, pixel_chrome)
     } else {
         base
     }
