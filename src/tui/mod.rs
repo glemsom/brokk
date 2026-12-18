@@ -22,6 +22,7 @@ pub mod controller;
 pub mod effects;
 pub mod graphics;
 pub mod inline_images;
+pub mod input;
 pub mod markdown;
 pub mod mission;
 pub mod palette;
@@ -1362,57 +1363,51 @@ impl App {
             return self.apply_app_action(PaletteAction::Quit);
         }
 
-        if self.settings.is_some() {
-            let action = self.settings.as_mut().map(|pane| pane.handle_key(key));
-            return self.apply_settings_action(action);
-        }
-
-        // The `/` picker owns every key while it is open so filter text never
-        // leaks into the composer.
-        if self.picker.open {
-            return match self.picker.handle_key(key) {
-                PickerAction::None => AppAction::None,
-                PickerAction::Cancel => {
-                    self.picker.close();
-                    self.composer.set_text("");
-                    AppAction::None
-                }
-                PickerAction::Select(name) => {
-                    self.picker.close();
-                    self.composer.set_text(&format!("/{name} "));
-                    AppAction::None
-                }
-                PickerAction::Unknown(query) => {
-                    self.picker.close();
-                    self.composer.set_text(&format!("/{query}"));
-                    let message = format!("unknown skill: /{query}");
-                    self.push_block(BlockKind::Error, message.clone());
-                    self.set_status(message, Duration::from_secs(5));
-                    AppAction::None
-                }
-            };
-        }
-
-        // The command palette owns every key while it is open so filter text
-        // never reaches the composer, picker, or transcript.
-        if self.palette.open {
-            return match self.palette.handle_key(key) {
-                PaletteOutcome::None => AppAction::None,
-                PaletteOutcome::Close => {
-                    self.palette.close();
-                    AppAction::None
-                }
-                PaletteOutcome::Run(action) => {
-                    self.palette.close();
-                    self.apply_app_action(action)
-                }
-            };
-        }
-
-        // Mission control is modal once open: it owns navigation, activation,
-        // and Esc. F3 opens it from any non-modal state.
-        if self.mission.open {
-            return self.handle_mission_key(key);
+        match self.input_owner(input::InputKind::Key) {
+            Some(input::InputSurface::Settings) => {
+                let action = self.settings.as_mut().map(|pane| pane.handle_key(key));
+                return self.apply_settings_action(action);
+            }
+            Some(input::InputSurface::SkillPicker) => {
+                return match self.picker.handle_key(key) {
+                    PickerAction::None => AppAction::None,
+                    PickerAction::Cancel => {
+                        self.picker.close();
+                        self.composer.set_text("");
+                        AppAction::None
+                    }
+                    PickerAction::Select(name) => {
+                        self.picker.close();
+                        self.composer.set_text(&format!("/{name} "));
+                        AppAction::None
+                    }
+                    PickerAction::Unknown(query) => {
+                        self.picker.close();
+                        self.composer.set_text(&format!("/{query}"));
+                        let message = format!("unknown skill: /{query}");
+                        self.push_block(BlockKind::Error, message.clone());
+                        self.set_status(message, Duration::from_secs(5));
+                        AppAction::None
+                    }
+                };
+            }
+            Some(input::InputSurface::CommandPalette) => {
+                return match self.palette.handle_key(key) {
+                    PaletteOutcome::None => AppAction::None,
+                    PaletteOutcome::Close => {
+                        self.palette.close();
+                        AppAction::None
+                    }
+                    PaletteOutcome::Run(action) => {
+                        self.palette.close();
+                        self.apply_app_action(action)
+                    }
+                };
+            }
+            Some(input::InputSurface::MissionControl) => {
+                return self.handle_mission_key(key);
+            }
+            Some(input::InputSurface::Zoom) | None => {}
         }
         if key.code == KeyCode::F(3) {
             return self.apply_app_action(PaletteAction::MissionControl);
@@ -1943,8 +1938,9 @@ impl App {
     /// Kitty clipboard replies are chunked `OSC 5522` packets; image chunks are
     /// stored as attachments, and anything else remains ordinary text paste.
     pub fn handle_paste(&mut self, text: &str) {
-        // The palette is modal: pasted text must not land in the composer.
-        if self.palette.open {
+        // A modal surface owns the input channel: pasted text must not land
+        // in the composer or in a modal's own text while it is open.
+        if self.input_owner(input::InputKind::Paste).is_some() {
             return;
         }
         // Terminals that advertise drag-and-drop deliver a path or `file://` URL
@@ -2009,27 +2005,24 @@ impl App {
             self.scroll_by(delta * WHEEL_SCROLL_ROWS);
             return AppAction::None;
         }
-        // The palette is modal for the keyboard; ignore pointer input so a
-        // click never starts a transcript selection behind it.
-        if self.palette.open {
-            return AppAction::None;
-        }
-        if self.settings.is_some() {
-            let action = self.settings.as_mut().map(|pane| pane.handle_mouse(mouse));
-            return self.apply_settings_action(action);
-        }
-        // Mission control is modal for the pointer too: only card hits act.
-        if self.mission.open {
-            return self.handle_mission_mouse(mouse);
-        }
-        // The zoom overlay is modal for pointer input: any left click dismisses
-        // it and is consumed so it cannot start a transcript selection behind
-        // the image.
-        if self.zoom.is_some() {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                self.close_zoom();
+        match self.input_owner(input::InputKind::Mouse) {
+            Some(input::InputSurface::CommandPalette) | Some(input::InputSurface::SkillPicker) => {
+                return AppAction::None;
             }
-            return AppAction::None;
+            Some(input::InputSurface::Settings) => {
+                let action = self.settings.as_mut().map(|pane| pane.handle_mouse(mouse));
+                return self.apply_settings_action(action);
+            }
+            Some(input::InputSurface::MissionControl) => {
+                return self.handle_mission_mouse(mouse);
+            }
+            Some(input::InputSurface::Zoom) => {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    self.close_zoom();
+                }
+                return AppAction::None;
+            }
+            None => {}
         }
 
         let layout = self.layout;
@@ -6358,6 +6351,93 @@ mod tests {
 
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.composer.text(), "draft stays put");
+    }
+
+    #[test]
+    fn paste_is_consumed_by_every_modal_surface() {
+        // Settings: paste never leaks into the composer behind the pane.
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(app.settings.is_some());
+        app.handle_paste("pasted behind settings");
+        assert!(app.composer.is_empty(), "settings owns paste");
+
+        // Mission control: same modal ownership.
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
+        assert!(app.mission.open);
+        app.handle_paste("pasted behind mission control");
+        assert!(app.composer.is_empty(), "mission control owns paste");
+
+        // The `/` skill picker: filter text must not receive pasted text either.
+        let mut app = app_with_fixture_skill();
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.picker.open);
+        app.handle_paste("pasted behind picker");
+        assert!(app.composer.is_empty(), "skill picker owns paste");
+        assert_eq!(app.picker.query, "", "picker filter text is untouched");
+    }
+
+    fn assert_modal_surface_owns_input(app: &mut App, surface: &str) {
+        app.composer.insert_text("draft");
+        app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_paste("pasted text");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.composer.text(),
+            "draft",
+            "{surface} must keep keys and paste away from the composer"
+        );
+        assert!(
+            app.selection.is_empty(),
+            "{surface} must consume pointer presses"
+        );
+    }
+
+    #[test]
+    fn every_modal_surface_owns_key_mouse_and_paste_input() {
+        let mut app = sample_app();
+        app.open_settings();
+        assert_modal_surface_owns_input(&mut app, "settings");
+
+        let mut app = sample_app();
+        app.open_mission_control();
+        assert_modal_surface_owns_input(&mut app, "mission control");
+
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(app.palette.open);
+        assert_modal_surface_owns_input(&mut app, "palette");
+
+        let mut app = app_with_fixture_skill();
+        app.open_skill_picker();
+        assert!(app.picker.open);
+        assert_modal_surface_owns_input(&mut app, "skill picker");
+    }
+
+    #[test]
+    fn modal_priority_for_keys_and_mouse_is_unchanged_when_surfaces_overlap() {
+        use crate::tui::input::{InputKind, InputSurface};
+        let mut app = sample_app();
+        app.palette.open();
+        app.open_settings();
+        assert_eq!(
+            app.input_owner(InputKind::Key),
+            Some(InputSurface::Settings)
+        );
+        assert_eq!(
+            app.input_owner(InputKind::Mouse),
+            Some(InputSurface::CommandPalette)
+        );
+        assert_eq!(
+            app.input_owner(InputKind::Paste),
+            Some(InputSurface::Settings)
+        );
     }
 
     #[test]

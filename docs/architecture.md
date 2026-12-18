@@ -54,6 +54,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
+| `src/tui/input.rs` | modal input ownership: one decision for which surface owns key, mouse, and paste input |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/tab_session.rs` | per-tab transcript session state, mutation interface, render snapshot, and render-cache revision |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
@@ -1442,6 +1443,15 @@ The TUI owns:
   every ownership sequence.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill; follow-up text messages still work.
+- `tui/input.rs` resolves which modal surface owns input from the current
+  state, for keys, mouse presses, and paste alike. The priority order lives in
+  that one helper (settings, skill picker, command palette, mission control for
+  keys/paste; palette, settings, skill picker, mission control, zoom for mouse
+  presses), and every modality consults it instead of re-encoding the ladder.
+  Mouse wheel scrolling is the deliberate exception and still moves the active
+  transcript while an overlay is open. Paste is consumed whenever settings,
+  mission control, the skill picker, or the palette owns input, so pasted text
+  never leaks into the composer.
 - `tui/controller.rs` owns settings application/persistence, subagent bridge
   routing, and queued-message dispatch to keep `tui/mod.rs` focused on layout,
   rendering, and input. Known debt: transcript rendering, layout, and input
