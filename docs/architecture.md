@@ -310,7 +310,13 @@ pub struct WorkingContext { /* opaque file/snapshot/codec/rejection bookkeeping 
 impl WorkingContext {
     pub fn new(conversation: Conversation) -> Self;
     pub fn conversation(&self) -> &Conversation;
-    pub fn conversation_mut(&mut self) -> &mut Conversation;
+    pub fn append_user_message(&mut self, content: impl Into<String>);
+    pub fn append_user_message_with_images(
+        &mut self, content: impl Into<String>, attachments: Vec<ImagePart>,
+    );
+    pub fn append_system_note(&mut self, content: impl Into<String>);
+    pub fn append_tool_result(&mut self, call_id: impl Into<String>, content: impl Into<String>);
+    pub fn commit_assistant_segment(&mut self, content: impl Into<String>, tool_calls: Vec<ToolCall>);
     pub fn take_notices(&mut self) -> Vec<String>; // queued user-facing notices for AgentEvent::Notice
     pub fn accept_provider_result<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, codec: &C,
@@ -344,14 +350,17 @@ impl WorkingContext {
 working-context bookkeeping (working-file hash, saved length, last-good
 length, pending-edit and rejection-retry state, preserved tail, codec identity,
 and archive/restore orchestration). Its constructor seeds the internal
-saved-length mark from the conversation length. The turn engine reads and
-mutates history only through `conversation()`/`conversation_mut()`, and no
-lifecycle operation accepts a separate history argument from the caller; the
-file and archive helpers are private to the module. Every history mutation
-through `Conversation` advances its internal change counter, so no caller bumps
-a generation manually and there is no public generation accessor on either
-`Conversation` or `WorkingContext`. Compaction observes races against in-memory
-mutations only through that internal counter and the working-file hash.
+saved-length mark from the conversation length. The turn engine reads history
+through `conversation()` and performs user, assistant, tool-result, and
+system-note mutations only through the working context's narrow mutation
+methods (which wrap `Conversation`'s own mutations); it never obtains a mutable
+reference to the underlying conversation, and no lifecycle operation accepts a
+separate history argument from the caller. The file and archive helpers are
+private to the module. Every history mutation through `Conversation` advances
+its internal change counter, so no caller bumps a generation manually and there
+is no public generation accessor on either `Conversation` or `WorkingContext`.
+Compaction observes races against in-memory mutations only through that
+internal counter and the working-file hash.
 
 `sync` atomically rewrites the working file and records its hash and length;
 it advances the last-good snapshot only while no model edit is pending. Writing

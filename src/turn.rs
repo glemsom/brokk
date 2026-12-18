@@ -95,10 +95,7 @@ impl RuntimeCore {
 
     pub(crate) fn inject_user_message(&self, content: String) {
         let mut state = self.lock();
-        state
-            .working
-            .conversation_mut()
-            .append_user_message(content);
+        state.working.append_user_message(content);
     }
 
     pub(crate) fn spawn_turn(
@@ -234,7 +231,7 @@ impl AgentState {
             return;
         }
         let note = crate::prompt::catalog_update_note(&self.current_catalog);
-        self.working.conversation_mut().append_system_note(note);
+        self.working.append_system_note(note);
         self.delivered_catalog = self.current_catalog.clone();
     }
 
@@ -275,13 +272,13 @@ impl AgentState {
             let note = ChatMessage::text(Role::System, line.clone());
             let next = base_estimate + estimate_messages_tokens(std::slice::from_ref(&note));
             if next == context_tokens {
-                self.working.conversation_mut().append_system_note(line);
+                self.working.append_system_note(line);
                 return;
             }
             context_tokens = next;
         }
         let line = self.render_status_line(context_tokens, context_window, elapsed);
-        self.working.conversation_mut().append_system_note(line);
+        self.working.append_system_note(line);
     }
 
     fn render_status_line(
@@ -462,11 +459,10 @@ impl TurnEngine {
             // changes.
             state.deliver_catalog_update();
             if attachments.is_empty() {
-                state.working.conversation_mut().append_user_message(prompt);
+                state.working.append_user_message(prompt);
             } else {
                 state
                     .working
-                    .conversation_mut()
                     .append_user_message_with_images(prompt, attachments.to_vec());
             }
         }
@@ -871,7 +867,6 @@ impl TurnEngine {
             let mut state = self.lock_state();
             state
                 .working
-                .conversation_mut()
                 .append_tool_result(call_id.as_str(), outcome.output.as_str());
         }
         let _ = self
@@ -923,7 +918,6 @@ impl TurnEngine {
             let mut state = self.lock_state();
             state
                 .working
-                .conversation_mut()
                 .append_tool_result(call_id.as_str(), message.as_str());
         }
         let _ = self
@@ -963,7 +957,6 @@ impl TurnEngine {
             let mut state = self.lock_state();
             state
                 .working
-                .conversation_mut()
                 .commit_assistant_segment(content.clone(), calls.to_vec());
         }
         // The transcript records every committed segment, including an
@@ -1036,6 +1029,7 @@ mod tests {
 
     use crate::agent::ProviderFactory;
     use crate::config::{Config, WireFormat};
+    use crate::meter::HARNESS_PREFIX;
     use crate::provider::StreamEvent;
     use crate::sandbox::Posture;
 
@@ -1201,6 +1195,132 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    struct ScriptedProvider {
+        rounds: Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
+        requests: Mutex<Vec<ProviderRequest>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(rounds: Vec<Vec<StreamEvent>>) -> Self {
+            Self {
+                rounds: Mutex::new(rounds.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ScriptedProvider {
+        fn name(&self) -> &str {
+            "scripted-test"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+            let events = self
+                .rounds
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front()
+                .unwrap_or_default();
+            for event in events {
+                let _ = tx.send(Ok(event)).await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_engine_mutations_flow_through_working_context_interface() {
+        let fixture = Fixture::new();
+        let state = Arc::new(Mutex::new(state_with(Conversation::new("seed"))));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call_1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: r#"{"command":"printf tool-output"}"#.to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::TextDelta("final answer".to_string()),
+                StreamEvent::Done,
+            ],
+        ]));
+        let provider_requests = provider.clone();
+        let provider: Arc<dyn Provider> = provider;
+        let factory: ProviderFactory = Arc::new(move |_, _| Ok(provider.clone()));
+        let (engine, mut events) = fixture.engine(state.clone(), factory);
+
+        engine.run_turn("hello".to_string(), Vec::new()).await;
+
+        let mut collected = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            collected.push(event);
+        }
+        assert!(
+            matches!(collected.last(), Some(AgentEvent::Done)),
+            "{collected:?}"
+        );
+
+        let history = state.lock().unwrap().working.conversation().snapshot();
+        assert_eq!(history[0].role, Role::User);
+        assert_eq!(history[0].content, "seed");
+        assert!(history
+            .iter()
+            .any(|message| { message.role == Role::User && message.content == "hello" }));
+        let assistant_call = history
+            .iter()
+            .find(|message| !message.tool_calls.is_empty())
+            .expect("assistant tool-call segment");
+        assert_eq!(assistant_call.role, Role::Assistant);
+        assert_eq!(assistant_call.tool_calls[0].id, "call_1");
+        let tool_result = history
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool result");
+        assert_eq!(tool_result.tool_call_id.as_deref(), Some("call_1"));
+        assert!(tool_result.content.contains("tool-output"));
+        assert!(history
+            .iter()
+            .any(|message| message.role == Role::Assistant && message.content == "final answer"));
+        let system_notes: Vec<_> = history
+            .iter()
+            .filter(|message| message.role == Role::System)
+            .collect();
+        assert_eq!(system_notes.len(), 2);
+        assert!(system_notes
+            .iter()
+            .all(|note| note.content.starts_with(HARNESS_PREFIX)));
+
+        let requests = provider_requests
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Tool));
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|message| message.role == Role::System));
     }
 
     #[test]

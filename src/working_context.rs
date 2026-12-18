@@ -7,7 +7,7 @@ use crate::estimator::estimate_messages_tokens;
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{
     is_provider_context_overflow, is_provider_context_rejection, ChatMessage, ContextCodecError,
-    Provider, Role, Usage,
+    ImagePart, Provider, Role, ToolCall, Usage,
 };
 use crate::session::{Session, TranscriptEvent};
 
@@ -175,8 +175,34 @@ impl WorkingContext {
         &self.conversation
     }
 
-    pub fn conversation_mut(&mut self) -> &mut Conversation {
-        &mut self.conversation
+    pub fn append_user_message(&mut self, content: impl Into<String>) {
+        self.conversation.append_user_message(content);
+    }
+
+    pub fn append_user_message_with_images(
+        &mut self,
+        content: impl Into<String>,
+        attachments: Vec<ImagePart>,
+    ) {
+        self.conversation
+            .append_user_message_with_images(content, attachments);
+    }
+
+    pub fn append_system_note(&mut self, content: impl Into<String>) {
+        self.conversation.append_system_note(content);
+    }
+
+    pub fn append_tool_result(&mut self, call_id: impl Into<String>, content: impl Into<String>) {
+        self.conversation.append_tool_result(call_id, content);
+    }
+
+    pub fn commit_assistant_segment(
+        &mut self,
+        content: impl Into<String>,
+        tool_calls: Vec<ToolCall>,
+    ) {
+        self.conversation
+            .commit_assistant_segment(content, tool_calls);
     }
 
     /// Drains user-facing notices produced by working-context outcomes for the
@@ -1072,6 +1098,42 @@ mod tests {
     }
 
     #[test]
+    fn working_context_exposes_narrow_history_mutations() {
+        let mut context = working_context(vec![ChatMessage::text(Role::User, "seed")]);
+        let image = crate::provider::ImagePart {
+            mime: "image/png".to_string(),
+            data_base64: "aGVsbG8=".to_string(),
+        };
+        let call = crate::provider::ToolCall {
+            id: "call_1".to_string(),
+            name: "bash".to_string(),
+            arguments: r#"{"command":"ls"}"#.to_string(),
+        };
+
+        context.append_user_message("prompt");
+        context.append_user_message_with_images("look", vec![image.clone()]);
+        context.append_system_note("[harness] note");
+        context.commit_assistant_segment("reply", vec![call.clone()]);
+        context.append_tool_result("call_1", "output");
+
+        let history = context.conversation().snapshot();
+        assert_eq!(history.len(), 6);
+        assert_eq!(history[1].role, Role::User);
+        assert_eq!(history[1].content, "prompt");
+        assert_eq!(history[2].role, Role::User);
+        assert_eq!(history[2].content, "look");
+        assert_eq!(history[2].attachments, vec![image]);
+        assert_eq!(history[3].role, Role::System);
+        assert_eq!(history[3].content, "[harness] note");
+        assert_eq!(history[4].role, Role::Assistant);
+        assert_eq!(history[4].content, "reply");
+        assert_eq!(history[4].tool_calls, vec![call]);
+        assert_eq!(history[5].role, Role::Tool);
+        assert_eq!(history[5].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(history[5].content, "output");
+    }
+
+    #[test]
     fn adopted_edit_preserves_items_appended_since_the_last_sync() {
         let tmp = tempfile::tempdir().unwrap();
         let session = Session::create_in(tmp.path()).unwrap();
@@ -1090,15 +1152,9 @@ mod tests {
         )
         .unwrap();
 
-        context
-            .conversation_mut()
-            .append_user_message("current prompt");
-        context
-            .conversation_mut()
-            .commit_assistant_segment("running", assistant_with_call("call_1").tool_calls);
-        context
-            .conversation_mut()
-            .append_tool_result("call_1", "tool result");
+        context.append_user_message("current prompt");
+        context.commit_assistant_segment("running", assistant_with_call("call_1").tool_calls);
+        context.append_tool_result("call_1", "tool result");
         let outcome = context.adopt_edit_if_changed(&session, &codec, true);
 
         let history = context.conversation().snapshot();
@@ -1163,9 +1219,7 @@ mod tests {
         let codec = FakeCodec::chat();
         let mut context = working_context(vec![ChatMessage::text(Role::User, "curated question")]);
         context.sync(&session, &codec);
-        context
-            .conversation_mut()
-            .append_user_message("current prompt in the unsynced tail");
+        context.append_user_message("current prompt in the unsynced tail");
 
         let curated = vec![
             ChatMessage::text(Role::User, "curated question"),
@@ -1443,7 +1497,7 @@ mod tests {
             ];
             let mut context = working_context(baseline.clone());
             context.sync(&session, &codec);
-            context.conversation_mut().append_user_message("continue");
+            context.append_user_message("continue");
 
             let smuggled = vec![
                 ChatMessage::text(Role::User, "earlier question"),
@@ -1494,9 +1548,7 @@ mod tests {
             check_no_override(&context, &codec);
 
             for turn in 2..=7 {
-                context
-                    .conversation_mut()
-                    .commit_assistant_segment(format!("later reply {turn}"), Vec::new());
+                context.commit_assistant_segment(format!("later reply {turn}"), Vec::new());
                 context.sync(&session, &codec);
                 assert_eq!(
                     context.adopt_edit_if_changed(&session, &codec, true),
@@ -1548,9 +1600,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -1603,9 +1653,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -1928,9 +1976,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -1990,9 +2036,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -2047,9 +2091,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -2110,9 +2152,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         assert_eq!(outcome, EditOutcome::Adopted);
@@ -2151,9 +2191,7 @@ mod tests {
         .unwrap();
 
         let mut resumed = WorkingContext::new(Conversation::new("initial context"));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         assert_eq!(outcome, EditOutcome::Adopted);
@@ -2185,9 +2223,7 @@ mod tests {
                 Role::User,
                 "initial context",
             )]));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let outcome = resumed.adopt_edit_if_changed(&session, &codec, true);
 
         let EditOutcome::Corrupted { reason } = outcome else {
@@ -2273,9 +2309,7 @@ mod tests {
         .unwrap();
 
         let mut resumed = WorkingContext::new(Conversation::new("initial context"));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let EditOutcome::Corrupted { reason } =
             resumed.adopt_edit_if_changed(&session, &codec, true)
         else {
@@ -2451,9 +2485,7 @@ mod tests {
         let codec = FakeCodec::chat();
         let mut context = working_context(vec![ChatMessage::text(Role::User, "original question")]);
         context.sync(&session, &codec);
-        context
-            .conversation_mut()
-            .append_user_message("current prompt in the unsynced tail");
+        context.append_user_message("current prompt in the unsynced tail");
         let prior = context.conversation().snapshot();
         let edited = vec![
             ChatMessage::text(Role::User, "original question"),
@@ -2504,9 +2536,7 @@ mod tests {
         .unwrap();
 
         let mut resumed = WorkingContext::new(Conversation::new("initial context"));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         assert_eq!(
             resumed.adopt_edit_if_changed(&session, &codec, true),
             EditOutcome::Adopted
@@ -2541,9 +2571,7 @@ mod tests {
         .unwrap();
 
         let mut resumed = WorkingContext::new(Conversation::new("initial context"));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let expected = resumed.conversation().snapshot();
         assert_eq!(
             resumed.adopt_edit_if_changed(&session, &codec, true),
@@ -2638,9 +2666,7 @@ mod tests {
         std::fs::write(session.context_path(), "not json").unwrap();
 
         let mut resumed = WorkingContext::new(Conversation::new("initial context"));
-        resumed
-            .conversation_mut()
-            .append_user_message("current prompt");
+        resumed.append_user_message("current prompt");
         let EditOutcome::Corrupted { reason } =
             resumed.adopt_edit_if_changed(&session, &codec, true)
         else {
@@ -2771,7 +2797,7 @@ mod tests {
         let mut context = working_context(baseline.clone());
         context.sync(&session, &codec);
 
-        context.conversation_mut().append_user_message("two");
+        context.append_user_message("two");
         let edited = vec![
             ChatMessage::text(Role::User, "one"),
             ChatMessage::text(Role::Assistant, "edited answer"),
@@ -2911,7 +2937,7 @@ mod tests {
         std::fs::write(session.context_path(), "not json").unwrap();
 
         let mut context = working_context(vec![ChatMessage::text(Role::User, "initial")]);
-        context.conversation_mut().append_user_message("two");
+        context.append_user_message("two");
         let outcome = context.adopt_edit_if_changed(&session, &codec, true);
         let EditOutcome::Corrupted { reason } = outcome else {
             panic!("expected corrupted initial load, got {outcome:?}");
@@ -2959,14 +2985,17 @@ mod tests {
 
         assert!(context.read_changed_file(&session).is_none());
 
-        let edited = codec.encode_context(&[ChatMessage::text(Role::User, "curated")]);
+        let edited = codec.encode_context(&[
+            ChatMessage::text(Role::User, "hello"),
+            ChatMessage::text(Role::User, "curated"),
+        ]);
         std::fs::write(session.context_path(), serde_json::to_vec(&edited).unwrap()).unwrap();
         let changed = context.read_changed_file(&session).expect("changed file");
         assert!(!changed.initial_load);
         let curated = codec.decode_context(&changed.bytes).unwrap();
-        assert_eq!(curated[0].content, "curated");
+        assert_eq!(curated[1].content, "curated");
 
-        context.conversation_mut().replace_history(curated);
+        context.append_user_message("curated");
         context.sync(&session, &codec);
         assert!(context.read_changed_file(&session).is_none());
         assert_eq!(
@@ -3246,9 +3275,7 @@ mod tests {
             CompactionBegin::Ready(job) => job,
             other => panic!("expected compaction job, got {other:?}"),
         };
-        context
-            .conversation_mut()
-            .append_system_note("[harness] concurrent in-memory note");
+        context.append_system_note("[harness] concurrent in-memory note");
         let mutated = context.conversation().snapshot();
 
         let mut usage_base = None;
