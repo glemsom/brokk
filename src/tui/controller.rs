@@ -7,7 +7,6 @@
 
 use super::*;
 use crate::subagent::JobState;
-use crate::tui::settings::SettingsAction;
 use crate::tui::tab_session::AutoCloseDisposition;
 
 /// A subagent that reached a terminal state, for out-of-band notifications.
@@ -18,20 +17,6 @@ pub struct FinishedSubagent {
 }
 
 impl App {
-    pub(crate) fn apply_settings_action(&mut self, action: Option<SettingsAction>) -> AppAction {
-        match action {
-            Some(SettingsAction::Close) => {
-                self.settings = None;
-                AppAction::None
-            }
-            Some(SettingsAction::Save(config)) => {
-                self.save_settings(*config);
-                AppAction::None
-            }
-            Some(SettingsAction::None) | None => AppAction::None,
-        }
-    }
-
     /// Persists and applies a settings config without resetting the session.
     ///
     /// The sandbox is rebuilt only when a field baked into it at
@@ -71,7 +56,7 @@ impl App {
                 Ok(sandbox) => Some(sandbox),
                 Err(error) => {
                     let message = format!("cannot apply sandbox settings: {error:#}");
-                    if let Some(settings) = self.settings.as_mut() {
+                    if let Some(settings) = self.input.settings.as_mut() {
                         settings.set_error(message.clone());
                     }
                     self.set_status(message, Duration::from_secs(6));
@@ -84,7 +69,7 @@ impl App {
 
         if let Err(error) = persist_config(&config, self.deps.config_path.as_ref()) {
             let message = format!("could not save config: {error:#}");
-            if let Some(settings) = self.settings.as_mut() {
+            if let Some(settings) = self.input.settings.as_mut() {
                 settings.set_error(message.clone());
             }
             self.set_status(message, Duration::from_secs(6));
@@ -135,7 +120,7 @@ impl App {
                 config.session_turn_cap,
             );
         }
-        self.settings = None;
+        self.input.settings = None;
         self.set_status(
             "✔ settings saved — provider/model apply to the next turn",
             Duration::from_secs(4),

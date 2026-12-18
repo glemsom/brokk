@@ -56,6 +56,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
+| `src/tui/input.rs` | input owner: modal/overlay state plus key/mouse/paste dispatch, modal ownership decision, and the single `Command` seam for keyboard, palette, and hitbox intents |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/tab_session.rs` | per-tab transcript session state, mutation interface, render snapshot, and render-cache revision |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
@@ -1522,10 +1523,72 @@ The TUI owns:
   every ownership sequence.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill; follow-up text messages still work.
+- `tui/input.rs` owns the modal and anchored-overlay state (`InputOwner`:
+  settings, palette, mission control, skill picker, `@` autocomplete, zoom) and
+  the dispatch interface for key, mouse, and paste input. The shell renders
+  from `App::input` and no longer keeps independent modal flags for dispatch.
+  Adding a modal surface changes only this owner (state, ownership table, key /
+  pointer handling) plus its renderer.
+
+```rust
+pub struct InputOwner {
+    pub settings: Option<SettingsPane>,
+    pub palette: CommandPalette,
+    pub mission: MissionControl,
+    pub picker: SkillPicker,
+    pub autocomplete: Autocomplete,
+    pub zoom: Option<ZoomImage>,
+    pub zoom_rect: Option<Rect>,
+}
+impl InputOwner {
+    pub fn modal_owner(&self, kind: InputKind) -> Option<InputSurface>;
+    pub fn overlay_open(&self) -> bool;       // frame-dimming overlays; not zoom
+    pub fn composer_focused(&self) -> bool;   // same unobscured-shell predicate
+    pub fn open_settings(&mut self, config: &Config);
+    pub fn open_palette(&mut self);
+    pub fn open_mission_control(&mut self, tab_count: usize, active_tab: usize);
+    pub fn open_skill_picker(&mut self, loader: &mut SkillLoader);
+    pub fn open_zoom(&mut self, attachment: Attachment);
+    pub fn handle_key(&mut self, key: KeyEvent, ctx: &InputContext<'_>) -> Option<Command>;
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, ctx: &InputContext<'_>) -> Option<Command>;
+    pub fn handle_paste(&mut self, text: &str) -> Command; // None consumed, PasteText forwarded
+}
+```
+
+  `InputContext` carries the shell-owned `tab_ids` and resolved pointer `hitbox`
+  so dispatch decisions stay in `tui/input.rs`. The priority order lives in that
+  one owner: settings, skill picker, command palette, mission control,
+  autocomplete, zoom for keys (autocomplete and zoom claim only their own
+  keys); palette, settings, mission control, zoom for mouse presses (the skill
+  picker is not mouse-modal); settings, skill picker, palette, mission control
+  for paste. Every modality consults it instead of re-encoding the ladder.
+  Mouse wheel scrolling is the deliberate exception and still moves the active
+  transcript while an overlay is open. Paste is consumed whenever settings,
+  mission control, the skill picker, or the palette owns input, so pasted text
+  never leaks into the composer. Zoom is an input overlay rendered on the
+  shell, not a frame-dimming overlay, so `overlay_open` excludes it; the shell
+  renders composer focus and inline visibility from `composer_focused`.
+  Modal transitions (`open_settings`, `open_mission_control`, `open_palette`,
+  `open_skill_picker`, `open_zoom`) live on `InputOwner`; shell methods are thin
+  wrappers for graphics/loader side effects. `InputOwner::handle_key` and
+  `handle_mouse` are pure decision functions returning commands without
+  mutating modal state, so modal behavior is testable directly without
+  constructing a shell.
+- `tui/input.rs` also owns the single `Command` type. Direct shortcuts, palette
+  entries (`PaletteAction` is an alias), hitbox actions (`HitboxAction` is an
+  alias), and input-state transitions (hover, selection, pending hitbox,
+  autocomplete movement, trust-copy focus, transcript focus, composer key
+  input, paste) normalize to it. `App::apply_command` performs every state
+  transition in one place, returning only the residual terminal/async outcome
+  (`Copy`, `OpenLink`, `ReadClipboard`, `Quit`, `Submit`, `InvokeSkill`).
+  `App::finish_command` is the one place a failed turn start recovers: it
+  restores the composer text, appends the error block, and sets the status for
+  both keyboard and mouse paths. Tests assert the returned command/outcome and
+  state at the `App` seam without terminal side effects.
 - `tui/controller.rs` owns settings application/persistence, subagent bridge
   routing, and queued-message dispatch to keep `tui/mod.rs` focused on layout,
-  rendering, and input. Known debt: transcript rendering, layout, and input
-  mapping still live in `tui/mod.rs`; splitting them further is intentionally
+  rendering, and event-loop sequencing. Known debt: transcript rendering and
+  layout still live in `tui/mod.rs`; splitting them further is intentionally
   deferred.
 
 ### terminal profile + effects seam
