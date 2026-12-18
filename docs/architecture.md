@@ -57,7 +57,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
 | `src/tui/input.rs` | input owner: modal/overlay state plus key/mouse/paste dispatch, modal ownership decision, and the single `Command` seam for keyboard, palette, and hitbox intents |
-| `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
+| `src/tui/terminal.rs` | alternate screen, raw mode, brand color ownership, mouse/bracketed-paste setup, panic/exit guard |
 | `src/tui/tab_session.rs` | per-tab transcript session state, mutation interface, render snapshot, and render-cache revision |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/tui/markdown.rs` | brand markdown styling, code/diff cards, width-aware tables, and safe local image references |
@@ -1547,6 +1547,7 @@ impl InputOwner {
     pub fn modal_owner(&self, kind: InputKind) -> Option<InputSurface>;
     pub fn overlay_open(&self) -> bool;       // frame-dimming overlays; not zoom
     pub fn composer_focused(&self) -> bool;   // same unobscured-shell predicate
+    pub fn overlay_card(&self, viewport: Rect, layout: &LayoutAreas, tab_count: usize) -> Option<Rect>;
     pub fn open_settings(&mut self, config: &Config);
     pub fn open_palette(&mut self);
     pub fn open_mission_control(&mut self, tab_count: usize, active_tab: usize);
@@ -1558,8 +1559,8 @@ impl InputOwner {
 }
 ```
 
-  `InputContext` carries the shell-owned `tab_ids` and resolved pointer `hitbox`
-  so dispatch decisions stay in `tui/input.rs`. The priority order lives in that
+  `InputContext` carries the shell-owned `tab_ids`, resolved pointer `hitbox`,
+  and Esc focus/hover flags so dispatch decisions stay in `tui/input.rs`. The priority order lives in that
   one owner: settings, skill picker, command palette, mission control,
   autocomplete, zoom for keys (autocomplete and zoom claim only their own
   keys); palette, settings, mission control, zoom for mouse presses (the skill
@@ -1574,15 +1575,19 @@ impl InputOwner {
   Modal transitions (`open_settings`, `open_mission_control`, `open_palette`,
   `open_skill_picker`, `open_zoom`) live on `InputOwner`; shell methods are thin
   wrappers for graphics/loader side effects. `InputOwner::handle_key` and
-  `handle_mouse` are pure decision functions returning commands without
-  mutating modal state, so modal behavior is testable directly without
-  constructing a shell.
+  `handle_mouse` return command outcomes for modal open/close and shell-visible
+  transitions, leaving component-local editing state (palette query, settings
+  edit/selection, picker filter) in those component handlers. Zoom keys also
+  dispatch through `InputOwner::handle_key`; Esc passes through its
+  hover/transcript-focus precedence via `InputContext`. Modal behavior is
+  testable directly through `InputOwner` without constructing a shell.
 - `tui/input.rs` also owns the single `Command` type. Direct shortcuts, palette
   entries (`PaletteAction` is an alias), hitbox actions (`HitboxAction` is an
   alias), and input-state transitions (hover, selection, pending hitbox,
   autocomplete movement, trust-copy focus, transcript focus, composer key
-  input, paste) normalize to it. `App::apply_command` performs every state
-  transition in one place, returning only the residual terminal/async outcome
+  input, paste) normalize to it. `App::apply_command` performs every shell and
+  input state transition routed through commands in one place (components keep
+  their own local editing state), returning only the residual terminal/async outcome
   (`Copy`, `OpenLink`, `ReadClipboard`, `Quit`, `Submit`, `InvokeSkill`).
   `App::finish_command` is the one place a failed turn start recovers: it
   restores the composer text, appends the error block, and sets the status for
@@ -1999,7 +2004,7 @@ size, so streaming text never changes the image's shape or position.
   type, byte size, and pixel dimensions, with a `click to zoom · open · copy`
   hint. Zoom covers the whole block; the `open` and `copy` words carry
   higher-z transcript hitboxes that call the same safe host opener
-  (`LinkTarget::File`) and plain `AppAction::Copy` path. They are ordinary
+  (`LinkTarget::File`) and plain `Command::Copy` path. They are ordinary
   transcript hitboxes, so drag-selection still wins and copy text never gains
   image metadata. Animated attachments add one `motion is not preserved (first
   frame)` row; downscale/animation notes otherwise come from `Attachment.note`.
@@ -2056,7 +2061,7 @@ link never hands an arbitrary scheme or shell fragment to the host. Links inside
 fenced code/diff cards stay plain text. Copy text remains exactly the visible
 plain rows: no escape sequences and no hidden URL metadata.
 
-Activation returns `AppAction::OpenLink(LinkTarget)`; the event loop opens it
+Activation returns `Command::OpenLink(LinkTarget)`; the event loop opens it
 through `xdg-open` spawned directly (no shell) and turns failures into a
 non-fatal footer status.
 
@@ -2205,7 +2210,7 @@ Activating the hitbox goes through the interaction registry and
 `Notice` in the tab (and in the main session transcript), then starts a normal
 agent turn with a visible user message containing the original command and a
 compact failure summary (exit code, signal, timeout, or interrupt, plus the
-first few output lines). It uses the same `start_turn_in`/`AppAction::Submit`
+first few output lines). It uses the same `start_turn_in`/`Command::Submit`
 path as typed input, so the agent records the `UserMessage`. If the tab became
 busy after the card was drawn, the retry message is pushed onto the existing
 per-tab queue and dispatched on the next `Done`, never as a duplicate

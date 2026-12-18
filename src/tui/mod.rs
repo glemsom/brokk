@@ -418,7 +418,6 @@ pub struct App {
     pub attachments: Vec<Attachment>,
     /// Reassembles Kitty clipboard chunks across paste events.
     clipboard: KittyClipboardAssembler,
-    /// Modal and overlay state plus the key/mouse/paste input interface.
     pub input: input::InputOwner,
     /// Queued messages that became due when their tab's turn ended; the event
     /// loop drains these and calls [`App::start_turn_in`]. Subagent tabs use the
@@ -655,29 +654,6 @@ impl App {
         self.input.overlay_open()
     }
 
-    /// The card rectangle of the topmost overlay, matching what its renderer
-    /// draws. `None` when the frame is too small for a card.
-    fn overlay_card(&self) -> Option<Rect> {
-        if self.input.mission.open {
-            return mission::overlay_area(self.viewport, self.tabs.len());
-        }
-        if let Some(settings) = &self.input.settings {
-            return settings.popup_area(self.viewport);
-        }
-        if self.input.palette.open {
-            return palette::overlay_area(self.viewport, &self.input.palette);
-        }
-        if self.input.autocomplete.is_open() {
-            let anchor = autocomplete_anchor(&self.layout);
-            let area = self.input.autocomplete.popup_area(anchor);
-            return (area.width >= 12 && area.height >= 3).then_some(area);
-        }
-        if self.input.picker.open {
-            return skill_picker_area(&self.layout, &self.input.picker);
-        }
-        None
-    }
-
     /// Re-plans pixel chrome after the layout is known. Pure state update; the
     /// event loop drains the resulting effects after `terminal.draw`.
     ///
@@ -693,7 +669,9 @@ impl App {
         } else if self.overlay_open() {
             Some(graphics::plan_overlay_chrome(
                 self.viewport,
-                self.overlay_card().unwrap_or_default(),
+                self.input
+                    .overlay_card(self.viewport, &self.layout, self.tabs.len())
+                    .unwrap_or_default(),
                 palette,
             ))
         } else {
@@ -5881,6 +5859,77 @@ mod tests {
         app.handle_mouse(mouse_down(rect.x + 1, rect.y + 1));
         assert_eq!(app.active_tab, 1, "mission card click still activates");
         assert!(!app.input.mission.open);
+    }
+
+    #[test]
+    fn input_owner_owns_zoom_key_dispatch() {
+        use crate::tui::input::{Command, InputContext, InputKind, InputOwner, InputSurface};
+
+        let app = sample_app();
+        let attachment = test_attachment(&app, "zoom-key-owner", 80, 40);
+        let mut input = InputOwner::new(Autocomplete::new(PathBuf::from(".")));
+        input.zoom = Some(ZoomImage::new(attachment));
+        assert_eq!(input.modal_owner(InputKind::Key), Some(InputSurface::Zoom));
+
+        let ctx = InputContext::default();
+        assert_eq!(
+            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &ctx),
+            Some(Command::CloseZoom)
+        );
+        assert_eq!(
+            input.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE), &ctx),
+            None,
+            "non-Esc keys pass through the zoom input owner"
+        );
+
+        let hover_ctx = InputContext {
+            hover_pending: true,
+            ..InputContext::default()
+        };
+        assert_eq!(
+            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &hover_ctx),
+            Some(Command::DismissHoverTab)
+        );
+        let focus_ctx = InputContext {
+            transcript_focus: true,
+            ..InputContext::default()
+        };
+        assert_eq!(
+            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &focus_ctx),
+            Some(Command::ClearTranscriptFocus)
+        );
+    }
+
+    #[test]
+    fn zoom_key_routing_preserves_composer_input_and_escape_precedence() {
+        let mut app = sample_app();
+        let attachment = test_attachment(&app, "zoom-key-behavior", 80, 40);
+        app.input.zoom = Some(ZoomImage::new(attachment));
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert_eq!(app.composer.text(), "a");
+        assert!(app.zoom_open(), "typing does not dismiss zoom");
+
+        app.hover_tab_index = Some(0);
+        app.hover_tab_rect = Some(Rect::new(0, 0, 2, 1));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert!(app.hover_tab_index.is_none());
+        assert!(
+            app.zoom_open(),
+            "Esc dismisses hover before the zoom overlay"
+        );
+
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            AppAction::None
+        );
+        assert!(!app.zoom_open(), "Esc closes zoom through the input owner");
     }
 
     #[test]

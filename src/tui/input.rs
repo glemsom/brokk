@@ -53,15 +53,29 @@ pub struct InputContext<'a> {
     pub tab_ids: &'a [TabId],
     /// Resolved pointer hitbox, for modal pointer dispatch.
     pub hit: Option<&'a Hitbox>,
+    /// Shell hover affordance is active and Esc should dismiss it first.
+    pub hover_pending: bool,
+    /// Shell transcript focus is active and Esc should clear it first.
+    pub transcript_focus: bool,
 }
 
 impl<'a> InputContext<'a> {
     pub fn keys(tab_ids: &'a [TabId]) -> Self {
-        Self { tab_ids, hit: None }
+        Self {
+            tab_ids,
+            hit: None,
+            hover_pending: false,
+            transcript_focus: false,
+        }
     }
 
     pub fn pointer(hit: Option<&'a Hitbox>) -> Self {
-        Self { tab_ids: &[], hit }
+        Self {
+            tab_ids: &[],
+            hit,
+            hover_pending: false,
+            transcript_focus: false,
+        }
     }
 }
 
@@ -259,6 +273,34 @@ impl InputOwner {
         self.settings.is_none() && !self.palette.open && !self.mission.open && !self.picker.open
     }
 
+    /// The screen card rectangle of the topmost frame overlay, matching what
+    /// its renderer draws. This is render geometry, not input dispatch.
+    pub fn overlay_card(
+        &self,
+        viewport: Rect,
+        layout: &super::LayoutAreas,
+        tab_count: usize,
+    ) -> Option<Rect> {
+        if self.mission.open {
+            return crate::tui::mission::overlay_area(viewport, tab_count);
+        }
+        if let Some(settings) = &self.settings {
+            return settings.popup_area(viewport);
+        }
+        if self.palette.open {
+            return crate::tui::palette::overlay_area(viewport, &self.palette);
+        }
+        if self.autocomplete.is_open() {
+            let anchor = super::autocomplete_anchor(layout);
+            let area = self.autocomplete.popup_area(anchor);
+            return (area.width >= 12 && area.height >= 3).then_some(area);
+        }
+        if self.picker.open {
+            return super::skill_picker_area(layout, &self.picker);
+        }
+        None
+    }
+
     pub fn close_zoom(&mut self) -> bool {
         if self.zoom.take().is_some() {
             self.zoom_rect = None;
@@ -329,10 +371,15 @@ impl InputOwner {
             InputSurface::MissionControl => Some(self.handle_mission_key(key, ctx.tab_ids)),
             InputSurface::Autocomplete => self.handle_autocomplete_key(key),
             InputSurface::Zoom => {
-                if key.code == KeyCode::Esc {
-                    Some(Command::CloseZoom)
+                if key.code != KeyCode::Esc {
+                    return None;
+                }
+                if ctx.hover_pending {
+                    Some(Command::DismissHoverTab)
+                } else if ctx.transcript_focus {
+                    Some(Command::ClearTranscriptFocus)
                 } else {
-                    None
+                    Some(Command::CloseZoom)
                 }
             }
         }
@@ -995,14 +1042,16 @@ impl App {
             return self.apply_command(C::Quit);
         }
 
-        let owner = self.input.modal_owner(InputKind::Key);
-        if let Some(surface) = owner {
-            if surface != InputSurface::Zoom {
-                let tab_ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
-                let ctx = InputContext::keys(&tab_ids);
-                if let Some(command) = self.input.handle_key(key, &ctx) {
-                    return self.apply_command(command);
-                }
+        if self.input.modal_owner(InputKind::Key).is_some() {
+            let tab_ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+            let ctx = InputContext {
+                tab_ids: &tab_ids,
+                hit: None,
+                hover_pending: self.hover_tab_index.is_some() || self.hover_tab_rect.is_some(),
+                transcript_focus: self.transcript_focus.is_some(),
+            };
+            if let Some(command) = self.input.handle_key(key, &ctx) {
+                return self.apply_command(command);
             }
         }
         if key.code == KeyCode::F(3) {
@@ -1097,9 +1146,6 @@ impl App {
                 return self.apply_command(C::PreviousTab);
             }
             KeyCode::Esc => {
-                if owner == Some(InputSurface::Zoom) {
-                    return self.apply_command(C::CloseZoom);
-                }
                 return self.apply_command(C::InterruptTurn);
             }
             _ => {}
