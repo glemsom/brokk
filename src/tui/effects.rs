@@ -18,6 +18,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::time::{Duration, Instant};
 
 use super::terminal::{restore_color_sequence, set_color_sequence, ColorSlot, Rgb};
+use crate::config::GraphicsMode;
 
 /// Pixel size of one terminal cell.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -130,6 +131,30 @@ impl Capabilities {
             TerminalFamily::Unknown => {}
         }
         caps
+    }
+}
+
+/// Resolved pixel-mode decision for one frame: the `terminal.graphics` policy
+/// combined with whether the probed terminal can show pixel graphics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelMode {
+    /// Pixel graphics may be planned and emitted.
+    Active,
+    /// Pixel graphics are suppressed; renderers use their text path.
+    TextOnly,
+}
+
+impl PixelMode {
+    pub fn resolve(policy: GraphicsMode, caps: &Capabilities) -> Self {
+        if policy == GraphicsMode::Auto && caps.is_graphics_usable() {
+            Self::Active
+        } else {
+            Self::TextOnly
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        self == Self::Active
     }
 }
 
@@ -1503,6 +1528,32 @@ mod tests {
         assert_eq!(
             sequence_for(&Effect::BeginSynchronizedOutput, &Capabilities::text_only()),
             None
+        );
+    }
+
+    #[test]
+    fn pixel_mode_resolves_graphics_policy_and_terminal_capability() {
+        let capable = Capabilities {
+            kitty_graphics: true,
+            ..Capabilities::default()
+        };
+        assert!(PixelMode::resolve(GraphicsMode::Auto, &capable).is_active());
+        assert!(
+            !PixelMode::resolve(GraphicsMode::Off, &capable).is_active(),
+            "graphics policy off wins even on a capable terminal"
+        );
+        assert!(
+            !PixelMode::resolve(GraphicsMode::Auto, &Capabilities::text_only()).is_active(),
+            "unusable capabilities stay text-only even when policy allows pixels"
+        );
+        let multiplexed = Capabilities {
+            kitty_graphics: true,
+            multiplexer: Some("tmux".to_string()),
+            ..Capabilities::default()
+        };
+        assert!(
+            !PixelMode::resolve(GraphicsMode::Auto, &multiplexed).is_active(),
+            "a multiplexer makes the resolved mode text-only"
         );
     }
 

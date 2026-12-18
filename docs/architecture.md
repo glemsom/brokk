@@ -1499,8 +1499,21 @@ family (Kitty/Ghostty) because the protocol has no independent query; they are
 recorded as advisory, not inferred from unrelated replies. Empty, malformed, or
 timed-out replies degrade to `Capabilities::text_only()` (the detected
 multiplexer is still recorded) and are logged through `tracing` without the raw
-replies, so no secrets leak. `is_graphics_usable()` is `kitty_graphics &&
-multiplexer.is_none()`.
+replies, so no secrets leak. `is_graphics_usable()` is `kitty_graphics && multiplexer.is_none()`.
+
+```rust
+pub enum PixelMode { Active, TextOnly }
+impl PixelMode {
+    pub fn resolve(policy: GraphicsMode, caps: &Capabilities) -> Self;
+    pub fn is_active(self) -> bool;
+}
+```
+
+`PixelMode` is the one resolved pixel gate: policy (`terminal.graphics ==
+Auto`) AND usable capability. `App::render` resolves it once per frame and
+passes the decision to every render helper (shell, top rail, main transcript,
+zoom, composer, chrome planning, and inline images), so no render site
+re-derives the conjunction.
 
 The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 `EndSynchronizedOutput` when the profile supports it. The clean-exit guard and
@@ -1540,9 +1553,10 @@ The configuration policy is a separate gate from the probed capability profile.
 `terminal.graphics = "off"` omits the Kitty graphics query at startup, suppresses
 `Effect::Graphics`/`Effect::CleanupGraphics` even on a capable terminal, and makes
 `App` plan no shell chrome, inline image, zoom, or face placement. Saving the
-toggle takes effect live: turning it off lets the next frame delete existing
-placements before suppression starts, and turning it on reuses the already-probed
-profile after the normal chrome debounce, so no restart is needed. A terminal in
+toggle takes effect live on the next frame's resolved `PixelMode`: turning it off
+lets the next frame delete existing placements before suppression starts, and
+turning it on reuses the already-probed profile after the normal chrome
+debounce, so no restart is needed. A terminal in
 tmux/zellij uses the same text path because the multiplexer keeps
 `is_graphics_usable()` false. `terminal.motion = "reduced"` freezes the busy
 spinner (the last glyph stays put instead of animating); it does not change

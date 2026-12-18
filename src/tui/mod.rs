@@ -524,6 +524,8 @@ pub struct App {
     /// Probed terminal capabilities; pixel chrome stays off until this says
     /// graphics are usable.
     capabilities: effects::Capabilities,
+    /// Resolved pixel-mode gate computed once per rendered frame.
+    pixel_mode: effects::PixelMode,
     /// Pixel chrome state (debounce + graphics layer).
     chrome: graphics::ChromeController,
     /// Set when the terminal cleared the screen (resize or an explicit clear);
@@ -633,6 +635,7 @@ impl App {
             viewport: Rect::default(),
             spinner: 0,
             capabilities: effects::Capabilities::text_only(),
+            pixel_mode: effects::PixelMode::TextOnly,
             chrome: graphics::ChromeController::with_allocator(
                 graphics::DEFAULT_BUDGET_BYTES,
                 image_ids.clone(),
@@ -656,15 +659,21 @@ impl App {
         self.capabilities = capabilities;
     }
 
-    /// Whether the user has allowed pixel graphics (`terminal.graphics`).
-    fn graphics_enabled(&self) -> bool {
-        self.deps
+    /// Resolves the pixel-mode gate from the current policy and capabilities.
+    fn resolve_pixel_mode(&self) -> effects::PixelMode {
+        let policy = self
+            .deps
             .config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .terminal
-            .graphics
-            == GraphicsMode::Auto
+            .graphics;
+        effects::PixelMode::resolve(policy, &self.capabilities)
+    }
+
+    /// The pixel-mode decision consumed by the last rendered frame.
+    pub fn pixel_mode(&self) -> effects::PixelMode {
+        self.pixel_mode
     }
 
     /// Whether the user asked for reduced motion (`terminal.motion`).
@@ -721,9 +730,9 @@ impl App {
     /// The shell plan covers every tab; an open overlay replaces it with a
     /// dimmed backdrop plus an elevated card. Either way the controller
     /// debounces changes and reuses unchanged image ids.
-    fn update_chrome(&mut self) {
+    fn update_chrome(&mut self, pixel_mode: effects::PixelMode) {
         let palette = graphics::ChromePalette::brand();
-        let spec = if !self.graphics_enabled() {
+        let spec = if !pixel_mode.is_active() {
             // `graphics = "off"` is a policy, not just a capability fallback:
             // no new pixel chrome is planned even on a capable terminal.
             None
@@ -753,7 +762,7 @@ impl App {
             .unwrap_or(graphics::DEFAULT_CELL_SIZE);
         self.chrome.set_cell_size(cell);
         self.chrome.update(spec, &self.capabilities);
-        let face_rect = if self.graphics_enabled() && !self.overlay_open() {
+        let face_rect = if pixel_mode.is_active() && !self.overlay_open() {
             self.face_rect
         } else {
             None
@@ -806,8 +815,8 @@ impl App {
     }
 
     /// Whether inline images may be drawn for the current UI state.
-    fn inline_visible(&self) -> bool {
-        self.graphics_enabled()
+    fn inline_visible(&self, pixel_mode: effects::PixelMode) -> bool {
+        pixel_mode.is_active()
             && self.settings.is_none()
             && !self.palette.open
             && !self.mission.open
@@ -815,13 +824,13 @@ impl App {
     }
 
     /// Re-plans inline images after the transcript layout is known.
-    fn update_inline_images(&mut self) {
+    fn update_inline_images(&mut self, pixel_mode: effects::PixelMode) {
         let cell = self
             .capabilities
             .cell_size
             .unwrap_or(graphics::DEFAULT_CELL_SIZE);
         self.inline.set_cell_size(cell);
-        if !self.inline_visible() {
+        if !self.inline_visible(pixel_mode) {
             self.inline.hide();
             return;
         }
@@ -2769,7 +2778,7 @@ async fn event_loop(
         // Apply the graphics policy after this frame's flush: turning graphics
         // off lets the frame that hid the placements delete them first, and
         // turning them on is ready before the next debounced placement.
-        effects.set_graphics_enabled(app.graphics_enabled());
+        effects.set_graphics_enabled(app.pixel_mode().is_active());
         draw_result?;
         if app.quit {
             break;
@@ -3099,6 +3108,8 @@ fn inner_width(areas: &LayoutAreas) -> u16 {
 /// Renders one frame and records the layout and copyable rows on `app`.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.viewport = frame.area();
+    let pixel_mode = app.resolve_pixel_mode();
+    app.pixel_mode = pixel_mode;
     let attachment_rows = u16::from(!app.attachments.is_empty());
     let queue_rows = u16::from(app.active().transcript_snapshot().has_queued_messages());
     let chip_rows = attachment_rows + queue_rows;
@@ -3106,7 +3117,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // side at comfortable sizes, so the cards' shadows can fade sideways.
     // No rows are spent above or below the shell. Text-only terminals keep
     // the flush composition.
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let shell_mode = if pixel_chrome {
         ShellMode::Chrome
     } else {
@@ -3129,8 +3140,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         frame.area(),
     );
 
-    render_top_rail(frame, &mut areas, app);
-    render_main(frame, &mut areas, app);
+    render_top_rail(frame, &mut areas, app, pixel_mode);
+    render_main(frame, &mut areas, app, pixel_mode);
     let trust_highlight = app.trust_copy_focus.or_else(|| app.hovered_copy_field());
     // The face is a pixel surface too, but it now goes through the shared
     // graphics layer. With graphics off (or unusable) the rail keeps its text
@@ -3144,14 +3155,14 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.trust_copy_hitboxes =
         trust_panel::render(frame, &rail_plan, &rail_info, trust_highlight, pixel_chrome);
     app.rail_cards = rail_plan.cards;
-    render_composer(frame, &areas, app);
+    render_composer(frame, &areas, app, pixel_mode);
     render_tab_tooltip(frame, app);
     render_skill_picker(frame, &areas, app, overlay_selection);
     app.autocomplete
         .render(frame, autocomplete_anchor(&areas), overlay_selection);
     app.toast_hitboxes = mission::render_toasts(frame, areas.main, &app.toasts);
     if app.zoom.is_some() {
-        render_zoom(frame, frame.area(), app);
+        render_zoom(frame, frame.area(), app, pixel_mode);
     } else {
         app.zoom_rect = None;
     }
@@ -3186,8 +3197,8 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // controls (mission cards, toasts) are registered this frame.
     app.compose_interaction(frame.area());
     app.layout = areas;
-    app.update_chrome();
-    app.update_inline_images();
+    app.update_chrome(pixel_mode);
+    app.update_inline_images(pixel_mode);
 }
 
 /// The right-aligned workspace/branch chip, if the rail can afford it.
@@ -3204,12 +3215,17 @@ fn workspace_chip(app: &App) -> Option<String> {
     })
 }
 
-fn render_top_rail(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
+fn render_top_rail(
+    frame: &mut Frame<'_>,
+    areas: &mut LayoutAreas,
+    app: &mut App,
+    pixel_mode: effects::PixelMode,
+) {
     let area = areas.top_rail;
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let rail = Block::default().style(theme::elevated());
     frame.render_widget(rail, area);
 
@@ -3385,12 +3401,17 @@ fn render_tab_tooltip(frame: &mut Frame<'_>, app: &App) {
     );
 }
 
-fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
+fn render_main(
+    frame: &mut Frame<'_>,
+    areas: &mut LayoutAreas,
+    app: &mut App,
+    pixel_mode: effects::PixelMode,
+) {
     let area = areas.main;
     if area.width < 4 || area.height < 3 {
         return;
     }
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let inner = Block::bordered().inner(area);
     if pixel_chrome {
         // The pixel card owns the outline; keep the border cells blank so the
@@ -3440,7 +3461,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
         .map(|card| now.saturating_duration_since(card.started).as_secs())
         .max()
         .unwrap_or(0);
-    let draw_pixel_images = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let draw_pixel_images = pixel_chrome;
     let key = TranscriptCacheKey {
         tab: tab_index,
         width,
@@ -3536,7 +3557,7 @@ fn render_main(frame: &mut Frame<'_>, areas: &mut LayoutAreas, app: &mut App) {
 /// Draws the centered zoom overlay and records the inner rect for pixel
 /// placement. The overlay owns only this frame; scroll, selection, and tab
 /// state are untouched.
-fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App, pixel_mode: effects::PixelMode) {
     let Some(zoom) = app.zoom.as_ref() else {
         return;
     };
@@ -3564,7 +3585,7 @@ fn render_zoom(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     frame.render_widget(Clear, outer);
     frame.render_widget(block, outer);
     if inner.width > 0 && inner.height > 0 {
-        if app.graphics_enabled() && app.capabilities.is_graphics_usable() {
+        if pixel_mode.is_active() {
             app.zoom_rect = Some(inner);
         } else {
             let lines = vec![
@@ -3607,7 +3628,12 @@ fn status_style(text: &str) -> Style {
 ///
 /// The transcript never embeds image bytes; the visible block names each
 /// attachment and its stored origin.
-fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
+fn render_composer(
+    frame: &mut Frame<'_>,
+    areas: &LayoutAreas,
+    app: &mut App,
+    pixel_mode: effects::PixelMode,
+) {
     let area = areas.composer_input;
     if area.width < 8 || area.height < 2 {
         return;
@@ -3636,7 +3662,7 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         app,
     );
 
-    let pixel_chrome = app.graphics_enabled() && app.capabilities.is_graphics_usable();
+    let pixel_chrome = pixel_mode.is_active();
     let inner = Block::bordered().inner(area);
     if pixel_chrome {
         // The pixel card is the composer's only border; the cell border would
@@ -5301,6 +5327,37 @@ mod tests {
     }
 
     #[test]
+    fn app_resolves_one_pixel_mode_per_frame_from_policy_and_capabilities() {
+        let mut app = graphical_app();
+        draw(&mut app, 120, 40);
+        assert_eq!(app.pixel_mode(), effects::PixelMode::Active);
+
+        app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
+        draw(&mut app, 120, 40);
+        assert_eq!(
+            app.pixel_mode(),
+            effects::PixelMode::TextOnly,
+            "policy off resolves text-only even on a capable terminal"
+        );
+
+        app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Auto;
+        draw(&mut app, 120, 40);
+        assert_eq!(
+            app.pixel_mode(),
+            effects::PixelMode::Active,
+            "policy auto re-enables pixels without a restart"
+        );
+
+        let mut text_only = sample_app();
+        draw(&mut text_only, 120, 40);
+        assert_eq!(
+            text_only.pixel_mode(),
+            effects::PixelMode::TextOnly,
+            "unusable capabilities resolve text-only even with policy auto"
+        );
+    }
+
+    #[test]
     fn graphics_off_suppresses_chrome_and_inline_pixels_on_a_capable_terminal() {
         let mut app = graphical_app();
         app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
@@ -5749,7 +5806,10 @@ mod tests {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| render_composer(frame, &layout, &mut app))
+            .draw(|frame| {
+                let mode = app.pixel_mode();
+                render_composer(frame, &layout, &mut app, mode)
+            })
             .unwrap();
         let corner = &terminal.backend().buffer()[(area.x, area.y)];
         assert_eq!(
