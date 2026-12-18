@@ -2132,9 +2132,12 @@ mod tests {
     async fn meter_note_survives_interrupts_without_corrupting_totals() {
         let harness = Harness::new(Posture::Unsafe);
         let provider = MockProvider::new(vec![
+            // Usage precedes the text delta so the collector records it into
+            // `collected.usage` before the cancellation below fires; the
+            // collector only forwards usage to the UI after the stream ends.
             Script::Hang(vec![
-                text_delta("partial answer"),
                 cached_usage(200, 20, Some(30)),
+                text_delta("partial answer"),
             ]),
             Script::Events(vec![
                 text_delta("after interrupt"),
@@ -2153,7 +2156,11 @@ mod tests {
         let mut events = Vec::new();
         let mut cancelled = false;
         while let Some(event) = first.events.recv().await {
-            if matches!(event, AgentEvent::Usage(_)) {
+            // Cancel on the first text delta rather than a Usage event: the
+            // collector forwards usage to the UI only after the stream ends,
+            // so a hanging stream never emits Usage and cancelling on it
+            // would deadlock the turn.
+            if matches!(event, AgentEvent::TextDelta(_)) {
                 first.cancel.cancel();
                 cancelled = true;
             }
@@ -2316,9 +2323,12 @@ mod tests {
     async fn meter_note_is_appended_when_a_provider_hangs_past_cancellation() {
         let harness = Harness::new(Posture::Unsafe);
         let provider = MockProvider::new(vec![
+            // Usage precedes the text delta so the collector records it into
+            // `collected.usage` before the cancellation below fires; the
+            // collector only forwards usage to the UI after the stream ends.
             Script::HangPastCancel(vec![
-                text_delta("partial answer"),
                 cached_usage(200, 20, Some(30)),
+                text_delta("partial answer"),
             ]),
             Script::Events(vec![
                 text_delta("after timeout"),
@@ -2337,7 +2347,11 @@ mod tests {
         let mut events = Vec::new();
         let mut cancelled = false;
         while let Some(event) = first.events.recv().await {
-            if matches!(event, AgentEvent::Usage(_)) {
+            // Cancel on the first text delta rather than a Usage event: the
+            // collector forwards usage to the UI only after the stream ends,
+            // so a hanging stream never emits Usage and cancelling on it
+            // would deadlock the turn.
+            if matches!(event, AgentEvent::TextDelta(_)) {
                 first.cancel.cancel();
                 cancelled = true;
             }
