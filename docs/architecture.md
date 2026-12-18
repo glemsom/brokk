@@ -54,7 +54,7 @@ architecture as implemented; product behavior lives in
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
-| `src/tui/input.rs` | modal input ownership and the single `Command` seam: one decision for which surface owns key, mouse, and paste input, and one dispatcher for keyboard, palette, and hitbox intents |
+| `src/tui/input.rs` | input owner: modal/overlay state plus key/mouse/paste dispatch, modal ownership decision, and the single `Command` seam for keyboard, palette, and hitbox intents |
 | `src/tui/terminal.rs` | alternate screen, raw mode, input ownership, panic/exit guard |
 | `src/tui/tab_session.rs` | per-tab transcript session state, mutation interface, render snapshot, and render-cache revision |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
@@ -1443,15 +1443,41 @@ The TUI owns:
   every ownership sequence.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill; follow-up text messages still work.
-- `tui/input.rs` resolves which modal surface owns input from the current
-  state, for keys, mouse presses, and paste alike. The priority order lives in
-  that one helper (settings, skill picker, command palette, mission control for
-  keys/paste; palette, settings, skill picker, mission control, zoom for mouse
-  presses), and every modality consults it instead of re-encoding the ladder.
-  Mouse wheel scrolling is the deliberate exception and still moves the active
-  transcript while an overlay is open. Paste is consumed whenever settings,
-  mission control, the skill picker, or the palette owns input, so pasted text
-  never leaks into the composer.
+- `tui/input.rs` owns the modal and anchored-overlay state (`InputOwner`:
+  settings, palette, mission control, skill picker, `@` autocomplete, zoom) and
+  the dispatch interface for key, mouse, and paste input. The shell renders
+  from `App::input` and no longer keeps independent modal flags for dispatch.
+  Adding a modal surface changes only this owner (state, ownership table, key /
+  pointer handling) plus its renderer.
+
+```rust
+pub struct InputOwner {
+    pub settings: Option<SettingsPane>,
+    pub palette: CommandPalette,
+    pub mission: MissionControl,
+    pub picker: SkillPicker,
+    pub autocomplete: Autocomplete,
+    pub zoom: Option<ZoomImage>,
+    pub zoom_rect: Option<Rect>,
+}
+impl InputOwner {
+    pub fn modal_owner(&self, kind: InputKind) -> Option<InputSurface>;
+    pub fn overlay_open(&self) -> bool;
+    pub fn handle_key(&mut self, key: KeyEvent, tab_ids: &[TabId]) -> Option<Command>;
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, hit: Option<&Hitbox>) -> Option<Command>;
+    pub fn handle_paste(&mut self, text: &str) -> bool; // true when consumed
+}
+```
+
+  The priority order lives in that one owner (settings, skill picker, command
+  palette, mission control for keys/paste; palette, settings, skill picker,
+  mission control, zoom for mouse presses), and every modality consults it
+  instead of re-encoding the ladder. Mouse wheel scrolling is the deliberate
+  exception and still moves the active transcript while an overlay is open.
+  Paste is consumed whenever settings, mission control, the skill picker, or
+  the palette owns input, so pasted text never leaks into the composer. Modal
+  behavior is testable directly through `InputOwner` without constructing a
+  shell, and the existing `App` input tests exercise the same interface.
 - `tui/input.rs` also owns the single `Command` type. Direct shortcuts, palette
   entries (`PaletteAction` is an alias), and hitbox actions (`HitboxAction` is
   an alias) normalize to it, and `App::apply_command` performs the state
@@ -1463,8 +1489,8 @@ The TUI owns:
   state at the `App` seam without terminal side effects.
 - `tui/controller.rs` owns settings application/persistence, subagent bridge
   routing, and queued-message dispatch to keep `tui/mod.rs` focused on layout,
-  rendering, and input. Known debt: transcript rendering, layout, and input
-  mapping still live in `tui/mod.rs`; splitting them further is intentionally
+  rendering, and event-loop sequencing. Known debt: transcript rendering and
+  layout still live in `tui/mod.rs`; splitting them further is intentionally
   deferred.
 
 ### terminal profile + effects seam
