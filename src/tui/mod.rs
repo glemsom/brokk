@@ -490,7 +490,6 @@ pub struct App {
     /// Probed terminal capabilities; pixel chrome stays off until this says
     /// graphics are usable.
     capabilities: effects::Capabilities,
-    /// Resolved pixel-mode gate computed once per rendered frame.
     pixel_mode: effects::PixelMode,
     /// Pixel chrome state (debounce + graphics layer).
     chrome: graphics::ChromeController,
@@ -628,7 +627,6 @@ impl App {
         effects::PixelMode::resolve(policy, &self.capabilities)
     }
 
-    /// The pixel-mode decision consumed by the last rendered frame.
     pub fn pixel_mode(&self) -> effects::PixelMode {
         self.pixel_mode
     }

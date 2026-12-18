@@ -1993,8 +1993,8 @@ size, so streaming text never changes the image's shape or position.
 - Placements are cleared on tab switch, settings/palette/picker open, zoom
   open/close, and controller reset. Clean exit and panic still rely on the
   shared effects `CleanupGraphics` delete-all sequence.
-- The zoom overlay is drawn as a centered text block; when graphics are usable
-  the same source is placed at positive z inside the overlay. `Esc` or any left
+- The zoom overlay is drawn as a centered text block; when the resolved pixel
+  mode is active the same source is placed at positive z inside the overlay. `Esc` or any left
   click closes it and is consumed by the overlay, so transcript scroll,
   selection, and the active tab are untouched. Inline image blocks are part of
   keyboard focus traversal (`Alt+Left`/`Alt+Right`), and `Enter` on a focused
@@ -2240,7 +2240,7 @@ Cards are derived from the same state the rail and trust panel render:
   same per-agent values; there is no cross-tab aggregate in the rail.
 
 The overlay is a centered elevated card, dimmed through the existing overlay
-chrome plan when graphics are usable, and identical in text-only mode. Card
+chrome plan when the resolved pixel mode is active, and identical in text-only mode. Card
 rows are ordinary cells; the renderer returns `MissionRects { cards, close_rects }`,
 each paired with a stable `TabId`. `App::compose_interaction` registers card
 rectangles as `HitboxAction::MissionCard(TabId)` and non-main close affordances
