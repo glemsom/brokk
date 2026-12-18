@@ -49,6 +49,8 @@ pub enum Target {
     /// One extra writable sandbox path, by index.
     Extra(usize),
     AddExtra,
+    /// Forward the host SSH agent into the sandbox.
+    ForwardSshAgent,
     SkillsEnabled,
     /// `AGENTS.md` project-instruction toggle.
     InstructionsEnabled,
@@ -151,6 +153,7 @@ impl SettingsPane {
         targets.extend((0..self.config.sandbox.extra_writable_paths.len()).map(Target::Extra));
         targets.extend([
             Target::AddExtra,
+            Target::ForwardSshAgent,
             Target::SkillsEnabled,
             Target::InstructionsEnabled,
             Target::ManageColors,
@@ -247,6 +250,10 @@ impl SettingsPane {
                 };
                 self.error = None;
             }
+            Target::ForwardSshAgent => {
+                self.config.sandbox.forward_ssh_agent = !self.config.sandbox.forward_ssh_agent;
+                self.error = None;
+            }
             Target::SkillsEnabled => {
                 self.config.skills.enabled = !self.config.skills.enabled;
                 self.error = None;
@@ -298,6 +305,7 @@ impl SettingsPane {
             Target::SessionTurnCap => self.begin_edit(TextTarget::SessionTurnCap),
             Target::AddExtra => self.begin_edit(TextTarget::ExtraPath),
             Target::WireFormat
+            | Target::ForwardSshAgent
             | Target::SkillsEnabled
             | Target::InstructionsEnabled
             | Target::ManageColors
@@ -789,7 +797,7 @@ impl SettingsPane {
                 self.config.session_turn_cap.to_string(),
                 false,
             ),
-            header("Sandbox · extra writable paths"),
+            header("Sandbox"),
         ];
 
         if self.config.sandbox.extra_writable_paths.is_empty() {
@@ -808,6 +816,16 @@ impl SettingsPane {
             Target::AddExtra,
             "add path",
             "Enter an absolute path · Del removes".to_string(),
+            false,
+        ));
+        rows.push(field(
+            Target::ForwardSshAgent,
+            "SSH agent",
+            if self.config.sandbox.forward_ssh_agent {
+                "forwarded · sandbox keys (git push, signing)".to_string()
+            } else {
+                "off · sandbox cannot reach agent keys".to_string()
+            },
             false,
         ));
         rows.push(header("Features"));
@@ -1080,6 +1098,12 @@ mod tests {
         navigate_to(&mut pane, Target::Notifications);
         pane.handle_key(plain(KeyCode::Enter));
         assert!(!pane.config().terminal.notifications);
+
+        navigate_to(&mut pane, Target::ForwardSshAgent);
+        pane.handle_key(plain(KeyCode::Right));
+        assert!(pane.config().sandbox.forward_ssh_agent);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.config().sandbox.forward_ssh_agent);
 
         navigate_to(&mut pane, Target::Vision);
         pane.handle_key(plain(KeyCode::Enter));

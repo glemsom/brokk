@@ -14,15 +14,15 @@ expression: text
   │  secret source: $OPENAI_API_KEY (never stored in config)                 │  
   │── Session ──                                                             │  
   │  session_turn_cap        250                                             │  
-  │── Sandbox · extra writable paths ──                                      │  
+  │── Sandbox ──                                                             │  
   │  none configured                                                         │  
   │  add path                Enter an absolute path · Del removes            │  
+  │  SSH agent               off · sandbox cannot reach agent keys           │  
   │── Features ──                                                            │  
   │  skills                  enabled                                         │  
   │  AGENTS.md               enabled · read at startup                       │  
   │  terminal colors         brokk owns OSC 10/11 (next launch)              │  
   │  graphics                auto · use probed capabilities                  │  
-  │  motion                  full                                            │  
   │↑/↓ move   Enter edit/toggle   Del remove path   Ctrl+S save   Esc cancel │  
   │  🔒  keys stay in env vars — never stored in config.toml                  │  
   ╰──────────────────────────────────────────────────────────────────────────╯
