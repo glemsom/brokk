@@ -61,10 +61,9 @@ use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::Composer;
 use crate::tui::effects::{ChromeSnapshot, ChromeState, PointerShape, TerminalChrome};
-use crate::tui::inline_images::{InlineImage, InlineImageController, ZoomImage};
+use crate::tui::inline_images::{InlineImage, InlineImageController};
 use crate::tui::mission::ToastStack;
 use crate::tui::selection::{Position, Selection};
-use crate::tui::settings::SettingsPane;
 use crate::tui::skill_picker::SkillPicker;
 use crate::tui::tab_session::{TabEventStatus, TabSession, TabTelemetry};
 use crate::tui::terminal::TerminalGuard;
@@ -692,7 +691,7 @@ impl App {
             let hints = graphics::ShellChromeHints {
                 active_tab: self.active_tab_rect(),
                 hovered_tab: self.hover_tab_rect,
-                composer_focused: !self.input.picker.open,
+                composer_focused: self.input.composer_focused(),
                 composer_busy: self.active().is_busy(),
                 rail_cards: self.rail_cards.clone(),
             };
@@ -762,11 +761,7 @@ impl App {
 
     /// Whether inline images may be drawn for the current UI state.
     fn inline_visible(&self) -> bool {
-        self.graphics_enabled()
-            && self.input.settings.is_none()
-            && !self.input.palette.open
-            && !self.input.mission.open
-            && !self.input.picker.open
+        self.graphics_enabled() && self.input.composer_focused()
     }
 
     /// Re-plans inline images after the transcript layout is known.
@@ -794,37 +789,6 @@ impl App {
             self.layout.main_inner,
             &self.capabilities,
         );
-    }
-
-    pub fn open_zoom(&mut self, id: &str) -> bool {
-        let attachment = self
-            .active()
-            .transcript_snapshot()
-            .find_attachment(id)
-            .cloned();
-        match attachment {
-            Some(attachment) => {
-                self.input.zoom = Some(ZoomImage::new(attachment));
-                self.input.zoom_rect = None;
-                true
-            }
-            None => {
-                self.set_status("image is no longer available", Duration::from_secs(3));
-                false
-            }
-        }
-    }
-
-    /// Closes the zoom overlay without touching transcript scroll, selection,
-    /// or tab state.
-    pub fn close_zoom(&mut self) {
-        if self.input.zoom.take().is_some() {
-            self.input.zoom_rect = None;
-        }
-    }
-
-    pub fn zoom_open(&self) -> bool {
-        self.input.zoom.is_some()
     }
 
     /// Drops every inline placement immediately (tab switch/overlay/explicit
@@ -986,18 +950,6 @@ impl App {
             text: text.into(),
             until: Instant::now() + duration,
         });
-    }
-
-    /// Opens the settings overlay over a snapshot of the shared config.
-    pub fn open_settings(&mut self) {
-        self.clear_inline_images();
-        let config = self
-            .deps
-            .config
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        self.input.settings = Some(SettingsPane::new(&config));
     }
 
     /// Resets the per-view state after the active tab or its position changes.
@@ -1210,27 +1162,6 @@ impl App {
             None => "trust copy focus cleared".to_string(),
         };
         self.set_status(text, Duration::from_secs(3));
-    }
-
-    /// Opens the `/` picker, rescanning the loader first.
-    ///
-    /// Only the main tab has slash-command UI; subagent tabs return without
-    /// opening anything.
-    pub fn open_skill_picker(&mut self) {
-        if self.active_tab != 0 {
-            return;
-        }
-        self.clear_inline_images();
-        let catalog = {
-            let mut loader = self
-                .deps
-                .skills
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.input.picker.open(&mut loader);
-            loader.catalog()
-        };
-        self.broadcast_skill_catalog(catalog);
     }
 
     /// Records the current skills catalog on every live runtime (main and
@@ -2423,10 +2354,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // The composer owns the terminal cursor while it is the active input.
     // Overlays that consume keystrokes suppress it; the autocomplete popup does
     // not, because typing continues in the composer underneath it.
-    let composer_focused = app.input.settings.is_none()
-        && !app.input.palette.open
-        && !app.input.mission.open
-        && !app.input.picker.open;
+    let composer_focused = app.input.composer_focused();
     if composer_focused {
         if let Some(position) = app.composer.textarea().rendered_cursor_position() {
             frame.set_cursor_position(position);
@@ -2900,10 +2828,7 @@ fn render_composer(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &mut App) {
         // Text mode mirrors the pixel rim: an idle composer keeps the neutral
         // steel border, focus moves it to the accent, and a running turn makes
         // it brighter still.
-        let focused = app.input.settings.is_none()
-            && !app.input.palette.open
-            && !app.input.mission.open
-            && !app.input.picker.open;
+        let focused = app.input.composer_focused();
         let border_style = if focused && app.active().is_busy() {
             theme::accent_bold()
         } else if focused {
@@ -3221,6 +3146,7 @@ fn skill_block_body(skill: &Skill) -> String {
 mod tests {
     use super::*;
     use crate::provider::{Provider, ProviderRequest, StreamEvent, ToolCall};
+    use crate::tui::inline_images::ZoomImage;
     use crate::tui::tab_session::TelemetrySeed;
     use crate::tui::transcript::{RetryCall, ToolCard};
     use crossterm::event::{
@@ -5694,53 +5620,254 @@ mod tests {
 
     #[test]
     fn input_owner_interface_owns_modal_dispatch_without_a_shell() {
-        use crate::tui::input::{Command, InputOwner};
+        use crate::tui::input::{Command, InputContext, InputOwner};
 
         let mut input = InputOwner::new(Autocomplete::new(PathBuf::from(".")));
+        let ctx = InputContext::default();
 
-        // The palette owns paste, keys, and pointer presses without a shell.
-        input.palette.open();
-        assert!(input.handle_paste("ignored"), "modal consumes paste");
+        // Modal transitions and dispatch decisions live on the owner and
+        // return commands; the shell's dispatcher applies them.
+        input.open_palette();
+        assert!(input.palette.open);
+        assert_eq!(input.handle_paste("ignored"), Command::None);
         assert_eq!(
-            input.handle_mouse(mouse_down(1, 1), None),
+            input.handle_mouse(mouse_down(1, 1), &InputContext::pointer(None)),
             Some(Command::None)
         );
         assert_eq!(
-            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &[]),
-            Some(Command::None)
+            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &ctx),
+            Some(Command::ClosePalette)
         );
-        assert!(!input.palette.open);
+        input.palette.close();
 
-        // Settings closes in the owner; picker owns paste and mouse too.
-        input.settings = Some(SettingsPane::new(&Config::default()));
+        input.open_settings(&Config::default());
+        assert!(input.settings.is_some());
         assert_eq!(
-            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &[]),
-            Some(Command::None)
-        );
-        assert!(input.settings.is_none());
-        input.picker.open = true;
-        assert!(input.handle_paste("ignored"));
-        assert_eq!(
-            input.handle_mouse(mouse_down(1, 1), None),
-            Some(Command::None)
+            input.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), &ctx),
+            Some(Command::CloseSettings)
         );
 
-        // Mission control navigation mutates owner state and emits the same
-        // command a card activation uses.
+        input.settings = None;
+        input.open_mission_control(2, 0);
+        assert!(input.mission.open);
         let first = AgentTab::new("first", "role").id;
         let second = AgentTab::new("second", "role").id;
-        input.picker.close();
-        input.mission.open(2, 0);
+        let tabs = [first, second];
+        let ctx = InputContext::keys(&tabs);
         assert_eq!(
-            input.handle_key(key(KeyCode::Down, KeyModifiers::NONE), &[first, second]),
-            Some(Command::None)
+            input.handle_key(key(KeyCode::Down, KeyModifiers::NONE), &ctx),
+            Some(Command::MissionMove(1))
         );
-        assert_eq!(input.mission.selected, 1);
         assert_eq!(
-            input.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), &[first, second]),
+            input.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), &ctx),
+            Some(Command::MissionCard(first))
+        );
+        input.mission.selected = 1;
+        assert_eq!(
+            input.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), &ctx),
             Some(Command::MissionCard(second))
         );
-        assert!(!input.mission.open);
+
+        input.picker.open = true;
+        assert_eq!(input.handle_paste("ignored"), Command::None);
+
+        let mut idle = InputOwner::new(Autocomplete::new(PathBuf::from(".")));
+        assert_eq!(
+            idle.handle_paste("hello"),
+            Command::PasteText("hello".to_string())
+        );
+    }
+
+    #[test]
+    fn modal_owner_decision_covers_autocomplete_and_zoom() {
+        use crate::tui::input::{InputKind, InputSurface};
+
+        let dir = file_tree();
+        let mut app = autocomplete_app(dir.path());
+        type_text(&mut app, "@s");
+        assert!(app.input.autocomplete.is_open());
+        assert_eq!(
+            app.input.modal_owner(InputKind::Key),
+            Some(InputSurface::Autocomplete)
+        );
+        assert_eq!(app.input.modal_owner(InputKind::Mouse), None);
+        assert_eq!(app.input.modal_owner(InputKind::Paste), None);
+
+        let mut app = sample_app();
+        let attachment = test_attachment(&app, "zoom-owner", 80, 40);
+        app.input.zoom = Some(ZoomImage::new(attachment));
+        assert_eq!(
+            app.input.modal_owner(InputKind::Key),
+            Some(InputSurface::Zoom)
+        );
+        assert_eq!(
+            app.input.modal_owner(InputKind::Mouse),
+            Some(InputSurface::Zoom)
+        );
+        assert_eq!(app.input.modal_owner(InputKind::Paste), None);
+    }
+
+    #[test]
+    fn skill_picker_does_not_own_mouse_so_mission_and_zoom_keep_baseline_priority() {
+        use crate::tui::input::{InputKind, InputSurface};
+
+        // Skill picker + zoom: zoom still owns the pointer click, and the
+        // picker stays open because it is not modal for the mouse.
+        let mut app = sample_app();
+        let attachment = test_attachment(&app, "picker-zoom-overlap", 80, 40);
+        app.input.picker.open = true;
+        app.input.zoom = Some(ZoomImage::new(attachment));
+        assert_eq!(
+            app.input.modal_owner(InputKind::Key),
+            Some(InputSurface::SkillPicker)
+        );
+        assert_eq!(
+            app.input.modal_owner(InputKind::Mouse),
+            Some(InputSurface::Zoom)
+        );
+        assert_eq!(
+            app.input.modal_owner(InputKind::Paste),
+            Some(InputSurface::SkillPicker)
+        );
+        assert_eq!(app.handle_mouse(mouse_down(40, 10)), AppAction::None);
+        assert!(!app.zoom_open(), "zoom click still closes the zoom overlay");
+        assert!(app.input.picker.open, "the picker never owns mouse input");
+
+        // Skill picker + mission control: mission still owns card clicks.
+        let mut app = sample_app();
+        let mut worker = AgentTab::new("worker", "subagent");
+        worker.session_mut().set_status(TabStatus::Done);
+        app.tabs.push(worker);
+        app.input.picker.open = true;
+        app.open_mission_control();
+        assert!(app.input.mission.open);
+        assert!(app.input.picker.open);
+        assert_eq!(
+            app.input.modal_owner(InputKind::Mouse),
+            Some(InputSurface::MissionControl)
+        );
+        let _ = draw(&mut app, 120, 40);
+        let rect = app.mission_card_rects[1].0;
+        app.handle_mouse(mouse_down(rect.x + 1, rect.y + 1));
+        assert_eq!(app.active_tab, 1, "mission card click still activates");
+        assert!(!app.input.mission.open);
+    }
+
+    #[test]
+    fn inline_input_mutations_are_commands_applied_without_terminal_effects() {
+        use crate::tui::input::Command;
+
+        let mut app = sample_app();
+        app.hover_tab_index = Some(0);
+        app.hover_tab_rect = Some(Rect::new(0, 0, 2, 1));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+            Command::None
+        );
+        assert_eq!(app.hover_tab_index, None);
+        assert_eq!(app.hover_tab_rect, None);
+
+        let _ = draw(&mut app, 120, 40);
+        app.transcript_focus = Some(0);
+        assert_eq!(
+            app.apply_command(Command::ClearTranscriptFocus),
+            Command::None
+        );
+        assert_eq!(app.transcript_focus, None);
+
+        let rect = app.tab_hitboxes[0].0;
+        assert_eq!(
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Command::None
+        );
+        assert!(app.hover_hitbox.is_some());
+        assert_eq!(app.hover_tab_index, Some(0));
+
+        assert_eq!(app.apply_command(Command::DismissHoverTab), Command::None);
+        assert_eq!(app.hover_tab_index, None);
+        app.tabs[0]
+            .session_mut()
+            .push_block(BlockKind::Assistant, "```rust\nlet x = 1;\n```".to_string());
+        let _ = draw(&mut app, 120, 40);
+        assert_eq!(
+            app.apply_command(Command::MoveTranscriptFocus(1)),
+            Command::None
+        );
+        assert!(app.transcript_focus.is_some());
+        assert_eq!(
+            app.apply_command(Command::ClearTranscriptFocus),
+            Command::None
+        );
+        assert_eq!(app.transcript_focus, None);
+        assert_eq!(
+            app.apply_command(Command::CycleTrustCopyFocus),
+            Command::None
+        );
+        assert!(app.trust_copy_focus.is_some());
+
+        // Selection and pending hitbox state also dispatch through commands.
+        app.selection.clear();
+        app.pending_hitbox = None;
+        let position = crate::tui::selection::Position::new(2, 3);
+        assert_eq!(
+            app.apply_command(Command::SelectionStart {
+                position: Some(position),
+                pending: None,
+            }),
+            Command::None
+        );
+        assert!(app.selection.dragging);
+        assert_eq!(app.apply_command(Command::SelectionFinish), Command::None);
+        assert!(!app.selection.dragging);
+        assert_eq!(
+            app.apply_command(Command::ClearPendingHitbox),
+            Command::None
+        );
+        assert!(app.pending_hitbox.is_none());
+
+        // Composer typing goes through the composer command and syncs the
+        // autocomplete without any terminal side effect.
+        let dir = file_tree();
+        let mut app = autocomplete_app(dir.path());
+        type_text(&mut app, "@s");
+        assert!(app.input.autocomplete.is_open());
+        let before = app.input.autocomplete.selected_index();
+        assert_eq!(
+            app.handle_key(key(KeyCode::Down, KeyModifiers::NONE)),
+            Command::None
+        );
+        assert_ne!(app.input.autocomplete.selected_index(), before);
+    }
+
+    #[test]
+    fn input_owner_exposes_frame_overlay_and_composer_predicates() {
+        use crate::tui::input::InputOwner;
+
+        let mut input = InputOwner::new(Autocomplete::new(PathBuf::from(".")));
+        assert!(!input.overlay_open());
+        assert!(input.composer_focused());
+        input.palette.open();
+        assert!(input.overlay_open());
+        assert!(!input.composer_focused());
+        input.palette.close();
+
+        // Zoom is an input overlay rendered on the shell, not a frame overlay.
+        input.zoom = Some(ZoomImage::new(test_attachment_for_owner()));
+        assert!(input
+            .modal_owner(crate::tui::input::InputKind::Mouse)
+            .is_some());
+        assert!(!input.overlay_open());
+        assert!(input.composer_focused());
+    }
+
+    fn test_attachment_for_owner() -> Attachment {
+        let app = sample_app();
+        test_attachment(&app, "owner-predicate", 10, 10)
     }
 
     fn mouse_down(column: u16, row: u16) -> MouseEvent {

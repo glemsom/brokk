@@ -1,15 +1,6 @@
-//! Modal input ownership and the single command seam.
+//! Input ownership and the single command seam.
 //!
-//! A single decision answers which modal surface owns terminal input for the
-//! current state. Key, mouse, and paste handlers consult this instead of each
-//! re-encoding the priority order. Keyboard shortcuts, palette entries, and
-//! hitbox activations all normalize to one [`Command`] value, applied in one
-//! place.
-//!
-//! [`InputOwner`] owns the modal state (settings, palette, mission control,
-//! skill picker, autocomplete, zoom) and the dispatch interface for key, mouse,
-//! and paste input. The shell keeps layout, rendering, and event-loop
-//! sequencing.
+//! See `docs/architecture.md` for the shared contract.
 
 use std::time::{Duration, Instant};
 
@@ -20,13 +11,13 @@ use ratatui::layout::Rect;
 
 use crate::attachment::{self, AttachmentOrigin, ClipboardPush};
 use crate::config::Config;
-use crate::skills::Skill;
+use crate::skills::{Skill, SkillLoader};
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::ComposerAction;
 use crate::tui::inline_images::ZoomImage;
 use crate::tui::mission::{MissionControl, ToastId};
 use crate::tui::palette::{CommandPalette, PaletteOutcome};
-use crate::tui::selection::selected_text;
+use crate::tui::selection::{selected_text, Position};
 use crate::tui::settings::{SettingsAction, SettingsPane};
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::tab_session::BlockKind;
@@ -36,13 +27,14 @@ use crate::tui::TabId;
 
 use super::{parse_skill_command, App};
 
-/// A modal surface that can take input away from the composer and transcript.
+/// A modal or anchored surface that can take input from the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputSurface {
     Settings,
     SkillPicker,
     CommandPalette,
     MissionControl,
+    Autocomplete,
     Zoom,
 }
 
@@ -52,6 +44,25 @@ pub enum InputKind {
     Key,
     Mouse,
     Paste,
+}
+
+/// Shell-supplied context for one input decision.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InputContext<'a> {
+    /// Stable tab identities in rail order, for mission-control commands.
+    pub tab_ids: &'a [TabId],
+    /// Resolved pointer hitbox, for modal pointer dispatch.
+    pub hit: Option<&'a Hitbox>,
+}
+
+impl<'a> InputContext<'a> {
+    pub fn keys(tab_ids: &'a [TabId]) -> Self {
+        Self { tab_ids, hit: None }
+    }
+
+    pub fn pointer(hit: Option<&'a Hitbox>) -> Self {
+        Self { tab_ids: &[], hit }
+    }
 }
 
 /// One command value produced by keyboard, palette, or hitbox input.
@@ -66,9 +77,14 @@ pub enum Command {
     Copy(String),
     CopyTrust(CopyField),
     Submit(String),
-    InvokeSkill { skill: Skill, args: String },
+    InvokeSkill {
+        skill: Skill,
+        args: String,
+    },
     OpenLink(LinkTarget),
-    ReadClipboard { mime_types: Vec<String> },
+    ReadClipboard {
+        mime_types: Vec<String>,
+    },
     NextTab,
     PreviousTab,
     MainTab,
@@ -86,6 +102,7 @@ pub enum Command {
     SaveSettings(Box<Config>),
     OpenPalette,
     ClosePalette,
+    PaletteRun(Box<Command>),
     OpenSkillPicker,
     CloseSkillPicker,
     SkillPickerCancel,
@@ -100,35 +117,69 @@ pub enum Command {
     PageUp,
     PageDown,
     ScrollRows(isize),
-    Expand { key: String },
-    Collapse { key: String },
-    Retry { call_id: String },
-    ZoomImage { id: String },
+    Expand {
+        key: String,
+    },
+    Collapse {
+        key: String,
+    },
+    Retry {
+        call_id: String,
+    },
+    ZoomImage {
+        id: String,
+    },
     CloseZoom,
     MissionCard(TabId),
     FocusToast(ToastId),
     InterruptTurn,
     QueueComposer,
+    ComposerKey(KeyEvent),
+    PasteText(String),
     AcceptAutocomplete,
     SyncAutocomplete,
     CloseAutocomplete,
+    AutocompleteMove(isize),
+    CycleTrustCopyFocus,
+    MoveTranscriptFocus(isize),
+    ClearTranscriptFocus,
+    DismissHoverTab,
+    MouseHover {
+        column: u16,
+        row: u16,
+    },
+    ActivateHitbox {
+        hit: Box<Hitbox>,
+        clear_pending: bool,
+    },
+    SelectionStart {
+        position: Option<Position>,
+        pending: Option<Box<Hitbox>>,
+    },
+    SelectionDrag {
+        position: Position,
+    },
+    SelectionFinish,
+    ClearPendingHitbox,
 }
 
-// Modal surfaces are normally mutually exclusive; these orders preserve the
-// established precedence if a test or a race opens two at once. Zoom is modal
-// only for pointer presses; keys still belong to the shell and paste passes
-// through (Esc closes zoom in the ordinary key path).
+// Precedence is encoded once here. Surfaces normally cannot overlap because
+// opening one closes the others; these orders preserve the baseline behavior
+// if they do. Autocomplete and zoom claim only their own keys, and mouse/paste
+// owners remain the established baseline sets (skill picker is keyboard/paste
+// modal only).
 const KEY_PRIORITY: &[InputSurface] = &[
     InputSurface::Settings,
     InputSurface::SkillPicker,
     InputSurface::CommandPalette,
     InputSurface::MissionControl,
+    InputSurface::Autocomplete,
+    InputSurface::Zoom,
 ];
 
 const MOUSE_PRIORITY: &[InputSurface] = &[
     InputSurface::CommandPalette,
     InputSurface::Settings,
-    InputSurface::SkillPicker,
     InputSurface::MissionControl,
     InputSurface::Zoom,
 ];
@@ -140,22 +191,15 @@ const PASTE_PRIORITY: &[InputSurface] = &[
     InputSurface::MissionControl,
 ];
 
-/// The modal and anchored-overlay state together with the dispatch interface
-/// that turns key, mouse, and paste input into [`Command`]s.
+/// Owns modal/overlay state and turns key, mouse, and paste input into
+/// [`Command`]s. The shell renders from this state and applies the commands.
 pub struct InputOwner {
-    /// Open settings overlay, if any.
     pub settings: Option<SettingsPane>,
-    /// `Ctrl+K` command palette.
     pub palette: CommandPalette,
-    /// `F3` mission-control overlay.
     pub mission: MissionControl,
-    /// `/` skill picker.
     pub picker: SkillPicker,
-    /// `@` file/folder picker anchored above the composer.
     pub autocomplete: Autocomplete,
-    /// Zoom overlay over one inline transcript image.
     pub zoom: Option<ZoomImage>,
-    /// Screen rectangle of the zoom overlay from the last frame.
     pub zoom_rect: Option<Rect>,
 }
 
@@ -172,10 +216,9 @@ impl InputOwner {
         }
     }
 
-    /// Returns the surface that owns `kind` input right now, if any.
+    /// The surface that owns `kind` input right now, if any.
     ///
-    /// Mouse wheel scrolling is resolved before this decision because it moves
-    /// the transcript even while an overlay is open.
+    /// Wheel scrolling is resolved before this decision in the shell.
     pub fn modal_owner(&self, kind: InputKind) -> Option<InputSurface> {
         let priority = match kind {
             InputKind::Key => KEY_PRIORITY,
@@ -194,11 +237,15 @@ impl InputOwner {
             InputSurface::SkillPicker => self.picker.open,
             InputSurface::CommandPalette => self.palette.open,
             InputSurface::MissionControl => self.mission.open,
+            InputSurface::Autocomplete => self.autocomplete.is_open(),
             InputSurface::Zoom => self.zoom.is_some(),
         }
     }
 
-    /// Whether any modal or anchored overlay owns the frame right now.
+    /// Whether a frame-dimming overlay owns the shell frame.
+    ///
+    /// Zoom is an input overlay rendered on the shell, not a frame-dimming
+    /// overlay, so it is excluded here.
     pub fn overlay_open(&self) -> bool {
         self.settings.is_some()
             || self.palette.open
@@ -207,7 +254,11 @@ impl InputOwner {
             || self.autocomplete.is_open()
     }
 
-    /// Closes the zoom overlay and reports whether it was open.
+    /// Whether the composer (and the inline transcript beneath it) is unobscured.
+    pub fn composer_focused(&self) -> bool {
+        self.settings.is_none() && !self.palette.open && !self.mission.open && !self.picker.open
+    }
+
     pub fn close_zoom(&mut self) -> bool {
         if self.zoom.take().is_some() {
             self.zoom_rect = None;
@@ -217,63 +268,81 @@ impl InputOwner {
         }
     }
 
-    /// Returns true when a modal surface consumed this paste.
-    pub fn handle_paste(&mut self, _text: &str) -> bool {
-        self.modal_owner(InputKind::Paste).is_some()
+    pub fn open_settings(&mut self, config: &Config) {
+        self.close_zoom();
+        self.settings = Some(SettingsPane::new(config));
     }
 
-    /// Handles a key press owned by a modal surface.
+    pub fn open_palette(&mut self) {
+        self.autocomplete.close();
+        self.close_zoom();
+        self.palette.open();
+    }
+
+    pub fn open_mission_control(&mut self, tab_count: usize, active_tab: usize) {
+        self.autocomplete.close();
+        self.close_zoom();
+        self.mission.open(tab_count, active_tab);
+    }
+
+    pub fn open_skill_picker(&mut self, loader: &mut SkillLoader) {
+        self.close_zoom();
+        self.picker.open(loader);
+    }
+
+    pub fn open_zoom(&mut self, attachment: crate::attachment::Attachment) {
+        self.zoom = Some(ZoomImage::new(attachment));
+        self.zoom_rect = None;
+    }
+
+    /// Routes a paste payload into a command, or consumes it under a modal.
+    pub fn handle_paste(&mut self, text: &str) -> Command {
+        if self.modal_owner(InputKind::Paste).is_some() {
+            Command::None
+        } else {
+            Command::PasteText(text.to_string())
+        }
+    }
+
+    /// Dispatches a key press owned by a modal surface.
     ///
-    /// Returns `None` when no modal owns keys (the shell's ordinary key path
-    /// should run), or `Some(command)` when the modal consumed the key.
-    pub fn handle_key(&mut self, key: KeyEvent, tab_ids: &[TabId]) -> Option<Command> {
+    /// `None` means the surface lets this key pass through to the shell
+    /// (autocomplete navigation claims only its own keys; zoom claims Esc).
+    pub fn handle_key(&mut self, key: KeyEvent, ctx: &InputContext<'_>) -> Option<Command> {
         let owner = self.modal_owner(InputKind::Key)?;
-        let command = match owner {
+        match owner {
             InputSurface::Settings => {
                 let action = self.settings.as_mut().map(|pane| pane.handle_key(key));
-                self.settings_command(action)
+                Some(self.settings_command(action))
             }
-            InputSurface::SkillPicker => match self.picker.handle_key(key) {
+            InputSurface::SkillPicker => Some(match self.picker.handle_key(key) {
                 PickerAction::None => Command::None,
-                PickerAction::Cancel => {
-                    self.picker.close();
-                    Command::SkillPickerCancel
-                }
-                PickerAction::Select(name) => {
-                    self.picker.close();
-                    Command::SkillPickerSelect(name)
-                }
-                PickerAction::Unknown(query) => {
-                    self.picker.close();
-                    Command::SkillPickerUnknown(query)
-                }
-            },
-            InputSurface::CommandPalette => match self.palette.handle_key(key) {
+                PickerAction::Cancel => Command::SkillPickerCancel,
+                PickerAction::Select(name) => Command::SkillPickerSelect(name),
+                PickerAction::Unknown(query) => Command::SkillPickerUnknown(query),
+            }),
+            InputSurface::CommandPalette => Some(match self.palette.handle_key(key) {
                 PaletteOutcome::None => Command::None,
-                PaletteOutcome::Close => {
-                    self.palette.close();
-                    Command::None
+                PaletteOutcome::Close => Command::ClosePalette,
+                PaletteOutcome::Run(action) => Command::PaletteRun(Box::new(action)),
+            }),
+            InputSurface::MissionControl => Some(self.handle_mission_key(key, ctx.tab_ids)),
+            InputSurface::Autocomplete => self.handle_autocomplete_key(key),
+            InputSurface::Zoom => {
+                if key.code == KeyCode::Esc {
+                    Some(Command::CloseZoom)
+                } else {
+                    None
                 }
-                PaletteOutcome::Run(action) => {
-                    self.palette.close();
-                    action
-                }
-            },
-            InputSurface::MissionControl => self.handle_mission_key(key, tab_ids),
-            InputSurface::Zoom => Command::None,
-        };
-        Some(command)
+            }
+        }
     }
 
-    /// Handles a mouse event owned by a modal surface.
-    ///
-    /// `hit` is the resolved interaction hitbox at the pointer, if any. Returns
-    /// `None` when no modal surface owns pointer presses, or `Some(command)`
-    /// when the press was consumed.
-    pub fn handle_mouse(&mut self, mouse: MouseEvent, hit: Option<&Hitbox>) -> Option<Command> {
+    /// Dispatches a pointer event owned by a modal surface.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, ctx: &InputContext<'_>) -> Option<Command> {
         let owner = self.modal_owner(InputKind::Mouse)?;
         let command = match owner {
-            InputSurface::CommandPalette | InputSurface::SkillPicker => Command::None,
+            InputSurface::CommandPalette => Command::None,
             InputSurface::Settings => {
                 let action = self.settings.as_mut().map(|pane| pane.handle_mouse(mouse));
                 self.settings_command(action)
@@ -282,33 +351,47 @@ impl InputOwner {
                 if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
                     Command::None
                 } else {
-                    match hit.map(|hit| &hit.action) {
-                        Some(Command::MissionCard(id)) => {
-                            let id = *id;
-                            self.mission.close();
-                            Command::MissionCard(id)
-                        }
-                        Some(action @ Command::CloseTab(_)) => action.clone(),
+                    match ctx.hit.map(|hit| &hit.action) {
+                        Some(Command::MissionCard(id)) => Command::MissionCard(*id),
+                        Some(Command::CloseTab(id)) => Command::CloseTab(*id),
                         _ => Command::None,
                     }
                 }
             }
             InputSurface::Zoom => {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                    self.close_zoom();
+                    Command::CloseZoom
+                } else {
+                    Command::None
                 }
-                Command::None
             }
+            InputSurface::SkillPicker | InputSurface::Autocomplete => Command::None,
         };
         Some(command)
     }
 
+    fn handle_autocomplete_key(&self, key: KeyEvent) -> Option<Command> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => Some(Command::CloseAutocomplete),
+            KeyCode::Up => Some(Command::AutocompleteMove(-1)),
+            KeyCode::Down => Some(Command::AutocompleteMove(1)),
+            KeyCode::Char('p') if ctrl => Some(Command::AutocompleteMove(-1)),
+            KeyCode::Char('n') if ctrl => Some(Command::AutocompleteMove(1)),
+            KeyCode::Tab => Some(Command::AcceptAutocomplete),
+            KeyCode::Enter
+                if !key.modifiers.contains(KeyModifiers::SHIFT)
+                    && self.autocomplete.selected_match().is_some() =>
+            {
+                Some(Command::AcceptAutocomplete)
+            }
+            _ => None,
+        }
+    }
+
     fn settings_command(&mut self, action: Option<SettingsAction>) -> Command {
         match action {
-            Some(SettingsAction::Close) => {
-                self.settings = None;
-                Command::None
-            }
+            Some(SettingsAction::Close) => Command::CloseSettings,
             Some(SettingsAction::Save(config)) => Command::SaveSettings(config),
             Some(SettingsAction::None) | None => Command::None,
         }
@@ -316,39 +399,18 @@ impl InputOwner {
 
     fn handle_mission_key(&mut self, key: KeyEvent, tab_ids: &[TabId]) -> Command {
         match key.code {
-            KeyCode::Esc | KeyCode::F(3) => {
-                self.mission.close();
-                Command::None
-            }
-            KeyCode::Up | KeyCode::Char('p') => {
-                self.mission.move_selection(-1, tab_ids.len());
-                Command::None
-            }
-            KeyCode::Down | KeyCode::Char('n') => {
-                self.mission.move_selection(1, tab_ids.len());
-                Command::None
-            }
-            KeyCode::Home => {
-                self.mission.selected = 0;
-                Command::None
-            }
-            KeyCode::End => {
-                self.mission.selected = tab_ids.len().saturating_sub(1);
-                Command::None
-            }
-            KeyCode::Enter => {
-                let command = self
-                    .mission
-                    .selected_tab(tab_ids.len())
-                    .and_then(|index| tab_ids.get(index))
-                    .copied()
-                    .map(Command::MissionCard)
-                    .unwrap_or(Command::None);
-                if command != Command::None {
-                    self.mission.close();
-                }
-                command
-            }
+            KeyCode::Esc | KeyCode::F(3) => Command::CloseMission,
+            KeyCode::Up | KeyCode::Char('p') => Command::MissionMove(-1),
+            KeyCode::Down | KeyCode::Char('n') => Command::MissionMove(1),
+            KeyCode::Home => Command::MissionHome,
+            KeyCode::End => Command::MissionEnd,
+            KeyCode::Enter => self
+                .mission
+                .selected_tab(tab_ids.len())
+                .and_then(|index| tab_ids.get(index))
+                .copied()
+                .map(Command::MissionCard)
+                .unwrap_or(Command::None),
             KeyCode::Char('X') => Command::CloseFinishedTabs,
             KeyCode::Char('x') | KeyCode::Delete => self
                 .mission
@@ -363,6 +425,71 @@ impl InputOwner {
 }
 
 impl App {
+    pub fn open_settings(&mut self) {
+        self.clear_inline_images();
+        let config = self
+            .deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        self.input.open_settings(&config);
+    }
+
+    pub fn open_mission_control(&mut self) {
+        self.clear_inline_images();
+        self.toasts.set_hover(None, Instant::now());
+        self.input
+            .open_mission_control(self.tabs.len(), self.active_tab);
+    }
+
+    pub fn close_mission_control(&mut self) {
+        self.input.mission.close();
+    }
+
+    pub fn open_skill_picker(&mut self) {
+        if self.active_tab != 0 {
+            return;
+        }
+        self.clear_inline_images();
+        let catalog = {
+            let mut loader = self
+                .deps
+                .skills
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.input.open_skill_picker(&mut loader);
+            loader.catalog()
+        };
+        self.broadcast_skill_catalog(catalog);
+    }
+
+    pub fn open_zoom(&mut self, id: &str) -> bool {
+        let attachment = self
+            .active()
+            .transcript_snapshot()
+            .find_attachment(id)
+            .cloned();
+        match attachment {
+            Some(attachment) => {
+                self.input.open_zoom(attachment);
+                true
+            }
+            None => {
+                self.set_status("image is no longer available", Duration::from_secs(3));
+                false
+            }
+        }
+    }
+
+    pub fn close_zoom(&mut self) {
+        self.input.close_zoom();
+    }
+
+    pub fn zoom_open(&self) -> bool {
+        self.input.zoom.is_some()
+    }
+
     /// Applies one command's state transitions and returns the residual
     /// terminal/async side effect for the shell, if any.
     pub fn apply_command(&mut self, command: Command) -> Command {
@@ -475,14 +602,17 @@ impl App {
                 None
             }
             OpenPalette => {
-                self.input.autocomplete.close();
                 self.clear_inline_images();
-                self.input.palette.open();
+                self.input.open_palette();
                 None
             }
             ClosePalette => {
                 self.input.palette.close();
                 None
+            }
+            PaletteRun(action) => {
+                let _ = self.apply_command(ClosePalette);
+                self.apply_command(*action)
             }
             OpenSkillPicker => {
                 self.open_skill_picker();
@@ -612,6 +742,11 @@ impl App {
                 }
                 None
             }
+            ComposerKey(key) => match self.composer.handle_key(key) {
+                ComposerAction::Handled => self.apply_command(SyncAutocomplete),
+                ComposerAction::Submit(text) => self.apply_command(Submit(text)),
+            },
+            PasteText(text) => self.apply_paste_text(&text),
             AcceptAutocomplete => {
                 self.accept_autocomplete();
                 None
@@ -624,13 +759,133 @@ impl App {
                 self.input.autocomplete.close();
                 None
             }
+            AutocompleteMove(delta) => {
+                self.input.autocomplete.move_selection(delta);
+                None
+            }
+            CycleTrustCopyFocus => {
+                self.cycle_trust_copy_focus();
+                None
+            }
+            MoveTranscriptFocus(delta) => {
+                self.move_transcript_focus(delta);
+                None
+            }
+            ClearTranscriptFocus => {
+                self.transcript_focus = Option::None;
+                None
+            }
+            DismissHoverTab => {
+                self.hover_tab_index = Option::None;
+                self.hover_tab_rect = Option::None;
+                None
+            }
+            MouseHover { column, row } => {
+                self.hover_toast_at(column, row, Instant::now());
+                let hit = self.interaction.hit(column, row).cloned();
+                self.hover_hitbox = hit.clone();
+                if let Some((id, rect)) = hit.as_ref().and_then(|hit| match &hit.action {
+                    HitboxAction::ActivateTab(id) => Some((*id, hit.rect)),
+                    _ => Option::None,
+                }) {
+                    self.hover_tab_index = self.tab_index(id);
+                    self.hover_tab_rect = Some(rect);
+                } else {
+                    self.hover_tab_index = Option::None;
+                    self.hover_tab_rect = Option::None;
+                }
+                None
+            }
+            ActivateHitbox { hit, clear_pending } => {
+                if clear_pending {
+                    self.pending_hitbox = Option::None;
+                }
+                let command = match &hit.action {
+                    HitboxAction::Copy(value) => self
+                        .trust_copy_hitboxes
+                        .iter()
+                        .find(|copy| copy.rect == hit.rect && copy.value == *value)
+                        .map(|copy| Command::CopyTrust(copy.field))
+                        .unwrap_or_else(|| Command::Copy(value.clone())),
+                    action => action.clone(),
+                };
+                self.apply_command(command)
+            }
+            SelectionStart { position, pending } => {
+                self.pending_hitbox = pending.map(|hit| *hit);
+                match position {
+                    Some(position) => self.selection.start(position),
+                    Option::None => self.selection.clear(),
+                }
+                None
+            }
+            SelectionDrag { position } => {
+                if self.selection.dragging && self.layout.main_inner.width > 0 {
+                    self.selection.drag_to(position);
+                    self.pending_hitbox = Option::None;
+                }
+                None
+            }
+            SelectionFinish => {
+                self.selection.finish();
+                let text = selected_text(&self.rendered_rows, &self.selection);
+                if !text.is_empty() {
+                    self.pending_hitbox = Option::None;
+                    return self.apply_command(Copy(text));
+                }
+                if let Some(hit) = self.pending_hitbox.take() {
+                    return self.activate_hitbox(&hit);
+                }
+                None
+            }
+            ClearPendingHitbox => {
+                self.pending_hitbox = Option::None;
+                None
+            }
         }
+    }
+
+    fn apply_paste_text(&mut self, text: &str) -> Command {
+        if let Some(drop) = attachment::normalize_drop_paths(text) {
+            if drop.paths.is_empty() && drop.explicit {
+                self.set_status(
+                    format!(
+                        "dropped file is not a supported image — use PNG, JPEG, GIF, or WebP · {}",
+                        attachment::LIMITS_HINT
+                    ),
+                    Duration::from_secs(5),
+                );
+                return Command::None;
+            }
+            let _ = self.attach_image_paths(&drop.paths, AttachmentOrigin::DragDrop);
+            return Command::None;
+        }
+        match self.clipboard.push(text) {
+            ClipboardPush::Ignored => {}
+            ClipboardPush::Pending => return Command::None,
+            ClipboardPush::Complete(clipboard) => {
+                let mime = clipboard.mime.as_deref();
+                if mime.is_some_and(|mime| mime.starts_with("image/")) {
+                    let _ = self.attach_image_bytes(&clipboard.data, mime);
+                } else {
+                    self.composer
+                        .insert_text(&String::from_utf8_lossy(&clipboard.data));
+                    let _ = self.apply_command(Command::SyncAutocomplete);
+                }
+                return Command::None;
+            }
+            ClipboardPush::Error(error) => {
+                self.set_status(format!("clipboard: {error}"), Duration::from_secs(5));
+                return Command::None;
+            }
+        }
+        self.composer.insert_text(text);
+        let _ = self.apply_command(Command::SyncAutocomplete);
+        Command::None
     }
 
     fn apply_submit(&mut self, text: String) -> Command {
         self.input.autocomplete.close();
-        // Slash commands are a main-tab affordance. A subagent tab sends
-        // `/...` literally as follow-up text.
         if self.active_tab == 0 && self.attachments.is_empty() {
             if let Some((name, args)) = parse_skill_command(&text) {
                 return match self.resolve_skill(name) {
@@ -740,22 +995,24 @@ impl App {
             return self.apply_command(C::Quit);
         }
 
-        if self.input.modal_owner(InputKind::Key).is_some() {
-            let tab_ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
-            let command = self.input.handle_key(key, &tab_ids).unwrap_or(C::None);
-            return self.apply_command(command);
+        let owner = self.input.modal_owner(InputKind::Key);
+        if let Some(surface) = owner {
+            if surface != InputSurface::Zoom {
+                let tab_ids: Vec<TabId> = self.tabs.iter().map(|tab| tab.id).collect();
+                let ctx = InputContext::keys(&tab_ids);
+                if let Some(command) = self.input.handle_key(key, &ctx) {
+                    return self.apply_command(command);
+                }
+            }
         }
         if key.code == KeyCode::F(3) {
             return self.apply_command(C::MissionControl);
         }
 
-        // Ordinary keys are composed in the composer.
         if key.code == KeyCode::Char('k') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return self.apply_command(C::OpenPalette);
         }
 
-        // Ctrl+V explicitly requests clipboard image data from the terminal.
-        // Bracketed text paste stays on the ordinary paste path.
         if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return self.apply_command(C::ReadClipboard {
                 mime_types: vec![
@@ -767,46 +1024,8 @@ impl App {
             });
         }
 
-        // Ctrl+X removes the most recently attached image. It is always
-        // consumed so the control key never leaks into the textarea.
         if key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return self.apply_command(C::RemoveAttachment);
-        }
-
-        // The `@` popup owns navigation/acceptance keys while it is open.
-        if self.input.autocomplete.is_open() {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            match key.code {
-                KeyCode::Esc => {
-                    return self.apply_command(C::CloseAutocomplete);
-                }
-                KeyCode::Up => {
-                    self.input.autocomplete.move_selection(-1);
-                    return C::None;
-                }
-                KeyCode::Down => {
-                    self.input.autocomplete.move_selection(1);
-                    return C::None;
-                }
-                KeyCode::Char('p') if ctrl => {
-                    self.input.autocomplete.move_selection(-1);
-                    return C::None;
-                }
-                KeyCode::Char('n') if ctrl => {
-                    self.input.autocomplete.move_selection(1);
-                    return C::None;
-                }
-                KeyCode::Tab => {
-                    return self.apply_command(C::AcceptAutocomplete);
-                }
-                KeyCode::Enter
-                    if !key.modifiers.contains(KeyModifiers::SHIFT)
-                        && self.input.autocomplete.selected_match().is_some() =>
-                {
-                    return self.apply_command(C::AcceptAutocomplete);
-                }
-                _ => {}
-            }
         }
 
         if key.code == KeyCode::F(2)
@@ -815,43 +1034,32 @@ impl App {
             return self.apply_command(C::Settings);
         }
 
-        // Tooltips and transcript keyboard focus are dismissed before any
-        // global shortcut runs, so Esc never interrupts a turn just to close
-        // a hover affordance.
         if key.code == KeyCode::Esc {
             if self.hover_tab_index.is_some() || self.hover_tab_rect.is_some() {
-                self.hover_tab_index = None;
-                self.hover_tab_rect = None;
-                return C::None;
+                return self.apply_command(C::DismissHoverTab);
             }
             if self.transcript_focus.is_some() {
-                self.transcript_focus = None;
-                return C::None;
+                return self.apply_command(C::ClearTranscriptFocus);
             }
         }
 
-        // Alt+Left/Right walks interactive transcript controls. The composer
-        // only sees ordinary text keys, so typing still works while focused.
         if key.modifiers.contains(KeyModifiers::ALT) {
             match key.code {
                 KeyCode::Left => {
-                    self.move_transcript_focus(-1);
-                    return C::None;
+                    return self.apply_command(C::MoveTranscriptFocus(-1));
                 }
                 KeyCode::Right => {
-                    self.move_transcript_focus(1);
-                    return C::None;
+                    return self.apply_command(C::MoveTranscriptFocus(1));
                 }
                 _ => {}
             }
         }
 
-        // Enter activates the focused transcript control instead of submitting.
         if key.code == KeyCode::Enter && self.transcript_focus.is_some() {
             if let Some(hit) = self.focused_transcript_hitbox() {
                 return self.activate_hitbox(&hit);
             }
-            self.transcript_focus = None;
+            let _ = self.apply_command(C::ClearTranscriptFocus);
         }
 
         match key.code {
@@ -871,8 +1079,7 @@ impl App {
                 return self.apply_command(C::MainTab);
             }
             KeyCode::F(6) => {
-                self.cycle_trust_copy_focus();
-                return C::None;
+                return self.apply_command(C::CycleTrustCopyFocus);
             }
             KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(field) = self.trust_copy_focus {
@@ -890,7 +1097,7 @@ impl App {
                 return self.apply_command(C::PreviousTab);
             }
             KeyCode::Esc => {
-                if self.input.zoom.is_some() {
+                if owner == Some(InputSurface::Zoom) {
                     return self.apply_command(C::CloseZoom);
                 }
                 return self.apply_command(C::InterruptTurn);
@@ -898,8 +1105,6 @@ impl App {
             _ => {}
         }
 
-        // `/` at the start of an empty composer opens the skill picker — but
-        // only on the main tab. On subagent tabs `/` is ordinary text.
         if self.active_tab == 0
             && key.code == KeyCode::Char('/')
             && key.modifiers.is_empty()
@@ -908,8 +1113,6 @@ impl App {
             return self.apply_command(C::OpenSkillPicker);
         }
 
-        // Never start a second concurrent turn: queue the message and let the
-        // tab's `Done` event dispatch it.
         if key.code == KeyCode::Enter
             && !key.modifiers.contains(KeyModifiers::SHIFT)
             && self.active().is_busy()
@@ -917,176 +1120,87 @@ impl App {
             return self.apply_command(C::QueueComposer);
         }
 
-        match self.composer.handle_key(key) {
-            ComposerAction::Handled => self.apply_command(C::SyncAutocomplete),
-            ComposerAction::Submit(text) => self.apply_command(C::Submit(text)),
-        }
+        self.apply_command(C::ComposerKey(key))
     }
 
-    /// Handles a bracketed paste.
-    ///
-    /// Kitty clipboard replies are chunked `OSC 5522` packets; image chunks are
-    /// stored as attachments, and anything else remains ordinary text paste.
     pub fn handle_paste(&mut self, text: &str) {
-        // A modal surface owns the input channel: pasted text must not land
-        // in the composer or in a modal's own text while it is open.
-        if self.input.handle_paste(text) {
-            return;
-        }
-        // Terminals that advertise drag-and-drop deliver a path or `file://` URL
-        // as a bracketed paste. Route it through the same validation/storage
-        // path as a clipboard image instead of inserting the raw path as text.
-        if let Some(drop) = attachment::normalize_drop_paths(text) {
-            if drop.paths.is_empty() && drop.explicit {
-                self.set_status(
-                    format!(
-                        "dropped file is not a supported image — use PNG, JPEG, GIF, or WebP · {}",
-                        attachment::LIMITS_HINT
-                    ),
-                    Duration::from_secs(5),
-                );
-                return;
-            }
-            let _ = self.attach_image_paths(&drop.paths, AttachmentOrigin::DragDrop);
-            return;
-        }
-        match self.clipboard.push(text) {
-            ClipboardPush::Ignored => {}
-            ClipboardPush::Pending => return,
-            ClipboardPush::Complete(clipboard) => {
-                let mime = clipboard.mime.as_deref();
-                if mime.is_some_and(|mime| mime.starts_with("image/")) {
-                    let _ = self.attach_image_bytes(&clipboard.data, mime);
-                } else {
-                    // A text/plain clipboard reply is still a normal paste.
-                    self.composer
-                        .insert_text(&String::from_utf8_lossy(&clipboard.data));
-                    self.sync_autocomplete();
-                }
-                return;
-            }
-            ClipboardPush::Error(error) => {
-                self.set_status(format!("clipboard: {error}"), Duration::from_secs(5));
-                return;
-            }
-        }
-        self.composer.insert_text(text);
-        self.sync_autocomplete();
+        let command = self.input.handle_paste(text);
+        let _ = self.apply_command(command);
     }
 
-    /// Handles one mouse event.
-    ///
-    /// Resolution order is explicit: a mouse wheel is resolved first and scrolls
-    /// the active tab's transcript wherever the pointer lands, so it still works
-    /// with an open overlay; then an overlay owns the frame for every other press;
-    /// then the shared interaction registry resolves active controls and
-    /// transcript hitboxes by precedence. Drag-selection starts only on a press,
-    /// never on hover, and a drag always copies instead of activating a
-    /// transcript hitbox under the pointer.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Command {
-        // The wheel is the pointer form of PgUp/PgDn and is resolved before every
-        // overlay: it scrolls the active tab's transcript wherever the pointer
-        // lands, so a wheel over mission control, settings, or the palette still
-        // scrolls. It never starts a selection and never activates the control
-        // under the pointer. A notch moves [`WHEEL_SCROLL_ROWS`] rows; scrolling
-        // away from the tail detaches the view and reaching the tail re-attaches
-        // it through [`App::scroll_by`], the rule PgUp/PgDn already follow.
         if let Some(delta) = super::wheel_delta(mouse.kind) {
             return self.apply_command(Command::ScrollRows(delta * super::WHEEL_SCROLL_ROWS));
         }
-        let modal_hit = self.interaction.hit(mouse.column, mouse.row).cloned();
-        if let Some(command) = self.input.handle_mouse(mouse, modal_hit.as_ref()) {
+        let modal_hit = if self.input.modal_owner(InputKind::Mouse).is_some() {
+            self.interaction.hit(mouse.column, mouse.row).cloned()
+        } else {
+            None
+        };
+        let ctx = InputContext::pointer(modal_hit.as_ref());
+        if let Some(command) = self.input.handle_mouse(mouse, &ctx) {
             return self.apply_command(command);
         }
 
         let layout = self.layout;
         let point = (mouse.column, mouse.row).into();
         match mouse.kind {
-            MouseEventKind::Moved => {
-                // Hover is visual only. It updates highlight/tooltip state and
-                // never starts selection or captures the drag.
-                self.hover_toast_at(mouse.column, mouse.row, Instant::now());
-                let hit = self.interaction.hit(mouse.column, mouse.row).cloned();
-                self.hover_hitbox = hit.clone();
-                if let Some((id, rect)) = hit.as_ref().and_then(|hit| match &hit.action {
-                    HitboxAction::ActivateTab(id) => Some((*id, hit.rect)),
-                    _ => None,
-                }) {
-                    self.hover_tab_index = self.tab_index(id);
-                    self.hover_tab_rect = Some(rect);
-                } else {
-                    self.hover_tab_index = None;
-                    self.hover_tab_rect = None;
-                }
-                return Command::None;
-            }
+            MouseEventKind::Moved => self.apply_command(Command::MouseHover {
+                column: mouse.column,
+                row: mouse.row,
+            }),
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(hit) = self.interaction.hit(mouse.column, mouse.row).cloned() {
                     if hit.priority <= PRIORITY_TRANSCRIPT {
-                        // A transcript hitbox is activated on release so a
-                        // drag that starts on it still selects text.
-                        self.pending_hitbox = None;
                         if layout.main_inner.contains(point) {
-                            let pos = self.position_at(mouse.column, mouse.row);
-                            self.selection.start(pos);
-                            self.pending_hitbox = Some(hit);
+                            let position = self.position_at(mouse.column, mouse.row);
+                            self.apply_command(Command::SelectionStart {
+                                position: Some(position),
+                                pending: Some(Box::new(hit)),
+                            })
                         } else {
-                            self.selection.clear();
+                            self.apply_command(Command::SelectionStart {
+                                position: None,
+                                pending: None,
+                            })
                         }
                     } else {
-                        self.pending_hitbox = None;
-                        return self.activate_hitbox(&hit);
+                        self.apply_command(Command::ActivateHitbox {
+                            hit: Box::new(hit),
+                            clear_pending: true,
+                        })
                     }
                 } else if layout.main_inner.contains(point) {
-                    self.pending_hitbox = None;
-                    let pos = self.position_at(mouse.column, mouse.row);
-                    self.selection.start(pos);
+                    let position = self.position_at(mouse.column, mouse.row);
+                    self.apply_command(Command::SelectionStart {
+                        position: Some(position),
+                        pending: None,
+                    })
                 } else {
-                    self.pending_hitbox = None;
-                    self.selection.clear();
+                    self.apply_command(Command::SelectionStart {
+                        position: None,
+                        pending: None,
+                    })
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.selection.dragging && layout.main_inner.width > 0 {
-                    let pos = self.position_at_clamped(mouse.column, mouse.row);
-                    self.selection.drag_to(pos);
-                    self.pending_hitbox = None;
-                }
+                let position = self.position_at_clamped(mouse.column, mouse.row);
+                self.apply_command(Command::SelectionDrag { position })
             }
             MouseEventKind::Up(MouseButton::Left) if self.selection.dragging => {
-                self.selection.finish();
-                let text = selected_text(&self.rendered_rows, &self.selection);
-                if !text.is_empty() {
-                    self.pending_hitbox = None;
-                    return self.apply_command(Command::Copy(text));
-                }
-                // A press with no drag over a transcript hitbox activates it.
-                if let Some(hit) = self.pending_hitbox.take() {
-                    return self.activate_hitbox(&hit);
-                }
+                self.apply_command(Command::SelectionFinish)
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                self.pending_hitbox = None;
+                self.apply_command(Command::ClearPendingHitbox)
             }
-            _ => {}
+            _ => Command::None,
         }
-        Command::None
     }
 
     pub(crate) fn activate_hitbox(&mut self, hit: &Hitbox) -> Command {
-        let command = match &hit.action {
-            HitboxAction::Copy(value) => {
-                match self
-                    .trust_copy_hitboxes
-                    .iter()
-                    .find(|copy| copy.rect == hit.rect && copy.value == *value)
-                {
-                    Some(copy) => Command::CopyTrust(copy.field),
-                    None => Command::Copy(value.clone()),
-                }
-            }
-            action => action.clone(),
-        };
-        self.apply_command(command)
+        self.apply_command(Command::ActivateHitbox {
+            hit: Box::new(hit.clone()),
+            clear_pending: false,
+        })
     }
 }

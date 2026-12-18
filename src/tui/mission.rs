@@ -514,19 +514,6 @@ fn fit(text: &str, width: usize) -> String {
 }
 
 impl App {
-    /// Opens mission control over the current tabs.
-    pub fn open_mission_control(&mut self) {
-        self.input.autocomplete.close();
-        self.clear_inline_images();
-        self.toasts.set_hover(None, Instant::now());
-        self.input.mission.open(self.tabs.len(), self.active_tab);
-    }
-
-    /// Closes mission control.
-    pub fn close_mission_control(&mut self) {
-        self.input.mission.close();
-    }
-
     /// The card list for the current tabs/trust state.
     pub fn mission_cards(&self) -> Vec<MissionCard> {
         cards(&self.tabs)

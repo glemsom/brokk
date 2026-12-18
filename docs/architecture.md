@@ -1462,25 +1462,43 @@ pub struct InputOwner {
 }
 impl InputOwner {
     pub fn modal_owner(&self, kind: InputKind) -> Option<InputSurface>;
-    pub fn overlay_open(&self) -> bool;
-    pub fn handle_key(&mut self, key: KeyEvent, tab_ids: &[TabId]) -> Option<Command>;
-    pub fn handle_mouse(&mut self, mouse: MouseEvent, hit: Option<&Hitbox>) -> Option<Command>;
-    pub fn handle_paste(&mut self, text: &str) -> bool; // true when consumed
+    pub fn overlay_open(&self) -> bool;       // frame-dimming overlays; not zoom
+    pub fn composer_focused(&self) -> bool;   // same unobscured-shell predicate
+    pub fn open_settings(&mut self, config: &Config);
+    pub fn open_palette(&mut self);
+    pub fn open_mission_control(&mut self, tab_count: usize, active_tab: usize);
+    pub fn open_skill_picker(&mut self, loader: &mut SkillLoader);
+    pub fn open_zoom(&mut self, attachment: Attachment);
+    pub fn handle_key(&mut self, key: KeyEvent, ctx: &InputContext<'_>) -> Option<Command>;
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, ctx: &InputContext<'_>) -> Option<Command>;
+    pub fn handle_paste(&mut self, text: &str) -> Command; // None consumed, PasteText forwarded
 }
 ```
 
-  The priority order lives in that one owner (settings, skill picker, command
-  palette, mission control for keys/paste; palette, settings, skill picker,
-  mission control, zoom for mouse presses), and every modality consults it
-  instead of re-encoding the ladder. Mouse wheel scrolling is the deliberate
-  exception and still moves the active transcript while an overlay is open.
-  Paste is consumed whenever settings, mission control, the skill picker, or
-  the palette owns input, so pasted text never leaks into the composer. Modal
-  behavior is testable directly through `InputOwner` without constructing a
-  shell, and the existing `App` input tests exercise the same interface.
+  `InputContext` carries the shell-owned `tab_ids` and resolved pointer `hitbox`
+  so dispatch decisions stay in `tui/input.rs`. The priority order lives in that
+  one owner: settings, skill picker, command palette, mission control,
+  autocomplete, zoom for keys (autocomplete and zoom claim only their own
+  keys); palette, settings, mission control, zoom for mouse presses (the skill
+  picker is not mouse-modal); settings, skill picker, palette, mission control
+  for paste. Every modality consults it instead of re-encoding the ladder.
+  Mouse wheel scrolling is the deliberate exception and still moves the active
+  transcript while an overlay is open. Paste is consumed whenever settings,
+  mission control, the skill picker, or the palette owns input, so pasted text
+  never leaks into the composer. Zoom is an input overlay rendered on the
+  shell, not a frame-dimming overlay, so `overlay_open` excludes it; the shell
+  renders composer focus and inline visibility from `composer_focused`.
+  Modal transitions (`open_settings`, `open_mission_control`, `open_palette`,
+  `open_skill_picker`, `open_zoom`) live on `InputOwner`; shell methods are thin
+  wrappers for graphics/loader side effects. `InputOwner::handle_key` and
+  `handle_mouse` are pure decision functions returning commands without
+  mutating modal state, so modal behavior is testable directly without
+  constructing a shell.
 - `tui/input.rs` also owns the single `Command` type. Direct shortcuts, palette
-  entries (`PaletteAction` is an alias), and hitbox actions (`HitboxAction` is
-  an alias) normalize to it, and `App::apply_command` performs the state
+  entries (`PaletteAction` is an alias), hitbox actions (`HitboxAction` is an
+  alias), and input-state transitions (hover, selection, pending hitbox,
+  autocomplete movement, trust-copy focus, transcript focus, composer key
+  input, paste) normalize to it. `App::apply_command` performs every state
   transition in one place, returning only the residual terminal/async outcome
   (`Copy`, `OpenLink`, `ReadClipboard`, `Quit`, `Submit`, `InvokeSkill`).
   `App::finish_command` is the one place a failed turn start recovers: it
