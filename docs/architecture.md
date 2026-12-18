@@ -32,8 +32,8 @@ architecture as implemented; product behavior lives in
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
-| `src/working_context.rs` | editable working-context files plus shared crate-internal atomic-write, hashing, encoding, and context-write helpers; owned conversation history; last-good and archive snapshots; sync bookkeeping; model-edit adoption/rejection; last-good recovery including provider-rejection retry; and compaction state transitions/file effects |
-| `src/codec_identity.rs` | provider/wire-format codec identity sidecar; delegates working-file re-serialization and last-good bookkeeping to the shared context-write helper |
+| `src/working_context.rs` | editable working-context files, owned conversation history, last-good and archive snapshots, sync bookkeeping, shared crate-internal file helpers, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
+| `src/codec_identity.rs` | provider/wire-format codec identity sidecar and crash-safe working-file reserialization ordering |
 | `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
@@ -358,26 +358,26 @@ system-note mutations only through the working context's narrow mutation
 methods (which wrap `Conversation`'s own mutations); it never obtains a mutable
 reference to the underlying conversation, and no lifecycle operation accepts a
 separate history argument from the caller. File and archive helpers stay
-private to the module except the crate-internal atomic-write, hashing,
-encoding, and shared context-write helper (`write_context_files`) consumed by
-`codec_identity`, so working/last-good writing and warning behavior have one
-implementation. Every history mutation through `Conversation` advances
+private to the module except crate-internal helpers shared with
+`codec_identity`. Every history mutation through `Conversation` advances
 its internal change counter, so no caller bumps a generation manually and there
 is no public generation accessor on either `Conversation` or `WorkingContext`.
 Compaction observes races against in-memory mutations only through that
 internal counter and the working-file hash.
 
-`sync` atomically rewrites the working file and records its hash and length;
-it advances the last-good snapshot only while no model edit is pending. Writing
-the working file updates bookkeeping even if the last-good write fails; any
-sync failure is a logged warning, never a turn error. `read_changed_file`
-hashes the on-disk working file and returns `None` when bytes match the last
-synced hash (or are missing/unreadable), so unchanged turns skip decoding.
-`reserialize_if_codec_changed` delegates identity detection, sidecar I/O, and
-re-serialization to `CodecIdentityStore`, comparing the active provider
-identity (provider name, wire format, model, base URL) with the in-memory/disk
-sidecar and, on a change, rewriting history into the new native schema before
-any edit check while updating the working-context hash/length bookkeeping.
+`write_context_files` is the single context-write path: it encodes history once
+and atomically writes the working file, then writes last-good only when
+requested and the working write succeeded; a working-file failure skips
+last-good so the snapshots never advance independently, and failed writes are
+logged warnings, never turn errors. `sync` uses it with last-good advance
+enabled only while no model edit is pending and records the returned
+hash/length; a last-good failure does not undo working-file bookkeeping.
+`write_last_good` shares its last-good write and warning path.
+`read_changed_file` hashes the on-disk working file and returns `None` when
+bytes match the last synced hash (or are missing/unreadable), so unchanged
+turns skip decoding. `reserialize_if_codec_changed` delegates identity
+detection, sidecar I/O, and re-serialization to `CodecIdentityStore` (see
+`codec_identity.rs`).
 Archive snapshots are written atomically in the active codec schema under
 `Session::context_archive_path` (for an adopted rewrite or a successful
 last-resort compaction); a concurrent edit can remove a compaction archive when
@@ -515,10 +515,13 @@ impl CodecIdentityStore {
 
 A fresh store reads the sidecar lazily from disk, so provider/wire-format
 switches are detected after a crash/resume; a malformed sidecar is treated as
-stale. On change it updates the sidecar and calls the shared
-`working_context::write_context_files` helper to atomically rewrite the working
-file in the active schema before any edit check, advancing last-good only when
-requested (no pending unverified edit) and the working-file write succeeds.
+stale. On change it invokes `write_context_files` (described under
+`working_context.rs` above) to re-serialize the working file before any edit
+check. Only after the working write succeeds does it update the in-memory
+identity and persist the sidecar, so a failed working write leaves the old
+sidecar for retry; a crash after the working rewrite but before the sidecar
+write makes the next resume detect a mismatch and re-serialize idempotently.
+A sidecar write failure is logged and does not roll back the working rewrite.
 An unchanged identity writes nothing.
 
 ### edit_validation.rs

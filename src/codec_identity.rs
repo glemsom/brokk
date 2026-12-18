@@ -71,10 +71,12 @@ impl CodecIdentityStore {
         if stored.as_ref() == Some(&identity) {
             return None;
         }
-        self.identity = Some(identity.clone());
-        write_codec_identity(session, &identity);
-
-        Some(write_context_files(session, codec, history, advance_last_good).into())
+        let outcome = write_context_files(session, codec, history, advance_last_good);
+        if outcome.working_hash.is_some() {
+            self.identity = Some(identity.clone());
+            write_codec_identity(session, &identity);
+        }
+        Some(outcome.into())
     }
 }
 
@@ -324,5 +326,105 @@ mod tests {
         assert_eq!(outcome.history_len, 1);
         assert_eq!(decode_file(&session.context_path(), &codec), history);
         assert_eq!(sidecar(&session)["model"], "model-a");
+    }
+
+    #[test]
+    fn failed_working_write_leaves_sidecar_and_identity_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let chat = NativeCodec::chat();
+        let responses = NativeCodec::responses();
+        let chat_config = config(WireFormat::Chat, "model-a");
+        let responses_config = config(WireFormat::Responses, "model-a");
+        let history = vec![ChatMessage::text(Role::User, "hello")];
+        let mut original = CodecIdentityStore::new();
+        original
+            .reserialize_if_changed(&session, &chat, &chat_config, &history, true)
+            .unwrap();
+        std::fs::remove_file(session.context_path()).unwrap();
+        std::fs::create_dir(session.context_path()).unwrap();
+
+        let mut switched = CodecIdentityStore::new();
+        let outcome = switched
+            .reserialize_if_changed(&session, &responses, &responses_config, &history, true)
+            .expect("changed identity is reported even when the working write fails");
+        assert_eq!(outcome.working_hash, None);
+        assert!(!outcome.advanced_last_good);
+        assert_eq!(
+            sidecar(&session)["wire_format"],
+            "chat",
+            "sidecar must not name a codec the working file was not rewritten for"
+        );
+
+        std::fs::remove_dir(session.context_path()).unwrap();
+        std::fs::write(
+            session.context_path(),
+            br#"{"messages":[{"role":"user","content":"stale chat"}]}"#,
+        )
+        .unwrap();
+        let outcome = switched
+            .reserialize_if_changed(&session, &responses, &responses_config, &history, true)
+            .expect("the same store retries because its identity did not advance");
+        assert!(outcome.working_hash.is_some());
+        assert_eq!(decode_file(&session.context_path(), &responses), history);
+        assert_eq!(sidecar(&session)["wire_format"], "responses");
+
+        let mut resumed = CodecIdentityStore::new();
+        assert!(resumed
+            .reserialize_if_changed(&session, &responses, &responses_config, &history, true)
+            .is_none());
+    }
+
+    #[test]
+    fn crash_after_working_rewrite_before_sidecar_reserializes_idempotently_on_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let chat = NativeCodec::chat();
+        let responses = NativeCodec::responses();
+        let chat_config = config(WireFormat::Chat, "model-a");
+        let responses_config = config(WireFormat::Responses, "model-a");
+        let history = vec![ChatMessage::text(Role::User, "hello")];
+        let mut original = CodecIdentityStore::new();
+        original
+            .reserialize_if_changed(&session, &chat, &chat_config, &history, true)
+            .unwrap();
+
+        let rewritten = crate::working_context::encode_context_bytes(&responses, &history);
+        std::fs::write(session.context_path(), &rewritten).unwrap();
+        assert_eq!(sidecar(&session)["wire_format"], "chat");
+
+        let mut resumed = CodecIdentityStore::new();
+        let outcome = resumed
+            .reserialize_if_changed(&session, &responses, &responses_config, &history, true)
+            .expect("resume notices the old sidecar and re-serializes safely");
+        assert!(outcome.working_hash.is_some());
+        assert_eq!(std::fs::read(session.context_path()).unwrap(), rewritten);
+        assert_eq!(decode_file(&session.context_path(), &responses), history);
+        assert_eq!(sidecar(&session)["wire_format"], "responses");
+        assert!(resumed
+            .reserialize_if_changed(&session, &responses, &responses_config, &history, true)
+            .is_none());
+    }
+
+    #[test]
+    fn sidecar_write_failure_is_non_fatal_after_working_rewrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let codec = NativeCodec::chat();
+        let chat_config = config(WireFormat::Chat, "model-a");
+        let history = vec![ChatMessage::text(Role::User, "hello")];
+        std::fs::create_dir(session.context_codec_path()).unwrap();
+        let mut store = CodecIdentityStore::new();
+
+        let outcome = store
+            .reserialize_if_changed(&session, &codec, &chat_config, &history, true)
+            .expect("working rewrite still lands when sidecar persistence fails");
+        assert!(outcome.working_hash.is_some());
+        assert!(outcome.advanced_last_good);
+        assert_eq!(decode_file(&session.context_path(), &codec), history);
+        assert!(session.context_codec_path().is_dir());
+        assert!(store
+            .reserialize_if_changed(&session, &codec, &chat_config, &history, true)
+            .is_none());
     }
 }
