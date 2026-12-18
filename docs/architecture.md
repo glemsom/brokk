@@ -32,7 +32,8 @@ architecture as implemented; product behavior lives in
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
-| `src/working_context.rs` | editable working-context files, owned conversation history, codec identity sidecar, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
+| `src/working_context.rs` | editable working-context files, owned conversation history, last-good and archive snapshots, atomic writes, hashing, sync bookkeeping, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
+| `src/codec_identity.rs` | provider/wire-format codec identity sidecar and working-file re-serialization on identity change |
 | `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
@@ -369,13 +370,15 @@ the working file updates bookkeeping even if the last-good write fails; any
 sync failure is a logged warning, never a turn error. `read_changed_file`
 hashes the on-disk working file and returns `None` when bytes match the last
 synced hash (or are missing/unreadable), so unchanged turns skip decoding.
-`reserialize_if_codec_changed` compares the active provider identity (provider
-name, wire format, model, base URL) with the in-memory/disk sidecar and, on a
-change, updates the sidecar and re-serializes history into the new native
-schema before any edit check. Archive snapshots are written atomically in the
-active codec schema under `Session::context_archive_path` (for an adopted
-rewrite or a successful last-resort compaction); a concurrent edit can remove a
-compaction archive when it wins the compaction race.
+`reserialize_if_codec_changed` delegates identity detection, sidecar I/O, and
+re-serialization to `CodecIdentityStore`, comparing the active provider
+identity (provider name, wire format, model, base URL) with the in-memory/disk
+sidecar and, on a change, rewriting history into the new native schema before
+any edit check while updating the working-context hash/length bookkeeping.
+Archive snapshots are written atomically in the active codec schema under
+`Session::context_archive_path` (for an adopted rewrite or a successful
+last-resort compaction); a concurrent edit can remove a compaction archive when
+it wins the compaction race.
 
 `adopt_edit_if_changed` owns model-edit detection, adoption, and rejection. It
 reads a changed working file (never decoding unchanged bytes), decodes with
@@ -482,6 +485,38 @@ plus the kept recent tail, advances the conversation change counter, clears
 rewrites the working and last-good files through `sync`. The pure
 planner/serializer/validator/formatter
 stay in `src/compaction.rs`.
+
+### codec_identity.rs
+
+`codec_identity` owns the provider identity sidecar (`context.codec.json`) and
+re-serializes the working file into the active codec's native schema when the
+provider name, wire format, model, or base URL changes. The working context
+delegates to a `CodecIdentityStore` and applies only the returned bookkeeping
+to its hash, saved-length, and last-good state.
+
+```rust
+pub struct ResyncOutcome {
+    pub working_hash: Option<u64>, // None when the working-file write failed
+    pub history_len: usize,
+    pub advanced_last_good: bool,
+}
+
+pub struct CodecIdentityStore { /* cached or on-disk identity */ }
+impl CodecIdentityStore {
+    pub fn new() -> Self;
+    pub fn reserialize_if_changed<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, codec: &C, provider_config: &ProviderConfig,
+        history: &[ChatMessage], advance_last_good: bool,
+    ) -> Option<ResyncOutcome>; // None when identity is unchanged
+}
+```
+
+A fresh store reads the sidecar lazily from disk, so provider/wire-format
+switches are detected after a crash/resume; a malformed sidecar is treated as
+stale. On change it updates the sidecar and atomically rewrites the working
+file in the active schema before any edit check, advancing last-good only when
+requested (no pending unverified edit) and the working-file write succeeds.
+An unchanged identity writes nothing.
 
 ### edit_validation.rs
 

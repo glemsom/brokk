@@ -1,5 +1,6 @@
 //! See `docs/architecture.md` (working_context.rs contract).
 
+use crate::codec_identity::CodecIdentityStore;
 use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{ProviderConfig, WireFormat};
 use crate::conversation::Conversation;
@@ -8,7 +9,7 @@ use crate::estimator::estimate_messages_tokens;
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{
     is_provider_context_overflow, is_provider_context_rejection, ChatMessage, ContextCodecError,
-    ImagePart, Provider, Role, ToolCall, Usage,
+    ImagePart, Provider, ToolCall, Usage,
 };
 use crate::session::{Session, TranscriptEvent};
 
@@ -132,7 +133,7 @@ pub struct WorkingContext {
     edit_pending: bool,
     preserved_tail: Vec<ChatMessage>,
     rejection_retried: bool,
-    codec_identity: Option<CodecIdentity>,
+    codec_identity: CodecIdentityStore,
     conversation: Conversation,
     pending_notices: Vec<String>,
 }
@@ -148,14 +149,6 @@ enum RestoreCause<'a> {
     CorruptedWorkingFile(&'a str),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct CodecIdentity {
-    provider: String,
-    wire_format: WireFormat,
-    model: String,
-    base_url: String,
-}
-
 impl WorkingContext {
     pub fn new(conversation: Conversation) -> Self {
         let saved_len = conversation.len();
@@ -166,7 +159,7 @@ impl WorkingContext {
             edit_pending: false,
             preserved_tail: Vec::new(),
             rejection_retried: false,
-            codec_identity: None,
+            codec_identity: CodecIdentityStore::new(),
             conversation,
             pending_notices: Vec::new(),
         }
@@ -257,29 +250,23 @@ impl WorkingContext {
         codec: &C,
         provider_config: &ProviderConfig,
     ) -> bool {
-        let identity = CodecIdentity {
-            provider: codec.name().to_string(),
-            wire_format: codec.wire_format(),
-            model: provider_config.model.clone(),
-            base_url: provider_config.base_url.clone(),
+        let Some(outcome) = self.codec_identity.reserialize_if_changed(
+            session,
+            codec,
+            provider_config,
+            self.conversation.messages(),
+            !self.edit_pending,
+        ) else {
+            return false;
         };
-        let stored = match self.codec_identity.clone() {
-            Some(existing) => Some(existing),
-            None => {
-                let from_disk = read_codec_identity(&session.context_codec_path());
-                if let Some(existing) = &from_disk {
-                    self.codec_identity = Some(existing.clone());
-                }
-                from_disk
-            }
-        };
-        let changed = stored.as_ref() != Some(&identity);
-        if changed {
-            self.codec_identity = Some(identity.clone());
-            write_codec_identity(session, &identity);
-            self.sync(session, codec);
+        if outcome.working_hash.is_some() {
+            self.file_hash = outcome.working_hash;
+            self.saved_len = outcome.history_len;
         }
-        changed
+        if outcome.advanced_last_good {
+            self.last_good_len = outcome.history_len;
+        }
+        true
     }
 
     /// Writes the current history to the last-good snapshot without touching
@@ -749,38 +736,7 @@ fn remove_archive(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
-fn read_codec_identity(path: &std::path::Path) -> Option<CodecIdentity> {
-    match std::fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<CodecIdentity>(&bytes) {
-            Ok(identity) => Some(identity),
-            Err(error) => {
-                tracing::warn!(%error, "malformed context codec metadata; treating as stale");
-                None
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            tracing::warn!(%error, "failed to read context codec metadata");
-            None
-        }
-    }
-}
-
-fn write_codec_identity(session: &Session, identity: &CodecIdentity) {
-    let mut bytes = match serde_json::to_vec_pretty(identity) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::warn!(%error, "failed to serialize context codec metadata");
-            return;
-        }
-    };
-    bytes.push(b'\n');
-    if let Err(error) = atomic_write(&session.context_codec_path(), &bytes) {
-        tracing::warn!(%error, "failed to write context codec metadata");
-    }
-}
-
-fn hash_bytes(bytes: &[u8]) -> u64 {
+pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
     use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hasher.write(bytes);
@@ -788,7 +744,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 /// Writes `bytes` to `path` via a sibling temp file and atomic rename.
-fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
     })?;
@@ -807,7 +763,10 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-fn encode_context_bytes<C: ContextCodec + ?Sized>(codec: &C, history: &[ChatMessage]) -> Vec<u8> {
+pub(crate) fn encode_context_bytes<C: ContextCodec + ?Sized>(
+    codec: &C,
+    history: &[ChatMessage],
+) -> Vec<u8> {
     let value = codec.encode_context(history);
     let fallback = match codec.wire_format() {
         WireFormat::Chat => br#"{"messages":[]}"#.as_slice(),
