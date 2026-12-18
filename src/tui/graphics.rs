@@ -322,6 +322,21 @@ impl GraphicsLayer {
         }
     }
 
+    /// Drops placements that do not satisfy `keep`, leaving their cached
+    /// transmissions intact so a later [`Self::place`] can re-place the same
+    /// image id without retransmitting its bytes.
+    pub fn retain_placements(&mut self, keep: impl Fn(&Placement) -> bool) {
+        let stale: Vec<GraphicKey> = self
+            .placements
+            .iter()
+            .filter(|(_, placement)| !keep(placement))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            self.remove_placement_only(&key);
+        }
+    }
+
     /// Removes every placement and cached asset. Idempotent.
     pub fn clear(&mut self) {
         let ids: BTreeSet<ImageId> = self
@@ -1592,8 +1607,35 @@ fn rounded_rect_coverage(
     if width <= 0.0 || height <= 0.0 {
         return 0.0;
     }
-    let sdf = rounded_rect_sdf(x + 0.5, y + 0.5, left, top, width, height, radius);
-    (0.5 - sdf).clamp(0.0, 1.0)
+    // Equivalent to `0.5 - rounded_rect_sdf x+0.5, y+0.5`, with the common
+    // interior/outside cases resolved without a square root. Most pixels of a
+    // card are strictly inside or outside, and this runs several times per
+    // pixel while rasterizing.
+    let half_w = width / 2.0;
+    let half_h = height / 2.0;
+    let cx = x + 0.5 - left - half_w;
+    let cy = y + 0.5 - top - half_h;
+    let px = cx.abs() - (half_w - radius);
+    let py = cy.abs() - (half_h - radius);
+    let sdf = match (px > 0.0, py > 0.0) {
+        (false, false) => px.max(py) - radius,
+        (true, false) => px - radius,
+        (false, true) => py - radius,
+        (true, true) => {
+            let outside = (px * px + py * py).sqrt();
+            if outside - radius >= 0.5 {
+                return 0.0;
+            }
+            outside - radius
+        }
+    };
+    if sdf <= -0.5 {
+        1.0
+    } else if sdf >= 0.5 {
+        0.0
+    } else {
+        0.5 - sdf
+    }
 }
 
 /// Source-over blend of one RGBA pixel.
@@ -1649,6 +1691,21 @@ fn same_base_geometry(left: &ChromeSpec, right: &ChromeSpec) -> bool {
     base(left) == base(right)
 }
 
+/// One rendered PNG plus the inputs that produced it.
+#[derive(Debug)]
+struct RenderedSurface {
+    surface: ChromeSurface,
+    canvas: Rect,
+    cell: CellSize,
+    png: Vec<u8>,
+}
+
+impl RenderedSurface {
+    fn matches(&self, surface: &ChromeSurface, canvas: Rect, cell: CellSize) -> bool {
+        self.cell == cell && self.canvas == canvas && self.surface == *surface
+    }
+}
+
 /// Owns the graphics layer plus chrome debounce/cache state.
 #[derive(Debug)]
 pub struct ChromeController {
@@ -1658,6 +1715,7 @@ pub struct ChromeController {
     pending_frames: u8,
     cell: CellSize,
     face_key: Option<GraphicKey>,
+    rendered: BTreeMap<GraphicKey, RenderedSurface>,
 }
 
 impl Default for ChromeController {
@@ -1679,6 +1737,7 @@ impl ChromeController {
             pending_frames: 0,
             cell: DEFAULT_CELL_SIZE,
             face_key: None,
+            rendered: BTreeMap::new(),
         }
     }
 
@@ -1706,6 +1765,7 @@ impl ChromeController {
             self.pending_frames = 0;
             self.layer.clear();
             self.face_key = None;
+            self.rendered.clear();
         }
     }
 
@@ -1736,7 +1796,28 @@ impl ChromeController {
                 .map(|previous| !same_base_geometry(previous, &spec))
                 .unwrap_or(true);
             if geometry_changed {
-                self.layer.clear();
+                // Only surfaces whose placement actually moved are removed
+                // immediately; unchanged surfaces stay on screen and keep
+                // their cached image ids for the applied plan.
+                let face = GraphicKey::new(CHROME_FACE_KEY);
+                let desired: BTreeMap<&str, GraphicsPlacement> = spec
+                    .surfaces
+                    .iter()
+                    .map(|surface| {
+                        (
+                            surface.key.0.as_str(),
+                            surface
+                                .mode_for(surface.canvas_rect(spec.viewport))
+                                .to_graphics(),
+                        )
+                    })
+                    .collect();
+                self.layer.retain_placements(|placement| {
+                    placement.key == face
+                        || desired
+                            .get(placement.key.0.as_str())
+                            .is_some_and(|mode| *mode == placement.mode.to_graphics())
+                });
                 self.applied = None;
             }
             self.pending = Some(spec);
@@ -1835,16 +1916,33 @@ impl ChromeController {
                 continue;
             }
             let canvas = surface.canvas_rect(spec.viewport);
-            let png = render_chrome_png_in(surface, canvas, self.cell);
-            if png.is_empty() {
-                continue;
+            let needs_render = self
+                .rendered
+                .get(&surface.key)
+                .is_none_or(|entry| !entry.matches(surface, canvas, self.cell));
+            if needs_render {
+                let png = render_chrome_png_in(surface, canvas, self.cell);
+                if png.is_empty() {
+                    self.rendered.remove(&surface.key);
+                    continue;
+                }
+                self.rendered.insert(
+                    surface.key.clone(),
+                    RenderedSurface {
+                        surface: surface.clone(),
+                        canvas,
+                        cell: self.cell,
+                        png,
+                    },
+                );
             }
+            let png = &self.rendered[&surface.key].png;
             visible.insert(surface.key.clone());
             self.layer.place(
                 surface.key.clone(),
                 surface.z,
                 surface.mode_for(canvas),
-                &png,
+                png,
             );
         }
         // The face is placed by `update_face` after the chrome plan, but the
@@ -1854,6 +1952,7 @@ impl ChromeController {
         }
         self.layer.retain_keys(&visible);
         self.layer.retain_cached(&visible);
+        self.rendered.retain(|key, _| visible.contains(key));
         self.applied = Some(spec.clone());
     }
 
@@ -1865,6 +1964,7 @@ impl ChromeController {
         self.pending = None;
         self.pending_frames = 0;
         self.face_key = None;
+        self.rendered.clear();
     }
 }
 
@@ -2479,6 +2579,102 @@ mod tests {
         // The same viewport restores normally.
         controller.revalidate(Rect::new(0, 0, 120, 40));
         assert!(!controller.take_effects().is_empty());
+    }
+
+    #[test]
+    fn geometry_change_replaces_only_changed_surfaces_and_keeps_caches() {
+        let mut controller = ChromeController::default();
+        let palette = ChromePalette::brand();
+        let first_layout = desk_layout(120, 40);
+        let first = plan_shell_chrome_with(
+            &first_layout,
+            palette,
+            ShellChromeHints {
+                active_tab: Some(Rect::new(
+                    first_layout.top_rail.x + 2,
+                    first_layout.top_rail.y,
+                    12,
+                    1,
+                )),
+                ..ShellChromeHints::default()
+            },
+        );
+        controller.update(Some(first.clone()), active_mode());
+        controller.update(Some(first.clone()), active_mode());
+        assert!(controller.is_applied());
+        controller.take_effects();
+
+        let id_of = |controller: &ChromeController, key: &str| {
+            controller
+                .layer()
+                .placements()
+                .find(|placement| placement.key.0 == key)
+                .map(|placement| placement.id)
+                .unwrap_or_else(|| panic!("missing placement {key}"))
+        };
+        let backdrop_id = id_of(&controller, CHROME_BACKDROP_KEY);
+        let top_id = id_of(&controller, CHROME_TOP_KEY);
+        let pill_id = id_of(&controller, CHROME_ACTIVE_TAB_KEY);
+        let main_id = id_of(&controller, CHROME_MAIN_KEY);
+
+        // Growing the composer shrinks the main card and moves the composer.
+        let second_layout = crate::tui::layout_with_desk(Rect::new(0, 0, 120, 40), 4, 0, true);
+        let second = plan_shell_chrome_with(
+            &second_layout,
+            palette,
+            ShellChromeHints {
+                active_tab: Some(Rect::new(
+                    second_layout.top_rail.x + 2,
+                    second_layout.top_rail.y,
+                    12,
+                    1,
+                )),
+                ..ShellChromeHints::default()
+            },
+        );
+        controller.update(Some(second.clone()), active_mode());
+        assert!(!controller.is_applied(), "the resized plan debounces");
+        let invalidated = controller.take_effects();
+        assert!(
+            !invalidated.iter().any(|effect| match effect {
+                Effect::Graphics(GraphicsEffect::Delete { id })
+                | Effect::Graphics(GraphicsEffect::DeletePlacement { id }) => {
+                    *id == backdrop_id.0 || *id == top_id.0 || *id == pill_id.0
+                }
+                _ => false,
+            }),
+            "unchanged surfaces are never removed: {invalidated:?}"
+        );
+        assert!(
+            invalidated.iter().any(|effect| matches!(
+                effect,
+                Effect::Graphics(GraphicsEffect::DeletePlacement { id }) if *id == main_id.0
+            )),
+            "the changed main card is removed immediately: {invalidated:?}"
+        );
+        assert_eq!(id_of(&controller, CHROME_BACKDROP_KEY), backdrop_id);
+        assert_eq!(id_of(&controller, CHROME_TOP_KEY), top_id);
+        assert_eq!(id_of(&controller, CHROME_ACTIVE_TAB_KEY), pill_id);
+
+        controller.update(Some(second.clone()), active_mode());
+        assert!(controller.is_applied());
+        let applied = controller.take_effects();
+        assert_eq!(id_of(&controller, CHROME_BACKDROP_KEY), backdrop_id);
+        assert_eq!(id_of(&controller, CHROME_TOP_KEY), top_id);
+        assert_eq!(id_of(&controller, CHROME_ACTIVE_TAB_KEY), pill_id);
+        assert_ne!(
+            id_of(&controller, CHROME_MAIN_KEY),
+            main_id,
+            "the changed card gets fresh pixels"
+        );
+        let transmits = applied
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Graphics(GraphicsEffect::Transmit { .. })))
+            .count();
+        assert_eq!(
+            transmits, 3,
+            "only main, trust, and composer retransmit: {applied:?}"
+        );
     }
 
     #[test]

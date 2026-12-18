@@ -4330,6 +4330,67 @@ mod tests {
     }
 
     #[test]
+    fn composer_newlines_only_replan_the_cards_whose_geometry_changes() {
+        let mut app = graphical_app();
+        settle_chrome(&mut app, 120, 40);
+        let before = chrome_surfaces(&app);
+        let fixed: std::collections::BTreeMap<String, u32> = before
+            .iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    graphics::CHROME_MAIN_KEY
+                        | graphics::CHROME_TRUST_KEY
+                        | graphics::CHROME_COMPOSER_KEY
+                )
+            })
+            .cloned()
+            .collect();
+        let fixed_ids: std::collections::BTreeSet<u32> = fixed.values().copied().collect();
+
+        app.composer.insert_text("first");
+        for line in ["second", "third"] {
+            let _ = app
+                .composer
+                .handle_key(key(KeyCode::Enter, KeyModifiers::SHIFT));
+            app.composer.insert_text(line);
+        }
+
+        let mut effects = Vec::new();
+        for _ in 0..2 {
+            draw(&mut app, 120, 40);
+            effects.extend(flush_graphics(&mut app));
+        }
+        assert_eq!(app.layout.composer_rows, 3);
+        let after: std::collections::BTreeMap<String, u32> =
+            chrome_surfaces(&app).into_iter().collect();
+        for (key, id) in &fixed {
+            assert_eq!(
+                after.get(key),
+                Some(id),
+                "{key} keeps its image id across a composer height change"
+            );
+        }
+        assert!(
+            deletions_targeting(&effects, &fixed_ids).is_empty(),
+            "unchanged surfaces (backdrop, rail, pills, face, micro-cards) are never deleted: {effects:?}"
+        );
+        let transmits = effects
+            .iter()
+            .filter(|effect| {
+                matches!(
+                    effect,
+                    effects::Effect::Graphics(effects::GraphicsEffect::Transmit { .. })
+                )
+            })
+            .count();
+        assert_eq!(
+            transmits, 3,
+            "only main, trust, and composer retransmit on a newline: {effects:?}"
+        );
+    }
+
+    #[test]
     fn pane_clicks_do_not_change_chrome_or_release_images() {
         let mut app = graphical_app();
         draw(&mut app, 120, 40);

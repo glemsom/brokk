@@ -1883,8 +1883,13 @@ Identifier and cache rules:
   least-recently-used asset. Culling an off-screen placement deletes only the
   placement (`d=p`) so the image data stays cached for scrollback.
 - `ChromeController` debounces regeneration: a changed layout/theme immediately
-  removes the old card (never stretched or stale), then regenerates after
-  `DEBOUNCE_FRAMES` stable frames. Cell-size changes invalidate the cache.
+  removes only the surfaces whose placement moved (never stretched or stale),
+  leaving unchanged cards on screen, then regenerates after `DEBOUNCE_FRAMES`
+  stable frames. Rendered PNGs are cached per surface key and declarative
+  inputs, so a composer height change (newline added/removed) re-renders and
+  retransmits only the cards that actually changed — the full-viewport
+  backdrop, top rail, pills, face, and micro-cards keep their ids and cached
+  bytes. Cell-size changes invalidate both the placement and render caches.
 
 Integration rules:
 
@@ -1912,8 +1917,9 @@ Integration rules:
   same debounce. Clean exit and panic are covered by the existing effects
   `CleanupGraphics` path, so no stale placements survive.
 - Resize, cell-size, and theme/palette changes invalidate the plan.
-  Unchanged surfaces also keep their image id and cache entry, so an idle or
-  same-size frame neither regenerates nor re-transmits PNGs.
+  Unchanged surfaces also keep their image id, placement, and rendered PNG
+  entry, so an idle frame, a tab switch, or a layout change to another card
+  neither regenerates nor re-transmits unchanged PNGs.
 - A full-screen clear is treated as deleting every image. ratatui performs its
   autoresize (and the resulting full-screen clear) inside `terminal.draw`, and
   the graphics protocol treats a clear as removing all placements. The event
