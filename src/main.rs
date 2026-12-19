@@ -173,18 +173,6 @@ fn run(cli: Cli) -> ExitCode {
     } else {
         Posture::Bubblewrap
     };
-    let sandbox = match Sandbox::with_posture(&config, &workspace, session.dir(), posture) {
-        Ok(sandbox) => sandbox,
-        Err(error) => {
-            eprintln!("brokk: startup aborted: {error}");
-            return ExitCode::from(1);
-        }
-    };
-    if let Err(error) = sandbox.boot_check() {
-        eprintln!("brokk: startup aborted: {error}");
-        return ExitCode::from(1);
-    }
-
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -192,6 +180,22 @@ fn run(cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Proxy tasks (keyring forwarding) spawn during sandbox construction, so
+    // the runtime must already exist and be entered here.
+    let sandbox = {
+        let _runtime = runtime.enter();
+        match Sandbox::with_posture(&config, &workspace, session.dir(), posture) {
+            Ok(sandbox) => sandbox,
+            Err(error) => {
+                eprintln!("brokk: startup aborted: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+    if let Err(error) = sandbox.boot_check() {
+        eprintln!("brokk: startup aborted: {error}");
+        return ExitCode::from(1);
+    }
 
     // Load skills once at startup; the TUI rescans the same loader when the
     // composer's `/` picker opens. `[skills] enabled = false` keeps the catalog

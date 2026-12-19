@@ -62,7 +62,7 @@ const SOCKET_MODE: u32 = 0o600;
 pub struct DbusProxyHandle {
     socket_path: PathBuf,
     shutdown: CancellationToken,
-    join: JoinHandle<()>,
+    join: Option<JoinHandle<()>>,
 }
 
 impl DbusProxyHandle {
@@ -72,12 +72,80 @@ impl DbusProxyHandle {
     }
 
     /// Stops accepting connections, closes active ones, and removes the socket.
-    pub async fn shutdown(self) -> Result<()> {
-        self.shutdown.cancel();
-        self.join
-            .await
-            .map_err(|source| Error::other(format!("dbus proxy task failed: {source}")))
+    pub async fn shutdown(mut self) -> Result<()> {
+        self.cancel();
+        let join = self.join.take().expect("dbus proxy handle owns one task");
+        match join.await {
+            Ok(()) => Ok(()),
+            Err(source) => Err(Error::other(format!("dbus proxy task failed: {source}"))),
+        }
     }
+
+    /// Stops the proxy synchronously without waiting for the task to unwind.
+    ///
+    /// Socket removal is idempotent so cancellation and drop can overlap; the
+    /// task observes the token and stops accepting or serving connections.
+    pub(crate) fn cancel(&self) {
+        self.shutdown.cancel();
+        remove_socket(&self.socket_path);
+    }
+}
+
+impl Drop for DbusProxyHandle {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(join) = self.join.take() {
+            join.abort();
+        }
+    }
+}
+
+fn remove_socket(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            tracing::warn!(%source, socket = %path.display(), "failed to remove dbus proxy socket");
+        }
+    }
+}
+
+/// Validates a `DBUS_SESSION_BUS_ADDRESS`-style host address for forwarding.
+///
+/// Returns the resolved Unix socket path after checking that the address uses
+/// a supported unix:path form, that the path exists and is a Unix socket, and
+/// that connecting to it succeeds. Errors never include the raw address.
+pub(crate) fn validate_host_bus_address(address: &str) -> std::result::Result<PathBuf, String> {
+    let path = parse_unix_bus_address(address)?;
+    if !path.is_absolute() {
+        return Err(format!(
+            "host bus socket path must be absolute: {}",
+            path.display()
+        ));
+    }
+    if path.file_name().is_none() {
+        return Err("host bus socket path has no file name".to_string());
+    }
+    let metadata = std::fs::metadata(&path).map_err(|source| {
+        format!(
+            "host bus socket does not exist or is unreadable: {} ({source})",
+            path.display()
+        )
+    })?;
+    use std::os::unix::fs::FileTypeExt;
+    if !metadata.file_type().is_socket() {
+        return Err(format!(
+            "host bus path is not a Unix socket: {}",
+            path.display()
+        ));
+    }
+    std::os::unix::net::UnixStream::connect(&path).map_err(|source| {
+        format!(
+            "host bus socket is not reachable: {} ({source})",
+            path.display()
+        )
+    })?;
+    Ok(path)
 }
 
 /// Factory for the scoped D-Bus proxy.
@@ -107,14 +175,13 @@ impl DbusProxy {
             })?;
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
-        let task_socket = socket_path.clone();
         let join = tokio::spawn(async move {
-            serve_accept_loop(listener, host_path, token, task_socket).await;
+            serve_accept_loop(listener, host_path, token).await;
         });
         Ok(DbusProxyHandle {
             socket_path,
             shutdown,
-            join,
+            join: Some(join),
         })
     }
 }
@@ -821,7 +888,6 @@ async fn serve_accept_loop(
     listener: UnixListener,
     host_path: PathBuf,
     shutdown: CancellationToken,
-    socket_path: PathBuf,
 ) {
     let mut connections = JoinSet::new();
     let mut next_client_id: u64 = 1;
@@ -850,7 +916,6 @@ async fn serve_accept_loop(
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     drop(listener);
-    let _ = std::fs::remove_file(&socket_path);
 }
 
 fn method_reply(
@@ -2568,6 +2633,59 @@ mod tests {
             "out-of-scope property call reached host"
         );
         proxy.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn validate_host_bus_address_rejects_a_stale_socket_without_leaking_the_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("stale-bus");
+        {
+            let listener = std::os::unix::net::UnixListener::bind(&stale).unwrap();
+            drop(listener);
+        }
+        assert!(stale.exists(), "stale socket file should remain");
+        let address = format!("unix:path={}", stale.display());
+        let error = validate_host_bus_address(&address).unwrap_err();
+        assert!(
+            error.to_ascii_lowercase().contains("not reachable")
+                || error.to_ascii_lowercase().contains("connection"),
+            "error should explain unreachability: {error}"
+        );
+        assert!(
+            !error.contains(&address),
+            "error must not leak the raw address: {error}"
+        );
+
+        let live = dir.path().join("live-bus");
+        let _listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
+        assert_eq!(
+            validate_host_bus_address(&format!("unix:path={}", live.display())).unwrap(),
+            live
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_is_idempotent_and_drop_removes_socket_and_stops_task() {
+        let mut bus = FakeBus::new();
+        let proxy = DbusProxy::start(&bus.host_address(), &bus.proxy_socket).unwrap();
+        let socket_path = proxy.socket_path().to_path_buf();
+        let mut client = TestClient::connect_and_hello(socket_path.as_path()).await;
+        let hello = bus.next_call().await;
+        assert_eq!(hello.member.as_deref(), Some("Hello"));
+
+        proxy.cancel();
+        proxy.cancel();
+        assert!(!socket_path.exists());
+        drop(proxy);
+        client.expect_closed().await;
+        bus.expect_host_connection_closed().await;
+
+        let bus = FakeBus::new();
+        let proxy = DbusProxy::start(&bus.host_address(), &bus.proxy_socket).unwrap();
+        let socket_path = proxy.socket_path().to_path_buf();
+        assert!(socket_path.exists());
+        drop(proxy);
+        assert!(!socket_path.exists());
     }
 
     #[test]

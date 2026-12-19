@@ -73,6 +73,14 @@ pub struct SandboxConfig {
     /// `SSH_AUTH_SOCK`. When set, forwarding is enabled and this socket is
     /// validated and bound. See [`SANDBOX_SSH_AGENT`].
     pub ssh_agent_socket: Option<PathBuf>,
+    /// Whether the host session bus Secret Service is exposed through the
+    /// scoped D-Bus proxy at [`SANDBOX_KEYRING`]. Opt-in; off by default.
+    pub forward_keyring: bool,
+    /// Explicit host `DBUS_SESSION_BUS_ADDRESS` to proxy instead of the host
+    /// environment when [`SandboxConfig::forward_keyring`] is enabled. When
+    /// forwarding is on, this address is the only source considered. See
+    /// [`SANDBOX_KEYRING`].
+    pub keyring_bus_address: Option<String>,
 }
 
 /// Terminal behavior settings.
@@ -303,6 +311,8 @@ mod tests {
         assert!(config.sandbox.env_allowlist.is_empty());
         assert!(!config.sandbox.forward_ssh_agent);
         assert!(config.sandbox.ssh_agent_socket.is_none());
+        assert!(!config.sandbox.forward_keyring);
+        assert!(config.sandbox.keyring_bus_address.is_none());
         assert!(!config.provider.api_key_env.is_empty());
     }
 
@@ -389,6 +399,8 @@ notifications = false
             sandbox: SandboxConfig {
                 extra_writable_paths: vec![PathBuf::from("/tmp/extra")],
                 env_allowlist: vec!["CARGO_HOME".to_string()],
+                forward_keyring: true,
+                keyring_bus_address: Some("unix:path=/run/user/1000/bus".to_string()),
                 ..Default::default()
             },
             terminal: TerminalConfig {
