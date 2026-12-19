@@ -379,9 +379,8 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
 
     // Telemetry is the live core; keep it even on short terminals.
     let metrics_height = match size {
-        RailSize::Compact => 6,
-        RailSize::Tall => 11,
-        RailSize::Mid if height >= 24 => 10,
+        RailSize::Compact => 5,
+        RailSize::Tall => 10,
         RailSize::Mid => 6,
     };
     if remaining.height >= 3 {
@@ -709,24 +708,6 @@ fn cache_line(info: &TrustInfo, width: u16) -> Line<'static> {
     edge_line(cache_chip(info).unwrap_or_default(), Vec::new(), width)
 }
 
-/// Token totals for the active agent (never a global aggregate across tabs).
-fn token_groups(info: &TrustInfo, include_cache: bool) -> Vec<Vec<Span<'static>>> {
-    let mut groups = vec![
-        vec![
-            Span::styled("last in ", theme::muted()),
-            Span::styled(info.telemetry.last_turn_input_line(), theme::accent_bold()),
-        ],
-        vec![
-            Span::styled("out ", theme::muted()),
-            Span::styled(info.telemetry.last_turn_output_line(), theme::accent_bold()),
-        ],
-    ];
-    if include_cache {
-        groups.extend(cache_chip(info));
-    }
-    groups
-}
-
 fn session_token_groups(info: &TrustInfo) -> Vec<Vec<Span<'static>>> {
     let mut groups = vec![
         vec![
@@ -757,7 +738,7 @@ fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
     let context_color = context_color(context_fraction);
     let turns_color = turns_color(turn_fraction);
     let turns_summary = turns_left_text(info);
-    vec![
+    let mut lines = vec![
         model_name_line(info),
         dual_text_line(
             "CONTEXT".to_string(),
@@ -787,9 +768,9 @@ fn layout_wide(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
             theme::muted(),
             width,
         ),
-        packed_line(&session_token_groups(info), width),
-        packed_line(&token_groups(info, false), width),
-    ]
+    ];
+    lines.push(packed_line(&session_token_groups(info), width));
+    lines
 }
 
 /// Stacked gauges for tall-but-narrow rails.
@@ -828,7 +809,6 @@ fn layout_full(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
             width,
         ),
         bar_line(turn_fraction, width, turns_color),
-        packed_line(&token_groups(info, false), width),
     ];
     if info.telemetry.cache_hit_percent().is_some() {
         lines.push(cache_line(info, width));
@@ -837,7 +817,7 @@ fn layout_full(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
 }
 
 /// Compact gauges with a header and bar per budget.
-fn layout_compact(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> {
+fn layout_compact(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
     let context_fraction = info.telemetry.context_fraction();
     let turn_fraction = info.telemetry.turns_fraction();
     let context_color = context_color(context_fraction);
@@ -863,17 +843,14 @@ fn layout_compact(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static
         ),
         bar_line(turn_fraction, width, turns_color),
     ];
-    if height >= 6 {
-        lines.push(packed_line(&token_groups(info, false), width));
-    }
-    if height >= 7 && info.telemetry.cache_hit_percent().is_some() {
+    if info.telemetry.cache_hit_percent().is_some() {
         lines.push(cache_line(info, width));
     }
     lines
 }
 
 /// Inline meters for the shortest rails.
-fn layout_tiny(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> {
+fn layout_tiny(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
     let context_fraction = info.telemetry.context_fraction();
     let turn_fraction = info.telemetry.turns_fraction();
     let context_color = context_color(context_fraction);
@@ -901,9 +878,6 @@ fn layout_tiny(info: &TrustInfo, width: u16, height: u16) -> Vec<Line<'static>> 
         width,
         turns_color,
     ));
-    if height >= 4 {
-        lines.push(packed_line(&token_groups(info, false), width));
-    }
     lines
 }
 
@@ -986,14 +960,14 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chr
     let inner = section_header(frame, area, &title, telemetry_accent(info), pixel_chrome);
 
     let width = inner.width;
-    let lines = if inner.height >= 8 && width >= 38 {
+    let lines = if inner.height >= 7 && width >= 38 {
         layout_wide(info, width)
-    } else if inner.height >= 8 {
+    } else if inner.height >= 7 {
         layout_full(info, width)
     } else if inner.height >= 5 {
-        layout_compact(info, width, inner.height)
+        layout_compact(info, width)
     } else {
-        layout_tiny(info, width, inner.height)
+        layout_tiny(info, width)
     };
 
     frame.render_widget(
@@ -1502,18 +1476,14 @@ mod tests {
     }
 
     #[test]
-    fn rail_shows_last_turn_usage_without_token_speed() {
+    fn rail_omits_last_turn_usage() {
         let mut info = populated();
         info.telemetry.last_turn_input_tokens = Some(1_200);
         info.telemetry.last_turn_output_tokens = Some(240);
         let text = draw(&info, 120, 40);
         assert!(
-            text.contains("last in 1.2k"),
-            "last-turn input is shown: {text}"
-        );
-        assert!(
-            text.contains("out 240"),
-            "last-turn output is shown: {text}"
+            !text.contains("last in"),
+            "the flaky last-turn row stays off the rail: {text}"
         );
         assert!(
             !text.contains("tok/s"),
@@ -1687,7 +1657,7 @@ mod tests {
         let area = Rect::new(0, 0, 40, 20);
         let rail = plan(area, &populated());
         let keys: Vec<&str> = rail.cards.iter().map(|card| card.key).collect();
-        assert_eq!(keys, vec![KEY_POSTURE, KEY_TELEMETRY]);
+        assert_eq!(keys, vec![KEY_POSTURE, KEY_TELEMETRY, KEY_INSTRUCTIONS]);
         assert!(rail.face.is_some());
         for card in &rail.cards {
             assert!(area.contains(card.rect.as_position()));
@@ -1697,7 +1667,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_keeps_provenance_copy_layout_inside_a_compact_rail() {
+    fn plan_keeps_full_provenance_inside_a_compact_rail() {
         let area = Rect::new(0, 0, 40, 34);
         let rail = plan(area, &populated());
         let provenance = rail
@@ -1705,8 +1675,9 @@ mod tests {
             .iter()
             .find(|card| card.key == KEY_PROVENANCE)
             .expect("mid rail keeps provenance");
-        assert_eq!(provenance.rect.height, 8);
-        assert!(rail.provenance_compact);
+        // The freed telemetry row lets the full wrapped layout fit here.
+        assert_eq!(provenance.rect.height, 10);
+        assert!(!rail.provenance_compact);
 
         let tall = plan(Rect::new(0, 0, 40, 50), &populated());
         let tall_provenance = tall
@@ -1714,7 +1685,7 @@ mod tests {
             .iter()
             .find(|card| card.key == KEY_PROVENANCE)
             .expect("tall rail keeps provenance");
-        assert!(tall_provenance.rect.height > provenance.rect.height);
+        assert!(tall_provenance.rect.height >= provenance.rect.height);
         assert!(!tall.provenance_compact);
     }
 
@@ -1793,12 +1764,10 @@ mod tests {
         info.telemetry.context_used = 199_800;
         info.telemetry.tokens_in = 250_000;
         info.telemetry.tokens_out = 50_000;
-        info.telemetry.last_turn_input_tokens = Some(250_000);
-        info.telemetry.last_turn_output_tokens = Some(50_000);
         let text = draw(&info, 80, 24);
         assert!(
-            text.contains("last in 250.0k · out 50.0k"),
-            "large values fit the compact row: {text}"
+            !text.contains("250.0") && !text.contains("total in"),
+            "narrow rails drop the totals row instead of truncating values: {text}"
         );
     }
 
