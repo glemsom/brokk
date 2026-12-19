@@ -75,6 +75,10 @@ enum TextTarget {
     ExtraPath,
 }
 
+/// Cap for one paste. Values render on a single row, so an oversized
+/// clipboard payload must not flood the edit buffer.
+const PASTE_LIMIT: usize = 4096;
+
 #[derive(Debug, Clone)]
 struct Edit {
     target: TextTarget,
@@ -217,6 +221,29 @@ impl SettingsPane {
         };
         self.selected = index;
         self.activate()
+    }
+
+    /// Inserts clipboard text at the cursor while a field is being edited.
+    /// Control characters (bracketed-paste escapes, newlines, tabs) flatten
+    /// to spaces because values render on one line, and payloads longer than
+    /// [`PASTE_LIMIT`] characters are truncated.
+    pub fn handle_paste(&mut self, text: &str) -> SettingsAction {
+        let Some(edit) = self.edit.as_mut() else {
+            return SettingsAction::None;
+        };
+        let pasted: String = text
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .take(PASTE_LIMIT)
+            .collect();
+        if pasted.is_empty() {
+            return SettingsAction::None;
+        }
+        let byte = byte_index(&edit.buffer, edit.cursor);
+        edit.buffer.insert_str(byte, &pasted);
+        edit.cursor += pasted.chars().count();
+        self.error = None;
+        SettingsAction::None
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -1243,6 +1270,48 @@ mod tests {
             "{on}"
         );
         assert!(!on.to_ascii_lowercase().contains("gh auth"), "{on}");
+    }
+
+    #[test]
+    fn paste_inserts_at_the_cursor_in_the_editing_field() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::Model);
+        pane.handle_key(plain(KeyCode::Enter));
+        clear_edit(&mut pane);
+        type_text(&mut pane, "claude-");
+        pane.handle_paste("sonnet 4.5");
+
+        pane.handle_key(plain(KeyCode::Enter));
+
+        assert!(!pane.is_editing());
+        assert_eq!(pane.config().provider.model, "claude-sonnet 4.5");
+        assert!(pane.error().is_none());
+    }
+
+    #[test]
+    fn paste_is_ignored_outside_edit_mode_and_sanitized_inside() {
+        let mut pane = SettingsPane::new(&Config::default());
+        pane.handle_paste("ignored");
+        assert!(!pane.is_editing());
+
+        navigate_to(&mut pane, Target::Model);
+        pane.handle_key(plain(KeyCode::Enter));
+        clear_edit(&mut pane);
+        pane.handle_paste("a\nb\u{7}c");
+        pane.handle_key(plain(KeyCode::Enter));
+        assert_eq!(pane.config().provider.model, "a b c");
+    }
+
+    #[test]
+    fn oversized_pastes_are_truncated() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::Model);
+        pane.handle_key(plain(KeyCode::Enter));
+        clear_edit(&mut pane);
+        pane.handle_paste(&"x".repeat(PASTE_LIMIT + 500));
+        pane.handle_key(plain(KeyCode::Enter));
+
+        assert_eq!(pane.config().provider.model.len(), PASTE_LIMIT);
     }
 
     #[test]

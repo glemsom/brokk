@@ -12882,6 +12882,29 @@ mod tests {
     }
 
     #[test]
+    fn paste_inserts_into_a_settings_text_field() {
+        let mut app = sample_app();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        app.deps.config_path = Some(path.clone());
+
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        settings_navigate_to(&mut app, crate::tui::settings::Target::Model);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        settings_clear_field(&mut app);
+        type_into_settings(&mut app, "claude-");
+        app.handle_paste("sonnet 4.5");
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+        assert!(app.input.settings.is_none());
+        assert_eq!(
+            app.deps.config.read().unwrap().provider.model,
+            "claude-sonnet 4.5"
+        );
+    }
+
+    #[test]
     fn settings_footer_documents_the_shortcut() {
         let mut app = sample_app();
         let text = draw(&mut app, 120, 40);

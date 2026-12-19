@@ -339,10 +339,13 @@ impl InputOwner {
     }
 
     pub fn handle_paste(&mut self, text: &str) -> Command {
-        if self.modal_owner(InputKind::Paste).is_some() {
-            Command::None
-        } else {
-            Command::PasteText(text.to_string())
+        match self.modal_owner(InputKind::Paste) {
+            Some(InputSurface::Settings) => {
+                let action = self.settings.as_mut().map(|pane| pane.handle_paste(text));
+                self.settings_command(action)
+            }
+            Some(_) => Command::None,
+            None => Command::PasteText(text.to_string()),
         }
     }
 
