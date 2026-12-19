@@ -59,7 +59,7 @@ pub enum WireFormat {
 }
 
 /// Sandbox-related settings.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxConfig {
     /// Additional paths made writable inside the sandbox.
@@ -88,6 +88,26 @@ pub struct SandboxConfig {
     /// Ignored when forwarding is off. See the Keyring forwarding section of
     /// `docs/architecture.md`.
     pub keyring_bus_address: Option<String>,
+    /// Whether a user-owned shadow copy of the host `/etc/ssh` is bound
+    /// read-only into the bubblewrap sandbox, fixing OpenSSH's config
+    /// ownership check under the user namespace. On by default; the unsafe
+    /// posture ignores it (the host `/etc/ssh` is already usable there).
+    /// See the SSH client config section of `docs/architecture.md`.
+    pub shadow_ssh_config: bool,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            extra_writable_paths: Vec::new(),
+            env_allowlist: Vec::new(),
+            forward_ssh_agent: false,
+            ssh_agent_socket: None,
+            forward_keyring: false,
+            keyring_bus_address: None,
+            shadow_ssh_config: true,
+        }
+    }
 }
 
 /// Terminal behavior settings.

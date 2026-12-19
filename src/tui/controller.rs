@@ -41,6 +41,7 @@ impl App {
                 || current.sandbox.ssh_agent_socket != config.sandbox.ssh_agent_socket
                 || current.sandbox.forward_keyring != config.sandbox.forward_keyring
                 || current.sandbox.keyring_bus_address != config.sandbox.keyring_bus_address
+                || current.sandbox.shadow_ssh_config != config.sandbox.shadow_ssh_config
         };
 
         let new_sandbox = if extras_changed {

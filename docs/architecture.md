@@ -653,6 +653,7 @@ pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 pub const SANDBOX_BROKK_BIN_DIR: &str = "/run/brokk/bin";
 pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
 pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
+pub const SANDBOX_SSH_CONFIG_DIR: &str = "/etc/ssh"; // shadow copy of host /etc/ssh
 pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
 ```
 
@@ -700,6 +701,32 @@ Keyring forwarding section below for the runtime and lifetime contract.
   `ssh_agent_socket`, or the writable-path set changes — each is baked in at
   construction — so a live config reload can never leave an obsolete sandbox
   behind.
+
+### SSH client config shadow (on by default)
+
+OpenSSH refuses config files it does not own (root or the calling user), and
+inside the user namespace host-root-owned files appear owned by `nobody` — so
+the stock host `/etc/ssh` makes every `ssh`/`git push` in the sandbox fail
+with "Bad owner or permissions". The fix is a shadow copy, not an env var:
+
+- At sandbox construction, `create_shadow_etc_ssh` copies `/etc/ssh` into
+  `shadow-etc-ssh` under the session temp dir as the user, then the copy is
+  bound read-only over `/etc/ssh` inside bwrap. The user's `~/.ssh` is bound
+  as themselves, so `~/.ssh/config`, keys, and `known_hosts` apply unchanged:
+  ssh works as if the user were running it.
+- Only client-side config is copied; `ssh_host_*key` files are skipped
+  (unreadable and unused by a client). Symlinks are materialized as regular
+  files — ssh `lstat`s config files and rejects ones it does not own, and the
+  stock `ssh_config.d` entries are symlinks into read-only `/usr`.
+- The copy is a construction-time snapshot: drift on the host during a
+  session is deliberately ignored, and every sandbox rebuild (settings save,
+  subagent spawn) refreshes it.
+- `sandbox.shadow_ssh_config` (default `true`) disables the copy; ssh then
+  fails again inside the sandbox. The unsafe posture ignores the setting —
+  the host `/etc/ssh` is already usable there.
+- A missing or unreadable `/etc/ssh` aborts the sandbox build fail-closed; a
+  missing host `/etc/ssh` directory is a no-op (ssh falls back to built-in
+  defaults plus `~/.ssh`).
 
 ### Keyring forwarding (opt-in)
 

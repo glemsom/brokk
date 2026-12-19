@@ -23,6 +23,11 @@
 //! [`Posture::Unsafe`] posture ignores the setting: the host environment,
 //! including any host `SSH_AUTH_SOCK`, is inherited naturally.
 //!
+//! Client-side SSH config is always fixed up for the bubblewrap posture
+//! (`config.sandbox.shadow_ssh_config`, on by default): OpenSSH refuses
+//! host-root-owned configs under the user namespace, so a user-owned copy of
+//! `/etc/ssh` is bound read-only at [`SANDBOX_SSH_CONFIG_DIR`].
+//!
 //! Keyring forwarding is opt-in (`config.sandbox.forward_keyring`). When
 //! enabled for the bubblewrap posture, Brokk starts a scoped D-Bus proxy on a
 //! host socket under the session temp dir, read-only-binds it at the fixed
@@ -87,6 +92,23 @@ pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
 /// Bound read-only on the `/run` tmpfs before the read-only remount; when
 /// keyring forwarding is on, `DBUS_SESSION_BUS_ADDRESS` names this path.
 pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
+
+/// In-sandbox directory holding the shadow copy of the host `/etc/ssh`.
+///
+/// Inside the user namespace, host-root-owned files appear owned by nobody,
+/// and OpenSSH refuses config files it does not own -- every ssh invocation
+/// fails. A user-owned copy of the host configs, materialized under the
+/// session temp dir at sandbox construction and bound read-only here, is the
+/// accepted trade: the copy is a construction-time snapshot (drift during a
+/// session is ignored), and the user's `~/.ssh` remains bound as-is, so
+/// `~/.ssh/config`, keys, and `known_hosts` still apply.
+pub const SANDBOX_SSH_CONFIG_DIR: &str = "/etc/ssh";
+
+/// Host directory the SSH config shadow is copied from.
+pub const HOST_ETC_SSH_DIR: &str = "/etc/ssh";
+
+/// Basename of the shadow copy under the session temp dir.
+pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
 
 /// Host tools verified at startup, in the order the system prompt lists them.
 pub const REQUIRED_HOST_TOOLS: &[&str] = &[
@@ -199,6 +221,10 @@ pub struct Sandbox {
     ssh_forward: Option<SshForward>,
     /// Host session bus to expose through the scoped proxy, when enabled.
     keyring_forward: Option<KeyringForward>,
+    /// Host `/etc/ssh` shadow copy bound at [`SANDBOX_SSH_CONFIG_DIR`], when
+    /// shadowing is enabled. The directory on disk outlives any single bash
+    /// call: it is the bind source for the sandbox's whole lifetime.
+    ssh_config_shadow: Option<PathBuf>,
     /// Running D-Bus proxy shared by clones for the sandbox's lifetime.
     keyring_proxy: Option<Arc<DbusProxyHandle>>,
 }
@@ -248,6 +274,29 @@ impl Sandbox {
         posture: Posture,
         brokk_exe: &Path,
         host: &HashMap<OsString, OsString>,
+    ) -> Result<Self> {
+        Self::build_with_etc_ssh(
+            config,
+            workspace,
+            session_tmp,
+            posture,
+            brokk_exe,
+            host,
+            Path::new(HOST_ETC_SSH_DIR),
+        )
+    }
+
+    /// [`Self::build`] with an injectable host `/etc/ssh` source, so tests
+    /// never read the machine's real SSH configs.
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_etc_ssh(
+        config: &Config,
+        workspace: &Path,
+        session_tmp: &Path,
+        posture: Posture,
+        brokk_exe: &Path,
+        host: &HashMap<OsString, OsString>,
+        host_etc_ssh: &Path,
     ) -> Result<Self> {
         validate_path(workspace, "workspace")?;
         validate_path(session_tmp, "session temp directory")?;
@@ -330,16 +379,23 @@ impl Sandbox {
         );
         let share_net = true;
 
+        // Fail-closed: an unreadable /etc/ssh must abort the build, not
+        // silently ship a sandbox where ssh is broken again.
+        let ssh_config_shadow = match posture {
+            Posture::Bubblewrap if config.sandbox.shadow_ssh_config => {
+                Some(create_shadow_etc_ssh(session_tmp, host_etc_ssh)?)
+            }
+            _ => None,
+        };
+        let mounts = SandboxMounts {
+            ssh: ssh_forward.as_ref(),
+            keyring: keyring_proxy.as_deref(),
+            ssh_config: ssh_config_shadow.as_deref(),
+        };
         let prefix = match posture {
-            Posture::Bubblewrap => bubblewrap_prefix(
-                &writable,
-                &bash,
-                brokk_exe,
-                share_net,
-                &env,
-                ssh_forward.as_ref(),
-                keyring_proxy.as_deref(),
-            )?,
+            Posture::Bubblewrap => {
+                bubblewrap_prefix(&writable, &bash, brokk_exe, share_net, &env, &mounts)?
+            }
             Posture::Unsafe => vec!["-lc".into()],
         };
 
@@ -357,6 +413,7 @@ impl Sandbox {
             ssh_forward,
             keyring_forward,
             keyring_proxy,
+            ssh_config_shadow,
         })
     }
 
@@ -379,14 +436,18 @@ impl Sandbox {
             .push((key.to_os_string(), socket.as_os_str().to_os_string()));
 
         if sandbox.posture == Posture::Bubblewrap {
+            let mounts = SandboxMounts {
+                ssh: sandbox.ssh_forward.as_ref(),
+                keyring: sandbox.keyring_proxy.as_deref(),
+                ssh_config: sandbox.ssh_config_shadow.as_deref(),
+            };
             sandbox.prefix = bubblewrap_prefix(
                 &sandbox.writable,
                 &sandbox.bash,
                 &sandbox.brokk_exe,
                 sandbox.share_net,
                 &sandbox.env,
-                sandbox.ssh_forward.as_ref(),
-                sandbox.keyring_proxy.as_deref(),
+                &mounts,
             )?;
         }
         Ok(sandbox)
@@ -401,6 +462,12 @@ impl Sandbox {
     /// [`SANDBOX_KEYRING`].
     pub fn forwards_keyring(&self) -> bool {
         self.keyring_forward.is_some()
+    }
+
+    /// Whether the sandbox binds a shadow copy of the host `/etc/ssh` at
+    /// [`SANDBOX_SSH_CONFIG_DIR`].
+    pub fn shadows_ssh_config(&self) -> bool {
+        self.ssh_config_shadow.is_some()
     }
 
     /// Session-wide posture.
@@ -766,14 +833,103 @@ fn sandbox_env(
     env
 }
 
+/// Creates (or refreshes) the user-owned shadow copy of `/etc/ssh` under the
+/// session temp dir and returns its path.
+///
+/// Only client-side config is copied: host keys (`ssh_host_*key`) are
+/// unreadable and unused by a client. Symlinks are materialized as regular
+/// files: OpenSSH `lstat`s config files and rejects ones it does not own,
+/// and the stock `ssh_config.d` entries are symlinks into read-only `/usr`.
+fn create_shadow_etc_ssh(session_tmp: &Path, host: &Path) -> Result<PathBuf> {
+    let dest = session_tmp.join(SHADOW_ETC_SSH_DIR);
+    // A stale copy is fully replaced: the mount source must match the host
+    // at construction time, and a partial refresh could leave removed files.
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).map_err(|source| {
+            Error::other(format!(
+                "cannot refresh the SSH config shadow at {}: {source}",
+                dest.display()
+            ))
+        })?;
+    }
+    if !host.is_dir() {
+        // No host config to shadow; ssh then uses its built-in defaults plus
+        // the user's ~/.ssh, which is already bound as the user.
+        return Ok(dest);
+    }
+
+    let mut stack = vec![host.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|source| {
+            Error::other(format!(
+                "cannot read {} for the SSH config shadow: {source}; disable \
+                 sandbox.shadow_ssh_config or fix the host directory",
+                dir.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| {
+                Error::other(format!(
+                    "cannot list {} for the SSH config shadow: {source}",
+                    dir.display()
+                ))
+            })?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let path = entry.path();
+            // Metadata follows symlinks, which is also the host-key filter.
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            let relative = dest.join(strip_prefix(&dir, host).join(&name));
+            // Directory-ness is judged by the link itself, not the target:
+            // a symlink to a directory must become a regular file here.
+            if path.is_dir() {
+                std::fs::create_dir_all(&relative).map_err(|source| {
+                    Error::other(format!(
+                        "cannot create {} for the SSH config shadow: {source}",
+                        relative.display()
+                    ))
+                })?;
+                stack.push(path);
+            } else if metadata.is_file()
+                && !(name_str.starts_with("ssh_host_") && name_str.contains("key"))
+            {
+                std::fs::copy(&path, &relative).map_err(|source| {
+                    Error::other(format!(
+                        "cannot copy {} into the SSH config shadow: {source}",
+                        path.display()
+                    ))
+                })?;
+            }
+        }
+    }
+    Ok(dest)
+}
+
+/// `dir` minus the `root` prefix, so shadow paths stay relative to the root.
+fn strip_prefix(dir: &Path, root: &Path) -> PathBuf {
+    dir.strip_prefix(root)
+        .unwrap_or(Path::new(""))
+        .to_path_buf()
+}
+
+/// Host endpoints mounted into the sandbox: agent socket, keyring proxy, and
+/// the `/etc/ssh` shadow copy. A field being `None` means no mount.
+struct SandboxMounts<'a> {
+    ssh: Option<&'a SshForward>,
+    keyring: Option<&'a DbusProxyHandle>,
+    ssh_config: Option<&'a Path>,
+}
+
 fn bubblewrap_prefix(
     writable: &WritablePaths,
     bash: &Path,
     brokk_exe: &Path,
     share_net: bool,
     env: &[(OsString, OsString)],
-    ssh_forward: Option<&SshForward>,
-    keyring_proxy: Option<&DbusProxyHandle>,
+    mounts: &SandboxMounts<'_>,
 ) -> Result<Vec<OsString>> {
     let mut args: Vec<OsString> = Vec::new();
 
@@ -781,6 +937,16 @@ fn bubblewrap_prefix(
     push(&mut args, "--ro-bind");
     push(&mut args, "/");
     push(&mut args, "/");
+
+    // User-owned /etc/ssh over the nobody-owned host one: OpenSSH refuses
+    // configs it does not own (root or self), and the user namespace maps
+    // host root to nobody, so stock host configs make every ssh call fail.
+    // Binds nest over the read-only root; no tmpfs is involved.
+    if let Some(shadow) = mounts.ssh_config {
+        push(&mut args, "--ro-bind");
+        push(&mut args, shadow);
+        push(&mut args, SANDBOX_SSH_CONFIG_DIR);
+    }
 
     // Bind Brokk's own executable at a fixed path so `brokk ctl` works for both
     // installed and dev builds. `/` is read-only, so replace `/run` with a
@@ -799,12 +965,12 @@ fn bubblewrap_prefix(
     // /run/brokk (already created above), before the read-only remount, so
     // SSH_AUTH_SOCK can point at a real Unix socket regardless of where the
     // host agent lives.
-    if let Some(forward) = ssh_forward {
+    if let Some(forward) = mounts.ssh {
         push(&mut args, "--ro-bind");
         push(&mut args, &forward.host_socket);
         push(&mut args, SANDBOX_SSH_AGENT);
     }
-    if let Some(proxy) = keyring_proxy {
+    if let Some(proxy) = mounts.keyring {
         push(&mut args, "--ro-bind");
         push(&mut args, proxy.socket_path());
         push(&mut args, SANDBOX_KEYRING);
@@ -886,6 +1052,9 @@ mod tests {
         brokk_exe: PathBuf,
         bin: PathBuf,
         config: Config,
+        /// Fake host `/etc/ssh` source for the shadow copy; never the real
+        /// machine's configs.
+        host_etc_ssh: PathBuf,
     }
 
     impl Fixture {
@@ -905,6 +1074,19 @@ mod tests {
             let brokk_exe = tmp.path().join("brokk");
             fake_executable(&brokk_exe);
 
+            // Fake host /etc/ssh: a config, a symlinked config.d entry (the
+            // stock systemd shape), and a host key that must never be copied.
+            let host_etc_ssh = tmp.path().join("host-etc-ssh");
+            fs::create_dir_all(host_etc_ssh.join("ssh_config.d")).unwrap();
+            fs::write(host_etc_ssh.join("ssh_config"), "Host *.test\n").unwrap();
+            fs::write(tmp.path().join("proxy.conf"), "ProxyCommand true\n").unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join("proxy.conf"),
+                host_etc_ssh.join("ssh_config.d/10-proxy.conf"),
+            )
+            .unwrap();
+            fs::write(host_etc_ssh.join("ssh_host_ed25519_key"), "SECRET\n").unwrap();
+
             let config = Config {
                 sandbox: SandboxConfig {
                     extra_writable_paths: vec![extras.clone()],
@@ -922,6 +1104,7 @@ mod tests {
                 brokk_exe,
                 bin,
                 config,
+                host_etc_ssh,
             }
         }
 
@@ -941,13 +1124,14 @@ mod tests {
         }
 
         fn sandbox(&self, posture: Posture) -> Sandbox {
-            Sandbox::build(
+            Sandbox::build_with_etc_ssh(
                 &self.config,
                 &self.workspace,
                 &self.session_tmp,
                 posture,
                 &self.brokk_exe,
                 &self.host(),
+                &self.host_etc_ssh,
             )
             .unwrap()
         }
@@ -973,6 +1157,61 @@ mod tests {
         argv.windows(3)
             .find(|window| window[0] == "--setenv" && window[1] == name)
             .map(|window| window[2].as_str())
+    }
+
+    #[test]
+    fn bubblewrap_binds_the_ssh_config_shadow_read_only() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let argv = sandbox.argv("true");
+
+        assert!(sandbox.shadows_ssh_config());
+        let shadow = fixture.session_tmp.join(SHADOW_ETC_SSH_DIR);
+        assert!(
+            window_contains(
+                &argv,
+                &[
+                    "--ro-bind",
+                    shadow.to_str().unwrap(),
+                    SANDBOX_SSH_CONFIG_DIR
+                ]
+            ),
+            "argv: {argv:?}"
+        );
+        // The shadow dir is a user-owned copy: configs present, the symlink
+        // materialized as a regular file, host keys never copied.
+        assert!(shadow.join("ssh_config").is_file());
+        let materialized = shadow.join("ssh_config.d/10-proxy.conf");
+        assert!(materialized.is_file());
+        assert!(!materialized
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!shadow.join("ssh_host_ed25519_key").exists());
+    }
+
+    #[test]
+    fn shadow_ssh_config_can_be_disabled() {
+        let mut fixture = Fixture::new();
+        fixture.config.sandbox.shadow_ssh_config = false;
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let argv = sandbox.argv("true");
+
+        assert!(!sandbox.shadows_ssh_config());
+        assert!(
+            !argv.iter().any(|arg| arg == SANDBOX_SSH_CONFIG_DIR),
+            "argv: {argv:?}"
+        );
+        assert!(!fixture.session_tmp.join(SHADOW_ETC_SSH_DIR).exists());
+    }
+
+    #[test]
+    fn unsafe_posture_never_builds_the_ssh_config_shadow() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Unsafe);
+
+        assert!(!sandbox.shadows_ssh_config());
     }
 
     #[test]
@@ -1788,8 +2027,10 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
+        // The SSH config shadow is the one intentional default-on session
+        // artifact; no forwarding feature may leave anything else behind.
         assert!(
-            entries.is_empty(),
+            entries.iter().all(|name| name == SHADOW_ETC_SSH_DIR),
             "default-off created session files: {entries:?}"
         );
     }
@@ -1994,7 +2235,11 @@ mod tests {
         assert!(!sandbox.forwards_keyring());
         assert_eq!(env_value(&argv, "DBUS_SESSION_BUS_ADDRESS"), None);
         assert!(!argv.iter().any(|arg| arg == SANDBOX_KEYRING));
-        assert!(fs::read_dir(&fixture.session_tmp).unwrap().next().is_none());
+        // The SSH config shadow is the one default-on session artifact.
+        assert!(fs::read_dir(&fixture.session_tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .all(|name| name == SHADOW_ETC_SSH_DIR));
 
         // Even an invalid explicit address is inert while the toggle is off.
         let mut config = fixture.config.clone();
