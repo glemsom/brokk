@@ -75,11 +75,18 @@ pub struct SandboxConfig {
     pub ssh_agent_socket: Option<PathBuf>,
     /// Whether the host session bus Secret Service is exposed through the
     /// scoped D-Bus proxy at [`SANDBOX_KEYRING`]. Opt-in; off by default.
+    ///
+    /// This forwards keyring secrets readable by the user — a broader blast
+    /// radius than SSH-agent forwarding's single-signing-oracle scope. See the
+    /// Keyring forwarding section of `docs/architecture.md` for the full
+    /// contract and diagnostic note: in sandboxed sessions, `gh` auth
+    /// failures/401s usually mean the session bus is unreachable, and
+    /// re-running `gh auth login` will not fix it.
     pub forward_keyring: bool,
-    /// Explicit host `DBUS_SESSION_BUS_ADDRESS` to proxy instead of the host
-    /// environment when [`SandboxConfig::forward_keyring`] is enabled. When
-    /// forwarding is on, this address is the only source considered. See
-    /// [`SANDBOX_KEYRING`].
+    /// Optional explicit host `DBUS_SESSION_BUS_ADDRESS` to proxy when
+    /// [`SandboxConfig::forward_keyring`] is enabled; `None` by default.
+    /// Ignored when forwarding is off. See the Keyring forwarding section of
+    /// `docs/architecture.md`.
     pub keyring_bus_address: Option<String>,
 }
 

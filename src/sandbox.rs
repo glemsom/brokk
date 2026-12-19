@@ -23,6 +23,18 @@
 //! [`Posture::Unsafe`] posture ignores the setting: the host environment,
 //! including any host `SSH_AUTH_SOCK`, is inherited naturally.
 //!
+//! Keyring forwarding is opt-in (`config.sandbox.forward_keyring`). When
+//! enabled for the bubblewrap posture, Brokk starts a scoped D-Bus proxy on a
+//! host socket under the session temp dir, read-only-binds it at the fixed
+//! path [`SANDBOX_KEYRING`] on the `/run` tmpfs before the read-only remount,
+//! and forces `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/brokk/dbus.sock` inside
+//! the sandbox. The refcounted proxy handle is shared across clones of this
+//! sandbox and stays alive until the last clone drops. See the Keyring
+//! forwarding section of `docs/architecture.md` for the scope, config and
+//! validation contract, and the diagnostic note that sandboxed `gh` auth
+//! failures/401s usually mean the session bus is unreachable (re-running
+//! `gh auth login` will not fix it).
+//!
 //! `--yolo-unsafe` selects [`Posture::Unsafe`] for the whole session: commands
 //! run as the user with the user's environment, still with `TMPDIR`/`TEMP`/`TMP`
 //! pointed at the session temp dir. Only the *sandbox* environment is
@@ -72,8 +84,8 @@ pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
 
 /// Fixed in-sandbox path where the scoped Secret Service D-Bus proxy is bound.
 ///
-/// When keyring forwarding is on, `DBUS_SESSION_BUS_ADDRESS` inside the
-/// sandbox points here and the host session bus is never reachable directly.
+/// Bound read-only on the `/run` tmpfs before the read-only remount; when
+/// keyring forwarding is on, `DBUS_SESSION_BUS_ADDRESS` names this path.
 pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
 
 /// Host tools verified at startup, in the order the system prompt lists them.

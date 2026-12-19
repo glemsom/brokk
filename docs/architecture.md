@@ -13,8 +13,12 @@ architecture as implemented; product behavior lives in
 - No live network, no live LLM calls in tests. Provider tests use fixture SSE.
 - Errors never panic the TUI. Provider/network/harness failures become an
   `AgentEvent::Error` plus a status line; the session stays alive.
-- Secrets only come from environment variables named by config. Never write
-  keys to disk.
+- Brokk's own provider API keys come only from environment variables named by
+  config; never write keys to disk. Sandboxed processes inherit neither those
+  keys nor arbitrary host environment: they receive only the fixed base
+  environment, explicitly allowlisted env names, and host capabilities Brokk
+  deliberately exposes — SSH-agent forwarding and, when opted in, a scoped
+  proxy for the host Secret Service keyring (off by default; see below).
 - Logging: `main` installs a non-ANSI file subscriber under
   `$XDG_STATE_HOME/brokk/brokk.log` (`src/logging.rs`) because the TUI owns
   stdout. Malformed-skill warnings and transcript write failures go there; no
@@ -34,7 +38,8 @@ architecture as implemented; product behavior lives in
 | `src/session.rs` | session dir, JSONL transcript |
 | `src/working_context.rs` | editable working-context files, owned conversation history, last-good and archive snapshots, sync bookkeeping, shared crate-internal file helpers, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
 | `src/codec_identity.rs` | provider/wire-format codec identity sidecar and crash-safe working-file reserialization ordering |
-| `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
+| `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check, opt-in SSH-agent and keyring forwarding |
+| `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
@@ -137,6 +142,8 @@ pub struct SandboxConfig {
     pub env_allowlist: Vec<String>,     // extra vars; base set fixed
     pub forward_ssh_agent: bool,        // opt-in; default false
     pub ssh_agent_socket: Option<PathBuf>,  // explicit agent socket; wins over SSH_AUTH_SOCK
+    pub forward_keyring: bool,          // opt-in; default false; proxies Secret Service
+    pub keyring_bus_address: Option<String>, // explicit host bus address; sole source when forwarding on
 }
 
 pub struct TerminalConfig {
@@ -630,6 +637,7 @@ impl Sandbox {
     ) -> Result<Self>;
     pub fn with_socket_override(&self, socket: &Path) -> Result<Self>;
     pub fn forwards_ssh_agent(&self) -> bool;
+    pub fn forwards_keyring(&self) -> bool;
     pub fn posture(&self) -> Posture;
     pub fn writable(&self) -> &WritablePaths;
     pub fn describe_paths(&self) -> String;
@@ -646,12 +654,16 @@ pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 pub const SANDBOX_BROKK_BIN_DIR: &str = "/run/brokk/bin";
 pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
 pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
+pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
 ```
 
 The writable-path set is constructed once and feeds both bwrap argv and the
 model-facing description. Posture is session-wide. `with_socket_override` gives
 each subagent its own `BROKK_SOCK` while preserving the same confinement and
 writable set.
+
+Keyring forwarding starts a scoped D-Bus proxy at sandbox construction; see the
+Keyring forwarding section below for the runtime and lifetime contract.
 
 ### SSH agent forwarding (opt-in)
 
@@ -689,6 +701,78 @@ writable set.
   `ssh_agent_socket`, or the writable-path set changes — each is baked in at
   construction — so a live config reload can never leave an obsolete sandbox
   behind.
+
+### Keyring forwarding (opt-in)
+
+- `sandbox.forward_keyring` (default `false`) opts into exposing the host
+  session bus's Secret Service to sandboxed commands. This is a broader grant
+  than SSH-agent forwarding: it forwards Secret Service access (keyring secrets
+  readable by the user), not a single-signing-oracle capability. `gh` and
+  other keyring-backed CLIs can use it, but the grant is the Secret Service,
+  not "gh support".
+- `sandbox.keyring_bus_address` (default `none`) optionally names an explicit
+  host `DBUS_SESSION_BUS_ADDRESS` (a reachable `unix:path=/...` Unix socket)
+  to proxy. When forwarding is enabled, an explicit address is the sole source
+  and is never allowed to fall back to the host environment; an invalid
+  override fails sandbox construction rather than silently using
+  `DBUS_SESSION_BUS_ADDRESS`. When forwarding is off, this key has no effect
+  and adds nothing.
+- Scoped-proxy design: the host session bus and its address are never exposed
+  directly. Brokk starts a D-Bus proxy listening on a Unix socket under the
+  session temp dir (`keyring-<n>.sock`, mode `0600`) and read-only-binds it at
+  the fixed in-sandbox path `/run/brokk/dbus.sock` (`SANDBOX_KEYRING`). The
+  bind is created on the `/run` tmpfs before `--remount-ro`, and inside the
+  sandbox the environment forces
+  `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/brokk/dbus.sock`. The proxy handles
+  D-Bus authentication/`Hello`/`AddMatch`/`RemoveMatch` itself and forwards
+  only `org.freedesktop.secrets` traffic under `/org/freedesktop/secrets`
+  (Secret Service interfaces plus `org.freedesktop.DBus.Properties`,
+  `Introspectable`, and `Peer`); other calls get `AccessDenied`. Relayed
+  signals must pass Secret Service path/interface scoping and sender
+  verification against the Secret Service owner's unique bus name. Message
+  arguments, secrets, and credentials are never logged or included in errors.
+- `DBUS_SESSION_BUS_ADDRESS` rule: when forwarding is on, an allowlisted host
+  `DBUS_SESSION_BUS_ADDRESS` cannot override or leak past the forwarded fixed
+  path — the allowlist entry is dropped before the base environment is
+  assembled. When forwarding is off, no proxy, mount, or
+  `DBUS_SESSION_BUS_ADDRESS` is added; an allowlisted value is handled like
+  any other allowlisted name.
+- Validation is fail-closed, including a reachability probe: the address must
+  use a supported `unix:path` form, be absolute, name an existing Unix socket,
+  and accept a connection. Host-environment source errors name
+  `sandbox.forward_keyring` and list remedies (set `sandbox.keyring_bus_address`,
+  export a valid `DBUS_SESSION_BUS_ADDRESS` on the host, or disable
+  forwarding). Explicit-override errors name `sandbox.keyring_bus_address`
+  with fix-or-unset remedies, and never fall back to the host environment. The
+  unsafe posture ignores the setting: host environment is inherited naturally,
+  so forwarding is never claimed there.
+- Forwarding is baked in at sandbox construction. Constructing a sandbox with
+  forwarding on starts the proxy task and therefore requires an entered tokio
+  runtime (`src/main.rs` enters its runtime before building the sandbox). The
+  sandbox owns a refcounted handle to the proxy: clones of that one sandbox
+  (for example via `with_socket_override`, or a spawn-frozen clone retained by
+  a tab) share the proxy's lifetime, and it shuts down and removes its socket
+  when the last clone drops. Separately constructed sandboxes — including each
+  subagent's own `Sandbox::with_posture` — start their own proxy. Settings
+  saves rebuild the main sandbox when `forward_keyring` or
+  `keyring_bus_address` changes, so an obsolete proxy is shut down once no
+  clone still holds it.
+- Trust rail and settings: the trust rail's `TrustInfo` carries
+  `keyring_forwarding` alongside `ssh_forwarding`, derived from the live
+  sandbox's `forwards_keyring()` so it cannot disagree with the mounts. The
+  posture line names `KEYRING` only when active (`BUBBLEWRAP + KEYRING`,
+  `BUBBLEWRAP + SSH/KEYRING`), the description adds
+  `Keyring: Secret Service proxied.`, and the unsafe posture never claims it.
+  The settings pane has a keyring toggle whose value describes the grant as
+  Secret Service secrets readable, not `gh` support.
+- Diagnostic note (the motivating case): in a sandboxed session without
+  keyring forwarding, `gh` cannot reach the session bus and reports
+  `The token in default is invalid / HTTP 401 — re-authenticate` even when the
+  token is fine. An empty credential surfaces as GitHub's auth error, not as a
+  keyring error. In sandboxed sessions, `gh` auth failures usually mean the
+  session bus is not reachable; re-running `gh auth login` will not help and is
+  not the fix. Enable keyring forwarding for the session, or provide a token
+  through environment/config as appropriate.
 
 ### bash.rs
 
@@ -1320,9 +1404,9 @@ artifact from the snapshot plus the tab's busy bit. Mission cards and the trust
 rail format through `TabTelemetry`; terminal chrome state reads the same
 snapshot lifecycle fields (name, status, running/tool activity) and has no
 usage-total fields of its own. The trust-rail `TrustInfo` carries shared
-session facts plus one cloned `TabTelemetry` value rather than duplicating
-active-tab telemetry fields; token/elapsed formatting exists only on
-`TabTelemetry`.
+session facts (including `ssh_forwarding` and `keyring_forwarding`) plus one
+cloned `TabTelemetry` value rather than duplicating active-tab telemetry
+fields; token/elapsed formatting exists only on `TabTelemetry`.
 
 Every agent event enters `TabSession::apply_event`, including a closing tab's
 completion event; the shell applies the returned outcome rather than matching
@@ -1411,8 +1495,9 @@ each event to the tab whose `session_id` matches, so the rail records skills per
 agent and ignores events for removed tabs.
 
 `App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab:
-shared session facts (posture, SSH forwarding, workspace, branch, writable
-paths, instructions) come from the session-level `TrustInfo` base, while the
+shared session facts (posture, SSH and keyring forwarding, workspace, branch,
+writable paths, instructions) come from the session-level `TrustInfo` base,
+while the
 telemetry header's agent name and one cloned `TabTelemetry` value come from the
 active tab's `TabSessionSnapshot::telemetry()`. That telemetry owns model, context
 window/used, token/cache totals, turns/cap, usage-reported flag, elapsed time,
@@ -1424,8 +1509,9 @@ and session provenance in `TabSession::from_subagent`.
 Saving settings updates the main runtime's sandbox/system prompt; subagent
 tabs are spawn-frozen and keep their original system prompt and sandbox.
 The settings pane edits provider name, base URL, model, wire format, context
-window, session turn cap, the vision toggle, extra writable paths, the skills
-toggle, the `AGENTS.md` toggle, terminal color takeover, graphics (`auto`/`off`), motion
+window, session turn cap, the vision toggle, extra writable paths, SSH agent
+forwarding, keyring forwarding, the skills toggle, the `AGENTS.md`
+toggle, terminal color takeover, graphics (`auto`/`off`), motion
 (`full`/`reduced`), notifications, and subagent tab auto-close
 (`off`/`successful`/`all`). `api_key_env` is shown read-only because it is the
 *name* of a secret variable, never the secret itself. Disabling vision rejects
@@ -2546,6 +2632,20 @@ busy glow.
   payload snapshot).
 - bash execution/output capture (inline boundary, pointer, 64 MiB cap).
 - sandbox argv and real bwrap runs where available.
+- D-Bus proxy behavior against an in-process fake host bus
+  (`src/dbus_proxy.rs` tests): auth/Hello/AddMatch handling, Secret Service
+  confinement and denial of out-of-scope calls or bus plumbing, no secret
+  leakage in errors, and socket cleanup.
+- keyring sandbox construction and clone behavior (`src/sandbox.rs` tests):
+  default-off adds no mount/env/proxy, explicit vs. host bus resolution and
+  fail-closed validation/reachability errors naming config keys, fixed
+  in-sandbox path/ro-bind ordering/forced env, allowlist non-override,
+  unsafe-posture ignore, and clone/mount/argv retention across
+  `with_socket_override` (including proxy lifetime across clones).
+- keyring settings rebuild and failure cleanup (`src/tui/controller.rs` tests):
+  rebuilding the sandbox when either keyring field changes, old-proxy lifetime
+  for a frozen clone, socket cleanup when disabled, and failed resolution
+  reporting without persisting.
 - provider adapters against fixture SSE events.
 - prompt renderer snapshots.
 - skill loader (collision, malformed, rescan).
