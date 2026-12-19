@@ -41,7 +41,6 @@ pub struct CtlServerHandle {
 }
 
 impl CtlServerHandle {
-    /// The socket path this server is listening on.
     pub fn path(&self) -> &Path {
         &self.path
     }

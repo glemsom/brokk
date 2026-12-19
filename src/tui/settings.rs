@@ -29,9 +29,7 @@ use crate::tui::theme;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
     None,
-    /// Close without saving (Esc, Cancel).
     Close,
-    /// Validate, persist, and apply this config.
     Save(Box<Config>),
 }
 
@@ -60,12 +58,10 @@ pub enum Target {
     InstructionsEnabled,
     /// Terminal color takeover toggle.
     ManageColors,
-    /// Pixel graphics toggle (`Auto` / `Off`).
     Graphics,
     Notifications,
     /// Auto-close finished subagent tabs (`off` / `successful` / `all`).
     AutoClose,
-    /// Vision/image-attachment toggle.
     Vision,
 }
 
@@ -83,7 +79,6 @@ enum TextTarget {
 struct Edit {
     target: TextTarget,
     buffer: String,
-    /// Cursor position in characters, not bytes.
     cursor: usize,
 }
 
@@ -100,7 +95,6 @@ pub struct SettingsPane {
 }
 
 impl SettingsPane {
-    /// Opens a pane over a copy of `config`.
     pub fn new(config: &Config) -> Self {
         Self {
             config: config.clone(),
@@ -164,7 +158,6 @@ impl SettingsPane {
         targets
     }
 
-    /// Handles one key press inside the pane.
     pub fn handle_key(&mut self, key: KeyEvent) -> SettingsAction {
         if key.kind == crossterm::event::KeyEventKind::Release {
             return SettingsAction::None;
@@ -210,7 +203,6 @@ impl SettingsPane {
         }
     }
 
-    /// Handles one mouse event inside the pane.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> SettingsAction {
         if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
             return SettingsAction::None;

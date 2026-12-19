@@ -51,7 +51,6 @@ pub enum InputKind {
 pub struct InputContext<'a> {
     /// Stable tab identities in rail order, for mission-control commands.
     pub tab_ids: &'a [TabId],
-    /// Resolved pointer hitbox, for modal pointer dispatch.
     pub hit: Option<&'a Hitbox>,
     /// Shell hover affordance is active and Esc should dismiss it first.
     pub hover_pending: bool,
@@ -339,7 +338,6 @@ impl InputOwner {
         self.zoom_rect = None;
     }
 
-    /// Routes a paste payload into a command, or consumes it under a modal.
     pub fn handle_paste(&mut self, text: &str) -> Command {
         if self.modal_owner(InputKind::Paste).is_some() {
             Command::None

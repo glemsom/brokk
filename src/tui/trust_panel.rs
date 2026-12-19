@@ -54,7 +54,6 @@ pub struct CopyHitbox {
     pub field: CopyField,
     /// The cell range covered by `[copy]`.
     pub rect: Rect,
-    /// The full value to put on the clipboard.
     pub value: String,
 }
 
@@ -81,7 +80,6 @@ impl RailPlan {
     }
 }
 
-/// Semantic accent for a theme color, with the muted rail color as fallback.
 fn accent(color: Color) -> Rgba {
     Rgba::from_color(color).unwrap_or(Rgba::new(0x6f, 0x7a, 0x8c, 255))
 }
@@ -132,7 +130,6 @@ pub struct TrustInfo {
 }
 
 impl TrustInfo {
-    /// The full value behind a copy affordance.
     pub fn copy_value(&self, field: CopyField) -> String {
         match field {
             CopyField::SessionGuid => self.telemetry.session_id.clone(),
@@ -199,7 +196,6 @@ impl TrustInfo {
     }
 }
 
-/// Reads `.git/HEAD` (walking up from `workspace`) without shelling out.
 pub fn read_git_branch(workspace: &Path) -> String {
     for dir in workspace.ancestors() {
         let head = dir.join(".git").join("HEAD");
@@ -359,7 +355,6 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
         }
     }
 
-    // Posture: badge + writable summary + network wording.
     let posture_height = match size {
         RailSize::Compact => 3,
         RailSize::Mid => 4,
@@ -833,7 +828,6 @@ fn layout_full(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-/// Compact gauges with a header and bar per budget.
 fn layout_compact(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
     let context_fraction = info.telemetry.context_fraction();
     let turn_fraction = info.telemetry.turns_fraction();
@@ -1414,7 +1408,6 @@ mod tests {
     fn posture_line_names_ssh_agent_only_when_forwarding_is_active() {
         let mut forwarded = populated();
         forwarded.ssh_forwarding = true;
-        // Off stays byte-identical to the plain posture line.
         assert_eq!(populated().posture_line(), "🛡 BUBBLEWRAP (isolated)");
         assert_eq!(forwarded.posture_line(), "🛡 BUBBLEWRAP + SSH AGENT");
         // The unsafe posture never claims forwarding.

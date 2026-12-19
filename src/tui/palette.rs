@@ -28,11 +28,9 @@ pub use crate::tui::input::Command as PaletteAction;
 /// A static palette entry: group, label, shortcut hint, and action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteEntry {
-    /// Group heading the entry renders under.
     pub group: &'static str,
     /// Action label shown to the user and matched against the query.
     pub label: &'static str,
-    /// The direct shortcut this entry mirrors.
     pub shortcut: &'static str,
     pub action: PaletteAction,
 }
@@ -128,7 +126,6 @@ const ENTRIES: &[PaletteEntry] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteMatch {
     pub entry: PaletteEntry,
-    /// Character indices in [`PaletteEntry::label`] that matched the query.
     pub label_indices: Vec<usize>,
 }
 
@@ -191,7 +188,6 @@ impl CommandPalette {
         self.matches.get(self.selected)
     }
 
-    /// Handles one key while the palette is open.
     pub fn handle_key(&mut self, key: KeyEvent) -> PaletteOutcome {
         if key.kind == KeyEventKind::Release {
             return PaletteOutcome::None;

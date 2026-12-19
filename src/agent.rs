@@ -29,7 +29,6 @@ pub struct AgentParams {
     pub provider_factory: ProviderFactory,
     /// Sandbox used for every `bash` call.
     pub sandbox: Arc<Sandbox>,
-    /// Session directory and transcript.
     pub session: Session,
     /// Shared configuration: turn cap, provider/model, context window.
     pub config: Arc<std::sync::RwLock<Config>>,
@@ -49,7 +48,6 @@ pub const INTERRUPTED_NOTICE: &str = "interrupted";
 /// Events streamed to the UI for one turn.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
-    /// A short status update.
     Status(String),
     /// An agent turn (one provider request) started; carries the runtime's
     /// cumulative agent-turn count.
@@ -64,7 +62,6 @@ pub enum AgentEvent {
         command: String,
         /// Plain-language call description; empty when the model omitted it.
         description: String,
-        /// Effective timeout in seconds.
         timeout_secs: u64,
     },
     /// A `bash` call finished.
@@ -73,11 +70,13 @@ pub enum AgentEvent {
         /// Result, including the exact text the model saw.
         outcome: BashOutcome,
     },
-    /// Provider-reported token usage.
     Usage(Usage),
     /// Provider-reported token usage with its call purpose (e.g. an isolated
     /// context-compaction summarization call).
-    UsageWithPurpose { usage: Usage, purpose: UsagePurpose },
+    UsageWithPurpose {
+        usage: Usage,
+        purpose: UsagePurpose,
+    },
     /// A non-fatal error.
     Error(String),
     /// A non-fatal notice (turn cap, context stop, interrupt).
@@ -88,11 +87,9 @@ pub enum AgentEvent {
 
 /// A running (or finished) turn.
 pub struct AgentHandle {
-    /// Stream of events for this turn.
     pub events: mpsc::UnboundedReceiver<AgentEvent>,
     /// Cancels the provider stream and every `bash` child (Esc).
     pub cancel: CancellationToken,
-    /// The background turn task.
     pub join: tokio::task::JoinHandle<()>,
 }
 
@@ -191,7 +188,6 @@ impl AgentRuntime {
         self.core.history()
     }
 
-    /// Agent turns (provider requests) started this session.
     pub fn turns_used(&self) -> u32 {
         self.core.turns_used()
     }
@@ -1722,7 +1718,6 @@ mod tests {
             .collect()
     }
 
-    /// The interruption notice, if the turn announced one.
     fn interruption_marker(events: &[AgentEvent]) -> Option<String> {
         events.iter().find_map(|event| match event {
             AgentEvent::Notice(message) if message == INTERRUPTED_NOTICE => Some(message.clone()),

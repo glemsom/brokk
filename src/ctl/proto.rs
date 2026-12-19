@@ -17,7 +17,6 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub struct Request {
     /// Protocol version. A server rejects anything but [`PROTOCOL_VERSION`].
     pub v: u32,
-    /// Method name, see [`Method`].
     pub method: String,
     /// Method-specific parameters; defaults to JSON null.
     #[serde(default)]
@@ -51,7 +50,6 @@ pub struct Response {
 }
 
 impl Response {
-    /// Successful reply carrying `result`.
     pub fn ok(result: Value) -> Self {
         Self {
             v: PROTOCOL_VERSION,

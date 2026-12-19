@@ -125,7 +125,6 @@ impl InstructionSet {
         self.files.is_empty()
     }
 
-    /// One-line summaries for the trust rail: `(label, source, truncated)`.
     pub fn rail_lines(&self) -> Vec<(String, InstructionSource, bool)> {
         self.files
             .iter()
@@ -286,7 +285,6 @@ mod tests {
         }
     }
 
-    /// Runs `f` with a tracing subscriber that records formatted warnings.
     fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
         let log = CapturedLog::default();
         let sink = log.clone();

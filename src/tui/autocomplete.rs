@@ -25,7 +25,6 @@ use super::theme;
 
 /// Maximum number of ranked results shown at once.
 pub const RESULT_LIMIT: usize = 50;
-/// Maximum number of popup rows (the list scrolls above this).
 pub const MAX_POPUP_ROWS: usize = 10;
 /// Safety cap for very large workspaces; the walk stops adding entries here.
 pub const MAX_ENTRIES: usize = 50_000;
@@ -43,7 +42,6 @@ pub struct FileEntry {
 pub struct Match {
     pub path: String,
     pub is_dir: bool,
-    /// Nucleo score (higher is better).
     pub score: u32,
 }
 
@@ -241,7 +239,6 @@ impl Autocomplete {
         self.start_col
     }
 
-    /// Ranked matches, best first.
     pub fn matches_slice(&self) -> &[Match] {
         &self.matches
     }
@@ -317,7 +314,6 @@ impl Autocomplete {
         Some((start, chosen))
     }
 
-    /// Area for the popup, anchored above `anchor` (the composer input).
     pub fn popup_area(&self, anchor: Rect) -> Rect {
         let rows = self.matches.len().clamp(1, MAX_POPUP_ROWS) as u16;
         let height = (rows + 2).min(anchor.y);

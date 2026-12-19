@@ -1,45 +1,10 @@
 //! `bash` tool schema, execution, and output capture.
 //!
-//! # What the model sees
+//! Contract: `docs/architecture.md` — bash.rs section (capture, inline cap,
+//! pointer format, exit codes).
 //!
-//! Every call runs through [`Sandbox::command`], so the working directory is
-//! always the workspace and the environment is the sandbox allowlist (or the
-//! user's environment under `--yolo-unsafe`). stdout and stderr share one pipe
-//! and are captured together into `<session>/output/<seq>.log`, preserving the
-//! order in which the child wrote them.
-//!
-//! The capture file is hard-capped at [`CAPTURE_CAP_BYTES`] (64 MiB). Once the
-//! cap is reached Brokk stops writing but keeps draining the pipe, so the child
-//! is never blocked; [`BashOutcome::truncated`] records that output was lost.
-//!
-//! Results are formatted at one of two sizes:
-//!
-//! - Under [`INLINE_CAP_BYTES`] (32 KiB) the captured text is returned inline:
-//!
-//!   ```text
-//!   exit code: 0 · elapsed 0.01s
-//!
-//!   hello
-//!   ```
-//!
-//! - At or over 32 KiB the model gets a pointer instead of the bytes:
-//!
-//!   ```text
-//!   exit code: 0 · elapsed 0.12s
-//!   output: /home/u/.local/state/brokk/sessions/<id>/output/3.log
-//!   bytes: 40000
-//!   lines: 120
-//!   truncated: false
-//!   hint: output is large; inspect it with head/grep/sed/wc — do not cat the whole file.
-//!   ```
-//!
-//! A signal death (not caused by Brokk) is reported as
-//! `exit code: killed by signal <n>`. A timeout or interruption is reported as
-//! `exit code: 124` with `timed_out`/`interrupted` set on the outcome.
-//!
-//! `lines` counts `\n` bytes in the captured text; a trailing partial line is
-//! not counted. `bytes` is the number of bytes written to the capture file
-//! (hence at most the 64 MiB cap).
+//! Every call runs through [`Sandbox::command`], so cwd and the environment
+//! are always the sandbox's.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -163,7 +128,6 @@ fn format_number_with_commas(value: u64) -> String {
 pub struct BashCall {
     pub command: String,
     pub description: String,
-    /// Optional per-call timeout in seconds; clamped to `1..=86_400`.
     pub timeout: Option<u64>,
 }
 
@@ -194,15 +158,12 @@ pub struct BashOutcome {
     /// Exit code; `None` when the process died from a signal Brokk did not send.
     /// Timeouts and interruptions report `Some(124)`.
     pub exit_code: Option<i32>,
-    /// Signal that terminated the process, if any.
     pub signal: Option<i32>,
     /// Inline text or pointer text, exactly as the model sees it.
     pub output: String,
-    /// Whether `output` contains the captured bytes inline.
     pub inline: bool,
     /// Capture file path (always present; it is written for every call).
     pub path: Option<PathBuf>,
-    /// Bytes written to the capture file.
     pub bytes: u64,
     /// Newline count in the capture file (a trailing partial line is not counted).
     pub lines: u64,

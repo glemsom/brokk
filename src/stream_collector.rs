@@ -24,22 +24,22 @@ pub(crate) trait StreamSink: Send {
 
 /// Which consumer is collecting the provider stream.
 pub(crate) enum CollectorMode<'a> {
-    /// Ordinary agent turn: text deltas and usage are forwarded through `sink`.
     Turn { sink: &'a mut dyn StreamSink },
-    /// Isolated compaction summary: refusals and completion are recorded.
     Summary,
 }
 
 /// How one provider round trip ended, before post-round bookkeeping.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RoundEnd {
-    /// The stream and provider task completed normally.
     Completed,
     /// The user cancelled the turn.
     Interrupted,
     /// The round failed; `interrupted` distinguishes a failed cancellation
     /// timeout from an ordinary provider/stream failure.
-    Failed { interrupted: bool, message: String },
+    Failed {
+        interrupted: bool,
+        message: String,
+    },
 }
 
 /// Everything observed while consuming one provider stream.

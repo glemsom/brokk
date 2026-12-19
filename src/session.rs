@@ -25,16 +25,12 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
-/// File name that persists a session's active skill identities.
 pub const SKILL_ACTIVATIONS_FILE: &str = "skills.json";
 
-/// File name of the model-editable working context.
 pub const CONTEXT_FILE: &str = "context.json";
 
-/// File name of the last-good working-context recovery copy.
 pub const CONTEXT_LAST_GOOD_FILE: &str = "context.last-good.json";
 
-/// File name of the sidecar metadata recording the working-context codec.
 pub const CONTEXT_CODEC_FILE: &str = "context.codec.json";
 
 /// Per-session set of skill identities whose full activation body has been
@@ -162,7 +158,6 @@ impl Session {
         &self.dir
     }
 
-    /// Directory that holds captured command output: `<dir>/output`.
     pub fn output_dir(&self) -> PathBuf {
         self.dir.join("output")
     }
@@ -183,7 +178,6 @@ impl Session {
         self.dir.join(CONTEXT_FILE)
     }
 
-    /// Path of the last-good working-context recovery copy.
     pub fn context_last_good_path(&self) -> PathBuf {
         self.dir.join(CONTEXT_LAST_GOOD_FILE)
     }

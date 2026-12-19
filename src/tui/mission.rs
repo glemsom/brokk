@@ -37,16 +37,13 @@ use super::{AgentTab, App, BlockKind};
 /// Maximum number of toasts visible at once. Older toasts are dropped first.
 pub const MAX_TOASTS: usize = 3;
 
-/// Default auto-dismiss delay for one toast.
 pub const TOAST_TTL: Duration = Duration::from_secs(5);
 
-/// Rows per mission-control card.
 const CARD_HEIGHT: u16 = 3;
 
 /// Preferred mission-control card width, clamped to the frame.
 const OVERLAY_MAX_WIDTH: u16 = 76;
 
-/// Preferred toast width, clamped to the main area.
 const TOAST_MAX_WIDTH: u16 = 38;
 
 /// Mission-control overlay state.
@@ -62,7 +59,6 @@ impl MissionControl {
         Self::default()
     }
 
-    /// Opens the overlay, preselecting the active tab.
     pub fn open(&mut self, tab_count: usize, active_tab: usize) {
         self.open = tab_count > 0;
         self.selected = active_tab.min(tab_count.saturating_sub(1));
@@ -84,7 +80,6 @@ impl MissionControl {
         self.selected = next.clamp(0, tab_count as isize - 1) as usize;
     }
 
-    /// The selected tab index, or `None` for an empty tab list.
     pub fn selected_tab(&self, tab_count: usize) -> Option<usize> {
         (self.selected < tab_count).then_some(self.selected)
     }
@@ -95,14 +90,10 @@ impl MissionControl {
 pub struct MissionCard {
     /// Stable tab identity the card activates.
     pub tab_id: super::TabId,
-    /// Agent name (`main` for the orchestrator).
     pub name: String,
-    /// Short role shown next to the tab name.
     pub role: String,
-    /// Status label, identical to [`TabStatus::label`](super::TabStatus::label).
     pub status: String,
     pub status_style: Style,
-    /// Runtime agent turns as `used / cap`.
     pub turns: String,
     pub tokens_in: String,
     pub tokens_out: String,
@@ -330,7 +321,6 @@ impl ToastStack {
         Self::with_ttl(TOAST_TTL)
     }
 
-    /// Creates an empty stack with an explicit TTL (tests).
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             toasts: Vec::new(),
@@ -395,7 +385,6 @@ impl ToastStack {
         id
     }
 
-    /// Removes and returns one toast.
     pub fn dismiss(&mut self, id: ToastId) -> Option<Toast> {
         let index = self.toasts.iter().position(|toast| toast.id == id)?;
         Some(self.toasts.remove(index))
@@ -498,7 +487,6 @@ pub fn render_toasts(
     rects
 }
 
-/// Truncates plain text to `width` terminal columns.
 fn fit(text: &str, width: usize) -> String {
     let mut out = String::new();
     let mut used = 0usize;
@@ -514,12 +502,10 @@ fn fit(text: &str, width: usize) -> String {
 }
 
 impl App {
-    /// The card list for the current tabs/trust state.
     pub fn mission_cards(&self) -> Vec<MissionCard> {
         cards(&self.tabs)
     }
 
-    /// Raises the completion/failure toast for a finished subagent tab.
     pub fn raise_subagent_toast(&mut self, id: super::TabId, failed: bool) {
         let Some(tab) = self.tab_mut(id) else {
             return;

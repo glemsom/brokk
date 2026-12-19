@@ -88,7 +88,6 @@ impl SkillPicker {
         self.matches.get(self.selected)
     }
 
-    /// Handles one key while the picker is open.
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
         if key.kind == KeyEventKind::Release {
             return PickerAction::None;

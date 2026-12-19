@@ -11,11 +11,9 @@ pub const HARNESS_PREFIX: &str = "[harness]";
 /// Cumulative provider-reported token usage for one runtime.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct UsageTotals {
-    /// Cumulative input tokens.
     pub input_tokens: u64,
     /// Cumulative cached input tokens (zero when absent).
     pub cached_input_tokens: u64,
-    /// Cumulative output tokens.
     pub output_tokens: u64,
 }
 
@@ -35,15 +33,11 @@ impl UsageTotals {
 pub struct MeterSnapshot {
     /// Cumulative agent turn number (provider round trips in this runtime).
     pub turn: u32,
-    /// Estimated token size of the next provider request.
     pub context_tokens: usize,
-    /// Configured provider context window in tokens.
     pub context_window: usize,
-    /// Cumulative provider-reported input tokens.
     pub input_tokens: u64,
     /// Cumulative provider-reported cached input tokens (zero when absent).
     pub cached_input_tokens: u64,
-    /// Cumulative provider-reported output tokens.
     pub output_tokens: u64,
     /// Wall-clock time since runtime creation.
     pub elapsed: Duration,

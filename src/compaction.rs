@@ -17,7 +17,6 @@ use crate::provider::{ChatMessage, Role};
 /// Token budget for the recent verbatim tail kept after compaction.
 pub const COMPACTION_KEEP_RECENT_TOKENS: usize = 20_000;
 
-/// Maximum characters included for one tool result in summary input.
 pub const SUMMARY_TOOL_RESULT_CHAR_LIMIT: usize = 2_000;
 
 /// Isolated system prompt for the tool-free summarization call.
@@ -60,7 +59,6 @@ pub struct CompactionPlan {
     pub cut_index: usize,
     /// Estimated tokens in the kept verbatim tail.
     pub kept_tail_tokens: usize,
-    /// Number of messages summarized.
     pub summarized_messages: usize,
     /// Number of messages kept verbatim.
     pub kept_messages: usize,
@@ -219,7 +217,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     truncated
 }
 
-/// Formats a validated summary as the single replacement summary message.
 pub fn format_summary_message(summary: &str) -> ChatMessage {
     ChatMessage::text(
         Role::System,

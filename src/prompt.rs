@@ -30,16 +30,13 @@ pub const TEMPLATE: &str = include_str!("../templates/system_prompt.md");
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptContext {
     pub workspace: String,
-    /// Current git branch (or `—`).
     pub git_branch: String,
     /// Calendar date, `YYYY-MM-DD`.
     pub date: String,
     pub context_path: String,
-    /// Model-facing description of the writable set.
     pub writable_paths: String,
     /// Sandbox posture label (`bubblewrap` or `unsafe`).
     pub posture: String,
-    /// What the current posture allows a command to write.
     pub write_scope: String,
 }
 
@@ -113,7 +110,6 @@ fn normalized_catalog(catalog: &str) -> String {
     }
 }
 
-/// Renders the template with `context`.
 pub fn render(context: &PromptContext) -> String {
     let mut out = TEMPLATE.to_string();
     for (placeholder, value) in [

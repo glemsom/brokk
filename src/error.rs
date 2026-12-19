@@ -8,7 +8,6 @@ use std::path::PathBuf;
 /// into non-fatal error blocks instead of panicking.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The configuration file could not be read.
     #[error("failed to read config at {path}: {source}")]
     ConfigRead {
         path: PathBuf,
@@ -28,7 +27,6 @@ pub enum Error {
     #[error("failed to serialize config: {0}")]
     ConfigSerialize(#[from] toml::ser::Error),
 
-    /// Writing the configuration file failed.
     #[error("failed to write config at {path}: {source}")]
     ConfigWrite {
         path: PathBuf,
@@ -51,5 +49,4 @@ impl Error {
     }
 }
 
-/// Result alias used throughout Brokk.
 pub type Result<T> = std::result::Result<T, Error>;

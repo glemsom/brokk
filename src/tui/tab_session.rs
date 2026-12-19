@@ -30,20 +30,16 @@ pub enum BlockKind {
     Welcome,
     User,
     Assistant,
-    /// A `bash` tool run.
     Tool,
     Error,
     Notice,
-    /// A skill invocation (slash command or model-initiated).
     Skill,
 }
 
 /// One transcript block in an agent tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptBlock {
-    /// Block kind, controlling the header and color.
     pub kind: BlockKind,
-    /// Body text; assistant bodies are rendered as markdown.
     pub body: String,
 }
 
@@ -99,7 +95,6 @@ pub enum TabStatus {
     /// Never run / no turn yet.
     #[default]
     Idle,
-    /// A turn is running.
     Running,
     /// The last turn completed.
     Done,
@@ -166,7 +161,6 @@ pub struct TabEventOutcome {
     pub status: Option<TabEventStatus>,
     /// Request to follow the tail when this tab is active.
     pub scroll: bool,
-    /// Mark the terminal chrome interrupted (interrupt notice).
     pub interrupted: bool,
     /// The turn completed; the shell dispatches the queued message and checks
     /// auto-close eligibility.
@@ -200,7 +194,6 @@ enum TabKind {
     Subagent,
 }
 
-/// Formats a token count compactly (`200.0k`, `1.2m`).
 pub fn format_tokens(tokens: usize) -> String {
     if tokens >= 1_000_000 {
         format!("{:.1}m", tokens as f64 / 1_000_000.0)
@@ -211,7 +204,6 @@ pub fn format_tokens(tokens: usize) -> String {
     }
 }
 
-/// Formats a cumulative token count (`u64`) compactly.
 pub fn format_token_count(tokens: u64) -> String {
     format_tokens(tokens.min(usize::MAX as u64) as usize)
 }
@@ -233,7 +225,6 @@ pub fn record_skill(skills: &mut Vec<(String, char)>, name: impl Into<String>, s
     }
 }
 
-/// Normalizes a skill source to the panel's `U`/`W` marker.
 pub fn source_marker(source: &str) -> char {
     match source.trim().to_ascii_lowercase().as_str() {
         "workspace" | "w" => 'W',
@@ -303,12 +294,10 @@ impl TabTelemetry {
         }
     }
 
-    /// Percentage of the context window currently used.
     pub fn context_percent(&self) -> f64 {
         crate::estimator::context_percent_f64(self.context_used, self.context_window)
     }
 
-    /// Context percentage, or `None` until usage is reported.
     pub fn context_usage_percent(&self) -> Option<f64> {
         self.has_usage().then(|| self.context_percent())
     }
@@ -320,7 +309,6 @@ impl TabTelemetry {
             .unwrap_or_else(|| "—".to_string())
     }
 
-    /// Context bar fraction, clamped to `0.0..=1.0`.
     pub fn context_fraction(&self) -> f64 {
         crate::estimator::context_fraction(self.context_used, self.context_window)
     }
@@ -338,7 +326,6 @@ impl TabTelemetry {
         }
     }
 
-    /// The cache row value: a percentage or `—`.
     pub fn cache_line(&self) -> String {
         match self.cache_hit_percent() {
             Some(percent) => format!("{percent:.1}%"),
@@ -346,7 +333,6 @@ impl TabTelemetry {
         }
     }
 
-    /// Cache bar fraction (`0.0..=1.0`).
     pub fn cache_fraction(&self) -> f64 {
         self.cache_hit_percent()
             .map(|percent| (percent / 100.0).clamp(0.0, 1.0))
@@ -371,14 +357,12 @@ impl TabTelemetry {
         }
     }
 
-    /// Input tokens reported by the provider for the most recently started turn.
     pub fn last_turn_input_line(&self) -> String {
         self.last_turn_input_tokens
             .map(format_token_count)
             .unwrap_or_else(|| "—".to_string())
     }
 
-    /// Output tokens reported by the provider for the most recently started turn.
     pub fn last_turn_output_line(&self) -> String {
         self.last_turn_output_tokens
             .map(format_token_count)
@@ -399,7 +383,6 @@ impl TabTelemetry {
             .unwrap_or_else(|| "—".to_string())
     }
 
-    /// `turns / cap`.
     pub fn turns_ratio(&self) -> String {
         format!("{} / {}", self.turns_used, self.turn_cap)
     }
@@ -419,7 +402,6 @@ impl TabTelemetry {
         )
     }
 
-    /// Turn bar fraction, clamped to `0.0..=1.0`.
     pub fn turns_fraction(&self) -> f64 {
         if self.turn_cap == 0 {
             0.0
@@ -428,7 +410,6 @@ impl TabTelemetry {
         }
     }
 
-    /// Turns still available under the session cap.
     pub fn turns_left(&self) -> u32 {
         self.turn_cap.saturating_sub(self.turns_used)
     }
@@ -439,7 +420,6 @@ impl TabTelemetry {
             .then(|| format_tokens(self.context_window.saturating_sub(self.context_used)))
     }
 
-    /// A short session id for narrow rails.
     pub fn short_session_id(&self) -> &str {
         self.session_id.get(..8).unwrap_or(&self.session_id)
     }
@@ -486,17 +466,14 @@ impl fmt::Debug for TabSessionSnapshot<'_> {
 }
 
 impl<'a> TabSessionSnapshot<'a> {
-    /// Whether a collapsible region is expanded.
     pub fn is_expanded(&self, key: &str) -> bool {
         self.expanded_calls.contains(key)
     }
 
-    /// Whether a failed call has retry data to offer.
     pub fn can_retry(&self, call_id: &str) -> bool {
         self.retry_calls.contains_key(call_id)
     }
 
-    /// Retry data for a failed call, keyed by provider call id.
     pub fn retry_call(&self, call_id: &str) -> Option<&'a RetryCall> {
         self.retry_calls.get(call_id)
     }
@@ -516,7 +493,6 @@ impl<'a> TabSessionSnapshot<'a> {
             && self.streaming.is_none()
     }
 
-    /// Whether any tool call has started but not yet finished.
     pub fn has_active_tool_calls(&self) -> bool {
         self.active_tool_calls > 0
     }
@@ -954,7 +930,6 @@ impl TabSession {
         self.push_block_with_attachments(BlockKind::User, body, attachments)
     }
 
-    /// Appends a plain user message block.
     pub fn push_user_message(&mut self, text: impl Into<String>) -> usize {
         self.push_block(BlockKind::User, text)
     }
@@ -1149,12 +1124,10 @@ impl TabSession {
             .is_some_and(|block| block.kind == BlockKind::Welcome)
     }
 
-    /// Appends one block and advances the render revision.
     pub fn push_block(&mut self, kind: BlockKind, body: impl Into<String>) -> usize {
         self.push_block_with_attachments(kind, body, Vec::new())
     }
 
-    /// Appends one block with attachments recorded against its index.
     pub fn push_block_with_attachments(
         &mut self,
         kind: BlockKind,
@@ -1181,7 +1154,6 @@ impl TabSession {
         true
     }
 
-    /// Removes the first block and rebases state keyed by block index.
     pub fn remove_first_block(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -1267,7 +1239,6 @@ impl TabSession {
         index
     }
 
-    /// Records the start of a bash tool call and its live status card.
     pub fn start_tool_call(
         &mut self,
         call_id: impl Into<String>,
@@ -1335,13 +1306,11 @@ impl TabSession {
         self.bump();
     }
 
-    /// Records attachment metadata against an existing block.
     pub fn attach_to_block(&mut self, block_index: usize, attachments: Vec<Attachment>) {
         self.block_attachments.insert(block_index, attachments);
         self.bump();
     }
 
-    /// Expands one collapsible call/block key. Returns whether it changed.
     pub fn expand_call(&mut self, key: impl Into<String>) -> bool {
         if self.expanded_calls.insert(key.into()) {
             self.bump();
@@ -1351,7 +1320,6 @@ impl TabSession {
         }
     }
 
-    /// Collapses one collapsible call/block key. Returns whether it changed.
     pub fn collapse_call(&mut self, key: &str) -> bool {
         if self.expanded_calls.remove(key) {
             self.bump();
@@ -1384,7 +1352,6 @@ impl TabSession {
         }
     }
 
-    /// Records status; identical status is a no-op.
     pub fn set_status(&mut self, status: TabStatus) {
         if self.status != status {
             self.status = status;
@@ -1401,7 +1368,6 @@ impl TabSession {
         self.bump();
     }
 
-    /// Records a notice block and its activity.
     pub fn record_notice(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.push_raw_block(BlockKind::Notice, message.clone());

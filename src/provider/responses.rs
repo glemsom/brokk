@@ -27,7 +27,6 @@ use crate::provider::{
 /// accepted for both OAuth and personal-access tokens.
 pub const COPILOT_INTEGRATION_ID: &str = "copilot-developer-cli";
 
-/// Editor identifier sent to Copilot's gateway.
 pub const COPILOT_EDITOR_VERSION: &str = concat!("brokk/", env!("CARGO_PKG_VERSION"));
 
 /// Copilot requires a non-empty `X-Initiator`; Brokk requests are user-driven.
@@ -159,7 +158,6 @@ pub fn responses_endpoint(base_url: &str) -> String {
     }
 }
 
-/// Builds the JSON request body for one Responses call.
 pub fn build_request_body(model: &str, request: &ProviderRequest) -> Value {
     let mut input = Vec::new();
     for message in &request.messages {
@@ -433,7 +431,6 @@ struct PartialCall {
 }
 
 impl ResponsesAccumulator {
-    /// Feeds one SSE event/data pair and returns the events it completes.
     pub fn push_event(&mut self, event: &str, data: &str) -> anyhow::Result<Vec<StreamEvent>> {
         let trimmed = data.trim();
         if trimmed.is_empty() {
@@ -727,7 +724,6 @@ mod tests {
         }
     }
 
-    /// Feeds raw `event:` / `data:` SSE framing into an accumulator.
     fn feed_sse(accumulator: &mut ResponsesAccumulator, raw: &str) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         let mut event = String::new();

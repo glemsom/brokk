@@ -41,7 +41,6 @@ pub const DEFAULT_CELL_SIZE: CellSize = CellSize {
     height: 16,
 };
 
-/// Default memory budget for cached PNG assets.
 pub const DEFAULT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
 /// Stable identity for one graphic surface.
@@ -56,19 +55,13 @@ impl GraphicKey {
 
 /// Ambient brand backdrop behind the whole work area.
 pub const CHROME_BACKDROP_KEY: &str = "chrome:backdrop";
-/// Elevated card behind the top rail.
 pub const CHROME_TOP_KEY: &str = "chrome:top";
-/// Elevated card behind the main transcript window.
 pub const CHROME_MAIN_KEY: &str = "chrome:main";
 /// The stable key used for the trust-rail card.
 pub const CHROME_TRUST_KEY: &str = "chrome:trust";
-/// Elevated card behind the composer.
 pub const CHROME_COMPOSER_KEY: &str = "chrome:composer";
-/// The dimming layer behind a modal overlay.
 pub const CHROME_OVERLAY_DIM_KEY: &str = "chrome:overlay-dim";
-/// The elevated card behind the active modal overlay.
 pub const CHROME_OVERLAY_CARD_KEY: &str = "chrome:overlay-card";
-/// Pill behind the active tab in the top rail.
 pub const CHROME_ACTIVE_TAB_KEY: &str = "chrome:active-tab";
 /// One-surface-step lift behind the hovered tab in the top rail.
 pub const CHROME_HOVER_TAB_KEY: &str = "chrome:hover-tab";
@@ -129,7 +122,12 @@ pub struct SourceRect {
 pub enum PlacementMode {
     /// A cell rectangle. The image is positioned at the cursor and covers
     /// exactly `w` columns by `h` rows.
-    Absolute { x: u16, y: u16, w: u16, h: u16 },
+    Absolute {
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    },
     /// A visible slice of an image: the source rectangle is cropped out of the
     /// full image and drawn into the cell rectangle. Used by inline transcript
     /// images so partially visible images render correctly at any scroll
@@ -141,12 +139,13 @@ pub enum PlacementMode {
         h: u16,
         source: SourceRect,
     },
-    /// A unicode-placeholder placement that scrolls with text.
-    Placeholder { x: u16, y: u16 },
+    Placeholder {
+        x: u16,
+        y: u16,
+    },
 }
 
 impl PlacementMode {
-    /// The row range this placement can occupy.
     pub fn row_range(&self) -> std::ops::Range<usize> {
         match self {
             Self::Absolute { y, h, .. } | Self::Sliced { y, h, .. } => {
@@ -391,7 +390,6 @@ impl GraphicsLayer {
         }
     }
 
-    /// Drops placements whose key is not in `keys`. Cached assets stay.
     pub fn retain_keys(&mut self, keys: &BTreeSet<GraphicKey>) {
         let stale: Vec<GraphicKey> = self
             .placements
@@ -439,17 +437,14 @@ impl GraphicsLayer {
         self.placements.len()
     }
 
-    /// Bytes currently held by the cache.
     pub fn cached_bytes(&self) -> usize {
         self.cached_bytes
     }
 
-    /// The configured cache budget.
     pub fn budget_bytes(&self) -> usize {
         self.budget_bytes
     }
 
-    /// Drains queued commands into graphics effects.
     pub fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.commands)
     }
@@ -546,7 +541,6 @@ impl Rgba {
         Self { r, g, b, a }
     }
 
-    /// Full-opacity color from a ratatui RGB color.
     pub fn from_color(color: ratatui::style::Color) -> Option<Self> {
         match color {
             ratatui::style::Color::Rgb(r, g, b) => Some(Self::new(r, g, b, 255)),
@@ -580,7 +574,6 @@ pub struct Shadow {
     pub dx: i32,
     pub dy: i32,
     pub blur: u16,
-    /// Shadow color; alpha is the peak opacity.
     pub color: Rgba,
 }
 
@@ -600,23 +593,15 @@ pub struct Glow {
 /// The brand palette used by the chrome plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChromePalette {
-    /// Card fill.
     pub fill: Rgba,
-    /// Deeper end of the card fill gradient.
     pub fill_deep: Rgba,
     /// Elevated card fill (top rail, composer, overlay cards).
     pub elevated: Rgba,
-    /// Top edge of the card border gradient.
     pub border: Rgba,
-    /// Bottom edge of the card border gradient.
     pub border_bottom: Rgba,
-    /// Shadow color.
     pub shadow: Rgba,
-    /// Overlay accent.
     pub accent: Rgba,
-    /// Top colour of the ambient backdrop gradient.
     pub backdrop_top: Rgba,
-    /// Bottom colour of the ambient backdrop gradient.
     pub backdrop_bottom: Rgba,
     /// Overlay dimming fill.
     pub dim: Rgba,
@@ -625,7 +610,6 @@ pub struct ChromePalette {
 }
 
 impl ChromePalette {
-    /// Builds the palette from the fixed brand theme.
     pub fn brand() -> Self {
         let border =
             Rgba::from_color(theme::BORDER_TOP).unwrap_or(Rgba::new(0x34, 0x44, 0x5c, 255));
@@ -716,7 +700,6 @@ pub struct ChromeSurface {
     pub rect: Rect,
     /// Stacking order; negative draws behind text.
     pub z: i32,
-    /// Corner radius in pixels.
     pub radius_px: u16,
     /// Inset from the card edge to the body, in pixels.
     pub inset_px: u16,
@@ -725,14 +708,11 @@ pub struct ChromeSurface {
     /// Extra cells reserved on the top and bottom for the shadow bleed.
     pub bleed_y: u16,
     pub fill: Rgba,
-    /// Optional bottom color for a vertical fill gradient.
     pub gradient: Option<Rgba>,
     pub border: Rgba,
-    /// Optional bottom color for a vertical border gradient.
     pub border_gradient: Option<Rgba>,
     /// Tight contact shadow, drawn closest to the card edge.
     pub shadow: Option<Shadow>,
-    /// Wide ambient shadow, drawn behind the contact shadow.
     pub ambient_shadow: Option<Shadow>,
     /// Optional coloured halo around the outline.
     pub glow: Option<Glow>,
@@ -753,12 +733,10 @@ pub struct ChromeSurface {
 }
 
 impl ChromeSurface {
-    /// The placement mode this surface uses.
     pub fn mode(&self) -> PlacementMode {
         self.mode_for(self.rect)
     }
 
-    /// The placement mode for an expanded canvas around this surface.
     pub fn mode_for(&self, canvas: Rect) -> PlacementMode {
         PlacementMode::Absolute {
             x: canvas.x,
@@ -834,14 +812,6 @@ pub struct ChromeSpec {
     pub surfaces: Vec<ChromeSurface>,
 }
 
-/// The full shell chrome plan: ambient backdrop and elevated cards for every
-/// surface.
-///
-/// Equivalent to [`plan_shell_chrome`].
-pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec {
-    plan_shell_chrome(layout, palette)
-}
-
 /// Frame-derived emphasis for the shell chrome plan.
 ///
 /// Everything here is optional or has a neutral default, so the plain
@@ -849,9 +819,7 @@ pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec {
 /// text-only terminal sees.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShellChromeHints {
-    /// Screen rectangle of the active tab, used for the lit rail pill.
     pub active_tab: Option<Rect>,
-    /// Screen rectangle of the hovered tab, used for a one-step lift.
     pub hovered_tab: Option<Rect>,
     /// Whether the composer owns input this frame.
     pub composer_focused: bool,
@@ -861,7 +829,6 @@ pub struct ShellChromeHints {
     pub rail_cards: Vec<RailCard>,
 }
 
-/// Plans chrome for the ordinary shell (no modal overlay).
 pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec {
     plan_shell_chrome_with(layout, palette, ShellChromeHints::default())
 }
@@ -1150,7 +1117,6 @@ pub fn plan_shell_chrome_with(
     }
 }
 
-/// Plans the dimmed backdrop plus elevated card for an open overlay.
 pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette) -> ChromeSpec {
     let mut surfaces = Vec::new();
     if frame_area.width > 0 && frame_area.height > 0 {
@@ -1616,7 +1582,6 @@ fn rounded_rect_sdf(
     outside + inside - radius
 }
 
-/// Antialiased coverage for a rounded rectangle.
 fn rounded_rect_coverage(
     x: f32,
     y: f32,
@@ -1660,7 +1625,6 @@ fn rounded_rect_coverage(
     }
 }
 
-/// Source-over blend of one RGBA pixel.
 fn blend_pixel(image: &mut image::RgbaImage, x: u32, y: u32, source: image::Rgba<u8>) {
     if x >= image.width() || y >= image.height() {
         return;
@@ -1766,7 +1730,6 @@ impl ChromeController {
         }
     }
 
-    /// The underlying graphics layer (for diagnostics/tests).
     pub fn layer_mut(&mut self) -> &mut GraphicsLayer {
         &mut self.layer
     }

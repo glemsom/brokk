@@ -35,11 +35,9 @@ pub struct CellSize {
 pub struct Capabilities {
     /// Kitty graphics protocol (images).
     pub kitty_graphics: bool,
-    /// Unicode placeholder cells for scrolling images.
     pub unicode_placeholders: bool,
     pub graphics_animation: bool,
     pub shared_memory: bool,
-    /// Kitty clipboard paste events.
     pub clipboard_paste: bool,
     /// `CSI ? 2026` synchronized output.
     pub synchronized_output: bool,
@@ -54,7 +52,6 @@ pub struct Capabilities {
     pub focus_reporting: bool,
     /// Cell size in pixels, when the terminal reported it.
     pub cell_size: Option<CellSize>,
-    /// Active multiplexer, `"tmux"` or `"zellij"`.
     pub multiplexer: Option<String>,
 }
 
@@ -172,16 +169,13 @@ pub(crate) fn text_test_pixel_mode() -> PixelMode {
 /// Environment inputs that shape the probe profile.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProbeEnv {
-    /// `$TERM`.
     pub term: Option<String>,
-    /// `$TERM_PROGRAM`.
     pub term_program: Option<String>,
     /// Explicit multiplexer override; otherwise inferred from `$TERM`.
     pub multiplexer: Option<String>,
 }
 
 impl ProbeEnv {
-    /// Reads the current process environment.
     pub fn from_process() -> Self {
         let term = std::env::var("TERM").ok();
         let term_program = std::env::var("TERM_PROGRAM").ok();
@@ -391,7 +385,6 @@ fn read_replies(timeout: Duration, max_bytes: usize) -> Vec<u8> {
     buffer
 }
 
-/// Polls stdin for readability until `deadline` (bounded by 25 ms slices).
 fn stdin_ready(deadline: Instant) -> bool {
     use std::os::fd::AsRawFd;
     let fd = io::stdin().as_raw_fd();
@@ -427,8 +420,12 @@ pub struct ImageSourceRect {
 /// Where a kitty placement lives, expressed as intent rather than escapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsPlacement {
-    /// A cell rectangle covering `w` columns by `h` rows.
-    Absolute { x: u16, y: u16, w: u16, h: u16 },
+    Absolute {
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    },
     /// A visible slice cropped from the source image.
     Sliced {
         x: u16,
@@ -437,16 +434,20 @@ pub enum GraphicsPlacement {
         h: u16,
         source: ImageSourceRect,
     },
-    /// A unicode-placeholder placement that scrolls with text.
-    Placeholder { x: u16, y: u16 },
+    Placeholder {
+        x: u16,
+        y: u16,
+    },
 }
 
 /// A structured graphics operation. The effects seam, not the graphics
 /// planner, is the only place that turns these into `\x1b_G` escapes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphicsEffect {
-    /// Transmit a PNG asset under `id` (chunked by the effects seam).
-    Transmit { id: u32, png: Vec<u8> },
+    Transmit {
+        id: u32,
+        png: Vec<u8>,
+    },
     Place {
         id: u32,
         /// Stacking order; negative draws behind text.
@@ -454,9 +455,13 @@ pub enum GraphicsEffect {
         mode: GraphicsPlacement,
     },
     /// Delete an image and all of its placements.
-    Delete { id: u32 },
+    Delete {
+        id: u32,
+    },
     /// Delete one placement but keep the image data cached in the terminal.
-    DeletePlacement { id: u32 },
+    DeletePlacement {
+        id: u32,
+    },
 }
 
 /// Maximum base64 payload per kitty graphics escape code.
@@ -482,11 +487,9 @@ pub enum ProgressState {
 pub enum ChromeState {
     /// No turn has run, or the last result was acknowledged.
     Idle,
-    /// A turn is running and the model is thinking/streaming.
     Thinking,
     /// A turn is running and a bash tool call is in flight.
     BashRunning,
-    /// The user interrupted the running turn.
     Interrupted,
     /// The last turn failed.
     Error,
@@ -529,7 +532,6 @@ pub struct ChromeSnapshot {
     pub notifications_enabled: bool,
 }
 
-/// Minimum spacing between progress updates.
 pub const CHROME_PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 
 /// Minimum spacing between desktop notifications.
@@ -579,7 +581,6 @@ impl TerminalChrome {
         self.reported_focus
     }
 
-    /// Records a focus gained/lost event from the event loop.
     pub fn note_focus(&mut self, focused: bool) {
         self.reported_focus = Some(focused);
     }
@@ -909,7 +910,6 @@ pub fn sequence_for(effect: &Effect, caps: &Capabilities, pixel_mode: PixelMode)
     }
 }
 
-/// Builds a sequence without consulting capabilities.
 fn sequence_unchecked(effect: &Effect) -> Option<String> {
     Some(match effect {
         Effect::BeginSynchronizedOutput => "\x1b[?2026h".to_string(),
@@ -1014,7 +1014,6 @@ fn sequence_unchecked(effect: &Effect) -> Option<String> {
     })
 }
 
-/// Builds the kitty graphics escapes for a structured graphics effect.
 fn graphics_sequence(effect: &GraphicsEffect) -> String {
     match effect {
         GraphicsEffect::Transmit { id, png } => transmit_sequences(*id, png).concat(),
@@ -1026,7 +1025,6 @@ fn graphics_sequence(effect: &GraphicsEffect) -> String {
     }
 }
 
-/// Builds the chunked kitty transmission for a PNG asset.
 pub fn transmit_sequences(id: u32, png: &[u8]) -> Vec<String> {
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(png);
@@ -1216,7 +1214,6 @@ impl Effects {
         }
     }
 
-    /// Sets a default color and remembers the original for cleanup.
     pub fn set_default_color(&mut self, slot: ColorSlot, color: Rgb, saved: Option<Rgb>) {
         self.desired_defaults[slot_index(slot)] = Some(color);
         if !self.manage_colors {
@@ -1236,7 +1233,6 @@ impl Effects {
         self.emit(Effect::SetPaletteColor { index, color });
     }
 
-    /// Sets the cursor color and remembers the original for cleanup.
     pub fn set_cursor_color(&mut self, color: Rgb, saved: Option<Rgb>) {
         self.desired_cursor = Some(color);
         if !self.manage_colors {
@@ -1246,7 +1242,6 @@ impl Effects {
         self.emit(Effect::SetCursorColor(color));
     }
 
-    /// Sets the selection foreground/background and remembers the originals.
     pub fn set_selection_colors(
         &mut self,
         fg: Rgb,

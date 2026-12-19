@@ -133,7 +133,6 @@ pub fn chat_endpoint(base_url: &str) -> String {
     }
 }
 
-/// Builds the JSON request body for one chat/completions call.
 pub fn build_request_body(model: &str, request: &ProviderRequest) -> Value {
     let mut messages = Vec::with_capacity(request.messages.len() + 1);
     if !request.system.is_empty() {

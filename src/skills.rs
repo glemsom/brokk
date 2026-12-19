@@ -71,16 +71,12 @@ impl SkillSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
-    /// Frontmatter `name`.
     pub name: String,
-    /// Frontmatter `description`.
     pub description: String,
     /// Absolute directory containing `SKILL.md` (supporting files live here).
     pub dir: PathBuf,
-    /// Markdown body with the frontmatter stripped.
     pub body: String,
     pub source: SkillSource,
-    /// Body size in bytes (frontmatter excluded).
     pub bytes: u64,
 }
 
@@ -98,7 +94,6 @@ fn escape_skill_close(value: &str) -> String {
 }
 
 impl Skill {
-    /// Absolute path to this skill's `SKILL.md`.
     pub fn path(&self) -> PathBuf {
         self.dir.join(SKILL_FILE)
     }
@@ -291,7 +286,6 @@ impl SkillLoader {
         self.skills.iter().find(|skill| skill.name == name)
     }
 
-    /// Whether loading is enabled (`[skills] enabled`).
     pub fn enabled(&self) -> bool {
         self.enabled
     }
@@ -442,7 +436,6 @@ fn is_lowercase_kebab_case(name: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
 }
 
-/// Parses one `SKILL.md` into a [`Skill`].
 fn parse_skill(text: &str, dir: &Path, source: SkillSource) -> Result<Skill, String> {
     let (frontmatter, body) = split_frontmatter(text)?;
     let (name, description) = parse_frontmatter(frontmatter)?;
@@ -457,7 +450,6 @@ fn parse_skill(text: &str, dir: &Path, source: SkillSource) -> Result<Skill, Str
     })
 }
 
-/// Splits `---` frontmatter from the markdown body.
 fn split_frontmatter(text: &str) -> Result<(&str, &str), String> {
     let rest = text
         .strip_prefix("---\r\n")
@@ -483,7 +475,6 @@ fn split_frontmatter(text: &str) -> Result<(&str, &str), String> {
     Err("missing closing `---` line".to_string())
 }
 
-/// Parses the two-key frontmatter subset.
 fn parse_frontmatter(frontmatter: &str) -> Result<(String, String), String> {
     let lines: Vec<&str> = frontmatter.lines().collect();
     let mut name = None;
@@ -539,7 +530,6 @@ fn parse_frontmatter(frontmatter: &str) -> Result<(String, String), String> {
 struct BlockHeader {
     folded: bool,
     chomp: Chomp,
-    /// An explicit indentation indicator (`|2`), measured in spaces.
     indentation: Option<usize>,
 }
 
@@ -721,7 +711,6 @@ fn fold_lines(lines: &[&str]) -> String {
     text
 }
 
-/// The number of leading space or tab bytes on `line`.
 fn leading_indent(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
@@ -816,7 +805,6 @@ mod tests {
         }
     }
 
-    /// Runs `f` with a tracing subscriber that records formatted warnings.
     fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
         let log = CapturedLog::default();
         let sink = log.clone();

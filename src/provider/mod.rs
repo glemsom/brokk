@@ -41,7 +41,6 @@ impl Role {
 pub struct ToolCall {
     pub id: String,
     pub name: String,
-    /// Raw JSON arguments, as sent by the model.
     pub arguments: String,
 }
 
@@ -51,7 +50,6 @@ pub struct ToolCall {
 /// a `data:` URL without re-encoding the history on every provider call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImagePart {
-    /// MIME type, e.g. `image/png`.
     pub mime: String,
     pub data_base64: String,
 }
@@ -140,9 +138,7 @@ pub(crate) fn decode_context_items(
 pub struct ChatMessage {
     pub role: Role,
     pub content: String,
-    /// Tool calls made by an assistant message.
     pub tool_calls: Vec<ToolCall>,
-    /// The tool call this message is the result of (tool messages).
     pub tool_call_id: Option<String>,
     /// Images attached to a user message.
     pub attachments: Vec<ImagePart>,
@@ -184,9 +180,7 @@ impl ChatMessage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDefinition {
     pub name: String,
-    /// Human/model-facing description.
     pub description: String,
-    /// JSON Schema for the arguments.
     pub parameters: serde_json::Value,
 }
 
@@ -194,10 +188,8 @@ pub struct ToolDefinition {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderRequest {
     pub model: String,
-    /// System instructions, rendered as the first message.
     pub system: String,
     pub messages: Vec<ChatMessage>,
-    /// Tools available for this request.
     pub tools: Vec<ToolDefinition>,
 }
 
@@ -214,7 +206,6 @@ pub struct Usage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsagePurpose {
     Normal,
-    /// An isolated context-compaction summarization call.
     Compaction,
 }
 
@@ -222,11 +213,9 @@ pub enum UsagePurpose {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
     TextDelta(String),
-    /// The provider declined to fulfill the request (refusal/refusal delta).
     Refusal(String),
     /// A complete tool call, emitted once.
     ToolCall(ToolCall),
-    /// Token usage for the turn.
     Usage(Usage),
     /// The stream completed normally.
     Done,

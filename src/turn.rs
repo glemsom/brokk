@@ -233,14 +233,12 @@ impl RuntimeCore {
 
 #[derive(Debug)]
 struct AgentState {
-    /// Agent turns (provider requests) started by this runtime.
     turns_used: u32,
     busy: bool,
     next_seq: usize,
     /// Authoritative token base from the last API usage plus the history
     /// length it covered.
     usage_base: Option<(u64, usize)>,
-    /// Cumulative provider-reported token totals for this runtime.
     usage_totals: UsageTotals,
     /// Cumulative estimated cost in USD across every round whose model has
     /// known pricing; stays 0.0 (and renders no cost) when pricing is unknown.

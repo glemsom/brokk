@@ -17,7 +17,6 @@ pub fn estimate_text_tokens(text: &str) -> usize {
     }
 }
 
-/// Token estimate for a list of chat messages, including per-message overhead.
 pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
@@ -33,15 +32,12 @@ pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
         .sum()
 }
 
-/// Tokens held back from the context window as last-resort compaction reserve.
 pub const COMPACTION_RESERVE_TOKENS: usize = 16_000;
 
-/// The context-window stop threshold (~90%).
 pub fn context_threshold(context_window: usize) -> usize {
     ((context_window as f64) * 0.90) as usize
 }
 
-/// Whether the context window is large enough for last-resort compaction.
 pub fn compaction_eligible(context_window: usize) -> bool {
     context_window > COMPACTION_RESERVE_TOKENS
 }

@@ -37,11 +37,8 @@ const TOOL_GLYPH: &str = "⌘";
 /// clipped by the frame edge, so it costs no measurement per header.
 const RULE_WIDTH: usize = 256;
 
-/// Minimum card width that keeps the header's right-edge copy action.
 const HEADER_ACTIONS_MIN_WIDTH: usize = 60;
-/// Minimum card width that keeps the retry action on a failed call.
 const HEADER_RETRY_MIN_WIDTH: usize = 40;
-/// Minimum card width that keeps the running timeout in the header.
 const HEADER_TIMEOUT_MIN_WIDTH: usize = 80;
 
 /// How one `bash` call should appear in the transcript.
@@ -73,7 +70,6 @@ pub(crate) enum ToolOutputPreview {
 }
 
 impl ToolOutputPreview {
-    /// Total logical lines behind this preview, for size hints and controls.
     fn total_lines(&self) -> usize {
         match self {
             Self::None | Self::Pointer(_) => 0,
@@ -106,7 +102,6 @@ pub struct ToolCard {
     pub started: Instant,
     /// Optional fixed elapsed time for deterministic rendering.
     pub fixed_elapsed: Option<Duration>,
-    /// Completion outcome, or `None` while running.
     pub outcome: Option<BashOutcome>,
 }
 
@@ -195,7 +190,6 @@ impl ToolCard {
     }
 }
 
-/// Formats an elapsed duration as a compact card timer.
 pub fn format_elapsed(elapsed: Duration) -> String {
     format!("{:.1}s", elapsed.as_secs_f64())
 }
@@ -208,7 +202,6 @@ pub fn tool_call_failed(outcome: &BashOutcome) -> bool {
     !matches!(outcome.exit_code, Some(0))
 }
 
-/// Whether an outcome finished cleanly enough to collapse to a quiet row.
 fn is_quiet_success_outcome(outcome: &BashOutcome) -> bool {
     !tool_call_failed(outcome) && !outcome.interrupted && !outcome.timed_out
 }
@@ -222,9 +215,7 @@ fn is_quiet_success_outcome(outcome: &BashOutcome) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryCall {
     pub call_id: String,
-    /// Exact command the model originally asked to run.
     pub command: String,
-    /// Completion outcome captured at `ToolCallFinished`.
     pub outcome: BashOutcome,
 }
 
@@ -302,9 +293,7 @@ impl RetryCall {
     }
 }
 
-/// Leading output lines included in a retry message.
 pub const RETRY_ERROR_LINES: usize = 3;
-/// Maximum characters per output line included in a retry message.
 pub const RETRY_ERROR_LINE_WIDTH: usize = 200;
 
 /// Extracts the plain output lines a completed card should show.
@@ -469,20 +458,15 @@ fn append_compact_tool_row(
     );
 }
 
-/// Priority of a transcript hitbox (links, expand controls, code copy).
 pub const PRIORITY_TRANSCRIPT: u8 = 1;
-/// Priority of an active shell control (tabs, trust copy).
 pub const PRIORITY_CONTROL: u8 = 2;
-/// Priority of an open overlay (settings, pickers, mission control).
 pub const PRIORITY_OVERLAY: u8 = 3;
 
 /// One styled transcript row plus its exact plain copy text.
 #[derive(Debug, Clone)]
 pub struct TranscriptRow {
-    /// Exact plain copy text for this row.
     pub text: String,
     pub spans: Vec<Span<'static>>,
-    /// Optional rich metadata (links and inline controls).
     pub links: Vec<LinkRange>,
 }
 
@@ -555,7 +539,6 @@ impl TranscriptArtifact {
         }
     }
 
-    /// The exact plain rows, joined for copy/selection.
     pub fn plain_rows(&self) -> Vec<String> {
         self.rows.iter().map(|row| row.text.clone()).collect()
     }
@@ -691,7 +674,6 @@ struct Speaker {
     marker: &'static str,
     /// Name shown after the marker; the header row's copy text.
     label: &'static str,
-    /// Style shared by the marker and the name.
     style: Style,
     /// Style of the rail drawn beside the block's body.
     gutter: Style,
@@ -1207,7 +1189,6 @@ fn tool_status_style(kind: ToolStatusKind) -> Style {
     }
 }
 
-/// The status text used by a framed card's header.
 fn card_status_text(kind: ToolStatusKind, elapsed: &str) -> String {
     match kind {
         ToolStatusKind::Running => format!("● running {elapsed}"),
@@ -1220,7 +1201,6 @@ fn card_status_text(kind: ToolStatusKind, elapsed: &str) -> String {
     }
 }
 
-/// The shorter status text used by a collapsed call row.
 fn compact_status_text(kind: ToolStatusKind, elapsed: &str) -> String {
     match kind {
         ToolStatusKind::Running => format!("● running {elapsed}"),
@@ -1570,16 +1550,6 @@ pub fn build_transcript_rows_with_cell(
     build_transcript_rows_from_snapshot_with_cell(&snapshot, tab.is_busy(), width, now, cell)
 }
 
-/// Builds the structured artifact directly from a tab-session snapshot using
-/// the current instant for running tool timers.
-pub fn build_transcript_rows_from_snapshot(
-    snapshot: &TabSessionSnapshot<'_>,
-    busy: bool,
-    width: usize,
-) -> TranscriptArtifact {
-    build_transcript_rows_from_snapshot_at(snapshot, busy, width, Instant::now())
-}
-
 /// Builds the structured artifact from a snapshot using `now` for timers.
 pub fn build_transcript_rows_from_snapshot_at(
     snapshot: &TabSessionSnapshot<'_>,
@@ -1665,16 +1635,6 @@ pub(crate) fn wrap_line_spans_with_offsets(
     rows
 }
 
-/// Applies the drag-selection highlight to one transcript row.
-pub fn styled_transcript_row(
-    row: &TranscriptRow,
-    index: usize,
-    selection: &Selection,
-    pixel_chrome: bool,
-) -> Line<'static> {
-    styled_transcript_row_with_hover(row, index, selection, None, pixel_chrome)
-}
-
 /// Applies selection and hover styling to one transcript row.
 ///
 /// Selection wins over hover, so a drag never loses its highlight to a
@@ -1734,7 +1694,6 @@ fn row_char_style(selected: bool, hovered: bool, base: Style, pixel_chrome: bool
     }
 }
 
-/// Formats one tool block body from a start command and the finished outcome.
 pub fn tool_block_body(command: &str, outcome: &crate::bash::BashOutcome) -> String {
     let (icon, status) = if outcome.interrupted {
         ("✖", "interrupted".to_string())
@@ -1831,7 +1790,6 @@ mod tests {
     use super::*;
     use ratatui::style::Color;
 
-    /// Real identity from a real tab, for registry tests that need an opaque id.
     fn tab_id() -> crate::tui::TabId {
         AgentTab::new("tab", "role").id
     }

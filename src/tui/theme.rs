@@ -23,20 +23,15 @@ pub const TAB_ACTIVE: Color = Color::Rgb(0x10, 0x24, 0x2c);
 /// Default border color: a cool steel blue that reads as intentional chrome
 /// rather than a hairline.
 pub const BORDER: Color = Color::Rgb(0x3d, 0x4d, 0x66);
-/// Bright top edge of the pixel border gradient.
 pub const BORDER_TOP: Color = Color::Rgb(0x34, 0x44, 0x5c);
-/// Deep bottom edge of the pixel border gradient.
 pub const BORDER_BOTTOM: Color = Color::Rgb(0x1f, 0x29, 0x37);
-/// Primary body text.
 pub const TEXT: Color = Color::Rgb(0xc8, 0xd0, 0xdc);
 /// Secondary text and hints.
 pub const MUTED: Color = Color::Rgb(0x6f, 0x7a, 0x8c);
 /// De-emphasized text that must still be readable (blockquote bodies,
 /// disabled values).
 pub const FAINT: Color = Color::Rgb(0x8c, 0x98, 0xab);
-/// Cyan/blue brand accent.
 pub const ACCENT: Color = Color::Rgb(0x2e, 0xe6, 0xf6);
-/// Softer accent for secondary highlights.
 pub const ACCENT_DIM: Color = Color::Rgb(0x22, 0x9d, 0xb5);
 /// Cooler, deeper accent for the human's voice in the transcript.
 ///
@@ -45,9 +40,7 @@ pub const ACCENT_DIM: Color = Color::Rgb(0x22, 0x9d, 0xb5);
 /// brand family instead of reading as a warning colour.
 pub const USER: Color = Color::Rgb(0x6d, 0xa8, 0xdc);
 
-/// Violet used for context/window telemetry.
 pub const CONTEXT: Color = Color::Rgb(0xb1, 0x8c, 0xff);
-/// Healthy / sandboxed / success.
 pub const HEALTHY: Color = Color::Rgb(0x45, 0xd4, 0x83);
 pub const WARN: Color = Color::Rgb(0xf5, 0xb8, 0x4c);
 pub const ERROR: Color = Color::Rgb(0xff, 0x5c, 0x5c);
@@ -69,18 +62,18 @@ pub const ANSI_PALETTE: [Color; 16] = [
     ERROR,
     HEALTHY,
     WARN,
-    Color::Rgb(0x5b, 0x9c, 0xff), // blue
+    Color::Rgb(0x5b, 0x9c, 0xff),
     CONTEXT,
     ACCENT,
     TEXT,
     MUTED,
-    Color::Rgb(0xff, 0x8a, 0x8a), // bright red
-    Color::Rgb(0x74, 0xf0, 0xa8), // bright green
-    Color::Rgb(0xff, 0xd6, 0x7a), // bright amber
-    Color::Rgb(0x82, 0xb4, 0xff), // bright blue
-    Color::Rgb(0xd0, 0xb8, 0xff), // bright violet
-    Color::Rgb(0x7a, 0xf5, 0xff), // bright cyan
-    Color::Rgb(0xf2, 0xf6, 0xfc), // bright white
+    Color::Rgb(0xff, 0x8a, 0x8a),
+    Color::Rgb(0x74, 0xf0, 0xa8),
+    Color::Rgb(0xff, 0xd6, 0x7a),
+    Color::Rgb(0x82, 0xb4, 0xff),
+    Color::Rgb(0xd0, 0xb8, 0xff),
+    Color::Rgb(0x7a, 0xf5, 0xff),
+    Color::Rgb(0xf2, 0xf6, 0xfc),
 ];
 
 /// Selection foreground (OSC 17): the app background on the accent fill.
@@ -89,7 +82,6 @@ pub const SELECTION_FG: Color = BG;
 /// Selection background (OSC 19): the brand accent.
 pub const SELECTION_BG: Color = ACCENT;
 
-/// Converts a color to its RGB channels.
 fn rgb_channels(color: Color) -> Option<(u8, u8, u8)> {
     match color {
         Color::Rgb(r, g, b) => Some((r, g, b)),
@@ -138,7 +130,6 @@ pub fn lighten(color: Color, amount: f64) -> Color {
     lerp_color(color, Color::Rgb(0xff, 0xff, 0xff), amount)
 }
 
-/// Base application style.
 pub fn base() -> Style {
     Style::default().fg(TEXT).bg(BG)
 }
@@ -175,7 +166,6 @@ pub fn accent_bold() -> Style {
     accent().add_modifier(Modifier::BOLD)
 }
 
-/// Dimmer accent used for gutters and code-adjacent chrome.
 pub fn accent_dim() -> Style {
     Style::default().fg(ACCENT_DIM)
 }
@@ -191,7 +181,6 @@ pub fn user() -> Style {
     Style::default().fg(USER).add_modifier(Modifier::BOLD)
 }
 
-/// The gutter that follows a user turn's body.
 pub fn user_gutter() -> Style {
     Style::default().fg(USER)
 }
@@ -225,7 +214,6 @@ pub fn chip() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// Selected row in a list/picker.
 pub fn selected() -> Style {
     Style::default()
         .fg(BG)
@@ -286,7 +274,6 @@ pub fn panel() -> Style {
     Style::default().bg(PANEL)
 }
 
-/// The elevated chrome surface used by rails and popups.
 pub fn elevated() -> Style {
     Style::default().bg(ELEVATED)
 }

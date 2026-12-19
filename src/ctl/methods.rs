@@ -36,8 +36,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::ctl::proto::PROTOCOL_VERSION;
-
 /// Error returned by an escape-hatch method.
 ///
 /// The message is what the model sees on stderr (CLI exit code 1), so write it
@@ -98,7 +96,6 @@ pub trait CtlHandler: Send + Sync {
     /// `{"notified": true}`.
     async fn notify(&self, title: String, body: String) -> CtlResult<Value>;
 
-    /// Spawns a subagent job and returns its id immediately.
     async fn subagent_spawn(&self, _prompt: String) -> CtlResult<Value> {
         Err(CtlError::method(
             "subagent spawning is not available in this context",
@@ -112,7 +109,6 @@ pub trait CtlHandler: Send + Sync {
         ))
     }
 
-    /// Reports one subagent job's status.
     async fn subagent_status(&self, _id: String) -> CtlResult<Value> {
         Err(CtlError::method(
             "subagent status is not available in this context",
@@ -203,7 +199,6 @@ impl HostCtl {
         }
     }
 
-    /// Builds a handler with injected opener/notifier (tests, alternate hosts).
     pub fn with_parts(opener: Arc<dyn Opener>, notifier: Arc<dyn Notifier>) -> Self {
         Self { opener, notifier }
     }
@@ -301,9 +296,6 @@ pub fn method_documentation() -> Vec<(String, String)> {
         ),
     ]
 }
-
-/// Protocol version re-exported for handler authors that build replies by hand.
-pub const CTL_PROTOCOL_VERSION: u32 = PROTOCOL_VERSION;
 
 #[cfg(test)]
 mod tests {

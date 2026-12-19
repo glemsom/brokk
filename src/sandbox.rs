@@ -1,54 +1,11 @@
 //! Bubblewrap sandbox argv, writable-path set, and boot check.
 //!
-//! Every `bash` call runs in an unprivileged `bubblewrap` with a read-only host
-//! root and a writable set made of the workspace, the session temp dir, and any
-//! configured extras. [`WritablePaths`] is the single source of truth: the same
-//! paths feed both the bwrap argv and [`Sandbox::describe_paths`], so the
-//! model-facing description cannot drift from enforcement.
+//! Contract: `docs/architecture.md` — sandbox, SSH agent forwarding, SSH
+//! config shadow, and keyring forwarding sections.
 //!
-//! Brokk never inherits its environment into the sandbox. The base environment
-//! is fixed (`PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`/`TEMP`/`TMP`,
-//! `BROKK_SOCK`); `config.sandbox.env_allowlist` may add named variables that
-//! exist on the host, but it cannot remove or override the base set. Provider
-//! keys therefore stay out of the sandbox.
-//!
-//! SSH agent forwarding is opt-in (`config.sandbox.forward_ssh_agent` or the
-//! session's `--ssh-agent` flag). When enabled for the bubblewrap posture,
-//! Brokk validates the host `SSH_AUTH_SOCK` (absolute, existing Unix socket),
-//! read-only-binds it at the fixed path [`SANDBOX_SSH_AGENT`], and sets
-//! `SSH_AUTH_SOCK` to that path inside the sandbox. The host socket path is
-//! never exposed: a host value allowlisted via `env_allowlist` cannot
-//! override the forwarded fixed path. When forwarding is off, no mount is
-//! added and `SSH_AUTH_SOCK` is not forced in either direction. The
-//! [`Posture::Unsafe`] posture ignores the setting: the host environment,
-//! including any host `SSH_AUTH_SOCK`, is inherited naturally.
-//!
-//! Client-side SSH config is always fixed up for the bubblewrap posture
-//! (`config.sandbox.shadow_ssh_config`, on by default): OpenSSH refuses
-//! host-root-owned configs under the user namespace, so a user-owned copy of
-//! `/etc/ssh` is bound read-only at [`SANDBOX_SSH_CONFIG_DIR`].
-//!
-//! Keyring forwarding is opt-in (`config.sandbox.forward_keyring`). When
-//! enabled for the bubblewrap posture, Brokk starts a scoped D-Bus proxy on a
-//! host socket under the session temp dir, read-only-binds it at the fixed
-//! path [`SANDBOX_KEYRING`] on the `/run` tmpfs before the read-only remount,
-//! and forces `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/brokk/dbus.sock` inside
-//! the sandbox. The refcounted proxy handle is shared across clones of this
-//! sandbox and stays alive until the last clone drops. See the Keyring
-//! forwarding section of `docs/architecture.md` for the scope, config and
-//! validation contract, and the diagnostic note that sandboxed `gh` auth
-//! failures/401s usually mean the session bus is unreachable (re-running
-//! `gh auth login` will not fix it).
-//!
-//! `--yolo-unsafe` selects [`Posture::Unsafe`] for the whole session: commands
-//! run as the user with the user's environment, still with `TMPDIR`/`TEMP`/`TMP`
-//! pointed at the session temp dir. Only the *sandbox* environment is
-//! allowlisted; the unsafe posture intentionally inherits the host environment.
-//!
-//! Timeouts are executed by `bash.rs`: it wraps [`Sandbox::command`]
-//! in `tokio::time::timeout`, kills the process group, and reports exit code
-//! `124`. This module only defines [`DEFAULT_TIMEOUT_SECS`] and
-//! [`MAX_TIMEOUT_SECS`].
+//! [`WritablePaths`] is the single source of truth: the same paths feed the
+//! bwrap argv and [`Sandbox::describe_paths`], so the model-facing
+//! description cannot drift from enforcement.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -62,7 +19,6 @@ use crate::config::{Config, SandboxConfig};
 use crate::dbus_proxy::{validate_host_bus_address, DbusProxy, DbusProxyHandle};
 use crate::error::{Error, Result};
 
-/// Default per-`bash`-call timeout, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// Hard cap for a model-supplied per-call timeout, in seconds (24 hours).
@@ -189,7 +145,6 @@ impl WritablePaths {
 pub struct BootReport {
     /// Tool names found on the host `PATH` (plus `brokk`).
     pub found: Vec<String>,
-    /// Tool names that are missing.
     pub missing: Vec<String>,
 }
 
@@ -470,12 +425,10 @@ impl Sandbox {
         self.ssh_config_shadow.is_some()
     }
 
-    /// Session-wide posture.
     pub fn posture(&self) -> Posture {
         self.posture
     }
 
-    /// The single writable-path set.
     pub fn writable(&self) -> &WritablePaths {
         &self.writable
     }
@@ -1625,7 +1578,6 @@ mod tests {
         assert!(error.to_string().contains("brokk"), "{error}");
     }
 
-    /// Creates a real listening Unix socket at `path` and returns the listener.
     fn unix_listener_at(path: &Path) -> std::os::unix::net::UnixListener {
         std::os::unix::net::UnixListener::bind(path).unwrap()
     }

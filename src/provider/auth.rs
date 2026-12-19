@@ -147,7 +147,6 @@ fn gh_auth_token() -> anyhow::Result<String> {
     }
 }
 
-/// Validates a key without reading it from the environment.
 pub fn validate_key(variable: &str, value: Option<&str>) -> anyhow::Result<String> {
     let result: anyhow::Result<String> = match value {
         Some(value) if !value.trim().is_empty() => Ok(value.to_string()),

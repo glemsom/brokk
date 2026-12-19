@@ -23,28 +23,22 @@ use super::graphics::{
 };
 use crate::attachment::{human_bytes, Attachment};
 
-/// Widest an inline image may be, in terminal cells.
 pub const MAX_INLINE_WIDTH_CELLS: u16 = 56;
-/// Tallest an inline image may be, in terminal cells.
 pub const MAX_INLINE_HEIGHT_CELLS: u16 = 16;
 /// A text placeholder always reserves at least this many rows so its metadata
 /// fits.
 pub const MIN_PLACEHOLDER_ROWS: u16 = 4;
-/// Memory bound for source bytes held by the inline controller.
 pub const SOURCE_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 
 /// One image block as laid out inside the transcript artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineImage {
-    /// Attachment metadata recorded with the user message.
     pub attachment: Attachment,
     /// First transcript row reserved for this image (zero-based).
     pub top_row: usize,
     /// Display height in cells.
     pub rows: u16,
-    /// Total rows reserved in the artifact (image plus metadata padding).
     pub reserved_rows: u16,
-    /// Display width in cells.
     pub display_width: u16,
 }
 
@@ -97,7 +91,6 @@ pub fn fit_cells(
     )
 }
 
-/// Width/height cells the transcript has available for an inline image.
 pub fn inline_cells(
     attachment: &Attachment,
     transcript_width: usize,
@@ -160,7 +153,6 @@ impl InlineImageController {
         }
     }
 
-    /// The graphics layer, for diagnostics and tests.
     pub fn layer(&self) -> &GraphicsLayer {
         &self.layer
     }
@@ -280,7 +272,6 @@ impl InlineImageController {
         self.zoom_key = None;
     }
 
-    /// Drains queued graphics effects.
     pub fn take_effects(&mut self) -> Vec<super::effects::Effect> {
         self.layer.take_effects()
     }
@@ -414,7 +405,6 @@ pub fn metadata_label(attachment: &Attachment) -> String {
     )
 }
 
-/// A short display filename for the placeholder.
 pub fn display_name(attachment: &Attachment) -> String {
     attachment
         .path
@@ -431,7 +421,6 @@ pub struct PlaceholderRows {
     pub top: String,
     /// First metadata line.
     pub name: String,
-    /// Second metadata line.
     pub metadata: String,
     /// Normalization note (animated first frame, downscale), if any.
     pub note: Option<String>,
@@ -467,7 +456,6 @@ impl PlaceholderRows {
 /// Hint text for a block with room for actions.
 pub const PLACEHOLDER_HINT: &str = "click to zoom · open · copy";
 
-/// Builds the text placeholder for an attachment at `display_width` cells.
 pub fn placeholder_rows(attachment: &Attachment, display_width: u16, rows: u16) -> PlaceholderRows {
     let width = display_width.max(8) as usize;
     let inner = width.saturating_sub(2);

@@ -53,7 +53,6 @@ use crate::sandbox::{Posture, Sandbox};
 use crate::session::Session;
 use crate::skills::SkillLoader;
 
-/// Maximum number of concurrently running subagent jobs.
 pub const MAX_CONCURRENT_JOBS: usize = 4;
 
 /// Builds the base ctl handler for a subagent's own session.
@@ -62,7 +61,6 @@ pub type CtlHandlerFactory = Arc<dyn Fn(&Session) -> Arc<dyn CtlHandler> + Send 
 /// Lifecycle state of one subagent job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
-    /// The initial turn is still running.
     Running,
     /// The turn finished; the final answer is available.
     Done,
@@ -114,7 +112,6 @@ pub struct SubagentTabInfo {
     pub id: String,
     pub name: String,
     pub role: String,
-    /// Original prompt (shown as the first user block).
     pub prompt: String,
     /// The job's runtime, so the TUI can run follow-up turns via
     /// `start_turn_in`.
@@ -136,7 +133,6 @@ pub enum SubagentUiEvent {
         id: String,
         event: AgentEvent,
     },
-    /// The job finished; update its tab marker.
     Finished {
         id: String,
         state: JobState,
@@ -145,7 +141,6 @@ pub enum SubagentUiEvent {
 
 /// Everything the manager needs from the main process.
 pub struct SubagentManagerParams {
-    /// Main agent's provider factory, inherited at spawn time.
     pub provider_factory: ProviderFactory,
     /// Shared configuration (provider/model, turn cap, sandbox extras).
     pub config: Arc<std::sync::RwLock<Config>>,
@@ -525,7 +520,6 @@ async fn forward_job(
     }
 }
 
-/// Derives a short tab name from the first few words of the prompt.
 pub fn derive_name(prompt: &str) -> String {
     let mut name = prompt
         .split_whitespace()

@@ -89,7 +89,6 @@ fn render_json(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
-/// One-line subagent status: `<id> <state> · <elapsed>s`.
 fn render_subagent_status(result: &Value) -> String {
     let id = result
         .get("id")

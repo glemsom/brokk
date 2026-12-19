@@ -84,17 +84,12 @@ impl Rgb {
 /// The originals captured before Brokk took over the terminal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SavedColors {
-    /// Original default foreground, if the terminal reported it.
     pub foreground: Option<Rgb>,
-    /// Original default background, if the terminal reported it.
     pub background: Option<Rgb>,
     /// Original ANSI palette entries 0–15, if the terminal reported them.
     pub palette: [Option<Rgb>; 16],
-    /// Original cursor color, if the terminal reported it.
     pub cursor: Option<Rgb>,
-    /// Original selection foreground, if the terminal reported it.
     pub selection_fg: Option<Rgb>,
-    /// Original selection background, if the terminal reported it.
     pub selection_bg: Option<Rgb>,
     /// Whether color management was enabled at all.
     pub managed: bool,
@@ -128,7 +123,6 @@ pub fn ownership_query_sequence() -> String {
     out
 }
 
-/// Builds the sequence that sets a default color.
 pub fn set_color_sequence(slot: ColorSlot, color: Rgb) -> String {
     format!(
         "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
@@ -294,7 +288,6 @@ pub fn osc52_sequence(text: &str) -> String {
     format!("\x1b]52;c;{encoded}\x07")
 }
 
-/// Structural teardown that does not touch colors or graphics.
 fn structural_teardown_sequences() -> String {
     let mut out = String::new();
     out.push_str("\x1b[?25h"); // show cursor
@@ -305,7 +298,6 @@ fn structural_teardown_sequences() -> String {
     out
 }
 
-/// Appends the color restores for `colors` through the effects seam.
 fn color_restore_sequences(colors: SavedColors, caps: &Capabilities) -> String {
     if !colors.managed {
         return String::new();
@@ -508,7 +500,6 @@ pub fn query_default_colors() -> SavedColors {
     parse_saved_colors(&String::from_utf8_lossy(&buffer))
 }
 
-/// Polls stdin for readability until `deadline` (bounded by 25 ms slices).
 fn stdin_ready(deadline: Instant) -> bool {
     use std::os::fd::AsRawFd;
     let fd = io::stdin().as_raw_fd();
@@ -532,7 +523,6 @@ fn stdin_ready(deadline: Instant) -> bool {
     }
 }
 
-/// How long to wait for the terminal to answer the color query.
 pub const COLOR_QUERY_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Owns the terminal while the TUI runs and restores it on drop.

@@ -1,15 +1,10 @@
-//! Embedded assets.
-
-/// The face image shown in the TUI trust panel (`assets/face.png`).
 pub const FACE_PNG: &[u8] = include_bytes!("../assets/face.png");
 
 /// Intrinsic pixel width of [`FACE_PNG`], used to preserve its aspect ratio
 /// when placing it on the cell grid.
 pub const FACE_WIDTH: u32 = 682;
-/// Intrinsic pixel height of [`FACE_PNG`].
 pub const FACE_HEIGHT: u32 = 890;
 
-/// Returns the raw PNG bytes of Brokk's face.
 pub fn face_png_bytes() -> &'static [u8] {
     FACE_PNG
 }

@@ -306,7 +306,6 @@ impl StyleSheet for HeadingTaggingStyleSheet {
     }
 }
 
-/// Removes the internal heading sentinel from a rendered span's content.
 fn strip_heading_sentinel(content: &str) -> (String, bool) {
     if !content.contains(HEADING_SENTINEL) {
         return (content.to_string(), false);
@@ -356,7 +355,6 @@ fn render_tagged_lines(markdown: &str, base: Style, width: u16) -> Vec<(Line<'st
         .collect()
 }
 
-/// Renders markdown at the default width with `base` as the underlying style.
 pub fn render(markdown: &str, base: Style) -> Vec<Line<'static>> {
     render_with_width(markdown, base, DEFAULT_WIDTH)
 }
@@ -393,7 +391,6 @@ pub struct CopyRegion {
     /// Starting display column (inclusive).
     pub start: usize,
     pub width: usize,
-    /// Exact plain text copied by activating the affordance.
     pub text: String,
 }
 
@@ -567,7 +564,6 @@ pub(crate) fn card_body_width(width: usize) -> usize {
     width.saturating_sub(CARD_INSET * 2 + 3)
 }
 
-/// First display column of card body content (the inset plus the left gutter).
 pub(crate) fn card_body_origin() -> usize {
     CARD_INSET + 2
 }
@@ -593,7 +589,6 @@ impl CardPiece {
         }
     }
 
-    /// A card run that callers can address by `tag`.
     pub(crate) fn tagged(text: impl Into<String>, style: Style, tag: &'static str) -> Self {
         Self {
             text: text.into(),
@@ -609,7 +604,6 @@ pub(crate) struct CardSlot {
     pub tag: &'static str,
     /// Starting display column, measured from the row's first column.
     pub start: usize,
-    /// Display width of the piece.
     pub width: usize,
 }
 
@@ -622,7 +616,6 @@ pub(crate) struct CardLine {
 }
 
 impl CardLine {
-    /// Returns the slot registered for `tag`.
     pub(crate) fn slot(&self, tag: &str) -> Option<&CardSlot> {
         self.slots.iter().find(|slot| slot.tag == tag)
     }
@@ -653,7 +646,6 @@ fn push_card_piece(
     push_card_span(spans, Span::styled(piece.text, style), col);
 }
 
-/// Truncates a run of pieces to `max_width`, dropping any pieces past it.
 fn truncate_pieces(pieces: Vec<CardPiece>, max_width: usize) -> Vec<CardPiece> {
     let mut out = Vec::new();
     let mut used = 0usize;
@@ -682,7 +674,6 @@ fn pieces_width(pieces: &[CardPiece]) -> usize {
     pieces.iter().map(|piece| piece.text.width()).sum()
 }
 
-/// Display width available to a border's left content for a given right slot.
 pub(crate) fn card_left_width(width: usize, right: &[CardPiece]) -> usize {
     let card_width = width.saturating_sub(CARD_INSET * 2).max(4);
     let right_width = if right.is_empty() {
@@ -693,7 +684,6 @@ pub(crate) fn card_left_width(width: usize, right: &[CardPiece]) -> usize {
     card_width.saturating_sub(3 + 1 + right_width + 1)
 }
 
-/// Builds a card border row (`╭─ … ─╮` or `╰─ … ─╯`).
 fn card_border_line(
     open: char,
     close: char,
@@ -786,7 +776,6 @@ fn card_border_line(
     CardLine { spans, slots }
 }
 
-/// Builds the top border of a framed card.
 pub(crate) fn card_top_border(
     left: Vec<CardPiece>,
     right: Vec<CardPiece>,
@@ -795,7 +784,6 @@ pub(crate) fn card_top_border(
     card_border_line('╭', '╮', left, right, width)
 }
 
-/// Builds the bottom border of a framed card.
 pub(crate) fn card_bottom_border(
     left: Vec<CardPiece>,
     right: Vec<CardPiece>,

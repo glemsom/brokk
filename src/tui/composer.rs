@@ -15,13 +15,11 @@ pub enum ComposerAction {
     Submit(String),
 }
 
-/// A 2–8 row composer around [`tui_textarea::TextArea`].
 pub struct Composer {
     textarea: TextArea<'static>,
 }
 
 impl Composer {
-    /// Smallest composer body, in rows.
     const MIN_ROWS: u16 = 2;
     /// Largest composer body, in rows. Past this the textarea scrolls.
     const MAX_ROWS: u16 = 8;
@@ -73,7 +71,6 @@ impl Composer {
         ComposerAction::Handled
     }
 
-    /// Inserts pasted text (bracketed paste).
     pub fn insert_text(&mut self, text: &str) {
         self.textarea.insert_str(text);
     }
@@ -112,19 +109,16 @@ impl Composer {
         self.textarea.insert_str(text);
     }
 
-    /// Takes the current text, resetting the composer.
     pub fn take_text(&mut self) -> String {
         let text = self.text();
         self.textarea = Self::new().textarea;
         text
     }
 
-    /// The current plain text, without a trailing newline.
     pub fn text(&self) -> String {
         self.textarea.lines().join("\n")
     }
 
-    /// Whether the composer is empty.
     pub fn is_empty(&self) -> bool {
         self.textarea.is_empty()
     }
@@ -146,14 +140,8 @@ impl Composer {
             .clamp(Self::MIN_ROWS, Self::MAX_ROWS)
     }
 
-    /// The textarea widget for rendering.
     pub fn textarea(&self) -> &TextArea<'static> {
         &self.textarea
-    }
-
-    /// Mutable access to the underlying textarea.
-    pub fn textarea_mut(&mut self) -> &mut TextArea<'static> {
-        &mut self.textarea
     }
 }
 

@@ -111,7 +111,6 @@ fn row_segment(line: &str, start_col: usize, end_col: usize) -> String {
     out
 }
 
-/// Extracts the plain text for a selection from the rendered rows.
 pub fn selected_text(rows: &[String], selection: &Selection) -> String {
     let Some((start, end)) = selection.bounds() else {
         return String::new();

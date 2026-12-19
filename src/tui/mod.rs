@@ -82,10 +82,8 @@ pub(crate) use crate::tui::transcript::{error_kind, plain_row, wrap_line_spans};
 /// that invoked it so the rail updates the owning agent tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillInvocation {
-    /// Session id of the main agent or subagent that invoked the skill.
     pub session_id: String,
     pub name: String,
-    /// Skill source (`user` or `workspace`).
     pub source: String,
 }
 
@@ -96,9 +94,7 @@ pub struct SkillInvocation {
 pub struct TuiDeps {
     /// Shared configuration edited by the settings pane.
     pub config: Arc<RwLock<Config>>,
-    /// This run's session (id + temp directory).
     pub session: crate::session::Session,
-    /// Workspace directory the session was launched from.
     pub workspace: PathBuf,
     /// Sandbox posture string: `bubblewrap` or `unsafe`.
     pub sandbox_posture: String,
@@ -155,7 +151,6 @@ pub(crate) enum Dismiss {
     Keep,
 }
 
-/// Rows the transcript moves per mouse-wheel notch.
 const WHEEL_SCROLL_ROWS: isize = 3;
 
 /// The main card's bottom-row scroll hint: one source for both the pixel card and
@@ -168,7 +163,6 @@ const SCROLL_HINT: &str = " drag to copy · wheel/PgDn scroll ";
 pub struct AgentTab {
     /// Stable identity, independent of the rail position.
     pub id: TabId,
-    /// Tab-session state owned by the tab-session module.
     session: TabSession,
 }
 
@@ -201,7 +195,6 @@ impl AgentTab {
         }
     }
 
-    /// Mutable access to this tab's transcript session.
     pub fn session_mut(&mut self) -> &mut TabSession {
         &mut self.session
     }
@@ -211,7 +204,6 @@ impl AgentTab {
         self.session.snapshot()
     }
 
-    /// Creates the main orchestrator tab with its welcome placeholder.
     pub fn main(workspace: &std::path::Path, posture: &str) -> Self {
         let body = format!(
             "Brokk is ready.\n\
@@ -235,7 +227,6 @@ impl AgentTab {
         tab
     }
 
-    /// Whether this is the permanent main orchestrator tab.
     pub fn is_main(&self) -> bool {
         self.transcript_snapshot().is_main()
     }
@@ -335,16 +326,11 @@ pub struct StatusLine {
 /// The layout computed for one frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LayoutAreas {
-    /// Full terminal viewport, including the desk margin.
     pub viewport: Rect,
-    /// Top rail (tabs and workspace name).
     pub top_rail: Rect,
-    /// Main conversation window including its border.
     pub main: Rect,
-    /// Inner area of the main window.
     pub main_inner: Rect,
     pub trust: Rect,
-    /// Composer panel including its border.
     pub composer_input: Rect,
     /// Composer body rows the layout was built for. `render` re-measures the
     /// composer at this layout's width and re-runs when the two disagree.
@@ -361,7 +347,6 @@ pub struct LayoutAreas {
 /// Every input surface shares the one [`input::Command`] vocabulary.
 pub use crate::tui::input::Command as AppAction;
 
-/// Transcript hitboxes that keyboard traversal can reach, ordered visually.
 fn transcript_focus_targets(hitboxes: &[Hitbox]) -> Vec<Hitbox> {
     let mut hitboxes: Vec<Hitbox> = hitboxes
         .iter()
@@ -447,11 +432,8 @@ pub struct App {
     /// Rail position under the pointer, for hover styling and the tooltip.
     /// This is a position, not a stable tab identity.
     pub hover_tab_index: Option<usize>,
-    /// Last hovered tab rectangle, used to anchor the tooltip.
     pub hover_tab_rect: Option<Rect>,
-    /// Keyboard focus index into the transcript's interactive hitboxes.
     pub transcript_focus: Option<usize>,
-    /// Last pointer shape emitted to the terminal.
     pointer_shape: PointerShape,
     /// Transcript hitbox pressed on mouse-down, activated on release only if
     /// no drag happened (drag always wins).
@@ -468,7 +450,6 @@ pub struct App {
     pub follow_tail: bool,
     /// Maximum scroll offset from the last frame, so key scrolling can clamp.
     max_scroll: usize,
-    /// Cached rendered transcript rows (see [`TranscriptCache`]).
     transcript_cache: TranscriptCache,
     /// Exact plain rows rendered last frame (the copy source).
     pub rendered_rows: Vec<String>,
@@ -481,10 +462,8 @@ pub struct App {
     /// Tabs asked to close while their turn was still running. They are removed
     /// when that turn settles; main is never added here.
     closing_tabs: HashSet<TabId>,
-    /// `brokk ctl compact` replies waiting for their compaction's `Done` event.
     compact_replies: HashMap<TabId, PendingCompactReply>,
     pub status: Option<StatusLine>,
-    /// Capped subagent completion/failure toasts.
     pub toasts: ToastStack,
     /// Card rectangles drawn by mission control on the last frame, with the
     /// stable tab identity each card activates.
@@ -502,7 +481,6 @@ pub struct App {
     /// graphics are usable.
     capabilities: effects::Capabilities,
     pixel_mode: effects::PixelMode,
-    /// Pixel chrome state (debounce + graphics layer).
     chrome: graphics::ChromeController,
     /// Set when the terminal cleared the screen (resize or an explicit clear);
     /// the next frame re-places the surviving graphics, retransmitting their
@@ -513,11 +491,8 @@ pub struct App {
     /// (or another full-screen clear) even when no `Event::Resize` has been
     /// processed yet, so the frame must re-place the surviving graphics.
     chrome_plan_viewport: Option<ratatui::layout::Rect>,
-    /// Inline transcript images and their cached placements.
     inline: InlineImageController,
-    /// Image blocks reserved by the last rendered transcript.
     pub inline_images: Vec<InlineImage>,
-    /// Terminal chrome state machine (title, progress, notifications).
     pub terminal_chrome: TerminalChrome,
     /// Set when Esc interrupted the active turn; cleared by the next turn.
     chrome_interrupted: bool,
@@ -635,7 +610,6 @@ impl App {
         self.capabilities = capabilities;
     }
 
-    /// Resolves the pixel-mode gate from the current policy and capabilities.
     fn resolve_pixel_mode(&self) -> effects::PixelMode {
         let policy = self
             .deps
@@ -651,7 +625,6 @@ impl App {
         self.pixel_mode
     }
 
-    /// The pixel-chrome controller (diagnostics/tests).
     pub fn chrome(&self) -> &graphics::ChromeController {
         &self.chrome
     }
@@ -770,7 +743,6 @@ impl App {
         self.inline.revalidate();
     }
 
-    /// The inline-image controller (diagnostics/tests).
     pub fn inline_controller(&self) -> &InlineImageController {
         &self.inline
     }
@@ -856,7 +828,6 @@ impl App {
         self.tabs.iter_mut().find(|tab| tab.id == id)
     }
 
-    /// Scrolls by `delta` rows (positive scrolls down).
     pub fn scroll_by(&mut self, delta: isize) {
         let limit = self.max_scroll as isize;
         let current = self.scroll.min(self.max_scroll) as isize;
@@ -939,7 +910,6 @@ impl App {
         self.terminal_chrome.apply(&snapshot, effects, now);
     }
 
-    /// Flushes rate-limited chrome updates (called from the event-loop tick).
     pub fn tick_chrome(&mut self, effects: &mut effects::Effects, now: Instant) {
         self.terminal_chrome.tick(effects, now);
     }
@@ -952,10 +922,6 @@ impl App {
 
     pub fn note_focus(&mut self, focused: bool) {
         self.terminal_chrome.note_focus(focused);
-    }
-
-    pub fn chrome_focus(&self) -> Option<bool> {
-        self.terminal_chrome.focus()
     }
 
     fn set_status(&mut self, text: impl Into<String>, duration: Duration) {
@@ -983,7 +949,6 @@ impl App {
         }
     }
 
-    /// Switches to a tab by index.
     pub fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
             let switched = index != self.active_tab;
@@ -1149,7 +1114,6 @@ impl App {
         }
     }
 
-    /// Routes one `brokk ctl compact` request to the tab owning its session.
     pub(crate) fn handle_compact_request(
         &mut self,
         request: crate::ctl::CompactRequest,
@@ -1426,18 +1390,6 @@ impl App {
         self.set_status(message, Duration::from_secs(5));
     }
 
-    pub fn remove_attachment(&mut self, index: usize) -> Option<Attachment> {
-        if index >= self.attachments.len() {
-            return None;
-        }
-        let removed = self.attachments.remove(index);
-        self.set_status(
-            format!("removed attachment {}", removed.chip_label()),
-            Duration::from_secs(3),
-        );
-        Some(removed)
-    }
-
     /// Resolves local markdown image references in a completed assistant
     /// message, stores them through the attachment pipeline, and records them
     /// against the block so the transcript renders inline images after it.
@@ -1513,7 +1465,6 @@ impl App {
             .and_then(|index| targets.get(index).cloned())
     }
 
-    /// Moves keyboard focus across transcript controls, wrapping at the ends.
     fn move_transcript_focus(&mut self, delta: isize) {
         let count = self.transcript_focus_targets().len();
         if count == 0 {
@@ -1694,7 +1645,6 @@ impl App {
         result
     }
 
-    /// Runs manual context compaction on the active tab.
     pub(crate) fn start_compaction(
         &mut self,
         ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
@@ -1703,7 +1653,6 @@ impl App {
         self.start_compaction_in(id, ui_tx)
     }
 
-    /// Starts manual compaction in one tab.
     pub(crate) fn start_compaction_in(
         &mut self,
         id: TabId,
@@ -2234,7 +2183,6 @@ fn open_link_target(target: &LinkTarget) -> io::Result<String> {
     open_link_target_with(&XdgOpen, target)
 }
 
-/// Injectable link opener used by tests without spawning `xdg-open`.
 fn open_link_target_with(
     opener: &dyn crate::ctl::methods::Opener,
     target: &LinkTarget,
@@ -2268,7 +2216,6 @@ pub enum ShellMode {
     Chrome,
 }
 
-/// Computes the responsive shell layout.
 pub fn layout(area: Rect, composer_rows: u16) -> LayoutAreas {
     layout_with_chip(area, composer_rows, 0)
 }
@@ -2282,9 +2229,7 @@ pub fn layout_with_chip(area: Rect, composer_rows: u16, chip_rows: u16) -> Layou
     layout_with_desk(area, composer_rows, chip_rows, false)
 }
 
-/// The minimum terminal size that can afford a one-cell desk margin.
 pub const DESK_MARGIN_MIN_WIDTH: u16 = 80;
-/// The minimum terminal height that can afford a one-cell desk margin.
 pub const DESK_MARGIN_MIN_HEIGHT: u16 = 24;
 
 /// Computes the layout, optionally inset by one cell on the left and right.
@@ -2343,7 +2288,6 @@ pub fn layout_with_chrome(
 
     let composer_rows = composer_rows.clamp(2, 8);
     let chip_rows = chip_rows.min(1);
-    // Composer = pending chip + top border + text rows + bottom border + footer.
     let composer_height = composer_rows + 3 + chip_rows;
     // One row of tab pills; pixel chrome hangs a quiet gap below it so the
     // floating cards do not crowd the bar.
@@ -2541,7 +2485,6 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.update_inline_images(pixel_mode);
 }
 
-/// The right-aligned workspace/branch chip, if the rail can afford it.
 fn workspace_chip(app: &App) -> Option<String> {
     let workspace = app.deps.workspace.file_name()?.to_string_lossy();
     if workspace.is_empty() {
@@ -3150,7 +3093,6 @@ fn autocomplete_anchor(areas: &LayoutAreas) -> Rect {
     )
 }
 
-/// The `/` skill picker card rectangle, shared by rendering and chrome.
 fn skill_picker_area(areas: &LayoutAreas, picker: &SkillPicker) -> Option<Rect> {
     if !picker.open || areas.main.width < 8 || areas.main.height < 4 {
         return None;
@@ -3166,7 +3108,6 @@ fn skill_picker_area(areas: &LayoutAreas, picker: &SkillPicker) -> Option<Rect> 
     ))
 }
 
-/// Draws the `/` skill picker over the bottom of the conversation window.
 fn render_skill_picker(frame: &mut Frame<'_>, areas: &LayoutAreas, app: &App, highlight: Style) {
     let Some(area) = skill_picker_area(areas, &app.input.picker) else {
         return;
@@ -3301,7 +3242,6 @@ pub(crate) fn is_compact_command(text: &str) -> bool {
     text.trim() == COMPACT_COMMAND
 }
 
-/// Whether a `/` picker query names the reserved `/compact` command.
 pub(crate) fn is_compact_picker_query(query: &str) -> bool {
     COMPACT_COMMAND.strip_prefix('/') == Some(query.trim())
 }
@@ -3322,7 +3262,6 @@ pub fn parse_skill_command(text: &str) -> Option<(&str, &str)> {
     Some((name, args))
 }
 
-/// A self-describing transcript block for a skill invocation.
 fn skill_block_body(skill: &Skill) -> String {
     let mut body = format!(
         "{}  [{}]\n{}\n{}\n{} bytes",
@@ -4671,7 +4610,6 @@ mod tests {
         controller.layer_mut().remove(&face_key);
         controller.take_effects();
 
-        // The surface keys the controller believes are on screen.
         let believed: std::collections::BTreeSet<String> = controller
             .layer()
             .placements()
@@ -5093,7 +5031,6 @@ mod tests {
         }
     }
 
-    /// Ids left on screen by the effects recorded from `from` onwards.
     fn on_screen(emitter: &mut effects::Effects, from: usize) -> std::collections::BTreeSet<u32> {
         let mut on_screen = std::collections::BTreeSet::new();
         for effect in emitter.recording_effects().unwrap()[from..].iter() {
@@ -8082,7 +8019,6 @@ mod tests {
             "{mime_types:?}"
         );
 
-        // Ordinary bracketed text paste still inserts text.
         app.handle_paste("hello from the clipboard");
         assert_eq!(app.composer.text(), "hello from the clipboard");
     }
@@ -8693,7 +8629,6 @@ mod tests {
         assert_eq!(text, app.rendered_rows.join("\n"));
     }
 
-    /// One mouse-wheel event at a screen position.
     fn wheel(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
         MouseEvent {
             kind,
@@ -8887,7 +8822,6 @@ mod tests {
         app
     }
 
-    /// A completed card with pinned timing and `count` output lines.
     fn completed_tool_card(call_id: &str, command: &str, count: usize, exit_code: i32) -> ToolCard {
         let mut card =
             ToolCard::new(call_id, command, 120).with_fixed_elapsed(Duration::from_millis(2500));
@@ -12603,7 +12537,6 @@ mod tests {
         assert_eq!(app.tabs.len(), 1);
         assert_eq!(app.active_tab, 0);
 
-        // Late events for the settled tab are ignored safely.
         app.apply_agent_event(tab_id, AgentEvent::TextDelta("late".to_string()));
         assert_eq!(app.tabs.len(), 1);
         assert!(app.tabs[0].transcript_snapshot().streaming.is_none());

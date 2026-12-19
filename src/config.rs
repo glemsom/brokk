@@ -25,7 +25,6 @@ pub struct Config {
     pub terminal: TerminalConfig,
     pub skills: SkillsConfig,
     pub instructions: InstructionsConfig,
-    /// Automatic closing of finished subagent tabs.
     pub subagent_auto_close: AutoCloseMode,
 }
 
@@ -39,9 +38,7 @@ pub struct ProviderConfig {
     pub model: String,
     /// Wire format spoken by the endpoint.
     pub wire_format: WireFormat,
-    /// Context window in tokens, e.g. `200_000`.
     pub context_window: usize,
-    /// Name of the environment variable holding the API key.
     pub api_key_env: String,
     /// Whether image attachments may be sent to this provider.
     pub vision: bool,
@@ -54,7 +51,6 @@ pub enum WireFormat {
     /// OpenAI-compatible `chat/completions`.
     #[default]
     Chat,
-    /// OpenAI-compatible Responses API.
     Responses,
 }
 
@@ -117,7 +113,6 @@ pub struct TerminalConfig {
     /// Whether Brokk manages the terminal's default foreground/background.
     pub manage_colors: bool,
     pub graphics: GraphicsMode,
-    /// Whether desktop notifications are allowed.
     pub notifications: bool,
 }
 
@@ -388,7 +383,6 @@ notifications = false
         let loaded = Config::load_from(&path).unwrap();
         assert_eq!(loaded.terminal.graphics, GraphicsMode::Off);
         assert!(!loaded.terminal.notifications);
-        // Missing `manage_colors` keeps its default.
         assert!(loaded.terminal.manage_colors);
 
         let text = toml::to_string_pretty(&loaded).unwrap();

@@ -1,17 +1,7 @@
-//! Image attachments: validation, normalization, storage, and Kitty clipboard
-//! packets.
+//! Image attachments: validation, normalization, storage, and Kitty
+//! clipboard packets.
 //!
-//! Attachments enter the app from a clipboard paste (a Kitty `OSC 5522`
-//! response), a terminal drag/drop payload, a markdown image reference, or a
-//! filesystem path. Everything is validated
-//! before it touches disk: the bytes must be a PNG/JPEG/GIF/WebP image, be at
-//! most [`MAX_ATTACHMENT_BYTES`], and decode. Images larger than
-//! [`MAX_DIMENSION`] on either axis are downscaled; animated GIFs are flattened
-//! to their first frame. Only the resulting bytes are written, and only under
-//! `<session>/attachments/`.
-//!
-//! Provider-independent value type plus the two pure helpers the TUI needs:
-//! [`parse_kitty_clipboard_packet`] and [`KittyClipboardAssembler`].
+//! Contract: `docs/architecture.md` — attachment.rs section.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -302,12 +292,10 @@ pub fn store(
     })
 }
 
-/// Attachment directory for `session`.
 pub fn attachments_dir(session: &Session) -> PathBuf {
     session.dir().join("attachments")
 }
 
-/// Whether `path` has a supported image file extension.
 pub fn is_supported_image_path(path: &Path) -> bool {
     Mime::from_path(path).is_some()
 }
@@ -651,7 +639,6 @@ fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, String> {
     Ok(cursor.into_inner())
 }
 
-/// Formats a byte count with binary units (`1024` bytes -> `1.0 KiB`).
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
     let mut value = bytes as f64;
@@ -667,7 +654,6 @@ pub fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// Whether `path` is inside the session's attachment directory.
 pub fn is_attachment_path(session: &Session, path: &Path) -> bool {
     path.starts_with(attachments_dir(session))
 }

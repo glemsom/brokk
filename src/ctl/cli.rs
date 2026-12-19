@@ -10,9 +10,6 @@ use serde_json::json;
 
 use crate::ctl::proto::Request;
 
-/// Exit codes are the feedback channel to the model.
-pub const EXIT_OK: u8 = 0;
-/// A reachable harness rejected the method; message on stderr.
 pub const EXIT_METHOD_ERROR: u8 = 1;
 /// Bad command-line usage (clap also uses 2).
 pub const EXIT_BAD_USAGE: u8 = 2;
@@ -67,7 +64,6 @@ pub enum CtlMethod {
         body: String,
     },
 
-    /// Spawn, wait for, or inspect a subagent job.
     Subagent {
         /// Spawn a subagent and print its job id.
         #[arg(long, conflicts_with_all = ["wait", "status"])]
@@ -85,7 +81,6 @@ pub enum CtlMethod {
         /// Re-render the full payload even if the skill is already active.
         #[arg(long)]
         force: bool,
-        /// Skill name.
         name: String,
     },
 
@@ -161,7 +156,6 @@ impl CtlMethod {
     }
 }
 
-/// Text printed by `brokk ctl --list`.
 pub fn list_text() -> String {
     let mut out = String::from("Escape-hatch methods:\n");
     for (signature, description) in crate::ctl::methods::method_documentation() {

@@ -10,7 +10,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// The log file name inside the Brokk state directory.
 pub const LOG_FILE: &str = "brokk.log";
 
 /// A shared append-only file writer usable by `tracing-subscriber`.
@@ -60,7 +59,6 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
     }
 }
 
-/// The Brokk state directory (`$XDG_STATE_HOME/brokk`).
 pub fn state_dir() -> PathBuf {
     dirs::state_dir()
         .unwrap_or_else(|| PathBuf::from(".local/state"))

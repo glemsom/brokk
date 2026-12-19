@@ -148,7 +148,6 @@ pub(crate) fn validate_host_bus_address(address: &str) -> std::result::Result<Pa
     Ok(path)
 }
 
-/// Factory for the scoped D-Bus proxy.
 pub struct DbusProxy;
 
 impl DbusProxy {
@@ -185,10 +184,6 @@ impl DbusProxy {
         })
     }
 }
-
-// ---------------------------------------------------------------------------
-// Wire format
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Endian {
@@ -549,10 +544,6 @@ async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, message: &Message)
     writer.flush().await
 }
 
-// ---------------------------------------------------------------------------
-// Auth
-// ---------------------------------------------------------------------------
-
 async fn read_auth_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> io::Result<Option<String>> {
     let mut bytes = Vec::new();
     let read = reader.read_until(b'\n', &mut bytes).await?;
@@ -772,10 +763,6 @@ async fn host_hello(
     Ok(secrets_owner)
 }
 
-// ---------------------------------------------------------------------------
-// Address parsing
-// ---------------------------------------------------------------------------
-
 fn parse_unix_bus_address(address: &str) -> std::result::Result<PathBuf, String> {
     if address.trim().is_empty() {
         return Err("empty D-Bus address".to_string());
@@ -861,10 +848,6 @@ fn hex_value(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Server loop
-// ---------------------------------------------------------------------------
 
 fn prepare_socket_path(path: &Path) -> Result<()> {
     if path.exists() {
