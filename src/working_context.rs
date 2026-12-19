@@ -13,6 +13,9 @@ use crate::provider::{
 };
 use crate::session::{Session, TranscriptEvent};
 
+/// Prefix of the user-facing notice emitted after a successful compaction.
+pub const COMPACTION_NOTICE_PREFIX: &str = "last-resort compaction:";
+
 /// The narrow codec seam the working-context module encodes and decodes with.
 ///
 /// Every [`Provider`] satisfies it through its `encode_context` and
@@ -661,7 +664,7 @@ impl WorkingContext {
             reported.output_tokens,
             reported.cached_tokens,
         ));
-        let notice = format!("last-resort compaction: {old_len} -> {new_len} messages");
+        let notice = format!("{COMPACTION_NOTICE_PREFIX} {old_len} -> {new_len} messages");
         self.record_notice(session, notice);
         self.sync(session, codec);
         CompactionOutcome::Compacted { usage }

@@ -88,6 +88,9 @@ pub enum CtlMethod {
         /// Skill name.
         name: String,
     },
+
+    /// Compact the running session's working context now.
+    Compact,
 }
 
 /// A CLI invocation resolved to its wire method and request envelope.
@@ -152,6 +155,7 @@ impl CtlMethod {
                 "skill",
                 Request::new("skill", json!({ "name": name, "force": force })),
             ),
+            Self::Compact => ("compact", Request::new("compact", json!({}))),
         };
         Ok(PreparedRequest { method, request })
     }
@@ -278,6 +282,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_compact_and_lists_it() {
+        let prepared = parse(&["ctl", "compact"])
+            .method
+            .unwrap()
+            .prepare()
+            .unwrap();
+        assert_eq!(prepared.method, "compact");
+        assert_eq!(prepared.request.params, json!({}));
+        assert!(list_text().contains("brokk ctl compact"), "{}", list_text());
+    }
+
+    #[test]
     fn list_documents_every_method_and_the_exit_codes() {
         let text = list_text();
         for method in crate::ctl::proto::Method::ALL {
@@ -291,6 +307,7 @@ mod tests {
             "notify",
             "subagent",
             "skill",
+            "compact",
             "Exit codes",
         ] {
             assert!(text.contains(needle), "missing {needle}: {text}");

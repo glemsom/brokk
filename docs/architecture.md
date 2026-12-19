@@ -56,6 +56,7 @@ architecture as implemented; product behavior lives in
 | `src/skills.rs` | skill loader, frontmatter, catalog, activation payload |
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
+| `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
@@ -1131,7 +1132,20 @@ and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
 `WorkingContext::begin_compaction`/`finish_compaction` own validation, race
 checks, archive and file effects, state reset, and the `ContextCompacted` audit
 event; the turn engine only supplies the isolated summary result and handles its
-retry/disposition. Ordinary turns and isolated compaction-summary requests share
+retry/disposition. Automatic compaction stays a threshold/context-overflow
+fallback; manual compaction via the reserved main-tab `/compact` command or
+`brokk ctl compact` reuses this same guarded path even below the threshold, is
+idle-only (blocked while a turn or another compaction is running), and keeps
+the same failure/edit-wins semantics: failed, refused, interrupted, incomplete,
+non-shrinking, or over-budget summaries leave context and files intact, while a
+concurrent model edit wins before or after the archive. Manual compaction is not
+an agent turn: it never consumes a turn slot or increments `turns_used`, never
+anchors elapsed time, never drains queued follow-ups, and never triggers
+subagent auto-close; its reported summary usage still adds spend with
+`UsagePurpose::Compaction` without overwriting the task context gauge. The tab
+session tracks it under the same cancellation slot as a turn so the tab stays
+busy, `/compact` is rejected while compacting, and Esc cancels the summary.
+Ordinary turns and isolated compaction-summary requests share
 one provider-stream consumption path in `src/stream_collector.rs`.
 `collect_stream` owns channel setup, spawning the provider task, cancellation,
 the post-cancel join timeout (aborting a provider that does not stop), and
@@ -1482,6 +1496,7 @@ pub struct TuiDeps {
     pub system_prompt: String,             // rendered prompt for the main agent
     pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
     pub skill_invocations: Option<mpsc::UnboundedReceiver<SkillInvocation>>,
+    pub compact_requests: Option<mpsc::UnboundedReceiver<CompactRequest>>,
     pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this; subagent manager shares it
     pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
@@ -1492,7 +1507,14 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
 `skill_invocations` carries `SkillInvocation { session_id, name, source }`
 events for main-session and subagent `brokk ctl skill` calls. The shell routes
 each event to the tab whose `session_id` matches, so the rail records skills per
-agent and ignores events for removed tabs.
+agent and ignores events for removed tabs. `compact_requests` carries
+`CompactRequest { session_id, reply }` from each handler's `CompactCtl`; the
+shell routes it by `session_id` to the owning tab (main or subagent), runs the
+guarded path idle-only, and replies once after applying that compaction's
+`Done`: `Ok(notice)` on success or a clean `Err(message)` for busy, failure,
+edit-won, or a tab closed/removed before completion. The main and each subagent
+socket share this request channel but tag their own session id, so a subagent's
+`brokk ctl compact` compacts only that subagent's tab.
 
 `App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab:
 shared session facts (posture, SSH and keyring forwarding, workspace, branch,
@@ -1611,7 +1633,13 @@ The TUI owns:
   graphics; cleanup twice is safe. `manage_colors = false` skips the query and
   every ownership sequence.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
-  never opens the picker or invokes a skill; follow-up text messages still work.
+  never opens the picker or invokes a skill or compaction; follow-up text
+  messages still work. `/compact` is a reserved built-in main-tab slash command
+  that runs manual working-context compaction: Enter on the `/` picker query
+  `compact`, direct Enter on `/compact`, and busy Enter on `/compact` all route
+  to the same idle-only guarded path. It shadows a skill named `compact`; the
+  picker keeps Tab for skill completion/navigation and only Enter activates the
+  built-in.
 - `tui/input.rs` owns the modal and anchored-overlay state (`InputOwner`:
   settings, palette, mission control, skill picker, `@` autocomplete, zoom) and
   the dispatch interface for key, mouse, and paste input. The shell renders
@@ -2375,15 +2403,25 @@ cannot cover it.
 - Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable.
 - `brokk ctl --list` and `--help` self-document.
 - Methods: `open_in_browser`, `notify`, `subagent` (spawn/wait/status),
-  `skill`.
+  `skill`, `compact`.
 - `SubagentManagerParams.handler_factory: Arc<dyn Fn(&Session) -> Arc<dyn CtlHandler> + Send + Sync>`
   builds a base handler bound to each subagent's own `Session` (so `brokk ctl
   skill` records in that subagent's transcript and uses that subagent's
-  activation set); `DepthLimited` wraps it. The main handler is
-  `SubagentCtl::new(SkillCtl(HostCtl), manager)`. Main and subagent `SkillCtl`
-  handlers each carry a notifier tagged with their session id, feeding the
-  TUI's per-tab skills. Each subagent session has its own activation set, so
-  main and subagent activations never leak into each other.
+  activation set, and `brokk ctl compact` targets that subagent's tab);
+  `DepthLimited` wraps it. The main handler is
+  `SubagentCtl::new(SkillCtl::new(CompactCtl::new(HostCtl), ...), manager)`, and
+  the per-subagent factory builds `SkillCtl::new(CompactCtl::new(HostCtl), ...)`.
+  Main and subagent `SkillCtl` handlers each carry a notifier tagged with their
+  session id, feeding the TUI's per-tab skills; each `CompactCtl` carries its
+  session id and forwards `compact` over the shared TUI request channel. The
+  shell routes a request to the tab owning that session id and replies only
+  after the compaction's `Done` is applied: `{"compacted": true, "notice":
+  "<notice>"}` on success, or a clean method error for a busy tab, refused or
+  failed summary, edit-won race, or a tab closed before completion. Completion
+  errors are rendered/statused once in the owning tab and delivered once to the
+  reply. `brokk ctl compact` prints the notice on success and exits 1 on the
+  method error. Each subagent session has its own activation set, so main and
+  subagent activations never leak into each other.
 - Each subagent gets its own `Session` (own temp dir + socket), a config
   snapshot, and a rendered system prompt/sandbox taken at spawn time, so later
   main-agent settings changes do not leak into running or follow-up subagent
@@ -2412,7 +2450,9 @@ cannot cover it.
   editing (keeping the next turn focused, e.g. dropping failed tool calls and
   dead ends) alongside the guarantees (valid edits adopted, malformed edits
   rejected and reverted, system prompt/tool definitions immutable) and gives no
-  prescriptive pruning advice or editing recipe. Lengthy mechanics prose — the
+  prescriptive pruning advice or editing recipe. The host-side escape-hatch
+  contract lists the `brokk ctl` methods including `brokk ctl compact` with
+  `--list`/`--help` and the exit codes. Lengthy mechanics prose — the
   status-meter format, working-context/compaction details, and skills
   activation details — lives in the harness initial-context message instead of
   the always-on system prompt. Project instructions and the skill catalog are

@@ -66,6 +66,7 @@ impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
         subagent_spawn(prompt: String),
         subagent_wait(id: String),
         subagent_status(id: String),
+        compact(),
     );
 
     async fn skill(&self, name: String, force: bool) -> CtlResult<Value> {

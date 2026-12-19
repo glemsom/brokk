@@ -171,6 +171,9 @@ pub struct TabEventOutcome {
     /// The turn completed; the shell dispatches the queued message and checks
     /// auto-close eligibility.
     pub turn_finished: bool,
+    /// Manual compaction completed; not a turn, so no queue drain or
+    /// auto-close eligibility is implied.
+    pub compaction_finished: bool,
     /// Assistant block whose local markdown images need recording.
     pub assistant: Option<CompletedAssistant>,
     /// Next queued message drained on turn completion, for dispatch by the
@@ -681,6 +684,8 @@ pub struct TabSession {
     queue: VecDeque<QueuedMessage>,
     cancel: Option<CancellationToken>,
     interrupted: bool,
+    compacting: bool,
+    status_before_compaction: Option<TabStatus>,
 }
 
 impl fmt::Debug for TabSession {
@@ -729,6 +734,8 @@ impl TabSession {
             queue: VecDeque::new(),
             cancel: None,
             interrupted: false,
+            compacting: false,
+            status_before_compaction: None,
         }
     }
 
@@ -879,13 +886,42 @@ impl TabSession {
 
     pub fn admit_turn(&mut self, cancel: CancellationToken, now: Instant) {
         self.interrupted = false;
+        self.compacting = false;
+        self.status_before_compaction = None;
         self.followup_started = true;
         self.cancel = Some(cancel);
         self.begin_turn(now);
     }
 
+    /// Starts manual compaction: marks the tab busy and running under the
+    /// same cancellation slot as a turn, but does not start a turn or anchor
+    /// elapsed time.
+    pub fn admit_compaction(&mut self, cancel: CancellationToken) {
+        self.interrupted = false;
+        self.compacting = true;
+        self.status_before_compaction = Some(self.status);
+        self.cancel = Some(cancel);
+        self.set_status(TabStatus::Running);
+    }
+
+    /// Ends manual compaction, clearing the cancellation slot and restoring
+    /// the pre-compaction status unless an error changed it.
+    pub fn finish_compaction(&mut self) {
+        self.cancel = None;
+        self.compacting = false;
+        self.interrupted = false;
+        if self.status == TabStatus::Running {
+            if let Some(previous) = self.status_before_compaction.take() {
+                self.set_status(previous);
+            }
+        }
+        self.status_before_compaction = None;
+    }
+
     /// Subagent adoption keeps the elapsed anchor unset until usage arrives.
     pub fn adopt_running_turn(&mut self, cancel: CancellationToken) {
+        self.compacting = false;
+        self.status_before_compaction = None;
         self.cancel = Some(cancel);
         self.set_status(TabStatus::Running);
     }
@@ -998,23 +1034,28 @@ impl TabSession {
                 outcome.scroll = true;
             }
             AgentEvent::Done => {
-                if let Some(turns) = runtime_turns {
-                    self.telemetry.turns_used = turns;
+                if self.compacting {
+                    self.finish_compaction();
+                    outcome.compaction_finished = true;
+                } else {
+                    if let Some(turns) = runtime_turns {
+                        self.telemetry.turns_used = turns;
+                    }
+                    self.refresh_elapsed(now);
+                    self.cancel = None;
+                    self.finish_turn();
+                    let queued = self.queue.pop_front();
+                    if let Some(message) = &queued {
+                        self.push_block_with_attachments(
+                            BlockKind::User,
+                            user_block_body(&message.text, &message.attachments),
+                            message.attachments.clone(),
+                        );
+                    }
+                    outcome.queued = queued;
+                    outcome.turn_finished = true;
                 }
-                self.refresh_elapsed(now);
-                self.cancel = None;
-                self.finish_turn();
-                let queued = self.queue.pop_front();
-                if let Some(message) = &queued {
-                    self.push_block_with_attachments(
-                        BlockKind::User,
-                        user_block_body(&message.text, &message.attachments),
-                        message.attachments.clone(),
-                    );
-                }
-                outcome.queued = queued;
                 outcome.scroll = true;
-                outcome.turn_finished = true;
             }
         }
         outcome
@@ -1027,9 +1068,11 @@ impl TabSession {
     }
 
     fn record_usage(&mut self, usage: Usage, purpose: UsagePurpose, now: Instant) {
-        self.run_started.get_or_insert(now);
+        if !self.compacting {
+            self.run_started.get_or_insert(now);
+            self.refresh_elapsed(now);
+        }
         self.telemetry.usage_reported = true;
-        self.refresh_elapsed(now);
         self.telemetry.tokens_in = self.telemetry.tokens_in.saturating_add(usage.input_tokens);
         self.telemetry.tokens_out = self
             .telemetry
@@ -1043,7 +1086,7 @@ impl TabSession {
                     .saturating_add(cached),
             );
         }
-        if purpose == UsagePurpose::Normal {
+        if purpose == UsagePurpose::Normal && !self.compacting {
             self.telemetry.context_used =
                 usage.input_tokens.saturating_add(usage.output_tokens) as usize;
             self.telemetry.last_turn_input_tokens = Some(
@@ -2157,6 +2200,94 @@ mod tests {
             snapshot.block_attachments.get(&block_index).unwrap(),
             &vec![queued_image]
         );
+    }
+
+    #[test]
+    fn compaction_is_not_a_turn_and_preserves_queue_elapsed_and_status() {
+        let start = Instant::now();
+        let mut session = TabSession::new();
+        let first_cancel = CancellationToken::new();
+        session.admit_turn(first_cancel, start);
+        session.apply_event(
+            AgentEvent::Usage(Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cached_tokens: Some(10),
+            }),
+            start + Duration::from_secs(2),
+            None,
+        );
+        session.apply_event(AgentEvent::Done, start + Duration::from_secs(2), Some(1));
+        session.queue_message(QueuedMessage::text("queued follow-up"));
+        let before_done = session.snapshot();
+        let before_tokens_in = before_done.telemetry().tokens_in;
+        let before_tokens_out = before_done.telemetry().tokens_out;
+        let before_context = before_done.telemetry().context_used;
+        let before_elapsed = before_done.telemetry().elapsed;
+        let before_turns = before_done.telemetry().turns_used;
+        assert_eq!(before_done.status, TabStatus::Done);
+
+        let compact_cancel = CancellationToken::new();
+        session.admit_compaction(compact_cancel.clone());
+        let admitted = session.snapshot();
+        assert!(admitted.is_running());
+        assert_eq!(admitted.status, TabStatus::Running);
+
+        session.apply_event(
+            AgentEvent::UsageWithPurpose {
+                usage: Usage {
+                    input_tokens: 30,
+                    output_tokens: 5,
+                    cached_tokens: Some(4),
+                },
+                purpose: UsagePurpose::Compaction,
+            },
+            start + Duration::from_secs(6),
+            None,
+        );
+        let usage = session.snapshot();
+        assert_eq!(usage.telemetry().tokens_in, before_tokens_in + 30);
+        assert_eq!(usage.telemetry().tokens_out, before_tokens_out + 5);
+        assert_eq!(usage.telemetry().cached_tokens, Some(14));
+        assert_eq!(usage.telemetry().context_used, before_context);
+        assert_eq!(usage.telemetry().elapsed, before_elapsed);
+        assert_eq!(usage.telemetry().turns_used, before_turns);
+
+        let outcome =
+            session.apply_event(AgentEvent::Done, start + Duration::from_secs(8), Some(7));
+        assert!(!outcome.turn_finished);
+        assert!(outcome.compaction_finished);
+        assert_eq!(outcome.queued, None);
+        let snapshot = session.snapshot();
+        assert!(!snapshot.is_running());
+        assert!(!snapshot.is_cancelled());
+        assert_eq!(snapshot.status, TabStatus::Done);
+        assert_eq!(snapshot.queued_count(), 1);
+        assert_eq!(snapshot.telemetry().turns_used, before_turns);
+        assert_eq!(snapshot.telemetry().elapsed, before_elapsed);
+    }
+
+    #[test]
+    fn interrupted_compaction_finishes_without_turn_finished_and_keeps_failure_status() {
+        let start = Instant::now();
+        let mut session = TabSession::new();
+        let cancel = CancellationToken::new();
+        session.admit_compaction(cancel.clone());
+        assert!(session.interrupt_turn());
+        assert!(cancel.is_cancelled());
+
+        session.apply_event(
+            AgentEvent::Error("compaction failed: compaction interrupted".to_string()),
+            start + Duration::from_secs(1),
+            None,
+        );
+        let outcome = session.apply_event(AgentEvent::Done, start + Duration::from_secs(1), None);
+        assert!(!outcome.turn_finished);
+        assert!(outcome.compaction_finished);
+        let snapshot = session.snapshot();
+        assert!(!snapshot.is_running());
+        assert_eq!(snapshot.status, TabStatus::Failed);
+        assert!(!snapshot.interrupted);
     }
 
     #[test]

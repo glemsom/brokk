@@ -565,6 +565,7 @@ impl<H: CtlHandler + ?Sized> CtlHandler for DepthLimited<H> {
         open_in_browser(target: String),
         notify(title: String, body: String),
         skill(name: String, force: bool),
+        compact(),
     );
 
     async fn subagent_spawn(&self, _prompt: String) -> CtlResult<Value> {
@@ -603,6 +604,7 @@ impl<H: CtlHandler + ?Sized> CtlHandler for SubagentCtl<H> {
         open_in_browser(target: String),
         notify(title: String, body: String),
         skill(name: String, force: bool),
+        compact(),
     );
 
     async fn subagent_spawn(&self, prompt: String) -> CtlResult<Value> {

@@ -12,7 +12,7 @@ use anyhow::anyhow;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{AgentEvent, AgentHandle, AgentParams, INTERRUPTED_NOTICE};
+use crate::agent::{AgentEvent, AgentHandle, AgentParams, CompactionHandle, INTERRUPTED_NOTICE};
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::compaction;
 use crate::config::ProviderConfig;
@@ -125,6 +125,78 @@ impl RuntimeCore {
         });
 
         Ok(AgentHandle {
+            events: rx,
+            cancel,
+            join,
+        })
+    }
+
+    /// See [`crate::agent::AgentRuntime::spawn_compaction`].
+    pub(crate) fn spawn_compaction(&self) -> anyhow::Result<CompactionHandle> {
+        {
+            let mut state = self.lock();
+            if state.busy {
+                return Err(anyhow!("an agent turn or compaction is already running"));
+            }
+            state.busy = true;
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let cancel_task = cancel.clone();
+        let state = self.state.clone();
+        let params = (*self.params).clone();
+        let join = tokio::spawn(async move {
+            let outcome = {
+                let provider_config = params
+                    .config
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .provider
+                    .clone();
+                match (params.provider_factory)(&provider_config, &params.session) {
+                    Ok(provider) => {
+                        let outcome = run_compaction(
+                            &state,
+                            &params.session,
+                            &provider,
+                            &provider_config,
+                            &cancel_task,
+                            Some(&tx),
+                        )
+                        .await;
+                        match &outcome {
+                            CompactionOutcome::Failed { reason, .. } => {
+                                let _ = tx.send(AgentEvent::Error(format!(
+                                    "compaction failed: {reason}"
+                                )));
+                            }
+                            CompactionOutcome::EditWon { .. } => {
+                                let _ = tx.send(AgentEvent::Error(
+                                    "compaction aborted: a pending context edit won; original context kept"
+                                        .to_string(),
+                                ));
+                            }
+                            CompactionOutcome::Compacted { .. } => {}
+                        }
+                        outcome
+                    }
+                    Err(error) => {
+                        let reason = format!("failed to build provider: {error:#}");
+                        let _ = tx.send(AgentEvent::Error(format!("compaction failed: {reason}")));
+                        CompactionOutcome::Failed {
+                            reason,
+                            usage: None,
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(AgentEvent::Done);
+            lock_agent_state(&state).busy = false;
+            outcome
+        });
+
+        Ok(CompactionHandle {
             events: rx,
             cancel,
             join,
@@ -726,39 +798,6 @@ impl TurnEngine {
         disposition
     }
 
-    async fn request_summary(
-        &self,
-        provider: &Arc<dyn Provider>,
-        provider_config: &ProviderConfig,
-        input: String,
-    ) -> CompactionSummary {
-        let request = ProviderRequest {
-            model: provider_config.model.clone(),
-            system: compaction::SUMMARY_SYSTEM_PROMPT.to_string(),
-            messages: vec![ChatMessage::text(Role::User, input)],
-            tools: Vec::new(),
-        };
-        let collected =
-            collect_stream(provider, request, &self.cancel, CollectorMode::Summary).await;
-        let (interrupted, error) = match collected.end {
-            RoundEnd::Completed => (false, None),
-            RoundEnd::Interrupted => (true, None),
-            RoundEnd::Failed {
-                interrupted,
-                message,
-            } => (interrupted, Some(message)),
-        };
-        CompactionSummary {
-            text: collected.text,
-            usage: collected.usage,
-            completed: collected.completed,
-            called_tools: !collected.calls.is_empty(),
-            refused: collected.refused,
-            interrupted,
-            error,
-        }
-    }
-
     /// Attempts last-resort compaction through the working-context module.
     ///
     /// Supplies the isolated summary call and emits reported summary usage.
@@ -767,48 +806,15 @@ impl TurnEngine {
         provider: &Arc<dyn Provider>,
         provider_config: &ProviderConfig,
     ) -> CompactionOutcome {
-        let begin = {
-            let state = self.lock_state();
-            state.working.begin_compaction(&self.params.session)
-        };
-        let job = match begin {
-            CompactionBegin::Ready(job) => job,
-            CompactionBegin::EditWon => return CompactionOutcome::EditWon { usage: None },
-            CompactionBegin::Failed(reason) => {
-                return CompactionOutcome::Failed {
-                    reason,
-                    usage: None,
-                };
-            }
-        };
-        let summary = self
-            .request_summary(provider, provider_config, job.summary_input().to_string())
-            .await;
-        let (outcome, notices) = {
-            let mut state = self.lock_state();
-            let AgentState {
-                working,
-                usage_base,
-                ..
-            } = &mut *state;
-            let outcome = working.finish_compaction(
-                &self.params.session,
-                usage_base,
-                provider.as_ref(),
-                job,
-                summary,
-            );
-            (outcome, working.take_notices())
-        };
-        self.emit_notices(notices);
-        if let Some(usage) = outcome.usage() {
-            self.lock_state().apply_compaction_usage(usage);
-            let _ = self.events.send(AgentEvent::UsageWithPurpose {
-                usage,
-                purpose: UsagePurpose::Compaction,
-            });
-        }
-        outcome
+        run_compaction(
+            &self.state,
+            &self.params.session,
+            provider,
+            provider_config,
+            &self.cancel,
+            Some(&self.events),
+        )
+        .await
     }
 
     async fn run_tool_call(&self, call: ToolCall) -> Result<(), String> {
@@ -978,6 +984,105 @@ impl TurnEngine {
                 .send(AgentEvent::Notice(INTERRUPTED_NOTICE.to_string()));
         }
     }
+}
+
+fn lock_agent_state(state: &Arc<Mutex<AgentState>>) -> std::sync::MutexGuard<'_, AgentState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+async fn request_compaction_summary(
+    provider: &Arc<dyn Provider>,
+    provider_config: &ProviderConfig,
+    input: String,
+    cancel: &CancellationToken,
+) -> CompactionSummary {
+    let request = ProviderRequest {
+        model: provider_config.model.clone(),
+        system: compaction::SUMMARY_SYSTEM_PROMPT.to_string(),
+        messages: vec![ChatMessage::text(Role::User, input)],
+        tools: Vec::new(),
+    };
+    let collected = collect_stream(provider, request, cancel, CollectorMode::Summary).await;
+    let (interrupted, error) = match collected.end {
+        RoundEnd::Completed => (false, None),
+        RoundEnd::Interrupted => (true, None),
+        RoundEnd::Failed {
+            interrupted,
+            message,
+        } => (interrupted, Some(message)),
+    };
+    CompactionSummary {
+        text: collected.text,
+        usage: collected.usage,
+        completed: collected.completed,
+        called_tools: !collected.calls.is_empty(),
+        refused: collected.refused,
+        interrupted,
+        error,
+    }
+}
+
+/// Shared compaction driver for automatic turns and manual triggers.
+///
+/// Supplies the isolated summary call and applies/emits reported usage; the
+/// working-context contract lives in `docs/architecture.md`.
+async fn run_compaction(
+    state: &Arc<Mutex<AgentState>>,
+    session: &Session,
+    provider: &Arc<dyn Provider>,
+    provider_config: &ProviderConfig,
+    cancel: &CancellationToken,
+    events: Option<&mpsc::UnboundedSender<AgentEvent>>,
+) -> CompactionOutcome {
+    let begin = {
+        let state = lock_agent_state(state);
+        state.working.begin_compaction(session)
+    };
+    let job = match begin {
+        CompactionBegin::Ready(job) => job,
+        CompactionBegin::EditWon => return CompactionOutcome::EditWon { usage: None },
+        CompactionBegin::Failed(reason) => {
+            return CompactionOutcome::Failed {
+                reason,
+                usage: None,
+            };
+        }
+    };
+    let summary = request_compaction_summary(
+        provider,
+        provider_config,
+        job.summary_input().to_string(),
+        cancel,
+    )
+    .await;
+    let (outcome, notices) = {
+        let mut state = lock_agent_state(state);
+        let AgentState {
+            working,
+            usage_base,
+            ..
+        } = &mut *state;
+        let outcome =
+            working.finish_compaction(session, usage_base, provider.as_ref(), job, summary);
+        (outcome, working.take_notices())
+    };
+    if let Some(events) = events {
+        for message in notices {
+            let _ = events.send(AgentEvent::Notice(message));
+        }
+    }
+    if let Some(usage) = outcome.usage() {
+        lock_agent_state(state).apply_compaction_usage(usage);
+        if let Some(events) = events {
+            let _ = events.send(AgentEvent::UsageWithPurpose {
+                usage,
+                purpose: UsagePurpose::Compaction,
+            });
+        }
+    }
+    outcome
 }
 
 /// One provider round trip's results awaiting post-round bookkeeping.
@@ -1701,9 +1806,13 @@ mod tests {
         let provider_requests = provider.clone();
         let provider: Arc<dyn Provider> = provider;
 
-        let summary = engine
-            .request_summary(&provider, &ProviderConfig::default(), "history".to_string())
-            .await;
+        let summary = request_compaction_summary(
+            &provider,
+            &ProviderConfig::default(),
+            "history".to_string(),
+            &engine.cancel,
+        )
+        .await;
 
         assert_eq!(summary.text, "## Task state\nsummary");
         assert_eq!(summary.usage, Some(usage));

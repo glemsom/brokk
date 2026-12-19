@@ -24,6 +24,7 @@
 
 pub mod cli;
 pub mod client;
+pub mod compact;
 pub mod methods;
 pub mod proto;
 pub mod server;
@@ -31,6 +32,7 @@ pub mod skill;
 
 pub use cli::{CtlArgs, CtlMethod};
 pub use client::{call, render_result, ClientError};
+pub use compact::{CompactCtl, CompactRequest};
 pub use methods::{CtlError, CtlHandler, CtlResult, HostCtl};
 pub use proto::{Method, Request, Response, PROTOCOL_VERSION};
 pub use server::{CtlServer, CtlServerHandle};

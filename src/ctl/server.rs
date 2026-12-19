@@ -236,6 +236,7 @@ pub async fn dispatch(method: Method, params: &Value, handler: &dyn CtlHandler) 
                 Err(error) => Err(error),
             }
         }
+        Method::Compact => handler.compact().await,
     };
 
     match result {

@@ -4,6 +4,7 @@
 //! product. [`HostCtl`] serves the host-side methods (`open_in_browser`,
 //! `notify`); the skill and subagent wrappers implement the rest:
 //!
+//! - [`crate::ctl::CompactCtl`] forwards [`CtlHandler::compact`] to the TUI;
 //! - [`crate::ctl::SkillCtl`] resolves [`CtlHandler::skill`] to the skill body;
 //! - [`crate::subagent::SubagentCtl`] implements [`CtlHandler::subagent_spawn`],
 //!   [`CtlHandler::subagent_wait`], and [`CtlHandler::subagent_status`].
@@ -125,6 +126,13 @@ pub trait CtlHandler: Send + Sync {
     async fn skill(&self, _name: String, _force: bool) -> CtlResult<Value> {
         Err(CtlError::method(
             "skill invocation is not available in this context",
+        ))
+    }
+
+    /// Runs manual working-context compaction now and reports the outcome.
+    async fn compact(&self) -> CtlResult<Value> {
+        Err(CtlError::method(
+            "context compaction is not available in this context",
         ))
     }
 }
@@ -284,6 +292,11 @@ pub fn method_documentation() -> Vec<(String, String)> {
         (
             "skill [--force] <name>".to_string(),
             "Print a resolved skill (already-active skills return a short note; --force re-renders)."
+                .to_string(),
+        ),
+        (
+            "compact".to_string(),
+            "Compact the working context now through the guarded last-resort path."
                 .to_string(),
         ),
     ]
@@ -508,5 +521,6 @@ mod tests {
         assert!(bare.subagent_wait("id".into()).await.is_err());
         assert!(bare.subagent_status("id".into()).await.is_err());
         assert!(bare.skill("deploy".into(), false).await.is_err());
+        assert!(bare.compact().await.is_err());
     }
 }
