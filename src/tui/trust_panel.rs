@@ -380,6 +380,10 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
     // Telemetry is the live core; keep it even on short terminals.
     let metrics_height = match size {
         RailSize::Compact => 5,
+        // Wide rails render the six-line side-by-side layout (8 rows with
+        // card chrome); narrow tall rails keep the stacked layout, whose
+        // cache line needs the extra row.
+        RailSize::Tall if remaining.width >= 38 => 8,
         RailSize::Tall => 9,
         RailSize::Mid => 5,
     };
@@ -960,7 +964,7 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chr
     let inner = section_header(frame, area, &title, telemetry_accent(info), pixel_chrome);
 
     let width = inner.width;
-    let lines = if inner.height >= 7 && width >= 38 {
+    let lines = if inner.height >= 6 && width >= 38 {
         layout_wide(info, width)
     } else if inner.height >= 7 {
         layout_full(info, width)
