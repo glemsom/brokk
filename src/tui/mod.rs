@@ -507,6 +507,11 @@ pub struct App {
     /// Set when the terminal cleared the screen (resize or an explicit clear);
     /// the next frame re-places the surviving graphics without retransmitting.
     pending_graphics_revalidation: bool,
+    /// The viewport the last drawn chrome plan was built for. A frame whose
+    /// rendered viewport differs from this was cleared by ratatui's autoresize
+    /// (or another full-screen clear) even when no `Event::Resize` has been
+    /// processed yet, so the frame must re-place the surviving graphics.
+    chrome_plan_viewport: Option<ratatui::layout::Rect>,
     /// Inline transcript images and their cached placements.
     inline: InlineImageController,
     /// Image blocks reserved by the last rendered transcript.
@@ -612,6 +617,7 @@ impl App {
                 image_ids.clone(),
             ),
             pending_graphics_revalidation: false,
+            chrome_plan_viewport: None,
             inline: InlineImageController::with_allocator(
                 graphics::DEFAULT_BUDGET_BYTES,
                 image_ids,
@@ -672,6 +678,17 @@ impl App {
     /// dimmed backdrop plus an elevated card. Either way the controller
     /// debounces changes and reuses unchanged image ids.
     fn update_chrome(&mut self, pixel_mode: effects::PixelMode) {
+        // ratatui's autoresize clears the whole screen (and with it every
+        // placed image) inside `terminal.draw` whenever the backend size
+        // changed, which can happen a frame before `Event::Resize` is even
+        // processed. A frame whose rendered viewport differs from the one the
+        // last chrome plan was built for has been cleared, so schedule the
+        // re-placement immediately instead of waiting for the event.
+        let viewport = self.viewport;
+        let planned_for_pixel_chrome = self.chrome_plan_viewport;
+        if pixel_mode.is_active() && planned_for_pixel_chrome != Some(viewport) {
+            self.pending_graphics_revalidation = true;
+        }
         let palette = graphics::ChromePalette::brand();
         let spec = if !pixel_mode.is_active() {
             // `graphics = "off"` is a policy, not just a capability fallback:
@@ -704,7 +721,9 @@ impl App {
             .cell_size
             .unwrap_or(graphics::DEFAULT_CELL_SIZE);
         self.chrome.set_cell_size(cell);
+        let plans_chrome = pixel_mode.is_active() && spec.is_some();
         self.chrome.update(spec, pixel_mode);
+        self.chrome_plan_viewport = plans_chrome.then_some(viewport);
         let face_rect = if pixel_mode.is_active() && !self.overlay_open() {
             self.face_rect
         } else {
@@ -4194,6 +4213,54 @@ mod tests {
         assert!(
             chrome_ids(&app).iter().all(|id| placed.contains(id)),
             "the resize notification re-places every chrome surface: {placed:?}"
+        );
+    }
+
+    /// The event loop can draw the first frame at the new size before it ever
+    /// processes `Event::Resize` (the clear happens inside `terminal.draw`,
+    /// the event arrives through SIGWINCH afterwards). That frame must still
+    /// re-place every surviving graphic: the debounced re-apply emits no
+    /// `Place` for geometry the resize left unchanged, so only revalidation
+    /// can bring the rail's cards and the face back.
+    #[test]
+    fn an_autoresize_clear_before_the_resize_event_still_restores_graphics() {
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut emitter = make_recorder(&app);
+        for _ in 0..3 {
+            draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+            if app.chrome().is_applied() {
+                break;
+            }
+        }
+        assert!(app.chrome().is_applied(), "the shell settles at 120x40");
+        assert!(!chrome_ids(&app).is_empty());
+
+        // Grow the height only: the rail stays in the same size class, so the
+        // face and the unchanged rail cards keep their rectangles and no
+        // place/delete is emitted for them by the debounce. The backend now
+        // reports the new size, so this frame's `terminal.draw` performs the
+        // autoresize clear. `handle_resize` is deliberately never called: the
+        // clear must be detected from the rendered viewport alone.
+        terminal.backend_mut().resize(120, 45);
+        let cleared_from = emitter.recording_effects().unwrap().len();
+        draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+        for _ in 0..3 {
+            draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+            if app.chrome().is_applied() {
+                break;
+            }
+        }
+
+        let restored = on_screen(&mut emitter, cleared_from);
+        let missing: Vec<String> = chrome_surfaces(&app)
+            .iter()
+            .filter(|(_, id)| !restored.contains(id))
+            .map(|(key, _)| key.clone())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "the autoresize clear is restored without the resize event; missing {missing:?}, on screen {restored:?}"
         );
     }
 

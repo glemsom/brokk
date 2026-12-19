@@ -2045,7 +2045,14 @@ Integration rules:
   site) through `App::note_full_screen_clear`; after the next successful draw,
   before the frame's effects are flushed, `ChromeController::revalidate`
   and `InlineImageController::revalidate` re-emit `a=p` places for every
-  surviving placement. No PNG is retransmitted: the ids and cached
+  surviving placement. The `Event::Resize` alone cannot be the trigger: the
+  event travels SIGWINCH -> reader thread -> `EventStream` and can be drawn
+  behind other ready `select!` branches, so the first frame at the new size
+  may perform the clear before the event is processed. `App::update_chrome`
+  therefore also compares the frame's rendered viewport with the viewport the
+  last planned chrome spec was built for (`App::chrome_plan_viewport`) and
+  schedules the re-placement when they differ, so an autoresize clear is
+  detected from the rendered geometry even when no event has arrived. No PNG is retransmitted: the ids and cached
   transmissions survive the clear. Nothing filters which placements come back,
   because the controller cannot know which images the terminal still holds:
   a surface whose geometry the resize changed is placed again by the debounce
