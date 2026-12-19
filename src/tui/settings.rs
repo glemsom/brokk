@@ -674,7 +674,7 @@ impl SettingsPane {
                         format!(
                             "{:<width$}",
                             label,
-                            width = label_width.saturating_sub(marker.len())
+                            width = label_width.saturating_sub(marker.chars().count())
                         ),
                         label_style,
                     ),

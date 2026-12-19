@@ -5,7 +5,7 @@ expression: text
                                                                                 
   ╭ ⚙ settings non-secret configuration ─────────────────────────────────────╮  
   │── Provider ──                                                            │  
-  │▸ name                  openai                                            │  
+  │▸ name                    openai                                          │  
   │  base_url                https://api.openai.com/v1                       │  
   │  model                   gpt-5                                           │  
   │  wire_format             chat                                            │  
