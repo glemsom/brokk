@@ -20,19 +20,19 @@ expression: text
       workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · read-only                                      
                                                                                            ● TELEMETRY · main           
                                                                                            Model  gpt-5                 
-                                                                                           CONTEXT                  —   
-                                                                                           — / 200.0k                   
-                                                                                           ▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱   
-                                                                                           TURNS   0 / 250 · 250 left   
-                                                                                           ▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱   
-                                                                                           last in — · out —            
+                                                                                           Ctx — ▱▱▱▱▱▱▱▱▱▱             
+                                                                                           Turns 0/250 · 250 left ▱▱▱   
                                                                                                                         
                                                                                                                         
                                                                                                                         
-                                                                                           ● INSTRUCTIONS               
-                                                                                           — no AGENTS.md loaded        
-                                                                                                                        
-                                                                                                                        
+                                                                                           ● SESSION & VCS PROVENANCE   
+                                                                                           Git Branch  ⑂ main           
+                                                                                           Workspace   ⌂ workspace      
+                                                                                           Session GUID        [copy]   
+                                                                                           018f0a2c-1234-7abc-9def-01   
+                                                                                           23456789ab                   
+                                                                                           Temp Path           [copy]   
+                                                                                           /run/brokk/018f0a2c          
                                                                                                                         
                                                                                                                         
    drag to copy · wheel/PgDn scroll                                                                                     

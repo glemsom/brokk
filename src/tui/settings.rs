@@ -6,8 +6,10 @@
 //! read-only with an explicit note.
 //!
 //! `Enter` edits a text value (or toggles a switch), `Esc` closes without
-//! saving, and `Ctrl+S` — or the Save action row — validates and hands the new
-//! config back to the TUI. The pane itself touches no files: the caller writes
+//! saving, and `Ctrl+S` validates and hands the new config back to the TUI,
+//! committing the in-progress edit first. `Ctrl+S` is the only save path, so
+//! the pane has no action rows; the footer is the only place the key is
+//! advertised. The pane itself touches no files: the caller writes
 //! `config.toml`, swaps the shared config, rebuilds the sandbox/system prompt,
 //! and therefore makes provider/model changes visible to the next turn.
 
@@ -67,10 +69,6 @@ pub enum Target {
     AutoClose,
     /// Vision/image-attachment toggle.
     Vision,
-    /// Save and apply.
-    Save,
-    /// Close without saving.
-    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +137,7 @@ impl SettingsPane {
         targets
             .get(self.selected.min(targets.len().saturating_sub(1)))
             .cloned()
-            .unwrap_or(Target::Cancel)
+            .unwrap_or(Target::ProviderName)
     }
 
     fn targets(&self) -> Vec<Target> {
@@ -165,8 +163,6 @@ impl SettingsPane {
             Target::Notifications,
             Target::AutoClose,
             Target::Vision,
-            Target::Save,
-            Target::Cancel,
         ]);
         targets
     }
@@ -324,8 +320,6 @@ impl SettingsPane {
             | Target::Vision => {
                 self.toggle_if_toggle();
             }
-            Target::Save => return self.save(),
-            Target::Cancel => return SettingsAction::Close,
             // The env var name is deliberately read-only, and an existing extra
             // path is removed with Delete/Backspace.
             Target::ApiKeyEnv | Target::Extra(_) => {}
@@ -925,19 +919,6 @@ impl SettingsPane {
             },
             false,
         ));
-        rows.push(header("Actions"));
-        rows.push(field(
-            Target::Save,
-            "save",
-            "write config.toml & apply".to_string(),
-            false,
-        ));
-        rows.push(field(
-            Target::Cancel,
-            "cancel",
-            "discard changes".to_string(),
-            false,
-        ));
 
         // Show the in-progress value in place of the target's stored value.
         if let Some(edit) = &self.edit {
@@ -1056,9 +1037,9 @@ mod tests {
         pane.handle_key(plain(KeyCode::Up));
         assert_eq!(pane.selected_target(), Target::ProviderName);
         pane.handle_key(plain(KeyCode::Up));
-        assert_eq!(pane.selected_target(), Target::Cancel);
+        assert_eq!(pane.selected_target(), Target::Vision);
         pane.handle_key(plain(KeyCode::End));
-        assert_eq!(pane.selected_target(), Target::Cancel);
+        assert_eq!(pane.selected_target(), Target::Vision);
         pane.handle_key(plain(KeyCode::Home));
         assert_eq!(pane.selected_target(), Target::ProviderName);
     }
@@ -1245,11 +1226,6 @@ mod tests {
             SettingsAction::Save(Box::default())
         );
 
-        navigate_to(&mut pane, Target::Cancel);
-        assert_eq!(
-            pane.handle_key(plain(KeyCode::Enter)),
-            SettingsAction::Close
-        );
         assert_eq!(pane.handle_key(plain(KeyCode::Esc)), SettingsAction::Close);
     }
 

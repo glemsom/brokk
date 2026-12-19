@@ -16,5 +16,4 @@ expression: "draw_pixel(&ssh_forwarding_populated(), 80, 24)"
                                                     ● TELEMETRY · main          
                                                     Model  gpt-5     cache 84%  
                                                     Ctx 27.6% ▰▰▰▱▱▱▱▱▱▱        
-                                                    Turns 14/50 · 36 left ▰▱▱▱  
-                                                    last in 1.2k · out 240
+                                                    Turns 14/50 · 36 left ▰▱▱▱

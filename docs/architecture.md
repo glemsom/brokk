@@ -1536,7 +1536,9 @@ forwarding, keyring forwarding, the skills toggle, the `AGENTS.md`
 toggle, terminal color takeover, graphics (`auto`/`off`), motion
 (`full`/`reduced`), notifications, and subagent tab auto-close
 (`off`/`successful`/`all`). `api_key_env` is shown read-only because it is the
-*name* of a secret variable, never the secret itself. Disabling vision rejects
+*name* of a secret variable, never the secret itself. `Ctrl+S` is the only save
+path (committing any in-progress edit first); the pane has no Save/Cancel
+action rows. Disabling vision rejects
 an attachment-bearing turn before it starts, with a composer/status message; it
 never silently drops images. Saving applies the terminal toggles live through
 the effects seam (see the degradation matrix below), makes the auto-close policy
@@ -1578,8 +1580,9 @@ The TUI owns:
 - main window: markdown transcript per tab, streaming; distinct error blocks.
 - right rail: trust panel scoped to the active agent tab. Telemetry shows that
   tab's model (in a `TELEMETRY · <agent>` header), context and turn budgets as
-  gauges with headroom, token in/out plus cache hit and cached tokens, tok/s,
-  and elapsed measured time when available; provenance shows the tab's own
+  gauges with headroom, session token in/out plus cache hit and cached tokens,
+  and elapsed measured time when available (the flaky last-turn row is not
+  rendered); provenance shows the tab's own
   session GUID/temp with copy affordances alongside the shared workspace and git
   branch; the skills card lists that tab's invocations with U/W. Posture,
   writable paths, and project instructions stay session-wide. Wide rails place

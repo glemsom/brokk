@@ -4,6 +4,7 @@ expression: text
 ---
                                                                                                                         
                                                                                                                         
+                                                                                                                        
                 ╭ ⚙ settings non-secret configuration ─────────────────────────────────────────────────╮                
                 │── Provider ──                                                                        │                
                 │▸ name                  openai                                                        │                
@@ -29,9 +30,6 @@ expression: text
                 │  notifications           enabled                                                     │                
                 │  auto-close tabs         off · keep finished subagent tabs                           │                
                 │  vision                  images enabled · paste attaches a thumbnail chip            │                
-                │── Actions ──                                                                         │                
-                │  save                    write config.toml & apply                                   │                
-                │  cancel                  discard changes                                             │                
                 │↑/↓ move   Enter edit/toggle   Del remove path   Ctrl+S save   Esc cancel             │                
                 │  🔒  keys stay in env vars — never stored in config.toml                              │                
                 ╰──────────────────────────────────────────────────────────────────────────────────────╯

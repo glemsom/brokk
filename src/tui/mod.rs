@@ -4501,10 +4501,20 @@ mod tests {
             })
             .map(|placement| (placement.key.clone(), placement.id))
             .collect();
-        assert_eq!(
-            before, after,
-            "rail, trust, composer, backdrop, and face are reused across tabs"
-        );
+        // The provenance card may legitimately reflow between tabs (its
+        // content differs per agent), so it is exempt from image reuse;
+        // everything else on the rail must keep its id.
+        for (key, id) in &before {
+            if key.0 == trust_panel::KEY_PROVENANCE {
+                continue;
+            }
+            assert_eq!(
+                after.iter().find(|(k, _)| k == key).map(|(_, id)| id),
+                Some(id),
+                "{} is reused across tabs",
+                key.0
+            );
+        }
         assert!(
             app.chrome()
                 .layer()
