@@ -755,7 +755,7 @@ impl App {
             return;
         }
         self.pending_graphics_revalidation = false;
-        self.chrome.revalidate(self.viewport);
+        self.chrome.revalidate();
         self.inline.revalidate();
     }
 
@@ -4197,61 +4197,74 @@ mod tests {
         );
     }
 
+    /// A full-screen clear removes every image, so every placement must come
+    /// back on the restore frame: the surfaces whose geometry changed are
+    /// rebuilt by the debounce, but the ones it keeps (the face, unchanged
+    /// cards) are emitted by nothing else.
     #[test]
-    fn same_class_resize_replaces_the_face_after_the_clear() {
-        let mut app = graphical_app();
-        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        for _ in 0..2 {
-            draw_frame_recorded(&mut terminal, &mut app);
-        }
-        assert!(app.chrome().is_applied());
-        let face_id = app
-            .chrome()
-            .layer()
-            .placements()
-            .find(|placement| placement.key.0 == graphics::CHROME_FACE_KEY)
-            .expect("the face is placed")
-            .id
-            .0;
-
-        // Grow the height only. The rail stays in the same size class, so the
-        // face rectangle does not move: `place` sees unchanged geometry and
-        // emits no `Place` for it, and the debounce re-apply does the same.
-        // The terminal's resize clear removed the face anyway, so the only
-        // restore path is revalidation, which must re-place placements that
-        // fit the new screen even while the applied plan is still stale.
-        terminal.backend_mut().resize(120, 45);
-        app.handle_resize();
-        let mut emitter = make_recorder(&app);
-        let mut restored: Vec<effects::Effect> = Vec::new();
-        for _ in 0..3 {
-            let before = emitter.recording_effects().unwrap().len();
-            draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
-            let all = emitter.recording_effects().unwrap();
-            restored.extend(all[before..].iter().cloned());
-            if app.chrome().is_applied() {
-                break;
+    fn every_placement_is_on_screen_on_the_resize_restore_frame() {
+        for (width, height) in [(120u16, 45u16), (120, 36), (110, 32), (140, 42), (100, 30)] {
+            let mut app = graphical_app();
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            let mut emitter = make_recorder(&app);
+            for _ in 0..3 {
+                draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+                if app.chrome().is_applied() {
+                    break;
+                }
             }
-        }
-        let places: Vec<u32> = restored
-            .iter()
-            .filter_map(|effect| match effect {
-                effects::Effect::Graphics(effects::GraphicsEffect::Place { id, .. }) => Some(*id),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            places.contains(&face_id),
-            "the face is re-placed after the same-class resize: {places:?}"
-        );
-        let viewport = Rect::new(0, 0, 120, 45);
-        for placement in app.chrome().layer().placements() {
+            assert!(app.chrome().is_applied(), "the shell settles at 120x40");
+
+            // The event loop sees the resize after the frame that cleared.
+            terminal.backend_mut().resize(width, height);
+            draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+            // Everything emitted from here on is what the terminal shows.
+            let restored_from = emitter.recording_effects().unwrap().len();
+            app.handle_resize();
+            for _ in 0..3 {
+                draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+                if app.chrome().is_applied() {
+                    break;
+                }
+            }
+
+            let placed = on_screen(&mut emitter, restored_from);
+            let planned = chrome_surfaces(&app);
+            let missing: Vec<String> = planned
+                .iter()
+                .filter(|(_, id)| !placed.contains(id))
+                .map(|(key, _)| key.clone())
+                .collect();
+            let ghosts: Vec<u32> = placed.difference(&chrome_ids(&app)).copied().collect();
             assert!(
-                placement.mode.fits_inside(viewport),
-                "no placement lies outside the resized viewport: {:?}",
-                placement.mode
+                missing.is_empty(),
+                "{width}x{height}: the terminal is missing {missing:?} after the resize; planned {planned:?}, placed {placed:?}"
+            );
+            assert!(
+                ghosts.is_empty(),
+                "{width}x{height}: the terminal holds {ghosts:?}, which the plan no longer places"
             );
         }
+    }
+
+    /// Ids left on screen by the effects recorded from `from` onwards.
+    fn on_screen(emitter: &mut effects::Effects, from: usize) -> std::collections::BTreeSet<u32> {
+        let mut on_screen = std::collections::BTreeSet::new();
+        for effect in emitter.recording_effects().unwrap()[from..].iter() {
+            match effect {
+                effects::Effect::Graphics(effects::GraphicsEffect::Place { id, .. }) => {
+                    on_screen.insert(*id);
+                }
+                effects::Effect::Graphics(
+                    effects::GraphicsEffect::Delete { id }
+                    | effects::GraphicsEffect::DeletePlacement { id },
+                ) => {
+                    on_screen.remove(id);
+                }
+                _ => {}
+            }
+        }
+        on_screen
     }
 
     #[test]

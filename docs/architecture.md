@@ -1944,7 +1944,7 @@ impl GraphicsLayer {
     pub fn clear(&mut self);
     pub fn retain_visible(&mut self, rows: std::ops::Range<usize>);
     pub fn retain_keys(&mut self, keys: &BTreeSet<GraphicKey>);
-    pub fn revalidate(&mut self);   // re-emit Place for survivors, no transmit
+    pub fn revalidate(&mut self);   // re-emit Place for every placement, no transmit
     pub fn placements(&self) -> impl Iterator<Item = &Placement>;
     pub fn take_effects(&mut self) -> Vec<Effect>;
 }
@@ -2043,12 +2043,15 @@ Integration rules:
   loop therefore forwards `Event::Resize` to `App::handle_resize` and records
   the startup `terminal.clear()` (and any later explicit `terminal.clear()`
   site) through `App::note_full_screen_clear`; after the next successful draw,
-  before the frame's effects are flushed, `ChromeController::revalidate(viewport)`
-  and `InlineImageController::revalidate` re-emit `a=p` places for the surfaces
-  still in the applied plan. No PNG is retransmitted: the ids and cached
-  transmissions survive the clear. A plan that the resize itself invalidated
-  (changed geometry, or a different recorded viewport) is not re-placed; it
-  waits for the normal debounce and regenerates at the new size. Revalidation
+  before the frame's effects are flushed, `ChromeController::revalidate`
+  and `InlineImageController::revalidate` re-emit `a=p` places for every
+  surviving placement. No PNG is retransmitted: the ids and cached
+  transmissions survive the clear. Nothing filters which placements come back,
+  because the controller cannot know which images the terminal still holds:
+  a surface whose geometry the resize changed is placed again by the debounce
+  a frame or two later, while one whose rectangle survived (the face, and any
+  card the new plan keeps) is emitted by nothing else. Filtering revalidation
+  on geometry or viewport leaves exactly those surfaces gone. Revalidation
   assumes `Place` is sufficient for ids the terminal still holds; if a terminal
   discards the transmitted data itself, the next plan regeneration retransmits
   through the ordinary cache path.
