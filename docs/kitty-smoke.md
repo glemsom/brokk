@@ -6,7 +6,8 @@ Headless CI can verify the effects seam, layouts, and state machines, but it
 cannot validate actual pixel compositing, terminal font fallback, pointer
 shapes, or host clipboard behavior. No screenshots can be produced in the
 headless build environment; attach real screenshots and a short design-review
-note against `example-mockup.png` when performing this checklist.
+note against the "Visual contract" section of `docs/architecture.md` when
+performing this checklist.
 
 ## Preconditions
 
@@ -43,7 +44,7 @@ note against `example-mockup.png` when performing this checklist.
 - [ ] The desk is visibly darker than the panels, and the panels are visibly
       darker than the rail/composer. The desk surrounds the cards at 120x40 and
       180x50.
-- [ ] The shell matches `example-mockup.png`'s intent: top rail, main window,
+- [ ] The shell matches the visual contract: top rail, main window,
       trust rail, composer, layered chrome when graphics are supported.
 - [ ] Every card shows a one-pixel steel highlight along its top edge,
       including each trust-rail micro-card; the composer keeps its accent rim.
@@ -231,5 +232,5 @@ Repeat the whole flow, or the listed subset, under each condition:
       mission control with toasts, image chip/composer, inline images, and zoom.
 - [ ] Capture one screenshot each for graphics off, tmux/zellij, and
       manage-colors off.
-- [ ] Write a short note comparing the captured frames to `example-mockup.png`:
+- [ ] Write a short note comparing the captured frames to the visual contract:
       what matches, intentional deviations, and any follow-up polish items.

@@ -1,8 +1,8 @@
 # Brokk architecture
 
 This document is the shared contract for all implementers. It describes the
-architecture as implemented; product behavior lives in
-`capabilities-bullets-brokk.md`, and `example-mockup.png` is the visual target.
+architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
+"Visual contract" section below is the visual target.
 
 ## Ground rules
 
@@ -29,6 +29,9 @@ architecture as implemented; product behavior lives in
   snapshots. Add `cargo fmt` before committing.
 - When a shared type or public seam changes, update this document in the same
   change.
+- Navigating: the table below is the map from module to responsibility. `src/`
+  module docs are one or two lines that point here; read them for orientation,
+  not for the contract.
 
 ## Module ownership
 
@@ -47,7 +50,7 @@ architecture as implemented; product behavior lives in
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
 | `src/edit_validation.rs` | edit-validation policy over decoded messages: injected-system, vision-gate, and provenance checks |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
-| `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine |
+| `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 211); the rest of the file is tests |
 | `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, isolated compaction summary call and retry disposition |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
@@ -60,9 +63,18 @@ architecture as implemented; product behavior lives in
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
 | `src/subagent.rs` | subagent manager/jobs |
-| `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
+| `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, and terminal ownership. `mod tests` starts at ~line 3281; read the code above it |
+| `src/tui/controller.rs` | `App` state transitions grouped out of the shell (settings, tabs, compaction, ctl) |
+| `src/tui/composer.rs` | multiline composer widget and its text/cursor state |
+| `src/tui/theme.rs` | fixed brand palette and style constructors shared by every surface |
+| `src/tui/palette.rs` | `Ctrl+K` command palette |
+| `src/tui/skill_picker.rs` | composer `/` skill picker |
+| `src/tui/autocomplete.rs` | `@` file/folder autocomplete for the composer |
+| `src/tui/selection.rs` | drag-selection over the transcript and plain-text extraction |
+| `src/tui/settings.rs` | settings overlay for non-secret configuration |
+| `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, provenance, instructions, skills, face image |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
-| `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan |
+| `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan. `mod tests` starts at ~line 1961 |
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
 | `src/tui/input.rs` | input owner: modal/overlay state plus key/mouse/paste dispatch, modal ownership decision, and the single `Command` seam for keyboard, palette, and hitbox intents |
 | `src/tui/terminal.rs` | alternate screen, raw mode, brand color ownership, mouse/bracketed-paste setup, panic/exit guard |
@@ -1883,10 +1895,11 @@ ownership sequences; re-enabling it re-applies the brand values.
 
 Brand ownership covers more than the default fg/bg. `src/tui/theme.rs` defines
 `ANSI_PALETTE` (16 fixed RGB entries: near-black, red, green, amber, blue,
-violet, cyan, text, then brighter variants), `CURSOR` (= accent), and
-`SELECTION_FG`/`SELECTION_BG` (= background on accent). Startup captures the
-originals with a short-timeout query and applies these values through
-`SetPaletteColor`, `SetCursorColor`, and `SetSelectionColors`. Because ANSI
+violet, cyan, text, then brighter variants), `CURSOR_LINE`, and
+`SELECTION_FG`/`SELECTION_BG` (= background on accent). `ANSI_PALETTE` relies
+on conventional ANSI slot order, so its literal RGB entries stay unnamed.
+Startup captures the originals with a short-timeout query and applies these
+values through `SetPaletteColor`, `SetCursorColor`, and `SetSelectionColors`. Because ANSI
 0–15 are terminal-owned, child-process output and syntax highlighting read as
 part of the same interface. `manage_colors = false` suppresses the query and
 all of these sequences.
@@ -2058,7 +2071,7 @@ Integration rules:
   `assets/face.png` bytes. `tui/trust_panel.rs`'s `plan` exposes the reserved
   `face` rectangle and `render` draws only the text placeholder when graphics are off,
   unusable, or an overlay hides the shell; there is no second
-  `ratatui_image` placement path.
+  `ratatui-image` placement path.
 - Shell chrome belongs to the shell, not one tab, so switching tabs reuses the
   same image ids with no retransmission. While settings, the command palette,
   the skill picker, or `@` autocomplete is open, the shell plan is replaced by
@@ -2624,8 +2637,8 @@ settings/config fields drive the policy at runtime.
 The palette is a fixed brand set defined in `tui/theme.rs` and used by every
 surface: a near-black desk (`BG`), a lifted panel (`PANEL`), an elevated chrome
 surface (`ELEVATED`), cyan/blue accent, violet for context, green for
-healthy/sandbox, amber for warnings, red for errors. The layout mirrors
-`example-mockup.png`: top rail with tabs, main window as a quiet floating card,
+healthy/sandbox, amber for warnings, red for errors. The layout is
+a top rail with tabs, main window as a quiet floating card,
 right trust rail roughly a quarter of the terminal width (clamped to 30–48
 columns and hidden below 72 columns), composer as the slightly stronger card
 with an accent rim, and a footer hint line. The main window and the trust rail
