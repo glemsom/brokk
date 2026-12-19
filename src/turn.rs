@@ -22,6 +22,8 @@ use crate::estimator::{
     context_threshold, estimate_messages_tokens,
 };
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
+use crate::pricing;
+use crate::provider::retry::{self, RetryPolicy};
 use crate::provider::{
     is_provider_context_overflow, ChatMessage, ImagePart, Provider, ProviderRequest, Role,
     ToolCall, Usage, UsagePurpose,
@@ -65,6 +67,8 @@ impl RuntimeCore {
                 next_seq,
                 usage_base: None,
                 usage_totals: UsageTotals::default(),
+                estimated_cost: 0.0,
+                provider_model: String::new(),
                 started: Instant::now(),
                 delivered_catalog: params.skills_catalog.clone(),
                 current_catalog: params.skills_catalog.clone(),
@@ -238,6 +242,12 @@ struct AgentState {
     usage_base: Option<(u64, usize)>,
     /// Cumulative provider-reported token totals for this runtime.
     usage_totals: UsageTotals,
+    /// Cumulative estimated cost in USD across every round whose model has
+    /// known pricing; stays 0.0 (and renders no cost) when pricing is unknown.
+    estimated_cost: f64,
+    /// Model id of the turn that last mutated usage, refreshed at every
+    /// provider call (the turn loop freezes the model config per turn).
+    provider_model: String,
     /// Runtime creation instant, used for the meter's wall-clock elapsed time.
     started: Instant,
     /// Skills catalog most recently delivered to the model (initially the one
@@ -309,18 +319,24 @@ impl AgentState {
 
     /// Applies the latest usage snapshot from one provider round trip exactly
     /// once, and anchors the context estimator to the history length it covered.
-    fn apply_round_usage(&mut self, usage: Option<Usage>) {
+    fn apply_round_usage(&mut self, usage: Option<Usage>, model: &str) {
         if let Some(usage) = usage {
             self.usage_totals.apply(&usage);
             let total = usage.input_tokens.saturating_add(usage.output_tokens);
             self.usage_base = Some((total, self.working.conversation().len()));
+            if let Some(cost) = pricing::estimate_cost(model, &usage) {
+                self.estimated_cost += cost;
+            }
         }
     }
 
     /// Applies usage from an isolated compaction summary call to the runtime's
     /// cumulative spend without anchoring the next-request context estimate.
-    fn apply_compaction_usage(&mut self, usage: Usage) {
+    fn apply_compaction_usage(&mut self, usage: Usage, model: &str) {
         self.usage_totals.apply(&usage);
+        if let Some(cost) = pricing::estimate_cost(model, &usage) {
+            self.estimated_cost += cost;
+        }
     }
 
     /// Appends one harness-owned status note to the model context.
@@ -367,6 +383,7 @@ impl AgentState {
             cached_input_tokens: self.usage_totals.cached_input_tokens,
             output_tokens: self.usage_totals.output_tokens,
             elapsed,
+            estimated_cost: (self.estimated_cost > 0.0).then_some(self.estimated_cost),
         })
     }
 }
@@ -411,6 +428,11 @@ enum LoopRetry {
     /// Retry the same provider turn after overflow-triggered compaction; the
     /// threshold gate is bypassed for this retry and no new turn slot is used.
     OverflowCompacted,
+    /// Retry the same provider turn after a transient failure (HTTP 429/5xx,
+    /// overload, dropped stream) with bounded exponential backoff; like the
+    /// other same-turn retries it consumes no new turn slot and emits no
+    /// duplicate TurnStarted.
+    TransientBackoff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,6 +441,9 @@ struct TurnLoopState {
     /// A threshold-triggered compaction attempt has already run since the last
     /// completed tool round.
     threshold_compaction_tried: bool,
+    /// Consecutive transient-failure retries for the current provider round;
+    /// resets as soon as one round completes successfully.
+    transient_attempts: u32,
 }
 
 impl TurnLoopState {
@@ -426,6 +451,7 @@ impl TurnLoopState {
         Self {
             retry: LoopRetry::None,
             threshold_compaction_tried: false,
+            transient_attempts: 0,
         }
     }
 
@@ -577,7 +603,8 @@ impl TurnEngine {
 
             let model = provider_config.model.clone();
             let (history, usage_base) = {
-                let state = self.lock_state();
+                let mut state = self.lock_state();
+                state.provider_model = model.clone();
                 (state.working.conversation().snapshot(), state.usage_base)
             };
 
@@ -638,7 +665,7 @@ impl TurnEngine {
             }
 
             let request = ProviderRequest {
-                model,
+                model: model.clone(),
                 system: system.clone(),
                 messages: history,
                 tools: vec![bash::tool().clone()],
@@ -685,11 +712,37 @@ impl TurnEngine {
                     loop_state.retry = LoopRetry::EditReverted;
                     continue;
                 }
+                let policy = RetryPolicy::default();
+                if retry::is_retryable_provider_error(message)
+                    && loop_state.transient_attempts < policy.max_attempts
+                    && !self.cancel.is_cancelled()
+                {
+                    loop_state.transient_attempts += 1;
+                    let jitter = fastrand::f64();
+                    let delay =
+                        retry::backoff_delay(&policy, loop_state.transient_attempts - 1, jitter);
+                    let _ = self.events.send(AgentEvent::Status(format!(
+                        "transient provider error — retrying in {:.1}s (attempt {}/{})",
+                        delay.as_secs_f64(),
+                        loop_state.transient_attempts,
+                        policy.max_attempts
+                    )));
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => {
+                            self.commit_assistant_segment("", true, &[]);
+                            return Ok(());
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    loop_state.retry = LoopRetry::TransientBackoff;
+                    continue;
+                }
             }
 
             match self
                 .finish_round(
                     provider.as_ref(),
+                    &model,
                     RoundWork {
                         text: &text,
                         calls,
@@ -703,6 +756,7 @@ impl TurnEngine {
             {
                 Ok(RoundDisposition::Continue) => {
                     loop_state.threshold_compaction_tried = false;
+                    loop_state.transient_attempts = 0;
                 }
                 Ok(RoundDisposition::Done) => return Ok(()),
                 Err(message) => return Err(message),
@@ -720,6 +774,7 @@ impl TurnEngine {
     async fn finish_round(
         &self,
         provider: &dyn Provider,
+        model: &str,
         work: RoundWork<'_>,
     ) -> Result<RoundDisposition, String> {
         let RoundWork {
@@ -745,7 +800,7 @@ impl TurnEngine {
             }
         }
 
-        self.lock_state().apply_round_usage(usage);
+        self.lock_state().apply_round_usage(usage, model);
 
         // A provider that completed accepted whatever context was sent,
         // including a pending model edit. Advance last-good now (before any
@@ -1074,7 +1129,7 @@ async fn run_compaction(
         }
     }
     if let Some(usage) = outcome.usage() {
-        lock_agent_state(state).apply_compaction_usage(usage);
+        lock_agent_state(state).apply_compaction_usage(usage, &provider_config.model);
         if let Some(events) = events {
             let _ = events.send(AgentEvent::UsageWithPurpose {
                 usage,
@@ -1205,6 +1260,8 @@ mod tests {
             next_seq: 0,
             usage_base: None,
             usage_totals: UsageTotals::default(),
+            estimated_cost: 0.0,
+            provider_model: String::new(),
             started: Instant::now(),
             delivered_catalog: String::new(),
             current_catalog: String::new(),
@@ -1347,6 +1404,99 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    /// Fails its first `failures` streams with a retryable transport error,
+    /// then serves the scripted rounds.
+    struct FailingThenOkProvider {
+        inner: ScriptedProvider,
+        failures: std::sync::atomic::AtomicUsize,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FailingThenOkProvider {
+        fn new(failures: usize, rounds: Vec<Vec<StreamEvent>>) -> Self {
+            Self {
+                inner: ScriptedProvider::new(rounds),
+                failures: std::sync::atomic::AtomicUsize::new(failures),
+                requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for FailingThenOkProvider {
+        fn name(&self) -> &str {
+            "failing-then-ok-test"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .failures
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+                > 0
+            {
+                return Err(anyhow!("provider request failed: connection reset by peer"));
+            }
+            self.inner.stream(request, tx, cancel).await
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_failure_retries_same_turn_without_a_second_turn_started() {
+        let fixture = Fixture::new();
+        let state = Arc::new(Mutex::new(state_with(Conversation::new("seed"))));
+        let provider = Arc::new(FailingThenOkProvider::new(
+            1,
+            vec![vec![
+                StreamEvent::TextDelta("recovered answer".to_string()),
+                StreamEvent::Done,
+            ]],
+        ));
+        let requests = provider.requests.clone();
+        let provider: Arc<dyn Provider> = provider;
+        let factory: ProviderFactory = Arc::new(move |_, _| Ok(provider.clone()));
+        let (engine, mut events) = fixture.engine(state.clone(), factory);
+
+        engine.run_turn("hello".to_string(), Vec::new()).await;
+
+        let mut collected = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            collected.push(event);
+        }
+        assert!(
+            matches!(collected.last(), Some(AgentEvent::Done)),
+            "{collected:?}"
+        );
+        // Same-turn retry: exactly one TurnStarted for two provider requests.
+        let turn_starts = collected
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::TurnStarted(_)))
+            .count();
+        assert_eq!(turn_starts, 1, "{collected:?}");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            collected.iter().any(|event| matches!(
+                event,
+                AgentEvent::Status(message) if message.contains("transient provider error")
+            )),
+            "{collected:?}"
+        );
+        let history = state.lock().unwrap().working.conversation().snapshot();
+        assert!(history.iter().any(
+            |message| message.role == Role::Assistant && message.content == "recovered answer"
+        ));
     }
 
     #[tokio::test]
@@ -1575,6 +1725,8 @@ mod tests {
         assert!(loop_state.same_turn());
         loop_state.retry = LoopRetry::OverflowCompacted;
         assert!(loop_state.same_turn());
+        loop_state.retry = LoopRetry::TransientBackoff;
+        assert!(loop_state.same_turn());
         loop_state.retry = LoopRetry::None;
         assert!(!loop_state.same_turn());
     }
@@ -1621,21 +1773,27 @@ mod tests {
         let mut state = state_with(Conversation::new("seed"));
         assert_eq!(state.working.conversation().len(), 1);
 
-        state.apply_round_usage(Some(Usage {
-            input_tokens: 10,
-            output_tokens: 5,
-            cached_tokens: Some(2),
-        }));
+        state.apply_round_usage(
+            Some(Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cached_tokens: Some(2),
+            }),
+            "unknown-model",
+        );
         assert_eq!(state.usage_base, Some((15, 1)));
         assert_eq!(state.usage_totals.input_tokens, 10);
         assert_eq!(state.usage_totals.cached_input_tokens, 2);
         assert_eq!(state.usage_totals.output_tokens, 5);
 
-        state.apply_compaction_usage(Usage {
-            input_tokens: 7,
-            output_tokens: 3,
-            cached_tokens: None,
-        });
+        state.apply_compaction_usage(
+            Usage {
+                input_tokens: 7,
+                output_tokens: 3,
+                cached_tokens: None,
+            },
+            "unknown-model",
+        );
         assert_eq!(state.usage_base, Some((15, 1)));
         assert_eq!(state.usage_totals.input_tokens, 17);
         assert_eq!(state.usage_totals.output_tokens, 8);

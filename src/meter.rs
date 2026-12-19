@@ -31,7 +31,7 @@ impl UsageTotals {
 }
 
 /// Inputs to the single status-line formatter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeterSnapshot {
     /// Cumulative agent turn number (provider round trips in this runtime).
     pub turn: u32,
@@ -47,13 +47,20 @@ pub struct MeterSnapshot {
     pub output_tokens: u64,
     /// Wall-clock time since runtime creation.
     pub elapsed: Duration,
+    /// Cumulative estimated session cost in USD; `None` when the active
+    /// model has no known price (unknown pricing must show nothing).
+    pub estimated_cost: Option<f64>,
 }
 
 /// Formats the one-line harness status note.
 pub fn format_status_line(snapshot: &MeterSnapshot) -> String {
     let minutes = snapshot.elapsed.as_secs_f64() / 60.0;
+    let cost = snapshot
+        .estimated_cost
+        .map(|cost| format!(" | est ${cost:.2}"))
+        .unwrap_or_default();
     format!(
-        "{HARNESS_PREFIX} turn {} | context {}/{} tokens ({}%) | total in {} (cached {}) out {} | {:.1} min elapsed",
+        "{HARNESS_PREFIX} turn {} | context {}/{} tokens ({}%) | total in {} (cached {}) out {} | {:.1} min elapsed{cost}",
         snapshot.turn,
         group_thousands(snapshot.context_tokens as u64),
         group_thousands(snapshot.context_window as u64),
@@ -91,6 +98,7 @@ mod tests {
             cached_input_tokens: 12_000,
             output_tokens: 3_820,
             elapsed: Duration::from_secs(144),
+            estimated_cost: None,
         };
 
         insta::assert_snapshot!(format_status_line(&snapshot));
@@ -106,6 +114,7 @@ mod tests {
             cached_input_tokens: 0,
             output_tokens: 123_456_789,
             elapsed: Duration::from_secs(60 * 1_005 + 30),
+            estimated_cost: Some(12.34),
         };
 
         insta::assert_snapshot!(format_status_line(&snapshot));
@@ -121,6 +130,7 @@ mod tests {
             cached_input_tokens: 0,
             output_tokens: 0,
             elapsed: Duration::from_secs(0),
+            estimated_cost: None,
         };
         let line = format_status_line(&over);
         assert!(line.contains("context 500/100 tokens (100%)"), "{line}");
@@ -136,5 +146,28 @@ mod tests {
             "{}",
             format_status_line(&zero)
         );
+    }
+
+    #[test]
+    fn cost_segment_appears_only_with_known_pricing() {
+        let base = MeterSnapshot {
+            turn: 1,
+            context_tokens: 100,
+            context_window: 200_000,
+            input_tokens: 10,
+            cached_input_tokens: 0,
+            output_tokens: 5,
+            elapsed: Duration::from_secs(60),
+            estimated_cost: None,
+        };
+        let unknown = format_status_line(&base);
+        assert!(!unknown.contains("est $"), "{unknown}");
+        assert!(unknown.ends_with("1.0 min elapsed"), "{unknown}");
+
+        let priced = format_status_line(&MeterSnapshot {
+            estimated_cost: Some(0.42),
+            ..base
+        });
+        assert!(priced.ends_with("1.0 min elapsed | est $0.42"), "{priced}");
     }
 }

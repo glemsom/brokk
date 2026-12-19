@@ -708,6 +708,18 @@ fn cache_chip(info: &TrustInfo) -> Option<Vec<Span<'static>>> {
     })
 }
 
+fn cost_chip(info: &TrustInfo) -> Option<Vec<Span<'static>>> {
+    (info.telemetry.model_cost > 0.0).then(|| {
+        vec![
+            Span::styled("cost ", theme::muted()),
+            Span::styled(
+                format!("${:.2}", info.telemetry.model_cost),
+                theme::accent(),
+            ),
+        ]
+    })
+}
+
 fn cache_line(info: &TrustInfo, width: u16) -> Line<'static> {
     edge_line(cache_chip(info).unwrap_or_default(), Vec::new(), width)
 }
@@ -724,6 +736,7 @@ fn session_token_groups(info: &TrustInfo) -> Vec<Vec<Span<'static>>> {
         ],
     ];
     groups.extend(cache_chip(info));
+    groups.extend(cost_chip(info));
     groups
 }
 
@@ -1269,6 +1282,7 @@ mod tests {
                 turn_cap: 250,
                 usage_reported: false,
                 elapsed: None,
+                model_cost: 0.0,
                 session_id: "018f0a2c-1234-7abc-9def-0123456789ab".to_string(),
                 session_dir: PathBuf::from("/tmp/brokk/018f0a2c"),
                 skills: Vec::new(),
@@ -1351,6 +1365,27 @@ mod tests {
         let empty = bar_spans(0.0, 6, theme::CONTEXT);
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].content.as_ref(), "▱▱▱▱▱▱");
+    }
+
+    #[test]
+    fn cost_chip_appears_only_with_known_pricing() {
+        let mut info = info("bubblewrap");
+        assert!(cost_chip(&info).is_none());
+
+        info.telemetry.model_cost = 0.42;
+        let chip = cost_chip(&info).expect("chip with a known cost");
+        let text: String = chip.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text, "cost $0.42");
+
+        // The chip rides the existing token/cache rows only.
+        let groups = session_token_groups(&info);
+        assert!(groups.iter().any(|group| {
+            group
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                == "cost $0.42"
+        }));
     }
 
     #[test]

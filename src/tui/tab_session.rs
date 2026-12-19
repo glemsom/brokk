@@ -247,7 +247,7 @@ pub fn source_marker(source: &str) -> char {
 }
 
 /// Owned telemetry snapshot and formatting for one agent tab.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TabTelemetry {
     pub model: String,
     pub context_window: usize,
@@ -261,6 +261,9 @@ pub struct TabTelemetry {
     pub turn_cap: u32,
     pub usage_reported: bool,
     pub elapsed: Option<Duration>,
+    /// Cumulative estimated cost in USD across recorded usage; 0.0 while the
+    /// model's pricing is unknown (renders no cost chip).
+    pub model_cost: f64,
     pub session_id: String,
     pub session_dir: PathBuf,
     pub skills: Vec<(String, char)>,
@@ -1085,6 +1088,9 @@ impl TabSession {
                     .unwrap_or(0)
                     .saturating_add(cached),
             );
+        }
+        if let Some(cost) = crate::pricing::estimate_cost(&self.telemetry.model, &usage) {
+            self.telemetry.model_cost += cost;
         }
         if purpose == UsagePurpose::Normal && !self.compacting {
             self.telemetry.context_used =
@@ -2548,6 +2554,40 @@ mod tests {
         assert_eq!(telemetry.last_turn_line(), "last in 30 · out 10");
         assert_eq!(telemetry.tokens_in_line(), "1.6k");
         assert_eq!(telemetry.tokens_out_line(), "250");
+        // No known price for the empty model id: cost stays unknown, not $0.
+        assert_eq!(telemetry.model_cost, 0.0);
+    }
+
+    #[test]
+    fn model_cost_accumulates_only_for_priced_models() {
+        let start = Instant::now();
+        let mut session = TabSession::new();
+        session.set_model("gpt-4o");
+        session.begin_turn(start);
+        session.apply_event(
+            AgentEvent::Usage(Usage {
+                input_tokens: 1_000_000,
+                output_tokens: 0,
+                cached_tokens: None,
+            }),
+            start,
+            None,
+        );
+        let cost = session.snapshot().telemetry().model_cost;
+        assert!((cost - 2.50).abs() < 1e-9, "{cost}");
+
+        let mut unknown = TabSession::new();
+        unknown.begin_turn(start);
+        unknown.apply_event(
+            AgentEvent::Usage(Usage {
+                input_tokens: 1_000_000,
+                output_tokens: 0,
+                cached_tokens: None,
+            }),
+            start,
+            None,
+        );
+        assert_eq!(unknown.snapshot().telemetry().model_cost, 0.0);
     }
 
     #[test]

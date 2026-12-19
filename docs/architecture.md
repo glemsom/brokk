@@ -52,6 +52,8 @@ architecture as implemented; product behavior lives in
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
+| `src/pricing.rs` | optional per-model token price table and cost estimate |
+| `src/provider/retry.rs` | transient-failure classifier and bounded backoff policy |
 | `src/prompt.rs`, `templates/` | versioned system prompt template |
 | `src/skills.rs` | skill loader, frontmatter, catalog, activation payload |
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
@@ -1026,7 +1028,10 @@ A user prompt appends the user message, then loops until the model returns text
 with no tool calls. Each iteration of that loop — one provider request followed by any
 returned `bash` calls — is one counted *agent turn*: a prompt with one tool
 round trip consumes two turns. `AgentEvent::TurnStarted(count)` carries each
-new count live. The prompt snapshots the provider config, turn cap, and context
+new count live. Transient provider failures (HTTP 429/5xx, overload, dropped
+streams) retry the same turn with bounded exponential backoff and jitter (see
+`provider/retry.rs`), distinct from overflow compaction and edit-revert.
+The prompt snapshots the provider config, turn cap, and context
 window once at user-prompt start and builds the provider once (so a settings
 change applies only to the next prompt, never between agent turns in the
 current one). `inject_user_message` adds a skill body as its own context
@@ -1222,8 +1227,11 @@ written to the audit transcript.
 
 The meter seam lives in `src/meter.rs`: `HARNESS_PREFIX` is the shared
 `[harness]` note prefix, `UsageTotals` owns cumulative input/cached/output
-counters with `apply(usage)`, `MeterSnapshot` is the pure formatter input,
-`format_status_line(&MeterSnapshot)` renders the single line, and the displayed
+counters with `apply(usage)`, `MeterSnapshot` is the pure formatter input (including optional
+`estimated_cost`, priced via `pricing::estimate_cost` when the model has a
+known price), `format_status_line(&MeterSnapshot)` renders the single line —
+appending an optional ` | est $X.XX` segment only when `estimated_cost` is
+Some — and the displayed
 percentage comes from `estimator::context_percent(used, window)` (clamped to
 0–100). The TUI gauge calls the same
 estimator helpers (`context_percent_f64` unclamped for display,
@@ -1325,6 +1333,7 @@ pub struct TabTelemetry {
     pub turn_cap: u32,
     pub usage_reported: bool,
     pub elapsed: Option<Duration>,
+    pub model_cost: f64,
     pub session_id: String,
     pub session_dir: PathBuf,
     pub skills: Vec<(String, char)>,

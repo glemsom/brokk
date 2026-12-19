@@ -2,4 +2,4 @@
 source: src/meter.rs
 expression: format_status_line(&snapshot)
 ---
-[harness] turn 1234 | context 1,234,567/2,000,000 tokens (61%) | total in 9,876,543,210 (cached 0) out 123,456,789 | 1005.5 min elapsed
+[harness] turn 1234 | context 1,234,567/2,000,000 tokens (61%) | total in 9,876,543,210 (cached 0) out 123,456,789 | 1005.5 min elapsed | est $12.34

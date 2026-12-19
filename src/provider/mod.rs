@@ -12,6 +12,7 @@ use crate::session::Session;
 pub mod auth;
 pub mod chat;
 pub mod responses;
+pub mod retry;
 mod sse;
 
 /// The author of a chat message.

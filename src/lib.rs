@@ -16,6 +16,7 @@ pub mod estimator;
 pub mod instructions;
 pub mod logging;
 pub mod meter;
+pub mod pricing;
 pub mod prompt;
 pub mod provider;
 pub mod sandbox;

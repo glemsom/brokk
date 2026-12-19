@@ -833,6 +833,7 @@ mod tests {
             cached_input_tokens: 0,
             output_tokens: 10,
             elapsed: std::time::Duration::ZERO,
+            estimated_cost: None,
         });
         request
             .messages
