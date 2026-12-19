@@ -36,7 +36,6 @@ expression: text
                                                                                                                                                                                     
                                                                                                                                                                                     
                                                                                                                                                                                     
-                                                                                                                                                                                    
                                                                                                                                          ● SESSION & VCS PROVENANCE                 
                                                                                                                                          Git Branch  ⑂ main                         
                                                                                                                                          Workspace   ⌂ workspace                    
@@ -44,6 +43,7 @@ expression: text
                                                                                                                                          018f0a2c-1234-7abc-9def-0123456789ab       
                                                                                                                                          Temp Path                         [copy]   
                                                                                                                                          /run/brokk/018f0a2c                        
+                                                                                                                                                                                    
                                                                                                                                                                                     
    drag to copy · wheel/PgDn scroll                                                                                                                                                 
                                                                                                                                                                                     

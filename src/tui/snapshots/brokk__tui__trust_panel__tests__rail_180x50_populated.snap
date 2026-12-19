@@ -33,7 +33,6 @@ expression: "draw(&populated(), 180, 50)"
                                                                                                                                        ││27.6% · 144.9k free  36 left             ││
                                                                                                                                        ││total in 48.2k · out 8.2k · cache 84%    ││
                                                                                                                                        ││                                         ││
-                                                                                                                                       ││                                         ││
                                                                                                                                        │╰─────────────────────────────────────────╯│
                                                                                                                                        │                                           │
                                                                                                                                        │╭ SESSION & VCS PROVENANCE ───────────────╮│
@@ -45,4 +44,5 @@ expression: "draw(&populated(), 180, 50)"
                                                                                                                                        ││/home/user/.local/state/brokk/sessions/01││
                                                                                                                                        ││92c1c4-407a-7d91-a3e8-7c10f29bd401       ││
                                                                                                                                        │╰─────────────────────────────────────────╯│
+                                                                                                                                       │                                           │
                                                                                                                                        ╰───────────────────────────────────────────╯

@@ -380,8 +380,8 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
     // Telemetry is the live core; keep it even on short terminals.
     let metrics_height = match size {
         RailSize::Compact => 5,
-        RailSize::Tall => 10,
-        RailSize::Mid => 6,
+        RailSize::Tall => 9,
+        RailSize::Mid => 5,
     };
     if remaining.height >= 3 {
         let area = take(&mut remaining, metrics_height);

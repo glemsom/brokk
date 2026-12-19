@@ -23,7 +23,6 @@ expression: "draw_pixel(&ssh_forwarding_populated(), 120, 40)"
                                                                                             Turns 14/50 · 36 left ▰▱▱▱  
                                                                                                                         
                                                                                                                         
-                                                                                                                        
                                                                                             ● SESSION & VCS PROVENANCE  
                                                                                             Git Branch  ⑂ feat/trust-p  
                                                                                             Workspace   ⌂ project       

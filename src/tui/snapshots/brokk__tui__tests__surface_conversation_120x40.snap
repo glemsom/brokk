@@ -21,18 +21,18 @@ expression: text
 │├──────────┼──────────┤                                                               │  ││Model  gpt-5     cache 87%││
 ││ trust    │ ✅  live  │                                                               │  ││Ctx 27.6% ▰▰▰▱▱▱▱▱▱▱      ││
 │├──────────┼──────────┤                                                               │  ││Turns 14/50 · 36 left ▰▱▱▱││
-││ composer │ ✅  ready │                                                               │  ││                          ││
-│└──────────┴──────────┘                                                               │  │╰──────────────────────────╯│
-│                                                                                      │  │                            │
-│  ╭─ rust · 3 lines ────────────────────────────────────────────────────── [copy] ─╮  │  │╭ SESSION & VCS PROVENANCE ╮│
-│  │ fn main() {                                                                    │  │  ││Git Branch  ⑂ main        ││
-│  │     println!("hello");                                                         │  │  ││Workspace   ⌂ workspace   ││
-│  │ }                                                                              │  │  ││Session GUID        [copy]││
-│  ╰────────────────────────────────────────────────────────────────────────────────╯  │  ││018f0a2c-1234-7abc-9def-01││
-│                                                                                      │  ││23456789ab                ││
-│> Everything stays calm under pressure.                                               │  ││Temp Path           [copy]││
-│                                                                                      │  ││/run/brokk/018f0a2c       ││
-│⌘ rg --files · ✓ exit 0 · 812 bytes · 24 lines                                        │  │╰──────────────────────────╯│
+││ composer │ ✅  ready │                                                               │  │╰──────────────────────────╯│
+│└──────────┴──────────┘                                                               │  │                            │
+│                                                                                      │  │╭ SESSION & VCS PROVENANCE ╮│
+│  ╭─ rust · 3 lines ────────────────────────────────────────────────────── [copy] ─╮  │  ││Git Branch  ⑂ main        ││
+│  │ fn main() {                                                                    │  │  ││Workspace   ⌂ workspace   ││
+│  │     println!("hello");                                                         │  │  ││Session GUID        [copy]││
+│  │ }                                                                              │  │  ││018f0a2c-1234-7abc-9def-01││
+│  ╰────────────────────────────────────────────────────────────────────────────────╯  │  ││23456789ab                ││
+│                                                                                      │  ││Temp Path           [copy]││
+│> Everything stays calm under pressure.                                               │  ││/run/brokk/018f0a2c       ││
+│                                                                                      │  │╰──────────────────────────╯│
+│⌘ rg --files · ✓ exit 0 · 812 bytes · 24 lines                                        │  │                            │
 │                                                                                      │  │                            │
 │                                                                                      │  │                            │
 ╰ drag to copy · wheel/PgDn scroll ────────────────────────────────────────────────────╯  ╰────────────────────────────╯

@@ -21,7 +21,6 @@ expression: "draw(&ssh_forwarding_populated(), 120, 40)"
                                                                                           ││Model  gpt-5     cache 84%││
                                                                                           ││Ctx 27.6% ▰▰▰▱▱▱▱▱▱▱      ││
                                                                                           ││Turns 14/50 · 36 left ▰▱▱▱││
-                                                                                          ││                          ││
                                                                                           │╰──────────────────────────╯│
                                                                                           │                            │
                                                                                           │╭ SESSION & VCS PROVENANCE ╮│
@@ -35,4 +34,5 @@ expression: "draw(&ssh_forwarding_populated(), 120, 40)"
                                                                                           ││okk/sessions/0192c1c4-407a││
                                                                                           ││-7d91-a3e8-7c10f29bd401   ││
                                                                                           │╰──────────────────────────╯│
+                                                                                          │                            │
                                                                                           ╰────────────────────────────╯

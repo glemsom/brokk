@@ -24,7 +24,6 @@ expression: text
                                                                                            Turns 0/250 · 250 left ▱▱▱   
                                                                                                                         
                                                                                                                         
-                                                                                                                        
                                                                                            ● SESSION & VCS PROVENANCE   
                                                                                            Git Branch  ⑂ main           
                                                                                            Workspace   ⌂ workspace      
@@ -33,6 +32,7 @@ expression: text
                                                                                            23456789ab                   
                                                                                            Temp Path           [copy]   
                                                                                            /run/brokk/018f0a2c          
+                                                                                                                        
                                                                                                                         
                                                                                                                         
    drag to copy · wheel/PgDn scroll                                                                                     
