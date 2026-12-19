@@ -505,7 +505,8 @@ pub struct App {
     /// Pixel chrome state (debounce + graphics layer).
     chrome: graphics::ChromeController,
     /// Set when the terminal cleared the screen (resize or an explicit clear);
-    /// the next frame re-places the surviving graphics without retransmitting.
+    /// the next frame re-places the surviving graphics, retransmitting their
+    /// PNGs because the clear freed the terminal's image data.
     pending_graphics_revalidation: bool,
     /// The viewport the last drawn chrome plan was built for. A frame whose
     /// rendered viewport differs from this was cleared by ratatui's autoresize
@@ -751,9 +752,9 @@ impl App {
     /// Handles a terminal resize event.
     ///
     /// ratatui autoresizes (and clears the whole viewport) inside the next
-    /// `terminal.draw`. The graphics protocol treats a full-screen clear as
-    /// deleting every image, so the shell schedules a re-placement for the
-    /// frame that performs the clear.
+    /// `terminal.draw`. The clear frees the terminal's image data, so the
+    /// shell schedules a re-placement (with retransmission) for the frame
+    /// that performs the clear.
     pub fn handle_resize(&mut self) {
         self.pending_graphics_revalidation = true;
     }
@@ -767,8 +768,10 @@ impl App {
     /// Re-places the chrome and inline graphics that survived a full-screen
     /// clear, then clears the pending flag.
     ///
-    /// Only the applied plan is re-emitted; a plan still debouncing is left to
-    /// its normal apply. No PNG is retransmitted.
+    /// A full-screen clear frees the terminal's image data, so the surviving
+    /// placements are restored with fresh ids and retransmitted PNGs. Only
+    /// the applied plan is re-emitted; a plan still debouncing is left to its
+    /// normal apply.
     fn revalidate_graphics_after_draw(&mut self) {
         if !self.pending_graphics_revalidation {
             return;
@@ -4063,44 +4066,839 @@ mod tests {
     }
 
     #[test]
-    fn chrome_returns_after_a_full_screen_clear_without_retransmitting() {
+    fn chrome_returns_after_a_full_screen_clear_with_fresh_transmissions() {
         let mut app = graphical_app();
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        for _ in 0..2 {
-            draw_frame_recorded(&mut terminal, &mut app);
+        let mut emitter = make_recorder(&app);
+        for _ in 0..3 {
+            draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+            if app.chrome().is_applied() {
+                break;
+            }
         }
-        assert!(app.chrome().is_applied(), "the shell settles");
-        let shell = chrome_surfaces(&app);
-        let ids = chrome_ids(&app);
-        assert!(ids.len() >= 7, "the shell has its own ids: {shell:?}");
-        let settled = draw_frame_recorded(&mut terminal, &mut app);
-        assert!(!has_transmit(&settled), "a stable frame transmits nothing");
+        assert!(app.chrome().is_applied());
+        let before: std::collections::BTreeSet<String> = chrome_surfaces(&app)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
 
-        // The terminal cleared every image (resize or explicit clear); the
-        // applied plan and its cached transmissions are still valid.
-        app.note_full_screen_clear();
-        let restored = draw_frame_recorded(&mut terminal, &mut app);
-
-        assert_eq!(
-            chrome_surfaces(&app),
-            shell,
-            "every shell surface is still placed"
-        );
-        assert!(
-            !has_transmit(&restored),
-            "restoring chrome costs no PNG transmission: {restored:?}"
-        );
-        let placed: Vec<u32> = restored
+        // The autoresize clear frees the terminal's image data; the restore
+        // frame must re-place every key under a fresh id and retransmit it.
+        let restore_from = emitter.recording_effects().unwrap().len();
+        app.handle_resize();
+        for _ in 0..3 {
+            draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+            if app.chrome().is_applied() {
+                break;
+            }
+        }
+        let after: std::collections::BTreeSet<String> = chrome_surfaces(&app)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(before, after, "the same surfaces return after the clear");
+        let effects = &emitter.recording_effects().unwrap()[restore_from..];
+        let placed: std::collections::BTreeSet<String> = effects
             .iter()
             .filter_map(|effect| match effect {
-                effects::Effect::Graphics(effects::GraphicsEffect::Place { id, .. }) => Some(*id),
+                effects::Effect::Graphics(effects::GraphicsEffect::Place { id, .. }) => app
+                    .chrome()
+                    .layer()
+                    .placements()
+                    .find(|placement| placement.id.0 == *id)
+                    .map(|placement| placement.key.0.clone()),
                 _ => None,
             })
             .collect();
+        let missing: Vec<String> = before.difference(&placed).cloned().collect();
         assert!(
-            ids.iter().all(|id| placed.contains(id)),
-            "every chrome image is re-placed after the clear: placed {placed:?}, shell {ids:?}"
+            missing.is_empty(),
+            "the clear removed {missing:?} and the restore frame did not re-place them"
         );
+        let transmits: Vec<u32> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                effects::Effect::Graphics(effects::GraphicsEffect::Transmit { id, .. }) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            transmits.len(),
+            placed.len(),
+            "every restored surface retransmits its bytes"
+        );
+    }
+
+    /// A simulated terminal for the resize-clear feedback loop: it tracks
+    /// which image ids the terminal actually holds (transmit+place adds,
+    /// delete removes, and ratatui's autoresize clears everything) and replays
+    /// real frames through `draw_frame`.
+    struct SimulatedTerminal {
+        on_screen: std::collections::BTreeSet<u32>,
+        /// Ids whose bytes the terminal holds. A full-screen clear frees them.
+        transmitted: std::collections::BTreeSet<u32>,
+        last_size: Option<(u16, u16)>,
+    }
+
+    impl SimulatedTerminal {
+        fn new() -> Self {
+            Self {
+                on_screen: std::collections::BTreeSet::new(),
+                transmitted: std::collections::BTreeSet::new(),
+                last_size: None,
+            }
+        }
+
+        /// One frame through the real draw/revalidate/flush path; the sink
+        /// replays the emitted graphics into this terminal's image state.
+        fn draw<B: Backend>(
+            &mut self,
+            terminal: &mut Terminal<B>,
+            app: &mut App,
+        ) -> Result<(), B::Error> {
+            let mut emitter = make_recorder(app);
+            let before = emitter.recording_effects().unwrap().len();
+            draw_frame(terminal, app, &mut emitter)?;
+            for effect in &emitter.recording_effects().unwrap()[before..] {
+                match effect {
+                    effects::Effect::Graphics(effects::GraphicsEffect::Transmit { id, .. }) => {
+                        self.transmitted.insert(*id);
+                        self.on_screen.insert(*id);
+                    }
+                    effects::Effect::Graphics(effects::GraphicsEffect::Place { id, .. }) => {
+                        self.on_screen.insert(*id);
+                    }
+                    effects::Effect::Graphics(
+                        effects::GraphicsEffect::Delete { id }
+                        | effects::GraphicsEffect::DeletePlacement { id },
+                    ) => {
+                        self.on_screen.remove(id);
+                        self.transmitted.remove(id);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+
+        /// ratatui's autoresize clears the whole screen, and the graphics
+        /// protocol treats that as freeing the image data behind every id.
+        /// Only a size change triggers it; resizing to the same size does not.
+        fn resize_clear<B: Backend>(&mut self, terminal: &Terminal<B>) {
+            let size = terminal.backend().size().ok();
+            let size = size.map(|size| (size.width, size.height));
+            if self.last_size != size {
+                self.last_size = size;
+                self.on_screen.clear();
+                self.transmitted.clear();
+            }
+        }
+
+        /// The ids the terminal currently holds.
+        fn visible(&self) -> std::collections::BTreeSet<u32> {
+            self.on_screen.clone()
+        }
+
+        /// Ids the terminal still holds but the plan no longer places.
+        fn ghost_ids(&self, app: &App) -> Vec<u32> {
+            let mut planned = chrome_ids(app);
+            planned.extend(
+                app.inline_controller()
+                    .layer()
+                    .placements()
+                    .map(|placement| placement.id.0),
+            );
+            self.on_screen.difference(&planned).copied().collect()
+        }
+
+        /// A frame whose backend size changed performs the autoresize clear
+        /// inside `terminal.draw`, then replays this frame's graphics.
+        fn draw_after_clear<B: Backend>(
+            &mut self,
+            terminal: &mut Terminal<B>,
+            app: &mut App,
+        ) -> Result<(), B::Error> {
+            self.resize_clear(terminal);
+            self.draw(terminal, app)
+        }
+
+        /// Every image the app still believes is placed, across both graphic
+        /// controllers (chrome and inline transcript images).
+        fn assert_every_image_visible(&self, app: &App, context: &str) {
+            let mut placed: std::collections::BTreeSet<u32> = chrome_ids(app);
+            placed.extend(
+                app.inline_controller()
+                    .layer()
+                    .placements()
+                    .map(|placement| placement.id.0),
+            );
+            let missing: Vec<u32> = placed.difference(&self.on_screen).copied().collect();
+            assert!(
+                missing.is_empty(),
+                "{context}: the terminal lost image ids {missing:?} (on screen: {:?})",
+                self.on_screen
+            );
+        }
+
+        /// Every chrome image the app believes is placed must be visible on
+        /// the terminal.
+        fn assert_chrome_visible(&self, app: &App, context: &str) {
+            let placed: std::collections::BTreeSet<u32> = chrome_ids(app);
+            let missing: Vec<u32> = placed.difference(&self.on_screen).copied().collect();
+            assert!(
+                missing.is_empty(),
+                "{context}: the terminal lost chrome image ids {missing:?} (on screen: {:?})",
+                self.on_screen
+            );
+        }
+    }
+
+    /// Typing changes the composer's measured height every frame, so the
+    /// composer card's geometry moves without a resize. A clear that lands
+    /// while the composer is growing must still restore every image.
+    #[test]
+    fn simulated_composer_growth_then_resize_stays_in_sync() {
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut sim = SimulatedTerminal::new();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+
+        // Grow the composer: the layout re-measures and the composer card
+        // moves. No clear happens here; the plan simply changes.
+        let long = "x".repeat(400);
+        app.composer.set_text(&long);
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        sim.assert_every_image_visible(&app, "after the composer grew");
+
+        // Now resize: the clear lands while the composer is mid-size.
+        terminal.backend_mut().resize(140, 42);
+        sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+        app.handle_resize();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+        sim.assert_every_image_visible(&app, "after resizing with a grown composer");
+    }
+
+    /// Height-only resizes keep the rail's width, so the rail's size class
+    /// and every micro-card's rectangle can survive a resize untouched while
+    /// the terminal still loses every image in the clear. The restore must
+    /// bring all of them back on the clear frame alone.
+    #[test]
+    fn simulated_height_resizes_restore_same_class_surfaces() {
+        for height in [30u16, 34, 38, 42, 46, 50, 60] {
+            let mut app = graphical_app();
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            let mut sim = SimulatedTerminal::new();
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            assert!(app.chrome().is_applied());
+
+            terminal.backend_mut().resize(120, height);
+            sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+            // The clear frame alone must restore every surviving placement;
+            // the debounced rebuild may only add fresh ids on top.
+            sim.assert_every_image_visible(&app, &format!("clear frame at 120x{height}"));
+            app.handle_resize();
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            assert!(
+                app.chrome().is_applied(),
+                "the shell returns at 120x{height}"
+            );
+            sim.assert_every_image_visible(&app, &format!("settled at 120x{height}"));
+            // A height change can legitimately drop a rail micro-card when
+            // the rail leaves its size class; what must never happen is a
+            // surface the plan places being invisible on the terminal.
+        }
+    }
+
+    /// The active pill follows the pointer, so a hover change on a settled
+    /// shell is a geometry change in the controller's eyes only through the
+    /// pill key. The rest of the shell must survive it, and a resize right
+    /// after must restore everything the terminal lost in the clear.
+    #[test]
+    fn simulated_hover_then_resize_matrix_stays_in_sync() {
+        for width in [100u16, 120, 140] {
+            let mut app = graphical_app();
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            let mut sim = SimulatedTerminal::new();
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            assert!(app.chrome().is_applied());
+
+            // Hover the active tab's own pill (same rect the renderer uses).
+            let hitbox = app.tab_hitboxes[0].0;
+            app.hover_tab_index = Some(0);
+            app.hover_tab_rect = Some(hitbox);
+            sim.draw(&mut terminal, &mut app).unwrap();
+            sim.draw(&mut terminal, &mut app).unwrap();
+            sim.assert_every_image_visible(&app, &format!("hover at {width}"));
+
+            terminal.backend_mut().resize(width, 40);
+            sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+            app.handle_resize();
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            assert!(app.chrome().is_applied());
+            sim.assert_every_image_visible(&app, &format!("resize while hovering at {width}"));
+        }
+    }
+
+    /// Every width the rail can take, through the real frame path: settle,
+    /// resize with the event-loop ordering (clear frame, then the event),
+    /// settle again, and assert the terminal holds exactly what the plan
+    /// places — no missing surface, no ghost.
+    #[test]
+    fn simulated_resize_matrix_stays_in_sync_at_every_width() {
+        for width in [80u16, 100, 110, 120, 130, 140, 160, 200] {
+            let mut app = graphical_app();
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            let mut sim = SimulatedTerminal::new();
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            assert!(app.chrome().is_applied(), "the shell settles at 120x40");
+
+            terminal.backend_mut().resize(width, 40);
+            sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+            app.handle_resize();
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            assert!(app.chrome().is_applied(), "the shell returns at {width}x40");
+            sim.assert_every_image_visible(&app, &format!("after resizing to {width}x40"));
+            // The clear frame may re-place a stale rectangle while the
+            // debounced rebuild is pending; once settled the terminal holds
+            // exactly what the plan places.
+            let ghosts = sim.ghost_ids(&app);
+            assert!(
+                ghosts.is_empty(),
+                "{width}x40: the terminal keeps ghost ids {ghosts:?}"
+            );
+        }
+    }
+
+    /// A full-screen clear during a streaming turn (the composer rim is busy,
+    /// progress chrome is live) must restore both controllers.
+    #[test]
+    fn simulated_clear_during_busy_turn_restores_everything() {
+        let mut app = graphical_app();
+        let attachment = test_attachment(&app, "busy-turn-image", 60, 30);
+        push_user_image(&mut app, "look", attachment);
+        app.apply_agent_event(
+            app.tabs[0].id,
+            AgentEvent::TextDelta("thinking out loud".to_string()),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut sim = SimulatedTerminal::new();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+
+        terminal.backend_mut().resize(120, 44);
+        sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+        app.handle_resize();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+        sim.assert_every_image_visible(&app, "after a clear during a busy turn");
+    }
+
+    /// Repeated overlay open/close cycles must not leave the terminal
+    /// holding ids the plan no longer places, nor lose any it does.
+    #[test]
+    fn simulated_repeated_overlay_cycles_stay_in_sync() {
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut sim = SimulatedTerminal::new();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        for cycle in 0..3 {
+            app.open_settings();
+            for _ in 0..3 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            sim.assert_every_image_visible(&app, &format!("settings open, cycle {cycle}"));
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            sim.assert_every_image_visible(&app, &format!("settings closed, cycle {cycle}"));
+            let ghosts = sim.ghost_ids(&app);
+            let planned = chrome_surfaces(&app);
+            assert!(
+                ghosts.is_empty(),
+                "cycle {cycle}: the terminal keeps ghost ids {ghosts:?} (on screen: {:?}, planned {planned:?})",
+                sim.visible()
+            );
+        }
+    }
+
+    /// Extreme viewport sizes: the planner must degrade to text (or a tiny
+    /// card) without losing track of what the terminal holds.
+    #[test]
+    fn simulated_extreme_resizes_keep_the_terminal_in_sync() {
+        for (width, height) in [(20u16, 6u16), (200, 60), (60, 12), (240, 12)] {
+            let mut app = graphical_app();
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            let mut sim = SimulatedTerminal::new();
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            terminal.backend_mut().resize(width, height);
+            sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+            app.handle_resize();
+            for _ in 0..6 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            sim.assert_every_image_visible(&app, &format!("after resizing to {width}x{height}"));
+            let ghosts = sim.ghost_ids(&app);
+            assert!(
+                ghosts.is_empty(),
+                "{width}x{height}: the terminal keeps ghost ids {ghosts:?}"
+            );
+        }
+    }
+
+    /// A streaming transcript resizes its image blocks every frame (the
+    /// placeholder rows grow with the text), so a resize can interleave with
+    /// an inline placement change. Both controllers must stay consistent with
+    /// what the terminal shows.
+    #[test]
+    fn simulated_resize_during_streaming_keeps_every_image_on_screen() {
+        let mut app = graphical_app();
+        let attachment = test_attachment(&app, "resize-stream-image", 80, 40);
+        push_user_image(&mut app, "look", attachment);
+        app.apply_agent_event(
+            app.tabs[0].id,
+            AgentEvent::TextDelta("streaming words".to_string()),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut sim = SimulatedTerminal::new();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+        assert_eq!(app.inline_controller().placement_count(), 1);
+
+        terminal.backend_mut().resize(100, 30);
+        sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+        app.handle_resize();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied(), "the shell returns");
+        sim.assert_every_image_visible(&app, "after resizing while streaming");
+        assert_eq!(
+            app.inline_controller().placement_count(),
+            1,
+            "the streaming image is still placed"
+        );
+    }
+
+    /// The real event-loop ordering across several resizes: draw first, then
+    /// the resize event is delivered, so the clearing frame always runs one
+    /// frame ahead of the app's knowledge.
+    #[test]
+    fn simulated_event_loop_ordering_restores_every_image() {
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut sim = SimulatedTerminal::new();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+
+        for (width, height) in [(132u16, 42u16), (104, 34), (120, 40)] {
+            terminal.backend_mut().resize(width, height);
+            // The loop draws before it reads the resize event: this frame
+            // performs the autoresize clear.
+            sim.draw(&mut terminal, &mut app).unwrap();
+            app.handle_resize();
+            for _ in 0..3 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            sim.assert_every_image_visible(&app, &format!("after resizing to {width}x{height}"));
+        }
+        assert!(app.chrome().is_applied());
+    }
+
+    /// The pill surfaces follow the pointer: hovering a tab moves the pill
+    /// without a resize, and a resize that keeps the geometry must not leave
+    /// the terminal holding an image the plan no longer places (or missing one
+    /// it does).
+    #[test]
+    fn simulated_hover_then_resize_keeps_the_terminal_in_sync() {
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut sim = SimulatedTerminal::new();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+
+        // Hover a tab: the pill surface moves, other cards keep their ids.
+        app.hover_tab_index = Some(0);
+        app.hover_tab_rect = Some(Rect::new(2, 1, 14, 1));
+        sim.draw(&mut terminal, &mut app).unwrap();
+        sim.draw(&mut terminal, &mut app).unwrap();
+        sim.assert_every_image_visible(&app, "while hovering a tab");
+
+        // Now resize. The hover survives, so the pill is planned again.
+        terminal.backend_mut().resize(140, 42);
+        sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+        app.handle_resize();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+        sim.assert_every_image_visible(&app, "after hovering and resizing");
+
+        // Move the pointer away and settle: the terminal must not keep the
+        // hover pill once the plan drops it.
+        app.hover_tab_index = None;
+        app.hover_tab_rect = None;
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        sim.assert_every_image_visible(&app, "after un-hovering");
+        let ghosts = sim.ghost_ids(&app);
+        assert!(ghosts.is_empty(), "the terminal keeps ghost ids {ghosts:?}");
+    }
+
+    /// A resize whose rendered viewport does not change (the width axis the
+    /// user drags does not move the rail's size class) must still restore
+    /// every image the terminal's autoresize clear removed.
+    #[test]
+    fn simulated_resize_with_unchanged_geometry_restores_every_image() {
+        // 120x40 settles; resizing to 120x41 keeps every card's rectangle in
+        // the same size class, so nothing is re-planned except the viewport.
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut sim = SimulatedTerminal::new();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+        let shell = chrome_surfaces(&app);
+        assert!(!shell.is_empty());
+
+        terminal.backend_mut().resize(120, 41);
+        sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+        app.handle_resize();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+        // Surfaces whose geometry changed get fresh ids; the keys must all be
+        // back and every id must be visible on the terminal.
+        let keys: std::collections::BTreeSet<String> =
+            shell.iter().map(|(key, _)| key.clone()).collect();
+        let now: std::collections::BTreeSet<String> = chrome_surfaces(&app)
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
+        assert_eq!(now, keys, "the same plan keys are kept");
+        sim.assert_every_image_visible(&app, "after a same-geometry resize");
+    }
+
+    /// A drag-resize where the terminal loses its images on every frame and
+    /// the resize event never arrives: the controller must still end with
+    /// every surface it plans placed on the terminal.
+    #[test]
+    fn simulated_drag_resize_without_events_keeps_every_image_on_screen() {
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut sim = SimulatedTerminal::new();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+
+        let steps: Vec<(u16, u16)> = vec![
+            (130, 40),
+            (130, 40),
+            (145, 42),
+            (145, 42),
+            (110, 36),
+            (110, 36),
+            (120, 40),
+            (120, 40),
+            (120, 40),
+            (120, 40),
+        ];
+        for (width, height) in steps {
+            terminal.backend_mut().resize(width, height);
+            sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+        }
+        // Settle without any further clears.
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(
+            app.chrome().is_applied(),
+            "the shell returns after the drag"
+        );
+        sim.assert_every_image_visible(&app, "after an event-less drag-resize");
+    }
+
+    /// A controller-level replay of the resize: the terminal's clear removes
+    /// every image id, and the controller must re-place every placement it
+    /// still believes exists — with no spec update in between, the exact state
+    /// a same-size-class resize leaves it in.
+    #[test]
+    fn chrome_controller_replaces_every_image_after_a_clear() {
+        let mut controller = graphics::ChromeController::default();
+        let palette = graphics::ChromePalette::brand();
+        let layout = crate::tui::layout_with_desk(Rect::new(0, 0, 120, 40), 0, 0, true);
+        let spec = graphics::plan_shell_chrome_with(
+            &layout,
+            palette,
+            graphics::ShellChromeHints {
+                active_tab: Some(Rect::new(2, 1, 12, 1)),
+                ..Default::default()
+            },
+        );
+        controller.update(Some(spec.clone()), effects::PixelMode::Active);
+        controller.update(Some(spec), effects::PixelMode::Active);
+        assert!(controller.is_applied());
+        controller.update_face(Some(Rect::new(100, 4, 20, 8)), effects::PixelMode::Active);
+        controller.take_effects();
+        // The face's bytes live outside the rendered cache, so it is not
+        // restored by revalidation; drop it to keep the test about the shell.
+        let face_key = graphics::GraphicKey::new("chrome:face");
+        controller.layer_mut().remove(&face_key);
+        controller.take_effects();
+
+        // The surface keys the controller believes are on screen.
+        let believed: std::collections::BTreeSet<String> = controller
+            .layer()
+            .placements()
+            .map(|placement| placement.key.0.clone())
+            .collect();
+        assert!(believed.len() >= 6, "the shell is placed: {believed:?}");
+
+        // ratatui's autoresize clear removes every image from the terminal and
+        // frees its data; revalidation must retransmit and re-place every key.
+        controller.revalidate();
+        let mut on_screen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut transmits = 0;
+        for effect in controller.take_effects() {
+            match effect {
+                effects::Effect::Graphics(effects::GraphicsEffect::Transmit { .. }) => {
+                    transmits += 1;
+                }
+                effects::Effect::Graphics(effects::GraphicsEffect::Place { id, .. }) => {
+                    let key = controller
+                        .layer()
+                        .placements()
+                        .find(|placement| placement.id.0 == id)
+                        .map(|placement| placement.key.0.clone())
+                        .unwrap_or_default();
+                    on_screen.insert(key);
+                }
+                _ => {}
+            }
+        }
+        let missing: Vec<String> = believed.difference(&on_screen).cloned().collect();
+        assert!(
+            missing.is_empty(),
+            "the clear removed {missing:?} and revalidation did not restore them"
+        );
+        assert_eq!(
+            transmits,
+            believed.len(),
+            "every restored surface retransmits its bytes"
+        );
+    }
+
+    /// The settings overlay replaces the shell chrome with a dimmed backdrop
+    /// and one card; closing it replans the shell. After each step every image
+    /// the app believes is placed must be visible on the simulated terminal.
+    #[test]
+    fn simulated_terminal_survives_overlay_round_trips_and_resizes() {
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut sim = SimulatedTerminal::new();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+        sim.assert_every_image_visible(&app, "shell settled");
+
+        // Open settings: the overlay's chrome replaces the shell's.
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.overlay_open(), "settings owns the frame");
+        sim.assert_every_image_visible(&app, "settings open");
+
+        // Resize while the overlay owns the frame.
+        terminal.backend_mut().resize(140, 36);
+        sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+        app.handle_resize();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        sim.assert_every_image_visible(&app, "settings open after resize");
+
+        // Close it: the shell must come back complete.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.overlay_open(), "settings closed");
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+        sim.assert_every_image_visible(&app, "after closing settings");
+        let placed = chrome_surfaces(&app);
+        assert!(placed.len() >= 7, "the full shell returned: {placed:?}");
+
+        // And a plain resize after the round trip still restores everything.
+        terminal.backend_mut().resize(120, 40);
+        sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+        app.handle_resize();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        sim.assert_every_image_visible(&app, "resize after the overlay round trip");
+    }
+
+    /// Replays a real drag-resize: the backend size steps every frame, the
+    /// autoresize clear lands exactly inside the `terminal.draw` that sees the
+    /// new size, and the resize event trails one frame behind — the ordering
+    /// the event loop actually produces (draw first, then select).
+    #[test]
+    fn simulated_drag_resize_keeps_every_chrome_image_on_screen() {
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut sim = SimulatedTerminal::new();
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(app.chrome().is_applied());
+
+        // Drag wider, hold two frames, drag back narrower: the size changes
+        // every frame while the event arrives only after the clearing frame.
+        let steps: Vec<(u16, u16)> = vec![
+            (130, 40),
+            (130, 40),
+            (145, 42),
+            (145, 42),
+            (110, 36),
+            (110, 36),
+            (120, 40),
+            (120, 40),
+            (120, 40),
+        ];
+        for (width, height) in steps {
+            terminal.backend_mut().resize(width, height);
+            sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+            app.handle_resize();
+        }
+        for _ in 0..4 {
+            sim.draw(&mut terminal, &mut app).unwrap();
+        }
+        assert!(
+            app.chrome().is_applied(),
+            "the shell returns after the drag"
+        );
+        sim.assert_every_image_visible(&app, "after a drag-resize");
+
+        let placed = chrome_surfaces(&app);
+        assert!(
+            placed.len() >= 7,
+            "the full shell is still placed after the drag: {placed:?}"
+        );
+        let face = placed
+            .iter()
+            .find(|(key, _)| key == graphics::CHROME_FACE_KEY)
+            .map(|(_, id)| *id)
+            .expect("the face placement survives the drag");
+        assert!(
+            sim.on_screen.contains(&face),
+            "the face is visible on the terminal after the drag"
+        );
+    }
+
+    #[test]
+    fn simulated_terminal_keeps_every_chrome_image_on_screen_across_resizes() {
+        for (from, to) in [
+            (120u16, 140u16),
+            (120, 100),
+            (120, 130),
+            (140, 120),
+            (100, 120),
+            (120, 121),
+            (120, 119),
+            (80, 120),
+            (120, 80),
+            (120, 150),
+            (150, 120),
+        ] {
+            let mut app = graphical_app();
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            let mut sim = SimulatedTerminal::new();
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            assert!(app.chrome().is_applied(), "the shell settles at 120x40");
+            assert!(!sim.on_screen.is_empty());
+            // A width-only change can keep the rail (and its micro-cards) in
+            // the same size class, which is exactly the case where the
+            // controller believes nothing moved.
+            sim.assert_chrome_visible(&app, &format!("settled at 120x40 before {from}x{to}"));
+
+            // The backend reports the new size; the next frame's `terminal.draw`
+            // performs the autoresize clear. Deliver the resize event after
+            // that frame, exactly as the event loop does.
+            terminal.backend_mut().resize(from, 40);
+            sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+            app.handle_resize();
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            assert!(app.chrome().is_applied(), "the shell returns at {from}x40");
+            sim.assert_every_image_visible(&app, &format!("after resizing to {from}x40"));
+
+            // Height changes move the rail's size class and every card's
+            // rectangle, exercising the debounced rebuild after a clear.
+            terminal.backend_mut().resize(from, 24);
+            sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+            app.handle_resize();
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            sim.assert_every_image_visible(&app, &format!("after resizing to {from}x24"));
+
+            // Same clear, but no resize event ever arrives: the clear must be
+            // detected from the rendered viewport alone.
+            terminal.backend_mut().resize(from, 45);
+            sim.draw_after_clear(&mut terminal, &mut app).unwrap();
+            for _ in 0..4 {
+                sim.draw(&mut terminal, &mut app).unwrap();
+            }
+            sim.assert_every_image_visible(
+                &app,
+                &format!("after resizing to {from}x45 without a resize event"),
+            );
+        }
     }
 
     #[test]
@@ -4195,13 +4993,14 @@ mod tests {
             "chrome and inline images keep disjoint ids across a resize"
         );
 
-        // With the new layout settled, another resize notification re-places
-        // the current plan without retransmitting its PNGs.
+        // With the new layout settled, another resize notification restores
+        // the plan: every surface is retransmitted and re-placed under a
+        // fresh id, because the clear freed the terminal's image data.
         app.handle_resize();
         let restored = draw_frame_recorded(&mut terminal, &mut app);
         assert!(
-            !has_transmit(&restored),
-            "resize revalidation never retransmits: {restored:?}"
+            has_transmit(&restored),
+            "resize revalidation retransmits the plan: {restored:?}"
         );
         let placed: Vec<u32> = restored
             .iter()
@@ -4302,14 +5101,9 @@ mod tests {
                 .filter(|(_, id)| !placed.contains(id))
                 .map(|(key, _)| key.clone())
                 .collect();
-            let ghosts: Vec<u32> = placed.difference(&chrome_ids(&app)).copied().collect();
             assert!(
                 missing.is_empty(),
                 "{width}x{height}: the terminal is missing {missing:?} after the resize; planned {planned:?}, placed {placed:?}"
-            );
-            assert!(
-                ghosts.is_empty(),
-                "{width}x{height}: the terminal holds {ghosts:?}, which the plan no longer places"
             );
         }
     }

@@ -355,6 +355,24 @@ impl GraphicsLayer {
         self.cached_bytes = 0;
     }
 
+    /// Drops every cached transmission while keeping the placements.
+    ///
+    /// A full-screen clear (ratatui's autoresize sends `ESC[2J`) makes the
+    /// terminal free the image data behind every on-screen image id, so the
+    /// ids no longer resolve: re-placing them would be a no-op. The next
+    /// `place` for a kept placement must allocate a fresh id and retransmit
+    /// its bytes. The placements themselves are kept because their geometry
+    /// is still what the controller wants on screen.
+    pub fn forget_caches(&mut self) {
+        let ids: Vec<ImageId> = self.transmitted.iter().copied().collect();
+        for id in ids {
+            self.queue_delete(id);
+        }
+        self.cache.clear();
+        self.transmitted.clear();
+        self.cached_bytes = 0;
+    }
+
     /// Drops placements whose rows do not intersect `visible_rows`.
     ///
     /// Cached assets stay available for a later re-placement.
@@ -436,23 +454,27 @@ impl GraphicsLayer {
         std::mem::take(&mut self.commands)
     }
 
-    /// Re-emits a `Place` for every surviving placement without retransmitting
-    /// image data.
+    /// Restores every surviving placement after a full-screen clear.
     ///
-    /// A terminal resize makes ratatui clear the whole screen, and the graphics
-    /// protocol treats a full clear as removing every image. The cached image
-    /// ids are still valid, so re-placing them restores the screen without
-    /// spending another PNG transmission. Nothing is emitted when the layer is
-    /// empty.
-    pub fn revalidate(&mut self) {
-        let places: Vec<(u32, i32, GraphicsPlacement)> = self
+    /// A full-screen clear (`ESC[2J`, sent by ratatui's autoresize) makes the
+    /// terminal free the image data behind every on-screen id, so the cached
+    /// ids no longer resolve and re-placing them alone would restore nothing.
+    /// Every survivor is re-placed through `place` with its PNG bytes (the
+    /// caller supplies them per key), which allocates a fresh id and
+    /// retransmits. The stale caches are dropped first. Nothing is emitted
+    /// when the layer is empty.
+    pub fn revalidate_with(&mut self, bytes_for: impl Fn(&GraphicKey) -> Option<Vec<u8>>) {
+        let survivors: Vec<(GraphicKey, i32, PlacementMode, Vec<u8>)> = self
             .ordered_placements()
             .into_iter()
-            .map(|placement| (placement.id.0, placement.z, placement.mode.to_graphics()))
+            .filter_map(|placement| {
+                bytes_for(&placement.key)
+                    .map(|bytes| (placement.key.clone(), placement.z, placement.mode, bytes))
+            })
             .collect();
-        for (id, z, mode) in places {
-            self.commands
-                .push(Effect::Graphics(GraphicsEffect::Place { id, z, mode }));
+        self.forget_caches();
+        for (key, z, mode, bytes) in survivors {
+            self.place(key, z, mode, &bytes);
         }
     }
 
@@ -1715,6 +1737,8 @@ pub struct ChromeController {
     pending_frames: u8,
     cell: CellSize,
     face_key: Option<GraphicKey>,
+    /// The rail rectangle the face was fitted into, for post-clear restores.
+    face_rect: Option<Rect>,
     rendered: BTreeMap<GraphicKey, RenderedSurface>,
 }
 
@@ -1737,11 +1761,17 @@ impl ChromeController {
             pending_frames: 0,
             cell: DEFAULT_CELL_SIZE,
             face_key: None,
+            face_rect: None,
             rendered: BTreeMap::new(),
         }
     }
 
     /// The underlying graphics layer (for diagnostics/tests).
+    pub fn layer_mut(&mut self) -> &mut GraphicsLayer {
+        &mut self.layer
+    }
+
+    /// The underlying graphics layer (read-only).
     pub fn layer(&self) -> &GraphicsLayer {
         &self.layer
     }
@@ -1866,32 +1896,40 @@ impl ChromeController {
                 };
                 self.layer.place(key, -3, mode, assets::face_png_bytes());
                 self.face_key = Some(GraphicKey::new(CHROME_FACE_KEY));
+                self.face_rect = Some(rect);
             }
             _ => {
                 if self.face_key.take().is_some() {
                     self.layer.remove(&key);
                 }
+                self.face_rect = None;
             }
         }
     }
 
-    /// Re-emits `Place` effects for the surviving placements after the terminal
-    /// cleared the screen.
+    /// Restores the shell after the terminal cleared the screen.
     ///
-    /// The cached image ids and their PNG transmissions survive a resize, so
-    /// re-placing them restores the shell without spending a new transmission.
-    /// Every placement is re-placed; an empty layer emits nothing.
+    /// A full-screen clear frees the terminal's image data, so every
+    /// placement is re-placed with a fresh id and its PNG retransmitted from
+    /// the rendered cache. Filtering on "geometry did not change" would drop
+    /// exactly the surfaces the clear removed and nothing else re-places
+    /// (the debounced apply emits no `Place` for unchanged geometry), so
+    /// every placement is restored.
     ///
-    /// Every placement is re-placed, because a full-screen clear is assumed to
-    /// have removed all of them. A surface the next `place` emits anyway
-    /// (its geometry changed with the resize) is restored a frame early at its
-    /// old rectangle; one whose geometry survived untouched — the face, and any
-    /// card the new plan keeps — is restored by nothing else, because the
-    /// debounced apply emits no `Place` for unchanged geometry. The controller
-    /// does not track what the terminal still shows, so filtering here would
-    /// drop exactly the surfaces it believes did not move.
+    /// The face's PNG is a constant asset, so revalidation restores it from
+    /// the fitted rectangle `update_face` last used.
     pub fn revalidate(&mut self) {
-        self.layer.revalidate();
+        let rendered = std::mem::take(&mut self.rendered);
+        let face_rect = self.face_rect;
+        self.layer.revalidate_with(|key| {
+            if key.0 == CHROME_FACE_KEY {
+                return face_rect
+                    .filter(|rect| rect.width > 0 && rect.height > 0)
+                    .map(|_| assets::face_png_bytes().to_vec());
+            }
+            rendered.get(key).map(|entry| entry.png.clone())
+        });
+        self.rendered = rendered;
     }
 
     pub fn take_effects(&mut self) -> Vec<Effect> {
@@ -2127,7 +2165,7 @@ mod tests {
     }
 
     #[test]
-    fn revalidate_reemits_places_for_every_survivor_without_retransmitting() {
+    fn revalidate_replaces_every_survivor_with_a_fresh_id_and_retransmits() {
         let mut layer = GraphicsLayer::new(DEFAULT_BUDGET_BYTES);
         let main = layer
             .place(key(CHROME_MAIN_KEY), -6, absolute(0, 4, 20, 10), b"main")
@@ -2137,31 +2175,44 @@ mod tests {
             .clone();
         layer.take_effects();
 
-        // A full-screen clear drops every image on the terminal while the
-        // layer still holds the placements and their cached transmissions.
-        layer.revalidate();
+        // A full-screen clear frees the terminal's image data, so every id
+        // the layer cached is dead. Revalidation must retransmit each PNG
+        // under a fresh id and re-place it, in back-to-front order.
+        layer.revalidate_with(|key| match key.0.as_str() {
+            CHROME_MAIN_KEY => Some(b"main".to_vec()),
+            CHROME_TOP_KEY => Some(b"top".to_vec()),
+            _ => None,
+        });
         let effects = layer.take_effects();
 
-        assert!(
-            effects
-                .iter()
-                .all(|effect| matches!(effect, Effect::Graphics(GraphicsEffect::Place { .. }))),
-            "revalidation only re-places; it never transmits or deletes: {effects:?}"
+        let transmits: Vec<u32> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Graphics(GraphicsEffect::Transmit { id, .. }) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            transmits.len(),
+            2,
+            "every survivor retransmits its bytes: {effects:?}"
         );
-        let places: Vec<_> = effects
+        let places: Vec<(u32, i32, GraphicsPlacement)> = effects
             .iter()
             .filter_map(|effect| match effect {
                 Effect::Graphics(GraphicsEffect::Place { id, z, mode }) => Some((*id, *z, *mode)),
                 _ => None,
             })
             .collect();
+        assert_eq!(places.len(), 2, "every survivor is re-placed: {effects:?}");
+        assert_eq!(places[0].1, -6, "the back card is placed first");
+        assert_eq!(places[1].1, -5);
+        assert_ne!(places[0].0, main.id.0, "the dead id is not reused");
+        assert_ne!(places[1].0, top.id.0, "the dead id is not reused");
         assert_eq!(
-            places,
-            vec![
-                (main.id.0, main.z, main.mode.to_graphics()),
-                (top.id.0, top.z, top.mode.to_graphics()),
-            ],
-            "every surviving placement returns in back-to-front order with its original id"
+            transmits,
+            vec![places[0].0, places[1].0],
+            "each fresh id carries its own transmission"
         );
         assert_eq!(layer.placement_count(), 2, "revalidation loses no state");
         assert!(layer.take_effects().is_empty(), "effects are drained");
@@ -2512,7 +2563,7 @@ mod tests {
     }
 
     #[test]
-    fn chrome_controller_revalidates_every_placement_without_retransmitting() {
+    fn chrome_controller_revalidates_every_placement_with_fresh_transmissions() {
         let mut controller = ChromeController::default();
         // Nothing placed yet: a clear has nothing to restore.
         controller.revalidate();
@@ -2522,31 +2573,36 @@ mod tests {
         controller.update(Some(spec(40, 20)), active_mode());
         assert!(controller.is_applied());
         controller.take_effects();
-        let applied: Vec<_> = controller
+        let applied: Vec<(i32, crate::tui::effects::GraphicsPlacement)> = controller
             .layer()
             .ordered_placements()
             .into_iter()
-            .map(|placement| (placement.id.0, placement.z, placement.mode.to_graphics()))
+            .map(|placement| (placement.z, placement.mode.to_graphics()))
             .collect();
 
-        // The screen was cleared, but the plan and its cached transmissions
-        // survive, so the controller restores it with places alone.
+        // The screen was cleared and the clear freed the image data, so the
+        // controller restores the plan with fresh ids and retransmitted PNGs.
         controller.revalidate();
         let effects = controller.take_effects();
-        assert!(
-            effects
-                .iter()
-                .all(|effect| matches!(effect, Effect::Graphics(GraphicsEffect::Place { .. }))),
-            "revalidation never retransmits: {effects:?}"
-        );
-        let places: Vec<_> = effects
+        let places: Vec<(i32, crate::tui::effects::GraphicsPlacement)> = effects
             .iter()
             .filter_map(|effect| match effect {
-                Effect::Graphics(GraphicsEffect::Place { id, z, mode }) => Some((*id, *z, *mode)),
+                Effect::Graphics(GraphicsEffect::Place { z, mode, .. }) => Some((*z, *mode)),
                 _ => None,
             })
             .collect();
-        assert_eq!(places, applied, "the applied plan is re-placed as it was");
+        assert_eq!(places, applied, "the applied plan is re-placed");
+        assert_eq!(
+            places.len(),
+            effects
+                .iter()
+                .filter(|effect| matches!(
+                    effect,
+                    Effect::Graphics(GraphicsEffect::Transmit { .. })
+                ))
+                .count(),
+            "every restored surface retransmits its bytes"
+        );
 
         // Once hidden there are no placements, so a clear re-places nothing.
         controller.update(None, active_mode());
@@ -2569,18 +2625,21 @@ mod tests {
         controller.take_effects();
 
         // The card now overflows a resized viewport, yet the terminal lost it
-        // in the clear, so it comes back at the rectangle it had.
+        // in the clear, so it comes back at the rectangle it had — with a
+        // fresh id and a retransmitted PNG, because the clear freed the data.
         controller.revalidate();
         let effects = controller.take_effects();
         assert!(
-            !effects.is_empty(),
-            "a stale rectangle is still re-placed after the clear"
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Graphics(GraphicsEffect::Transmit { .. }))),
+            "a stale rectangle retransmits after the clear: {effects:?}"
         );
         assert!(
             effects
                 .iter()
-                .all(|effect| matches!(effect, Effect::Graphics(GraphicsEffect::Place { .. }))),
-            "revalidation never retransmits: {effects:?}"
+                .any(|effect| matches!(effect, Effect::Graphics(GraphicsEffect::Place { .. }))),
+            "a stale rectangle is still re-placed after the clear: {effects:?}"
         );
     }
 

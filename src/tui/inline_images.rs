@@ -285,11 +285,21 @@ impl InlineImageController {
         self.layer.take_effects()
     }
 
-    /// Re-emits `Place` effects for the surviving inline/zoom placements after
-    /// a full-screen clear. Cached transmissions are reused; no image data is
-    /// sent again.
+    /// Restores the inline images after the terminal cleared the screen.
+    ///
+    /// A full-screen clear frees the terminal's image data, so every
+    /// placement is re-placed with a fresh id and its source PNG
+    /// retransmitted from the source cache.
     pub fn revalidate(&mut self) {
-        self.layer.revalidate();
+        self.layer.revalidate_with(|key| {
+            let attachment_id = key
+                .0
+                .strip_prefix("img:")
+                .or_else(|| key.0.strip_prefix("zoom:"))?
+                .split('@')
+                .next()?;
+            self.sources.get(attachment_id).cloned()
+        });
     }
 
     pub fn placement_count(&self) -> usize {
@@ -755,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn revalidate_reemits_visible_inline_places_without_retransmitting() {
+    fn revalidate_retransmits_and_replaces_visible_inline_places() {
         let dir = tempfile::tempdir().unwrap();
         let mut attachment = attachment("clear-image", 40, 20);
         let path = dir.path().join("clear-image.png");
@@ -780,25 +790,28 @@ mod tests {
             .cloned()
             .expect("image placement");
 
-        // A full-screen clear removed the image; the cached transmission is
-        // still valid, so revalidation only re-places it.
+        // A full-screen clear freed the terminal's image data, so the inline
+        // image is restored with a fresh id and its bytes retransmitted.
         controller.revalidate();
         let effects = controller.take_effects();
         assert!(
-            effects.iter().all(|effect| matches!(
+            effects.iter().any(|effect| matches!(
                 effect,
                 super::super::effects::Effect::Graphics(
-                    super::super::effects::GraphicsEffect::Place { .. }
+                    super::super::effects::GraphicsEffect::Transmit { .. }
                 )
             )),
-            "inline revalidation never retransmits or deletes: {effects:?}"
+            "inline revalidation retransmits the image: {effects:?}"
         );
-        assert!(effects.iter().any(|effect| matches!(
-            effect,
-            super::super::effects::Effect::Graphics(
-                super::super::effects::GraphicsEffect::Place { id, .. }
-            ) if *id == placed.id.0
-        )));
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                super::super::effects::Effect::Graphics(
+                    super::super::effects::GraphicsEffect::Place { id, .. }
+                ) if *id != placed.id.0
+            )),
+            "the fresh id is re-placed, not the dead one: {effects:?}"
+        );
     }
 
     #[test]
