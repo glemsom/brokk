@@ -73,6 +73,11 @@ pub fn render_result(method: &str, result: &Value) -> String {
             .unwrap_or("")
             .to_string(),
         "subagent_status" => render_subagent_status(result),
+        "compact" => result
+            .get("notice")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| render_json(result)),
         _ => match result {
             Value::String(text) => text.clone(),
             other => render_json(other),
@@ -148,6 +153,17 @@ mod tests {
                 &json!({ "id": "job-1", "status": "running", "elapsed_secs": 3 })
             ),
             "job-1 running · 3s"
+        );
+    }
+
+    #[test]
+    fn renders_compact_as_the_notice_sentence() {
+        assert_eq!(
+            render_result(
+                "compact",
+                &json!({ "compacted": true, "notice": "last-resort compaction: 9 -> 4 messages" })
+            ),
+            "last-resort compaction: 9 -> 4 messages"
         );
     }
 

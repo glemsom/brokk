@@ -9,7 +9,9 @@ use clap::{Parser, Subcommand};
 use serde_json::Value;
 
 use brokk::config::Config;
-use brokk::ctl::{cli, client, CtlArgs, CtlHandler, CtlServer, HostCtl, SkillCtl};
+use brokk::ctl::{
+    cli, client, CompactCtl, CompactRequest, CtlArgs, CtlHandler, CtlServer, HostCtl, SkillCtl,
+};
 use brokk::instructions;
 use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
@@ -173,18 +175,6 @@ fn run(cli: Cli) -> ExitCode {
     } else {
         Posture::Bubblewrap
     };
-    let sandbox = match Sandbox::with_posture(&config, &workspace, session.dir(), posture) {
-        Ok(sandbox) => sandbox,
-        Err(error) => {
-            eprintln!("brokk: startup aborted: {error}");
-            return ExitCode::from(1);
-        }
-    };
-    if let Err(error) = sandbox.boot_check() {
-        eprintln!("brokk: startup aborted: {error}");
-        return ExitCode::from(1);
-    }
-
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -192,6 +182,22 @@ fn run(cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Proxy tasks (keyring forwarding) spawn during sandbox construction, so
+    // the runtime must already exist and be entered here.
+    let sandbox = {
+        let _runtime = runtime.enter();
+        match Sandbox::with_posture(&config, &workspace, session.dir(), posture) {
+            Ok(sandbox) => sandbox,
+            Err(error) => {
+                eprintln!("brokk: startup aborted: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+    if let Err(error) = sandbox.boot_check() {
+        eprintln!("brokk: startup aborted: {error}");
+        return ExitCode::from(1);
+    }
 
     // Load skills once at startup; the TUI rescans the same loader when the
     // composer's `/` picker opens. `[skills] enabled = false` keeps the catalog
@@ -202,18 +208,23 @@ fn run(cli: Cli) -> ExitCode {
 
     // Handler composition point:
     //
-    //   main base = SkillCtl wrapping HostCtl, bound to the main session and
-    //               notifying the TUI's trust panel
-    //   manager   = SubagentManager whose factory builds a fresh SkillCtl per
-    //               subagent session (so its transcript is the subagent's)
+    //   main base = SkillCtl wrapping CompactCtl wrapping HostCtl, bound to
+    //               the main session; CompactCtl relays `compact` to the TUI,
+    //               SkillCtl resolves `skill` and notifies the trust panel
+    //   manager   = SubagentManager whose factory builds a fresh SkillCtl
+    //               wrapping CompactCtl wrapping HostCtl per subagent session
+    //               (so skill audit and compaction follow that session)
     //   main      = SubagentCtl wrapping the main base
     //   sub       = DepthLimited wrapping the per-subagent base
     //
     // Keeping the base separate from the manager's spawn methods is what
-    // enforces the one-level depth cap and lets skills work underneath both.
+    // enforces the one-level depth cap and lets skills and compact work
+    // underneath both.
     let (skill_tx, skill_rx) = tokio::sync::mpsc::unbounded_channel::<SkillInvocation>();
+    let (compact_tx, compact_rx) = tokio::sync::mpsc::unbounded_channel::<CompactRequest>();
     let main_skill_tx = skill_tx.clone();
     let main_session_id = session.id().to_string();
+    let main_ctl_session_id = main_session_id.clone();
     let main_notifier = Arc::new(move |name: &str, source: &str| {
         let _ = main_skill_tx.send(SkillInvocation {
             session_id: main_session_id.clone(),
@@ -222,12 +233,19 @@ fn run(cli: Cli) -> ExitCode {
         });
     });
     let base: Arc<dyn CtlHandler> = Arc::new(
-        SkillCtl::new(HostCtl::new(), skills.clone(), session.clone()).with_notifier(main_notifier),
+        SkillCtl::new(
+            CompactCtl::new(HostCtl::new(), compact_tx.clone(), main_ctl_session_id),
+            skills.clone(),
+            session.clone(),
+        )
+        .with_notifier(main_notifier),
     );
     let sub_skills = skills.clone();
     let sub_skill_tx = skill_tx.clone();
     let handler_factory: CtlHandlerFactory = Arc::new(move |session| {
         let session_id = session.id().to_string();
+        let compact_session_id = session_id.clone();
+        let compact_requests = compact_tx.clone();
         let tx = sub_skill_tx.clone();
         let notifier: brokk::ctl::skill::SkillNotifier =
             Arc::new(move |name: &str, source: &str| {
@@ -238,8 +256,12 @@ fn run(cli: Cli) -> ExitCode {
                 });
             });
         Arc::new(
-            SkillCtl::new(HostCtl::new(), sub_skills.clone(), session.clone())
-                .with_notifier(notifier),
+            SkillCtl::new(
+                CompactCtl::new(HostCtl::new(), compact_requests, compact_session_id),
+                sub_skills.clone(),
+                session.clone(),
+            )
+            .with_notifier(notifier),
         )
     });
     // `AGENTS.md` is read once here, like skills at startup: editing a file
@@ -288,6 +310,7 @@ fn run(cli: Cli) -> ExitCode {
         sandbox: Arc::new(sandbox),
         subagent_events: Some(subagent_rx),
         skill_invocations: Some(skill_rx),
+        compact_requests: Some(compact_rx),
         skills,
         instructions,
         config_path: cli.config,

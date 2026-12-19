@@ -1,0 +1,22 @@
+---
+source: src/tui/trust_panel.rs
+expression: "draw(&keyring_forwarding_populated(), 80, 24)"
+---
+                                                                                
+                                                  ╭────────────────────────────╮
+                                                  │                            │
+                                                  │                            │
+                                                  │          ◈ BROKK ◈         │
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
+                                                  │╭ SANDBOX POSTURE ─────────╮│
+                                                  ││🛡 BUBBLEWRAP + KEYRING    ││
+                                                  │╰──────────────────────────╯│
+                                                  │╭ TELEMETRY · main ────────╮│
+                                                  ││Model  gpt-5     cache 84%││
+                                                  ││Ctx 27.6% ▰▰▰▱▱▱▱▱▱▱      ││
+                                                  ││Turns 14/50 · 36 left ▰▱▱▱││
+                                                  ││last in 1.2k · out 240    ││
+                                                  │╰──────────────────────────╯│
+                                                  ╰────────────────────────────╯

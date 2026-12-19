@@ -86,17 +86,20 @@ pub enum Method {
     SubagentStatus,
     /// Print a resolved skill, or its short already-active note.
     Skill,
+    /// Run manual working-context compaction now.
+    Compact,
 }
 
 impl Method {
     /// Every method, in documentation order.
-    pub const ALL: [Method; 6] = [
+    pub const ALL: [Method; 7] = [
         Method::OpenInBrowser,
         Method::Notify,
         Method::SubagentSpawn,
         Method::SubagentWait,
         Method::SubagentStatus,
         Method::Skill,
+        Method::Compact,
     ];
 
     /// Parses a wire method name.
@@ -108,6 +111,7 @@ impl Method {
             "subagent_wait" => Some(Self::SubagentWait),
             "subagent_status" => Some(Self::SubagentStatus),
             "skill" => Some(Self::Skill),
+            "compact" => Some(Self::Compact),
             _ => None,
         }
     }
@@ -121,6 +125,7 @@ impl Method {
             Self::SubagentWait => "subagent_wait",
             Self::SubagentStatus => "subagent_status",
             Self::Skill => "skill",
+            Self::Compact => "compact",
         }
     }
 }

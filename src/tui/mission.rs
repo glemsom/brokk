@@ -637,6 +637,7 @@ mod tests {
             system_prompt: "You are Brokk.".to_string(),
             subagent_events: None,
             skill_invocations: None,
+            compact_requests: None,
             skills,
             instructions: crate::instructions::InstructionSet::default(),
             config_path: None,

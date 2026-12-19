@@ -48,7 +48,7 @@ files on disk are not a confidentiality boundary.
 Host-side capabilities live outside the sandbox; reach them via `brokk ctl`:
 `brokk ctl open_in_browser <path|url>`, `brokk ctl notify --title T --body B`,
 `brokk ctl subagent --prompt P` (then `--wait <id>` or `--status <id>`),
-`brokk ctl skill <name>`, and `brokk ctl --list` / `--help`.
+`brokk ctl skill <name>`, `brokk ctl compact`, and `brokk ctl --list` / `--help`.
 Exit codes: `0` ok · `1` method error (stderr) · `2` bad usage · `3` harness
 unreachable.
 

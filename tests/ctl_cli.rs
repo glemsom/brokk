@@ -30,6 +30,34 @@ impl CtlHandler for MockCtl {
     }
 }
 
+struct CompactMockCtl {
+    fail: bool,
+}
+
+#[async_trait]
+impl CtlHandler for CompactMockCtl {
+    async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
+        Ok(json!({ "opened": target }))
+    }
+
+    async fn notify(&self, _title: String, _body: String) -> CtlResult<Value> {
+        Ok(json!({ "notified": true }))
+    }
+
+    async fn compact(&self) -> CtlResult<Value> {
+        if self.fail {
+            Err(CtlError::method(
+                "compaction failed: no safe compaction cut point",
+            ))
+        } else {
+            Ok(json!({
+                "compacted": true,
+                "notice": "last-resort compaction: 9 -> 4 messages"
+            }))
+        }
+    }
+}
+
 struct SubagentMockCtl;
 
 #[async_trait]
@@ -124,6 +152,7 @@ fn list_documents_methods_and_exit_codes() {
         .stdout(predicate::str::contains("notify"))
         .stdout(predicate::str::contains("subagent"))
         .stdout(predicate::str::contains("skill"))
+        .stdout(predicate::str::contains("compact"))
         .stdout(predicate::str::contains("Exit codes"));
 }
 
@@ -135,6 +164,7 @@ fn help_documents_methods_and_exit_codes() {
         .success()
         .stdout(predicate::str::contains("open_in_browser"))
         .stdout(predicate::str::contains("subagent"))
+        .stdout(predicate::str::contains("compact"))
         .stdout(predicate::str::contains("3  harness unreachable"));
 }
 
@@ -212,6 +242,36 @@ fn unwired_method_exits_1() {
     fixture
         .command()
         .args(["ctl", "skill", "deploy"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("not available in this context"));
+}
+
+#[test]
+fn compact_cli_prints_the_outcome_or_exits_1_on_failure() {
+    let success = ServerFixture::start_with(Arc::new(CompactMockCtl { fail: false }));
+    success
+        .command()
+        .args(["ctl", "compact"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "last-resort compaction: 9 -> 4 messages",
+        ));
+
+    let failure = ServerFixture::start_with(Arc::new(CompactMockCtl { fail: true }));
+    failure
+        .command()
+        .args(["ctl", "compact"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("no safe compaction cut point"));
+
+    let unwired = ServerFixture::start();
+    unwired
+        .command()
+        .args(["ctl", "compact"])
         .assert()
         .code(1)
         .stderr(predicate::str::contains("not available in this context"));
@@ -325,6 +385,7 @@ impl SkillFixture {
             system_prompt: "You are Brokk.".to_string(),
             subagent_events: None,
             skill_invocations: None,
+            compact_requests: None,
             skills: self.loader.clone(),
             instructions: brokk::instructions::InstructionSet::default(),
             config_path: None,

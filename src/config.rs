@@ -73,6 +73,21 @@ pub struct SandboxConfig {
     /// `SSH_AUTH_SOCK`. When set, forwarding is enabled and this socket is
     /// validated and bound. See [`SANDBOX_SSH_AGENT`].
     pub ssh_agent_socket: Option<PathBuf>,
+    /// Whether the host session bus Secret Service is exposed through the
+    /// scoped D-Bus proxy at [`SANDBOX_KEYRING`]. Opt-in; off by default.
+    ///
+    /// This forwards keyring secrets readable by the user — a broader blast
+    /// radius than SSH-agent forwarding's single-signing-oracle scope. See the
+    /// Keyring forwarding section of `docs/architecture.md` for the full
+    /// contract and diagnostic note: in sandboxed sessions, `gh` auth
+    /// failures/401s usually mean the session bus is unreachable, and
+    /// re-running `gh auth login` will not fix it.
+    pub forward_keyring: bool,
+    /// Optional explicit host `DBUS_SESSION_BUS_ADDRESS` to proxy when
+    /// [`SandboxConfig::forward_keyring`] is enabled; `None` by default.
+    /// Ignored when forwarding is off. See the Keyring forwarding section of
+    /// `docs/architecture.md`.
+    pub keyring_bus_address: Option<String>,
 }
 
 /// Terminal behavior settings.
@@ -303,6 +318,8 @@ mod tests {
         assert!(config.sandbox.env_allowlist.is_empty());
         assert!(!config.sandbox.forward_ssh_agent);
         assert!(config.sandbox.ssh_agent_socket.is_none());
+        assert!(!config.sandbox.forward_keyring);
+        assert!(config.sandbox.keyring_bus_address.is_none());
         assert!(!config.provider.api_key_env.is_empty());
     }
 
@@ -389,6 +406,8 @@ notifications = false
             sandbox: SandboxConfig {
                 extra_writable_paths: vec![PathBuf::from("/tmp/extra")],
                 env_allowlist: vec!["CARGO_HOME".to_string()],
+                forward_keyring: true,
+                keyring_bus_address: Some("unix:path=/run/user/1000/bus".to_string()),
                 ..Default::default()
             },
             terminal: TerminalConfig {

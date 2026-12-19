@@ -96,6 +96,13 @@ pub struct AgentHandle {
     pub join: tokio::task::JoinHandle<()>,
 }
 
+/// A running (or finished) manual context compaction.
+pub struct CompactionHandle {
+    pub events: mpsc::UnboundedReceiver<AgentEvent>,
+    pub cancel: CancellationToken,
+    pub join: tokio::task::JoinHandle<crate::working_context::CompactionOutcome>,
+}
+
 /// One agent's loop state.
 #[derive(Clone)]
 pub struct AgentRuntime {
@@ -161,6 +168,14 @@ impl AgentRuntime {
         attachments: Vec<crate::provider::ImagePart>,
     ) -> anyhow::Result<AgentHandle> {
         self.core.spawn_turn(prompt, attachments)
+    }
+
+    /// Starts a manual last-resort compaction of the working context.
+    ///
+    /// Uses the same guarded working-context path as automatic compaction and
+    /// returns an error while a turn or another compaction is already running.
+    pub fn spawn_compaction(&self) -> anyhow::Result<CompactionHandle> {
+        self.core.spawn_compaction()
     }
 
     /// Swaps the sandbox and system prompt used by subsequent turns.
@@ -4585,6 +4600,362 @@ mod tests {
             .clone();
         assert!(meter_note.contains("total in 800"), "{meter_note}");
         assert!(meter_note.contains(HARNESS_PREFIX), "{meter_note}");
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_reuses_guarded_path_below_threshold() {
+        let harness = Harness::new(Posture::Unsafe);
+        set_context_window(&harness, 200_000);
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(700, 50),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+        let old_heading = format!("old section {}", text_with_tokens(14_000));
+        let recent_heading = format!("recent section {}", text_with_tokens(12_000));
+        runtime.inject_user_message(old_heading.clone());
+        runtime.inject_user_message(recent_heading.clone());
+
+        let mut handle = runtime
+            .spawn_compaction()
+            .expect("manual compaction starts below threshold");
+        let mut events = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        let outcome = handle.join.await.unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                crate::working_context::CompactionOutcome::Compacted {
+                    usage: Some(Usage {
+                        input_tokens: 700,
+                        output_tokens: 50,
+                        ..
+                    })
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(runtime.turns_used(), 0, "manual compaction is not a turn");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "only the isolated summary call runs");
+        assert!(requests[0].tools.is_empty());
+        assert_eq!(requests[0].system, compaction::SUMMARY_SYSTEM_PROMPT);
+        assert!(requests[0].messages[0].content.contains("old section"));
+        assert!(!requests[0].messages[0].content.contains("recent section"));
+
+        let history = runtime.history();
+        assert!(history[0]
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str()));
+        assert!(history
+            .iter()
+            .any(|message| message.content == recent_heading));
+        assert!(!history.iter().any(|message| message.content == old_heading));
+        assert_eq!(harness.decoded_context(), history);
+        assert_eq!(harness.decoded_last_good_context(), history);
+        let archives = archive_files(&harness);
+        assert_eq!(archives.len(), 1);
+        let archived =
+            crate::provider::chat::decode_context(&std::fs::read(&archives[0]).unwrap()).unwrap();
+        assert!(archived
+            .iter()
+            .any(|message| message.content == old_heading));
+        assert!(archived
+            .iter()
+            .any(|message| message.content == recent_heading));
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::UsageWithPurpose {
+                usage: Usage {
+                    input_tokens: 700,
+                    output_tokens: 50,
+                    ..
+                },
+                purpose: UsagePurpose::Compaction,
+            }
+        )));
+        let notices: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Notice(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with("last-resort compaction: ") && notices[0].contains(" -> "),
+            "{notices:?}"
+        );
+        assert_eq!(events.last(), Some(&AgentEvent::Done));
+        let types = harness.transcript_types();
+        assert_eq!(types, ["context_compacted", "notice"]);
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_edit_wins_and_keeps_pending_edit() {
+        let harness = Harness::new(Posture::Unsafe);
+        let edited = edited_context(
+            WireFormat::Chat,
+            &[ChatMessage::text(Role::User, "model curated context")],
+        );
+        let provider = MockProvider::editing_summary(
+            vec![Script::Events(vec![
+                text_delta(&summary_text()),
+                usage(300, 20),
+                StreamEvent::Done,
+            ])],
+            harness.session.context_path(),
+            edited.clone(),
+        );
+        let runtime = harness.runtime(provider);
+        let old_heading = format!("old section {}", text_with_tokens(14_000));
+        let recent_heading = format!("recent section {}", text_with_tokens(12_000));
+        runtime.inject_user_message(old_heading.clone());
+        runtime.inject_user_message(recent_heading.clone());
+        let before = runtime.history();
+
+        let mut handle = runtime.spawn_compaction().unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        let outcome = handle.join.await.unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                crate::working_context::CompactionOutcome::EditWon {
+                    usage: Some(Usage {
+                        input_tokens: 300,
+                        output_tokens: 20,
+                        ..
+                    })
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(runtime.history(), before);
+        assert_eq!(
+            std::fs::read_to_string(harness.session.context_path()).unwrap(),
+            edited
+        );
+        assert!(archive_files(&harness).is_empty());
+        assert!(!harness
+            .transcript_types()
+            .iter()
+            .any(|kind| kind == "context_compacted"));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Error(message) if message.contains("pending context edit won")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::UsageWithPurpose {
+                usage: Usage {
+                    input_tokens: 300,
+                    output_tokens: 20,
+                    ..
+                },
+                purpose: UsagePurpose::Compaction,
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_rejected_while_turn_in_flight_leaves_context_intact() {
+        let harness = Harness::new(Posture::Unsafe);
+        set_context_window(&harness, 200_000);
+        let provider = MockProvider::new(vec![Script::Hang(vec![text_delta("holding")])]);
+        let runtime = harness.runtime(provider.clone());
+        let old_heading = format!("old section {}", text_with_tokens(14_000));
+        let recent_heading = format!("recent section {}", text_with_tokens(12_000));
+        runtime.inject_user_message(old_heading.clone());
+        runtime.inject_user_message(recent_heading.clone());
+
+        let mut turn = runtime.spawn_turn("hold".to_string()).unwrap();
+        for _ in 0..100 {
+            if !provider.requests().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let before = runtime.history();
+        let error = match runtime.spawn_compaction() {
+            Ok(_) => panic!("compaction must reject while a turn is running"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("already running"), "{error}");
+        assert_eq!(runtime.history(), before);
+        assert!(archive_files(&harness).is_empty());
+        assert!(!harness
+            .transcript_types()
+            .iter()
+            .any(|kind| kind == "context_compacted"));
+
+        turn.cancel.cancel();
+        while let Some(event) = turn.events.recv().await {
+            if matches!(event, AgentEvent::Done) {
+                break;
+            }
+        }
+        turn.join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_surfaces_failures_and_keeps_context_intact() {
+        let no_cut_harness = Harness::new(Posture::Unsafe);
+        let no_cut_provider = MockProvider::new(Vec::new());
+        let no_cut_runtime = no_cut_harness.runtime(no_cut_provider.clone());
+        let before = no_cut_runtime.history();
+        let mut handle = no_cut_runtime.spawn_compaction().unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        let outcome = handle.join.await.unwrap();
+        assert!(
+            matches!(
+                outcome,
+                crate::working_context::CompactionOutcome::Failed {
+                    ref reason,
+                    usage: None
+                } if reason.contains("no safe compaction cut point")
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(no_cut_runtime.history(), before);
+        assert!(no_cut_provider.requests().is_empty());
+        assert!(archive_files(&no_cut_harness).is_empty());
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Error(message) if message.contains("no safe compaction cut point")
+        )));
+
+        let cases: Vec<(&str, Script, &str, Option<Usage>)> = vec![
+            (
+                "refused",
+                Script::Events(vec![
+                    StreamEvent::Refusal("I cannot help with that".to_string()),
+                    usage(10, 2),
+                    StreamEvent::Done,
+                ]),
+                "summary was refused",
+                Some(Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                    cached_tokens: None,
+                }),
+            ),
+            (
+                "incomplete",
+                Script::EventsWithoutDone(vec![text_delta("## Task state\npartial"), usage(11, 1)]),
+                "summary was incomplete",
+                Some(Usage {
+                    input_tokens: 11,
+                    output_tokens: 1,
+                    cached_tokens: None,
+                }),
+            ),
+            (
+                "non-shrinking",
+                Script::Events(vec![
+                    text_delta(&text_with_tokens(30_000)),
+                    usage(700, 50),
+                    StreamEvent::Done,
+                ]),
+                "compaction did not shrink context",
+                Some(Usage {
+                    input_tokens: 700,
+                    output_tokens: 50,
+                    cached_tokens: None,
+                }),
+            ),
+        ];
+
+        for (label, script, expected_reason, expected_usage) in cases {
+            let harness = Harness::new(Posture::Unsafe);
+            set_context_window(&harness, 200_000);
+            let provider = MockProvider::new(vec![script]);
+            let runtime = harness.runtime(provider.clone());
+            let old_heading = format!("old section {}", text_with_tokens(14_000));
+            let recent_heading = format!("recent section {}", text_with_tokens(12_000));
+            runtime.inject_user_message(old_heading.clone());
+            runtime.inject_user_message(recent_heading.clone());
+            let before = runtime.history();
+            let context_before = std::fs::read(harness.session.context_path()).ok();
+            let last_good_before = std::fs::read(harness.session.context_last_good_path()).ok();
+
+            let mut handle = runtime.spawn_compaction().unwrap();
+            let mut events = Vec::new();
+            while let Some(event) = handle.events.recv().await {
+                let done = matches!(event, AgentEvent::Done);
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+            let outcome = handle.join.await.unwrap();
+
+            assert!(
+                matches!(
+                    outcome,
+                    crate::working_context::CompactionOutcome::Failed {
+                        ref reason,
+                        usage
+                    } if reason.contains(expected_reason) && usage == expected_usage
+                ),
+                "{label}: {outcome:?}"
+            );
+            assert_eq!(runtime.history(), before, "{label}");
+            assert_eq!(
+                std::fs::read(harness.session.context_path()).ok(),
+                context_before,
+                "{label}"
+            );
+            assert_eq!(
+                std::fs::read(harness.session.context_last_good_path()).ok(),
+                last_good_before,
+                "{label}"
+            );
+            assert!(archive_files(&harness).is_empty(), "{label}");
+            assert!(!harness
+                .transcript_types()
+                .iter()
+                .any(|kind| kind == "context_compacted"));
+            assert!(events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Error(message) if message.contains(expected_reason)
+            )));
+            if let Some(usage) = expected_usage {
+                assert!(
+                    events.iter().any(|event| matches!(
+                        event,
+                        AgentEvent::UsageWithPurpose {
+                            usage: reported,
+                            purpose: UsagePurpose::Compaction,
+                        } if *reported == usage
+                    )),
+                    "{label}: {events:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

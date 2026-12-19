@@ -18,11 +18,11 @@ expression: text
   │  none configured                                                         │  
   │  add path                Enter an absolute path · Del removes            │  
   │  SSH agent               off · sandbox cannot reach agent keys           │  
+  │  keyring                 off · sandbox cannot reach keyring              │  
   │── Features ──                                                            │  
   │  skills                  enabled                                         │  
   │  AGENTS.md               enabled · read at startup                       │  
   │  terminal colors         brokk owns OSC 10/11 (next launch)              │  
-  │  graphics                auto · use probed capabilities                  │  
   │↑/↓ move   Enter edit/toggle   Del remove path   Ctrl+S save   Esc cancel │  
   │  🔒  keys stay in env vars — never stored in config.toml                  │  
   ╰──────────────────────────────────────────────────────────────────────────╯

@@ -25,7 +25,7 @@ use crate::tui::transcript::{Hitbox, HitboxAction, LinkTarget, PRIORITY_TRANSCRI
 use crate::tui::trust_panel::CopyField;
 use crate::tui::TabId;
 
-use super::{parse_skill_command, App};
+use super::{is_compact_command, is_compact_picker_query, parse_skill_command, App};
 
 /// A modal or anchored surface that can take input from the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +91,8 @@ pub enum Command {
     Copy(String),
     CopyTrust(CopyField),
     Submit(String),
+    /// Run manual context compaction on the active tab.
+    Compact,
     InvokeSkill {
         skill: Skill,
         args: String,
@@ -357,12 +359,18 @@ impl InputOwner {
                 let action = self.settings.as_mut().map(|pane| pane.handle_key(key));
                 Some(self.settings_command(action))
             }
-            InputSurface::SkillPicker => Some(match self.picker.handle_key(key) {
-                PickerAction::None => Command::None,
-                PickerAction::Cancel => Command::SkillPickerCancel,
-                PickerAction::Select(name) => Command::SkillPickerSelect(name),
-                PickerAction::Unknown(query) => Command::SkillPickerUnknown(query),
-            }),
+            InputSurface::SkillPicker => {
+                if key.code == KeyCode::Enter && is_compact_picker_query(&self.picker.query) {
+                    self.picker.close();
+                    return Some(Command::Compact);
+                }
+                Some(match self.picker.handle_key(key) {
+                    PickerAction::None => Command::None,
+                    PickerAction::Cancel => Command::SkillPickerCancel,
+                    PickerAction::Select(name) => Command::SkillPickerSelect(name),
+                    PickerAction::Unknown(query) => Command::SkillPickerUnknown(query),
+                })
+            }
             InputSurface::CommandPalette => Some(match self.palette.handle_key(key) {
                 PaletteOutcome::None => Command::None,
                 PaletteOutcome::Close => Command::ClosePalette,
@@ -565,6 +573,7 @@ impl App {
                 Copy(value)
             }
             Submit(text) => self.apply_submit(text),
+            Compact => Compact,
             InvokeSkill { skill, args } => InvokeSkill { skill, args },
             OpenLink(target) => {
                 let raw = match &target {
@@ -933,6 +942,9 @@ impl App {
 
     fn apply_submit(&mut self, text: String) -> Command {
         self.input.autocomplete.close();
+        if self.active_tab == 0 && is_compact_command(&text) {
+            return Command::Compact;
+        }
         if self.active_tab == 0 && self.attachments.is_empty() {
             if let Some((name, args)) = parse_skill_command(&text) {
                 return match self.resolve_skill(name) {
@@ -1025,6 +1037,14 @@ impl App {
                     self.apply_command(Command::CloseSkillPicker);
                     self.push_block(BlockKind::Error, error.to_string());
                     self.set_status("could not start turn", Duration::from_secs(4));
+                }
+                Command::None
+            }
+            Command::Compact => {
+                if let Err(error) = self.start_compaction(ui_tx) {
+                    let message = error.to_string();
+                    self.push_block(BlockKind::Error, message.clone());
+                    self.set_status(message, Duration::from_secs(5));
                 }
                 Command::None
             }
@@ -1163,6 +1183,10 @@ impl App {
             && !key.modifiers.contains(KeyModifiers::SHIFT)
             && self.active().is_busy()
         {
+            if self.active_tab == 0 && is_compact_command(&self.composer.text()) {
+                let text = self.composer.take_text();
+                return self.apply_command(C::Submit(text));
+            }
             return self.apply_command(C::QueueComposer);
         }
 

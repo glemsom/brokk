@@ -13,8 +13,12 @@ architecture as implemented; product behavior lives in
 - No live network, no live LLM calls in tests. Provider tests use fixture SSE.
 - Errors never panic the TUI. Provider/network/harness failures become an
   `AgentEvent::Error` plus a status line; the session stays alive.
-- Secrets only come from environment variables named by config. Never write
-  keys to disk.
+- Brokk's own provider API keys come only from environment variables named by
+  config; never write keys to disk. Sandboxed processes inherit neither those
+  keys nor arbitrary host environment: they receive only the fixed base
+  environment, explicitly allowlisted env names, and host capabilities Brokk
+  deliberately exposes — SSH-agent forwarding and, when opted in, a scoped
+  proxy for the host Secret Service keyring (off by default; see below).
 - Logging: `main` installs a non-ANSI file subscriber under
   `$XDG_STATE_HOME/brokk/brokk.log` (`src/logging.rs`) because the TUI owns
   stdout. Malformed-skill warnings and transcript write failures go there; no
@@ -34,7 +38,8 @@ architecture as implemented; product behavior lives in
 | `src/session.rs` | session dir, JSONL transcript |
 | `src/working_context.rs` | editable working-context files, owned conversation history, last-good and archive snapshots, sync bookkeeping, shared crate-internal file helpers, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
 | `src/codec_identity.rs` | provider/wire-format codec identity sidecar and crash-safe working-file reserialization ordering |
-| `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check |
+| `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check, opt-in SSH-agent and keyring forwarding |
+| `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
@@ -51,6 +56,7 @@ architecture as implemented; product behavior lives in
 | `src/skills.rs` | skill loader, frontmatter, catalog, activation payload |
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
+| `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/` | TUI shell, trust panel, settings, composer, rendering |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
@@ -137,6 +143,8 @@ pub struct SandboxConfig {
     pub env_allowlist: Vec<String>,     // extra vars; base set fixed
     pub forward_ssh_agent: bool,        // opt-in; default false
     pub ssh_agent_socket: Option<PathBuf>,  // explicit agent socket; wins over SSH_AUTH_SOCK
+    pub forward_keyring: bool,          // opt-in; default false; proxies Secret Service
+    pub keyring_bus_address: Option<String>, // explicit host bus address; sole source when forwarding on
 }
 
 pub struct TerminalConfig {
@@ -630,6 +638,7 @@ impl Sandbox {
     ) -> Result<Self>;
     pub fn with_socket_override(&self, socket: &Path) -> Result<Self>;
     pub fn forwards_ssh_agent(&self) -> bool;
+    pub fn forwards_keyring(&self) -> bool;
     pub fn posture(&self) -> Posture;
     pub fn writable(&self) -> &WritablePaths;
     pub fn describe_paths(&self) -> String;
@@ -646,12 +655,16 @@ pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 pub const SANDBOX_BROKK_BIN_DIR: &str = "/run/brokk/bin";
 pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
 pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
+pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
 ```
 
 The writable-path set is constructed once and feeds both bwrap argv and the
 model-facing description. Posture is session-wide. `with_socket_override` gives
 each subagent its own `BROKK_SOCK` while preserving the same confinement and
 writable set.
+
+Keyring forwarding starts a scoped D-Bus proxy at sandbox construction; see the
+Keyring forwarding section below for the runtime and lifetime contract.
 
 ### SSH agent forwarding (opt-in)
 
@@ -689,6 +702,78 @@ writable set.
   `ssh_agent_socket`, or the writable-path set changes — each is baked in at
   construction — so a live config reload can never leave an obsolete sandbox
   behind.
+
+### Keyring forwarding (opt-in)
+
+- `sandbox.forward_keyring` (default `false`) opts into exposing the host
+  session bus's Secret Service to sandboxed commands. This is a broader grant
+  than SSH-agent forwarding: it forwards Secret Service access (keyring secrets
+  readable by the user), not a single-signing-oracle capability. `gh` and
+  other keyring-backed CLIs can use it, but the grant is the Secret Service,
+  not "gh support".
+- `sandbox.keyring_bus_address` (default `none`) optionally names an explicit
+  host `DBUS_SESSION_BUS_ADDRESS` (a reachable `unix:path=/...` Unix socket)
+  to proxy. When forwarding is enabled, an explicit address is the sole source
+  and is never allowed to fall back to the host environment; an invalid
+  override fails sandbox construction rather than silently using
+  `DBUS_SESSION_BUS_ADDRESS`. When forwarding is off, this key has no effect
+  and adds nothing.
+- Scoped-proxy design: the host session bus and its address are never exposed
+  directly. Brokk starts a D-Bus proxy listening on a Unix socket under the
+  session temp dir (`keyring-<n>.sock`, mode `0600`) and read-only-binds it at
+  the fixed in-sandbox path `/run/brokk/dbus.sock` (`SANDBOX_KEYRING`). The
+  bind is created on the `/run` tmpfs before `--remount-ro`, and inside the
+  sandbox the environment forces
+  `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/brokk/dbus.sock`. The proxy handles
+  D-Bus authentication/`Hello`/`AddMatch`/`RemoveMatch` itself and forwards
+  only `org.freedesktop.secrets` traffic under `/org/freedesktop/secrets`
+  (Secret Service interfaces plus `org.freedesktop.DBus.Properties`,
+  `Introspectable`, and `Peer`); other calls get `AccessDenied`. Relayed
+  signals must pass Secret Service path/interface scoping and sender
+  verification against the Secret Service owner's unique bus name. Message
+  arguments, secrets, and credentials are never logged or included in errors.
+- `DBUS_SESSION_BUS_ADDRESS` rule: when forwarding is on, an allowlisted host
+  `DBUS_SESSION_BUS_ADDRESS` cannot override or leak past the forwarded fixed
+  path — the allowlist entry is dropped before the base environment is
+  assembled. When forwarding is off, no proxy, mount, or
+  `DBUS_SESSION_BUS_ADDRESS` is added; an allowlisted value is handled like
+  any other allowlisted name.
+- Validation is fail-closed, including a reachability probe: the address must
+  use a supported `unix:path` form, be absolute, name an existing Unix socket,
+  and accept a connection. Host-environment source errors name
+  `sandbox.forward_keyring` and list remedies (set `sandbox.keyring_bus_address`,
+  export a valid `DBUS_SESSION_BUS_ADDRESS` on the host, or disable
+  forwarding). Explicit-override errors name `sandbox.keyring_bus_address`
+  with fix-or-unset remedies, and never fall back to the host environment. The
+  unsafe posture ignores the setting: host environment is inherited naturally,
+  so forwarding is never claimed there.
+- Forwarding is baked in at sandbox construction. Constructing a sandbox with
+  forwarding on starts the proxy task and therefore requires an entered tokio
+  runtime (`src/main.rs` enters its runtime before building the sandbox). The
+  sandbox owns a refcounted handle to the proxy: clones of that one sandbox
+  (for example via `with_socket_override`, or a spawn-frozen clone retained by
+  a tab) share the proxy's lifetime, and it shuts down and removes its socket
+  when the last clone drops. Separately constructed sandboxes — including each
+  subagent's own `Sandbox::with_posture` — start their own proxy. Settings
+  saves rebuild the main sandbox when `forward_keyring` or
+  `keyring_bus_address` changes, so an obsolete proxy is shut down once no
+  clone still holds it.
+- Trust rail and settings: the trust rail's `TrustInfo` carries
+  `keyring_forwarding` alongside `ssh_forwarding`, derived from the live
+  sandbox's `forwards_keyring()` so it cannot disagree with the mounts. The
+  posture line names `KEYRING` only when active (`BUBBLEWRAP + KEYRING`,
+  `BUBBLEWRAP + SSH/KEYRING`), the description adds
+  `Keyring: Secret Service proxied.`, and the unsafe posture never claims it.
+  The settings pane has a keyring toggle whose value describes the grant as
+  Secret Service secrets readable, not `gh` support.
+- Diagnostic note (the motivating case): in a sandboxed session without
+  keyring forwarding, `gh` cannot reach the session bus and reports
+  `The token in default is invalid / HTTP 401 — re-authenticate` even when the
+  token is fine. An empty credential surfaces as GitHub's auth error, not as a
+  keyring error. In sandboxed sessions, `gh` auth failures usually mean the
+  session bus is not reachable; re-running `gh auth login` will not help and is
+  not the fix. Enable keyring forwarding for the session, or provide a token
+  through environment/config as appropriate.
 
 ### bash.rs
 
@@ -1047,7 +1132,20 @@ and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
 `WorkingContext::begin_compaction`/`finish_compaction` own validation, race
 checks, archive and file effects, state reset, and the `ContextCompacted` audit
 event; the turn engine only supplies the isolated summary result and handles its
-retry/disposition. Ordinary turns and isolated compaction-summary requests share
+retry/disposition. Automatic compaction stays a threshold/context-overflow
+fallback; manual compaction via the reserved main-tab `/compact` command or
+`brokk ctl compact` reuses this same guarded path even below the threshold, is
+idle-only (blocked while a turn or another compaction is running), and keeps
+the same failure/edit-wins semantics: failed, refused, interrupted, incomplete,
+non-shrinking, or over-budget summaries leave context and files intact, while a
+concurrent model edit wins before or after the archive. Manual compaction is not
+an agent turn: it never consumes a turn slot or increments `turns_used`, never
+anchors elapsed time, never drains queued follow-ups, and never triggers
+subagent auto-close; its reported summary usage still adds spend with
+`UsagePurpose::Compaction` without overwriting the task context gauge. The tab
+session tracks it under the same cancellation slot as a turn so the tab stays
+busy, `/compact` is rejected while compacting, and Esc cancels the summary.
+Ordinary turns and isolated compaction-summary requests share
 one provider-stream consumption path in `src/stream_collector.rs`.
 `collect_stream` owns channel setup, spawning the provider task, cancellation,
 the post-cancel join timeout (aborting a provider that does not stop), and
@@ -1320,9 +1418,9 @@ artifact from the snapshot plus the tab's busy bit. Mission cards and the trust
 rail format through `TabTelemetry`; terminal chrome state reads the same
 snapshot lifecycle fields (name, status, running/tool activity) and has no
 usage-total fields of its own. The trust-rail `TrustInfo` carries shared
-session facts plus one cloned `TabTelemetry` value rather than duplicating
-active-tab telemetry fields; token/elapsed formatting exists only on
-`TabTelemetry`.
+session facts (including `ssh_forwarding` and `keyring_forwarding`) plus one
+cloned `TabTelemetry` value rather than duplicating active-tab telemetry
+fields; token/elapsed formatting exists only on `TabTelemetry`.
 
 Every agent event enters `TabSession::apply_event`, including a closing tab's
 completion event; the shell applies the returned outcome rather than matching
@@ -1398,6 +1496,7 @@ pub struct TuiDeps {
     pub system_prompt: String,             // rendered prompt for the main agent
     pub subagent_events: Option<mpsc::UnboundedReceiver<SubagentUiEvent>>,
     pub skill_invocations: Option<mpsc::UnboundedReceiver<SkillInvocation>>,
+    pub compact_requests: Option<mpsc::UnboundedReceiver<CompactRequest>>,
     pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this; subagent manager shares it
     pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
@@ -1408,11 +1507,19 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
 `skill_invocations` carries `SkillInvocation { session_id, name, source }`
 events for main-session and subagent `brokk ctl skill` calls. The shell routes
 each event to the tab whose `session_id` matches, so the rail records skills per
-agent and ignores events for removed tabs.
+agent and ignores events for removed tabs. `compact_requests` carries
+`CompactRequest { session_id, reply }` from each handler's `CompactCtl`; the
+shell routes it by `session_id` to the owning tab (main or subagent), runs the
+guarded path idle-only, and replies once after applying that compaction's
+`Done`: `Ok(notice)` on success or a clean `Err(message)` for busy, failure,
+edit-won, or a tab closed/removed before completion. The main and each subagent
+socket share this request channel but tag their own session id, so a subagent's
+`brokk ctl compact` compacts only that subagent's tab.
 
 `App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab:
-shared session facts (posture, SSH forwarding, workspace, branch, writable
-paths, instructions) come from the session-level `TrustInfo` base, while the
+shared session facts (posture, SSH and keyring forwarding, workspace, branch,
+writable paths, instructions) come from the session-level `TrustInfo` base,
+while the
 telemetry header's agent name and one cloned `TabTelemetry` value come from the
 active tab's `TabSessionSnapshot::telemetry()`. That telemetry owns model, context
 window/used, token/cache totals, turns/cap, usage-reported flag, elapsed time,
@@ -1424,8 +1531,9 @@ and session provenance in `TabSession::from_subagent`.
 Saving settings updates the main runtime's sandbox/system prompt; subagent
 tabs are spawn-frozen and keep their original system prompt and sandbox.
 The settings pane edits provider name, base URL, model, wire format, context
-window, session turn cap, the vision toggle, extra writable paths, the skills
-toggle, the `AGENTS.md` toggle, terminal color takeover, graphics (`auto`/`off`), motion
+window, session turn cap, the vision toggle, extra writable paths, SSH agent
+forwarding, keyring forwarding, the skills toggle, the `AGENTS.md`
+toggle, terminal color takeover, graphics (`auto`/`off`), motion
 (`full`/`reduced`), notifications, and subagent tab auto-close
 (`off`/`successful`/`all`). `api_key_env` is shown read-only because it is the
 *name* of a secret variable, never the secret itself. Disabling vision rejects
@@ -1525,7 +1633,13 @@ The TUI owns:
   graphics; cleanup twice is safe. `manage_colors = false` skips the query and
   every ownership sequence.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
-  never opens the picker or invokes a skill; follow-up text messages still work.
+  never opens the picker or invokes a skill or compaction; follow-up text
+  messages still work. `/compact` is a reserved built-in main-tab slash command
+  that runs manual working-context compaction: Enter on the `/` picker query
+  `compact`, direct Enter on `/compact`, and busy Enter on `/compact` all route
+  to the same idle-only guarded path. It shadows a skill named `compact`; the
+  picker keeps Tab for skill completion/navigation and only Enter activates the
+  built-in.
 - `tui/input.rs` owns the modal and anchored-overlay state (`InputOwner`:
   settings, palette, mission control, skill picker, `@` autocomplete, zoom) and
   the dispatch interface for key, mouse, and paste input. The shell renders
@@ -2289,15 +2403,25 @@ cannot cover it.
 - Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable.
 - `brokk ctl --list` and `--help` self-document.
 - Methods: `open_in_browser`, `notify`, `subagent` (spawn/wait/status),
-  `skill`.
+  `skill`, `compact`.
 - `SubagentManagerParams.handler_factory: Arc<dyn Fn(&Session) -> Arc<dyn CtlHandler> + Send + Sync>`
   builds a base handler bound to each subagent's own `Session` (so `brokk ctl
   skill` records in that subagent's transcript and uses that subagent's
-  activation set); `DepthLimited` wraps it. The main handler is
-  `SubagentCtl::new(SkillCtl(HostCtl), manager)`. Main and subagent `SkillCtl`
-  handlers each carry a notifier tagged with their session id, feeding the
-  TUI's per-tab skills. Each subagent session has its own activation set, so
-  main and subagent activations never leak into each other.
+  activation set, and `brokk ctl compact` targets that subagent's tab);
+  `DepthLimited` wraps it. The main handler is
+  `SubagentCtl::new(SkillCtl::new(CompactCtl::new(HostCtl), ...), manager)`, and
+  the per-subagent factory builds `SkillCtl::new(CompactCtl::new(HostCtl), ...)`.
+  Main and subagent `SkillCtl` handlers each carry a notifier tagged with their
+  session id, feeding the TUI's per-tab skills; each `CompactCtl` carries its
+  session id and forwards `compact` over the shared TUI request channel. The
+  shell routes a request to the tab owning that session id and replies only
+  after the compaction's `Done` is applied: `{"compacted": true, "notice":
+  "<notice>"}` on success, or a clean method error for a busy tab, refused or
+  failed summary, edit-won race, or a tab closed before completion. Completion
+  errors are rendered/statused once in the owning tab and delivered once to the
+  reply. `brokk ctl compact` prints the notice on success and exits 1 on the
+  method error. Each subagent session has its own activation set, so main and
+  subagent activations never leak into each other.
 - Each subagent gets its own `Session` (own temp dir + socket), a config
   snapshot, and a rendered system prompt/sandbox taken at spawn time, so later
   main-agent settings changes do not leak into running or follow-up subagent
@@ -2326,7 +2450,9 @@ cannot cover it.
   editing (keeping the next turn focused, e.g. dropping failed tool calls and
   dead ends) alongside the guarantees (valid edits adopted, malformed edits
   rejected and reverted, system prompt/tool definitions immutable) and gives no
-  prescriptive pruning advice or editing recipe. Lengthy mechanics prose — the
+  prescriptive pruning advice or editing recipe. The host-side escape-hatch
+  contract lists the `brokk ctl` methods including `brokk ctl compact` with
+  `--list`/`--help` and the exit codes. Lengthy mechanics prose — the
   status-meter format, working-context/compaction details, and skills
   activation details — lives in the harness initial-context message instead of
   the always-on system prompt. Project instructions and the skill catalog are
@@ -2546,6 +2672,20 @@ busy glow.
   payload snapshot).
 - bash execution/output capture (inline boundary, pointer, 64 MiB cap).
 - sandbox argv and real bwrap runs where available.
+- D-Bus proxy behavior against an in-process fake host bus
+  (`src/dbus_proxy.rs` tests): auth/Hello/AddMatch handling, Secret Service
+  confinement and denial of out-of-scope calls or bus plumbing, no secret
+  leakage in errors, and socket cleanup.
+- keyring sandbox construction and clone behavior (`src/sandbox.rs` tests):
+  default-off adds no mount/env/proxy, explicit vs. host bus resolution and
+  fail-closed validation/reachability errors naming config keys, fixed
+  in-sandbox path/ro-bind ordering/forced env, allowlist non-override,
+  unsafe-posture ignore, and clone/mount/argv retention across
+  `with_socket_override` (including proxy lifetime across clones).
+- keyring settings rebuild and failure cleanup (`src/tui/controller.rs` tests):
+  rebuilding the sandbox when either keyring field changes, old-proxy lifetime
+  for a frozen clone, socket cleanup when disabled, and failed resolution
+  reporting without persisting.
 - provider adapters against fixture SSE events.
 - prompt renderer snapshots.
 - skill loader (collision, malformed, rescan).

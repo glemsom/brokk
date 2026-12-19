@@ -51,6 +51,8 @@ pub enum Target {
     AddExtra,
     /// Forward the host SSH agent into the sandbox.
     ForwardSshAgent,
+    /// Forward the host session bus keyring through the scoped proxy.
+    ForwardKeyring,
     SkillsEnabled,
     /// `AGENTS.md` project-instruction toggle.
     InstructionsEnabled,
@@ -154,6 +156,7 @@ impl SettingsPane {
         targets.extend([
             Target::AddExtra,
             Target::ForwardSshAgent,
+            Target::ForwardKeyring,
             Target::SkillsEnabled,
             Target::InstructionsEnabled,
             Target::ManageColors,
@@ -254,6 +257,10 @@ impl SettingsPane {
                 self.config.sandbox.forward_ssh_agent = !self.config.sandbox.forward_ssh_agent;
                 self.error = None;
             }
+            Target::ForwardKeyring => {
+                self.config.sandbox.forward_keyring = !self.config.sandbox.forward_keyring;
+                self.error = None;
+            }
             Target::SkillsEnabled => {
                 self.config.skills.enabled = !self.config.skills.enabled;
                 self.error = None;
@@ -306,6 +313,7 @@ impl SettingsPane {
             Target::AddExtra => self.begin_edit(TextTarget::ExtraPath),
             Target::WireFormat
             | Target::ForwardSshAgent
+            | Target::ForwardKeyring
             | Target::SkillsEnabled
             | Target::InstructionsEnabled
             | Target::ManageColors
@@ -828,6 +836,16 @@ impl SettingsPane {
             },
             false,
         ));
+        rows.push(field(
+            Target::ForwardKeyring,
+            "keyring",
+            if self.config.sandbox.forward_keyring {
+                "forwarded · Secret Service secrets readable".to_string()
+            } else {
+                "off · sandbox cannot reach keyring".to_string()
+            },
+            false,
+        ));
         rows.push(header("Features"));
         rows.push(field(
             Target::SkillsEnabled,
@@ -1105,6 +1123,13 @@ mod tests {
         pane.handle_key(plain(KeyCode::Enter));
         assert!(!pane.config().sandbox.forward_ssh_agent);
 
+        navigate_to(&mut pane, Target::ForwardKeyring);
+        assert!(!pane.config().sandbox.forward_keyring);
+        pane.handle_key(plain(KeyCode::Right));
+        assert!(pane.config().sandbox.forward_keyring);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.config().sandbox.forward_keyring);
+
         navigate_to(&mut pane, Target::Vision);
         pane.handle_key(plain(KeyCode::Enter));
         assert!(!pane.config().provider.vision);
@@ -1257,6 +1282,23 @@ mod tests {
         assert!(text.contains("BROKK_SETTINGS_TEST_SECRET"), "{text}");
         assert!(text.contains("never"), "{text}");
         assert!(!text.contains("sk-live-should-never-render"), "{text}");
+    }
+
+    #[test]
+    fn keyring_toggle_wording_names_the_grant_without_overselling() {
+        let mut pane = SettingsPane::new(&Config::default());
+        let off = draw(&mut pane, 120, 35);
+        assert!(off.contains("keyring"), "{off}");
+        assert!(off.contains("off · sandbox cannot reach keyring"), "{off}");
+
+        navigate_to(&mut pane, Target::ForwardKeyring);
+        pane.handle_key(plain(KeyCode::Enter));
+        let on = draw(&mut pane, 120, 35);
+        assert!(
+            on.contains("forwarded · Secret Service secrets readable"),
+            "{on}"
+        );
+        assert!(!on.to_ascii_lowercase().contains("gh auth"), "{on}");
     }
 
     #[test]

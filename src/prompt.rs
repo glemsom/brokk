@@ -405,6 +405,7 @@ mod tests {
             "brokk ctl notify",
             "brokk ctl subagent",
             "brokk ctl skill",
+            "brokk ctl compact",
             "Exit codes: `0` ok",
             "bounds writes, not reads",
             "on-disk secrets",

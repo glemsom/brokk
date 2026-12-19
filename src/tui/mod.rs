@@ -49,10 +49,10 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use unicode_width::UnicodeWidthStr;
 
-use crate::agent::{AgentEvent, AgentParams, AgentRuntime, ProviderFactory};
+use crate::agent::{AgentEvent, AgentParams, AgentRuntime, CompactionHandle, ProviderFactory};
 use crate::attachment::{self, Attachment, AttachmentOrigin, KittyClipboardAssembler};
 use crate::config::{AutoCloseMode, Config, GraphicsMode, MotionMode};
 use crate::sandbox::{Posture, Sandbox};
@@ -114,6 +114,9 @@ pub struct TuiDeps {
     /// main session and subagents, so the rail can record each invocation on
     /// its owning tab. `None` in tests.
     pub skill_invocations: Option<mpsc::UnboundedReceiver<SkillInvocation>>,
+    /// Optional bridge for `brokk ctl compact` requests from the main session
+    /// and subagents, routed by session id to the owning tab. `None` in tests.
+    pub compact_requests: Option<mpsc::UnboundedReceiver<crate::ctl::CompactRequest>>,
     /// Shared skill loader; the composer picker rescans it on open.
     pub skills: Arc<RwLock<SkillLoader>>,
     /// The session's `AGENTS.md` files, loaded once at startup.
@@ -406,6 +409,12 @@ fn transcript_hover_range_for(
     (start < end).then_some((row, start, end))
 }
 
+struct PendingCompactReply {
+    reply: oneshot::Sender<Result<String, String>>,
+    notice: Option<String>,
+    error: Option<String>,
+}
+
 /// The live TUI state.
 pub struct App {
     /// Shared dependencies, retained for settings/model changes.
@@ -472,6 +481,8 @@ pub struct App {
     /// Tabs asked to close while their turn was still running. They are removed
     /// when that turn settles; main is never added here.
     closing_tabs: HashSet<TabId>,
+    /// `brokk ctl compact` replies waiting for their compaction's `Done` event.
+    compact_replies: HashMap<TabId, PendingCompactReply>,
     pub status: Option<StatusLine>,
     /// Capped subagent completion/failure toasts.
     pub toasts: ToastStack,
@@ -529,6 +540,7 @@ impl App {
             agent_name: "main".to_string(),
             posture: deps.sandbox_posture.clone(),
             ssh_forwarding: deps.sandbox.forwards_ssh_agent(),
+            keyring_forwarding: deps.sandbox.forwards_keyring(),
             workspace: deps.workspace.clone(),
             git_branch: crate::tui::trust_panel::read_git_branch(&deps.workspace),
             instructions: Vec::new(),
@@ -585,6 +597,7 @@ impl App {
             tab_hitboxes: Vec::new(),
             subagent_tabs: HashMap::new(),
             closing_tabs: HashSet::new(),
+            compact_replies: HashMap::new(),
             status: None,
             toasts: ToastStack::new(),
             mission_card_rects: Vec::new(),
@@ -797,6 +810,7 @@ impl App {
             agent_name: snapshot.name.to_string(),
             posture: shared.posture.clone(),
             ssh_forwarding: shared.ssh_forwarding,
+            keyring_forwarding: shared.keyring_forwarding,
             workspace: shared.workspace.clone(),
             git_branch: shared.git_branch.clone(),
             instructions: shared.instructions.clone(),
@@ -1072,6 +1086,11 @@ impl App {
         if self.tabs[index].is_main() || self.tabs.len() <= 1 {
             return None;
         }
+        if let Some(pending) = self.compact_replies.remove(&id) {
+            let _ = pending.reply.send(Err(
+                "agent tab closed before compaction finished".to_string()
+            ));
+        }
         let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
         let removed = self.tabs.remove(index);
         self.subagent_tabs.retain(|_, tab_id| *tab_id != id);
@@ -1116,6 +1135,49 @@ impl App {
     pub fn note_skill_invoked(&mut self, name: impl Into<String>, source: &str) {
         if let Some(main) = self.tabs.first_mut() {
             main.session_mut().note_skill(name, source);
+        }
+    }
+
+    /// Routes one `brokk ctl compact` request to the tab owning its session.
+    pub(crate) fn handle_compact_request(
+        &mut self,
+        request: crate::ctl::CompactRequest,
+        ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
+    ) {
+        let Some(index) = self.tabs.iter().position(|tab| {
+            let snapshot = tab.transcript_snapshot();
+            !snapshot.telemetry().session_id.is_empty()
+                && snapshot.telemetry().session_id == request.session_id
+        }) else {
+            let _ = request.reply.send(Err(format!(
+                "no live agent tab for session {}",
+                request.session_id
+            )));
+            return;
+        };
+        let id = self.tabs[index].id;
+        match self.start_compaction_in(id, ui_tx) {
+            Ok(()) => {
+                self.compact_replies.insert(
+                    id,
+                    PendingCompactReply {
+                        reply: request.reply,
+                        notice: None,
+                        error: None,
+                    },
+                );
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.tabs[index]
+                    .session_mut()
+                    .push_block(BlockKind::Error, message.clone());
+                if index == self.active_tab {
+                    self.scroll_to_end();
+                    self.set_status(message.clone(), Duration::from_secs(5));
+                }
+                let _ = request.reply.send(Err(message));
+            }
         }
     }
 
@@ -1621,6 +1683,66 @@ impl App {
         result
     }
 
+    /// Runs manual context compaction on the active tab.
+    pub(crate) fn start_compaction(
+        &mut self,
+        ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
+    ) -> anyhow::Result<()> {
+        let id = self.active().id;
+        self.start_compaction_in(id, ui_tx)
+    }
+
+    /// Starts manual compaction in one tab.
+    pub(crate) fn start_compaction_in(
+        &mut self,
+        id: TabId,
+        ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
+    ) -> anyhow::Result<()> {
+        let Some(index) = self.tab_index(id) else {
+            anyhow::bail!("cannot compact: unknown tab {id:?}");
+        };
+        if self.tabs[index].is_busy() {
+            anyhow::bail!("cannot compact: an agent turn or compaction is already running");
+        }
+        self.ensure_runtime(index);
+        let catalog = self
+            .deps
+            .skills
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .catalog();
+        let runtime = self.tabs[index]
+            .transcript_snapshot()
+            .runtime()
+            .cloned()
+            .expect("runtime was just ensured");
+        runtime.set_skill_catalog(catalog);
+        let handle = runtime
+            .spawn_compaction()
+            .map_err(|error| anyhow::anyhow!("cannot compact: {error}"))?;
+        self.tabs[index]
+            .session_mut()
+            .admit_compaction(handle.cancel.clone());
+        self.chrome_interrupted = false;
+        if index == self.active_tab {
+            self.set_status("compacting…", Duration::from_secs(2));
+        }
+
+        let tx = ui_tx.clone();
+        let CompactionHandle {
+            mut events, join, ..
+        } = handle;
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if tx.send((id, event)).is_err() {
+                    break;
+                }
+            }
+            let _ = join.await;
+        });
+        Ok(())
+    }
+
     /// Starts a turn in a specific tab identified by stable identity (queued
     /// dispatches, subagent tabs).
     pub fn start_turn_in(
@@ -1757,13 +1879,47 @@ impl App {
             .transcript_snapshot()
             .runtime()
             .map(AgentRuntime::turns_used);
+        let compact_notice = match &event {
+            AgentEvent::Notice(message)
+                if message.starts_with(crate::working_context::COMPACTION_NOTICE_PREFIX) =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        };
+        let compact_error = match &event {
+            AgentEvent::Error(message) => Some(message.clone()),
+            _ => None,
+        };
+        let is_done = matches!(event, AgentEvent::Done);
         let outcome =
             self.tabs[index]
                 .session_mut()
                 .apply_event(event, Instant::now(), runtime_turns);
-        if outcome.turn_finished && self.closing_tabs.contains(&id) {
-            // The cancelled turn settled: remove the tab now and skip the
-            // normal completion path so no queued follow-up can be dispatched.
+        if let Some(pending) = self.compact_replies.get_mut(&id) {
+            if let Some(notice) = compact_notice {
+                pending.notice = Some(notice);
+            }
+            if let Some(error) = compact_error {
+                pending.error = Some(error);
+            }
+        }
+        if is_done {
+            if let Some(pending) = self.compact_replies.remove(&id) {
+                let result = match pending.error {
+                    Some(error) => Err(error),
+                    None => Ok(pending
+                        .notice
+                        .unwrap_or_else(|| "context compacted".to_string())),
+                };
+                let _ = pending.reply.send(result);
+            }
+        }
+        if (outcome.turn_finished || outcome.compaction_finished) && self.closing_tabs.contains(&id)
+        {
+            // The cancelled turn or compaction settled: remove the tab now and
+            // skip the normal completion path so no queued follow-up can be
+            // dispatched.
             self.remove_tab(id);
             return;
         }
@@ -1837,16 +1993,18 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
     // yet, but recording the clear here keeps the startup path on the same
     // revalidation rule as later resizes and explicit clears.
     app.note_full_screen_clear();
-    let mut subagent_events = app.deps.subagent_events.take();
-    let mut skill_invocations = app.deps.skill_invocations.take();
+    let mut external = ExternalEvents {
+        subagent_events: app.deps.subagent_events.take(),
+        skill_invocations: app.deps.skill_invocations.take(),
+        compact_requests: app.deps.compact_requests.take(),
+    };
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
     let result = event_loop(
         &mut terminal,
         &mut app,
         &ui_tx,
         &mut ui_rx,
-        &mut subagent_events,
-        &mut skill_invocations,
+        &mut external,
         &mut guard,
     )
     .await;
@@ -1857,6 +2015,22 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
 type UiEvents = mpsc::UnboundedReceiver<(TabId, AgentEvent)>;
 type SubagentEvents = mpsc::UnboundedReceiver<SubagentUiEvent>;
 type SkillInvocations = mpsc::UnboundedReceiver<SkillInvocation>;
+type CompactRequests = mpsc::UnboundedReceiver<crate::ctl::CompactRequest>;
+
+struct ExternalEvents {
+    subagent_events: Option<SubagentEvents>,
+    skill_invocations: Option<SkillInvocations>,
+    compact_requests: Option<CompactRequests>,
+}
+
+async fn next_compact_request(
+    rx: &mut Option<CompactRequests>,
+) -> Option<crate::ctl::CompactRequest> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
 
 async fn next_subagent_event(rx: &mut Option<SubagentEvents>) -> Option<SubagentUiEvent> {
     match rx {
@@ -1912,8 +2086,7 @@ async fn event_loop(
     app: &mut App,
     ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ui_rx: &mut UiEvents,
-    subagent_rx: &mut Option<SubagentEvents>,
-    skill_rx: &mut Option<SkillInvocations>,
+    external: &mut ExternalEvents,
     guard: &mut TerminalGuard,
 ) -> anyhow::Result<()> {
     let mut terminal_events = EventStream::new();
@@ -1968,7 +2141,7 @@ async fn event_loop(
                     app.dispatch_pending(ui_tx);
                 }
             }
-            maybe = next_subagent_event(subagent_rx) => {
+            maybe = next_subagent_event(&mut external.subagent_events) => {
                 if let Some(event) = maybe {
                     if let Some(finished) = app.apply_subagent_event(event) {
                         let now = Instant::now();
@@ -1977,7 +2150,7 @@ async fn event_loop(
                     app.dispatch_pending(ui_tx);
                 }
             }
-            maybe = next_skill_invocation(skill_rx) => {
+            maybe = next_skill_invocation(&mut external.skill_invocations) => {
                 if let Some(invocation) = maybe {
                     // Model-initiated `brokk ctl skill`; route to the tab whose
                     // session invoked it (main or a subagent).
@@ -1986,6 +2159,11 @@ async fn event_loop(
                         invocation.name,
                         &invocation.source,
                     );
+                }
+            }
+            maybe = next_compact_request(&mut external.compact_requests) => {
+                if let Some(request) = maybe {
+                    app.handle_compact_request(request, ui_tx);
                 }
             }
             _ = tick.tick() => {}
@@ -3108,6 +3286,19 @@ fn render_queue_chip(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
 }
 
+/// Reserved main-tab slash command that runs manual context compaction.
+pub const COMPACT_COMMAND: &str = "/compact";
+
+/// Whether composer text is exactly the reserved `/compact` command.
+pub(crate) fn is_compact_command(text: &str) -> bool {
+    text.trim() == COMPACT_COMMAND
+}
+
+/// Whether a `/` picker query names the reserved `/compact` command.
+pub(crate) fn is_compact_picker_query(query: &str) -> bool {
+    COMPACT_COMMAND.strip_prefix('/') == Some(query.trim())
+}
+
 /// Parses `/<name> trailing text` into the name and trailing arguments.
 ///
 /// Returns `None` for anything that does not start with a non-empty skill name
@@ -3188,6 +3379,7 @@ mod tests {
             system_prompt: "You are Brokk.".to_string(),
             subagent_events: None,
             skill_invocations: None,
+            compact_requests: None,
             skills,
             instructions: crate::instructions::InstructionSet::default(),
             config_path: None,
@@ -3245,6 +3437,7 @@ mod tests {
             system_prompt: "You are Brokk.".to_string(),
             subagent_events: None,
             skill_invocations: None,
+            compact_requests: None,
             skills: Arc::new(RwLock::new(loader)),
             instructions: crate::instructions::InstructionSet::default(),
             config_path: None,
@@ -3290,6 +3483,7 @@ mod tests {
             system_prompt: "You are Brokk.".to_string(),
             subagent_events: None,
             skill_invocations: None,
+            compact_requests: None,
             skills: Arc::new(RwLock::new(loader)),
             instructions: crate::instructions::InstructionSet::default(),
             config_path: None,
@@ -5442,6 +5636,60 @@ mod tests {
     }
 
     #[test]
+    fn typing_slash_compact_through_the_picker_dispatches_manual_compaction() {
+        let mut app = app_with_fixture_skill();
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.input.picker.open);
+        for ch in "compact".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::Compact);
+        assert!(!app.input.picker.open);
+        assert!(app.composer.is_empty());
+        assert!(app.tabs[0]
+            .transcript_snapshot()
+            .blocks
+            .iter()
+            .all(|block| block.kind != BlockKind::User));
+
+        app.handle_paste("/compact");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+            AppAction::Compact
+        );
+        assert!(app.composer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn compact_while_busy_surfaces_error_without_queueing_or_prompting() {
+        let mut app = sample_app();
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
+        app.handle_paste("/compact");
+
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(action, AppAction::Compact);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert_eq!(app.finish_command(action, &tx), AppAction::None);
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 0);
+        assert!(app.composer.is_empty());
+        assert!(app.tabs[0]
+            .transcript_snapshot()
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::Error && block.body.contains("already running")));
+        assert!(app.tabs[0]
+            .transcript_snapshot()
+            .blocks
+            .iter()
+            .all(|block| block.kind != BlockKind::User));
+    }
+
+    #[test]
     fn workspace_overrides_are_marked_in_the_picker() {
         let mut app = app_with_override_skill();
         app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
@@ -5466,6 +5714,64 @@ mod tests {
 
         let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(action, AppAction::Submit("/deploy fix".to_string()));
+    }
+
+    #[test]
+    fn compact_on_a_subagent_tab_is_ordinary_text_even_while_busy() {
+        let mut app = app_with_fixture_skill();
+        let info = subagent_info(&app, "job-compact-slash", "follow up");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        app.activate_tab(1);
+        app.tabs[1].session_mut().set_cancel_for_test(None);
+
+        for ch in "/compact".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(!app.input.picker.open, "subagent tabs have no skill picker");
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, AppAction::Submit("/compact".to_string()));
+        assert!(app.tabs[1]
+            .transcript_snapshot()
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::User && block.body == "/compact"));
+
+        let info = subagent_info(&app, "job-compact-busy", "busy follow up");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        app.activate_tab(2);
+        app.handle_paste("/compact");
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, AppAction::None);
+        assert_eq!(app.tabs[2].transcript_snapshot().queued_count(), 1);
+        assert_eq!(
+            app.tabs[2]
+                .transcript_snapshot()
+                .queued_front()
+                .unwrap()
+                .text,
+            "/compact"
+        );
+    }
+
+    #[test]
+    fn picker_tab_does_not_override_compact_navigation_but_enter_does() {
+        let mut app = app_with_fixture_skill();
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "compact".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let tab = app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+        assert_ne!(tab, AppAction::Compact);
+        assert_ne!(app.composer.text(), "");
+
+        let mut app = app_with_fixture_skill();
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "compact".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let enter = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(enter, AppAction::Compact);
+        assert!(!app.input.picker.open);
     }
 
     #[test]
@@ -5506,6 +5812,513 @@ mod tests {
             app.active_trust().telemetry.skills,
             vec![("deploy".to_string(), 'W')]
         );
+    }
+
+    struct SummaryOnlyProvider {
+        requests: Mutex<Vec<ProviderRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for SummaryOnlyProvider {
+        fn name(&self) -> &str {
+            "summary-only"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+            let _ = tx
+                .send(Ok(StreamEvent::TextDelta(
+                    "## Task state\nContinue the long task.".to_string(),
+                )))
+                .await;
+            let _ = tx
+                .send(Ok(StreamEvent::Usage(crate::provider::Usage {
+                    input_tokens: 12,
+                    output_tokens: 3,
+                    cached_tokens: None,
+                })))
+                .await;
+            let _ = tx.send(Ok(StreamEvent::Done)).await;
+            Ok(())
+        }
+    }
+
+    fn large_context_block(lines: usize) -> String {
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa\n".repeat(lines)
+    }
+
+    #[tokio::test]
+    async fn slash_compact_command_renders_notice_and_trust_usage() {
+        let provider = Arc::new(SummaryOnlyProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut deps = fixed_deps();
+        let factory_provider = provider.clone();
+        deps.provider_factory =
+            Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+        let mut app = App::new(deps);
+        app.ensure_runtime(0);
+        let runtime = app.tabs[0]
+            .transcript_snapshot()
+            .runtime()
+            .cloned()
+            .unwrap();
+        runtime.inject_user_message(format!("old {}", large_context_block(1200)));
+        runtime.inject_user_message(format!("recent {}", large_context_block(600)));
+
+        app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "compact".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, AppAction::Compact);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert_eq!(app.finish_command(action, &tx), AppAction::None);
+
+        let mut saw_done = false;
+        while !saw_done {
+            let (id, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("compaction event timed out")
+                .expect("event stream closed");
+            saw_done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(id, event);
+        }
+
+        let blocks = &app.tabs[0].transcript_snapshot().blocks;
+        assert!(blocks.iter().any(|block| block.kind == BlockKind::Notice
+            && block.body.starts_with("last-resort compaction: ")));
+        assert!(blocks.iter().all(|block| block.kind != BlockKind::User));
+        let telemetry = app.active_trust().telemetry;
+        assert_eq!(telemetry.tokens_in, 12);
+        assert_eq!(telemetry.tokens_out, 3);
+        assert_eq!(telemetry.context_used, 0);
+        assert_eq!(telemetry.turns_used, 0);
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ctl_compact_request_runs_guarded_path_and_replies_after_done() {
+        let provider = Arc::new(SummaryOnlyProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut deps = fixed_deps();
+        let factory_provider = provider.clone();
+        deps.provider_factory =
+            Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+        let mut app = App::new(deps);
+        app.ensure_runtime(0);
+        let runtime = app.tabs[0]
+            .transcript_snapshot()
+            .runtime()
+            .cloned()
+            .unwrap();
+        runtime.inject_user_message(format!("old {}", large_context_block(1200)));
+        runtime.inject_user_message(format!("recent {}", large_context_block(600)));
+        let session_id = app.tabs[0]
+            .transcript_snapshot()
+            .telemetry()
+            .session_id
+            .clone();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+
+        app.handle_compact_request(
+            crate::ctl::CompactRequest {
+                session_id,
+                reply: reply_tx,
+            },
+            &tx,
+        );
+
+        let mut saw_done = false;
+        while !saw_done {
+            let (id, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("compaction event timed out")
+                .expect("event stream closed");
+            saw_done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(id, event);
+        }
+        let notice = tokio::time::timeout(Duration::from_secs(5), &mut reply_rx)
+            .await
+            .expect("ctl reply timed out")
+            .unwrap()
+            .unwrap();
+        assert!(notice.starts_with("last-resort compaction: "), "{notice}");
+        let history = runtime.history();
+        assert!(history[0]
+            .content
+            .starts_with(crate::compaction::SUMMARY_PREFIX.as_str()));
+        assert!(history
+            .iter()
+            .any(|message| message.content.starts_with("recent ")));
+        assert!(!history
+            .iter()
+            .any(|message| message.content.starts_with("old ")));
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        assert!(provider.requests.lock().unwrap()[0].tools.is_empty());
+        let blocks = &app.tabs[0].transcript_snapshot().blocks;
+        assert!(blocks.iter().any(|block| block.kind == BlockKind::Notice
+            && block.body.starts_with("last-resort compaction: ")));
+        let telemetry = app.tabs[0].transcript_snapshot().telemetry();
+        assert_eq!(telemetry.tokens_in, 12);
+        assert_eq!(telemetry.tokens_out, 3);
+        assert_eq!(telemetry.turns_used, 0);
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 0);
+        let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
+        assert!(
+            transcript.contains("\"type\":\"context_compacted\""),
+            "{transcript}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ctl_compact_request_failure_and_busy_reply_method_errors() {
+        let provider = Arc::new(SummaryOnlyProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut deps = fixed_deps();
+        let factory_provider = provider.clone();
+        deps.provider_factory =
+            Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+        let mut app = App::new(deps);
+        app.ensure_runtime(0);
+        let runtime = app.tabs[0]
+            .transcript_snapshot()
+            .runtime()
+            .cloned()
+            .unwrap();
+        runtime.inject_user_message("too short to compact".to_string());
+        let before = runtime.history();
+        let session_id = app.tabs[0]
+            .transcript_snapshot()
+            .telemetry()
+            .session_id
+            .clone();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        app.handle_compact_request(
+            crate::ctl::CompactRequest {
+                session_id: session_id.clone(),
+                reply: reply_tx,
+            },
+            &tx,
+        );
+        let mut saw_done = false;
+        while !saw_done {
+            let (id, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("compaction event timed out")
+                .expect("event stream closed");
+            saw_done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(id, event);
+        }
+        let error = tokio::time::timeout(Duration::from_secs(5), &mut reply_rx)
+            .await
+            .expect("ctl reply timed out")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("no safe compaction cut point"), "{error}");
+        assert_eq!(runtime.history(), before);
+        assert!(provider.requests.lock().unwrap().is_empty());
+        let errors: Vec<String> = app.tabs[0]
+            .transcript_snapshot()
+            .blocks
+            .iter()
+            .filter(|block| block.kind == BlockKind::Error)
+            .map(|block| block.body.clone())
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0], error, "single clean failure diagnostic");
+
+        app.tabs[0]
+            .session_mut()
+            .set_cancel_for_test(Some(CancellationToken::new()));
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        app.handle_compact_request(
+            crate::ctl::CompactRequest {
+                session_id,
+                reply: reply_tx,
+            },
+            &tx,
+        );
+        let busy = tokio::time::timeout(Duration::from_secs(5), &mut reply_rx)
+            .await
+            .expect("busy ctl reply timed out")
+            .unwrap()
+            .unwrap_err();
+        assert!(busy.contains("already running"), "{busy}");
+        assert!(!busy.contains("compaction failed:"), "{busy}");
+        assert!(busy.starts_with("cannot compact:"), "{busy}");
+        assert_eq!(runtime.history(), before);
+        let errors: Vec<String> = app.tabs[0]
+            .transcript_snapshot()
+            .blocks
+            .iter()
+            .filter(|block| block.kind == BlockKind::Error)
+            .map(|block| block.body.clone())
+            .collect();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(
+            errors[1], busy,
+            "busy render and ctl reply stay one message"
+        );
+        assert_eq!(app.status.as_ref().unwrap().text, busy);
+    }
+
+    #[tokio::test]
+    async fn compaction_done_does_not_drain_a_queued_message_or_count_as_a_turn() {
+        let provider = Arc::new(SummaryOnlyProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut deps = fixed_deps();
+        let factory_provider = provider.clone();
+        deps.provider_factory =
+            Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+        let mut app = App::new(deps);
+        app.ensure_runtime(0);
+        let runtime = app.tabs[0]
+            .transcript_snapshot()
+            .runtime()
+            .cloned()
+            .unwrap();
+        runtime.inject_user_message(format!("old {}", large_context_block(1200)));
+        runtime.inject_user_message(format!("recent {}", large_context_block(600)));
+        app.tabs[0]
+            .session_mut()
+            .queue_message(QueuedMessage::text("queued follow-up"));
+
+        app.handle_paste("/compact");
+        let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(action, AppAction::Compact);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert_eq!(app.finish_command(action, &tx), AppAction::None);
+        assert!(app.tabs[0].is_busy());
+        assert_eq!(app.tabs[0].transcript_snapshot().status, TabStatus::Running);
+
+        let mut saw_done = false;
+        while !saw_done {
+            let (id, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("compaction event timed out")
+                .expect("event stream closed");
+            saw_done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(id, event);
+        }
+
+        assert!(!app.tabs[0].is_busy());
+        assert_eq!(app.tabs[0].transcript_snapshot().status, TabStatus::Idle);
+        assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 1);
+        assert!(app.pending_dispatches.is_empty());
+        assert!(
+            app.tabs[0]
+                .transcript_snapshot()
+                .blocks
+                .iter()
+                .all(|block| block.kind != BlockKind::User
+                    || !block.body.contains("queued follow-up"))
+        );
+        let telemetry = app.tabs[0].transcript_snapshot().telemetry();
+        assert_eq!(telemetry.tokens_in, 12);
+        assert_eq!(telemetry.tokens_out, 3);
+        assert_eq!(telemetry.turns_used, 0);
+        assert_eq!(telemetry.elapsed, None);
+        assert_eq!(telemetry.context_used, 0);
+    }
+
+    #[tokio::test]
+    async fn compact_request_routes_to_subagent_tab_and_done_does_not_auto_close() {
+        let provider = Arc::new(SummaryOnlyProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut deps = fixed_deps();
+        let factory_provider = provider.clone();
+        deps.provider_factory =
+            Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+        let mut app = App::new(deps);
+        let info = subagent_info(&app, "job-compact-subagent", "compact worker");
+        let session_id = info.session_id.clone();
+        let runtime = info.runtime.clone();
+        runtime.inject_user_message(format!("old {}", large_context_block(1200)));
+        runtime.inject_user_message(format!("recent {}", large_context_block(600)));
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        let tab_id = app.tabs[1].id;
+        app.apply_agent_event(tab_id, AgentEvent::Done);
+        app.apply_subagent_event(SubagentUiEvent::Finished {
+            id: "job-compact-subagent".to_string(),
+            state: crate::subagent::JobState::Done,
+        });
+        assert!(app.tabs[1].transcript_snapshot().job_finished());
+        set_auto_close(&mut app, AutoCloseMode::Successful);
+        app.activate_tab(0);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        app.handle_compact_request(
+            crate::ctl::CompactRequest {
+                session_id,
+                reply: reply_tx,
+            },
+            &tx,
+        );
+        assert!(app.tabs[1].is_busy());
+
+        let mut saw_done = false;
+        while !saw_done {
+            let (id, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("compaction event timed out")
+                .expect("event stream closed");
+            assert_eq!(id, tab_id, "subagent compaction events stay on its tab");
+            saw_done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(id, event);
+        }
+        let notice = tokio::time::timeout(Duration::from_secs(5), &mut reply_rx)
+            .await
+            .expect("ctl compact reply timed out")
+            .unwrap()
+            .unwrap();
+        assert!(
+            notice.starts_with(crate::working_context::COMPACTION_NOTICE_PREFIX),
+            "{notice}"
+        );
+        assert_eq!(
+            app.tab_index(tab_id),
+            Some(1),
+            "compaction Done must not trigger auto-close"
+        );
+        assert!(!app.tabs[1].is_busy());
+        assert_eq!(app.tabs[1].transcript_snapshot().status, TabStatus::Done);
+        assert!(app.tabs[1]
+            .transcript_snapshot()
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::Notice && block.body == notice));
+        assert!(app.tabs[0]
+            .transcript_snapshot()
+            .blocks
+            .iter()
+            .all(|block| block.kind != BlockKind::Notice));
+        assert!(runtime
+            .history()
+            .iter()
+            .any(|message| message.content.starts_with("recent ")));
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+
+    struct CancelWaitProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for CancelWaitProvider {
+        fn name(&self) -> &str {
+            "cancel-wait"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            _request: ProviderRequest,
+            _tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            cancel.cancelled().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_a_tab_with_pending_ctl_compact_reply_fails_the_reply_once() {
+        let provider = Arc::new(CancelWaitProvider);
+        let mut deps = fixed_deps();
+        let factory_provider = provider.clone();
+        deps.provider_factory =
+            Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+        let mut app = App::new(deps);
+        let info = subagent_info(&app, "job-compact-close", "close worker");
+        let session_id = info.session_id.clone();
+        let runtime = info.runtime.clone();
+        runtime.inject_user_message(format!("old {}", large_context_block(1200)));
+        runtime.inject_user_message(format!("recent {}", large_context_block(600)));
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        let tab_id = app.tabs[1].id;
+        app.apply_agent_event(tab_id, AgentEvent::Done);
+        app.apply_subagent_event(SubagentUiEvent::Finished {
+            id: "job-compact-close".to_string(),
+            state: crate::subagent::JobState::Done,
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        app.handle_compact_request(
+            crate::ctl::CompactRequest {
+                session_id,
+                reply: reply_tx,
+            },
+            &tx,
+        );
+        assert!(app.tabs[1].is_busy());
+        app.close_tab(tab_id);
+        assert!(app.closing_tabs.contains(&tab_id));
+
+        let mut saw_done = false;
+        while !saw_done {
+            let (id, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("compaction event timed out")
+                .expect("event stream closed");
+            saw_done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(id, event);
+        }
+        let error = tokio::time::timeout(Duration::from_secs(5), &mut reply_rx)
+            .await
+            .expect("ctl compact reply timed out")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("compaction interrupted"), "{error}");
+        assert_eq!(app.tab_index(tab_id), None);
+        assert!(app.closing_tabs.is_empty());
+        assert_eq!(app.tabs.len(), 1);
+    }
+
+    #[test]
+    fn remove_tab_fails_a_pending_ctl_compact_reply() {
+        let mut app = sample_app();
+        let info = subagent_info(&app, "job-compact-remove", "remove worker");
+        app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+        let tab_id = app.tabs[1].id;
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        app.compact_replies.insert(
+            tab_id,
+            PendingCompactReply {
+                reply: reply_tx,
+                notice: None,
+                error: None,
+            },
+        );
+
+        app.remove_tab(tab_id).unwrap();
+
+        let error = reply_rx
+            .try_recv()
+            .expect("reply sent on removal")
+            .unwrap_err();
+        assert_eq!(error, "agent tab closed before compaction finished");
     }
 
     #[test]

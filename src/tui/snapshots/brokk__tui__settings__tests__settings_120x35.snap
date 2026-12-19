@@ -19,6 +19,7 @@ expression: text
                 │  none configured                                                                     │                
                 │  add path                Enter an absolute path · Del removes                        │                
                 │  SSH agent               off · sandbox cannot reach agent keys                       │                
+                │  keyring                 off · sandbox cannot reach keyring                          │                
                 │── Features ──                                                                        │                
                 │  skills                  enabled                                                     │                
                 │  AGENTS.md               enabled · read at startup                                   │                

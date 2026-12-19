@@ -23,6 +23,18 @@
 //! [`Posture::Unsafe`] posture ignores the setting: the host environment,
 //! including any host `SSH_AUTH_SOCK`, is inherited naturally.
 //!
+//! Keyring forwarding is opt-in (`config.sandbox.forward_keyring`). When
+//! enabled for the bubblewrap posture, Brokk starts a scoped D-Bus proxy on a
+//! host socket under the session temp dir, read-only-binds it at the fixed
+//! path [`SANDBOX_KEYRING`] on the `/run` tmpfs before the read-only remount,
+//! and forces `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/brokk/dbus.sock` inside
+//! the sandbox. The refcounted proxy handle is shared across clones of this
+//! sandbox and stays alive until the last clone drops. See the Keyring
+//! forwarding section of `docs/architecture.md` for the scope, config and
+//! validation contract, and the diagnostic note that sandboxed `gh` auth
+//! failures/401s usually mean the session bus is unreachable (re-running
+//! `gh auth login` will not fix it).
+//!
 //! `--yolo-unsafe` selects [`Posture::Unsafe`] for the whole session: commands
 //! run as the user with the user's environment, still with `TMPDIR`/`TEMP`/`TMP`
 //! pointed at the session temp dir. Only the *sandbox* environment is
@@ -36,10 +48,13 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use tokio::process::Command;
 
 use crate::config::{Config, SandboxConfig};
+use crate::dbus_proxy::{validate_host_bus_address, DbusProxy, DbusProxyHandle};
 use crate::error::{Error, Result};
 
 /// Default per-`bash`-call timeout, in seconds.
@@ -66,6 +81,12 @@ pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
 /// fixed short path, so `SSH_AUTH_SOCK` is stable regardless of where the
 /// host agent lives.
 pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
+
+/// Fixed in-sandbox path where the scoped Secret Service D-Bus proxy is bound.
+///
+/// Bound read-only on the `/run` tmpfs before the read-only remount; when
+/// keyring forwarding is on, `DBUS_SESSION_BUS_ADDRESS` names this path.
+pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
 
 /// Host tools verified at startup, in the order the system prompt lists them.
 pub const REQUIRED_HOST_TOOLS: &[&str] = &[
@@ -176,6 +197,10 @@ pub struct Sandbox {
     socket_override: Option<PathBuf>,
     /// Host SSH agent to expose inside the sandbox, when forwarding is enabled.
     ssh_forward: Option<SshForward>,
+    /// Host session bus to expose through the scoped proxy, when enabled.
+    keyring_forward: Option<KeyringForward>,
+    /// Running D-Bus proxy shared by clones for the sandbox's lifetime.
+    keyring_proxy: Option<Arc<DbusProxyHandle>>,
 }
 
 impl Sandbox {
@@ -278,17 +303,30 @@ impl Sandbox {
             session_tmp: session_tmp.to_path_buf(),
             extras,
         };
-        // The unsafe posture inherits the host environment naturally; SSH
-        // agent forwarding is a sandbox feature and never applies there.
+        // The unsafe posture inherits the host environment naturally; agent
+        // and keyring forwarding are sandbox features and never apply there.
         let ssh_forward = match posture {
             Posture::Bubblewrap => resolve_ssh_forward(&config.sandbox, host)?,
             Posture::Unsafe => None,
+        };
+        let keyring_forward = match posture {
+            Posture::Bubblewrap => resolve_keyring_forward(&config.sandbox, host)?,
+            Posture::Unsafe => None,
+        };
+        let keyring_proxy = match &keyring_forward {
+            Some(forward) => {
+                let socket_path = next_proxy_socket_path(session_tmp);
+                let handle = DbusProxy::start(&forward.host_bus_address, &socket_path)?;
+                Some(Arc::new(handle))
+            }
+            None => None,
         };
         let env = sandbox_env(
             &config.sandbox.env_allowlist,
             &writable,
             host,
             ssh_forward.as_ref(),
+            keyring_forward.as_ref(),
         );
         let share_net = true;
 
@@ -300,6 +338,7 @@ impl Sandbox {
                 share_net,
                 &env,
                 ssh_forward.as_ref(),
+                keyring_proxy.as_deref(),
             )?,
             Posture::Unsafe => vec!["-lc".into()],
         };
@@ -316,6 +355,8 @@ impl Sandbox {
             env,
             socket_override: None,
             ssh_forward,
+            keyring_forward,
+            keyring_proxy,
         })
     }
 
@@ -345,6 +386,7 @@ impl Sandbox {
                 sandbox.share_net,
                 &sandbox.env,
                 sandbox.ssh_forward.as_ref(),
+                sandbox.keyring_proxy.as_deref(),
             )?;
         }
         Ok(sandbox)
@@ -353,6 +395,12 @@ impl Sandbox {
     /// Whether the sandbox exposes a host SSH agent at [`SANDBOX_SSH_AGENT`].
     pub fn forwards_ssh_agent(&self) -> bool {
         self.ssh_forward.is_some()
+    }
+
+    /// Whether the sandbox exposes a scoped host keyring proxy at
+    /// [`SANDBOX_KEYRING`].
+    pub fn forwards_keyring(&self) -> bool {
+        self.keyring_forward.is_some()
     }
 
     /// Session-wide posture.
@@ -495,6 +543,79 @@ pub(crate) struct SshForward {
     host_socket: PathBuf,
 }
 
+/// A validated host session bus to expose through the scoped keyring proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyringForward {
+    host_bus_address: String,
+}
+
+static NEXT_PROXY_SOCKET: AtomicU64 = AtomicU64::new(1);
+
+/// Unique host-side proxy path under the session temp dir.
+///
+/// Rebuilds can overlap with a previous proxy whose task is still unwinding,
+/// so each proxy gets its own path; a stale cleanup can never unlink its
+/// replacement.
+fn next_proxy_socket_path(session_tmp: &Path) -> PathBuf {
+    let id = NEXT_PROXY_SOCKET.fetch_add(1, Ordering::Relaxed);
+    session_tmp.join(format!("keyring-{id}.sock"))
+}
+
+/// Resolves the host session bus to proxy into the sandbox.
+///
+/// Forwarding requires [`SandboxConfig::forward_keyring`]. When it is on, an
+/// explicit [`SandboxConfig::keyring_bus_address`] is the only source
+/// considered and is never allowed to fall back to the host environment;
+/// otherwise the host `DBUS_SESSION_BUS_ADDRESS` is validated fail-closed with
+/// errors naming the config key and remedies. When the toggle is off,
+/// forwarding is off regardless of the explicit address.
+fn resolve_keyring_forward(
+    sandbox: &SandboxConfig,
+    host: &HashMap<OsString, OsString>,
+) -> Result<Option<KeyringForward>> {
+    if !sandbox.forward_keyring {
+        return Ok(None);
+    }
+    if let Some(explicit) = &sandbox.keyring_bus_address {
+        validate_host_bus_address(explicit).map_err(|reason| {
+            Error::other(format!(
+                "sandbox.keyring_bus_address is unusable: {reason}; set \
+                 sandbox.keyring_bus_address to a reachable Unix session bus address \
+                 (unix:path=/path/to/bus) or unset it"
+            ))
+        })?;
+        return Ok(Some(KeyringForward {
+            host_bus_address: explicit.clone(),
+        }));
+    }
+    let value = match host.get(OsStr::new("DBUS_SESSION_BUS_ADDRESS")) {
+        Some(value) => value.to_str().ok_or_else(|| {
+            Error::other(
+                "sandbox.forward_keyring is enabled but host DBUS_SESSION_BUS_ADDRESS \
+                 is not valid UTF-8; set sandbox.keyring_bus_address, export a valid \
+                 DBUS_SESSION_BUS_ADDRESS on the host, or disable sandbox.forward_keyring",
+            )
+        })?,
+        None => {
+            return Err(Error::other(
+                "sandbox.forward_keyring is enabled but DBUS_SESSION_BUS_ADDRESS is not \
+                 set on the host; set sandbox.keyring_bus_address, export \
+                 DBUS_SESSION_BUS_ADDRESS, or disable sandbox.forward_keyring",
+            ));
+        }
+    };
+    validate_host_bus_address(value).map_err(|reason| {
+        Error::other(format!(
+            "sandbox.forward_keyring is enabled but the host DBUS_SESSION_BUS_ADDRESS \
+             is unusable: {reason}; set sandbox.keyring_bus_address, export a valid \
+             DBUS_SESSION_BUS_ADDRESS on the host, or disable sandbox.forward_keyring"
+        ))
+    })?;
+    Ok(Some(KeyringForward {
+        host_bus_address: value.to_string(),
+    }))
+}
+
 /// Resolves the host SSH agent to forward into the sandbox.
 ///
 /// Returns `None` when forwarding is off: no `ssh_agent_socket` and no
@@ -574,6 +695,7 @@ fn sandbox_env(
     writable: &WritablePaths,
     host: &HashMap<OsString, OsString>,
     ssh_forward: Option<&SshForward>,
+    keyring_forward: Option<&KeyringForward>,
 ) -> Vec<(OsString, OsString)> {
     let mut env = Vec::new();
     let mut seen: Vec<OsString> = Vec::new();
@@ -609,6 +731,16 @@ fn sandbox_env(
         env.push((key.to_os_string(), OsString::from(SANDBOX_SSH_AGENT)));
         seen.push(key.to_os_string());
     }
+    // Forwarding pins the session bus address to the in-sandbox proxy path,
+    // ahead of the allowlist so a host value can never override or leak.
+    if keyring_forward.is_some() {
+        let key = OsStr::new("DBUS_SESSION_BUS_ADDRESS");
+        env.push((
+            key.to_os_string(),
+            OsString::from(format!("unix:path={SANDBOX_KEYRING}")),
+        ));
+        seen.push(key.to_os_string());
+    }
     for name in allowlist {
         if name.is_empty() || name.contains('\0') {
             continue;
@@ -617,10 +749,13 @@ fn sandbox_env(
         if seen.iter().any(|existing| existing == key) {
             continue;
         }
-        // A forwarded SSH agent is never overridden by an allowlisted host
-        // value: the fixed sandbox path wins, and the host socket path must
+        // Forwarded host endpoints are never overridden by an allowlisted
+        // host value: the fixed sandbox paths win, and the host paths must
         // not leak into the sandbox.
         if ssh_forward.is_some() && *name == "SSH_AUTH_SOCK" {
+            continue;
+        }
+        if keyring_forward.is_some() && *name == "DBUS_SESSION_BUS_ADDRESS" {
             continue;
         }
         if let Some(value) = host.get(key) {
@@ -638,6 +773,7 @@ fn bubblewrap_prefix(
     share_net: bool,
     env: &[(OsString, OsString)],
     ssh_forward: Option<&SshForward>,
+    keyring_proxy: Option<&DbusProxyHandle>,
 ) -> Result<Vec<OsString>> {
     let mut args: Vec<OsString> = Vec::new();
 
@@ -667,6 +803,11 @@ fn bubblewrap_prefix(
         push(&mut args, "--ro-bind");
         push(&mut args, &forward.host_socket);
         push(&mut args, SANDBOX_SSH_AGENT);
+    }
+    if let Some(proxy) = keyring_proxy {
+        push(&mut args, "--ro-bind");
+        push(&mut args, proxy.socket_path());
+        push(&mut args, SANDBOX_KEYRING);
     }
     push(&mut args, "--remount-ro");
     push(&mut args, "/run");
@@ -1623,6 +1764,504 @@ mod tests {
         );
         drop(listener);
         drop(host_listener);
+    }
+
+    #[tokio::test]
+    async fn keyring_forwarding_off_by_default_adds_no_mount_env_or_proxy() {
+        let fixture = Fixture::new();
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let argv = sandbox.argv("true");
+
+        assert!(!sandbox.forwards_keyring());
+        assert_eq!(env_value(&argv, "DBUS_SESSION_BUS_ADDRESS"), None);
+        assert!(
+            !argv.iter().any(|arg| arg == SANDBOX_KEYRING),
+            "default-off run still mentions the keyring path: {argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg.contains("dbus") || arg.contains("keyring")),
+            "default-off run still mentions a keyring proxy: {argv:?}"
+        );
+        let entries: Vec<_> = fs::read_dir(&fixture.session_tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "default-off created session files: {entries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn keyring_forwarding_opt_in_binds_the_proxy_at_the_fixed_path_and_forces_env() {
+        let fixture = Fixture::new();
+        let host_bus = fixture._tmp.path().join("session-bus");
+        let _host_listener = unix_listener_at(&host_bus);
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_keyring = true;
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("DBUS_SESSION_BUS_ADDRESS"),
+            OsString::from(format!("unix:path={}", host_bus.display())),
+        );
+
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap();
+        assert!(sandbox.forwards_keyring());
+        let argv = sandbox.argv("true");
+
+        assert_eq!(
+            env_value(&argv, "DBUS_SESSION_BUS_ADDRESS"),
+            Some(format!("unix:path={SANDBOX_KEYRING}").as_str()),
+            "{argv:?}"
+        );
+        let mount_index = argv
+            .windows(3)
+            .position(|window| {
+                window[0] == "--ro-bind"
+                    && window[2] == SANDBOX_KEYRING
+                    && Path::new(&window[1]).starts_with(&fixture.session_tmp)
+            })
+            .unwrap_or_else(|| panic!("missing fixed keyring proxy mount: {argv:?}"));
+        let remount_index = argv
+            .windows(2)
+            .position(|window| window == ["--remount-ro", "/run"])
+            .expect("remount-ro /run");
+        assert!(
+            mount_index < remount_index,
+            "keyring mount must precede --remount-ro /run: {argv:?}"
+        );
+        let proxy_socket = PathBuf::from(&argv[mount_index + 1]);
+        assert!(
+            proxy_socket.exists(),
+            "proxy socket not created: {proxy_socket:?}"
+        );
+
+        drop(sandbox);
+        assert!(
+            !proxy_socket.exists(),
+            "proxy socket survived its last sandbox holder: {proxy_socket:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_keyring_bus_address_wins_and_never_falls_back_to_host_env() {
+        let fixture = Fixture::new();
+        let explicit_bus = fixture._tmp.path().join("explicit-bus");
+        let _explicit_listener = unix_listener_at(&explicit_bus);
+        let host_bus = fixture._tmp.path().join("host-bus");
+        let _host_listener = unix_listener_at(&host_bus);
+        // The host env points at a different live bus: it must be ignored.
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_keyring = true;
+        config.sandbox.keyring_bus_address = Some(format!("unix:path={}", explicit_bus.display()));
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("DBUS_SESSION_BUS_ADDRESS"),
+            OsString::from(format!("unix:path={}", host_bus.display())),
+        );
+
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap();
+        let argv = sandbox.argv("true");
+        assert!(sandbox.forwards_keyring());
+        assert_eq!(
+            env_value(&argv, "DBUS_SESSION_BUS_ADDRESS"),
+            Some(format!("unix:path={SANDBOX_KEYRING}").as_str())
+        );
+        let host_path = host_bus.to_string_lossy().into_owned();
+        assert!(
+            !argv.contains(&host_path),
+            "host bus path leaked despite explicit override: {argv:?}"
+        );
+
+        // An unusable explicit address errors naming the setting and does not
+        // silently use the healthy host bus.
+        config.sandbox.keyring_bus_address = Some("tcp:host=127.0.0.1,port=1234".to_string());
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("sandbox.keyring_bus_address"),
+            "error must name the override setting: {message}"
+        );
+        assert!(
+            message.to_ascii_lowercase().contains("unsupported"),
+            "error should explain the unsupported address: {message}"
+        );
+    }
+
+    #[test]
+    fn keyring_forwarding_without_a_usable_host_bus_fails_actionably() {
+        let fixture = Fixture::new();
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_keyring = true;
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("sandbox.forward_keyring"), "{message}");
+        assert!(message.contains("DBUS_SESSION_BUS_ADDRESS"), "{message}");
+        assert!(message.contains("sandbox.keyring_bus_address"), "{message}");
+
+        let plain = fixture._tmp.path().join("plain.txt");
+        fs::write(&plain, b"not a socket").unwrap();
+        let missing = fixture._tmp.path().join("missing-bus");
+        for (address, needle) in [
+            ("tcp:host=127.0.0.1,port=1234".to_string(), "unsupported"),
+            ("unix:abstract=/tmp/bus".to_string(), "abstract"),
+            ("unix:path=%ZZ".to_string(), "percent"),
+            (format!("unix:path={}", missing.display()), "does not exist"),
+            (
+                format!("unix:path={}", plain.display()),
+                "not a Unix socket",
+            ),
+        ] {
+            let mut host = fixture.host();
+            host.insert(
+                OsString::from("DBUS_SESSION_BUS_ADDRESS"),
+                OsString::from(address),
+            );
+            let error = Sandbox::build(
+                &config,
+                &fixture.workspace,
+                &fixture.session_tmp,
+                Posture::Bubblewrap,
+                &fixture.brokk_exe,
+                &host,
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("sandbox.forward_keyring"),
+                "error must name the config key: {message}"
+            );
+            assert!(
+                message.contains(needle),
+                "error should mention {needle:?}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyring_forwarding_toggle_off_ignores_explicit_bus_address() {
+        let fixture = Fixture::new();
+        let explicit_bus = fixture._tmp.path().join("explicit-bus");
+        let _explicit_listener = unix_listener_at(&explicit_bus);
+        let mut config = fixture.config.clone();
+        config.sandbox.keyring_bus_address = Some(format!("unix:path={}", explicit_bus.display()));
+
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap();
+        let argv = sandbox.argv("true");
+
+        assert!(!sandbox.forwards_keyring());
+        assert_eq!(env_value(&argv, "DBUS_SESSION_BUS_ADDRESS"), None);
+        assert!(!argv.iter().any(|arg| arg == SANDBOX_KEYRING));
+        assert!(fs::read_dir(&fixture.session_tmp).unwrap().next().is_none());
+
+        // Even an invalid explicit address is inert while the toggle is off.
+        let mut config = fixture.config.clone();
+        config.sandbox.keyring_bus_address = Some("not even an address".to_string());
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap();
+        assert!(!sandbox.forwards_keyring());
+    }
+
+    #[test]
+    fn keyring_forwarding_rejects_a_stale_bus_socket_naming_the_config_key() {
+        let fixture = Fixture::new();
+        let stale = fixture._tmp.path().join("stale-bus");
+        {
+            let listener = unix_listener_at(&stale);
+            drop(listener);
+        }
+        assert!(
+            stale.exists(),
+            "stale socket file should remain after listener drop"
+        );
+        let stale_path = stale.to_string_lossy().into_owned();
+        let stale_address = format!("unix:path={stale_path}");
+
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_keyring = true;
+        config.sandbox.keyring_bus_address = Some(stale_address.clone());
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("sandbox.keyring_bus_address"),
+            "stale override error must name the setting: {message}"
+        );
+        assert!(
+            message.to_ascii_lowercase().contains("not reachable")
+                || message.to_ascii_lowercase().contains("connection"),
+            "stale override error should explain unreachability: {message}"
+        );
+        assert!(
+            !message.contains(&stale_address),
+            "stale override error must not leak the raw address: {message}"
+        );
+
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_keyring = true;
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("DBUS_SESSION_BUS_ADDRESS"),
+            OsString::from(stale_address.clone()),
+        );
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("sandbox.forward_keyring"),
+            "stale host bus error must name the config key: {message}"
+        );
+        assert!(
+            !message.contains(&stale_address),
+            "stale host bus error must not leak the raw address: {message}"
+        );
+    }
+
+    #[test]
+    fn keyring_bus_address_rejects_a_non_socket_naming_the_setting() {
+        let fixture = Fixture::new();
+        let plain = fixture._tmp.path().join("plain-bus");
+        fs::write(&plain, b"not a socket").unwrap();
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_keyring = true;
+        config.sandbox.keyring_bus_address = Some(format!("unix:path={}", plain.display()));
+
+        let error = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("sandbox.keyring_bus_address"), "{message}");
+        assert!(message.contains("not a Unix socket"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn keyring_forwarding_prevents_an_allowlisted_host_bus_from_leaking() {
+        let fixture = Fixture::new();
+        let host_bus = fixture._tmp.path().join("session-bus");
+        let _host_listener = unix_listener_at(&host_bus);
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_keyring = true;
+        config
+            .sandbox
+            .env_allowlist
+            .push("DBUS_SESSION_BUS_ADDRESS".to_string());
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("DBUS_SESSION_BUS_ADDRESS"),
+            OsString::from(format!("unix:path={}", host_bus.display())),
+        );
+
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap();
+        let argv = sandbox.argv("true");
+
+        assert_eq!(
+            env_value(&argv, "DBUS_SESSION_BUS_ADDRESS"),
+            Some(format!("unix:path={SANDBOX_KEYRING}").as_str()),
+            "the allowlisted host bus must not override the forced proxy path"
+        );
+        let host_path = host_bus.to_string_lossy().into_owned();
+        assert!(
+            !argv.contains(&host_path),
+            "host bus path leaked into argv: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn keyring_forwarding_off_still_honors_allowlist_unchanged() {
+        let fixture = Fixture::new();
+        let host_bus = fixture._tmp.path().join("session-bus");
+        let _host_listener = unix_listener_at(&host_bus);
+        let mut config = fixture.config.clone();
+        config
+            .sandbox
+            .env_allowlist
+            .push("DBUS_SESSION_BUS_ADDRESS".to_string());
+        let mut host = fixture.host();
+        let host_address = format!("unix:path={}", host_bus.display());
+        host.insert(
+            OsString::from("DBUS_SESSION_BUS_ADDRESS"),
+            OsString::from(&host_address),
+        );
+
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap();
+        let argv = sandbox.argv("true");
+
+        assert!(!sandbox.forwards_keyring());
+        assert_eq!(
+            env_value(&argv, "DBUS_SESSION_BUS_ADDRESS"),
+            Some(host_address.as_str()),
+            "off forwarding must leave allowlist behavior unchanged"
+        );
+        assert!(!argv.iter().any(|arg| arg == SANDBOX_KEYRING));
+    }
+
+    #[tokio::test]
+    async fn socket_override_retains_keyring_proxy_and_mount() {
+        let fixture = Fixture::new();
+        let host_bus = fixture._tmp.path().join("session-bus");
+        let _host_listener = unix_listener_at(&host_bus);
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_keyring = true;
+        let mut host = fixture.host();
+        host.insert(
+            OsString::from("DBUS_SESSION_BUS_ADDRESS"),
+            OsString::from(format!("unix:path={}", host_bus.display())),
+        );
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+        )
+        .unwrap();
+        let proxy_socket = sandbox
+            .argv("true")
+            .windows(3)
+            .find(|window| {
+                window[0] == "--ro-bind"
+                    && window[2] == SANDBOX_KEYRING
+                    && Path::new(&window[1]).starts_with(&fixture.session_tmp)
+            })
+            .map(|window| PathBuf::from(&window[1]))
+            .expect("keyring proxy mount");
+
+        let overridden = sandbox
+            .with_socket_override(&fixture.session_tmp.join("sub.sock"))
+            .unwrap();
+        let argv = overridden.argv("true");
+        assert!(overridden.forwards_keyring());
+        assert_eq!(
+            env_value(&argv, "DBUS_SESSION_BUS_ADDRESS"),
+            Some(format!("unix:path={SANDBOX_KEYRING}").as_str())
+        );
+        assert!(window_contains(
+            &argv,
+            &[
+                "--ro-bind",
+                proxy_socket.to_string_lossy().as_ref(),
+                SANDBOX_KEYRING,
+            ]
+        ));
+
+        drop(sandbox);
+        assert!(
+            proxy_socket.exists(),
+            "override must keep the proxy alive after the original drops"
+        );
+        drop(overridden);
+        assert!(
+            !proxy_socket.exists(),
+            "last holder drop must remove socket"
+        );
+    }
+
+    #[test]
+    fn unsafe_posture_ignores_keyring_forwarding() {
+        let fixture = Fixture::new();
+        let mut config = fixture.config.clone();
+        config.sandbox.forward_keyring = true;
+        config.sandbox.keyring_bus_address = Some("not even an address".to_string());
+        let sandbox = Sandbox::build(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            Posture::Unsafe,
+            &fixture.brokk_exe,
+            &fixture.host(),
+        )
+        .unwrap();
+
+        assert!(!sandbox.forwards_keyring());
+        let argv = sandbox.argv("true");
+        assert!(!argv.iter().any(|arg| arg == SANDBOX_KEYRING));
     }
 
     fn userns_unavailable(stderr: &str) -> bool {

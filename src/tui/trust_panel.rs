@@ -116,6 +116,8 @@ pub struct TrustInfo {
     /// running [`crate::sandbox::Sandbox`] seed and refreshed on every sandbox
     /// rebuild, so the rail cannot disagree with bwrap's argv.
     pub ssh_forwarding: bool,
+    /// Whether the live sandbox exposes the scoped host keyring proxy.
+    pub keyring_forwarding: bool,
     pub workspace: PathBuf,
     /// Git branch, or `—` when unavailable.
     pub git_branch: String,
@@ -156,27 +158,30 @@ impl TrustInfo {
         self.posture.eq_ignore_ascii_case("bubblewrap")
     }
 
-    /// The posture line shown in the card. SSH agent forwarding is named
-    /// plainly when the sandbox can reach host SSH keys.
+    /// The posture line shown in the card. Forwarded host capabilities are
+    /// named plainly when the sandbox can reach them.
     pub fn posture_line(&self) -> String {
-        if self.is_sandboxed() {
-            if self.ssh_forwarding {
-                "🛡 BUBBLEWRAP + SSH AGENT".to_string()
-            } else {
-                "🛡 BUBBLEWRAP (isolated)".to_string()
-            }
-        } else {
-            "⚠ UNSAFE (no sandbox)".to_string()
+        if !self.is_sandboxed() {
+            return "⚠ UNSAFE (no sandbox)".to_string();
+        }
+        match (self.ssh_forwarding, self.keyring_forwarding) {
+            (false, false) => "🛡 BUBBLEWRAP (isolated)".to_string(),
+            (true, false) => "🛡 BUBBLEWRAP + SSH AGENT".to_string(),
+            (false, true) => "🛡 BUBBLEWRAP + KEYRING".to_string(),
+            (true, true) => "🛡 BUBBLEWRAP + SSH/KEYRING".to_string(),
         }
     }
 
     /// The posture description; network wording is shared/unfiltered, matching
-    /// the `--share-net` sandbox.
+    /// the `--share-net` sandbox. Keyring forwarding is named only when active.
     pub fn posture_description(&self) -> &'static str {
-        if self.is_sandboxed() {
-            "Filesystem: workspace + session temp writable. Network: shared / unfiltered."
+        if !self.is_sandboxed() {
+            return "bash runs with your privileges and full filesystem access. Network: shared / unfiltered.";
+        }
+        if self.keyring_forwarding {
+            "Filesystem: workspace + session temp writable. Network: shared / unfiltered. Keyring: Secret Service proxied."
         } else {
-            "bash runs with your privileges and full filesystem access. Network: shared / unfiltered."
+            "Filesystem: workspace + session temp writable. Network: shared / unfiltered."
         }
     }
 
@@ -1268,6 +1273,7 @@ mod tests {
             agent_name: "main".to_string(),
             posture: posture.to_string(),
             ssh_forwarding: false,
+            keyring_forwarding: false,
             workspace: PathBuf::from("/work"),
             git_branch: "main".to_string(),
             instructions: Vec::new(),
@@ -1402,6 +1408,50 @@ mod tests {
         let mut unsafe_posture = info("unsafe");
         unsafe_posture.ssh_forwarding = false;
         assert!(unsafe_posture.posture_line().contains("UNSAFE"));
+    }
+
+    #[test]
+    fn posture_line_names_keyring_forwarding_accurately_and_unsafe_never_claims_it() {
+        let base = "Filesystem: workspace + session temp writable. Network: shared / unfiltered.";
+        let mut ssh_only = populated();
+        ssh_only.ssh_forwarding = true;
+        assert_eq!(ssh_only.posture_description(), base);
+        assert!(!ssh_only.posture_description().contains("Secret Service"));
+
+        let mut keyring = populated();
+        keyring.keyring_forwarding = true;
+        assert_eq!(keyring.posture_line(), "🛡 BUBBLEWRAP + KEYRING");
+        assert!(
+            keyring.posture_line().contains("KEYRING") && !keyring.posture_line().contains("SSH"),
+            "keyring-only posture must not claim SSH: {}",
+            keyring.posture_line()
+        );
+        assert!(
+            keyring.posture_description().contains("Secret Service"),
+            "description should name the proxied Secret Service: {}",
+            keyring.posture_description()
+        );
+        assert!(
+            !keyring.posture_description().contains("SSH"),
+            "keyring-only description must not mention SSH: {}",
+            keyring.posture_description()
+        );
+
+        let mut both = populated();
+        both.ssh_forwarding = true;
+        both.keyring_forwarding = true;
+        assert_eq!(both.posture_line(), "🛡 BUBBLEWRAP + SSH/KEYRING");
+        assert!(both.posture_description().contains("Secret Service"));
+
+        let mut unsafe_posture = info("unsafe");
+        unsafe_posture.ssh_forwarding = true;
+        unsafe_posture.keyring_forwarding = true;
+        assert!(unsafe_posture.posture_line().contains("UNSAFE"));
+        assert!(!unsafe_posture.posture_line().contains("KEYRING"));
+        assert!(!unsafe_posture.posture_line().contains("SSH"));
+        assert!(!unsafe_posture
+            .posture_description()
+            .contains("Secret Service"));
     }
 
     #[test]
@@ -2094,6 +2144,51 @@ mod tests {
         insta::assert_snapshot!(
             "rail_pixel_120x40_populated_ssh_forwarding",
             draw_pixel(&ssh_forwarding_populated(), 120, 40)
+        );
+    }
+
+    fn keyring_forwarding_populated() -> TrustInfo {
+        let mut info = populated();
+        info.keyring_forwarding = true;
+        info
+    }
+
+    fn keyring_and_ssh_forwarding_populated() -> TrustInfo {
+        let mut info = populated();
+        info.ssh_forwarding = true;
+        info.keyring_forwarding = true;
+        info
+    }
+
+    #[test]
+    fn rail_snapshot_80x24_populated_keyring_forwarding() {
+        insta::assert_snapshot!(
+            "rail_80x24_populated_keyring_forwarding",
+            draw(&keyring_forwarding_populated(), 80, 24)
+        );
+    }
+
+    #[test]
+    fn rail_snapshot_120x40_populated_keyring_forwarding() {
+        insta::assert_snapshot!(
+            "rail_120x40_populated_keyring_forwarding",
+            draw(&keyring_forwarding_populated(), 120, 40)
+        );
+    }
+
+    #[test]
+    fn rail_snapshot_80x24_populated_keyring_and_ssh_forwarding() {
+        insta::assert_snapshot!(
+            "rail_80x24_populated_keyring_and_ssh_forwarding",
+            draw(&keyring_and_ssh_forwarding_populated(), 80, 24)
+        );
+    }
+
+    #[test]
+    fn rail_snapshot_120x40_populated_keyring_and_ssh_forwarding() {
+        insta::assert_snapshot!(
+            "rail_120x40_populated_keyring_and_ssh_forwarding",
+            draw(&keyring_and_ssh_forwarding_populated(), 120, 40)
         );
     }
 

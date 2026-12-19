@@ -39,6 +39,8 @@ impl App {
             current.sandbox.extra_writable_paths != config.sandbox.extra_writable_paths
                 || current.sandbox.forward_ssh_agent != config.sandbox.forward_ssh_agent
                 || current.sandbox.ssh_agent_socket != config.sandbox.ssh_agent_socket
+                || current.sandbox.forward_keyring != config.sandbox.forward_keyring
+                || current.sandbox.keyring_bus_address != config.sandbox.keyring_bus_address
         };
 
         let new_sandbox = if extras_changed {
@@ -89,11 +91,12 @@ impl App {
         if let Some(sandbox) = new_sandbox {
             self.deps.sandbox = Arc::new(sandbox);
         }
-        // Re-derive the rail's ssh indicator from the sandbox that now governs
-        // execution: the same rebuilt sandbox the agent runs bash through, so
-        // the rail can never disagree with the mount and environment passed to
-        // bwrap.
+        // Re-derive the rail's forwarding indicators from the sandbox that now
+        // governs execution: the same rebuilt sandbox the agent runs bash
+        // through, so the rail can never disagree with the mount and
+        // environment passed to bwrap.
         self.trust.ssh_forwarding = self.deps.sandbox.forwards_ssh_agent();
+        self.trust.keyring_forwarding = self.deps.sandbox.forwards_keyring();
         // Rebuild only from workspace/sandbox: the stable system
         // prompt never embeds project instructions or the skills catalog.
         self.deps.system_prompt = crate::prompt::system_prompt(
@@ -390,6 +393,7 @@ mod tests {
             system_prompt: "You are Brokk.".to_string(),
             subagent_events: None,
             skill_invocations: None,
+            compact_requests: None,
             skills,
             instructions: crate::instructions::InstructionSet::default(),
             config_path: Some(config_path.clone()),
@@ -441,6 +445,259 @@ mod tests {
             app.trust.ssh_forwarding,
             "the trust rail must reflect the rebuilt sandbox, not a stale flag"
         );
+    }
+
+    fn keyring_proxy_sockets(session_dir: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(session_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("keyring-") && name.ends_with(".sock"))
+            })
+            .collect()
+    }
+
+    fn keyring_proxy_socket_from_argv(sandbox: &crate::sandbox::Sandbox) -> PathBuf {
+        let argv = sandbox.argv("true");
+        argv.windows(3)
+            .find(|window| window[0] == "--ro-bind" && window[2] == crate::sandbox::SANDBOX_KEYRING)
+            .map(|window| PathBuf::from(&window[1]))
+            .unwrap_or_else(|| panic!("missing keyring proxy mount in argv: {argv:?}"))
+    }
+
+    #[tokio::test]
+    async fn settings_save_rebuilds_the_sandbox_when_keyring_bus_address_changes() {
+        let (deps, config_path) = deps();
+        let tmp = tempfile::tempdir().unwrap();
+        let first_bus = tmp.path().join("first-bus");
+        let second_bus = tmp.path().join("second-bus");
+        let _first_listener = std::os::unix::net::UnixListener::bind(&first_bus).unwrap();
+        let _second_listener = std::os::unix::net::UnixListener::bind(&second_bus).unwrap();
+
+        let mut app = App::new(deps);
+        assert!(!app.deps.sandbox.forwards_keyring());
+        assert!(!app.trust.keyring_forwarding);
+        assert!(keyring_proxy_sockets(app.deps.session.dir()).is_empty());
+
+        let mut config = Config::default();
+        config.sandbox.forward_keyring = true;
+        config.sandbox.keyring_bus_address = Some(format!("unix:path={}", first_bus.display()));
+        app.save_settings(config);
+        let status = app
+            .status
+            .as_ref()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        assert!(status.contains("settings saved"), "save failed: {status:?}");
+        assert!(app.deps.sandbox.forwards_keyring());
+        assert!(app.trust.keyring_forwarding);
+        let first_proxy = keyring_proxy_socket_from_argv(&app.deps.sandbox);
+        assert!(
+            first_proxy.exists(),
+            "first proxy socket missing: {first_proxy:?}"
+        );
+        assert_eq!(
+            Config::load_from(&config_path)
+                .unwrap()
+                .sandbox
+                .keyring_bus_address,
+            Some(format!("unix:path={}", first_bus.display()))
+        );
+
+        let mut config = Config::default();
+        config.sandbox.forward_keyring = true;
+        config.sandbox.keyring_bus_address = Some(format!("unix:path={}", second_bus.display()));
+        app.save_settings(config);
+        let status = app
+            .status
+            .as_ref()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        assert!(status.contains("settings saved"), "save failed: {status:?}");
+        assert!(app.deps.sandbox.forwards_keyring());
+        let second_proxy = keyring_proxy_socket_from_argv(&app.deps.sandbox);
+        assert_ne!(first_proxy, second_proxy);
+        assert!(second_proxy.exists());
+        assert!(
+            !first_proxy.exists(),
+            "replaced sandbox's proxy socket must be cleaned up: {first_proxy:?}"
+        );
+
+        app.save_settings(Config::default());
+        let status = app
+            .status
+            .as_ref()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        assert!(status.contains("settings saved"), "save failed: {status:?}");
+        assert!(!app.deps.sandbox.forwards_keyring());
+        assert!(!app.trust.keyring_forwarding);
+        assert!(
+            !second_proxy.exists(),
+            "disabling keyring must shut down the old proxy: {second_proxy:?}"
+        );
+        assert!(keyring_proxy_sockets(app.deps.session.dir()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn settings_save_rebuilds_the_sandbox_when_forward_keyring_toggle_changes() {
+        let (deps, _config_path) = deps();
+        let tmp = tempfile::tempdir().unwrap();
+        let host_bus = tmp.path().join("session-bus");
+        let _listener = std::os::unix::net::UnixListener::bind(&host_bus).unwrap();
+        let previous = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+        std::env::set_var(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", host_bus.display()),
+        );
+
+        let mut app = App::new(deps);
+        let mut config = Config::default();
+        config.sandbox.forward_keyring = true;
+        app.save_settings(config);
+
+        let toggle_on_status = app
+            .status
+            .as_ref()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        let enabled = app.deps.sandbox.forwards_keyring();
+        let proxy_socket = keyring_proxy_socket_from_argv(&app.deps.sandbox);
+        let trust_on = app.trust.keyring_forwarding;
+        app.save_settings(Config::default());
+        let toggle_off_status = app
+            .status
+            .as_ref()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        let disabled = app.deps.sandbox.forwards_keyring();
+        let trust_off = app.trust.keyring_forwarding;
+        let socket_gone = !proxy_socket.exists();
+
+        match previous {
+            Some(value) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", value),
+            None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
+        }
+
+        assert!(
+            toggle_on_status.contains("settings saved"),
+            "{toggle_on_status:?}"
+        );
+        assert!(enabled, "toggle on must rebuild with keyring forwarding");
+        assert!(
+            trust_on,
+            "trust rail must reflect enabled keyring forwarding"
+        );
+        assert!(
+            toggle_off_status.contains("settings saved"),
+            "{toggle_off_status:?}"
+        );
+        assert!(
+            !disabled,
+            "toggle off must rebuild without keyring forwarding"
+        );
+        assert!(
+            !trust_off,
+            "trust rail must reflect disabled keyring forwarding"
+        );
+        assert!(socket_gone, "disabling must clean up the old proxy socket");
+    }
+
+    #[tokio::test]
+    async fn settings_save_keeps_old_keyring_proxy_alive_for_a_frozen_subagent_clone() {
+        let (deps, _config_path) = deps();
+        let tmp = tempfile::tempdir().unwrap();
+        let first_bus = tmp.path().join("first-bus");
+        let second_bus = tmp.path().join("second-bus");
+        let _first_listener = std::os::unix::net::UnixListener::bind(&first_bus).unwrap();
+        let _second_listener = std::os::unix::net::UnixListener::bind(&second_bus).unwrap();
+
+        let mut app = App::new(deps);
+        let mut config = Config::default();
+        config.sandbox.forward_keyring = true;
+        config.sandbox.keyring_bus_address = Some(format!("unix:path={}", first_bus.display()));
+        app.save_settings(config);
+        let status = app
+            .status
+            .as_ref()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        assert!(status.contains("settings saved"), "save failed: {status:?}");
+        let old_proxy = keyring_proxy_socket_from_argv(&app.deps.sandbox);
+        assert!(old_proxy.exists());
+
+        // A spawn-frozen subagent keeps the old sandbox (and proxy Arc) alive
+        // across the main session's rebuild.
+        let frozen_subagent_sandbox = app.deps.sandbox.clone();
+
+        let mut config = Config::default();
+        config.sandbox.forward_keyring = true;
+        config.sandbox.keyring_bus_address = Some(format!("unix:path={}", second_bus.display()));
+        app.save_settings(config);
+        let status = app
+            .status
+            .as_ref()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        assert!(status.contains("settings saved"), "save failed: {status:?}");
+        let new_proxy = keyring_proxy_socket_from_argv(&app.deps.sandbox);
+        assert_ne!(old_proxy, new_proxy);
+        assert!(new_proxy.exists());
+        assert!(
+            old_proxy.exists(),
+            "old proxy socket disappeared while a frozen clone still holds it"
+        );
+        let old_client = std::os::unix::net::UnixStream::connect(&old_proxy)
+            .expect("old proxy must stay usable while a frozen clone holds it");
+
+        drop(old_client);
+        drop(frozen_subagent_sandbox);
+        assert!(
+            !old_proxy.exists(),
+            "dropping the last clone must remove the old proxy socket"
+        );
+        assert!(new_proxy.exists());
+    }
+
+    #[tokio::test]
+    async fn settings_save_reports_keyring_resolution_error_without_persisting() {
+        let (deps, config_path) = deps();
+        let mut app = App::new(deps);
+        let mut config = Config::default();
+        config.sandbox.forward_keyring = true;
+        config.sandbox.keyring_bus_address = Some("tcp:host=127.0.0.1,port=1234".to_string());
+
+        app.save_settings(config);
+
+        let status = app
+            .status
+            .as_ref()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        assert!(
+            status.contains("cannot apply sandbox settings"),
+            "save error must surface in status: {status:?}"
+        );
+        assert!(
+            status.contains("sandbox.keyring_bus_address"),
+            "error must name the setting: {status:?}"
+        );
+        assert!(
+            !config_path.exists(),
+            "failed sandbox rebuild must not persist config"
+        );
+        assert!(app
+            .deps
+            .config
+            .read()
+            .unwrap()
+            .sandbox
+            .keyring_bus_address
+            .is_none());
+        assert!(!app.deps.sandbox.forwards_keyring());
+        assert!(!app.trust.keyring_forwarding);
     }
 
     /// `ssh_agent_socket` is as baked into the sandbox at construction as
