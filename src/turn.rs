@@ -25,8 +25,8 @@ use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
 use crate::pricing;
 use crate::provider::retry::{self, RetryPolicy};
 use crate::provider::{
-    is_provider_context_overflow, ChatMessage, ImagePart, Provider, ProviderRequest, Role,
-    ToolCall, Usage, UsagePurpose,
+    is_provider_context_overflow, sanitize_tool_arguments, ChatMessage, ImagePart, Provider,
+    ProviderRequest, Role, ToolCall, Usage, UsagePurpose,
 };
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent};
@@ -328,6 +328,45 @@ impl AgentState {
         }
     }
 
+    /// Repairs malformed tool-call arguments in the owned history.
+    ///
+    /// Returns the ids of the repaired calls plus the full history, so the
+    /// caller can replace the conversation only when something changed. Only
+    /// arguments that cannot parse as a JSON object are touched.
+    fn repair_invalid_tool_calls(&mut self) -> (Vec<String>, Vec<ChatMessage>) {
+        let mut repaired = Vec::new();
+        let history = self
+            .working
+            .conversation()
+            .messages()
+            .iter()
+            .map(|message| {
+                if message.role != Role::Assistant || message.tool_calls.is_empty() {
+                    return message.clone();
+                }
+                let calls: Vec<ToolCall> = message
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        let sanitized = sanitize_tool_arguments(call.arguments.clone());
+                        if sanitized != call.arguments {
+                            repaired.push(call.id.clone());
+                        }
+                        ToolCall::new(&call.id, &call.name, sanitized)
+                    })
+                    .collect();
+                ChatMessage {
+                    role: message.role,
+                    content: message.content.clone(),
+                    tool_calls: calls,
+                    tool_call_id: message.tool_call_id.clone(),
+                    attachments: message.attachments.clone(),
+                }
+            })
+            .collect();
+        (repaired, history)
+    }
+
     /// Applies usage from an isolated compaction summary call to the runtime's
     /// cumulative spend without anchoring the next-request context estimate.
     fn apply_compaction_usage(&mut self, usage: Usage, model: &str) {
@@ -431,6 +470,9 @@ enum LoopRetry {
     /// other same-turn retries it consumes no new turn slot and emits no
     /// duplicate TurnStarted.
     TransientBackoff,
+    /// Retry the same provider turn after malformed tool-call arguments in the
+    /// history were repaired in place; no new turn slot and no TurnStarted.
+    InvalidToolCallsRepaired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,6 +539,36 @@ impl TurnEngine {
             state.working.take_notices()
         };
         self.emit_notices(notices);
+    }
+
+    /// Heals malformed tool-call arguments in history after a provider rejected
+    /// the request for them, returning whether anything changed.
+    ///
+    /// An edit revert cannot help when the malformed call was never the model's
+    /// edit, so this runs after that path and repairs the call in place.
+    fn repair_invalid_tool_calls(&self, provider: &dyn Provider) -> bool {
+        let (repaired, history) = {
+            let mut state = self.lock_state();
+            state.repair_invalid_tool_calls()
+        };
+        if repaired.is_empty() {
+            return false;
+        }
+        tracing::warn!(calls = %repaired.join(","), "repaired malformed tool call arguments");
+        self.params
+            .session
+            .record_or_warn(&TranscriptEvent::notice(format!(
+                "repaired malformed tool call arguments ({})",
+                repaired.join(", ")
+            )));
+
+        {
+            let mut state = self.lock_state();
+            state
+                .working
+                .replace_history(&self.params.session, provider, history);
+        }
+        true
     }
 
     fn revert_rejected_edit(&self, provider: &dyn Provider, error_message: &str) -> bool {
@@ -710,6 +782,13 @@ impl TurnEngine {
                     loop_state.retry = LoopRetry::EditReverted;
                     continue;
                 }
+                // A malformed tool call survives as invalid context even after
+                // an edit revert, so the runtime heals history itself before
+                // the next attempt.
+                if self.repair_invalid_tool_calls(provider.as_ref()) {
+                    loop_state.retry = LoopRetry::InvalidToolCallsRepaired;
+                    continue;
+                }
                 let policy = RetryPolicy::default();
                 if retry::is_retryable_provider_error(message)
                     && loop_state.transient_attempts < policy.max_attempts
@@ -870,8 +949,12 @@ impl TurnEngine {
         .await
     }
 
-    async fn run_tool_call(&self, call: ToolCall) -> Result<(), String> {
+    async fn run_tool_call(&self, mut call: ToolCall) -> Result<(), String> {
         let call_id = call.id.clone();
+        // History only ever holds verified arguments, but a call can reach here
+        // without passing the boundary (a resumed session, a hand-edited
+        // working file), so it is normalized before dispatch.
+        let call = ToolCall::new(call.id, call.name, std::mem::take(&mut call.arguments));
         let parsed = parse_bash_call(&call.arguments);
 
         let parsed = match parsed {
@@ -934,13 +1017,18 @@ impl TurnEngine {
         Ok(())
     }
 
+    /// Records a call whose arguments were rejected as feedback for that call.
+    ///
+    /// The audit record and the tool result are the only places the payload
+    /// survives, so `command` is never normalized here even though history keeps
+    /// valid JSON only.
     fn invalid_tool_call(
         &self,
         call_id: String,
         command: String,
         error: String,
     ) -> Result<(), String> {
-        let message = format!("error: {error}");
+        let feedback = format!("error: {error}");
         let timeout_secs = crate::sandbox::DEFAULT_TIMEOUT_SECS;
         let _ = self.events.send(AgentEvent::ToolCallStarted {
             call_id: call_id.clone(),
@@ -960,7 +1048,7 @@ impl TurnEngine {
         let outcome = BashOutcome {
             exit_code: None,
             signal: None,
-            output: message.clone(),
+            output: feedback.clone(),
             inline: true,
             path: None,
             bytes: 0,
@@ -977,7 +1065,7 @@ impl TurnEngine {
             let mut state = self.lock_state();
             state
                 .working
-                .append_tool_result(call_id.as_str(), message.as_str());
+                .append_tool_result(call_id.as_str(), feedback.as_str());
         }
         let _ = self
             .events
@@ -1857,6 +1945,121 @@ mod tests {
         );
     }
 
+    /// Rejects its first request with the given provider error, then records
+    /// the arguments of every request and answers with plain text.
+    struct RejectingProvider {
+        message: String,
+        seen: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl RejectingProvider {
+        fn new(message: impl Into<String>) -> Self {
+            Self {
+                message: message.into(),
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for RejectingProvider {
+        fn name(&self) -> &str {
+            "rejecting-test"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            let arguments: Vec<String> = request
+                .messages
+                .iter()
+                .flat_map(|message| message.tool_calls.iter())
+                .map(|call| call.arguments.clone())
+                .collect();
+            let attempts = {
+                let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+                seen.push(arguments);
+                seen.len()
+            };
+            if attempts == 1 {
+                return Err(anyhow!(self.message.clone()));
+            }
+            let _ = tx
+                .send(Ok(StreamEvent::TextDelta("recovered answer".to_string())))
+                .await;
+            let _ = tx.send(Ok(StreamEvent::Done)).await;
+            Ok(())
+        }
+    }
+
+    /// A malformed call in history must not be able to wedge the session: the
+    /// provider rejects the whole request for it, the runtime repairs the call
+    /// and retries the same turn.
+    #[tokio::test]
+    async fn malformed_tool_call_arguments_in_history_are_repaired_before_retry() {
+        let fixture = Fixture::new();
+        let mut conversation = Conversation::new("seed");
+        conversation.commit_assistant_segment(
+            "",
+            vec![ToolCall {
+                id: "call_bad".to_string(),
+                name: "bash".to_string(),
+                arguments: r#"{"command":"cd /tmp\necho ok","description"Lyt"#.to_string(),
+            }],
+        );
+        conversation.append_tool_result("call_bad", "error: invalid bash arguments");
+        let state = Arc::new(Mutex::new(state_with(conversation)));
+        let provider = Arc::new(RejectingProvider::new(
+            "provider returned HTTP 400 Bad Request: {\"error\":{\"message\":\"messages: messages[1].tool_calls[0].function.arguments is not JSON\",\"type\":\"invalid_request_error\"}}",
+        ));
+        let seen = provider.seen.clone();
+        let provider: Arc<dyn Provider> = provider;
+        let factory: ProviderFactory = Arc::new(move |_, _| Ok(provider.clone()));
+        let (engine, mut events) = fixture.engine(state.clone(), factory);
+
+        engine.run_turn("hello".to_string(), Vec::new()).await;
+
+        let mut collected = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            collected.push(event);
+        }
+        assert!(
+            matches!(collected.last(), Some(AgentEvent::Done)),
+            "{collected:?}"
+        );
+        assert!(
+            !collected
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_))),
+            "{collected:?}"
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "the rejected request must be retried");
+        assert_eq!(
+            seen[1],
+            vec![r#"{"command":"cd /tmp\necho ok"}"#.to_string()]
+        );
+
+        let history = state.lock().unwrap().working.conversation().snapshot();
+        let assistant = history
+            .iter()
+            .find(|message| message.tool_calls.iter().any(|c| c.id == "call_bad"))
+            .expect("repaired assistant call");
+        let stored = &assistant.tool_calls[0].arguments;
+        assert!(
+            serde_json::from_str::<serde_json::Value>(stored).is_ok(),
+            "{stored}"
+        );
+    }
+
     #[tokio::test]
     async fn run_tool_call_records_description_in_transcript() {
         let fixture = Fixture::new();
@@ -1893,6 +2096,39 @@ mod tests {
         assert_eq!(first["command"], "pwd");
         assert_eq!(first["description"], "Show current directory");
         assert_eq!(first["timeout_secs"], 30);
+    }
+
+    /// Arguments with no usable command are reported back to the model, and
+    /// history keeps only the sanitized object.
+    #[tokio::test]
+    async fn run_tool_call_reports_invalid_arguments_without_storing_them() {
+        let fixture = Fixture::new();
+        let state = Arc::new(Mutex::new(state_with(Conversation::new("seed"))));
+        let (engine, mut events) = fixture.engine(state.clone(), unused_provider_factory());
+        let malformed = "description>Lyt efter JSON</parameter";
+
+        engine
+            .run_tool_call(ToolCall {
+                id: "call-bad".to_string(),
+                name: "bash".to_string(),
+                arguments: malformed.to_string(),
+            })
+            .await
+            .unwrap();
+
+        let mut finished = None;
+        while let Ok(event) = events.try_recv() {
+            if let AgentEvent::ToolCallFinished { outcome, .. } = event {
+                finished = Some(outcome);
+            }
+        }
+        let output = finished.expect("a finished tool call").output;
+        assert!(output.contains("invalid bash arguments"), "{output}");
+
+        let history = state.lock().unwrap().working.conversation().snapshot();
+        let last = history.last().unwrap();
+        assert_eq!(last.role, Role::Tool);
+        assert_eq!(last.content, output);
     }
 
     #[tokio::test]

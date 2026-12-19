@@ -51,7 +51,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/edit_validation.rs` | edit-validation policy over decoded messages: injected-system, vision-gate, and provenance checks |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 211); the rest of the file is tests |
-| `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, isolated compaction summary call and retry disposition |
+| `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, malformed tool-argument repair, isolated compaction summary call and retry disposition |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
@@ -883,6 +883,16 @@ pub enum Role { System, User, Assistant, Tool }
 // "system"; Responses: "system" input message) and carries harness meter notes.
 
 pub struct ToolCall { pub id: String, pub name: String, pub arguments: String }
+// `arguments` is always a JSON object: `ToolCall::new` normalizes it through
+// `sanitize_tool_arguments`, and every adapter, the tool dispatch, and the
+// working-context recovery path go through that constructor. A model that
+// emits a malformed call (an unclosed string, a pseudo-XML invocation, a
+// truncated stream) therefore cannot poison history and make the provider
+// reject every later request for the same reason. A `command` value is
+// recovered when the payload carries one; anything else becomes `{}`, and the
+// tool executor reports the invalid arguments back to the model. If a request
+// is still rejected for its arguments, the turn engine repairs history and
+// retries the same turn once.
 
 pub struct ChatMessage {
     pub role: Role,

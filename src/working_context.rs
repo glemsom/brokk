@@ -202,6 +202,18 @@ impl WorkingContext {
             .commit_assistant_segment(content, tool_calls);
     }
 
+    /// Replaces the conversation with a corrected copy of it, keeping the
+    /// pending-edit bookkeeping and rewriting the context files.
+    pub fn replace_history<C: ContextCodec + ?Sized>(
+        &mut self,
+        session: &Session,
+        codec: &C,
+        messages: Vec<ChatMessage>,
+    ) {
+        self.conversation.replace_history(messages);
+        self.sync(session, codec);
+    }
+
     /// Drains user-facing notices produced by working-context outcomes for the
     /// UI notice channel.
     pub fn take_notices(&mut self) -> Vec<String> {

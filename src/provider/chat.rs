@@ -260,11 +260,7 @@ fn decode_message(value: &Value) -> Result<ChatMessage, String> {
                 .get("arguments")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "tool call function requires string 'arguments'".to_string())?;
-            tool_calls.push(ToolCall {
-                id: id.to_string(),
-                name: name.to_string(),
-                arguments: arguments.to_string(),
-            });
+            tool_calls.push(ToolCall::new(id, name, arguments));
         }
     }
 
@@ -465,11 +461,11 @@ impl ChatAccumulator {
         std::mem::take(&mut self.tool_calls)
             .into_iter()
             .map(|(index, partial)| {
-                StreamEvent::ToolCall(ToolCall {
-                    id: partial.id.unwrap_or_else(|| format!("call_{index}")),
-                    name: partial.name,
-                    arguments: partial.arguments,
-                })
+                StreamEvent::ToolCall(ToolCall::new(
+                    partial.id.unwrap_or_else(|| format!("call_{index}")),
+                    partial.name,
+                    partial.arguments,
+                ))
             })
             .collect()
     }
@@ -859,6 +855,32 @@ mod tests {
                 }),
                 StreamEvent::Done,
             ]
+        );
+    }
+
+    /// A model that emits a malformed call must not be able to poison history:
+    /// the stored arguments are always a JSON object.
+    #[test]
+    fn malformed_streamed_arguments_are_normalized_before_storage() {
+        let mut accumulator = ChatAccumulator::default();
+        let malformed = r#"{"command":"ls -la","description":"Lyt"#;
+        let chunk = json!({
+            "choices": [{
+                "delta": { "tool_calls": [{
+                    "index": 0,
+                    "id": "call_bad",
+                    "function": { "name": "bash", "arguments": malformed },
+                }] },
+                "finish_reason": "tool_calls",
+            }],
+        });
+        let events = accumulator.push_data(&chunk.to_string()).unwrap();
+
+        assert_eq!(
+            events,
+            vec![StreamEvent::ToolCall(ToolCall::new(
+                "call_bad", "bash", malformed
+            ))]
         );
     }
 

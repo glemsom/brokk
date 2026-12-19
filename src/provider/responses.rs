@@ -299,11 +299,7 @@ fn decode_function_call(
         .get("arguments")
         .and_then(Value::as_str)
         .ok_or_else(|| "function_call requires string 'arguments'".to_string())?;
-    let call = ToolCall {
-        id: call_id.to_string(),
-        name: name.to_string(),
-        arguments: arguments.to_string(),
-    };
+    let call = ToolCall::new(call_id, name, arguments);
     match messages.last_mut() {
         Some(last) if last.role == Role::Assistant => last.tool_calls.push(call),
         _ => messages.push(ChatMessage {
@@ -597,11 +593,7 @@ impl ResponsesAccumulator {
             self.emitted.insert(key);
         }
 
-        Some(ToolCall {
-            id: call_id,
-            name,
-            arguments,
-        })
+        Some(ToolCall::new(call_id, name, arguments))
     }
 
     fn take_unemitted(&mut self) -> Vec<StreamEvent> {
@@ -612,11 +604,11 @@ impl ResponsesAccumulator {
                 continue;
             }
             self.emitted.insert(key.clone());
-            events.push(StreamEvent::ToolCall(ToolCall {
-                id: partial.call_id.unwrap_or_else(|| key.clone()),
-                name: partial.name,
-                arguments: partial.arguments,
-            }));
+            events.push(StreamEvent::ToolCall(ToolCall::new(
+                partial.call_id.unwrap_or_else(|| key.clone()),
+                partial.name,
+                partial.arguments,
+            )));
         }
         events
     }
@@ -1145,6 +1137,34 @@ mod tests {
                     arguments: r#"{"command":"pwd"}"#.to_string(),
                 }),
             ]
+        );
+    }
+
+    /// A malformed call from the model is normalized before it reaches history,
+    /// so a later request can never be rejected for its arguments.
+    #[test]
+    fn malformed_arguments_are_normalized_before_emitting() {
+        let mut accumulator = ResponsesAccumulator::default();
+        let malformed = r#"{"command":"ls -la","description":"Lyt"#;
+        let chunk = serde_json::json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "function_call",
+                "id": "fc_a",
+                "call_id": "call_a",
+                "name": "bash",
+                "arguments": malformed,
+            },
+        });
+        let events = accumulator
+            .push_event("response.output_item.done", &chunk.to_string())
+            .unwrap();
+
+        assert_eq!(
+            events,
+            vec![StreamEvent::ToolCall(ToolCall::new(
+                "call_a", "bash", malformed
+            ))]
         );
     }
 

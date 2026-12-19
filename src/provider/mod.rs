@@ -37,11 +37,110 @@ impl Role {
 }
 
 /// A complete tool call emitted by the model.
+///
+/// `arguments` is always a JSON object: both adapters normalize the
+/// model's streamed arguments through
+/// [`sanitize_tool_arguments`](crate::provider::sanitize_tool_arguments)
+/// before a call is ever stored, so no provider call can be rejected for a
+/// non-object `arguments` string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
+}
+
+impl ToolCall {
+    /// Builds a call, normalizing its arguments through
+    /// [`sanitize_tool_arguments`].
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: sanitize_tool_arguments(arguments.into()),
+        }
+    }
+}
+
+/// Guarantees that `arguments` parses as a JSON object.
+///
+/// The chat/completions wire format requires it, and a model that emits a
+/// malformed call (an unclosed string, a raw pseudo-XML invocation, a truncated
+/// stream) would otherwise poison the stored context and get the provider to
+/// reject the whole request on every later turn. Whatever command survives the
+/// malformed payload is kept; anything else becomes `{}`, the call stays in
+/// history paired with its tool result, and the tool executor reports the
+/// invalid arguments back to the model.
+pub fn sanitize_tool_arguments(arguments: impl Into<String>) -> String {
+    let arguments = arguments.into();
+    match serde_json::from_str::<serde_json::Value>(&arguments) {
+        Ok(serde_json::Value::Object(_)) => arguments,
+        Ok(_) => fallback_arguments(&arguments),
+        Err(_) => fallback_arguments(&arguments),
+    }
+}
+
+/// Best-effort recovery for arguments that do not parse as JSON.
+///
+/// A malformed call still carries whatever the model managed to emit; keeping
+/// it readable in history lets the model see and correct its own mistake,
+/// while a payload with no trace of a command becomes `{}`.
+fn fallback_arguments(arguments: &str) -> String {
+    match recover_command(arguments) {
+        // The recovered body is already JSON-escaped, so it is spliced in as-is.
+        Some(body) => format!(r#"{{"command":"{body}"}}"#),
+        None => "{}".to_string(),
+    }
+}
+
+/// Extracts the `command` member out of a payload that is not valid JSON.
+///
+/// Only a string value carries a command, so a nested container or an absent
+/// value recovers nothing.
+fn recover_command(arguments: &str) -> Option<String> {
+    const COMMAND_KEY: &str = r#""command":"#;
+    let value = &arguments[arguments.find(COMMAND_KEY)? + COMMAND_KEY.len()..];
+    let mut characters = value.chars();
+    match characters.next() {
+        Some('"') => recover_string_body(&mut characters, true),
+        Some('{') | Some('[') => None,
+        _ => recover_string_body(&mut characters, false),
+    }
+}
+
+/// Returns the JSON-escaped body of a string value.
+///
+/// A truncated payload has no closing quote, so the remainder is the value.
+/// `quoted` marks the shape the scanner was entered with: a quoted value ends at
+/// its closing quote, while a bare one additionally ends at the comma that
+/// introduces the next member and must have its own quotes escaped. Backslash
+/// escapes are copied verbatim because the body is already escaped, and control
+/// characters become spaces since JSON strings hold them only escaped.
+fn recover_string_body(characters: &mut std::str::Chars<'_>, quoted: bool) -> Option<String> {
+    let mut body = String::new();
+    while let Some(character) = characters.next() {
+        match character {
+            '"' if quoted => break,
+            ',' if !quoted => break,
+            '\\' => match characters.next() {
+                Some(escaped) => {
+                    body.push('\\');
+                    body.push(escaped);
+                }
+                // A cut inside an escape sequence leaves nothing to copy.
+                None => break,
+            },
+            '"' => body.push_str(r#"\""#),
+            other if other.is_control() => body.push(' '),
+            other => body.push(other),
+        }
+    }
+    let trimmed = body.trim_end();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// One image part attached to a user message.
@@ -417,6 +516,43 @@ mod tests {
         std::env::remove_var(env_name);
         let provider = result.expect("expected a Responses provider");
         assert_eq!(provider.name(), "test");
+    }
+
+    #[test]
+    fn sanitize_tool_arguments_passes_valid_objects_through() {
+        let arguments = r#"{"command":"ls","description":"List"}"#;
+        assert_eq!(sanitize_tool_arguments(arguments), arguments);
+        assert_eq!(sanitize_tool_arguments("{}"), "{}");
+    }
+
+    #[test]
+    fn sanitize_tool_arguments_recovers_a_truncated_command_string() {
+        // The model cut the payload after `"description"`: the command survives.
+        let truncated = r#"{"command":"cd /tmp\necho ok","description"Lyt"#;
+        assert_eq!(
+            sanitize_tool_arguments(truncated),
+            r#"{"command":"cd /tmp\necho ok"}"#
+        );
+    }
+
+    #[test]
+    fn sanitize_tool_arguments_recovers_a_cut_bare_command_value() {
+        let cut = r#"{"command":"ls -la","des"#;
+        assert_eq!(sanitize_tool_arguments(cut), r#"{"command":"ls -la"}"#);
+    }
+
+    #[test]
+    fn sanitize_tool_arguments_replaces_unrecoverable_payloads_with_an_object() {
+        for payload in [
+            "",
+            "   ",
+            r#"description>Lyt efter JSON</parameter"#,
+            r#"["ls"]"#,
+            "null",
+            "5",
+        ] {
+            assert_eq!(sanitize_tool_arguments(payload), "{}", "{payload:?}");
+        }
     }
 
     #[test]
