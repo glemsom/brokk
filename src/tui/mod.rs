@@ -4020,16 +4020,20 @@ mod tests {
         terminal: &mut Terminal<TestBackend>,
         app: &mut App,
     ) -> Vec<effects::Effect> {
+        let mut emitter = make_recorder(app);
+        draw_frame(terminal, app, &mut emitter).unwrap();
+        emitter.recording_effects().unwrap().to_vec()
+    }
+
+    fn make_recorder(app: &App) -> effects::Effects {
         let caps = app.capabilities.clone();
         let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
-        let mut emitter = effects::Effects::new(
+        effects::Effects::new(
             Box::new(effects::RecordingSink::default()),
             caps,
             mode,
             false,
-        );
-        draw_frame(terminal, app, &mut emitter).unwrap();
-        emitter.recording_effects().unwrap().to_vec()
+        )
     }
 
     fn has_transmit(effects: &[effects::Effect]) -> bool {
@@ -4191,6 +4195,63 @@ mod tests {
             chrome_ids(&app).iter().all(|id| placed.contains(id)),
             "the resize notification re-places every chrome surface: {placed:?}"
         );
+    }
+
+    #[test]
+    fn same_class_resize_replaces_the_face_after_the_clear() {
+        let mut app = graphical_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        for _ in 0..2 {
+            draw_frame_recorded(&mut terminal, &mut app);
+        }
+        assert!(app.chrome().is_applied());
+        let face_id = app
+            .chrome()
+            .layer()
+            .placements()
+            .find(|placement| placement.key.0 == graphics::CHROME_FACE_KEY)
+            .expect("the face is placed")
+            .id
+            .0;
+
+        // Grow the height only. The rail stays in the same size class, so the
+        // face rectangle does not move: `place` sees unchanged geometry and
+        // emits no `Place` for it, and the debounce re-apply does the same.
+        // The terminal's resize clear removed the face anyway, so the only
+        // restore path is revalidation, which must re-place placements that
+        // fit the new screen even while the applied plan is still stale.
+        terminal.backend_mut().resize(120, 45);
+        app.handle_resize();
+        let mut emitter = make_recorder(&app);
+        let mut restored: Vec<effects::Effect> = Vec::new();
+        for _ in 0..3 {
+            let before = emitter.recording_effects().unwrap().len();
+            draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
+            let all = emitter.recording_effects().unwrap();
+            restored.extend(all[before..].iter().cloned());
+            if app.chrome().is_applied() {
+                break;
+            }
+        }
+        let places: Vec<u32> = restored
+            .iter()
+            .filter_map(|effect| match effect {
+                effects::Effect::Graphics(effects::GraphicsEffect::Place { id, .. }) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            places.contains(&face_id),
+            "the face is re-placed after the same-class resize: {places:?}"
+        );
+        let viewport = Rect::new(0, 0, 120, 45);
+        for placement in app.chrome().layer().placements() {
+            assert!(
+                placement.mode.fits_inside(viewport),
+                "no placement lies outside the resized viewport: {:?}",
+                placement.mode
+            );
+        }
     }
 
     #[test]

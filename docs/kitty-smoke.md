@@ -78,7 +78,10 @@ note against `example-mockup.png` when performing this checklist.
       duplicated tab, or clipped composer remains after the debounce settles.
       The shell cards return without new PNG transmissions when the plan's
       geometry survives the clear, and inline images re-slice to the new
-      transcript rectangle.
+      transcript rectangle. A resize that keeps the rail in the same size class
+      (for example adding rows while it stays "tall") leaves the face's
+      rectangle unchanged, so nothing else would re-place it: the face must
+      still return.
 - [ ] Trigger a full-screen clear without changing the layout (for example a
       terminal-specific clear keybinding). The shell chrome and inline images
       reappear without flicker once the frame finishes; a second clear does not

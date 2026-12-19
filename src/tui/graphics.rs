@@ -156,6 +156,18 @@ impl PlacementMode {
         }
     }
 
+    /// Whether the placement's full cell rectangle lies within `viewport`.
+    ///
+    /// Post-resize revalidation uses this to restore placements whose geometry
+    /// survived the resize unchanged while deferring moved ones.
+    pub fn fits_inside(self, viewport: Rect) -> bool {
+        let (x, y, w, h) = match self {
+            Self::Absolute { x, y, w, h } | Self::Sliced { x, y, w, h, .. } => (x, y, w, h),
+            Self::Placeholder { x, y } => (x, y, 1, 1),
+        };
+        x.saturating_add(w) <= viewport.width && y.saturating_add(h) <= viewport.height
+    }
+
     pub fn to_graphics(self) -> GraphicsPlacement {
         match self {
             Self::Absolute { x, y, w, h } => GraphicsPlacement::Absolute { x, y, w, h },
@@ -445,9 +457,17 @@ impl GraphicsLayer {
     /// spending another PNG transmission. Nothing is emitted when the layer is
     /// empty.
     pub fn revalidate(&mut self) {
+        self.revalidate_fitting(|_| true);
+    }
+
+    /// Like [`Self::revalidate`], but re-places only the placements for which
+    /// `keep` returns true; the rest stay deleted on the terminal and are left
+    /// to the next apply.
+    fn revalidate_fitting(&mut self, keep: impl Fn(&Placement) -> bool) {
         let places: Vec<(u32, i32, GraphicsPlacement)> = self
             .ordered_placements()
             .into_iter()
+            .filter(|placement| keep(placement))
             .map(|placement| (placement.id.0, placement.z, placement.mode.to_graphics()))
             .collect();
         for (id, z, mode) in places {
@@ -1875,27 +1895,26 @@ impl ChromeController {
         }
     }
 
-    /// Re-emits `Place` effects for the applied chrome plan after the terminal
+    /// Re-emits `Place` effects for the surviving placements after the terminal
     /// cleared the screen.
     ///
     /// The cached image ids and their PNG transmissions survive a resize, so
     /// re-placing them restores the shell without spending a new transmission.
-    /// Only surfaces still in the applied plan (plus the face) are re-placed;
-    /// a controller with nothing applied or with a debouncing plan emits
-    /// nothing.
+    /// Only placements the controller kept (surfaces the new plan retains, plus
+    /// the face) are re-placed; an empty layer emits nothing.
     ///
-    /// `viewport` guards against placing a plan that a resize already made
-    /// stale. When the applied plan was built for a different viewport, its
-    /// rectangles may lie outside the new screen; the debounce will apply the
-    /// new plan (and place it) instead.
+    /// `viewport` filters placements individually: only placements that fit
+    /// the whole new screen are re-placed. On the first frame after a resize
+    /// the applied plan is already stale (the geometry change cleared it in
+    /// `update`), yet the surviving placements — the face and every surface
+    /// whose rectangle the new spec kept — still describe the cleared screen,
+    /// and the debounced re-apply emits no `Place` for unchanged geometry, so
+    /// gating on `applied` would leave those images gone for good. Placements
+    /// that do not fit stay deferred to the debounce, which applies the new
+    /// plan with fresh rectangles.
     pub fn revalidate(&mut self, viewport: Rect) {
-        let Some(applied) = &self.applied else {
-            return;
-        };
-        if applied.viewport != viewport {
-            return;
-        }
-        self.layer.revalidate();
+        self.layer
+            .revalidate_fitting(|placement| placement.mode.fits_inside(viewport));
     }
 
     pub fn take_effects(&mut self) -> Vec<Effect> {
@@ -2560,23 +2579,23 @@ mod tests {
     }
 
     #[test]
-    fn chrome_controller_does_not_revalidate_a_stale_viewport() {
+    fn chrome_controller_revalidates_only_placements_that_fit_the_new_viewport() {
         let mut controller = ChromeController::default();
         controller.update(Some(spec(40, 20)), active_mode());
         controller.update(Some(spec(40, 20)), active_mode());
         assert!(controller.is_applied());
         controller.take_effects();
 
-        // The resize already invalidated the applied geometry. Re-placing it
-        // would emit places at the pre-resize rectangles, possibly outside the
-        // new viewport; the debounce must apply the new plan instead.
-        controller.revalidate(Rect::new(0, 0, 100, 30));
+        // Shrinking below the applied card means the old rectangle no longer
+        // fits; re-placing it would emit a place outside the new viewport. The
+        // debounce applies the new plan instead.
+        controller.revalidate(Rect::new(0, 0, 50, 30));
         assert!(
             controller.take_effects().is_empty(),
-            "a stale plan is never re-placed"
+            "a placement that no longer fits is never re-placed"
         );
 
-        // The same viewport restores normally.
+        // A viewport that contains the placement restores it normally.
         controller.revalidate(Rect::new(0, 0, 120, 40));
         assert!(!controller.take_effects().is_empty());
     }
