@@ -54,7 +54,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, CompactionHandle, ProviderFactory};
 use crate::attachment::{self, Attachment, AttachmentOrigin, KittyClipboardAssembler};
-use crate::config::{AutoCloseMode, Config, GraphicsMode, MotionMode};
+use crate::config::{AutoCloseMode, Config, GraphicsMode};
 use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
@@ -649,17 +649,6 @@ impl App {
 
     pub fn pixel_mode(&self) -> effects::PixelMode {
         self.pixel_mode
-    }
-
-    /// Whether the user asked for reduced motion (`terminal.motion`).
-    fn motion_reduced(&self) -> bool {
-        self.deps
-            .config
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .terminal
-            .motion
-            == MotionMode::Reduced
     }
 
     /// The pixel-chrome controller (diagnostics/tests).
@@ -3061,15 +3050,11 @@ fn render_composer(
 
     let mut left = if busy {
         const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        // Reduced motion keeps a static working marker instead of animating
-        // the spinner, while still telling the user the turn is live.
-        let glyph = if app.motion_reduced() {
-            "●"
-        } else {
-            FRAMES[app.spinner % FRAMES.len()]
-        };
         Line::from(vec![
-            Span::styled(format!(" {glyph} "), theme::accent_bold()),
+            Span::styled(
+                format!(" {} ", FRAMES[app.spinner % FRAMES.len()]),
+                theme::accent_bold(),
+            ),
             Span::styled("working", theme::accent()),
             Span::styled("  ·  Esc interrupts", theme::muted()),
         ])
@@ -5813,21 +5798,6 @@ mod tests {
             app.chrome().layer().placement_count() > 0,
             "graphics can be re-enabled at runtime"
         );
-    }
-
-    #[test]
-    fn reduced_motion_freezes_the_busy_spinner() {
-        let mut app = sample_app();
-        app.deps.config.write().unwrap().terminal.motion = MotionMode::Reduced;
-        app.tabs[0]
-            .session_mut()
-            .set_cancel_for_test(Some(CancellationToken::new()));
-
-        let first = draw(&mut app, 120, 40);
-        assert!(first.contains("● working"), "{first}");
-        app.spinner = 7;
-        let second = draw(&mut app, 120, 40);
-        assert_eq!(first, second, "reduced motion never animates the spinner");
     }
 
     #[test]

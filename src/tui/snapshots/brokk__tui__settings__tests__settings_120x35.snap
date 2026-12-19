@@ -5,6 +5,7 @@ expression: text
                                                                                                                         
                                                                                                                         
                                                                                                                         
+                                                                                                                        
                 ╭ ⚙ settings non-secret configuration ─────────────────────────────────────────────────╮                
                 │── Provider ──                                                                        │                
                 │▸ name                  openai                                                        │                
@@ -26,7 +27,6 @@ expression: text
                 │  AGENTS.md               enabled · read at startup                                   │                
                 │  terminal colors         brokk owns OSC 10/11 (next launch)                          │                
                 │  graphics                auto · use probed capabilities                              │                
-                │  motion                  full                                                        │                
                 │  notifications           enabled                                                     │                
                 │  auto-close tabs         off · keep finished subagent tabs                           │                
                 │  vision                  images enabled · paste attaches a thumbnail chip            │                

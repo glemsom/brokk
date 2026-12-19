@@ -20,7 +20,6 @@ note against `example-mockup.png` when performing this checklist.
   [terminal]
   manage_colors = true
   graphics = "auto"
-  motion = "full"
   notifications = true
 
   [provider]
@@ -182,9 +181,6 @@ Repeat the whole flow, or the listed subset, under each condition:
 - [ ] **Multiplexer**: run inside tmux and inside zellij. Confirm the same
       text-only path, correct resize handling, palette ownership of tmux/zellij
       panes where allowed, and no graphics query or placement escapes.
-- [ ] **Reduced motion**: set `motion = "reduced"`. The busy indicator is static,
-      while streaming, timers, toasts, and progress stay live. Restart and
-      confirm it persists.
 - [ ] **Color management off**: set `manage_colors = false` and save. Existing
       brand colors are restored immediately, no new palette/cursor/selection/
       default-color sequences are written, and the terminal keeps its own colors.
@@ -233,7 +229,7 @@ Repeat the whole flow, or the listed subset, under each condition:
 - [ ] Capture Kitty and Ghostty screenshots for: idle shell, streaming answer
       with code/diff/table, tool cards collapsed/expanded, command palette,
       mission control with toasts, image chip/composer, inline images, and zoom.
-- [ ] Capture one screenshot each for graphics off, tmux/zellij, reduced motion,
-      and manage-colors off.
+- [ ] Capture one screenshot each for graphics off, tmux/zellij, and
+      manage-colors off.
 - [ ] Write a short note comparing the captured frames to `example-mockup.png`:
       what matches, intentional deviations, and any follow-up polish items.

@@ -150,11 +150,9 @@ pub struct SandboxConfig {
 pub struct TerminalConfig {
     pub manage_colors: bool,          // default true
     pub graphics: GraphicsMode,       // Auto | Off, default Auto
-    pub motion: MotionMode,           // Full | Reduced, default Full
     pub notifications: bool,          // default true
 }
 pub enum GraphicsMode { Auto, Off }   // serde snake_case
-pub enum MotionMode { Full, Reduced } // serde snake_case
 pub struct SkillsConfig { pub enabled: bool }  // default true
 pub struct InstructionsConfig { pub enabled: bool }  // default true
 ```
@@ -1533,8 +1531,8 @@ tabs are spawn-frozen and keep their original system prompt and sandbox.
 The settings pane edits provider name, base URL, model, wire format, context
 window, session turn cap, the vision toggle, extra writable paths, SSH agent
 forwarding, keyring forwarding, the skills toggle, the `AGENTS.md`
-toggle, terminal color takeover, graphics (`auto`/`off`), motion
-(`full`/`reduced`), notifications, and subagent tab auto-close
+toggle, terminal color takeover, graphics (`auto`/`off`), notifications,
+and subagent tab auto-close
 (`off`/`successful`/`all`). `api_key_env` is shown read-only because it is the
 *name* of a secret variable, never the secret itself. `Ctrl+S` is the only save
 path (committing any in-progress edit first); the pane has no Save/Cancel
@@ -1840,9 +1838,7 @@ the next frame's resolved `PixelMode`: turning it off lets that frame's flush
 emit its teardown deletes before pinning the effects seam to `TextOnly`, and
 turning it on reuses the already-probed profile after the normal chrome
 debounce, so no restart is needed. A terminal in tmux/zellij uses the same text
-path because the multiplexer keeps `is_graphics_usable()` false. `terminal.motion = "reduced"` freezes the busy
-spinner (the last glyph stays put instead of animating); it does not change
-transcript layout, streaming, or image placement. `terminal.notifications` is
+path because the multiplexer keeps `is_graphics_usable()` false. `terminal.notifications` is
 read from the shared config on each chrome snapshot, so disabling it stops
 completion/failure notifications immediately. `terminal.manage_colors` is synced
 into the effects seam before every frame: disabling it restores the captured
@@ -2579,7 +2575,6 @@ settings/config fields drive the policy at runtime.
 | `terminal.graphics = "off"` | No graphics query or pixel escapes; text-only chrome borders, image placeholders, and face fallback. The toggle applies live and persists. |
 | tmux or zellij | `multiplexer` is recorded, `is_graphics_usable()` is false; full text UI, links, palette, mission control, toasts, and image metadata all still work. |
 | No Kitty graphics / unknown terminal | Probe degrades to `Capabilities::text_only()`; no pixel escapes, same text surfaces. |
-| `terminal.motion = "reduced"` | Busy spinner is static; streamed text, timers, and toasts still update. |
 | `terminal.notifications = false` | Completion/failure OSC notifications are suppressed; in-app status and toasts are unchanged. |
 | Terminal unfocused unknown | Notifications stay silent until focus reporting explicitly reports `FocusLost`. |
 | `terminal.manage_colors = false` | Startup query and every palette/cursor/selection/default-color sequence are skipped; disabling live restores captured values first. |
@@ -2712,7 +2707,7 @@ busy glow.
 - Degradation regressions: resolved `PixelMode` gate across controller, inline
   image, and effects surfaces, graphics off/on live toggles (including
   turn-off teardown, pre-first-frame cleanup, live panic-state sync, and
-  post-off suppression), reduced motion spinner, live color-management toggles,
+  post-off suppression), live color-management toggles,
   notification gating/rate limiting, image culling/cache reuse, overlay chrome
   replacement/restore, and cleanup idempotence (including no graphics escape on
   a text-only profile).

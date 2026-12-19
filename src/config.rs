@@ -97,7 +97,6 @@ pub struct TerminalConfig {
     /// Whether Brokk manages the terminal's default foreground/background.
     pub manage_colors: bool,
     pub graphics: GraphicsMode,
-    pub motion: MotionMode,
     /// Whether desktop notifications are allowed.
     pub notifications: bool,
 }
@@ -111,16 +110,6 @@ pub enum GraphicsMode {
     Auto,
     /// Never emit graphics sequences.
     Off,
-}
-
-/// Motion/animation policy.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MotionMode {
-    #[default]
-    Full,
-    /// Reduce or skip animations.
-    Reduced,
 }
 
 /// Skills behavior settings.
@@ -230,7 +219,6 @@ impl Default for TerminalConfig {
         Self {
             manage_colors: true,
             graphics: GraphicsMode::Auto,
-            motion: MotionMode::Full,
             notifications: true,
         }
     }
@@ -309,7 +297,6 @@ mod tests {
         assert_eq!(config.provider.wire_format, WireFormat::Chat);
         assert!(config.terminal.manage_colors);
         assert_eq!(config.terminal.graphics, GraphicsMode::Auto);
-        assert_eq!(config.terminal.motion, MotionMode::Full);
         assert!(config.terminal.notifications);
         assert!(config.skills.enabled);
         assert!(config.instructions.enabled);
@@ -373,7 +360,6 @@ model = "custom-model"
             r#"
 [terminal]
 graphics = "off"
-motion = "reduced"
 notifications = false
 "#,
         )
@@ -381,14 +367,12 @@ notifications = false
 
         let loaded = Config::load_from(&path).unwrap();
         assert_eq!(loaded.terminal.graphics, GraphicsMode::Off);
-        assert_eq!(loaded.terminal.motion, MotionMode::Reduced);
         assert!(!loaded.terminal.notifications);
         // Missing `manage_colors` keeps its default.
         assert!(loaded.terminal.manage_colors);
 
         let text = toml::to_string_pretty(&loaded).unwrap();
         assert!(text.contains("graphics = \"off\""));
-        assert!(text.contains("motion = \"reduced\""));
     }
 
     #[test]
@@ -413,7 +397,6 @@ notifications = false
             terminal: TerminalConfig {
                 manage_colors: false,
                 graphics: GraphicsMode::Off,
-                motion: MotionMode::Reduced,
                 notifications: false,
             },
             skills: SkillsConfig { enabled: false },

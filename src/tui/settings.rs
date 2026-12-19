@@ -22,7 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::config::{Config, GraphicsMode, MotionMode, WireFormat};
+use crate::config::{Config, GraphicsMode, WireFormat};
 use crate::tui::theme;
 
 /// What the pane asks the TUI to do after a key or mouse event.
@@ -62,8 +62,6 @@ pub enum Target {
     ManageColors,
     /// Pixel graphics toggle (`Auto` / `Off`).
     Graphics,
-    /// Motion toggle (`Full` / `Reduced`).
-    Motion,
     Notifications,
     /// Auto-close finished subagent tabs (`off` / `successful` / `all`).
     AutoClose,
@@ -159,7 +157,6 @@ impl SettingsPane {
             Target::InstructionsEnabled,
             Target::ManageColors,
             Target::Graphics,
-            Target::Motion,
             Target::Notifications,
             Target::AutoClose,
             Target::Vision,
@@ -276,13 +273,6 @@ impl SettingsPane {
                 };
                 self.error = None;
             }
-            Target::Motion => {
-                self.config.terminal.motion = match self.config.terminal.motion {
-                    MotionMode::Full => MotionMode::Reduced,
-                    MotionMode::Reduced => MotionMode::Full,
-                };
-                self.error = None;
-            }
             Target::Notifications => {
                 self.config.terminal.notifications = !self.config.terminal.notifications;
                 self.error = None;
@@ -314,7 +304,6 @@ impl SettingsPane {
             | Target::InstructionsEnabled
             | Target::ManageColors
             | Target::Graphics
-            | Target::Motion
             | Target::Notifications
             | Target::AutoClose
             | Target::Vision => {
@@ -881,15 +870,6 @@ impl SettingsPane {
             false,
         ));
         rows.push(field(
-            Target::Motion,
-            "motion",
-            match self.config.terminal.motion {
-                MotionMode::Full => "full".to_string(),
-                MotionMode::Reduced => "reduced".to_string(),
-            },
-            false,
-        ));
-        rows.push(field(
             Target::Notifications,
             "notifications",
             if self.config.terminal.notifications {
@@ -1089,10 +1069,6 @@ mod tests {
         assert_eq!(pane.config().terminal.graphics, GraphicsMode::Off);
         pane.handle_key(plain(KeyCode::Char(' ')));
         assert_eq!(pane.config().terminal.graphics, GraphicsMode::Auto);
-
-        navigate_to(&mut pane, Target::Motion);
-        pane.handle_key(plain(KeyCode::Right));
-        assert_eq!(pane.config().terminal.motion, MotionMode::Reduced);
 
         navigate_to(&mut pane, Target::Notifications);
         pane.handle_key(plain(KeyCode::Enter));
