@@ -989,8 +989,12 @@ result, so re-encoding is stable and preserves call ids and pairing.
 
 The chat adapter sends a top-level `reasoning_effort` field with the selected
 `none`, `low`, `medium`, or `high` value and omits the key for `auto`.
-Compaction summary requests always carry `auto`, so their chat body omits the
-key regardless of the configured level.
+The Responses adapter (including the GitHub Copilot preset, which shares the
+same request builder) nests the selected value as `reasoning.effort` for
+`none`, `low`, `medium`, or `high` and omits the `reasoning` object entirely
+for `auto`.
+Compaction summary requests always carry `auto`, so their Chat and Responses
+bodies omit reasoning effort regardless of the configured level.
 
 `provider::build(&ProviderConfig, &Session) -> anyhow::Result<Arc<dyn Provider>>`
 picks the adapter from `wire_format`.
