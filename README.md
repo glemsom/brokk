@@ -65,6 +65,7 @@ name = "openai"
 base_url = "https://api.openai.com/v1"
 model = "gpt-5"
 wire_format = "chat"        # "chat" (OpenAI-compatible chat/completions) or "responses"
+reasoning_effort = "auto"   # "auto" | "none" | "low" | "medium" | "high"
 context_window = 200000
 api_key_env = "OPENAI_API_KEY"
 vision = true
@@ -102,6 +103,11 @@ Key points:
 - **`wire_format`** selects the provider adapter. Use `responses` for the
   Responses API; the Chat adapter speaks OpenAI-compatible
   `chat/completions`. OpenCode Go endpoints receive the Brokk session header.
+- **`reasoning_effort`** sets `none`, `low`, `medium`, or `high`; `auto` (the
+  default) omits the field from chat/completions requests. Missing values in
+  existing configs mean `auto`, and invalid values fail config parsing. A saved
+  change applies to the next turn (the next user prompt); compaction summary
+  requests always omit reasoning effort.
 - **`vision`** controls whether image attachments may be sent. With `vision =
   false`, an image-bearing turn is rejected before it starts; images are never
   silently dropped.
@@ -209,7 +215,8 @@ sidecar tracks the provider/model/wire format so switching providers or
 resuming after a crash re-serializes the working file safely. Last-resort
 compaction runs only near the context limit or after a provider context-overflow
 error, and manual `/compact` or `brokk ctl compact` reuses the same guarded path
-below the threshold.
+below the threshold. Compaction summary requests always omit reasoning effort,
+even when the configured provider level is explicit.
 
 ## Sandbox and host capabilities
 

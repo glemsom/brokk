@@ -175,6 +175,9 @@ pub fn build_request_body(model: &str, request: &ProviderRequest) -> Value {
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(request.tools.iter().map(tool_json).collect());
     }
+    if let Some(reasoning_effort) = request.reasoning_effort.wire_value() {
+        body["reasoning"] = json!({ "effort": reasoning_effort });
+    }
 
     body
 }
@@ -713,6 +716,7 @@ mod tests {
                     "properties": { "command": { "type": "string" } },
                 }),
             }],
+            reasoning_effort: crate::config::ReasoningEffort::Auto,
         }
     }
 
@@ -787,6 +791,35 @@ mod tests {
         assert_eq!(tool["name"], "bash");
         assert_eq!(tool["description"], "Run a command");
         assert_eq!(tool["parameters"]["type"], "object");
+    }
+
+    #[test]
+    fn request_body_nests_reasoning_effort_only_when_explicit() {
+        use crate::config::ReasoningEffort;
+
+        for (effort, expected) in [
+            (ReasoningEffort::Auto, None),
+            (ReasoningEffort::None, Some("none")),
+            (ReasoningEffort::Low, Some("low")),
+            (ReasoningEffort::Medium, Some("medium")),
+            (ReasoningEffort::High, Some("high")),
+        ] {
+            let mut request = request();
+            request.reasoning_effort = effort;
+            let body = build_request_body("gpt-test", &request);
+            assert_eq!(
+                body.get("reasoning")
+                    .and_then(|reasoning| reasoning.get("effort"))
+                    .and_then(Value::as_str),
+                expected,
+                "unexpected reasoning body for {effort}"
+            );
+            assert_eq!(
+                body.as_object().unwrap().contains_key("reasoning"),
+                expected.is_some(),
+                "reasoning object presence for {effort}"
+            );
+        }
     }
 
     #[test]

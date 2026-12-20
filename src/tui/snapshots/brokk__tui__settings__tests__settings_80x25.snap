@@ -9,6 +9,7 @@ expression: text
   │  base_url                https://api.openai.com/v1                       │  
   │  model                   gpt-5                                           │  
   │  wire_format             chat                                            │  
+  │  reasoning_effort        auto · provider default (field omitted)         │  
   │  context_window          200000                                          │  
   │  api_key_env             OPENAI_API_KEY                                  │  
   │  secret source: $OPENAI_API_KEY (never stored in config)                 │  
@@ -22,7 +23,6 @@ expression: text
   │── Features ──                                                            │  
   │  skills                  enabled                                         │  
   │  AGENTS.md               enabled · read at startup                       │  
-  │  terminal colors         brokk owns OSC 10/11 (next launch)              │  
   │↑/↓ move   Enter edit/toggle   Del remove path   Ctrl+S save   Esc cancel │  
   │  🔒  keys stay in env vars — never stored in config.toml                  │  
   ╰──────────────────────────────────────────────────────────────────────────╯

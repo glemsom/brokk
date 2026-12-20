@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{AgentEvent, AgentHandle, AgentParams, CompactionHandle, INTERRUPTED_NOTICE};
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::compaction;
-use crate::config::ProviderConfig;
+use crate::config::{ProviderConfig, ReasoningEffort};
 use crate::conversation::Conversation;
 use crate::estimator::{
     compaction_eligible, compaction_threshold, context_estimate, context_percent,
@@ -739,6 +739,7 @@ impl TurnEngine {
                 system: system.clone(),
                 messages: history,
                 tools: vec![bash::tool().clone()],
+                reasoning_effort: provider_config.reasoning_effort,
             };
 
             let CollectedStream {
@@ -1144,6 +1145,7 @@ async fn request_compaction_summary(
         system: compaction::SUMMARY_SYSTEM_PROMPT.to_string(),
         messages: vec![ChatMessage::text(Role::User, input)],
         tools: Vec::new(),
+        reasoning_effort: ReasoningEffort::Auto,
     };
     let collected = collect_stream(provider, request, cancel, CollectorMode::Summary).await;
     let (interrupted, error) = match collected.end {

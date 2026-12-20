@@ -184,6 +184,7 @@ mod tests {
             system: "sys".to_string(),
             messages: vec![ChatMessage::text(Role::User, "hi")],
             tools: Vec::new(),
+            reasoning_effort: crate::config::ReasoningEffort::Auto,
         }
     }
 
@@ -191,8 +192,16 @@ mod tests {
         provider: Arc<dyn Provider>,
         cancel: CancellationToken,
     ) -> (Vec<StreamEvent>, Vec<String>) {
+        collect_stream_for(provider, request(), cancel).await
+    }
+
+    async fn collect_stream_for(
+        provider: Arc<dyn Provider>,
+        request: ProviderRequest,
+        cancel: CancellationToken,
+    ) -> (Vec<StreamEvent>, Vec<String>) {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let handle = tokio::spawn(async move { provider.stream(request(), tx, cancel).await });
+        let handle = tokio::spawn(async move { provider.stream(request, tx, cancel).await });
         let mut events = Vec::new();
         let mut errors = Vec::new();
         while let Some(item) = rx.recv().await {
@@ -304,6 +313,36 @@ mod tests {
         assert_eq!(body["stream"], true);
         assert_eq!(body["store"], false);
         assert_eq!(body["input"][0]["role"], "user");
+        assert!(body.get("reasoning").is_none());
+    }
+
+    #[tokio::test]
+    async fn copilot_responses_preset_sends_reasoning_effort_body() {
+        let body = "event: response.completed\n\
+                    data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+            .to_string();
+        let (base_url, server) =
+            spawn_sse_fixture("200 OK", "text/event-stream", body, false).await;
+        let config = provider_config(
+            &base_url,
+            WireFormat::Responses,
+            "github-copilot",
+            "BROKK_TEST_SSE_COPILOT_EFFORT_KEY",
+        );
+        let provider: Arc<dyn Provider> = Arc::new(ResponsesProvider::new(&config).unwrap());
+        let mut request = request();
+        request.reasoning_effort = crate::config::ReasoningEffort::High;
+
+        let (events, errors) =
+            collect_stream_for(provider, request, CancellationToken::new()).await;
+
+        std::env::remove_var("BROKK_TEST_SSE_COPILOT_EFFORT_KEY");
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(events.last(), Some(&StreamEvent::Done));
+        let request_text = server.await.unwrap();
+        let body_text = request_text.split("\r\n\r\n").nth(1).unwrap();
+        let body: serde_json::Value = serde_json::from_str(body_text).unwrap();
+        assert_eq!(body["reasoning"]["effort"], "high");
     }
 
     #[tokio::test]
