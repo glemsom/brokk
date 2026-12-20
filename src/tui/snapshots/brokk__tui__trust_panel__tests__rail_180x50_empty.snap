@@ -34,7 +34,7 @@ expression: "draw(&info(\"bubblewrap\"), 180, 50)"
                                                                                                                                        ││total in — · out —                       ││
                                                                                                                                        │╰─────────────────────────────────────────╯│
                                                                                                                                        │                                           │
-                                                                                                                                       │╭ SESSION & VCS PROVENANCE ───────────────╮│
+                                                                                                                                       │╭ SESSION ────────────────────────────────╮│
                                                                                                                                        ││Git Branch  ⑂ main                       ││
                                                                                                                                        ││Workspace   ⌂ work                       ││
                                                                                                                                        ││Session GUID                       [copy]││

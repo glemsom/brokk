@@ -23,7 +23,7 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                           ││Turns 0/250 · 250 left ▱▱▱││
                                                                                           │╰──────────────────────────╯│
                                                                                           │                            │
-                                                                                          │╭ SESSION & VCS PROVENANCE ╮│
+                                                                                          │╭ SESSION ─────────────────╮│
                                                                                           ││Git Branch  ⑂ main        ││
                                                                                           ││Workspace   ⌂ work        ││
                                                                                           ││Session GUID        [copy]││

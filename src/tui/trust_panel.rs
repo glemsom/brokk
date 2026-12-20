@@ -1092,7 +1092,7 @@ fn render_provenance(
         return Vec::new();
     }
     let color = provenance_accent(info.is_sandboxed());
-    let inner = section_header(frame, area, "SESSION & VCS PROVENANCE", color, pixel_chrome);
+    let inner = section_header(frame, area, "SESSION", color, pixel_chrome);
 
     let width = inner.width;
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1977,7 +1977,7 @@ mod tests {
         assert!(
             pixel.contains("SANDBOX POSTURE")
                 && pixel.contains("TELEMETRY")
-                && pixel.contains("SESSION & VCS PROVENANCE")
+                && pixel.contains("SESSION")
                 && pixel.contains("SKILLS INVOKED"),
             "typographic headers replace the box titles: {pixel}"
         );

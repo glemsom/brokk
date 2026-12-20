@@ -23,7 +23,7 @@ expression: text
 │├──────────┼──────────┤                                                               │  ││Turns 14/50 · 36 left ▰▱▱▱││
 ││ composer │ ✅  ready │                                                               │  │╰──────────────────────────╯│
 │└──────────┴──────────┘                                                               │  │                            │
-│                                                                                      │  │╭ SESSION & VCS PROVENANCE ╮│
+│                                                                                      │  │╭ SESSION ─────────────────╮│
 │  ╭─ rust · 3 lines ────────────────────────────────────────────────────── [copy] ─╮  │  ││Git Branch  ⑂ main        ││
 │  │ fn main() {                                                                    │  │  ││Workspace   ⌂ workspace   ││
 │  │     println!("hello");                                                         │  │  ││Session GUID        [copy]││

@@ -23,7 +23,7 @@ expression: "draw(&keyring_and_ssh_forwarding_populated(), 120, 40)"
                                                                                           ││Turns 14/50 · 36 left ▰▱▱▱││
                                                                                           │╰──────────────────────────╯│
                                                                                           │                            │
-                                                                                          │╭ SESSION & VCS PROVENANCE ╮│
+                                                                                          │╭ SESSION ─────────────────╮│
                                                                                           ││Git Branch  ⑂ feat/trust-p││
                                                                                           ││Workspace   ⌂ project     ││
                                                                                           ││Session GUID        [copy]││

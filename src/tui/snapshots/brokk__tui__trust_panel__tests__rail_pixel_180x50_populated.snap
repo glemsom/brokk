@@ -34,7 +34,7 @@ expression: "draw_pixel(&populated(), 180, 50)"
                                                                                                                                          total in 48.2k · out 8.2k · cache 84%      
                                                                                                                                                                                     
                                                                                                                                                                                     
-                                                                                                                                         ● SESSION & VCS PROVENANCE                 
+                                                                                                                                         ● SESSION                                  
                                                                                                                                          Git Branch  ⑂ feat/trust-panel             
                                                                                                                                          Workspace   ⌂ project                      
                                                                                                                                          Session GUID                       [copy]  
