@@ -1,0 +1,326 @@
+# Brokk
+
+Brokk is a terminal-native AI coding assistant for GNU/Linux. It runs a
+tool-calling agent in a full-screen TUI, streams answers as Markdown, and lets
+the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
+
+- **Terminal UI** with tabs, a trust/telemetry rail, a command palette, mission
+  control, image attachments, and optional Kitty/Ghostty pixel chrome.
+- **Sandboxed shell** with a fixed base environment, writable workspace and
+  session temp, and opt-in SSH-agent and Secret Service keyring forwarding.
+- **Editable working context** so the model can prune failed tool calls and dead
+  ends, with validation and last-good recovery.
+- **Escape hatch** (`brokk ctl`) for host-side actions such as opening a file,
+  desktop notifications, subagents, skill activation, and manual compaction.
+- **Project instructions and skills** via `AGENTS.md`, `CLAUDE.md`, and
+  `.agents/skills/<name>/SKILL.md`.
+
+For the internal architecture contract, see
+[`docs/architecture.md`](docs/architecture.md). Domain vocabulary is in
+[`GLOSSARY.md`](GLOSSARY.md).
+
+## Requirements
+
+- GNU/Linux (Bubblewrap is required for the default sandbox posture).
+- Rust 1.99, `cargo`, and the tools pinned in `devbox.json`; the repository is
+  set up for [Devbox](https://www.jetify.com/devbox):
+  `devbox run cargo build --release`.
+- `bwrap` (Bubblewrap) and `xdg-open` (`xdg-utils`) on `PATH` for a sandboxed
+  session.
+- A terminal; Kitty or Ghostty unlocks pixel chrome and inline images, while any
+  reasonable terminal gets the text UI.
+
+Build and test with Devbox so the toolchain matches CI:
+
+```sh
+devbox run cargo build --release
+devbox run test
+```
+
+Run from a workspace directory:
+
+```sh
+/path/to/brokk/target/release/brokk
+```
+
+Or from the repository:
+
+```sh
+devbox run cargo run -- [--config PATH]
+```
+
+## Configuration
+
+Brokk reads `~/.config/brokk/config.toml` by default. Use `--config PATH` or set
+`BROKK_CONFIG` to point at another file. A missing file uses the defaults below;
+malformed TOML is a startup error. The settings pane writes the same file and
+never stores API keys.
+
+```toml
+session_turn_cap = 250
+subagent_auto_close = "off" # "off" | "successful" | "all"
+
+[provider]
+name = "openai"
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+wire_format = "chat"        # "chat" (OpenAI-compatible chat/completions) or "responses"
+context_window = 200000
+api_key_env = "OPENAI_API_KEY"
+vision = true
+
+[sandbox]
+extra_writable_paths = []
+env_allowlist = []
+forward_ssh_agent = false
+# ssh_agent_socket = "/path/to/dedicated-agent.sock"
+forward_keyring = false
+# keyring_bus_address = "unix:path=/run/user/1000/bus"
+shadow_ssh_config = true
+
+[terminal]
+manage_colors = true
+graphics = "auto"           # "auto" | "off"
+notifications = true
+
+[skills]
+enabled = true
+
+[instructions]
+enabled = true
+```
+
+Key points:
+
+- **Secrets** are read only from the environment variable named by
+  `provider.api_key_env`. Keys are never written to disk or passed to sandboxed
+  commands.
+- **GitHub Copilot** is selected when `provider.name` contains `copilot` or
+  `api_key_env` is empty, `GH_TOKEN`, or `GITHUB_TOKEN`. It uses a custom secret
+  variable when configured, otherwise `GH_TOKEN`, then `GITHUB_TOKEN`, then
+  `gh auth token`.
+- **`wire_format`** selects the provider adapter. Use `responses` for the
+  Responses API; the Chat adapter speaks OpenAI-compatible
+  `chat/completions`. OpenCode Go endpoints receive the Brokk session header.
+- **`vision`** controls whether image attachments may be sent. With `vision =
+  false`, an image-bearing turn is rejected before it starts; images are never
+  silently dropped.
+- **`context_window`** is the token budget used for context gauges, the ~90%
+  stop warning, and last-resort compaction.
+- **`subagent_auto_close`** is UI-only: `successful` closes settled subagent
+  tabs whose turn completed without error or interruption; `all` also closes
+  failed/cancelled ones. Main is never closed, and subagent jobs/answers stay
+  available to the manager.
+
+## Command line
+
+```text
+brokk [--yolo-unsafe] [--config PATH] [--ssh-agent]
+brokk ctl <method> [args...]
+```
+
+- `--yolo-unsafe` opts out of Bubblewrap for the whole session and runs `bash`
+  with your privileges. Launching with this flag is the acknowledgement.
+- `--config PATH` uses an explicit config file.
+- `--ssh-agent` forwards the host SSH agent into the sandbox for this session,
+  in addition to `sandbox.forward_ssh_agent`.
+- `brokk ctl --list` and `brokk ctl --help` document the escape-hatch methods.
+
+## Using the TUI
+
+Run Brokk from the directory you want as the workspace. The main tab is the
+orchestrator; subagents spawned through `brokk ctl subagent` appear as extra
+tabs.
+
+### Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| `Enter` | Send the prompt (queues it if the tab is busy) |
+| `Shift+Enter` | Insert a newline in the composer |
+| `Esc` | Interrupt a running turn or compaction; close/dismiss overlays, hover, or transcript focus |
+| `Ctrl+C` | Quit |
+| `Ctrl+S` / `F2` | Open settings (`Ctrl+S` saves while open) |
+| `Ctrl+K` | Open the command palette |
+| `F3` | Open mission control |
+| `F1` | Switch to the main tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Ctrl+W` | Close the active subagent tab (main is never closable) |
+| `F6` / `Ctrl+Y` | Cycle trust-rail copy focus / copy the focused session value |
+| `PgUp` / `PgDn` | Scroll the active transcript |
+| `Home` / `End` | Scroll to top / bottom |
+| `Alt+Left` / `Alt+Right` | Move keyboard focus across transcript controls (links, copy, expand/collapse, images) |
+| `Ctrl+V` | Request an image from the terminal clipboard (Kitty `OSC 5522`) |
+| `Ctrl+X` | Remove the most recently attached image |
+| `/` (empty composer, main tab) | Open the skill picker |
+| `@` | File/folder autocomplete in the composer |
+
+Mouse wheel scrolls the active transcript even while an overlay is open.
+Drag-select copies plain text through OSC 52; links, tool cards, tabs, and
+copy affordances are clickable, and clicking a local image block opens zoom.
+
+### Slash commands, skills, and instructions
+
+- `/compact` is a reserved main-tab command that runs manual working-context
+  compaction through the same guarded path as automatic compaction. It is
+  idle-only and reports failures or an edit-won race without changing context.
+  The picker query `compact` plus Enter activates it too.
+- **Skills** live in `~/.agents/skills/<name>/SKILL.md` (user) and
+  `<workspace>/.agents/skills/<name>/SKILL.md` (workspace). Workspace skills
+  shadow same-named user skills. Open `/` to rescan and pick one; the first
+  activation inserts the canonical skill payload as its own context message,
+  and later activations return a short already-active note unless
+  `brokk ctl skill --force <name>` is used.
+- **Project instructions** are read once at startup from
+  `~/.config/brokk/AGENTS.md` (or `$BROKK_INSTRUCTIONS`) and the workspace root
+  `AGENTS.md`, falling back to `CLAUDE.md`. Each file is capped at 32 KiB with
+  an explicit truncation line. Workspace instructions are treated as untrusted
+  repository content. Editing them applies to the next session.
+
+### Settings overlay
+
+`Ctrl+S` / `F2` opens the settings pane for non-secret configuration: provider
+name, base URL, model, wire format, context window, turn cap, vision, extra
+writable paths, SSH-agent forwarding, keyring forwarding, skills, `AGENTS.md`,
+terminal color ownership, graphics, notifications, and subagent auto-close.
+`api_key_env` is shown read-only because it is the name of an environment
+variable, not a secret. Saving applies provider/model settings to the next
+turn, applies terminal toggles live, and persists to `config.toml`.
+
+## Working context and compaction
+
+Each session keeps an editable JSON working-context file at
+`<session>/context.json` in the active wire format. The model can rewrite it to
+keep the next turn focused, for example by dropping failed tool calls and dead
+ends. Brokk validates every edit before the next provider request:
+
+- Valid edits replace earlier history while preserving items appended since the
+  last sync, and archive the replaced history before adopting.
+- Malformed, vision-disallowed, injected-system, or provenance-violating edits
+  are rejected: previous context is kept and the working file is rewritten so
+  the bad edit is not re-read.
+- A provider rejection of an adopted edit restores the last-good snapshot and
+  retries once.
+- If a corrupted working file is found on resume, Brokk restores last-good
+  while preserving the current turn's appended items.
+
+A last-good snapshot is kept beside the working file, and a codec identity
+sidecar tracks the provider/model/wire format so switching providers or
+resuming after a crash re-serializes the working file safely. Last-resort
+compaction runs only near the context limit or after a provider context-overflow
+error, and manual `/compact` or `brokk ctl compact` reuses the same guarded path
+below the threshold.
+
+## Sandbox and host capabilities
+
+By default Brokk runs `bash` through Bubblewrap. Only the workspace, the
+session temp directory, and configured extra writable paths are writable. The
+sandbox receives a fixed base environment plus explicitly allowlisted names;
+Brokk's provider API keys and arbitrary host environment variables are not
+inherited. Network access is shared/unfiltered (`--share-net`).
+
+### SSH agent
+
+`bash` commands do not reach your SSH agent unless you opt in:
+
+- Set `sandbox.forward_ssh_agent = true` or launch with `--ssh-agent`.
+- Or set `sandbox.ssh_agent_socket` to a dedicated agent socket; this enables
+  forwarding and takes precedence over the host `SSH_AUTH_SOCK`, which is never
+  consulted in that case.
+
+When forwarded, the agent is mounted at the fixed path
+`/run/brokk/ssh_agent.sock` and `SSH_AUTH_SOCK` inside the sandbox points there.
+A missing, relative, or non-socket path fails startup with an actionable error.
+
+### SSH client config shadow
+
+OpenSSH rejects config files not owned by the calling user; inside the
+Bubblewrap user namespace host-root-owned files appear as `nobody`. Brokk
+therefore copies the client-side `/etc/ssh` config at sandbox construction into
+a user-owned snapshot and mounts it read-only over `/etc/ssh`. Symlinks are
+materialized and host key files are skipped. Your `~/.ssh` is mounted as
+yourself, so `~/.ssh/config`, keys, and `known_hosts` work normally. Set
+`sandbox.shadow_ssh_config = false` to disable the copy.
+
+### Keyring forwarding
+
+`sandbox.forward_keyring = true` exposes the host session bus's Secret Service
+to sandboxed commands through a scoped D-Bus proxy at `/run/brokk/dbus.sock`.
+This is a broad grant — keyring secrets readable by your user — and is off by
+default. An optional `sandbox.keyring_bus_address` selects an explicit host
+`unix:path=/...` bus address and is the sole source when forwarding is on.
+
+This matters for tools such as `gh`: in a sandboxed session without keyring
+forwarding, `gh` may report `The token in default is invalid / HTTP 401` even
+when your token is fine, because it cannot reach the session bus. Re-running
+`gh auth login` will not fix that; enable keyring forwarding or provide a token
+through environment/config instead.
+
+## Escape hatch: `brokk ctl`
+
+Inside a session, `BROKK_SOCK` points at the session's Unix socket. `brokk ctl`
+is a stateless client that loads no config and creates no sandbox, so it works
+inside Bubblewrap. Each connection handles one newline-delimited JSON request.
+
+Methods:
+
+```text
+brokk ctl open_in_browser <path|url>
+brokk ctl notify --title <t> --body <b>
+brokk ctl subagent --prompt <p> | --wait <id> | --status <id>
+brokk ctl skill [--force] <name>
+brokk ctl compact
+```
+
+Exit codes: `0` ok, `1` method error (message on stderr), `2` bad usage, `3`
+harness unreachable (missing/nonexistent `BROKK_SOCK` or transport failure).
+
+`brokk ctl subagent` jobs are capped at four concurrent jobs, get their own
+session, socket, config snapshot, prompt, and sandbox, and cannot spawn further
+subagents. `--wait` blocks up to the bash call timeout; Esc cancels the wait,
+not the job. A failed job's wait exits 1 with its failure message. `brokk ctl
+skill` and `brokk ctl compact` operate on the calling session (main or
+subagent) and its own tab.
+
+## Files and logs
+
+- Session directory: `~/.local/state/brokk/sessions/<guid>` (respecting
+  `XDG_STATE_HOME`), also exported to tools as `$SESSION_TMP`.
+  - `transcript.jsonl` — append-only audit transcript.
+  - `context.json` — editable working context.
+  - `context.last-good.json`, `context.codec.json`, `context.archive-<id>.json`
+    — recovery and codec artifacts.
+  - `attachments/` — normalized uploaded images.
+  - `output/` — captured tool output files.
+  - `brokk.sock` — per-session escape-hatch socket.
+  - `skills.json` — per-session skill activation state.
+- Log file: `~/.local/state/brokk/brokk.log` (non-ANSI, no secrets). Malformed
+  skills and transcript write failures are logged here because the TUI owns
+  stdout.
+
+## Terminal support and degradation
+
+- **Kitty / Ghostty with graphics enabled**: pixel chrome behind the text,
+  inline transcript images with sliced scrolling and zoom, and the trust-rail
+  face image. Text, selection, and copy remain ordinary cells.
+- **`terminal.graphics = "off"`**: no graphics query or pixel escapes;
+  text-only chrome, placeholders, and face fallback. The toggle applies live.
+- **tmux / zellij, unknown terminals, or no Kitty graphics**: full text UI,
+  links, palette, mission control, toasts, and image placeholders still work.
+- **`terminal.manage_colors = false`**: Brokk skips color queries and all
+  default/palette/cursor/selection ownership sequences, leaving your terminal's
+  colors untouched. Disabling live restores captured values first.
+- **`terminal.notifications = false`**: suppresses desktop completion/failure
+  notifications while keeping in-app status and toasts.
+
+Images can be attached by clipboard (`Ctrl+V`), drag-and-drop or pasted local
+image paths/`file://` URLs, or Markdown image references in assistant messages.
+Limits: up to 4 images per message, 10 MiB each, 2048 px longest edge.
+PNG/JPEG/GIF/WebP are accepted; oversized images are downscaled, and animated
+GIFs are flattened to their first frame with a visible note.
+
+## Development
+
+See [`AGENTS.md`](AGENTS.md) for build/test commands and repository conventions.
+Manual real-terminal acceptance for the rich TUI lives in
+[`docs/kitty-smoke.md`](docs/kitty-smoke.md).

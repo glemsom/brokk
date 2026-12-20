@@ -50,7 +50,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
 | `src/edit_validation.rs` | edit-validation policy over decoded messages: injected-system, vision-gate, and provenance checks |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
-| `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 211); the rest of the file is tests |
+| `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 213); the rest of the file is tests |
 | `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, malformed tool-argument repair, isolated compaction summary call and retry disposition |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
@@ -74,7 +74,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/settings.rs` | settings overlay for non-secret configuration |
 | `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, provenance, instructions, skills, face image |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
-| `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan. `mod tests` starts at ~line 1961 |
+| `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan. `mod tests` starts at ~line 1968 |
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
 | `src/tui/input.rs` | input owner: modal/overlay state plus key/mouse/paste dispatch, modal ownership decision, and the single `Command` seam for keyboard, palette, and hitbox intents |
 | `src/tui/terminal.rs` | alternate screen, raw mode, brand color ownership, mouse/bracketed-paste setup, panic/exit guard |
@@ -159,6 +159,7 @@ pub struct SandboxConfig {
     pub ssh_agent_socket: Option<PathBuf>,  // explicit agent socket; wins over SSH_AUTH_SOCK
     pub forward_keyring: bool,          // opt-in; default false; proxies Secret Service
     pub keyring_bus_address: Option<String>, // explicit host bus address; sole source when forwarding on
+    pub shadow_ssh_config: bool,        // default true; user-owned read-only /etc/ssh shadow
 }
 
 pub struct TerminalConfig {
@@ -340,6 +341,9 @@ impl WorkingContext {
     pub fn append_system_note(&mut self, content: impl Into<String>);
     pub fn append_tool_result(&mut self, call_id: impl Into<String>, content: impl Into<String>);
     pub fn commit_assistant_segment(&mut self, content: impl Into<String>, tool_calls: Vec<ToolCall>);
+    pub fn replace_history<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, codec: &C, messages: Vec<ChatMessage>,
+    ); // replaces history and rewrites the context files
     pub fn take_notices(&mut self) -> Vec<String>; // queued user-facing notices for AgentEvent::Notice
     pub fn accept_provider_result<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, codec: &C,
@@ -651,6 +655,7 @@ impl Sandbox {
     pub fn with_socket_override(&self, socket: &Path) -> Result<Self>;
     pub fn forwards_ssh_agent(&self) -> bool;
     pub fn forwards_keyring(&self) -> bool;
+    pub fn shadows_ssh_config(&self) -> bool;
     pub fn posture(&self) -> Posture;
     pub fn writable(&self) -> &WritablePaths;
     pub fn describe_paths(&self) -> String;
@@ -668,6 +673,8 @@ pub const SANDBOX_BROKK_BIN_DIR: &str = "/run/brokk/bin";
 pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
 pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
 pub const SANDBOX_SSH_CONFIG_DIR: &str = "/etc/ssh"; // shadow copy of host /etc/ssh
+pub const HOST_ETC_SSH_DIR: &str = "/etc/ssh";
+pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
 pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
 ```
 
@@ -712,7 +719,8 @@ Keyring forwarding section below for the runtime and lifetime contract.
 - The unsafe posture ignores the setting: host environment, including any host
   `SSH_AUTH_SOCK`, is inherited naturally.
 - Settings saves rebuild the sandbox when `forward_ssh_agent`,
-  `ssh_agent_socket`, or the writable-path set changes — each is baked in at
+  `ssh_agent_socket`, `forward_keyring`, `keyring_bus_address`,
+  `shadow_ssh_config`, or the writable-path set changes — each is baked in at
   construction — so a live config reload can never leave an obsolete sandbox
   behind.
 
@@ -794,9 +802,9 @@ with "Bad owner or permissions". The fix is a shadow copy, not an env var:
   a tab) share the proxy's lifetime, and it shuts down and removes its socket
   when the last clone drops. Separately constructed sandboxes — including each
   subagent's own `Sandbox::with_posture` — start their own proxy. Settings
-  saves rebuild the main sandbox when `forward_keyring` or
-  `keyring_bus_address` changes, so an obsolete proxy is shut down once no
-  clone still holds it.
+  saves rebuild the main sandbox when `forward_keyring`,
+  `keyring_bus_address`, or the other construction-baked sandbox fields change,
+  so an obsolete proxy is shut down once no clone still holds it.
 - Trust rail and settings: the trust rail's `TrustInfo` carries
   `keyring_forwarding` alongside `ssh_forwarding`, derived from the live
   sandbox's `forwards_keyring()` so it cannot disagree with the mounts. The
@@ -1023,6 +1031,12 @@ pub struct AgentHandle {
     pub join: tokio::task::JoinHandle<()>,
 }
 
+pub struct CompactionHandle {
+    pub events: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    pub cancel: tokio_util::sync::CancellationToken,
+    pub join: tokio::task::JoinHandle<CompactionOutcome>,
+}
+
 pub struct AgentRuntime { /* RuntimeCore in turn.rs */ }
 
 impl AgentRuntime {
@@ -1030,6 +1044,7 @@ impl AgentRuntime {
     pub fn spawn_turn(&self, prompt: String) -> anyhow::Result<AgentHandle>; // Err if busy
     pub fn spawn_turn_with_attachments(&self, prompt: String,
         attachments: Vec<ImagePart>) -> anyhow::Result<AgentHandle>;
+    pub fn spawn_compaction(&self) -> anyhow::Result<CompactionHandle>; // Err if busy
     pub fn update_session(&mut self, sandbox: Arc<Sandbox>, system_prompt: String);
     pub fn set_system_prompt(&self, prompt: impl Into<String>);
     pub fn system_prompt(&self) -> String;
@@ -1274,10 +1289,12 @@ attachments, expanded calls, retry calls, tracked activity, lifecycle status
 (`TabStatus`), the wrapping monotonic `revision` used by the transcript render
 cache, queued follow-up messages, cancellation/interruption state, per-tab
 usage counters (`tokens_in`, `tokens_out`, `cached_tokens`, `turns_used`,
-`context_used`, `usage_reported`, and elapsed time), name/role, session
-identity, spawn-frozen model/context-window/turn-cap, skills, runtime, the
+`context_used`, `usage_reported`, last-turn input/output, and elapsed time),
+name/role, session identity, spawn-frozen
+model/context-window/turn-cap, skills, runtime, the
 spawn job id, the job-finished terminal latch, per-tab pending-dispatch marker,
-and auto-close deferral. The shell, controller, transcript
+and auto-close deferral, plus the manual-compaction busy flag and pre-compaction
+status. The shell, controller, transcript
 renderer, mission control, and overlays mutate state only through `TabSession`
 and read it only through `TabSessionSnapshot`; the raw fields stay private.
 
@@ -1308,6 +1325,8 @@ impl TabSession {
     pub fn set_dispatch_pending(&mut self, pending: bool);
     pub fn begin_turn(&mut self, now: Instant);
     pub fn admit_turn(&mut self, cancel: CancellationToken, now: Instant);
+    pub fn admit_compaction(&mut self, cancel: CancellationToken);
+    pub fn finish_compaction(&mut self);
     pub fn adopt_running_turn(&mut self, cancel: CancellationToken);
     pub fn interrupt_turn(&mut self) -> bool;
     pub fn cancel_for_close(&mut self) -> bool;
@@ -1334,6 +1353,10 @@ impl TabSession {
     pub fn start_tool_call(
         &mut self, call_id: impl Into<String>, command: impl Into<String>, timeout_secs: u64,
     ) -> usize;
+    pub fn start_tool_call_with_description(
+        &mut self, call_id: impl Into<String>, command: impl Into<String>,
+        description: impl Into<String>, timeout_secs: u64,
+    ) -> usize;
     pub fn finish_tool_call(&mut self, call_id: &str, outcome: BashOutcome);
     pub fn attach_to_block(&mut self, block_index: usize, attachments: Vec<Attachment>);
     pub fn expand_call(&mut self, key: impl Into<String>) -> bool;
@@ -1350,6 +1373,8 @@ pub struct TabTelemetry {
     pub context_used: usize,
     pub tokens_in: u64,
     pub tokens_out: u64,
+    pub last_turn_input_tokens: Option<u64>,
+    pub last_turn_output_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub turns_used: u32,
     pub turn_cap: u32,
@@ -1375,14 +1400,15 @@ impl TabTelemetry {
     pub fn cache_fraction(&self) -> f64;
     pub fn tokens_in_line(&self) -> String;
     pub fn tokens_out_line(&self) -> String;
+    pub fn last_turn_input_line(&self) -> String;
+    pub fn last_turn_output_line(&self) -> String;
+    pub fn last_turn_line(&self) -> String;
     pub fn elapsed_line(&self) -> String;
     pub fn turns_ratio(&self) -> String;
     pub fn compact_turns_line(&self) -> String;
     pub fn turns_fraction(&self) -> f64;
     pub fn turns_left(&self) -> u32;
     pub fn context_left_line(&self) -> Option<String>;
-    pub fn tok_per_sec(&self) -> Option<f64>;
-    pub fn tok_per_sec_line(&self) -> Option<String>;
     pub fn short_session_id(&self) -> &str;
 }
 
@@ -1394,6 +1420,7 @@ pub struct TabEventOutcome {
     pub scroll: bool,
     pub interrupted: bool,
     pub turn_finished: bool,
+    pub compaction_finished: bool, // manual compaction Done; not a turn
     pub assistant: Option<CompletedAssistant>,
     pub queued: Option<QueuedMessage>,
 }
@@ -1409,22 +1436,11 @@ pub struct TabSessionSnapshot<'a> {
     pub status: TabStatus,
     pub revision: u64,
     pub active_tool_calls: usize,
-    pub context_used: usize,
-    pub cached_tokens: Option<u64>,
-    pub turns_used: u32,
-    pub tokens_in: u64,
-    pub tokens_out: u64,
-    pub usage_reported: bool,
-    pub elapsed: Option<Duration>,
     pub interrupted: bool,
     pub name: &'a str,
     pub role: &'a str,
-    pub session_id: &'a str,
-    pub session_dir: &'a Path,
-    pub model: &'a str,
-    pub context_window: usize,
-    pub turn_cap: u32,
-    pub skills: &'a [(String, char)],
+    /* private: kind, telemetry, job_id, runtime, job_finished,
+       auto_close_deferred, pending_dispatch, queue, cancel */
 }
 
 impl<'a> TabSessionSnapshot<'a> {
@@ -1462,11 +1478,15 @@ telemetry code. `TabSession` owns one `TabTelemetry` value and exposes it
 borrowed through `TabSessionSnapshot::telemetry`; there is no second
 field-by-field telemetry copy. `TabTelemetry` is the single per-agent telemetry
 and formatting interface: it owns model, context window/used, token and cache
-totals, turns, elapsed time, usage-reported flag, session provenance, and
-invoked skills, with gauge fractions and context percentages delegated to the
+totals (including last-turn input/output), turns, elapsed time,
+usage-reported flag, estimated model cost, session provenance, and invoked
+skills, with gauge fractions and context percentages delegated to the
 shared estimator helpers. `has_usage` is gated on the provider's
 usage-reported flag, so placeholder rows stay dashes even if seeded totals are
-nonzero. Compact token formatters (`format_tokens`, `format_token_count`),
+nonzero. Usage cost accumulates `pricing::estimate_cost(model, usage)` into
+`model_cost` only when the model has a known price; unknown pricing leaves it
+at zero and renders no cost chip. Compact token formatters (`format_tokens`,
+`format_token_count`),
 skill marker helpers, and event application live beside `TabSession`; the
 trust panel depends on the tab session, never the reverse. Transcript
 rendering (`transcript::build_transcript_rows_from_snapshot*`) builds its
@@ -1483,7 +1503,9 @@ completion event; the shell applies the returned outcome rather than matching
 events against tab fields. `TabEventOutcome` carries the app-level effects the
 shell owns: footer status kind/text, active-tab scroll request, interrupt-notice
 chrome flag, turn-completion marker for closing-tab removal and auto-close
-eligibility, a committed assistant block needing local markdown-image
+eligibility, manual-compaction completion marker (`compaction_finished`, which
+never drains the queue or triggers auto-close), a committed assistant block
+needing local markdown-image
 attachment, and the drained queued message for dispatch. Turn events apply
 streamed text, assistant completion, tool cards/retries/activity, errors,
 notices, completion, turn counts, and usage. Usage accumulates
@@ -1493,7 +1515,9 @@ from the turn's start anchor, sets the context gauge only for
 overwriting the task context gauge. `AgentEvent::Done` uses the runtime turn
 total when supplied, updates elapsed, clears cancellation, appends the next
 queued user block with its attachments, and returns that message in
-`TabEventOutcome::queued`. The spawn-frozen identity, session, model,
+`TabEventOutcome::queued`; when the tab is compacting, `Done` instead clears
+the compaction slot, restores the pre-compaction status, and sets
+`compaction_finished`. The spawn-frozen identity, session, model,
 context-window, turn-cap, skills, runtime, and event-updated counters all live
 in `TabSession`.
 
@@ -1507,9 +1531,12 @@ order (including image-only messages) and return the pending/image counts for
 the busy chip; `admit_turn` installs the cancellation token, clears
 interruption, marks that a follow-up turn has started, and anchors running
 status/elapsed time; `adopt_running_turn` attaches a subagent job token without
-resetting its elapsed anchor; `interrupt_turn` cancels and marks interrupted
-until the next admitted turn; `cancel_for_close` cancels a live turn and drops
-queued follow-ups for removal. `note_job_state` latches terminal job completion
+resetting its elapsed anchor; `admit_compaction`/`finish_compaction` mark the
+tab busy under the same cancellation slot as a turn without starting a turn or
+anchoring elapsed time, restoring the pre-compaction status when `Done` or
+cancellation settles; `interrupt_turn` cancels and marks interrupted
+until the next admitted turn; `cancel_for_close` cancels a live turn or
+compaction and drops queued follow-ups for removal. `note_job_state` latches terminal job completion
 idempotently and updates status only for the original job turn before any
 follow-up starts; late running or finished updates never overwrite a started or
 settled follow-up. Per-tab pending-dispatch state is marked when a completed
@@ -1636,8 +1663,9 @@ The TUI owns:
 - main window: markdown transcript per tab, streaming; distinct error blocks.
 - right rail: trust panel scoped to the active agent tab. Telemetry shows that
   tab's model (in a `TELEMETRY · <agent>` header), context and turn budgets as
-  gauges with headroom, session token in/out plus cache hit and cached tokens,
-  and elapsed measured time when available (the flaky last-turn row is not
+  gauges with headroom, session token in/out, cache hit percentage, an optional
+  estimated cost chip when the model has known pricing, and elapsed measured
+  time when available (the flaky last-turn row is not
   rendered); provenance shows the tab's own
   session GUID/temp with copy affordances alongside the shared workspace and git
   branch; the skills card lists that tab's invocations with U/W. Posture,
@@ -1728,7 +1756,7 @@ impl InputOwner {
     pub fn open_zoom(&mut self, attachment: Attachment);
     pub fn handle_key(&mut self, key: KeyEvent, ctx: &InputContext<'_>) -> Option<Command>;
     pub fn handle_mouse(&mut self, mouse: MouseEvent, ctx: &InputContext<'_>) -> Option<Command>;
-    pub fn handle_paste(&mut self, text: &str) -> Command; // None consumed, PasteText forwarded
+    pub fn handle_paste(&mut self, text: &str) -> Command; // Settings edits; other modal owners consume; else PasteText
 }
 ```
 
@@ -1983,32 +2011,45 @@ impl ImageIdAllocator {
     pub fn allocate(&self) -> ImageId;  // non-zero, never reused after deletion
 }
 pub struct GraphicKey(pub String);
+pub enum PlacementMode {
+    Absolute { x: u16, y: u16, w: u16, h: u16 },
+    Sliced { x: u16, y: u16, w: u16, h: u16, source: SourceRect },
+    Placeholder { x: u16, y: u16 },
+}
 pub struct Placement {
     pub key: GraphicKey,
     pub id: ImageId,
     pub z: i32,                 // negative draws behind text
-    pub mode: PlacementMode,    // Absolute { x,y,w,h } | Sliced { .. } | Placeholder { x,y }
+    pub mode: PlacementMode,
     pub bytes_hash: u64,
 }
 pub struct SourceRect { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
 pub struct GraphicsLayer { /* shared allocator, placements, bounded cache, commands */ }
 impl GraphicsLayer {
+    pub fn new(budget_bytes: usize) -> Self;
     pub fn with_allocator(budget_bytes: usize, ids: ImageIdAllocator) -> Self;
-    pub fn place(&mut self, key, z, mode, bytes: &[u8]) -> &Placement;
+    pub fn place(&mut self, key: GraphicKey, z: i32, mode: PlacementMode, bytes: &[u8]) -> &Placement;
     pub fn remove(&mut self, key: &GraphicKey);
     pub fn clear(&mut self);
-    pub fn retain_visible(&mut self, rows: std::ops::Range<usize>);
+    pub fn forget_caches(&mut self);
+    pub fn retain_visible(&mut self, visible_rows: std::ops::Range<usize>);
     pub fn retain_keys(&mut self, keys: &BTreeSet<GraphicKey>);
-    pub fn revalidate(&mut self);   // re-emit Place for every placement, no transmit
+    pub fn retain_cached(&mut self, keys: &BTreeSet<GraphicKey>);
     pub fn placements(&self) -> impl Iterator<Item = &Placement>;
+    pub fn ordered_placements(&self) -> Vec<&Placement>;
+    pub fn revalidate_with(&mut self, bytes_for: impl Fn(&GraphicKey) -> Option<Vec<u8>>);
     pub fn take_effects(&mut self) -> Vec<Effect>;
 }
-pub struct ChromeSurface { /* key, rect, z, radius, inset, bleed_x, bleed_y,
+pub struct ChromeSurface { /* key, rect, z, radius_px, inset_px, bleed_x, bleed_y,
                              fill, gradient, border, border_gradient,
                              shadow, ambient_shadow, glow, clip, glow_clip, rim */ }
 pub struct ChromeSpec { pub viewport: Rect, pub surfaces: Vec<ChromeSurface> }
-pub fn plan_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec;
+pub struct ShellChromeHints { pub active_tab: Option<Rect>, pub hovered_tab: Option<Rect>,
+                              pub composer_focused: bool, pub composer_busy: bool,
+                              pub rail_cards: Vec<RailCard> }
 pub fn plan_shell_chrome(layout: &LayoutAreas, palette: ChromePalette) -> ChromeSpec;
+pub fn plan_shell_chrome_with(layout: &LayoutAreas, palette: ChromePalette,
+                              hints: ShellChromeHints) -> ChromeSpec;
 pub fn plan_overlay_chrome(frame_area: Rect, card: Rect, palette: ChromePalette) -> ChromeSpec;
 pub fn render_chrome_png(surface: &ChromeSurface, cell: CellSize) -> Vec<u8>;
 pub fn render_chrome_png_in(surface: &ChromeSurface, canvas: Rect, cell: CellSize) -> Vec<u8>;
