@@ -33,11 +33,11 @@ pub const MUTED: Color = Color::Rgb(0x6f, 0x7a, 0x8c);
 pub const FAINT: Color = Color::Rgb(0x8c, 0x98, 0xab);
 pub const ACCENT: Color = Color::Rgb(0x2e, 0xe6, 0xf6);
 pub const ACCENT_DIM: Color = Color::Rgb(0x22, 0x9d, 0xb5);
-/// Cooler, deeper accent for the human's voice in the transcript.
+/// Cooler accent reserved for the human's prompt glyph in the transcript.
 ///
-/// The two speakers must never share a hue: `ACCENT` belongs to Brokk's own
-/// turns, so the user gets a distinct blue-cyan that still sits inside the
-/// brand family instead of reading as a warning colour.
+/// It sits inside the brand family without reading as a warning colour, and it
+/// stays distinct from `ACCENT`, which belongs to Brokk's chrome and
+/// interactive controls.
 pub const USER: Color = Color::Rgb(0x6d, 0xa8, 0xdc);
 
 pub const CONTEXT: Color = Color::Rgb(0xb1, 0x8c, 0xff);
@@ -170,19 +170,15 @@ pub fn accent_dim() -> Style {
     Style::default().fg(ACCENT_DIM)
 }
 
-/// Brokk's voice in the transcript: the brand accent, always bold so the
-/// marker and name stay legible against the body text they introduce.
-pub fn assistant() -> Style {
-    accent_bold()
+/// Surface behind one user prompt strip: a lifted card fill carrying body
+/// text, so the prompt reads as input rather than as a speaker heading.
+pub fn prompt_surface() -> Style {
+    Style::default().fg(TEXT).bg(ELEVATED)
 }
 
-/// The human's voice in the transcript: the cooler [`USER`] hue.
-pub fn user() -> Style {
-    Style::default().fg(USER).add_modifier(Modifier::BOLD)
-}
-
-pub fn user_gutter() -> Style {
-    Style::default().fg(USER)
+/// Prompt glyph accent drawn on the user prompt surface.
+pub fn prompt_glyph() -> Style {
+    Style::default().fg(USER).bg(ELEVATED)
 }
 
 pub fn healthy() -> Style {

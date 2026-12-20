@@ -6,11 +6,11 @@ expression: "draw(&mut mixed, 120, 40)"
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
 │⌘ cargo check · ✓ 2.5s · 2 lines                                                      │  │                            │
 │⌘ cargo clippy · ✓ 2.5s · 2 lines                                                     │  │                            │
-│◆ BROKK ──────────────────────────────────────────────────────────────────────────────│  │                            │
-│Narration between the runs.                                                           │  │          ◈ BROKK ◈         │
-│                                                                                      │  │                            │
+│Narration between the runs.                                                           │  │                            │
+│                                                                                      │  │          ◈ BROKK ◈         │
 │⌘ rg --files · ✓ 2.5s · 24 lines                                                      │  │                            │
 │⌘ git status · ✓ 2.5s · 2 lines                                                       │  │                            │
+│                                                                                      │  │                            │
 │                                                                                      │  │                            │
 │                                                                                      │  │╭ SANDBOX POSTURE ─────────╮│
 │                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││

@@ -33,9 +33,6 @@ use crate::bash::BashOutcome;
 /// The glyph that marks every `bash` call. The tool card header, the compact
 /// call row, and a replayed block's expanded header all paint this one glyph.
 const TOOL_GLYPH: &str = "⌘";
-/// Columns of the dim rule that follows a speaker name. A fixed run is
-/// clipped by the frame edge, so it costs no measurement per header.
-const RULE_WIDTH: usize = 256;
 
 const HEADER_ACTIONS_MIN_WIDTH: usize = 60;
 const HEADER_RETRY_MIN_WIDTH: usize = 40;
@@ -661,18 +658,15 @@ fn centered_row(mut spans: Vec<Span<'static>>, width: usize) -> TranscriptRow {
     spans_row(spans)
 }
 
-/// One voice in the transcript: the identity every block of that speaker
-/// paints.
+/// One machine/event voice in the transcript: the badge a non-conversation
+/// block paints and the rail drawn beside its plain-text body.
 ///
-/// A block's header shows [`Speaker::marker`] and [`Speaker::label`], and the
-/// body's rail reuses [`Speaker::gutter`], so the glyph, the name, and the rail
-/// can never disagree about who is talking. The header's copy text is the name
-/// on its own, so a drag across it copies `YOU`/`BROKK` rather than a bare
-/// glyph plus a rule of dashes.
+/// Conversation turns are composed by dedicated renderers and carry no speaker
+/// badge; only event and status blocks need naming.
 struct Speaker {
-    /// One-cell glyph naming the voice.
+    /// One-cell glyph naming the event.
     marker: &'static str,
-    /// Name shown after the marker; the header row's copy text.
+    /// Name shown after the marker.
     label: &'static str,
     style: Style,
     /// Style of the rail drawn beside the block's body.
@@ -680,79 +674,47 @@ struct Speaker {
 }
 
 impl Speaker {
-    fn of(kind: BlockKind, body: &str) -> Self {
+    /// Resolves the event voice for `kind`, or `None` for conversation turns.
+    fn event(kind: BlockKind, body: &str) -> Option<Self> {
         match kind {
-            // Brokk's own turns carry the brand accent, and the answer is the
-            // content: no rail beside it.
-            BlockKind::Assistant => Self {
-                marker: "◆",
-                label: "BROKK",
-                style: theme::assistant(),
-                gutter: theme::border(),
-            },
-            // The human writes, so their voice is a cooler hue and their words
-            // stay brighter than their rail.
-            BlockKind::User => Self {
-                marker: "❯",
-                label: "YOU",
-                style: theme::user(),
-                gutter: theme::user_gutter(),
-            },
-            // The opening turn explains itself: the brand voice, with no
-            // answer to it.
-            BlockKind::Welcome => Self {
-                marker: "✦",
-                label: "BROKK",
-                style: theme::assistant(),
-                gutter: theme::border(),
-            },
-            BlockKind::Tool => Self {
+            BlockKind::Assistant | BlockKind::User | BlockKind::Welcome => None,
+            BlockKind::Tool => Some(Self {
                 marker: TOOL_GLYPH,
                 label: "BASH",
                 style: theme::accent_bold(),
                 gutter: theme::accent_dim(),
-            },
+            }),
             BlockKind::Error => {
                 let (marker, label) = error_kind(body);
-                Self {
+                Some(Self {
                     marker,
                     label,
                     style: theme::error().add_modifier(Modifier::BOLD),
                     gutter: theme::error(),
-                }
+                })
             }
-            BlockKind::Notice => Self {
+            BlockKind::Notice => Some(Self {
                 marker: "•",
                 label: "NOTICE",
                 style: theme::warn().add_modifier(Modifier::BOLD),
                 gutter: theme::warn(),
-            },
-            BlockKind::Skill => Self {
+            }),
+            BlockKind::Skill => Some(Self {
                 marker: "✦",
                 label: "SKILL",
                 style: theme::context().add_modifier(Modifier::BOLD),
                 gutter: theme::context(),
-            },
+            }),
         }
     }
 }
 
-/// Builds one speaker header: a marker, the name, and a dim rule that fills
-/// the line behind them.
-///
-/// The rule is its own span so the header still reads as a labelled section on
-/// terminals where pixel chrome hides cell backgrounds.
+/// Builds one compact event badge row: a marker followed by the event name.
 fn speaker_row(marker: &str, label: &str, style: Style) -> TranscriptRow {
-    let rule = Style::default().fg(theme::BORDER).dim();
-    let mut row = TranscriptRow::from_spans(vec![
+    TranscriptRow::from_spans(vec![
         Span::styled(format!("{marker} "), style),
         Span::styled(label.to_string(), style),
-        Span::styled(" ", theme::border()),
-        Span::styled("─".repeat(RULE_WIDTH), rule),
-    ]);
-    // The rule is chrome, so the header copies its name alone.
-    row.text = label.to_string();
-    row
+    ])
 }
 
 const WORDMARK: [&str; 5] = [
@@ -1010,91 +972,136 @@ fn append_attachment_rows(
 }
 
 fn append_block_rows(artifact: &mut TranscriptArtifact, kind: BlockKind, body: &str, width: usize) {
-    let speaker = Speaker::of(kind, body);
-    // Markdown is the assistant's body alone; every other block is plain text
-    // beside its speaker's rail.
-    let rich = kind == BlockKind::Assistant;
-    let body_style = if rich { theme::text() } else { theme::body() };
-    artifact
-        .rows
-        .push(speaker_row(speaker.marker, speaker.label, speaker.style));
-
-    if rich {
-        for markdown::MarkdownRow {
-            spans,
-            copy,
-            links,
-            wrappable,
-        } in markdown::render_code_aware(body, body_style, width as u16)
-        {
-            if wrappable {
-                let line = Line::from(spans);
-                for (wrapped, offset) in wrap_line_spans_with_offsets(&line, width) {
-                    let row_index = artifact.rows.len();
-                    let mut row = TranscriptRow::from_spans(wrapped);
-                    let row_width = row.text.width();
-                    for link in &links {
-                        let start = link.start.max(offset);
-                        let end = link.end.min(offset + row_width);
-                        if start >= end {
-                            continue;
-                        }
-                        let range = LinkRange {
-                            start: start - offset,
-                            end: end - offset,
-                            target: link.target.clone(),
-                        };
-                        let rect_width = (range.end - range.start).min(u16::MAX as usize) as u16;
-                        if rect_width > 0 {
-                            artifact.hitboxes.push(Hitbox {
-                                rect: Rect::new(
-                                    range.start.min(u16::MAX as usize) as u16,
-                                    row_index.min(u16::MAX as usize) as u16,
-                                    rect_width,
-                                    1,
-                                ),
-                                action: HitboxAction::OpenLink(range.target.clone()),
-                                priority: PRIORITY_TRANSCRIPT,
-                                z: 2,
-                            });
-                        }
-                        row.links.push(range);
-                    }
+    match kind {
+        BlockKind::Assistant => append_assistant_rows(artifact, body, width),
+        BlockKind::User => append_user_prompt_rows(artifact, body, width),
+        BlockKind::Welcome => append_unmarked_plain_rows(artifact, body, width),
+        _ => {
+            let speaker = Speaker::event(kind, body)
+                .expect("conversation blocks were handled by their dedicated renderers");
+            artifact
+                .rows
+                .push(speaker_row(speaker.marker, speaker.label, speaker.style));
+            for line in body.split('\n') {
+                for wrapped in wrap_text(line, width.saturating_sub(2)) {
+                    // The rail is chrome beside the words, so the row's copy
+                    // text carries the words alone: a drag across a block
+                    // pastes the block, not a column of `│`.
+                    let mut row = spans_row(vec![
+                        Span::styled("│ ", speaker.gutter),
+                        Span::styled(wrapped.clone(), theme::body()),
+                    ]);
+                    row.text = wrapped;
                     artifact.rows.push(row);
                 }
-            } else {
-                if let Some(copy) = copy {
-                    artifact.hitboxes.push(Hitbox {
-                        rect: Rect::new(
-                            copy.start.min(u16::MAX as usize) as u16,
-                            artifact.rows.len().min(u16::MAX as usize) as u16,
-                            copy.width.min(u16::MAX as usize) as u16,
-                            1,
-                        ),
-                        action: HitboxAction::Copy(copy.text),
-                        priority: PRIORITY_TRANSCRIPT,
-                        z: 0,
-                    });
-                }
-                artifact.rows.push(TranscriptRow::from_spans(spans));
-            }
-        }
-    } else {
-        for line in body.split('\n') {
-            for wrapped in wrap_text(line, width.saturating_sub(2)) {
-                // The rail is chrome beside the words, so the row's copy text
-                // carries the words alone: a drag across a block pastes the
-                // block, not a column of `│`.
-                let mut row = spans_row(vec![
-                    Span::styled("│ ", speaker.gutter),
-                    Span::styled(wrapped.clone(), body_style),
-                ]);
-                row.text = wrapped;
-                artifact.rows.push(row);
             }
         }
     }
     artifact.rows.push(blank_row());
+}
+
+/// Renders one user turn as a quiet prompt strip: a lifted surface with the
+/// `❯` prompt glyph on its first line, echoing the composer.
+///
+/// The glyph and trailing surface padding are chrome, so a drag across the
+/// strip copies the prompt words alone.
+fn append_user_prompt_rows(artifact: &mut TranscriptArtifact, body: &str, width: usize) {
+    let surface = theme::prompt_surface();
+    let glyph = theme::prompt_glyph();
+    let inner_width = width.saturating_sub(2);
+    let mut first_row = true;
+    for line in body.split('\n') {
+        for wrapped in wrap_text(line, inner_width) {
+            let prefix = if first_row { "❯ " } else { "  " };
+            let used = prefix.width() + wrapped.width();
+            let mut spans = vec![
+                Span::styled(prefix.to_string(), if first_row { glyph } else { surface }),
+                Span::styled(wrapped.clone(), surface),
+            ];
+            if used < width {
+                spans.push(Span::styled(" ".repeat(width - used), surface));
+            }
+            let mut row = spans_row(spans);
+            row.text = wrapped;
+            artifact.rows.push(row);
+            first_row = false;
+        }
+    }
+}
+
+/// Renders an assistant turn as plain top-level markdown: no speaker banner,
+/// no rail, and no indentation, because Brokk's answer is the content itself.
+fn append_assistant_rows(artifact: &mut TranscriptArtifact, body: &str, width: usize) {
+    for markdown::MarkdownRow {
+        spans,
+        copy,
+        links,
+        wrappable,
+    } in markdown::render_code_aware(body, theme::text(), width as u16)
+    {
+        if wrappable {
+            let line = Line::from(spans);
+            for (wrapped, offset) in wrap_line_spans_with_offsets(&line, width) {
+                let row_index = artifact.rows.len();
+                let mut row = TranscriptRow::from_spans(wrapped);
+                let row_width = row.text.width();
+                for link in &links {
+                    let start = link.start.max(offset);
+                    let end = link.end.min(offset + row_width);
+                    if start >= end {
+                        continue;
+                    }
+                    let range = LinkRange {
+                        start: start - offset,
+                        end: end - offset,
+                        target: link.target.clone(),
+                    };
+                    let rect_width = (range.end - range.start).min(u16::MAX as usize) as u16;
+                    if rect_width > 0 {
+                        artifact.hitboxes.push(Hitbox {
+                            rect: Rect::new(
+                                range.start.min(u16::MAX as usize) as u16,
+                                row_index.min(u16::MAX as usize) as u16,
+                                rect_width,
+                                1,
+                            ),
+                            action: HitboxAction::OpenLink(range.target.clone()),
+                            priority: PRIORITY_TRANSCRIPT,
+                            z: 2,
+                        });
+                    }
+                    row.links.push(range);
+                }
+                artifact.rows.push(row);
+            }
+        } else {
+            if let Some(copy) = copy {
+                artifact.hitboxes.push(Hitbox {
+                    rect: Rect::new(
+                        copy.start.min(u16::MAX as usize) as u16,
+                        artifact.rows.len().min(u16::MAX as usize) as u16,
+                        copy.width.min(u16::MAX as usize) as u16,
+                        1,
+                    ),
+                    action: HitboxAction::Copy(copy.text),
+                    priority: PRIORITY_TRANSCRIPT,
+                    z: 0,
+                });
+            }
+            artifact.rows.push(TranscriptRow::from_spans(spans));
+        }
+    }
+}
+
+/// Renders unmarked plain text at the transcript's content column.
+fn append_unmarked_plain_rows(artifact: &mut TranscriptArtifact, body: &str, width: usize) {
+    for line in body.split('\n') {
+        for wrapped in wrap_text(line, width) {
+            let mut row = spans_row(vec![Span::styled(wrapped.clone(), theme::body())]);
+            row.text = wrapped;
+            artifact.rows.push(row);
+        }
+    }
 }
 
 fn append_card_body(
@@ -1803,21 +1810,18 @@ mod tests {
         }
     }
 
-    /// The conversation must read as a dialogue: every block names its voice,
-    /// and the two speakers never share a hue.
+    /// Only machine/event blocks paint a named badge; conversation turns carry
+    /// no speaker banner, and event voices stay distinct.
     #[test]
-    fn every_block_names_its_speaker_and_each_voice_owns_its_hue() {
-        let voices = [
-            (BlockKind::User, "❯ YOU"),
-            (BlockKind::Assistant, "◆ BROKK"),
-            (BlockKind::Welcome, "✦ BROKK"),
+    fn event_blocks_paint_badges_and_conversation_turns_stay_unmarked() {
+        let events = [
             (BlockKind::Tool, "⌘ BASH"),
             (BlockKind::Notice, "• NOTICE"),
             (BlockKind::Skill, "✦ SKILL"),
         ];
         let mut hues = std::collections::HashSet::new();
-        for (kind, heading) in voices {
-            let speaker = Speaker::of(kind, "something went wrong");
+        for (kind, heading) in events {
+            let speaker = Speaker::event(kind, "something went wrong").expect("event badge");
             assert_eq!(
                 format!("{} {}", speaker.marker, speaker.label),
                 heading,
@@ -1827,37 +1831,57 @@ mod tests {
         }
         // An unclassified failure keeps its own voice rather than borrowing
         // one of the others.
-        let failure = Speaker::of(BlockKind::Error, "something went wrong");
+        let failure =
+            Speaker::event(BlockKind::Error, "something went wrong").expect("error badge");
         assert_eq!(format!("{} {}", failure.marker, failure.label), "✖ ERROR");
         hues.insert(failure.style.fg.unwrap());
-
-        // Only the two conversation voices must never share a hue; the
-        // machine-side blocks are deliberately quieter relatives of them.
-        let conversational = [BlockKind::User, BlockKind::Assistant]
-            .into_iter()
-            .map(|kind| Speaker::of(kind, "x").style.fg.unwrap())
-            .collect::<std::collections::HashSet<_>>();
-        assert_eq!(
-            conversational.len(),
-            2,
-            "the two speakers must never share a hue: {conversational:?}"
-        );
         assert!(
-            hues.len() >= conversational.len() + 2,
-            "every voice should stay distinct: {hues:?}"
+            hues.len() >= 4,
+            "event voices should stay distinct: {hues:?}"
         );
+
+        for kind in [BlockKind::User, BlockKind::Assistant, BlockKind::Welcome] {
+            assert!(
+                Speaker::event(kind, "x").is_none(),
+                "{kind:?} must not carry a speaker badge"
+            );
+        }
     }
 
-    /// A speaker's rail is chrome, not content: a drag across a block copies
-    /// the block's words, never a column of `│`.
+    /// A user prompt is a quiet surface, not a speaker banner: its glyph and
+    /// padding are chrome, so a drag copies the prompt words alone.
     #[test]
-    fn a_guttered_block_copies_its_words_without_the_rail() {
+    fn user_prompt_strip_copies_words_without_glyph_or_padding() {
         let mut artifact = TranscriptArtifact::default();
         append_block_rows(&mut artifact, BlockKind::User, "fix the tests", 80);
 
-        assert_eq!(artifact.rows[0].text, "YOU");
-        assert_eq!(artifact.rows[1].text, "fix the tests");
-        assert!(artifact.rows[1].spans[0].content.starts_with('│'));
+        let row = &artifact.rows[0];
+        assert_eq!(row.text, "fix the tests");
+        assert_eq!(row.spans[0].content.as_ref(), "❯ ");
+        assert_eq!(row.spans[0].style.fg, Some(theme::USER));
+        let rendered: String = row.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(rendered.width(), 80);
+        assert!(
+            row.spans
+                .iter()
+                .all(|span| span.style.bg == Some(theme::ELEVATED)),
+            "the whole strip shares the prompt surface"
+        );
+    }
+
+    #[test]
+    fn assistant_answer_starts_directly_with_markdown_and_events_use_compact_badges() {
+        let mut artifact = TranscriptArtifact::default();
+        append_block_rows(&mut artifact, BlockKind::Assistant, "Done.", 80);
+        assert_eq!(artifact.rows[0].text, "Done.");
+        assert_eq!(artifact.rows.len(), 2, "body plus the trailing blank only");
+
+        let mut notices = TranscriptArtifact::default();
+        append_block_rows(&mut notices, BlockKind::Notice, "heads up", 80);
+        assert_eq!(notices.rows[0].text, "• NOTICE");
+        assert!(!notices.rows[0].text.contains('─'));
+        assert_eq!(notices.rows[1].text, "heads up");
+        assert!(notices.rows[1].spans[0].content.starts_with('│'));
     }
 
     #[test]

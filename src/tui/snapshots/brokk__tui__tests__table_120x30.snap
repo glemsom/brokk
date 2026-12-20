@@ -4,16 +4,16 @@ expression: "draw(&mut wide, 120, 30)"
 ---
   ▸ main                                                                                                                
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
-│◆ BROKK ──────────────────────────────────────────────────────────────────────────────│  │                            │
 │┌────────────┬───────┬────────────────────────────────────────────┐                   │  │                            │
 ││ Component  │ State │                                      Notes │                   │  │                            │
-│├────────────┼───────┼────────────────────────────────────────────┤                   │  │          ◈ BROKK ◈         │
-││ code cards │ ready │ long cells wrap inside the available width │                   │  │                            │
+│├────────────┼───────┼────────────────────────────────────────────┤                   │  │                            │
+││ code cards │ ready │ long cells wrap inside the available width │                   │  │          ◈ BROKK ◈         │
 │├────────────┼───────┼────────────────────────────────────────────┤                   │  │                            │
 ││ diffs      │ ready │ added and removed rows keep a quiet gutter │                   │  │                            │
 │├────────────┼───────┼────────────────────────────────────────────┤                   │  │                            │
-││ tables     │ ready │ alignment and row separation stay readable │                   │  │╭ SANDBOX POSTURE ─────────╮│
-│└────────────┴───────┴────────────────────────────────────────────┘                   │  ││🛡 BUBBLEWRAP (isolated)   ││
+││ tables     │ ready │ alignment and row separation stay readable │                   │  │                            │
+│└────────────┴───────┴────────────────────────────────────────────┘                   │  │╭ SANDBOX POSTURE ─────────╮│
+│                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││
 │                                                                                      │  ││Writable  workspace + tmp ││
 │                                                                                      │  │╰──────────────────────────╯│
 │                                                                                      │  │                            │

@@ -4,10 +4,10 @@ expression: text
 ---
   ▸ main                                                                                                                
 ╭──────────────────────────────────────────────────────────────────────────────────────╮  ╭────────────────────────────╮
-│◆ PROVIDER ERROR ─────────────────────────────────────────────────────────────────────│  │                            │
+│◆ PROVIDER ERROR                                                                      │  │                            │
 ││ provider returned HTTP 500: upstream overloaded                                     │  │                            │
 │                                                                                      │  │          ◈ BROKK ◈         │
-│⇅ NETWORK ERROR ──────────────────────────────────────────────────────────────────────│  │                            │
+│⇅ NETWORK ERROR                                                                       │  │                            │
 ││ network connection timed out while contacting the API                               │  │                            │
 │                                                                                      │  │                            │
 │                                                                                      │  │╭ SANDBOX POSTURE ─────────╮│
