@@ -38,7 +38,7 @@ pub struct ProviderConfig {
     pub model: String,
     /// Wire format spoken by the endpoint.
     pub wire_format: WireFormat,
-    /// Reasoning effort sent on chat/completions requests; `auto` omits it.
+    /// Reasoning effort requested from the configured provider.
     pub reasoning_effort: ReasoningEffort,
     pub context_window: usize,
     pub api_key_env: String,
@@ -56,9 +56,9 @@ pub enum WireFormat {
     Responses,
 }
 
-/// Reasoning effort requested from the configured provider.
+/// Reasoning effort level accepted by `provider.reasoning_effort`.
 ///
-/// `auto` leaves the wire field out so the provider applies its own default.
+/// Wire mapping lives in `docs/architecture.md`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -71,7 +71,10 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
-    /// The config/config-label spelling of this level.
+    /// Every accepted level, in config/UI order.
+    pub const ALL: [Self; 5] = [Self::Auto, Self::None, Self::Low, Self::Medium, Self::High];
+
+    /// The config spelling of this level.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -82,7 +85,7 @@ impl ReasoningEffort {
         }
     }
 
-    /// The provider wire value, or `None` when the request must omit it.
+    /// The provider wire value, or `None` when the request omits the field.
     pub fn wire_value(self) -> Option<&'static str> {
         match self {
             Self::Auto => None,
@@ -101,14 +104,10 @@ impl std::str::FromStr for ReasoningEffort {
     type Err = String;
 
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        match value {
-            "auto" => Ok(Self::Auto),
-            "none" => Ok(Self::None),
-            "low" => Ok(Self::Low),
-            "medium" => Ok(Self::Medium),
-            "high" => Ok(Self::High),
-            other => Err(format!("unknown reasoning effort {other:?}")),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|effort| effort.as_str() == value)
+            .ok_or_else(|| format!("unknown reasoning effort {value:?}"))
     }
 }
 

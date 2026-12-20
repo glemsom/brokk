@@ -181,10 +181,9 @@ fg/bg. The other terminal fields are additive serde defaults, so old config
 files keep loading.
 
 `provider.reasoning_effort` accepts `auto`, `none`, `low`, `medium`, and `high`;
-a missing field means `auto` and any other value fails config parsing. The
-config accepts it under `[provider]`; `auto` omits the provider wire field so
-existing config files keep producing byte-identical requests. Config
-round-trips preserve the selected value.
+a missing field means `auto` and any other value fails config parsing. Config
+round-trips preserve the selected value, and existing config files without the
+field keep loading; wire mapping is specified under `provider` below.
 
 `subagent_auto_close` is `off` by default. `successful` closes settled
 subagent tabs whose turn completed without error or interruption; `all` also
@@ -1083,10 +1082,10 @@ round trip consumes two turns. `AgentEvent::TurnStarted(count)` carries each
 new count live. Transient provider failures (HTTP 429/5xx, overload, dropped
 streams) retry the same turn with bounded exponential backoff and jitter (see
 `provider/retry.rs`), distinct from overflow compaction and edit-revert.
-The prompt snapshots the provider config (including `reasoning_effort`), turn
-cap, and context window once at user-prompt start and builds the provider once
-(so a settings change applies only to the next prompt, never between agent
-turns in the current one). `inject_user_message` adds a skill body as its own context
+The turn (started by the user prompt) snapshots the provider config (including
+`reasoning_effort`), turn cap, and context window once at turn start and builds
+the provider once, so a settings change applies only to the next turn, never
+between agent turns in the current one. `inject_user_message` adds a skill body as its own context
 message without recreating the runtime. `set_system_prompt` is reserved for
 explicit workspace/sandbox/profile changes; skill catalog changes never rewrite
 the stable system prompt. Each runtime tracks the catalog delivered in its

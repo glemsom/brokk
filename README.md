@@ -105,9 +105,9 @@ Key points:
   `chat/completions`. OpenCode Go endpoints receive the Brokk session header.
 - **`reasoning_effort`** sets `none`, `low`, `medium`, or `high`; `auto` (the
   default) omits the field from chat/completions requests. Missing values in
-  existing configs mean `auto`, and invalid values fail config parsing. A
-  change applies to the next turn; compaction summary requests always omit
-  reasoning effort.
+  existing configs mean `auto`, and invalid values fail config parsing. A saved
+  change applies to the next turn (the next user prompt); compaction summary
+  requests always omit reasoning effort.
 - **`vision`** controls whether image attachments may be sent. With `vision =
   false`, an image-bearing turn is rejected before it starts; images are never
   silently dropped.

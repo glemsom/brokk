@@ -290,7 +290,7 @@ pub struct ProviderRequest {
     pub system: String,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolDefinition>,
-    /// Frozen at turn start; `auto` omits the provider wire field.
+    /// Frozen at turn start; see `docs/architecture.md` for wire mapping.
     pub reasoning_effort: ReasoningEffort,
 }
 
