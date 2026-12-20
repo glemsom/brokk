@@ -13577,6 +13577,95 @@ mod tests {
         assert_eq!(seen[0].model, "next-model");
     }
 
+    #[tokio::test]
+    async fn saved_reasoning_effort_persists_and_applies_to_the_next_turn() {
+        let mut app = sample_app();
+        app.deps.sandbox_posture = "unsafe".to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        app.deps.config_path = Some(path.clone());
+
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        settings_navigate_to(&mut app, crate::tui::settings::Target::ReasoningEffort);
+        app.handle_key(key(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        assert!(app.input.settings.is_none());
+        assert_eq!(
+            app.deps.config.read().unwrap().provider.reasoning_effort,
+            crate::config::ReasoningEffort::Auto
+        );
+        assert!(!path.exists());
+
+        let factory = Arc::new(ModelRecordingFactory {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let recorded = factory.clone();
+        app.deps.provider_factory = Arc::new(move |config, _session| {
+            recorded
+                .seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(config.clone());
+            Ok(Arc::new(DoneProvider))
+        });
+
+        app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        settings_navigate_to(&mut app, crate::tui::settings::Target::ReasoningEffort);
+        for level in [
+            crate::config::ReasoningEffort::None,
+            crate::config::ReasoningEffort::Low,
+            crate::config::ReasoningEffort::Medium,
+            crate::config::ReasoningEffort::High,
+        ] {
+            app.handle_key(key(KeyCode::Right, KeyModifiers::NONE));
+            assert_eq!(
+                app.input
+                    .settings
+                    .as_ref()
+                    .expect("settings open")
+                    .config()
+                    .provider
+                    .reasoning_effort,
+                level
+            );
+        }
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+        assert!(app.input.settings.is_none());
+        assert_eq!(
+            app.deps.config.read().unwrap().provider.reasoning_effort,
+            crate::config::ReasoningEffort::High
+        );
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(
+            loaded.provider.reasoning_effort,
+            crate::config::ReasoningEffort::High
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("reasoning_effort = \"high\""), "{text}");
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+        app.start_turn("hi".to_string(), &tx).unwrap();
+        while let Some((index, event)) = rx.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+
+        let seen = factory
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].reasoning_effort,
+            crate::config::ReasoningEffort::High
+        );
+    }
+
     /// Provider for a multi-call turn: narrate, ask for two tool calls, then
     /// narrate again once the results are back.
     ///

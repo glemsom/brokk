@@ -85,6 +85,15 @@ impl ReasoningEffort {
         }
     }
 
+    /// Cycles to the next level (settings-pane toggle order).
+    pub fn next(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|effort| *effort == self)
+            .unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
     /// The provider wire value, or `None` when the request omits the field.
     pub fn wire_value(self) -> Option<&'static str> {
         match self {
@@ -453,6 +462,18 @@ mod tests {
         assert_eq!(ReasoningEffort::Low.wire_value(), Some("low"));
         assert_eq!(ReasoningEffort::Medium.wire_value(), Some("medium"));
         assert_eq!(ReasoningEffort::High.wire_value(), Some("high"));
+
+        let mut effort = ReasoningEffort::Auto;
+        for expected in [
+            ReasoningEffort::None,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Auto,
+        ] {
+            effort = effort.next();
+            assert_eq!(effort, expected);
+        }
     }
 
     #[test]

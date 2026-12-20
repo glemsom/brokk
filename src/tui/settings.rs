@@ -22,7 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::config::{Config, GraphicsMode, WireFormat};
+use crate::config::{Config, GraphicsMode, ReasoningEffort, WireFormat};
 use crate::tui::theme;
 
 /// What the pane asks the TUI to do after a key or mouse event.
@@ -41,6 +41,8 @@ pub enum Target {
     Model,
     /// `chat` / `responses` toggle.
     WireFormat,
+    /// Reasoning effort level.
+    ReasoningEffort,
     /// Context window in tokens.
     ContextWindow,
     /// Environment variable name that holds the key (read-only).
@@ -142,6 +144,7 @@ impl SettingsPane {
             Target::BaseUrl,
             Target::Model,
             Target::WireFormat,
+            Target::ReasoningEffort,
             Target::ContextWindow,
             Target::ApiKeyEnv,
             Target::SessionTurnCap,
@@ -265,6 +268,11 @@ impl SettingsPane {
                 };
                 self.error = None;
             }
+            Target::ReasoningEffort => {
+                self.config.provider.reasoning_effort =
+                    self.config.provider.reasoning_effort.next();
+                self.error = None;
+            }
             Target::ForwardSshAgent => {
                 self.config.sandbox.forward_ssh_agent = !self.config.sandbox.forward_ssh_agent;
                 self.error = None;
@@ -317,6 +325,7 @@ impl SettingsPane {
             Target::SessionTurnCap => self.begin_edit(TextTarget::SessionTurnCap),
             Target::AddExtra => self.begin_edit(TextTarget::ExtraPath),
             Target::WireFormat
+            | Target::ReasoningEffort
             | Target::ForwardSshAgent
             | Target::ForwardKeyring
             | Target::SkillsEnabled
@@ -777,6 +786,16 @@ impl SettingsPane {
                 false,
             ),
             field(
+                Target::ReasoningEffort,
+                "reasoning_effort",
+                match provider.reasoning_effort {
+                    ReasoningEffort::Auto => "auto · provider default (field omitted)".to_string(),
+                    ReasoningEffort::None => "none · explicitly disable reasoning".to_string(),
+                    effort => effort.as_str().to_string(),
+                },
+                false,
+            ),
+            field(
                 Target::ContextWindow,
                 "context_window",
                 provider.context_window.to_string(),
@@ -968,7 +987,7 @@ fn byte_index(text: &str, char_index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AutoCloseMode;
+    use crate::config::{AutoCloseMode, ReasoningEffort};
     use crossterm::event::{KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -1130,6 +1149,75 @@ mod tests {
             panic!("expected save, got {action:?}");
         };
         assert_eq!(config.subagent_auto_close, AutoCloseMode::Successful);
+    }
+
+    #[test]
+    fn reasoning_effort_cycles_all_five_states_and_is_saved() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::ReasoningEffort);
+        assert_eq!(
+            pane.config().provider.reasoning_effort,
+            ReasoningEffort::Auto
+        );
+
+        for level in [
+            ReasoningEffort::None,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Auto,
+        ] {
+            pane.handle_key(plain(KeyCode::Right));
+            assert_eq!(pane.config().provider.reasoning_effort, level);
+        }
+
+        pane.handle_key(plain(KeyCode::Enter));
+        assert_eq!(
+            pane.config().provider.reasoning_effort,
+            ReasoningEffort::None
+        );
+        pane.handle_key(plain(KeyCode::Left));
+        assert_eq!(
+            pane.config().provider.reasoning_effort,
+            ReasoningEffort::Low
+        );
+        pane.handle_key(plain(KeyCode::Char(' ')));
+        assert_eq!(
+            pane.config().provider.reasoning_effort,
+            ReasoningEffort::Medium
+        );
+        pane.handle_key(plain(KeyCode::Enter));
+        assert_eq!(
+            pane.config().provider.reasoning_effort,
+            ReasoningEffort::High
+        );
+
+        let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let SettingsAction::Save(config) = action else {
+            panic!("expected save, got {action:?}");
+        };
+        assert_eq!(config.provider.reasoning_effort, ReasoningEffort::High);
+    }
+
+    #[test]
+    fn reasoning_effort_row_distinguishes_auto_from_none() {
+        let mut pane = SettingsPane::new(&Config::default());
+        let auto = draw(&mut pane, 120, 35);
+        assert!(auto.contains("reasoning_effort"), "{auto}");
+        assert!(
+            auto.contains("auto · provider default (field omitted)"),
+            "{auto}"
+        );
+
+        navigate_to(&mut pane, Target::ReasoningEffort);
+        pane.handle_key(plain(KeyCode::Right));
+        let none = draw(&mut pane, 120, 35);
+        assert!(none.contains("reasoning_effort"), "{none}");
+        assert!(
+            none.contains("none · explicitly disable reasoning"),
+            "{none}"
+        );
+        assert!(!none.contains("auto · provider default"), "{none}");
     }
 
     #[test]
