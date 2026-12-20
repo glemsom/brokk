@@ -138,6 +138,7 @@ pub struct Config {
     pub skills: SkillsConfig,
     pub instructions: InstructionsConfig,
     pub subagent_auto_close: AutoCloseMode, // Off | Successful | All
+    pub subagent_max_concurrent_jobs: usize, // default 4; parallel subagent job cap
 }
 
 pub enum AutoCloseMode { Off, Successful, All } // serde snake_case, default Off
@@ -189,6 +190,10 @@ field keep loading; wire mapping is specified under `provider` below.
 subagent tabs whose turn completed without error or interruption; `all` also
 closes failed and cancelled tabs. The main tab is never eligible, and this is a
 UI-only policy: the `SubagentManager` keeps every job and answer.
+
+`subagent_max_concurrent_jobs` caps how many subagent jobs may run in
+parallel (default 4); lower it when serving from a capacity-limited local
+model. A spawn past the cap is a method error naming the current count.
 
 `Config::load()` reads `~/.config/brokk/config.toml` (respecting the
 `BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
@@ -2558,7 +2563,7 @@ cannot cover it.
   subagent runtimes in TUI tabs receive the rescan catalog through
   `set_skill_catalog` and deliver an independent update note at their next turn
   boundary. The server for a subagent's socket rejects `subagent` (depth 1).
-  Max 4 concurrent jobs.
+  At most `subagent_max_concurrent_jobs` (default 4) run in parallel.
 - `subagent --wait` blocks up to the bash call timeout; Esc kills the wait,
   not the job. A failed job's wait is a method error (exit 1) carrying the
   failure message, never a successful empty answer.

@@ -48,6 +48,8 @@ pub enum Target {
     /// Environment variable name that holds the key (read-only).
     ApiKeyEnv,
     SessionTurnCap,
+    /// Maximum parallel subagent jobs.
+    SubagentMaxJobs,
     /// One extra writable sandbox path, by index.
     Extra(usize),
     AddExtra,
@@ -74,6 +76,7 @@ enum TextTarget {
     Model,
     ContextWindow,
     SessionTurnCap,
+    SubagentMaxJobs,
     ExtraPath,
 }
 
@@ -148,6 +151,7 @@ impl SettingsPane {
             Target::ContextWindow,
             Target::ApiKeyEnv,
             Target::SessionTurnCap,
+            Target::SubagentMaxJobs,
         ];
         targets.extend((0..self.config.sandbox.extra_writable_paths.len()).map(Target::Extra));
         targets.extend([
@@ -323,6 +327,7 @@ impl SettingsPane {
             Target::Model => self.begin_edit(TextTarget::Model),
             Target::ContextWindow => self.begin_edit(TextTarget::ContextWindow),
             Target::SessionTurnCap => self.begin_edit(TextTarget::SessionTurnCap),
+            Target::SubagentMaxJobs => self.begin_edit(TextTarget::SubagentMaxJobs),
             Target::AddExtra => self.begin_edit(TextTarget::ExtraPath),
             Target::WireFormat
             | Target::ReasoningEffort
@@ -351,6 +356,7 @@ impl SettingsPane {
             TextTarget::Model => self.config.provider.model.clone(),
             TextTarget::ContextWindow => self.config.provider.context_window.to_string(),
             TextTarget::SessionTurnCap => self.config.session_turn_cap.to_string(),
+            TextTarget::SubagentMaxJobs => self.config.subagent_max_concurrent_jobs.to_string(),
             TextTarget::ExtraPath => String::new(),
         };
         let cursor = buffer.chars().count();
@@ -488,6 +494,15 @@ impl SettingsPane {
                     return Err("session turn cap must be greater than zero".to_string());
                 }
                 self.config.session_turn_cap = parsed;
+            }
+            TextTarget::SubagentMaxJobs => {
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    "max concurrent subagents must be a positive integer".to_string()
+                })?;
+                if parsed == 0 {
+                    return Err("max concurrent subagents must be greater than zero".to_string());
+                }
+                self.config.subagent_max_concurrent_jobs = parsed;
             }
             TextTarget::ExtraPath => {
                 let path = PathBuf::from(&value);
@@ -826,6 +841,12 @@ impl SettingsPane {
                 self.config.session_turn_cap.to_string(),
                 false,
             ),
+            field(
+                Target::SubagentMaxJobs,
+                "max subagents",
+                self.config.subagent_max_concurrent_jobs.to_string(),
+                false,
+            ),
             header("Sandbox"),
         ];
 
@@ -946,6 +967,7 @@ impl SettingsPane {
                 TextTarget::Model => Target::Model,
                 TextTarget::ContextWindow => Target::ContextWindow,
                 TextTarget::SessionTurnCap => Target::SessionTurnCap,
+                TextTarget::SubagentMaxJobs => Target::SubagentMaxJobs,
                 TextTarget::ExtraPath => Target::AddExtra,
             };
             for row in &mut rows {
@@ -1272,6 +1294,28 @@ mod tests {
         pane.handle_key(plain(KeyCode::Delete));
         assert!(pane.config().sandbox.extra_writable_paths.is_empty());
         assert_eq!(pane.selected_target(), Target::AddExtra);
+    }
+
+    #[test]
+    fn max_concurrent_subagent_jobs_edits_and_validates() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::SubagentMaxJobs);
+        pane.handle_key(plain(KeyCode::Enter));
+        clear_edit(&mut pane);
+        type_text(&mut pane, "0");
+        pane.handle_key(plain(KeyCode::Enter));
+
+        assert!(pane.is_editing());
+        assert!(pane.error().unwrap().contains("greater than zero"));
+
+        pane.handle_key(plain(KeyCode::Esc));
+        pane.handle_key(plain(KeyCode::Enter));
+        clear_edit(&mut pane);
+        type_text(&mut pane, "2");
+        pane.handle_key(plain(KeyCode::Enter));
+
+        assert_eq!(pane.config().subagent_max_concurrent_jobs, 2);
+        assert!(pane.error().is_none());
     }
 
     #[test]

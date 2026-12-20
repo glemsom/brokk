@@ -15,6 +15,7 @@ expression: text
   │  secret source: $OPENAI_API_KEY (never stored in config)                 │  
   │── Session ──                                                             │  
   │  session_turn_cap        250                                             │  
+  │  max subagents           4                                               │  
   │── Sandbox ──                                                             │  
   │  none configured                                                         │  
   │  add path                Enter an absolute path · Del removes            │  
@@ -22,7 +23,6 @@ expression: text
   │  keyring                 off · sandbox cannot reach keyring              │  
   │── Features ──                                                            │  
   │  skills                  enabled                                         │  
-  │  AGENTS.md               enabled · read at startup                       │  
   │↑/↓ move   Enter edit/toggle   Del remove path   Ctrl+S save   Esc cancel │  
   │  🔒  keys stay in env vars — never stored in config.toml                  │  
   ╰──────────────────────────────────────────────────────────────────────────╯

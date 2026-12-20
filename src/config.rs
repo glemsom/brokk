@@ -26,6 +26,9 @@ pub struct Config {
     pub skills: SkillsConfig,
     pub instructions: InstructionsConfig,
     pub subagent_auto_close: AutoCloseMode,
+    /// Maximum number of subagent jobs allowed to run in parallel; local LLM
+    /// setups with limited capacity may want a smaller value.
+    pub subagent_max_concurrent_jobs: usize,
 }
 
 /// Provider connection settings.
@@ -277,6 +280,7 @@ impl Default for Config {
             skills: SkillsConfig::default(),
             instructions: InstructionsConfig::default(),
             subagent_auto_close: AutoCloseMode::default(),
+            subagent_max_concurrent_jobs: 4,
         }
     }
 }
@@ -382,6 +386,7 @@ mod tests {
         assert!(config.terminal.notifications);
         assert!(config.skills.enabled);
         assert!(config.instructions.enabled);
+        assert_eq!(config.subagent_max_concurrent_jobs, 4);
         assert!(config.provider.vision);
         assert!(config.sandbox.extra_writable_paths.is_empty());
         assert!(config.sandbox.env_allowlist.is_empty());
@@ -567,6 +572,7 @@ notifications = false
             skills: SkillsConfig { enabled: false },
             instructions: InstructionsConfig { enabled: false },
             subagent_auto_close: AutoCloseMode::All,
+            subagent_max_concurrent_jobs: 4,
         };
 
         config.save_to(&path).unwrap();
@@ -604,6 +610,29 @@ notifications = false
         assert_eq!(
             Config::load_from(&path).unwrap().subagent_auto_close,
             AutoCloseMode::Off
+        );
+    }
+
+    #[test]
+    fn max_concurrent_subagent_jobs_defaults_to_four_and_round_trips() {
+        assert_eq!(Config::default().subagent_max_concurrent_jobs, 4);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.toml");
+        let config = Config {
+            subagent_max_concurrent_jobs: 2,
+            ..Default::default()
+        };
+        config.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path).unwrap(), config);
+
+        // Missing field keeps the default, so existing configs stay valid.
+        std::fs::write(&path, "[provider]\nmodel = \"m\"\n").unwrap();
+        assert_eq!(
+            Config::load_from(&path)
+                .unwrap()
+                .subagent_max_concurrent_jobs,
+            4
         );
     }
 

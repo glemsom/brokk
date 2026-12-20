@@ -29,7 +29,7 @@
 //! ## Lifecycle
 //!
 //! `spawn` returns a job id immediately and runs the turn in the background.
-//! At most [`MAX_CONCURRENT_JOBS`] jobs may be running; completed jobs stay in
+//! At most `Config::subagent_max_concurrent_jobs` jobs may be running; completed jobs stay in
 //! the manager so their status and final answer remain retrievable. When a job
 //! finishes, its ctl server is shut down and its socket removed; the session
 //! directory and transcript are kept.
@@ -52,8 +52,6 @@ use crate::instructions::InstructionSet;
 use crate::sandbox::{Posture, Sandbox};
 use crate::session::Session;
 use crate::skills::SkillLoader;
-
-pub const MAX_CONCURRENT_JOBS: usize = 4;
 
 /// Builds the base ctl handler for a subagent's own session.
 pub type CtlHandlerFactory = Arc<dyn Fn(&Session) -> Arc<dyn CtlHandler> + Send + Sync>;
@@ -239,14 +237,22 @@ impl SubagentManager {
             return Err(CtlError::method("subagent prompt must not be empty"));
         }
 
+        let config = self
+            .params
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let max_jobs = config.subagent_max_concurrent_jobs;
+
         let mut jobs = self.jobs_guard();
         let running = jobs
             .values()
             .filter(|job| job.status().state == JobState::Running)
             .count();
-        if running >= MAX_CONCURRENT_JOBS {
+        if running >= max_jobs {
             return Err(CtlError::method(format!(
-                "too many concurrent subagents ({running}/{MAX_CONCURRENT_JOBS}); wait for one to finish"
+                "too many concurrent subagents ({running}/{max_jobs}); wait for one to finish"
             )));
         }
 
@@ -256,12 +262,6 @@ impl SubagentManager {
         }
         .map_err(|error| CtlError::method(format!("cannot create subagent session: {error}")))?;
 
-        let config = self
-            .params
-            .config
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
         let sandbox = Sandbox::with_posture(
             &config,
             &self.params.workspace,
@@ -657,6 +657,7 @@ mod tests {
     struct Harness {
         _tmp: tempfile::TempDir,
         workspace: PathBuf,
+        config: Arc<RwLock<Config>>,
         base: Arc<MockBase>,
         manager: Arc<SubagentManager>,
         events: mpsc::UnboundedReceiver<SubagentUiEvent>,
@@ -693,6 +694,7 @@ mod tests {
             Self {
                 _tmp: tmp,
                 workspace,
+                config,
                 base,
                 manager,
                 events,
@@ -1100,7 +1102,7 @@ mod tests {
     #[tokio::test]
     async fn fifth_concurrent_spawn_is_a_method_error() {
         let harness = Harness::new(Arc::new(HangingProvider));
-        for index in 0..MAX_CONCURRENT_JOBS {
+        for index in 0..Config::default().subagent_max_concurrent_jobs {
             harness
                 .manager
                 .spawn(format!("job {index}"))
@@ -1110,6 +1112,28 @@ mod tests {
         let error = harness.manager.spawn("fifth".to_string()).unwrap_err();
         assert!(
             error.to_string().contains("too many concurrent subagents"),
+            "{error}"
+        );
+        harness.manager.cancel_all();
+    }
+
+    #[tokio::test]
+    async fn spawn_honors_the_configured_concurrent_job_limit() {
+        let harness = Harness::new(Arc::new(HangingProvider));
+        harness.config.write().unwrap().subagent_max_concurrent_jobs = 2;
+
+        for index in 0..2 {
+            harness
+                .manager
+                .spawn(format!("job {index}"))
+                .expect("spawn within configured limit");
+        }
+
+        let error = harness.manager.spawn("third".to_string()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("too many concurrent subagents (2/2)"),
             "{error}"
         );
         harness.manager.cancel_all();

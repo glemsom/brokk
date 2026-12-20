@@ -282,7 +282,7 @@ brokk ctl compact
 Exit codes: `0` ok, `1` method error (message on stderr), `2` bad usage, `3`
 harness unreachable (missing/nonexistent `BROKK_SOCK` or transport failure).
 
-`brokk ctl subagent` jobs are capped at four concurrent jobs, get their own
+`brokk ctl subagent` jobs run at most `subagent_max_concurrent_jobs` (config, default four) at a time, get their own
 session, socket, config snapshot, prompt, and sandbox, and cannot spawn further
 subagents. `--wait` blocks up to the bash call timeout; Esc cancels the wait,
 not the job. A failed job's wait exits 1 with its failure message. `brokk ctl
