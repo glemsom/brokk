@@ -221,7 +221,7 @@ mod tests {
     use anyhow::anyhow;
 
     use crate::compaction;
-    use crate::config::{ProviderConfig, WireFormat};
+    use crate::config::{ProviderConfig, ReasoningEffort, WireFormat};
     use crate::estimator::{estimate_messages_tokens, estimate_text_tokens};
     use crate::meter::HARNESS_PREFIX;
     use crate::provider::{ProviderRequest, Role, StreamEvent, ToolCall};
@@ -587,11 +587,14 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(request);
             // Simulate a settings save arriving between provider calls.
-            self.config
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .provider
-                .model = "changed-mid-turn".to_string();
+            {
+                let mut config = self
+                    .config
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                config.provider.model = "changed-mid-turn".to_string();
+                config.provider.reasoning_effort = ReasoningEffort::High;
+            }
             let script = self
                 .scripts
                 .lock()
@@ -1323,6 +1326,46 @@ mod tests {
             "changed-mid-turn",
             "the shared config itself did change"
         );
+    }
+
+    #[tokio::test]
+    async fn provider_reasoning_effort_is_frozen_for_the_turn_and_applies_next_turn() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = ConfigMutatingProvider::new(
+            vec![
+                Script::Events(vec![tool_call("call-1", "echo ok"), StreamEvent::Done]),
+                Script::Events(vec![text_delta("finished"), StreamEvent::Done]),
+                Script::Events(vec![text_delta("next turn"), StreamEvent::Done]),
+            ],
+            harness.config.clone(),
+        );
+        let runtime = harness.runtime(provider.clone());
+
+        let mut first = runtime.spawn_turn("run it".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].reasoning_effort, ReasoningEffort::Auto);
+        assert_eq!(
+            requests[1].reasoning_effort,
+            ReasoningEffort::Auto,
+            "a settings save mid-turn must not reach the current turn"
+        );
+        assert_eq!(
+            harness.config.read().unwrap().provider.reasoning_effort,
+            ReasoningEffort::High,
+            "the shared config itself did change"
+        );
+
+        let mut second = runtime.spawn_turn("again".to_string()).unwrap();
+        drain(&mut second).await;
+        second.join.await.unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].reasoning_effort, ReasoningEffort::High);
     }
 
     #[tokio::test]
@@ -4693,6 +4736,53 @@ mod tests {
         assert_eq!(events.last(), Some(&AgentEvent::Done));
         let types = harness.transcript_types();
         assert_eq!(types, ["context_compacted", "notice"]);
+    }
+
+    #[tokio::test]
+    async fn compaction_summary_omits_configured_reasoning_effort() {
+        let harness = Harness::new(Posture::Unsafe);
+        set_context_window(&harness, 200_000);
+        harness.config.write().unwrap().provider.reasoning_effort = ReasoningEffort::High;
+        let provider = MockProvider::new(vec![Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(700, 50),
+            StreamEvent::Done,
+        ])]);
+        let runtime = harness.runtime(provider.clone());
+        let old_heading = format!("old section {}", text_with_tokens(14_000));
+        let recent_heading = format!("recent section {}", text_with_tokens(12_000));
+        runtime.inject_user_message(old_heading);
+        runtime.inject_user_message(recent_heading);
+
+        let mut handle = runtime
+            .spawn_compaction()
+            .expect("manual compaction starts below threshold");
+        while let Some(event) = handle.events.recv().await {
+            if matches!(event, AgentEvent::Done) {
+                break;
+            }
+        }
+        let outcome = handle.join.await.unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                crate::working_context::CompactionOutcome::Compacted { .. }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            harness.config.read().unwrap().provider.reasoning_effort,
+            ReasoningEffort::High
+        );
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].reasoning_effort, ReasoningEffort::Auto);
+        let body = crate::provider::chat::build_request_body("m", &requests[0]);
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "compaction summary must omit reasoning_effort: {body}"
+        );
     }
 
     #[tokio::test]

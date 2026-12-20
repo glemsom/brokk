@@ -147,10 +147,13 @@ pub struct ProviderConfig {
     pub base_url: String,
     pub model: String,
     pub wire_format: WireFormat,        // Chat | Responses
+    pub reasoning_effort: ReasoningEffort, // Auto | None | Low | Medium | High; default Auto
     pub context_window: usize,          // tokens, e.g. 200_000
     pub api_key_env: String,
     pub vision: bool,                   // default true; image attachments allowed
 }
+
+pub enum ReasoningEffort { Auto, None, Low, Medium, High } // serde snake_case, default Auto
 
 pub struct SandboxConfig {
     pub extra_writable_paths: Vec<PathBuf>,
@@ -176,6 +179,12 @@ pub struct InstructionsConfig { pub enabled: bool }  // default true
 and suppresses *all* ownership sequences: palette, cursor, selection, default
 fg/bg. The other terminal fields are additive serde defaults, so old config
 files keep loading.
+
+`provider.reasoning_effort` accepts `auto`, `none`, `low`, `medium`, and `high`;
+a missing field means `auto` and any other value fails config parsing. The
+config accepts it under `[provider]`; `auto` omits the provider wire field so
+existing config files keep producing byte-identical requests. Config
+round-trips preserve the selected value.
 
 `subagent_auto_close` is `off` by default. `successful` closes settled
 subagent tabs whose turn completed without error or interruption; `all` also
@@ -924,6 +933,7 @@ pub struct ProviderRequest {
     pub system: String,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolDefinition>,
+    pub reasoning_effort: ReasoningEffort, // frozen at turn start; Auto omits wire field
 }
 
 pub struct Usage {
@@ -977,6 +987,11 @@ decode_context}`: system/user/assistant role items with `input_text`/
 adjacent `function_call` items (or a run of call-only items) into one internal
 assistant message with `tool_calls`, and each `function_call_output` into a tool
 result, so re-encoding is stable and preserves call ids and pairing.
+
+The chat adapter sends a top-level `reasoning_effort` field with the selected
+`none`, `low`, `medium`, or `high` value and omits the key for `auto`.
+Compaction summary requests always carry `auto`, so their chat body omits the
+key regardless of the configured level.
 
 `provider::build(&ProviderConfig, &Session) -> anyhow::Result<Arc<dyn Provider>>`
 picks the adapter from `wire_format`.
@@ -1068,10 +1083,10 @@ round trip consumes two turns. `AgentEvent::TurnStarted(count)` carries each
 new count live. Transient provider failures (HTTP 429/5xx, overload, dropped
 streams) retry the same turn with bounded exponential backoff and jitter (see
 `provider/retry.rs`), distinct from overflow compaction and edit-revert.
-The prompt snapshots the provider config, turn cap, and context
-window once at user-prompt start and builds the provider once (so a settings
-change applies only to the next prompt, never between agent turns in the
-current one). `inject_user_message` adds a skill body as its own context
+The prompt snapshots the provider config (including `reasoning_effort`), turn
+cap, and context window once at user-prompt start and builds the provider once
+(so a settings change applies only to the next prompt, never between agent
+turns in the current one). `inject_user_message` adds a skill body as its own context
 message without recreating the runtime. `set_system_prompt` is reserved for
 explicit workspace/sandbox/profile changes; skill catalog changes never rewrite
 the stable system prompt. Each runtime tracks the catalog delivered in its
@@ -1191,7 +1206,8 @@ serializer (`summary_input`), summary-message formatter (`format_summary_message
 and summary validation (`validate_summary`). Cuts never split a tool call from
 its result, prefer user-message boundaries, keep a recent verbatim tail within
 the ~20K budget, and leave a non-empty summarizable prefix. The summary call is
-an isolated tool-free provider request with its own system prompt; its text is
+an isolated tool-free provider request with its own system prompt and with
+reasoning effort always omitted regardless of the configured level; its text is
 not emitted as UI/audit assistant messages, it does not consume a turn slot or
 increment `turns_used`, and its usage is added to the runtime's cumulative spend
 and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`

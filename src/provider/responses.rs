@@ -713,6 +713,7 @@ mod tests {
                     "properties": { "command": { "type": "string" } },
                 }),
             }],
+            reasoning_effort: crate::config::ReasoningEffort::Auto,
         }
     }
 

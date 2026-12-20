@@ -184,6 +184,7 @@ mod tests {
             system: "sys".to_string(),
             messages: vec![ChatMessage::text(Role::User, "hi")],
             tools: Vec::new(),
+            reasoning_effort: crate::config::ReasoningEffort::Auto,
         }
     }
 

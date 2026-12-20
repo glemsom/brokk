@@ -38,6 +38,8 @@ pub struct ProviderConfig {
     pub model: String,
     /// Wire format spoken by the endpoint.
     pub wire_format: WireFormat,
+    /// Reasoning effort sent on chat/completions requests; `auto` omits it.
+    pub reasoning_effort: ReasoningEffort,
     pub context_window: usize,
     pub api_key_env: String,
     /// Whether image attachments may be sent to this provider.
@@ -52,6 +54,62 @@ pub enum WireFormat {
     #[default]
     Chat,
     Responses,
+}
+
+/// Reasoning effort requested from the configured provider.
+///
+/// `auto` leaves the wire field out so the provider applies its own default.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    #[default]
+    Auto,
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    /// The config/config-label spelling of this level.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// The provider wire value, or `None` when the request must omit it.
+    pub fn wire_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            explicit => Some(explicit.as_str()),
+        }
+    }
+}
+
+impl std::fmt::Display for ReasoningEffort {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "none" => Ok(Self::None),
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            other => Err(format!("unknown reasoning effort {other:?}")),
+        }
+    }
 }
 
 /// Sandbox-related settings.
@@ -222,6 +280,7 @@ impl Default for ProviderConfig {
             base_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-5".to_string(),
             wire_format: WireFormat::default(),
+            reasoning_effort: ReasoningEffort::default(),
             context_window: 200_000,
             api_key_env: "OPENAI_API_KEY".to_string(),
             vision: true,
@@ -323,6 +382,78 @@ mod tests {
         assert!(!config.sandbox.forward_keyring);
         assert!(config.sandbox.keyring_bus_address.is_none());
         assert!(!config.provider.api_key_env.is_empty());
+    }
+
+    #[test]
+    fn reasoning_effort_accepts_all_levels_and_defaults_to_auto() {
+        assert_eq!(
+            Config::default().provider.reasoning_effort,
+            ReasoningEffort::Auto
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reasoning.toml");
+        for (effort, text) in [
+            (ReasoningEffort::Auto, "\"auto\""),
+            (ReasoningEffort::None, "\"none\""),
+            (ReasoningEffort::Low, "\"low\""),
+            (ReasoningEffort::Medium, "\"medium\""),
+            (ReasoningEffort::High, "\"high\""),
+        ] {
+            let config = Config {
+                provider: ProviderConfig {
+                    reasoning_effort: effort,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            config.save_to(&path).unwrap();
+            let serialized = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                serialized.contains(&format!("reasoning_effort = {text}")),
+                "{serialized}"
+            );
+            let loaded = Config::load_from(&path).unwrap();
+            assert_eq!(loaded.provider.reasoning_effort, effort);
+            assert_eq!(loaded, config);
+        }
+
+        std::fs::write(&path, "[provider]\nmodel = \"m\"\n").unwrap();
+        assert_eq!(
+            Config::load_from(&path).unwrap().provider.reasoning_effort,
+            ReasoningEffort::Auto
+        );
+    }
+
+    #[test]
+    fn invalid_reasoning_effort_is_a_config_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid-reasoning.toml");
+        std::fs::write(&path, "[provider]\nreasoning_effort = \"extreme\"\n").unwrap();
+
+        let error = Config::load_from(&path).unwrap_err();
+
+        assert!(matches!(error, Error::ConfigParse { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn reasoning_effort_parses_displays_and_maps_to_wire_values() {
+        for (effort, label) in [
+            (ReasoningEffort::Auto, "auto"),
+            (ReasoningEffort::None, "none"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+        ] {
+            assert_eq!(effort.to_string(), label);
+            assert_eq!(label.parse::<ReasoningEffort>().unwrap(), effort);
+        }
+        assert!("extreme".parse::<ReasoningEffort>().is_err());
+        assert_eq!(ReasoningEffort::Auto.wire_value(), None);
+        assert_eq!(ReasoningEffort::None.wire_value(), Some("none"));
+        assert_eq!(ReasoningEffort::Low.wire_value(), Some("low"));
+        assert_eq!(ReasoningEffort::Medium.wire_value(), Some("medium"));
+        assert_eq!(ReasoningEffort::High.wire_value(), Some("high"));
     }
 
     #[test]

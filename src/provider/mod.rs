@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::config::{ProviderConfig, WireFormat};
+use crate::config::{ProviderConfig, ReasoningEffort, WireFormat};
 use crate::session::Session;
 
 pub mod auth;
@@ -290,6 +290,8 @@ pub struct ProviderRequest {
     pub system: String,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolDefinition>,
+    /// Frozen at turn start; `auto` omits the provider wire field.
+    pub reasoning_effort: ReasoningEffort,
 }
 
 /// Token usage reported by a provider.

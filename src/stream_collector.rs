@@ -324,6 +324,7 @@ mod tests {
             system: "test-system".to_string(),
             messages: vec![ChatMessage::text(Role::User, "hello")],
             tools: Vec::new(),
+            reasoning_effort: crate::config::ReasoningEffort::Auto,
         }
     }
 
