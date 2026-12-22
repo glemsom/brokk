@@ -431,6 +431,7 @@ mod tests {
         for beat in [
             "coding agent for GNU/Linux",
             "`bash` commands",
+            "repeats over\ninputs",
             "batch independent work into one",
             "## Web",
             "## Working context file",
@@ -540,12 +541,32 @@ mod tests {
     }
 
     #[test]
+    fn prompt_names_the_one_call_iteration_shape() {
+        let text = render(&fixture());
+
+        for needle in [
+            "when the next step repeats over",
+            "do the whole iteration in one",
+            "`for`/`while`",
+            "`find | xargs`",
+            "throw-away `python3` heredoc",
+            "`$TMPDIR`",
+            "printing only the lines that drive the next decision",
+            "batch independent work into one command or pipeline",
+        ] {
+            assert!(
+                text.contains(needle),
+                "prompt is missing iteration guidance {needle:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn prompt_omits_the_hardcoded_tools_present_list() {
         let text = render(&fixture());
 
         assert!(!text.contains("Tools present"), "{text}");
         assert!(!text.contains("Tools available"), "{text}");
-        assert!(!text.contains("`python3`"), "{text}");
         assert!(!text.contains("`xdg-open`"), "{text}");
     }
 

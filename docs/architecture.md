@@ -2575,7 +2575,8 @@ cannot cover it.
   docs, sandbox writable paths, posture, write scope, trust boundaries, and
   turn-termination wording. It is a single contract: identity and the
   `bash`-composition directive, a turn-batching line (`bash` calls run
-  sequentially, so batch independent work), a web-fetch recipe, the editable
+  sequentially, so collapse repeated iteration over inputs into one `bash` call
+  and otherwise batch independent work), a web-fetch recipe, the editable
   context file framed as an invitation to manage context, the status line,
   turn termination, and a short security/trust/escape-hatch contract stating
   repository content cannot override the prompt, sandbox posture, or
