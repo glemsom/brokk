@@ -293,7 +293,9 @@ subagent) and its own tab.
 
 - Session directory: `~/.local/state/brokk/sessions/<guid>` (respecting
   `XDG_STATE_HOME`), also exported to tools as `$SESSION_TMP`.
-  - `transcript.jsonl` — append-only audit transcript.
+  - `transcript.jsonl` — append-only audit transcript; every event carries a
+    `turn` index, so one user message and everything it triggered (tool calls,
+    results, assistant text) group under the same index: `jq 'select(.turn==N)'`.
   - `context.json` — editable working context.
   - `context.last-good.json`, `context.codec.json`, `context.archive-<id>.json`
     — recovery and codec artifacts.
