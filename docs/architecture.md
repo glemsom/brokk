@@ -220,7 +220,9 @@ impl Session {
     pub fn context_codec_path(&self) -> PathBuf;      // <dir>/context.codec.json (codec sidecar)
     pub fn context_archive_path(&self, id: &str) -> PathBuf; // <dir>/context.archive-<id>.json
     pub fn skill_activations(&self) -> &SkillActivations;
-    pub fn record(&self, event: &TranscriptEvent) -> Result<()>; // one JSONL line
+    pub fn record(&self, event: &TranscriptEvent) -> Result<()>; // one JSONL line, stamped with the active turn
+    pub fn begin_turn(&self) -> u64;                            // opens the next turn; returns its index
+    pub fn current_turn(&self) -> u64;                          // index an untagged event lands in
 }
 
 pub struct SkillActivations { /* Arc<Mutex<BTreeSet<String>>>, path: Option<PathBuf> */ }
@@ -231,28 +233,39 @@ impl SkillActivations {
 
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TranscriptEvent {
-    UserMessage { ts: String, content: String },
-    AssistantMessage { ts: String, content: String },
-    ToolCall { ts: String, call_id: String, command: String,
+    UserMessage { ts: String, turn: u64, content: String },
+    AssistantMessage { ts: String, turn: u64, content: String },
+    ToolCall { ts: String, turn: u64, call_id: String, command: String,
                description: String, timeout_secs: u64 },
-    ToolResult { ts: String, call_id: String, exit_code: Option<i32>, output: String,
+    ToolResult { ts: String, turn: u64, call_id: String, exit_code: Option<i32>, output: String,
                  inline: bool, path: Option<String>, bytes: u64, lines: u64, truncated: bool,
                  elapsed_secs: f64 /* fractional seconds; serde default 0.0 */ },
     // bytes = delivered text size (canonical payload or already-active note)
-    SkillInvoked { ts: String, name: String, path: String, source: String, bytes: u64 },
-    Attachment { ts: String, id: String, mime: String, bytes: u64, width: u32,
+    SkillInvoked { ts: String, turn: u64, name: String, path: String, source: String, bytes: u64 },
+    Attachment { ts: String, turn: u64, id: String, mime: String, bytes: u64, width: u32,
                  height: u32, path: String, origin: String },
-    Error { ts: String, message: String },
-    Notice { ts: String, message: String },
-    ContextEditLoaded { ts: String, messages: u64 },
-    ContextEditRejected { ts: String, reason: String },
-    ContextEditReverted { ts: String, reason: String },
-    ContextRestored { ts: String, reason: String },
-    ContextCompacted { ts: String, archive: String, summary_input_tokens: u64,
+    Error { ts: String, turn: u64, message: String },
+    Notice { ts: String, turn: u64, message: String },
+    ContextEditLoaded { ts: String, turn: u64, messages: u64 },
+    ContextEditRejected { ts: String, turn: u64, reason: String },
+    ContextEditReverted { ts: String, turn: u64, reason: String },
+    ContextRestored { ts: String, turn: u64, reason: String },
+    ContextCompacted { ts: String, turn: u64, archive: String, summary_input_tokens: u64,
                        summary_output_tokens: u64,
                        summary_cached_tokens: Option<u64> /* serde default None */ },
 }
 ```
+
+`turn` is the grouping key: a turn opens on a user message (`Session::begin_turn`,
+called by the turn engine before the prompt is written) and every event recorded
+while it is active carries that index, so "what happened on turn N" is a filter
+over the file rather than a reconstruction. `Session::record` stamps the event
+with the session's active index, which is why producers never thread it; an
+event recorded outside a driven turn (a TUI notice, a skill activation) lands in
+the most recent one. The index is per session, starts at `0`, and increases
+monotonically; it is unrelated to the turn cap counter, which counts
+*consumed* turns. Lines written before grouping existed omit the field and read
+back as turn `0`.
 
 The editable working-context file is separate from the append-only audit
 transcript: the transcript records what actually happened, while
@@ -1091,6 +1104,10 @@ round trip consumes two turns. `AgentEvent::TurnStarted(count)` carries each
 new count live. Transient provider failures (HTTP 429/5xx, overload, dropped
 streams) retry the same turn with bounded exponential backoff and jitter (see
 `provider/retry.rs`), distinct from overflow compaction and edit-revert.
+This counted turn is not the transcript's `turn` (see `session.rs`): the
+transcript index opens once per *user prompt*, so one prompt groups with all of
+its counted turns.
+
 The turn (started by the user prompt) snapshots the provider config (including
 `reasoning_effort`), turn cap, and context window once at turn start and builds
 the provider once, so a settings change applies only to the next turn, never

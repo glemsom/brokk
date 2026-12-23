@@ -366,6 +366,18 @@ mod tests {
                 .collect()
         }
 
+        /// The `turn` index of each recorded transcript line, in order.
+        fn transcript_turns(&self) -> Vec<u64> {
+            let text = std::fs::read_to_string(self.session.transcript_path()).unwrap_or_default();
+            text.lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap()["turn"]
+                        .as_u64()
+                        .expect("turn index")
+                })
+                .collect()
+        }
+
         /// The assistant texts recorded in the session transcript, in order.
         fn transcript_assistant_messages(&self) -> Vec<String> {
             let text = std::fs::read_to_string(self.session.transcript_path()).unwrap_or_default();
@@ -1203,6 +1215,50 @@ mod tests {
                 "assistant_message"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn one_user_message_groups_its_tool_and_answer_events_under_one_turn() {
+        let harness = Harness::new(Posture::Unsafe);
+        let provider = MockProvider::new(vec![
+            Script::Events(vec![
+                tool_call("call-1", "echo tool-output"),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("finished"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("second answer"), StreamEvent::Done]),
+        ]);
+        let runtime = harness.runtime(provider);
+
+        let mut handle = runtime.spawn_turn("run it".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        let mut handle = runtime.spawn_turn("and again".to_string()).unwrap();
+        drain(&mut handle).await;
+        handle.join.await.unwrap();
+
+        assert_eq!(
+            harness.transcript_types(),
+            [
+                "user_message",
+                "tool_call",
+                "tool_result",
+                "assistant_message",
+                "user_message",
+                "assistant_message",
+            ]
+        );
+        // The index is per session, so the grouping is what is asserted rather
+        // than its absolute value.
+        let turns = harness.transcript_turns();
+        let (first, second) = (turns[0], turns[4]);
+        assert_eq!(second, first + 1, "the next user message increments it");
+        assert!(
+            turns[..4].iter().all(|turn| *turn == first),
+            "the prompt, its tool round trip, and its answer share one turn: {turns:?}"
+        );
+        assert_eq!(turns[5], second);
     }
 
     #[tokio::test]

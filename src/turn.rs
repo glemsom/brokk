@@ -633,6 +633,9 @@ impl TurnEngine {
                     .working
                     .append_user_message_with_images(prompt, attachments.to_vec());
             }
+            // Opening the turn before anything is written is what makes the
+            // prompt and everything that follows it one groupable unit.
+            let _ = self.params.session.begin_turn();
         }
         self.params
             .session

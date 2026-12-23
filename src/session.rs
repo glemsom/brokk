@@ -13,10 +13,14 @@
 //! - `context.codec.json` — sidecar metadata naming the codec that wrote it
 //! - `context.archive-<id>.json` — archived context snapshots (adopted rewrites and last-resort compaction)
 //! - `skills.json` — skill identities already activated in this session
+//!
+//! Every transcript line carries the `turn` it belongs to, so "what happened on
+//! turn N" is a filter rather than an inference over interleaved events.
 
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{SecondsFormat, Utc};
@@ -128,6 +132,30 @@ pub struct Session {
     id: Uuid,
     dir: PathBuf,
     skill_activations: SkillActivations,
+    turns: Arc<TurnTracker>,
+}
+
+/// Turn indices for one session's transcript, shared by every clone.
+///
+/// The index advances once per user message, so every event recorded while a
+/// turn is active shares it and the transcript stays groupable without
+/// reconstructing turn boundaries from timestamps.
+#[derive(Debug, Default)]
+struct TurnTracker {
+    next: AtomicU64,
+}
+
+impl TurnTracker {
+    /// The index of the turn currently open: the last one started, or `0`
+    /// before the first, which is also what a pre-grouping line reads back as.
+    fn current(&self) -> u64 {
+        self.next.load(Ordering::Relaxed).saturating_sub(1)
+    }
+
+    /// The index for the first event of a turn started here.
+    fn start(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 impl Session {
@@ -145,6 +173,7 @@ impl Session {
             id,
             dir,
             skill_activations,
+            turns: Arc::new(TurnTracker::default()),
         })
     }
 
@@ -198,6 +227,19 @@ impl Session {
         &self.skill_activations
     }
 
+    /// The turn index an event recorded outside a driven turn belongs to.
+    pub fn current_turn(&self) -> u64 {
+        self.turns.current()
+    }
+
+    /// Starts a new turn and returns its index.
+    ///
+    /// Called once per user message, so the index is monotonic across the
+    /// session's transcript and every later event can be grouped by it.
+    pub fn begin_turn(&self) -> u64 {
+        self.turns.start()
+    }
+
     /// Opens an existing session directory.
     pub fn open(dir: &Path) -> Result<Self> {
         if !dir.is_dir() {
@@ -221,10 +263,12 @@ impl Session {
             id,
             dir: dir.to_path_buf(),
             skill_activations,
+            turns: Arc::new(TurnTracker::default()),
         })
     }
 
-    /// Appends exactly one JSON line describing `event`.
+    /// Appends exactly one JSON line describing `event`, stamped with the
+    /// session's active turn index.
     ///
     /// The file is opened with `create` + `append`, so existing lines are never
     /// rewritten, even when several clones record concurrently.
@@ -234,7 +278,9 @@ impl Session {
     /// it to `spawn_blocking` would add ordering/lifetime complexity for no real
     /// latency win.
     pub fn record(&self, event: &TranscriptEvent) -> Result<()> {
-        let mut line = serde_json::to_string(event).map_err(|source| {
+        let mut event = event.clone();
+        event.stamp_turn(self.turns.current());
+        let mut line = serde_json::to_string(&event).map_err(|source| {
             Error::other(format!("failed to serialize transcript event: {source}"))
         })?;
         line.push('\n');
@@ -259,20 +305,31 @@ impl Session {
 }
 
 /// One self-describing transcript line, tagged with `"type"`.
+///
+/// Every variant carries `turn`, the index of the turn it belongs to, stamped
+/// by [`Session::record`], so the events of one turn are a filter over the file
+/// rather than an inference from interleaving. Lines written before grouping
+/// existed omit the field and read back as turn `0`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TranscriptEvent {
     UserMessage {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         content: String,
     },
     AssistantMessage {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         content: String,
     },
     /// A `bash` tool call issued by the model.
     ToolCall {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         call_id: String,
         command: String,
         #[serde(default)]
@@ -281,6 +338,8 @@ pub enum TranscriptEvent {
     },
     ToolResult {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         call_id: String,
         exit_code: Option<i32>,
         output: String,
@@ -299,6 +358,8 @@ pub enum TranscriptEvent {
     /// payload instead of the short already-active note.
     SkillInvoked {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         name: String,
         path: String,
         source: String,
@@ -310,6 +371,8 @@ pub enum TranscriptEvent {
     /// `path` points at the stored copy in the session temp dir.
     Attachment {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         id: String,
         mime: String,
         bytes: u64,
@@ -321,35 +384,47 @@ pub enum TranscriptEvent {
     /// A non-fatal harness/provider error.
     Error {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         message: String,
     },
     /// A non-fatal notice shown to the user.
     Notice {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         message: String,
     },
     /// A valid model edit to the editable working context was loaded after the
     /// pre-adoption history was archived under `context.archive-<id>.json`.
     ContextEditLoaded {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         messages: u64,
     },
     /// A model edit to the editable working context was rejected; the previous
     /// context was kept and the working file rewritten.
     ContextEditRejected {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         reason: String,
     },
     /// The provider rejected an adopted context edit; the runtime reverted to
     /// the last-good snapshot and retried once.
     ContextEditReverted {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         reason: String,
     },
     /// The runtime restored the working context from the last-good snapshot
     /// (provider rejection or a corrupted working file on load).
     ContextRestored {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         reason: String,
     },
     /// The runtime compacted old context into a summary, archiving the original
@@ -357,6 +432,8 @@ pub enum TranscriptEvent {
     /// summary call's provider-reported usage.
     ContextCompacted {
         ts: String,
+        #[serde(default)]
+        turn: u64,
         archive: String,
         summary_input_tokens: u64,
         summary_output_tokens: u64,
@@ -366,9 +443,36 @@ pub enum TranscriptEvent {
 }
 
 impl TranscriptEvent {
+    /// Tags this event with the turn index it belongs to.
+    ///
+    /// Producers build events without an index (a `BashOutcome` result, a TUI
+    /// notice), so [`Session::record`] tags the session's active one instead of
+    /// threading it through every call site. The or-pattern keeps this total: a
+    /// variant without a `turn` field fails to compile. The builders pass `0`
+    /// because this always overwrites it.
+    fn stamp_turn(&mut self, turn: u64) {
+        let slot = match self {
+            Self::UserMessage { turn, .. }
+            | Self::AssistantMessage { turn, .. }
+            | Self::ToolCall { turn, .. }
+            | Self::ToolResult { turn, .. }
+            | Self::SkillInvoked { turn, .. }
+            | Self::Attachment { turn, .. }
+            | Self::Error { turn, .. }
+            | Self::Notice { turn, .. }
+            | Self::ContextEditLoaded { turn, .. }
+            | Self::ContextEditRejected { turn, .. }
+            | Self::ContextEditReverted { turn, .. }
+            | Self::ContextRestored { turn, .. }
+            | Self::ContextCompacted { turn, .. } => turn,
+        };
+        *slot = turn;
+    }
+
     pub fn user_message(content: impl Into<String>) -> Self {
         Self::UserMessage {
             ts: now(),
+            turn: 0,
             content: content.into(),
         }
     }
@@ -376,6 +480,7 @@ impl TranscriptEvent {
     pub fn assistant_message(content: impl Into<String>) -> Self {
         Self::AssistantMessage {
             ts: now(),
+            turn: 0,
             content: content.into(),
         }
     }
@@ -388,6 +493,7 @@ impl TranscriptEvent {
     ) -> Self {
         Self::ToolCall {
             ts: now(),
+            turn: 0,
             call_id: call_id.into(),
             command: command.into(),
             description: description.into(),
@@ -409,6 +515,7 @@ impl TranscriptEvent {
     ) -> Self {
         Self::ToolResult {
             ts: now(),
+            turn: 0,
             call_id: call_id.into(),
             exit_code,
             output: output.into(),
@@ -429,6 +536,7 @@ impl TranscriptEvent {
     ) -> Self {
         Self::SkillInvoked {
             ts: now(),
+            turn: 0,
             name: name.into(),
             path: path.into(),
             source: source.into(),
@@ -448,6 +556,7 @@ impl TranscriptEvent {
     ) -> Self {
         Self::Attachment {
             ts: now(),
+            turn: 0,
             id: id.into(),
             mime: mime.into(),
             bytes,
@@ -461,6 +570,7 @@ impl TranscriptEvent {
     pub fn error(message: impl Into<String>) -> Self {
         Self::Error {
             ts: now(),
+            turn: 0,
             message: message.into(),
         }
     }
@@ -468,6 +578,7 @@ impl TranscriptEvent {
     pub fn notice(message: impl Into<String>) -> Self {
         Self::Notice {
             ts: now(),
+            turn: 0,
             message: message.into(),
         }
     }
@@ -475,6 +586,7 @@ impl TranscriptEvent {
     pub fn context_edit_loaded(messages: usize) -> Self {
         Self::ContextEditLoaded {
             ts: now(),
+            turn: 0,
             messages: messages as u64,
         }
     }
@@ -482,6 +594,7 @@ impl TranscriptEvent {
     pub fn context_edit_rejected(reason: impl Into<String>) -> Self {
         Self::ContextEditRejected {
             ts: now(),
+            turn: 0,
             reason: reason.into(),
         }
     }
@@ -489,6 +602,7 @@ impl TranscriptEvent {
     pub fn context_edit_reverted(reason: impl Into<String>) -> Self {
         Self::ContextEditReverted {
             ts: now(),
+            turn: 0,
             reason: reason.into(),
         }
     }
@@ -496,6 +610,7 @@ impl TranscriptEvent {
     pub fn context_restored(reason: impl Into<String>) -> Self {
         Self::ContextRestored {
             ts: now(),
+            turn: 0,
             reason: reason.into(),
         }
     }
@@ -508,6 +623,7 @@ impl TranscriptEvent {
     ) -> Self {
         Self::ContextCompacted {
             ts: now(),
+            turn: 0,
             archive: archive.into(),
             summary_input_tokens,
             summary_output_tokens,
@@ -629,6 +745,83 @@ mod tests {
         assert_eq!(second["content"], "hi there");
     }
 
+    /// Reads the `turn` index of each recorded line, in order.
+    fn recorded_turns(session: &Session) -> Vec<u64> {
+        read_lines(&session.transcript_path())
+            .iter()
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                value["turn"].as_u64().expect("turn index")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_user_turn_groups_its_events_and_the_next_message_starts_a_new_one() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+
+        let first = session.begin_turn();
+        session
+            .record(&TranscriptEvent::user_message("do the thing"))
+            .unwrap();
+        session
+            .record(&TranscriptEvent::tool_call(
+                "call-1",
+                "ls",
+                "List files",
+                120,
+            ))
+            .unwrap();
+        session
+            .record(&TranscriptEvent::tool_result(
+                "call-1",
+                Some(0),
+                "a\nb\n",
+                true,
+                None,
+                4,
+                2,
+                false,
+                0.1,
+            ))
+            .unwrap();
+        session
+            .record(&TranscriptEvent::assistant_message("done"))
+            .unwrap();
+
+        let second = session.begin_turn();
+        session
+            .record(&TranscriptEvent::user_message("next"))
+            .unwrap();
+        session.record(&TranscriptEvent::notice("idle")).unwrap();
+
+        assert_eq!(second, first + 1, "turn indices increase monotonically");
+        assert_eq!(
+            recorded_turns(&session),
+            vec![0, 0, 0, 0, 1, 1],
+            "everything after a user message shares its turn"
+        );
+    }
+
+    #[test]
+    fn events_recorded_outside_a_turn_land_in_the_latest_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+
+        session.begin_turn();
+        session
+            .record(&TranscriptEvent::user_message("hi"))
+            .unwrap();
+        // A producer with no turn of its own (a skill activation, a TUI notice).
+        session
+            .record(&TranscriptEvent::notice("skill activated"))
+            .unwrap();
+
+        assert_eq!(recorded_turns(&session), vec![0, 0]);
+        assert_eq!(session.current_turn(), 0, "an event starts no new turn");
+    }
+
     #[test]
     fn recording_never_rewrites_existing_lines() {
         let root = tempfile::tempdir().unwrap();
@@ -654,6 +847,7 @@ mod tests {
             event,
             TranscriptEvent::UserMessage {
                 ts: "2026-12-12T10:00:00.000Z".to_string(),
+                turn: 0,
                 content: "hi".to_string(),
             }
         );
@@ -832,6 +1026,7 @@ mod tests {
             events[0],
             TranscriptEvent::Notice {
                 ts: "2026-12-12T10:00:00.000Z".to_string(),
+                turn: 0,
                 message: "old".to_string(),
             }
         );
@@ -839,6 +1034,7 @@ mod tests {
             events[1],
             TranscriptEvent::ContextEditLoaded {
                 ts: "2026-12-12T10:01:00.000Z".to_string(),
+                turn: 0,
                 messages: 3,
             }
         );
@@ -846,6 +1042,7 @@ mod tests {
             events[2],
             TranscriptEvent::ContextEditReverted {
                 ts: "2026-12-12T10:02:00.000Z".to_string(),
+                turn: 0,
                 reason: "bad role".to_string(),
             }
         );
@@ -853,6 +1050,7 @@ mod tests {
             events[3],
             TranscriptEvent::ContextRestored {
                 ts: "2026-12-12T10:03:00.000Z".to_string(),
+                turn: 0,
                 reason: "corrupt working file".to_string(),
             }
         );
@@ -860,6 +1058,7 @@ mod tests {
             events[4],
             TranscriptEvent::ContextCompacted {
                 ts: "2026-12-12T10:04:00.000Z".to_string(),
+                turn: 0,
                 archive: "/tmp/s/context.archive-1.json".to_string(),
                 summary_input_tokens: 120,
                 summary_output_tokens: 30,
@@ -898,6 +1097,7 @@ mod tests {
             event,
             TranscriptEvent::ToolCall {
                 ts: "2026-12-12T10:00:00.000Z".to_string(),
+                turn: 0,
                 call_id: "call-old".to_string(),
                 command: "pwd".to_string(),
                 description: String::new(),
@@ -916,6 +1116,7 @@ mod tests {
             event,
             TranscriptEvent::ToolResult {
                 ts: "2026-12-12T10:00:00.000Z".to_string(),
+                turn: 0,
                 call_id: "call-old".to_string(),
                 exit_code: Some(0),
                 output: "hi\n".to_string(),
