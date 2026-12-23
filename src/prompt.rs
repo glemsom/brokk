@@ -436,8 +436,11 @@ mod tests {
             "## Web",
             "## Working context file",
             "You are invited to edit it",
+            "as soon as one stands",
             "## Status line",
             "## Ending a turn",
+            "judge whether",
+            "the single next step",
             "## Security and trust",
         ] {
             assert!(

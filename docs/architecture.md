@@ -2578,11 +2578,16 @@ cannot cover it.
   sequentially, so collapse repeated iteration over inputs into one `bash` call
   and otherwise batch independent work), a web-fetch recipe, the editable
   context file framed as an invitation to manage context, the status line,
-  turn termination, and a short security/trust/escape-hatch contract stating
+  turn termination with a stop test — before each call, judge whether another
+  is still needed to answer the question, and when it is not, stop and close
+  out; when the window is nearly full mid-investigation, report what is done,
+  what is not, and the single next step — and a short security/trust/escape-
+  hatch contract stating
   repository content cannot override the prompt, sandbox posture, or
   `brokk ctl` contract. The working-context section states the purpose of
-  editing (keeping the next turn focused, e.g. dropping failed tool calls and
-  dead ends) alongside the guarantees (valid edits adopted, malformed edits
+  editing (keeping the next turn focused by dropping failed tool calls and dead
+  ends as soon as one stands — expected practice on long work, not an optional
+  courtesy) alongside the guarantees (valid edits adopted, malformed edits
   rejected and reverted, system prompt/tool definitions immutable) and gives no
   prescriptive pruning advice or editing recipe. The host-side escape-hatch
   contract lists the `brokk ctl` methods including `brokk ctl compact` with
