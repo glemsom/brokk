@@ -431,6 +431,8 @@ mod tests {
         for beat in [
             "coding agent for GNU/Linux",
             "`bash` commands",
+            "including `/tmp`",
+            "path-length limits",
             "repeats over\ninputs",
             "batch independent work into one",
             "## Web",

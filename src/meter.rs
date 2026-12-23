@@ -46,6 +46,10 @@ pub struct MeterSnapshot {
     pub estimated_cost: Option<f64>,
 }
 
+/// Clamped context-window percentage at which the line nudges the agent to
+/// edit its working context file.
+const CONTEXT_HEAVY_PERCENT: usize = 60;
+
 /// Formats the one-line harness status note.
 pub fn format_status_line(snapshot: &MeterSnapshot) -> String {
     let minutes = snapshot.elapsed.as_secs_f64() / 60.0;
@@ -53,12 +57,17 @@ pub fn format_status_line(snapshot: &MeterSnapshot) -> String {
         .estimated_cost
         .map(|cost| format!(" | est ${cost:.2}"))
         .unwrap_or_default();
+    let percent = context_percent(snapshot.context_tokens, snapshot.context_window);
+    let heavy = if percent >= CONTEXT_HEAVY_PERCENT {
+        " — context heavy: edit the context file to drop failed tool calls and dead ends"
+    } else {
+        ""
+    };
     format!(
-        "{HARNESS_PREFIX} turn {} | context {}/{} tokens ({}%) | total in {} (cached {}) out {} | {:.1} min elapsed{cost}",
+        "{HARNESS_PREFIX} turn {} | context {}/{} tokens ({percent}%) | total in {} (cached {}) out {} | {:.1} min elapsed{cost}{heavy}",
         snapshot.turn,
         group_thousands(snapshot.context_tokens as u64),
         group_thousands(snapshot.context_window as u64),
-        context_percent(snapshot.context_tokens, snapshot.context_window),
         group_thousands(snapshot.input_tokens),
         group_thousands(snapshot.cached_input_tokens),
         group_thousands(snapshot.output_tokens),
@@ -115,6 +124,31 @@ mod tests {
     }
 
     #[test]
+    fn appends_a_context_editing_nudge_once_the_window_is_at_least_sixty_percent_full() {
+        let snapshot = MeterSnapshot {
+            turn: 2,
+            context_tokens: 121_000,
+            context_window: 200_000,
+            input_tokens: 5_000,
+            cached_input_tokens: 0,
+            output_tokens: 500,
+            elapsed: Duration::from_secs(60),
+            estimated_cost: None,
+        };
+
+        insta::assert_snapshot!(format_status_line(&snapshot));
+
+        let boundary = MeterSnapshot {
+            context_tokens: 119_999,
+            ..snapshot
+        };
+        assert!(
+            !format_status_line(&boundary).contains("context heavy"),
+            "below 60% must not carry the nudge"
+        );
+    }
+
+    #[test]
     fn clamps_percentage_and_handles_minutes() {
         let over = MeterSnapshot {
             turn: 1,
@@ -128,7 +162,7 @@ mod tests {
         };
         let line = format_status_line(&over);
         assert!(line.contains("context 500/100 tokens (100%)"), "{line}");
-        assert!(line.ends_with("0.0 min elapsed"), "{line}");
+        assert!(line.contains("0.0 min elapsed"), "{line}");
 
         let zero = MeterSnapshot {
             context_tokens: 0,

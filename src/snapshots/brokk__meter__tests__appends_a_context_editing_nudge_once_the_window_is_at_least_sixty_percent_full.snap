@@ -1,0 +1,5 @@
+---
+source: src/meter.rs
+expression: format_status_line(&snapshot)
+---
+[harness] turn 2 | context 121,000/200,000 tokens (60%) | total in 5,000 (cached 0) out 500 | 1.0 min elapsed — context heavy: edit the context file to drop failed tool calls and dead ends

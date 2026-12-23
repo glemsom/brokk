@@ -1309,7 +1309,8 @@ counters with `apply(usage)`, `MeterSnapshot` is the pure formatter input (inclu
 `estimated_cost`, priced via `pricing::estimate_cost` when the model has a
 known price), `format_status_line(&MeterSnapshot)` renders the single line —
 appending an optional ` | est $X.XX` segment only when `estimated_cost` is
-Some — and the displayed
+Some, and a short context-editing nudge only when `estimator::context_percent`
+reads at least 60% of the window — and the displayed
 percentage comes from `estimator::context_percent(used, window)` (clamped to
 0–100). The TUI gauge calls the same
 estimator helpers (`context_percent_f64` unclamped for display,
@@ -2590,7 +2591,11 @@ cannot cover it.
 - `templates/system_prompt.md` is versioned and rendered with workspace,
   branch, date, the session's absolute editable context-file path, escape-hatch
   docs, sandbox writable paths, posture, write scope, trust boundaries, and
-  turn-termination wording. It is a single contract: identity and the
+  turn-termination wording. It states the sandbox's temp-path environment facts
+(paths outside the writable set, including `/tmp`, are read-only despite
+`TMPDIR`, and the long UUID-named session temp path breaks tools with Unix
+sockets or path-length limits) as declarative facts, not recipes. It is a
+single contract: identity and the
   `bash`-composition directive, a turn-batching line (`bash` calls run
   sequentially, so collapse repeated iteration over inputs into one `bash` call
   and otherwise batch independent work), a web-fetch recipe, the editable
