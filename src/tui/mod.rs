@@ -38,7 +38,6 @@ pub mod theme;
 pub mod transcript;
 pub mod trust_panel;
 
-use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -52,7 +51,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, CompactionHandle, ProviderFactory};
@@ -399,12 +398,6 @@ fn transcript_hover_range_for(
     (start < end).then_some((row, start, end))
 }
 
-struct PendingCompactReply {
-    reply: oneshot::Sender<Result<String, String>>,
-    notice: Option<String>,
-    error: Option<String>,
-}
-
 /// The live TUI state.
 pub struct App {
     /// Shared dependencies, retained for settings/model changes.
@@ -417,10 +410,6 @@ pub struct App {
     /// Reassembles Kitty clipboard chunks across paste events.
     clipboard: KittyClipboardAssembler,
     pub input: input::InputOwner,
-    /// Queued messages that became due when their tab's turn ended; the event
-    /// loop drains these and calls [`App::start_turn_in`]. Subagent tabs use the
-    /// same seam. Targets are stable tab identities, never rail positions.
-    pending_dispatches: Vec<(TabId, QueuedMessage)>,
     pub trust: TrustInfo,
     /// Output of the most recent rendered frame. Replaced atomically by
     /// [`render`]; input, interaction, and graphics planning read only this.
@@ -445,7 +434,6 @@ pub struct App {
     /// Scrolling up clears this so reading history is never yanked away.
     pub follow_tail: bool,
     transcript_cache: TranscriptCache,
-    compact_replies: HashMap<TabId, PendingCompactReply>,
     pub status: Option<StatusLine>,
     pub toasts: ToastStack,
     /// Frame counter for the busy spinner.
@@ -525,7 +513,6 @@ impl App {
             attachments: AttachmentDraft::new(),
             clipboard: KittyClipboardAssembler::new(),
             input,
-            pending_dispatches: Vec::new(),
             trust,
             frame: FrameOutput::default(),
             hover_hitbox: None,
@@ -539,7 +526,6 @@ impl App {
             scroll: 0,
             follow_tail: true,
             transcript_cache: TranscriptCache::default(),
-            compact_replies: HashMap::new(),
             status: None,
             toasts: ToastStack::new(),
             spinner: 0,
@@ -950,7 +936,7 @@ impl App {
                 self.set_status("main tab cannot be closed", Duration::from_secs(3));
             }
             CloseRequest::Cancelled { name, active } => {
-                self.discard_tab_targets(id);
+                self.dismiss_tab_toasts(id);
                 if active {
                     self.reset_tab_view(true, true);
                 }
@@ -994,9 +980,8 @@ impl App {
         closed
     }
 
-    /// Drops routing state owned by a tab that is closing or gone.
-    fn discard_tab_targets(&mut self, id: TabId) {
-        self.pending_dispatches.retain(|(target, _)| *target != id);
+    /// Dismisses view-local toasts targeting a tab that is closing or gone.
+    fn dismiss_tab_toasts(&mut self, id: TabId) {
         self.toasts.dismiss_for_tab(id);
     }
 
@@ -1020,17 +1005,12 @@ impl App {
         Some(self.apply_tab_removal(removed, dismiss))
     }
 
-    /// Applies the shell-owned side effects of a tab the registry removed.
+    /// Applies the view-local side effects of a tab the registry removed.
     fn apply_tab_removal(&mut self, removed: RemovedTab, dismiss: Dismiss) -> AgentTab {
         let id = removed.tab.id;
-        if let Some(pending) = self.compact_replies.remove(&id) {
-            let _ = pending.reply.send(Err(
-                "agent tab closed before compaction finished".to_string()
-            ));
-        }
         match dismiss {
-            Dismiss::Toasts => self.discard_tab_targets(id),
-            Dismiss::Keep => self.pending_dispatches.retain(|(target, _)| *target != id),
+            Dismiss::Toasts => self.dismiss_tab_toasts(id),
+            Dismiss::Keep => {}
         }
         self.frame
             .mission_card_rects
@@ -1058,7 +1038,7 @@ impl App {
     /// Slash-command and main-session `brokk ctl skill` paths call this with
     /// `"user"` or `"workspace"`; the rail renders the U/W marker on main.
     pub fn note_skill_invoked(&mut self, name: impl Into<String>, source: &str) {
-        if let Some(main) = self.tabs.first_mut() {
+        if let Some(main) = self.tabs.main_mut() {
             main.session_mut().note_skill(name, source);
         }
     }
@@ -1068,35 +1048,24 @@ impl App {
         request: crate::ctl::CompactRequest,
         ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) {
-        let Some(index) = self.tabs.iter().position(|tab| {
-            let snapshot = tab.transcript_snapshot();
-            !snapshot.telemetry().session_id.is_empty()
-                && snapshot.telemetry().session_id == request.session_id
-        }) else {
+        let Some(id) = self.tabs.tab_for_session(&request.session_id) else {
             let _ = request.reply.send(Err(format!(
                 "no live agent tab for session {}",
                 request.session_id
             )));
             return;
         };
-        let id = self.tabs[index].id;
         match self.start_compaction_in(id, ui_tx) {
             Ok(()) => {
-                self.compact_replies.insert(
-                    id,
-                    PendingCompactReply {
-                        reply: request.reply,
-                        notice: None,
-                        error: None,
-                    },
-                );
+                self.tabs.register_compact_reply(id, request.reply);
             }
             Err(error) => {
                 let message = error.to_string();
-                self.tabs[index]
-                    .session_mut()
-                    .push_block(BlockKind::Error, message.clone());
-                if index == self.active_tab() {
+                if let Some(tab) = self.tabs.tab_mut(id) {
+                    tab.session_mut()
+                        .push_block(BlockKind::Error, message.clone());
+                }
+                if self.tabs.is_active(id) {
                     self.scroll_to_end();
                     self.set_status(message.clone(), Duration::from_secs(5));
                 }
@@ -1114,12 +1083,8 @@ impl App {
         name: impl Into<String>,
         source: &str,
     ) {
-        if let Some(index) = self.tabs.iter().position(|tab| {
-            let snapshot = tab.transcript_snapshot();
-            !snapshot.telemetry().session_id.is_empty()
-                && snapshot.telemetry().session_id == session_id
-        }) {
-            self.tabs[index].session_mut().note_skill(name, source);
+        if let Some(tab) = self.tabs.tab_for_session_mut(session_id) {
+            tab.session_mut().note_skill(name, source);
         }
     }
 
@@ -1168,7 +1133,7 @@ impl App {
         args: String,
         ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
-        let index = self.active_tab();
+        let id = self.active().id;
         let session = self.deps.session.clone();
         let delivered = skill
             .deliver_activation(session.skill_activations(), false, |text| {
@@ -1184,8 +1149,8 @@ impl App {
             .expect("the best-effort skill audit never fails");
         self.note_skill_invoked(&skill.name, skill.source.as_str());
 
-        {
-            let session = self.tabs[index].session_mut();
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            let session = tab.session_mut();
             session.clear_welcome();
             session.push_block(BlockKind::Skill, skill_block_body(&skill));
         }
@@ -1196,12 +1161,16 @@ impl App {
         } else {
             args
         };
-        self.tabs[index]
-            .session_mut()
-            .push_user_message(prompt.clone());
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            tab.session_mut().push_user_message(prompt.clone());
+        }
 
-        self.ensure_runtime(index);
-        if let Some(runtime) = self.tabs[index].transcript_snapshot().runtime() {
+        self.ensure_runtime(id);
+        if let Some(runtime) = self
+            .tabs
+            .tab(id)
+            .and_then(|tab| tab.transcript_snapshot().runtime())
+        {
             runtime.inject_user_message(delivered);
         }
         self.start_turn(prompt, ui_tx)
@@ -1209,10 +1178,15 @@ impl App {
 
     /// Queues `message` on the active tab without starting a turn.
     fn enqueue_message(&mut self, text: String, attachments: Vec<Attachment>) {
-        let index = self.active_tab();
-        let summary = self.tabs[index]
-            .session_mut()
-            .queue_message(QueuedMessage { text, attachments });
+        let Some(id) = self.tabs.active_id() else {
+            return;
+        };
+        let Some(summary) = self.tabs.tab_mut(id).map(|tab| {
+            tab.session_mut()
+                .queue_message(QueuedMessage { text, attachments })
+        }) else {
+            return;
+        };
         self.scroll_to_end();
         let suffix = if summary.images > 0 {
             format!(" · {} image(s)", summary.images)
@@ -1342,7 +1316,7 @@ impl App {
     ///
     /// Remote and unsafe targets are never fetched; their alt text remains the
     /// visible fallback.
-    fn attach_markdown_images(&mut self, tab_index: usize, block_index: usize, text: &str) {
+    fn attach_markdown_images(&mut self, id: TabId, block_index: usize, text: &str) {
         let images = crate::tui::markdown::extract_markdown_images(text);
         if images.is_empty() {
             return;
@@ -1378,9 +1352,9 @@ impl App {
         if stored.is_empty() {
             return;
         }
-        self.tabs[tab_index]
-            .session_mut()
-            .attach_to_block(block_index, stored);
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            tab.session_mut().attach_to_block(block_index, stored);
+        }
     }
 
     /// Removes the most recently attached image (Ctrl+X).
@@ -1520,8 +1494,11 @@ impl App {
         self.scroll_to_end();
     }
 
-    fn ensure_runtime(&mut self, index: usize) {
-        if self.tabs[index].transcript_snapshot().runtime().is_some() {
+    fn ensure_runtime(&mut self, id: TabId) {
+        let Some(tab) = self.tabs.tab(id) else {
+            return;
+        };
+        if tab.transcript_snapshot().runtime().is_some() {
             return;
         }
         let catalog = self
@@ -1541,7 +1518,9 @@ impl App {
             },
             self.deps.system_prompt.clone(),
         );
-        self.tabs[index].session_mut().set_runtime(runtime);
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            tab.session_mut().set_runtime(runtime);
+        }
     }
 
     /// Starts a turn in the active tab and forwards its events into `ui_tx`.
@@ -1576,33 +1555,33 @@ impl App {
         id: TabId,
         ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
-        let Some(index) = self.tab_index(id) else {
+        if self.tabs.tab(id).is_none() {
             anyhow::bail!("cannot compact: unknown tab {id:?}");
-        };
-        if self.tabs[index].is_busy() {
+        }
+        if self.tabs.tab(id).is_some_and(|tab| tab.is_busy()) {
             anyhow::bail!("cannot compact: an agent turn or compaction is already running");
         }
-        self.ensure_runtime(index);
+        self.ensure_runtime(id);
         let catalog = self
             .deps
             .skills
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .catalog();
-        let runtime = self.tabs[index]
-            .transcript_snapshot()
-            .runtime()
-            .cloned()
+        let runtime = self
+            .tabs
+            .tab(id)
+            .and_then(|tab| tab.transcript_snapshot().runtime().cloned())
             .expect("runtime was just ensured");
         runtime.set_skill_catalog(catalog);
         let handle = runtime
             .spawn_compaction()
             .map_err(|error| anyhow::anyhow!("cannot compact: {error}"))?;
-        self.tabs[index]
-            .session_mut()
-            .admit_compaction(handle.cancel.clone());
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            tab.session_mut().admit_compaction(handle.cancel.clone());
+        }
         self.chrome_interrupted = false;
-        if index == self.active_tab() {
+        if self.tabs.is_active(id) {
             self.set_status("compacting…", Duration::from_secs(2));
         }
 
@@ -1643,9 +1622,9 @@ impl App {
         attachments: Vec<Attachment>,
         ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
-        let Some(index) = self.tab_index(id) else {
+        if self.tabs.tab(id).is_none() {
             anyhow::bail!("unknown tab {id:?}");
-        };
+        }
         let tab_id = id;
 
         if !attachments.is_empty() {
@@ -1670,18 +1649,20 @@ impl App {
             parts.push(attachment.image_part().map_err(anyhow::Error::msg)?);
         }
 
-        self.tabs[index].session_mut().clear_welcome();
-        self.ensure_runtime(index);
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            tab.session_mut().clear_welcome();
+        }
+        self.ensure_runtime(id);
         let catalog = self
             .deps
             .skills
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .catalog();
-        let runtime = self.tabs[index]
-            .transcript_snapshot()
-            .runtime()
-            .cloned()
+        let runtime = self
+            .tabs
+            .tab(id)
+            .and_then(|tab| tab.transcript_snapshot().runtime().cloned())
             .expect("runtime was just ensured");
         // New-turn catalog check: record the current catalog so the runtime can
         // emit a single harness update note at this turn boundary if it differs
@@ -1696,7 +1677,9 @@ impl App {
         // Only an accepted turn means the tab is not finished. A rejected
         // follow-up (bad image/vision off) leaves any deferred auto-close and
         // cancelled marker intact.
-        self.tabs[index].session_mut().clear_auto_close_deferral();
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            tab.session_mut().clear_auto_close_deferral();
+        }
         for attachment in &attachments {
             let _ = self
                 .deps
@@ -1712,11 +1695,12 @@ impl App {
                 ));
         }
 
-        self.tabs[index]
-            .session_mut()
-            .admit_turn(handle.cancel.clone(), Instant::now());
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            tab.session_mut()
+                .admit_turn(handle.cancel.clone(), Instant::now());
+        }
         self.chrome_interrupted = false;
-        if index == self.active_tab() {
+        if self.tabs.is_active(id) {
             self.set_status("thinking…", Duration::from_secs(2));
         }
 
@@ -1738,8 +1722,8 @@ impl App {
     /// Undoes a user block for a turn that could not start and restores the
     /// composer text.
     pub fn restore_after_failed_submit(&mut self, prompt: String) {
-        let index = self.active_tab();
-        self.tabs[index]
+        self.tabs
+            .active_mut()
             .session_mut()
             .restore_failed_submit(&prompt);
         self.composer.insert_text(&prompt);
@@ -1749,11 +1733,11 @@ impl App {
     /// Applies one agent event for the tab with stable identity `id` to the UI
     /// state. Late events for a removed tab are ignored.
     pub fn apply_agent_event(&mut self, id: TabId, event: AgentEvent) {
-        let Some(index) = self.tab_index(id) else {
+        let Some(tab) = self.tabs.tab(id) else {
             return;
         };
-        let is_active = index == self.active_tab();
-        let runtime_turns = self.tabs[index]
+        let is_active = self.tabs.is_active(id);
+        let runtime_turns = tab
             .transcript_snapshot()
             .runtime()
             .map(AgentRuntime::turns_used);
@@ -1770,28 +1754,16 @@ impl App {
             _ => None,
         };
         let is_done = matches!(event, AgentEvent::Done);
-        let outcome =
-            self.tabs[index]
-                .session_mut()
-                .apply_event(event, Instant::now(), runtime_turns);
-        if let Some(pending) = self.compact_replies.get_mut(&id) {
-            if let Some(notice) = compact_notice {
-                pending.notice = Some(notice);
-            }
-            if let Some(error) = compact_error {
-                pending.error = Some(error);
-            }
-        }
+        let outcome = self
+            .tabs
+            .tab_mut(id)
+            .expect("tab existence was just checked")
+            .session_mut()
+            .apply_event(event, Instant::now(), runtime_turns);
+        self.tabs
+            .note_compact_event(id, compact_notice, compact_error);
         if is_done {
-            if let Some(pending) = self.compact_replies.remove(&id) {
-                let result = match pending.error {
-                    Some(error) => Err(error),
-                    None => Ok(pending
-                        .notice
-                        .unwrap_or_else(|| "context compacted".to_string())),
-                };
-                let _ = pending.reply.send(result);
-            }
+            self.tabs.settle_compact_reply(id);
         }
         if outcome.turn_finished || outcome.compaction_finished {
             if let Some(removed) = self.tabs.remove_if_closing(id) {
@@ -1819,21 +1791,25 @@ impl App {
             }
         }
         if let Some(assistant) = outcome.assistant {
-            self.attach_markdown_images(index, assistant.block_index, &assistant.text);
+            self.attach_markdown_images(id, assistant.block_index, &assistant.text);
         }
         if outcome.interrupted {
             self.chrome_interrupted = true;
         }
         if let Some(message) = outcome.queued {
-            self.tabs[index].session_mut().set_dispatch_pending(true);
-            self.pending_dispatches.push((id, message));
+            self.tabs.queue_dispatch(id, message);
         }
         if outcome.scroll && is_active && self.follow_tail {
             self.scroll_to_end();
         }
         // A follow-up turn on an already-finished job is settled by its own
         // `Done`; the manager's one-shot `Finished` event is long gone.
-        if outcome.turn_finished && self.tabs[index].transcript_snapshot().job_finished() {
+        if outcome.turn_finished
+            && self
+                .tabs
+                .tab(id)
+                .is_some_and(|tab| tab.transcript_snapshot().job_finished())
+        {
             self.consider_auto_close(id);
         }
     }

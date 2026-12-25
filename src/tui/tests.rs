@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::provider::{Provider, ProviderRequest, StreamEvent, ToolCall};
 use crate::tui::inline_images::ZoomImage;
@@ -12,7 +11,7 @@ use ratatui::buffer::Buffer;
 use ratatui::style::Color;
 use std::sync::Mutex;
 use tempfile::TempDir;
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 fn fixed_deps() -> TuiDeps {
@@ -3476,7 +3475,7 @@ async fn slash_compact_command_renders_notice_and_trust_usage() {
     let factory_provider = provider.clone();
     deps.provider_factory = Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
     let mut app = App::new(deps);
-    app.ensure_runtime(0);
+    app.ensure_runtime(app.tabs[0].id);
     let runtime = app.tabs[0]
         .transcript_snapshot()
         .runtime()
@@ -3525,7 +3524,7 @@ async fn ctl_compact_request_runs_guarded_path_and_replies_after_done() {
     let factory_provider = provider.clone();
     deps.provider_factory = Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
     let mut app = App::new(deps);
-    app.ensure_runtime(0);
+    app.ensure_runtime(app.tabs[0].id);
     let runtime = app.tabs[0]
         .transcript_snapshot()
         .runtime()
@@ -3600,7 +3599,7 @@ async fn ctl_compact_request_failure_and_busy_reply_method_errors() {
     let factory_provider = provider.clone();
     deps.provider_factory = Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
     let mut app = App::new(deps);
-    app.ensure_runtime(0);
+    app.ensure_runtime(app.tabs[0].id);
     let runtime = app.tabs[0]
         .transcript_snapshot()
         .runtime()
@@ -3693,7 +3692,7 @@ async fn compaction_done_does_not_drain_a_queued_message_or_count_as_a_turn() {
     let factory_provider = provider.clone();
     deps.provider_factory = Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
     let mut app = App::new(deps);
-    app.ensure_runtime(0);
+    app.ensure_runtime(app.tabs[0].id);
     let runtime = app.tabs[0]
         .transcript_snapshot()
         .runtime()
@@ -3726,7 +3725,7 @@ async fn compaction_done_does_not_drain_a_queued_message_or_count_as_a_turn() {
     assert!(!app.tabs[0].is_busy());
     assert_eq!(app.tabs[0].transcript_snapshot().status, TabStatus::Idle);
     assert_eq!(app.tabs[0].transcript_snapshot().queued_count(), 1);
-    assert!(app.pending_dispatches.is_empty());
+    assert!(app.tabs.pending_dispatches().is_empty());
     assert!(app.tabs[0]
         .transcript_snapshot()
         .blocks
@@ -3902,14 +3901,7 @@ fn remove_tab_fails_a_pending_ctl_compact_reply() {
     app.apply_subagent_event(SubagentUiEvent::Spawned(info));
     let tab_id = app.tabs[1].id;
     let (reply_tx, mut reply_rx) = oneshot::channel();
-    app.compact_replies.insert(
-        tab_id,
-        PendingCompactReply {
-            reply: reply_tx,
-            notice: None,
-            error: None,
-        },
-    );
+    app.tabs.register_compact_reply(tab_id, reply_tx);
 
     app.remove_tab(tab_id).unwrap();
 
@@ -8670,13 +8662,13 @@ async fn pending_dispatch_for_a_removed_tab_is_dropped() {
     )));
     let removed = app.tabs[1].id;
     app.remove_tab(removed).unwrap();
-    app.pending_dispatches
-        .push((removed, QueuedMessage::text("ghost dispatch")));
+    app.tabs
+        .queue_dispatch(removed, QueuedMessage::text("ghost dispatch"));
 
     let (tx, _rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
     app.dispatch_pending(&tx);
 
-    assert!(app.pending_dispatches.is_empty());
+    assert!(app.tabs.pending_dispatches().is_empty());
     assert_eq!(app.tabs.len(), 1);
     assert!(app.tabs[0]
         .transcript_snapshot()
@@ -8993,9 +8985,9 @@ async fn queued_follow_up_prevents_auto_close_and_starts_its_turn() {
     });
 
     assert!(app.tab_index(id).is_some(), "queued work keeps the tab");
-    assert_eq!(app.pending_dispatches.len(), 1);
-    assert_eq!(app.pending_dispatches[0].0, id);
-    assert_eq!(app.pending_dispatches[0].1.text, "queued follow-up");
+    assert_eq!(app.tabs.pending_dispatches().len(), 1);
+    assert_eq!(app.tabs.pending_dispatches()[0].0, id);
+    assert_eq!(app.tabs.pending_dispatches()[0].1.text, "queued follow-up");
     assert!(
         app.tabs[1].transcript_snapshot().has_pending_dispatch(),
         "drained queued work is marked pending in the tab session"
@@ -9011,7 +9003,7 @@ async fn queued_follow_up_prevents_auto_close_and_starts_its_turn() {
     }
     assert_eq!(provider.count(), 1, "the queued turn actually started");
     assert!(app.tabs[1].is_running());
-    assert!(app.pending_dispatches.is_empty());
+    assert!(app.tabs.pending_dispatches().is_empty());
     assert!(
         !app.tabs[1].transcript_snapshot().has_pending_dispatch(),
         "accepted dispatch clears the pending marker"
@@ -9269,8 +9261,8 @@ fn closing_a_running_subagent_waits_for_done_and_discards_its_state() {
     app.tabs[1]
         .session_mut()
         .queue_message(QueuedMessage::text("discard me"));
-    app.pending_dispatches
-        .push((tab_id, QueuedMessage::text("discard pending")));
+    app.tabs
+        .queue_dispatch(tab_id, QueuedMessage::text("discard pending"));
     app.toasts.push("stale toast", "body", tab_id);
     let attachment = app
         .attach_image_bytes(&png_bytes(6, 4), Some("image/png"))
@@ -9294,7 +9286,7 @@ fn closing_a_running_subagent_waits_for_done_and_discards_its_state() {
         !app.tabs[1].transcript_snapshot().has_queued_messages(),
         "queued follow-ups are discarded"
     );
-    assert!(app.pending_dispatches.is_empty());
+    assert!(app.tabs.pending_dispatches().is_empty());
     assert!(app.toasts.is_empty());
     assert!(
         app.frame.inline_images.is_empty(),
@@ -9342,7 +9334,7 @@ fn closing_tab_done_uses_tab_session_outcome_and_discards_queued_followup() {
 
     assert_eq!(app.tab_index(tab_id), None);
     assert!(
-        app.pending_dispatches.is_empty(),
+        app.tabs.pending_dispatches().is_empty(),
         "closing Done is applied through the tab-session outcome and skips dispatch"
     );
     assert_eq!(app.tabs.len(), 1);
@@ -9823,7 +9815,7 @@ fn saving_settings_updates_only_the_main_runtime_and_leaves_subagents_spawn_froz
     let mut app = sample_app();
     let info = subagent_info(&app, "job-frozen", "stay frozen");
     app.apply_subagent_event(SubagentUiEvent::Spawned(info));
-    app.ensure_runtime(0);
+    app.ensure_runtime(app.tabs[0].id);
     let dir = tempfile::tempdir().unwrap();
     let extra = dir.path().join("extra-writable");
     app.deps.config_path = Some(dir.path().join("config.toml"));

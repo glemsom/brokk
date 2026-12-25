@@ -85,9 +85,7 @@ impl App {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
         if config.subagent_auto_close == AutoCloseMode::Off {
-            for tab in &mut self.tabs {
-                tab.session_mut().clear_auto_close_deferral();
-            }
+            self.tabs.clear_auto_close_deferrals();
         }
         if let Some(sandbox) = new_sandbox {
             self.deps.sandbox = Arc::new(sandbox);
@@ -106,18 +104,15 @@ impl App {
             &self.deps.session.context_path(),
         );
 
-        for tab in &mut self.tabs {
-            if tab.is_main() {
-                if let Some(runtime) = tab.session_mut().runtime_mut() {
-                    runtime
-                        .update_session(self.deps.sandbox.clone(), self.deps.system_prompt.clone());
-                }
+        if let Some(main) = self.tabs.main_mut() {
+            if let Some(runtime) = main.session_mut().runtime_mut() {
+                runtime.update_session(self.deps.sandbox.clone(), self.deps.system_prompt.clone());
             }
         }
 
         // Main's rail telemetry follows the saved config immediately (the next
         // turn picks it up). Subagent tabs keep their spawn-frozen values.
-        if let Some(main) = self.tabs.first_mut() {
+        if let Some(main) = self.tabs.main_mut() {
             main.session_mut().update_limits(
                 config.provider.model.clone(),
                 config.provider.context_window,
@@ -133,13 +128,7 @@ impl App {
 
     /// Takes the prompts whose turns became due, for the event loop to start.
     pub fn drain_pending_dispatches(&mut self) -> Vec<(TabId, QueuedMessage)> {
-        let pending = std::mem::take(&mut self.pending_dispatches);
-        for (id, _) in &pending {
-            if let Some(index) = self.tab_index(*id) {
-                self.tabs[index].session_mut().set_dispatch_pending(false);
-            }
-        }
-        pending
+        self.tabs.take_pending_dispatches()
     }
 
     /// Starts every due queued turn, restoring the queue entry on failure.
@@ -188,10 +177,18 @@ impl App {
                     self.apply_tab_removal(removed, Dismiss::Toasts);
                     return None;
                 }
-                let index = self.tab_index(tab_id)?;
-                let terminal = self.tabs[index].session_mut().note_job_state(state);
-                let name = self.tabs[index].transcript_snapshot().name.to_string();
-                if index == self.active_tab() {
+                let terminal = self
+                    .tabs
+                    .tab_mut(tab_id)?
+                    .session_mut()
+                    .note_job_state(state);
+                let name = self
+                    .tabs
+                    .tab(tab_id)?
+                    .transcript_snapshot()
+                    .name
+                    .to_string();
+                if self.tabs.is_active(tab_id) {
                     self.set_status(
                         format!("subagent {name} {}", state.as_str()),
                         Duration::from_secs(3),
@@ -262,20 +259,30 @@ impl App {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .subagent_auto_close;
-        let Some(index) = self.tab_index(id) else {
+        let Some(tab) = self.tabs.tab(id) else {
             return;
         };
-        let disposition = self.tabs[index]
+        let disposition = tab
             .transcript_snapshot()
-            .auto_close_disposition(mode, index == self.active_tab());
+            .auto_close_disposition(mode, self.tabs.is_active(id));
         match disposition {
             AutoCloseDisposition::Inapplicable => {}
             AutoCloseDisposition::Disqualified => {
-                self.tabs[index].session_mut().clear_auto_close_deferral();
+                if let Some(tab) = self.tabs.tab_mut(id) {
+                    tab.session_mut().clear_auto_close_deferral();
+                }
             }
             AutoCloseDisposition::Deferred => {
-                if self.tabs[index].session_mut().defer_auto_close() {
-                    let name = self.tabs[index].transcript_snapshot().name.to_string();
+                let deferred = self
+                    .tabs
+                    .tab_mut(id)
+                    .is_some_and(|tab| tab.session_mut().defer_auto_close());
+                if deferred {
+                    let name = self
+                        .tabs
+                        .tab(id)
+                        .map(|tab| tab.transcript_snapshot().name.to_string())
+                        .unwrap_or_default();
                     self.set_status(
                         format!("{name} finished · closes when you switch tabs"),
                         Duration::from_secs(4),
@@ -283,7 +290,9 @@ impl App {
                 }
             }
             AutoCloseDisposition::CloseNow => {
-                self.tabs[index].session_mut().clear_auto_close_deferral();
+                if let Some(tab) = self.tabs.tab_mut(id) {
+                    tab.session_mut().clear_auto_close_deferral();
+                }
                 self.auto_close_tab(id);
             }
         }
@@ -294,7 +303,7 @@ impl App {
     /// The completion toast targeting this tab is intentionally kept so its
     /// click falls back to main with a status note instead of dead-ending.
     fn auto_close_tab(&mut self, id: TabId) {
-        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+        let Some(tab) = self.tabs.tab(id) else {
             return;
         };
         let snapshot = tab.transcript_snapshot();

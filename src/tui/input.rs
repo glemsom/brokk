@@ -971,32 +971,37 @@ impl App {
     }
 
     fn apply_retry(&mut self, call_id: &str) -> Command {
-        let index = self.active_tab();
-        let Some(retry) = self.tabs[index]
-            .transcript_snapshot()
-            .retry_call(call_id)
-            .cloned()
+        let Some(id) = self.tabs.active_id() else {
+            return Command::None;
+        };
+        let Some(retry) = self
+            .tabs
+            .tab(id)
+            .and_then(|tab| tab.transcript_snapshot().retry_call(call_id).cloned())
         else {
             return Command::None;
         };
         let prompt = retry.prompt();
         let notice = format!("↻ retry requested · {call_id} · {}", retry.summary());
-        {
-            let welcome = self.tabs[index].transcript_snapshot().is_welcome();
-            let session = self.tabs[index].session_mut();
+        let welcome = self
+            .tabs
+            .tab(id)
+            .is_some_and(|tab| tab.transcript_snapshot().is_welcome());
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            let session = tab.session_mut();
             if welcome {
                 session.remove_first_block();
             }
             session.push_block(BlockKind::Notice, notice.clone());
         }
-        if index == 0 {
+        if self.tabs.active().is_main() {
             let _ = self
                 .deps
                 .session
                 .record(&crate::session::TranscriptEvent::notice(notice));
         }
 
-        if self.tabs[index].is_busy() {
+        if self.tabs.tab(id).is_some_and(|tab| tab.is_busy()) {
             self.enqueue_message(prompt, Vec::new());
             self.set_status(
                 "retry queued · dispatches when the turn ends",
@@ -1005,9 +1010,9 @@ impl App {
             return Command::None;
         }
 
-        self.tabs[index]
-            .session_mut()
-            .push_user_message(prompt.clone());
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            tab.session_mut().push_user_message(prompt.clone());
+        }
         self.scroll_to_end();
         Command::Submit(prompt)
     }

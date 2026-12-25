@@ -1,18 +1,23 @@
 //! Owned registry of live agent tabs.
 //!
 //! This module is the single owner of tab identity, active-tab selection,
-//! subagent job routing, and the close/removal lifecycle. Close requests decide
-//! between cancelling a running tab into a deferred closing state and removing
-//! a settled tab immediately; settle events remove closing tabs through
+//! subagent job and session routing, per-tab pending dispatches and compact
+//! replies, and the close/removal lifecycle. Close requests decide between
+//! cancelling a running tab into a deferred closing state and removing a
+//! settled tab immediately; settle events remove closing tabs through
 //! [`TabRegistry::remove_if_closing`]. Rendering reads tabs by index or
-//! iteration; every lifecycle transition goes through a method here so callers
-//! cannot leave the active index or routing tables stale.
+//! iteration; production mutations go through tab-scoped methods here so
+//! callers cannot leave the active index, routing tables, or pending tab state
+//! stale.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::{Index, IndexMut};
+use std::ops::Index;
 use std::slice;
 
+use tokio::sync::oneshot;
+
 use crate::subagent::SubagentTabInfo;
+use crate::tui::tab_session::QueuedMessage;
 use crate::tui::{AgentTab, TabId};
 
 /// The result of activating a tab position.
@@ -47,11 +52,19 @@ pub enum CloseRequest {
     Removed(Box<RemovedTab>),
 }
 
+struct PendingCompactReply {
+    reply: oneshot::Sender<Result<String, String>>,
+    notice: Option<String>,
+    error: Option<String>,
+}
+
 pub struct TabRegistry {
     tabs: Vec<AgentTab>,
     active: usize,
     subagent_tabs: HashMap<String, TabId>,
     closing_tabs: HashSet<TabId>,
+    pending_dispatches: Vec<(TabId, QueuedMessage)>,
+    compact_replies: HashMap<TabId, PendingCompactReply>,
 }
 
 impl TabRegistry {
@@ -61,6 +74,8 @@ impl TabRegistry {
             active: 0,
             subagent_tabs: HashMap::new(),
             closing_tabs: HashSet::new(),
+            pending_dispatches: Vec::new(),
+            compact_replies: HashMap::new(),
         }
     }
 
@@ -109,8 +124,8 @@ impl TabRegistry {
         self.tabs.get(index)
     }
 
-    pub fn first_mut(&mut self) -> Option<&mut AgentTab> {
-        self.tabs.first_mut()
+    pub fn main_mut(&mut self) -> Option<&mut AgentTab> {
+        self.tabs.iter_mut().find(|tab| tab.is_main())
     }
 
     pub fn tab(&self, id: TabId) -> Option<&AgentTab> {
@@ -121,16 +136,101 @@ impl TabRegistry {
         self.tabs.iter_mut().find(|tab| tab.id == id)
     }
 
+    pub fn tab_for_session(&self, session_id: &str) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|tab| {
+                let snapshot = tab.transcript_snapshot();
+                !snapshot.telemetry().session_id.is_empty()
+                    && snapshot.telemetry().session_id == session_id
+            })
+            .map(|tab| tab.id)
+    }
+
+    pub fn tab_for_session_mut(&mut self, session_id: &str) -> Option<&mut AgentTab> {
+        let index = self.tabs.iter().position(|tab| {
+            let snapshot = tab.transcript_snapshot();
+            !snapshot.telemetry().session_id.is_empty()
+                && snapshot.telemetry().session_id == session_id
+        })?;
+        self.tabs.get_mut(index)
+    }
+
     pub fn iter(&self) -> slice::Iter<'_, AgentTab> {
         self.tabs.iter()
     }
 
-    pub fn iter_mut(&mut self) -> slice::IterMut<'_, AgentTab> {
-        self.tabs.iter_mut()
-    }
-
     pub fn as_slice(&self) -> &[AgentTab] {
         &self.tabs
+    }
+
+    pub fn clear_auto_close_deferrals(&mut self) {
+        for tab in &mut self.tabs {
+            tab.session_mut().clear_auto_close_deferral();
+        }
+    }
+
+    /// Marks the target session dispatch-pending (when its tab still exists)
+    /// and records the due message by stable tab identity.
+    pub fn queue_dispatch(&mut self, id: TabId, message: QueuedMessage) {
+        if let Some(tab) = self.tab_mut(id) {
+            tab.session_mut().set_dispatch_pending(true);
+        }
+        self.pending_dispatches.push((id, message));
+    }
+
+    /// Drains due queued messages and clears the pending marker on every
+    /// surviving target tab.
+    pub fn take_pending_dispatches(&mut self) -> Vec<(TabId, QueuedMessage)> {
+        let pending = std::mem::take(&mut self.pending_dispatches);
+        for (id, _) in &pending {
+            if let Some(tab) = self.tab_mut(*id) {
+                tab.session_mut().set_dispatch_pending(false);
+            }
+        }
+        pending
+    }
+
+    pub fn pending_dispatches(&self) -> &[(TabId, QueuedMessage)] {
+        &self.pending_dispatches
+    }
+
+    pub fn register_compact_reply(
+        &mut self,
+        id: TabId,
+        reply: oneshot::Sender<Result<String, String>>,
+    ) {
+        self.compact_replies.insert(
+            id,
+            PendingCompactReply {
+                reply,
+                notice: None,
+                error: None,
+            },
+        );
+    }
+
+    pub fn note_compact_event(&mut self, id: TabId, notice: Option<String>, error: Option<String>) {
+        if let Some(pending) = self.compact_replies.get_mut(&id) {
+            if let Some(notice) = notice {
+                pending.notice = Some(notice);
+            }
+            if let Some(error) = error {
+                pending.error = Some(error);
+            }
+        }
+    }
+
+    pub fn settle_compact_reply(&mut self, id: TabId) {
+        if let Some(pending) = self.compact_replies.remove(&id) {
+            let result = match pending.error {
+                Some(error) => Err(error),
+                None => Ok(pending
+                    .notice
+                    .unwrap_or_else(|| "context compacted".to_string())),
+            };
+            let _ = pending.reply.send(result);
+        }
     }
 
     fn insert(&mut self, tab: AgentTab) -> TabId {
@@ -211,6 +311,7 @@ impl TabRegistry {
         let name = self.tabs[index].transcript_snapshot().name.to_string();
         if self.tabs[index].session_mut().cancel_for_close() {
             self.closing_tabs.insert(id);
+            self.pending_dispatches.retain(|(target, _)| *target != id);
             return CloseRequest::Cancelled { name, active };
         }
         match self.remove(id) {
@@ -241,6 +342,12 @@ impl TabRegistry {
         let tab = self.tabs.remove(index);
         self.subagent_tabs.retain(|_, tab_id| *tab_id != id);
         self.closing_tabs.remove(&id);
+        self.pending_dispatches.retain(|(target, _)| *target != id);
+        if let Some(pending) = self.compact_replies.remove(&id) {
+            let _ = pending.reply.send(Err(
+                "agent tab closed before compaction finished".to_string()
+            ));
+        }
 
         let active_changed = if was_active {
             self.active = index
@@ -268,7 +375,10 @@ impl Index<usize> for TabRegistry {
     }
 }
 
-impl IndexMut<usize> for TabRegistry {
+// Production mutates tabs through the tab-scoped lifecycle methods above; this
+// impl exists only so existing test fixtures can reach a test tab by index.
+#[cfg(test)]
+impl std::ops::IndexMut<usize> for TabRegistry {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         &mut self.tabs[index]
     }
@@ -280,15 +390,6 @@ impl<'a> IntoIterator for &'a TabRegistry {
 
     fn into_iter(self) -> Self::IntoIter {
         self.tabs.iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a mut TabRegistry {
-    type Item = &'a mut AgentTab;
-    type IntoIter = slice::IterMut<'a, AgentTab>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.tabs.iter_mut()
     }
 }
 
@@ -529,5 +630,148 @@ mod tests {
         assert_eq!(tabs.job_tab("job-1"), Some(one));
         tabs.remove(one);
         assert_eq!(tabs.job_tab("job-1"), None);
+    }
+    #[test]
+    fn session_routing_matches_only_non_empty_session_ids() {
+        let mut tabs = TabRegistry::new(main());
+        let one = tabs.push(sub("one"));
+        let two = tabs.push(sub("two"));
+        tabs.tab_mut(one)
+            .unwrap()
+            .session_mut()
+            .set_session_id("session-a".to_string());
+        tabs.tab_mut(two)
+            .unwrap()
+            .session_mut()
+            .set_session_id("session-b".to_string());
+
+        assert_eq!(tabs.tab_for_session("session-a"), Some(one));
+        assert_eq!(tabs.tab_for_session("session-b"), Some(two));
+        assert_eq!(tabs.tab_for_session(""), None);
+        assert_eq!(tabs.tab_for_session("missing"), None);
+
+        tabs.tab_for_session_mut("session-b")
+            .unwrap()
+            .session_mut()
+            .note_skill("alpha", "user");
+        let skills = tabs
+            .tab(two)
+            .unwrap()
+            .transcript_snapshot()
+            .telemetry()
+            .skills
+            .clone();
+        assert_eq!(skills, vec![("alpha".to_string(), 'U')]);
+        assert!(tabs
+            .tab(one)
+            .unwrap()
+            .transcript_snapshot()
+            .telemetry()
+            .skills
+            .is_empty());
+        assert!(tabs.tab_for_session_mut("missing").is_none());
+    }
+
+    #[test]
+    fn queue_dispatch_marks_pending_and_take_clears_it() {
+        let mut tabs = TabRegistry::new(main());
+        let id = tabs.push(sub("one"));
+        tabs.queue_dispatch(id, QueuedMessage::text("due message"));
+
+        assert!(tabs
+            .tab(id)
+            .unwrap()
+            .transcript_snapshot()
+            .has_pending_dispatch());
+        assert_eq!(tabs.pending_dispatches().len(), 1);
+        assert_eq!(tabs.pending_dispatches()[0].0, id);
+        assert_eq!(tabs.pending_dispatches()[0].1.text, "due message");
+
+        let drained = tabs.take_pending_dispatches();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0, id);
+        assert_eq!(drained[0].1.text, "due message");
+        assert!(!tabs
+            .tab(id)
+            .unwrap()
+            .transcript_snapshot()
+            .has_pending_dispatch());
+        assert!(tabs.pending_dispatches().is_empty());
+        assert!(tabs.take_pending_dispatches().is_empty());
+    }
+
+    #[test]
+    fn remove_drops_pending_dispatches_and_fails_compact_reply() {
+        let mut tabs = TabRegistry::new(main());
+        let one = tabs.push(sub("one"));
+        let two = tabs.push(sub("two"));
+        tabs.queue_dispatch(one, QueuedMessage::text("one pending"));
+        tabs.queue_dispatch(two, QueuedMessage::text("two pending"));
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        tabs.register_compact_reply(one, reply_tx);
+
+        tabs.remove(one).expect("non-main tab is removed");
+
+        let remaining: Vec<_> = tabs
+            .pending_dispatches()
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(remaining, vec![two]);
+        let error = reply_rx
+            .try_recv()
+            .expect("reply sent on removal")
+            .unwrap_err();
+        assert_eq!(error, "agent tab closed before compaction finished");
+    }
+
+    #[test]
+    fn remove_if_closing_drops_pending_dispatches_and_fails_compact_reply() {
+        let mut tabs = TabRegistry::new(main());
+        let mut running = sub("running");
+        running
+            .session_mut()
+            .admit_turn(CancellationToken::new(), Instant::now());
+        let id = tabs.push(running);
+        assert!(matches!(
+            tabs.request_close(id),
+            CloseRequest::Cancelled { .. }
+        ));
+        tabs.queue_dispatch(id, QueuedMessage::text("late pending"));
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        tabs.register_compact_reply(id, reply_tx);
+
+        let removed = tabs.remove_if_closing(id).expect("closing tab is removed");
+
+        assert_eq!(removed.tab.id, id);
+        assert!(tabs.pending_dispatches().is_empty());
+        let error = reply_rx
+            .try_recv()
+            .expect("reply sent on removal")
+            .unwrap_err();
+        assert_eq!(error, "agent tab closed before compaction finished");
+    }
+
+    #[test]
+    fn request_close_cancelled_drops_pending_dispatches_but_keeps_routing() {
+        let mut tabs = TabRegistry::new(main());
+        let mut running = sub("worker");
+        let cancel = CancellationToken::new();
+        running
+            .session_mut()
+            .admit_turn(cancel.clone(), Instant::now());
+        let id = tabs.push(running);
+        tabs.register_job("job-1", id);
+        tabs.queue_dispatch(id, QueuedMessage::text("cancel me"));
+
+        assert!(matches!(
+            tabs.request_close(id),
+            CloseRequest::Cancelled { .. }
+        ));
+
+        assert!(cancel.is_cancelled());
+        assert!(tabs.tab(id).is_some());
+        assert_eq!(tabs.job_tab("job-1"), Some(id));
+        assert!(tabs.pending_dispatches().is_empty());
     }
 }
