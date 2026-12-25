@@ -16,6 +16,7 @@
 //! - [`render`] is a pure function of `&mut App` and a [`ratatui::Frame`], so
 //!   frame snapshots use `TestBackend` without a real terminal.
 
+pub mod attachments;
 pub mod autocomplete;
 pub mod composer;
 pub mod controller;
@@ -30,12 +31,13 @@ pub mod selection;
 pub mod settings;
 pub mod skill_picker;
 pub mod tab_session;
+pub mod tabs;
 pub mod terminal;
 pub mod theme;
 pub mod transcript;
 pub mod trust_panel;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -58,6 +60,7 @@ use crate::config::{AutoCloseMode, Config, GraphicsMode};
 use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
+use crate::tui::attachments::AttachmentDraft;
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::Composer;
 use crate::tui::effects::{ChromeSnapshot, ChromeState, PointerShape, TerminalChrome};
@@ -66,6 +69,7 @@ use crate::tui::mission::ToastStack;
 use crate::tui::selection::{Position, Selection};
 use crate::tui::skill_picker::SkillPicker;
 use crate::tui::tab_session::{TabEventStatus, TabSession, TabTelemetry};
+use crate::tui::tabs::TabRegistry;
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
     Hitbox, HitboxAction, InteractionRegistry, LinkTarget, TranscriptArtifact, TranscriptRow,
@@ -405,11 +409,10 @@ pub struct App {
     /// Shared dependencies, retained for settings/model changes.
     pub deps: TuiDeps,
     /// Open agent tabs; the main agent is always index 0.
-    pub tabs: Vec<AgentTab>,
-    pub active_tab: usize,
+    pub tabs: TabRegistry,
     pub composer: Composer,
     /// Images attached to the next (not yet sent) composer message.
-    pub attachments: Vec<Attachment>,
+    pub attachments: AttachmentDraft,
     /// Reassembles Kitty clipboard chunks across paste events.
     clipboard: KittyClipboardAssembler,
     pub input: input::InputOwner,
@@ -456,12 +459,6 @@ pub struct App {
     pub layout: LayoutAreas,
     /// Clickable tab rectangles with their stable tab identity.
     pub tab_hitboxes: Vec<(Rect, TabId)>,
-    /// Subagent job id -> tab identity, so manager events can find their tab
-    /// even after other tabs are removed.
-    subagent_tabs: HashMap<String, TabId>,
-    /// Tabs asked to close while their turn was still running. They are removed
-    /// when that turn settles; main is never added here.
-    closing_tabs: HashSet<TabId>,
     compact_replies: HashMap<TabId, PendingCompactReply>,
     pub status: Option<StatusLine>,
     pub toasts: ToastStack,
@@ -548,10 +545,9 @@ impl App {
         let image_ids = graphics::ImageIdAllocator::new();
         Self {
             deps,
-            tabs: vec![tab],
-            active_tab: 0,
+            tabs: TabRegistry::new(tab),
             composer: Composer::new(),
-            attachments: Vec::new(),
+            attachments: AttachmentDraft::new(),
             clipboard: KittyClipboardAssembler::new(),
             input,
             pending_dispatches: Vec::new(),
@@ -576,8 +572,6 @@ impl App {
             rendered_rows: Vec::new(),
             layout: LayoutAreas::default(),
             tab_hitboxes: Vec::new(),
-            subagent_tabs: HashMap::new(),
-            closing_tabs: HashSet::new(),
             compact_replies: HashMap::new(),
             status: None,
             toasts: ToastStack::new(),
@@ -803,13 +797,18 @@ impl App {
     }
 
     pub fn active(&self) -> &AgentTab {
-        &self.tabs[self.active_tab.min(self.tabs.len() - 1)]
+        self.tabs.active()
+    }
+
+    /// Index of the active tab in rail order.
+    pub fn active_tab(&self) -> usize {
+        self.tabs.active_index()
     }
 
     /// The screen rectangle of the active tab's rail label, if it was laid out
     /// this frame.
     fn active_tab_rect(&self) -> Option<Rect> {
-        let id = self.tab_id_at(self.active_tab)?;
+        let id = self.tab_id_at(self.active_tab())?;
         self.tab_hitboxes
             .iter()
             .find(|(_, hit)| *hit == id)
@@ -817,15 +816,15 @@ impl App {
     }
 
     pub fn tab_index(&self, id: TabId) -> Option<usize> {
-        self.tabs.iter().position(|tab| tab.id == id)
+        self.tabs.index_of(id)
     }
 
     pub fn tab_id_at(&self, index: usize) -> Option<TabId> {
-        self.tabs.get(index).map(|tab| tab.id)
+        self.tabs.id_at(index)
     }
 
     pub(crate) fn tab_mut(&mut self, id: TabId) -> Option<&mut AgentTab> {
-        self.tabs.iter_mut().find(|tab| tab.id == id)
+        self.tabs.tab_mut(id)
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
@@ -950,15 +949,12 @@ impl App {
     }
 
     pub fn activate_tab(&mut self, index: usize) {
-        if index < self.tabs.len() {
-            let switched = index != self.active_tab;
-            let id = self.tabs[index].id;
-            self.active_tab = index;
+        if let Some(activated) = self.tabs.activate_index(index) {
             // Subagent tabs have no slash-command UI; leaving main closes any
             // picker that was already open.
-            self.reset_tab_view(switched, index != 0);
-            if switched {
-                self.close_deferred_auto_closes(id);
+            self.reset_tab_view(activated.switched, index != 0);
+            if activated.switched {
+                self.close_deferred_auto_closes(activated.id);
             }
         }
     }
@@ -966,8 +962,11 @@ impl App {
     /// Switches to a tab by stable identity. Missing ids are ignored so a late
     /// click for a removed tab never focuses a different one.
     pub fn activate_tab_id(&mut self, id: TabId) {
-        if let Some(index) = self.tab_index(id) {
-            self.activate_tab(index);
+        if let Some(activated) = self.tabs.activate_id(id) {
+            self.reset_tab_view(activated.switched, activated.index != 0);
+            if activated.switched {
+                self.close_deferred_auto_closes(activated.id);
+            }
         }
     }
 
@@ -984,15 +983,15 @@ impl App {
             self.set_status("main tab cannot be closed", Duration::from_secs(3));
             return;
         }
-        if self.closing_tabs.contains(&id) {
+        if self.tabs.is_closing(id) {
             return;
         }
 
         let name = self.tabs[index].transcript_snapshot().name.to_string();
         if self.tabs[index].session_mut().cancel_for_close() {
-            self.closing_tabs.insert(id);
+            self.tabs.mark_closing(id);
             self.discard_tab_targets(id);
-            if index == self.active_tab {
+            if self.tabs.is_active(id) {
                 self.reset_tab_view(true, true);
             }
             self.set_status(
@@ -1058,19 +1057,12 @@ impl App {
     /// what finished; clicking it then falls back to the main tab. Manual
     /// closes discard the tab's toasts as before.
     pub(crate) fn remove_tab_with(&mut self, id: TabId, dismiss: Dismiss) -> Option<AgentTab> {
-        let index = self.tab_index(id)?;
-        if self.tabs[index].is_main() || self.tabs.len() <= 1 {
-            return None;
-        }
+        let removed = self.tabs.remove(id)?;
         if let Some(pending) = self.compact_replies.remove(&id) {
             let _ = pending.reply.send(Err(
                 "agent tab closed before compaction finished".to_string()
             ));
         }
-        let active_id = self.tabs.get(self.active_tab).map(|tab| tab.id);
-        let removed = self.tabs.remove(index);
-        self.subagent_tabs.retain(|_, tab_id| *tab_id != id);
-        self.closing_tabs.remove(&id);
         match dismiss {
             Dismiss::Toasts => self.discard_tab_targets(id),
             Dismiss::Keep => self.pending_dispatches.retain(|(target, _)| *target != id),
@@ -1078,21 +1070,9 @@ impl App {
         self.mission_card_rects.retain(|(_, tab_id)| *tab_id != id);
         self.mission_close_rects.retain(|(_, tab_id)| *tab_id != id);
 
-        match active_id {
-            Some(active) if active != id => {
-                if let Some(active_index) = self.tab_index(active) {
-                    self.active_tab = active_index;
-                }
-            }
-            _ => {
-                // Prefer the tab that was immediately to the left. The main
-                // tab is always index 0, so this always lands on a survivor.
-                self.active_tab = index
-                    .saturating_sub(1)
-                    .min(self.tabs.len().saturating_sub(1));
-                let close_picker = self.active_tab != 0;
-                self.reset_tab_view(true, close_picker);
-            }
+        if removed.active_changed {
+            let close_picker = self.active_tab() != 0;
+            self.reset_tab_view(true, close_picker);
         }
         if self.input.mission.open {
             self.input.mission.selected = self
@@ -1101,7 +1081,7 @@ impl App {
                 .selected
                 .min(self.tabs.len().saturating_sub(1));
         }
-        Some(removed)
+        Some(removed.tab)
     }
 
     /// Records a main-agent skill invocation in its tab's rail data.
@@ -1147,7 +1127,7 @@ impl App {
                 self.tabs[index]
                     .session_mut()
                     .push_block(BlockKind::Error, message.clone());
-                if index == self.active_tab {
+                if index == self.active_tab() {
                     self.scroll_to_end();
                     self.set_status(message.clone(), Duration::from_secs(5));
                 }
@@ -1219,7 +1199,7 @@ impl App {
         args: String,
         ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
-        let index = self.active_tab;
+        let index = self.active_tab();
         let session = self.deps.session.clone();
         let delivered = skill
             .deliver_activation(session.skill_activations(), false, |text| {
@@ -1260,7 +1240,7 @@ impl App {
 
     /// Queues `message` on the active tab without starting a turn.
     fn enqueue_message(&mut self, text: String, attachments: Vec<Attachment>) {
-        let index = self.active_tab;
+        let index = self.active_tab();
         let summary = self.tabs[index]
             .session_mut()
             .queue_message(QueuedMessage { text, attachments });
@@ -1363,16 +1343,13 @@ impl App {
     }
 
     fn check_attachment_capacity(&mut self) -> Result<(), String> {
-        if self.attachments.len() >= attachment::MAX_ATTACHMENTS {
-            let message = format!(
-                "attachment limit reached ({} images) — remove one before adding another · {}",
-                attachment::MAX_ATTACHMENTS,
-                attachment::LIMITS_HINT
-            );
-            self.set_status(message.clone(), Duration::from_secs(5));
-            return Err(message);
+        match self.attachments.ensure_capacity() {
+            Ok(()) => Ok(()),
+            Err(message) => {
+                self.set_status(message.clone(), Duration::from_secs(5));
+                Err(message)
+            }
         }
-        Ok(())
     }
 
     fn insert_pending_attachment(&mut self, attachment: Attachment) {
@@ -1596,9 +1573,7 @@ impl App {
 
     /// Appends a notice/error block without going through the composer.
     pub fn push_block(&mut self, kind: BlockKind, body: impl Into<String>) {
-        self.tabs[self.active_tab]
-            .session_mut()
-            .push_block(kind, body);
+        self.tabs.active_mut().session_mut().push_block(kind, body);
         self.scroll_to_end();
     }
 
@@ -1637,10 +1612,10 @@ impl App {
         ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>,
     ) -> anyhow::Result<()> {
         let id = self.active().id;
-        let attachments = std::mem::take(&mut self.attachments);
+        let attachments = self.attachments.take_all();
         let result = self.start_turn_in_with_attachments(id, prompt, attachments.clone(), ui_tx);
         if result.is_err() {
-            self.attachments = attachments;
+            self.attachments.restore(attachments);
         }
         result
     }
@@ -1684,7 +1659,7 @@ impl App {
             .session_mut()
             .admit_compaction(handle.cancel.clone());
         self.chrome_interrupted = false;
-        if index == self.active_tab {
+        if index == self.active_tab() {
             self.set_status("compacting…", Duration::from_secs(2));
         }
 
@@ -1798,7 +1773,7 @@ impl App {
             .session_mut()
             .admit_turn(handle.cancel.clone(), Instant::now());
         self.chrome_interrupted = false;
-        if index == self.active_tab {
+        if index == self.active_tab() {
             self.set_status("thinking…", Duration::from_secs(2));
         }
 
@@ -1820,7 +1795,7 @@ impl App {
     /// Undoes a user block for a turn that could not start and restores the
     /// composer text.
     pub fn restore_after_failed_submit(&mut self, prompt: String) {
-        let index = self.active_tab;
+        let index = self.active_tab();
         self.tabs[index]
             .session_mut()
             .restore_failed_submit(&prompt);
@@ -1834,7 +1809,7 @@ impl App {
         let Some(index) = self.tab_index(id) else {
             return;
         };
-        let is_active = index == self.active_tab;
+        let is_active = index == self.active_tab();
         let runtime_turns = self.tabs[index]
             .transcript_snapshot()
             .runtime()
@@ -1875,8 +1850,7 @@ impl App {
                 let _ = pending.reply.send(result);
             }
         }
-        if (outcome.turn_finished || outcome.compaction_finished) && self.closing_tabs.contains(&id)
-        {
+        if (outcome.turn_finished || outcome.compaction_finished) && self.tabs.is_closing(id) {
             // The cancelled turn or compaction settled: remove the tab now and
             // skip the normal completion path so no queued follow-up can be
             // dispatched.
@@ -2528,7 +2502,7 @@ fn render_top_rail(
         .iter()
         .enumerate()
         .map(|(index, tab)| {
-            let active = index == app.active_tab;
+            let active = index == app.active_tab();
             let hovered = app.hover_tab_index == Some(index);
             let snapshot = tab.transcript_snapshot();
             let name = if active {
@@ -2598,7 +2572,7 @@ fn render_top_rail(
         // A tab that runs past the rail is clipped to the edge, and its
         // hitbox uses the same clipped width.
         let width = pill.width.min(remaining);
-        let active = index == app.active_tab;
+        let active = index == app.active_tab();
         let hovered = app.hover_tab_index == Some(index);
         let hitbox = Rect::new(x, area.y, width, area.height);
         // Text mode supplies its own pill surface; pixel chrome draws the
@@ -2738,7 +2712,7 @@ fn render_main(
         .capabilities
         .cell_size
         .unwrap_or(graphics::DEFAULT_CELL_SIZE);
-    let tab_index = app.active_tab.min(app.tabs.len() - 1);
+    let tab_index = app.active_tab().min(app.tabs.len() - 1);
     let tab_busy = app.tabs[tab_index].is_busy();
     let snapshot = app.tabs[tab_index].transcript_snapshot();
     let elapsed_secs = snapshot
@@ -3685,7 +3659,7 @@ mod tests {
                 .unwrap();
             expected.push(attachment);
         }
-        assert_eq!(app.attachments, expected);
+        assert_eq!(app.attachments.as_slice(), expected.as_slice());
 
         let text = draw(&mut app, 140, 30);
         let mut last = 0usize;
@@ -3930,7 +3904,7 @@ mod tests {
     fn expected_shell_surface_count(app: &App) -> usize {
         let hovered = app.hover_tab_index.is_some()
             && app.hover_tab_rect.is_some()
-            && app.hover_tab_index != Some(app.active_tab);
+            && app.hover_tab_index != Some(app.active_tab());
         7 + app.rail_cards.len() + usize::from(hovered)
     }
 
@@ -5341,7 +5315,7 @@ mod tests {
         flush_graphics(&mut app);
 
         app.tabs.push(AgentTab::new("sub", "subagent"));
-        app.active_tab = 1;
+        app.tabs.activate_index(1);
         draw(&mut app, 120, 40);
         draw(&mut app, 120, 40);
         assert_eq!(
@@ -5798,14 +5772,14 @@ mod tests {
             .expect("inline image hitbox");
         let scroll = app.scroll;
         let selection_empty = app.selection.is_empty();
-        let tab = app.active_tab;
+        let tab = app.active_tab();
 
         click_point(&mut app, hitbox.rect.x + 1, hitbox.rect.y + 1);
 
         assert!(app.zoom_open());
         assert_eq!(app.scroll, scroll, "zoom must not move the transcript");
         assert_eq!(app.selection.is_empty(), selection_empty);
-        assert_eq!(app.active_tab, tab);
+        assert_eq!(app.active_tab(), tab);
 
         let text = draw(&mut app, 120, 30);
         assert!(text.contains("Esc or click to close"), "{text}");
@@ -5813,7 +5787,7 @@ mod tests {
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.zoom_open(), "Esc closes the zoom");
         assert_eq!(app.scroll, scroll);
-        assert_eq!(app.active_tab, tab);
+        assert_eq!(app.active_tab(), tab);
     }
 
     #[test]
@@ -6282,7 +6256,7 @@ mod tests {
 
         // Active tab, idle tab, and hovered idle tab all share the rail.
         for (active, hovered) in [(0, None), (1, Some(0)), (1, None)] {
-            app.active_tab = active;
+            app.tabs.activate_index(active);
             app.hover_tab_index = hovered;
             app.hover_tab_rect = hovered.map(|index| {
                 draw_buffer(&mut app, 120, 40);
@@ -7126,7 +7100,7 @@ mod tests {
         );
         assert!(app.tabs[1].is_busy());
         app.close_tab(tab_id);
-        assert!(app.closing_tabs.contains(&tab_id));
+        assert!(app.tabs.is_closing(tab_id));
 
         let mut saw_done = false;
         while !saw_done {
@@ -7144,7 +7118,7 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("compaction interrupted"), "{error}");
         assert_eq!(app.tab_index(tab_id), None);
-        assert!(app.closing_tabs.is_empty());
+        assert!(!app.tabs.has_closing());
         assert_eq!(app.tabs.len(), 1);
     }
 
@@ -7584,7 +7558,7 @@ mod tests {
         let _ = draw(&mut app, 120, 40);
         let rect = app.mission_card_rects[1].0;
         app.handle_mouse(mouse_down(rect.x + 1, rect.y + 1));
-        assert_eq!(app.active_tab, 1, "mission card click still activates");
+        assert_eq!(app.active_tab(), 1, "mission card click still activates");
         assert!(!app.input.mission.open);
     }
 
@@ -7834,7 +7808,7 @@ mod tests {
 
         assert_eq!(action, AppAction::None);
         assert!(!app.input.palette.open);
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab(), 1);
         assert_eq!(app.active().transcript_snapshot().name, "researcher");
     }
 
@@ -7933,8 +7907,8 @@ mod tests {
         let mut via_palette = sample_app();
         via_palette.tabs.push(AgentTab::new("sub", "subagent"));
         via_palette.apply_command(AppAction::NextTab);
-        assert_eq!(direct.active_tab, via_palette.active_tab);
-        assert_eq!(direct.active_tab, 1);
+        assert_eq!(direct.active_tab(), via_palette.active_tab());
+        assert_eq!(direct.active_tab(), 1);
 
         // Scroll top.
         let mut direct = sample_app();
@@ -7976,7 +7950,7 @@ mod tests {
         let mut app = sample_app();
         app.tabs.push(AgentTab::new("researcher", "subagent"));
         assert_eq!(app.apply_command(Command::NextTab), Command::None);
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab(), 1);
 
         let mut via_key = sample_app();
         via_key.tabs.push(AgentTab::new("researcher", "subagent"));
@@ -7984,7 +7958,7 @@ mod tests {
             via_key.handle_key(key(KeyCode::Tab, KeyModifiers::CONTROL)),
             Command::None
         );
-        assert_eq!(via_key.active_tab, 1);
+        assert_eq!(via_key.active_tab(), 1);
 
         // A transcript hitbox activation produces the same command outcome
         // as the keyboard shortcut for the same intent.
@@ -7999,7 +7973,7 @@ mod tests {
             z: 1,
         };
         assert_eq!(via_hitbox.activate_hitbox(&hit), Command::None);
-        assert_eq!(via_hitbox.active_tab, 1);
+        assert_eq!(via_hitbox.active_tab(), 1);
 
         // Quit is an app-state mutation plus a terminal side-effect outcome.
         let mut quitting = sample_app();
@@ -8095,7 +8069,7 @@ mod tests {
         let action = app.handle_mouse(mouse);
 
         assert_eq!(action, AppAction::None);
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab(), 1);
         assert_eq!(app.active().transcript_snapshot().name, "researcher");
     }
 
@@ -8115,7 +8089,7 @@ mod tests {
         };
         app.handle_mouse(mouse);
 
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab(), 1);
         assert_eq!(app.active().transcript_snapshot().name, "researcher");
     }
 
@@ -8269,7 +8243,11 @@ mod tests {
         };
         let expected: String = app.rendered_rows[1].chars().take(8).collect();
         assert_eq!(text, expected);
-        assert_eq!(app.active_tab, 0, "the hitbox must not activate on a drag");
+        assert_eq!(
+            app.active_tab(),
+            0,
+            "the hitbox must not activate on a drag"
+        );
     }
 
     #[test]
@@ -9812,7 +9790,7 @@ mod tests {
     fn chrome_snapshot_uses_the_active_tab_and_config_notifications() {
         let mut app = sample_app();
         app.tabs.push(AgentTab::new("deploy", "release agent"));
-        app.active_tab = 1;
+        app.tabs.activate_index(1);
         assert!(app.chrome_snapshot().notifications_enabled);
 
         {
@@ -10665,7 +10643,7 @@ mod tests {
     fn top_rail_active_subagent_snapshot() {
         let mut app = graphical_app();
         app.tabs.push(AgentTab::new("researcher", "subagent"));
-        app.active_tab = 1;
+        app.tabs.activate_index(1);
         let rail = rail_text(&mut app, 120, 40);
         assert_eq!(app.layout.top_rail.height, 1);
         insta::assert_snapshot!("top_rail_active_120x40", rail);
@@ -11705,7 +11683,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         app.handle_mouse(mouse);
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab(), 1);
 
         app.apply_subagent_event(SubagentUiEvent::Event {
             id: "job-2".to_string(),
@@ -11767,7 +11745,7 @@ mod tests {
         assert_eq!(app.tab_index(first), None);
         assert_eq!(app.tab_index(second), Some(1));
         app.activate_tab_id(second);
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab(), 1);
 
         app.apply_subagent_event(SubagentUiEvent::Event {
             id: "job-b".to_string(),
@@ -11796,10 +11774,10 @@ mod tests {
         let survivor = app.tabs[2].id;
 
         app.activate_tab_id(survivor);
-        assert_eq!(app.active_tab, 2);
+        assert_eq!(app.active_tab(), 2);
         app.remove_tab(removed).unwrap();
         assert_eq!(app.tab_index(survivor), Some(1));
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab(), 1);
 
         let stale = Hitbox {
             rect: Rect::new(0, 0, 10, 1),
@@ -11808,8 +11786,8 @@ mod tests {
             z: 1,
         };
         assert_eq!(app.activate_hitbox(&stale), AppAction::None);
-        assert_eq!(app.active_tab, 1);
-        assert_eq!(app.tabs[app.active_tab].id, survivor);
+        assert_eq!(app.active_tab(), 1);
+        assert_eq!(app.tabs[app.active_tab()].id, survivor);
         assert_eq!(app.tab_index(removed), None);
     }
 
@@ -11954,7 +11932,7 @@ mod tests {
             row: rect.y + 1,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab(), 1);
         assert!(app.toasts.is_empty());
 
         let removed = app.tabs[1].id;
@@ -11968,7 +11946,10 @@ mod tests {
             row: rect.y + 1,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(app.tabs[app.active_tab].transcript_snapshot().name, "main");
+        assert_eq!(
+            app.tabs[app.active_tab()].transcript_snapshot().name,
+            "main"
+        );
         assert!(app.toasts.is_empty());
         assert!(
             app.status
@@ -12007,8 +11988,8 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
 
-        assert_eq!(app.active_tab, 1);
-        assert_eq!(app.tabs[app.active_tab].id, second);
+        assert_eq!(app.active_tab(), 1);
+        assert_eq!(app.tabs[app.active_tab()].id, second);
     }
 
     fn spawn_finished_worker(app: &mut App, job: &str, prompt: &str) -> TabId {
@@ -12170,7 +12151,10 @@ mod tests {
         app.activate_tab(0);
 
         assert_eq!(app.tab_index(id), None);
-        assert_eq!(app.tabs[app.active_tab].transcript_snapshot().name, "main");
+        assert_eq!(
+            app.tabs[app.active_tab()].transcript_snapshot().name,
+            "main"
+        );
     }
 
     #[tokio::test]
@@ -12416,7 +12400,10 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
 
-        assert_eq!(app.tabs[app.active_tab].transcript_snapshot().name, "main");
+        assert_eq!(
+            app.tabs[app.active_tab()].transcript_snapshot().name,
+            "main"
+        );
         assert!(app.toasts.is_empty());
         assert!(
             app.status
@@ -12444,7 +12431,7 @@ mod tests {
 
         assert_eq!(app.tab_index(removed), None);
         assert_eq!(app.tabs.len(), 2);
-        assert_eq!(app.tabs[app.active_tab].id, left);
+        assert_eq!(app.tabs[app.active_tab()].id, left);
         assert!(app.selection.is_empty());
         assert_eq!(app.transcript_focus, None);
     }
@@ -12484,7 +12471,7 @@ mod tests {
 
         assert_eq!(app.tab_index(removed), None);
         assert_eq!(app.tabs.len(), 1);
-        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.active_tab(), 0);
     }
 
     #[test]
@@ -12535,7 +12522,7 @@ mod tests {
 
         assert_eq!(app.tab_index(tab_id), None);
         assert_eq!(app.tabs.len(), 1);
-        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.active_tab(), 0);
 
         app.apply_agent_event(tab_id, AgentEvent::TextDelta("late".to_string()));
         assert_eq!(app.tabs.len(), 1);
@@ -12562,7 +12549,7 @@ mod tests {
         app.tabs[1]
             .session_mut()
             .note_job_state(crate::subagent::JobState::Done);
-        app.closing_tabs.insert(tab_id);
+        app.tabs.mark_closing(tab_id);
 
         app.apply_agent_event(tab_id, AgentEvent::Done);
 
@@ -12628,7 +12615,7 @@ mod tests {
         let removed = spawn_finished_worker(&mut app, "job-click", "click worker");
         let survivor = spawn_finished_worker(&mut app, "job-survivor", "survivor worker");
         app.activate_tab_id(survivor);
-        assert_eq!(app.tabs[app.active_tab].id, survivor);
+        assert_eq!(app.tabs[app.active_tab()].id, survivor);
 
         app.handle_key(key(KeyCode::F(3), KeyModifiers::NONE));
         let _ = draw(&mut app, 120, 40);
@@ -12647,7 +12634,7 @@ mod tests {
         });
 
         assert_eq!(app.tab_index(removed), None);
-        assert_eq!(app.tabs[app.active_tab].id, survivor);
+        assert_eq!(app.tabs[app.active_tab()].id, survivor);
         assert!(
             app.input.mission.open,
             "closing a card must not activate it"
@@ -12676,7 +12663,7 @@ mod tests {
 
         assert_eq!(app.tab_index(survivor), None);
         assert_eq!(app.tabs.len(), 1);
-        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.active_tab(), 0);
     }
 
     /// Builds a subagent tab whose follow-up turn has delivered `Done` but whose
@@ -12734,7 +12721,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
 
         assert_eq!(app.tab_index(tab_id), None);
-        assert!(app.closing_tabs.is_empty());
+        assert!(!app.tabs.has_closing());
         provider.release.notify_one();
     }
 
@@ -12745,7 +12732,7 @@ mod tests {
         assert_eq!(app.close_finished_tabs(), 1);
 
         assert_eq!(app.tab_index(tab_id), None);
-        assert!(app.closing_tabs.is_empty());
+        assert!(!app.tabs.has_closing());
         provider.release.notify_one();
     }
 

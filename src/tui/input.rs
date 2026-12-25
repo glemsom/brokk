@@ -496,7 +496,7 @@ impl App {
         self.clear_inline_images();
         self.toasts.set_hover(None, Instant::now());
         self.input
-            .open_mission_control(self.tabs.len(), self.active_tab);
+            .open_mission_control(self.tabs.len(), self.active_tab());
     }
 
     pub fn close_mission_control(&mut self) {
@@ -504,7 +504,7 @@ impl App {
     }
 
     pub fn open_skill_picker(&mut self) {
-        if self.active_tab != 0 {
+        if self.active_tab() != 0 {
             return;
         }
         self.clear_inline_images();
@@ -592,15 +592,15 @@ impl App {
                 ReadClipboard { mime_types }
             }
             NextTab => {
-                let next = (self.active_tab + 1) % self.tabs.len();
+                let next = (self.active_tab() + 1) % self.tabs.len();
                 self.activate_tab(next);
                 None
             }
             PreviousTab => {
-                let previous = if self.active_tab == 0 {
+                let previous = if self.active_tab() == 0 {
                     self.tabs.len() - 1
                 } else {
-                    self.active_tab - 1
+                    self.active_tab() - 1
                 };
                 self.activate_tab(previous);
                 None
@@ -741,14 +741,14 @@ impl App {
                 None
             }
             Expand { key } => {
-                self.tabs[self.active_tab].session_mut().expand_call(key);
+                self.tabs.active_mut().session_mut().expand_call(key);
                 if self.follow_tail {
                     self.scroll_to_end();
                 }
                 None
             }
             Collapse { key } => {
-                self.tabs[self.active_tab].session_mut().collapse_call(&key);
+                self.tabs.active_mut().session_mut().collapse_call(&key);
                 if self.follow_tail {
                     self.scroll_to_end();
                 }
@@ -784,7 +784,7 @@ impl App {
                 None
             }
             InterruptTurn => {
-                if self.tabs[self.active_tab].session_mut().interrupt_turn() {
+                if self.tabs.active_mut().session_mut().interrupt_turn() {
                     self.chrome_interrupted = true;
                     self.set_status("interrupting…", Duration::from_secs(2));
                 }
@@ -792,7 +792,7 @@ impl App {
             }
             QueueComposer => {
                 let text = self.composer.take_text();
-                let attachments = std::mem::take(&mut self.attachments);
+                let attachments = self.attachments.take_all();
                 self.input.autocomplete.close();
                 if !text.trim().is_empty() || !attachments.is_empty() {
                     self.enqueue_message(text, attachments);
@@ -943,10 +943,10 @@ impl App {
 
     fn apply_submit(&mut self, text: String) -> Command {
         self.input.autocomplete.close();
-        if self.active_tab == 0 && is_compact_command(&text) {
+        if self.active_tab() == 0 && is_compact_command(&text) {
             return Command::Compact;
         }
-        if self.active_tab == 0 && self.attachments.is_empty() {
+        if self.active_tab() == 0 && self.attachments.is_empty() {
             if let Some((name, args)) = parse_skill_command(&text) {
                 return match self.resolve_skill(name) {
                     Some(skill) => Command::InvokeSkill {
@@ -964,8 +964,9 @@ impl App {
             }
         }
         if !text.trim().is_empty() || !self.attachments.is_empty() {
-            let recorded = self.attachments.clone();
-            self.tabs[self.active_tab]
+            let recorded = self.attachments.as_slice().to_vec();
+            self.tabs
+                .active_mut()
                 .session_mut()
                 .submit_message(&text, recorded);
             self.scroll_to_end();
@@ -976,7 +977,7 @@ impl App {
     }
 
     fn apply_retry(&mut self, call_id: &str) -> Command {
-        let index = self.active_tab;
+        let index = self.active_tab();
         let Some(retry) = self.tabs[index]
             .transcript_snapshot()
             .retry_call(call_id)
@@ -1172,7 +1173,7 @@ impl App {
             _ => {}
         }
 
-        if self.active_tab == 0
+        if self.active_tab() == 0
             && key.code == KeyCode::Char('/')
             && key.modifiers.is_empty()
             && self.composer.is_empty()
@@ -1184,7 +1185,7 @@ impl App {
             && !key.modifiers.contains(KeyModifiers::SHIFT)
             && self.active().is_busy()
         {
-            if self.active_tab == 0 && is_compact_command(&self.composer.text()) {
+            if self.active_tab() == 0 && is_compact_command(&self.composer.text()) {
                 let text = self.composer.take_text();
                 return self.apply_command(C::Submit(text));
             }

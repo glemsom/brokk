@@ -175,14 +175,14 @@ impl App {
                 None
             }
             SubagentUiEvent::Event { id, event } => {
-                if let Some(tab_id) = self.subagent_tabs.get(&id).copied() {
+                if let Some(tab_id) = self.tabs.job_tab(&id) {
                     self.apply_agent_event(tab_id, event);
                 }
                 None
             }
             SubagentUiEvent::Finished { id, state } => {
-                let tab_id = self.subagent_tabs.get(&id).copied()?;
-                if self.closing_tabs.remove(&tab_id) {
+                let tab_id = self.tabs.job_tab(&id)?;
+                if self.tabs.take_closing(tab_id) {
                     // A close requested while this job was running wins over
                     // its finish marker and toast.
                     self.remove_tab(tab_id);
@@ -191,7 +191,7 @@ impl App {
                 let index = self.tab_index(tab_id)?;
                 let terminal = self.tabs[index].session_mut().note_job_state(state);
                 let name = self.tabs[index].transcript_snapshot().name.to_string();
-                if index == self.active_tab {
+                if index == self.active_tab() {
                     self.set_status(
                         format!("subagent {name} {}", state.as_str()),
                         Duration::from_secs(3),
@@ -242,15 +242,7 @@ impl App {
     }
 
     fn add_subagent_tab(&mut self, info: SubagentTabInfo) {
-        let tab = AgentTab::from_subagent(info);
-        let tab_id = tab.id;
-        let job_id = tab
-            .transcript_snapshot()
-            .job_id()
-            .expect("subagent spawn carries job identity")
-            .to_string();
-        self.tabs.push(tab);
-        self.subagent_tabs.insert(job_id.clone(), tab_id);
+        let (_, job_id) = self.tabs.push_subagent(info);
         self.set_status(
             format!("subagent {} spawned", job_id),
             Duration::from_secs(3),
@@ -275,7 +267,7 @@ impl App {
         };
         let disposition = self.tabs[index]
             .transcript_snapshot()
-            .auto_close_disposition(mode, index == self.active_tab);
+            .auto_close_disposition(mode, index == self.active_tab());
         match disposition {
             AutoCloseDisposition::Inapplicable => {}
             AutoCloseDisposition::Disqualified => {

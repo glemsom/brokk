@@ -65,6 +65,8 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, and terminal ownership. `mod tests` starts at ~line 3281; read the code above it |
 | `src/tui/controller.rs` | `App` state transitions grouped out of the shell (settings, tabs, compaction, ctl) |
+| `src/tui/tabs.rs` | owned tab registry: tab identity/order, active selection, subagent job routing, closing marks, non-main removal |
+| `src/tui/attachments.rs` | pending composer attachment draft: order, capacity policy, and hand-off/restore to a turn |
 | `src/tui/composer.rs` | multiline composer widget and its text/cursor state |
 | `src/tui/theme.rs` | fixed brand palette and style constructors shared by every surface |
 | `src/tui/palette.rs` | `Ctrl+K` command palette |
@@ -410,7 +412,10 @@ methods (which wrap `Conversation`'s own mutations); it never obtains a mutable
 reference to the underlying conversation, and no lifecycle operation accepts a
 separate history argument from the caller. File and archive helpers stay
 private to the module except crate-internal helpers shared with
-`codec_identity`. Every history mutation through `Conversation` advances
+`codec_identity`. - `src/tui/tabs.rs` owns the live `TabRegistry` (`tabs`, active index, subagent job routing, and closing marks). Lifecycle operations — activation, removal with left-neighbour fallback, closing marks, and subagent registration — cross its interface; renderers read tabs through slice/index access. `App::remove_tab_with` handles the shell-owned side effects (pending compact replies, toasts, mission hitboxes, and view reset) after the registry reports which tab left and whether the active tab changed.
+- `src/tui/attachments.rs` owns the pending composer `AttachmentDraft` and its capacity rule; attachment storage stays in `attachment.rs`.
+
+Every history mutation through `Conversation` advances
 its internal change counter, so no caller bumps a generation manually and there
 is no public generation accessor on either `Conversation` or `WorkingContext`.
 Compaction observes races against in-memory mutations only through that

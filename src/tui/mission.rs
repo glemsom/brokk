@@ -503,7 +503,7 @@ fn fit(text: &str, width: usize) -> String {
 
 impl App {
     pub fn mission_cards(&self) -> Vec<MissionCard> {
-        cards(&self.tabs)
+        cards(self.tabs.as_slice())
     }
 
     pub fn raise_subagent_toast(&mut self, id: super::TabId, failed: bool) {
@@ -786,7 +786,7 @@ mod tests {
 
         app.handle_key(key(KeyCode::Enter));
         assert!(!app.input.mission.open);
-        assert_eq!(app.active_tab, 2);
+        assert_eq!(app.active_tab(), 2);
     }
 
     #[test]
@@ -810,7 +810,7 @@ mod tests {
 
         app.handle_key(key(KeyCode::Enter));
         assert!(!app.input.mission.open);
-        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.active_tab(), 0);
     }
 
     #[test]
@@ -829,7 +829,7 @@ mod tests {
         };
         app.handle_mouse(mouse);
 
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab(), 1);
         assert!(!app.input.mission.open);
     }
 
@@ -963,7 +963,7 @@ mod tests {
         };
         app.handle_mouse(mouse);
 
-        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.active_tab(), 1);
         assert!(app.toasts.is_empty());
     }
 
@@ -995,8 +995,8 @@ mod tests {
         tab.session_mut()
             .push_block(BlockKind::Assistant, "the answer".to_string());
         app.tabs.push(tab);
-        app.subagent_tabs
-            .insert("job-1".to_string(), app.tabs[1].id);
+        let job_tab = app.tabs[1].id;
+        app.tabs.register_job("job-1", job_tab);
 
         app.apply_subagent_event(crate::subagent::SubagentUiEvent::Finished {
             id: "job-1".to_string(),
