@@ -621,10 +621,6 @@ impl SseAccumulator for ResponsesAccumulator {
     fn push_message(&mut self, event: &str, data: &str) -> anyhow::Result<Vec<StreamEvent>> {
         self.push_event(event, data)
     }
-
-    fn finish(&mut self) -> Vec<StreamEvent> {
-        ResponsesAccumulator::finish(self)
-    }
 }
 
 fn item_key(item: &Value, envelope: &Value) -> String {

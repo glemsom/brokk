@@ -478,10 +478,6 @@ impl SseAccumulator for ChatAccumulator {
     fn push_message(&mut self, _event: &str, data: &str) -> anyhow::Result<Vec<StreamEvent>> {
         self.push_data(data)
     }
-
-    fn finish(&mut self) -> Vec<StreamEvent> {
-        ChatAccumulator::finish(self)
-    }
 }
 
 fn usage_from(usage: &Value) -> Usage {

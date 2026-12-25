@@ -367,28 +367,35 @@ pub fn build(config: &ProviderConfig, session: &Session) -> anyhow::Result<Arc<d
 /// Maximum number of body characters included in a provider error message.
 pub(crate) const ERROR_SNIPPET_CHARS: usize = 500;
 
+/// A lower-level SSE transport or framing failure.
+pub(crate) enum StreamError {
+    InvalidStatusCode(reqwest::StatusCode, reqwest::Response),
+    InvalidContentType(reqwest::header::HeaderValue, reqwest::Response),
+    Transport(reqwest::Error),
+    StreamEnded,
+    Other(String),
+}
+
 /// Turns a lower-level SSE transport error into a model-facing message.
 ///
 /// Shared by both wire-format adapters so HTTP/error wording never drifts
 /// between them; event parsing stays adapter-specific.
-pub(crate) async fn describe_stream_error(error: reqwest_eventsource::Error) -> String {
-    use reqwest_eventsource::Error as SourceError;
-
+pub(crate) async fn describe_stream_error(error: StreamError) -> String {
     match error {
-        SourceError::InvalidStatusCode(status, response) => {
+        StreamError::InvalidStatusCode(status, response) => {
             let body = response.text().await.unwrap_or_default();
             format!("provider returned HTTP {status}: {}", snippet(&body))
         }
-        SourceError::InvalidContentType(content_type, response) => {
+        StreamError::InvalidContentType(content_type, response) => {
             let body = response.text().await.unwrap_or_default();
             format!(
                 "provider returned unexpected content type {content_type:?}: {}",
                 snippet(&body)
             )
         }
-        SourceError::Transport(error) => format!("provider request failed: {error}"),
-        SourceError::StreamEnded => "provider stream ended unexpectedly".to_string(),
-        other => format!("provider stream error: {other}"),
+        StreamError::Transport(error) => format!("provider request failed: {error}"),
+        StreamError::StreamEnded => "provider stream ended unexpectedly".to_string(),
+        StreamError::Other(error) => format!("provider stream error: {error}"),
     }
 }
 

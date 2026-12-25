@@ -5,14 +5,14 @@
 //! and wire-format accumulator; decoding, usage, and provider-error parsing
 //! stay adapter-owned.
 
-use anyhow::{anyhow, Context};
+use anyhow::anyhow;
+use eventsource_stream::Eventsource;
 use futures::StreamExt;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use reqwest_eventsource::retry::Never;
-use reqwest_eventsource::{Event, RequestBuilderExt};
+use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::{Response, StatusCode};
 use serde_json::Value;
 
-use crate::provider::{describe_stream_error, StreamEvent};
+use crate::provider::{describe_stream_error, StreamError, StreamEvent};
 
 /// Request parameters for one SSE call; the adapter owns the body shape and
 /// any headers beyond the common bearer/JSON/SSE set.
@@ -27,12 +27,42 @@ pub(crate) struct SseRequest<'a> {
 /// Turns SSE message frames into [`StreamEvent`]s for one wire format.
 pub(crate) trait SseAccumulator {
     fn push_message(&mut self, event: &str, data: &str) -> anyhow::Result<Vec<StreamEvent>>;
-    fn finish(&mut self) -> Vec<StreamEvent>;
 }
 
-fn close(source: &mut reqwest_eventsource::EventSource) -> anyhow::Result<()> {
-    source.close();
-    Ok(())
+fn check_response(response: Response) -> Result<Response, Box<StreamError>> {
+    if response.status() != StatusCode::OK {
+        return Err(Box::new(StreamError::InvalidStatusCode(
+            response.status(),
+            response,
+        )));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static(""));
+    let is_event_stream = content_type
+        .to_str()
+        .ok()
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .is_some_and(|value| value.eq_ignore_ascii_case("text/event-stream"));
+    if is_event_stream {
+        Ok(response)
+    } else {
+        Err(Box::new(StreamError::InvalidContentType(
+            content_type,
+            response,
+        )))
+    }
+}
+
+async fn send_stream_error(
+    tx: &tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>>,
+    error: StreamError,
+) {
+    let message = describe_stream_error(error).await;
+    let _ = tx.send(Err(anyhow!(message))).await;
 }
 
 pub(crate) async fn drive<A: SseAccumulator>(
@@ -51,55 +81,70 @@ pub(crate) async fn drive<A: SseAccumulator>(
         builder = builder.header(name, value);
     }
 
-    let mut source = builder
-        .json(request.body)
-        .eventsource()
-        .context("failed to start the provider SSE request")?;
-    source.set_retry_policy(Box::new(Never));
+    let response_future = builder.json(request.body).send();
+    tokio::pin!(response_future);
+    let response = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        response = &mut response_future => match response {
+            Ok(response) => response,
+            Err(error) => {
+                send_stream_error(&tx, StreamError::Transport(error)).await;
+                return Ok(());
+            }
+        }
+    };
+    let response = match check_response(response) {
+        Ok(response) => response,
+        Err(error) => {
+            send_stream_error(&tx, *error).await;
+            return Ok(());
+        }
+    };
 
+    let mut source = response.bytes_stream().eventsource();
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => return close(&mut source),
+            _ = cancel.cancelled() => return Ok(()),
             event = source.next() => {
                 match event {
-                    None => break,
-                    Some(Ok(Event::Open)) => {}
-                    Some(Ok(Event::Message(message))) => {
+                    None => {
+                        send_stream_error(&tx, StreamError::StreamEnded).await;
+                        return Ok(());
+                    }
+                    Some(Ok(message)) => {
                         match accumulator.push_message(&message.event, &message.data) {
                             Ok(events) => {
                                 let mut done = false;
                                 for event in events {
                                     done |= matches!(event, StreamEvent::Done);
                                     if tx.send(Ok(event)).await.is_err() {
-                                        return close(&mut source);
+                                        return Ok(());
                                     }
                                 }
                                 if done {
-                                    return close(&mut source);
+                                    return Ok(());
                                 }
                             }
                             Err(error) => {
                                 let _ = tx.send(Err(error)).await;
-                                return close(&mut source);
+                                return Ok(());
                             }
                         }
                     }
                     Some(Err(error)) => {
-                        let message = describe_stream_error(error).await;
-                        let _ = tx.send(Err(anyhow!(message))).await;
+                        let error = match error {
+                            eventsource_stream::EventStreamError::Transport(error) => {
+                                StreamError::Transport(error)
+                            }
+                            error => StreamError::Other(error.to_string()),
+                        };
+                        send_stream_error(&tx, error).await;
                         return Ok(());
                     }
                 }
             }
         }
     }
-
-    for event in accumulator.finish() {
-        if tx.send(Ok(event)).await.is_err() {
-            break;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
