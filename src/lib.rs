@@ -4,7 +4,6 @@ pub mod agent;
 pub mod assets;
 pub mod attachment;
 pub mod bash;
-pub mod codec_identity;
 pub mod compaction;
 pub mod config;
 pub mod conversation;

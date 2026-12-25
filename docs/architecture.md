@@ -39,8 +39,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
-| `src/working_context.rs` | editable working-context files, owned conversation history, last-good and archive snapshots, sync bookkeeping, shared crate-internal file helpers, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
-| `src/codec_identity.rs` | provider/wire-format codec identity sidecar and crash-safe working-file reserialization ordering |
+| `src/working_context.rs` | editable working-context files, owned conversation history, last-good and archive snapshots, sync bookkeeping, provider/wire-format identity sidecar (`context.codec.json`) and crash-safe reserialization ordering, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
 | `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check, opt-in SSH-agent and keyring forwarding |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
@@ -63,10 +62,9 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
 | `src/subagent.rs` | subagent manager/jobs |
-| `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, and terminal ownership. `mod tests` starts at ~line 3204; read the code above it |
+| `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, terminal ownership, and shell-local state transitions (settings application/persistence, subagent bridge routing, queued-message dispatch, and adapting registry removal outcomes to view/status effects). `mod tests` starts at ~line 3456; read the code above it |
 | `src/tui/frame.rs` | per-frame render output (`FrameOutput`): layout, hitboxes, copy rows, inline image blocks, chrome hints, zoom geometry, and the composed interaction registry; `render` replaces it atomically each frame |
-| `src/tui/controller.rs` | `App` state transitions grouped out of the shell (settings, tabs, compaction, ctl) |
-| `src/tui/tabs.rs` | owned tab registry: tab identity/order, active selection, subagent job and session routing, per-tab pending dispatches and compact replies, close arbitration and settle-driven removal |
+| `src/tui/tabs.rs` | owned tab registry: tab identity/order, active selection, subagent job and session routing, per-tab pending dispatches and compact replies, close arbitration and settle-driven removal, subagent auto-close policy and deferral state, finished-subagent close batching, and complete removal outcomes including whether completion toasts survive |
 | `src/tui/attachments.rs` | pending composer attachment draft: order, capacity policy, and hand-off/restore to a turn |
 | `src/tui/composer.rs` | multiline composer widget and its text/cursor state |
 | `src/tui/theme.rs` | fixed brand palette and style constructors shared by every surface |
@@ -81,7 +79,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
 | `src/tui/input.rs` | input owner: modal/overlay state plus key/mouse/paste dispatch, modal ownership decision, and the single `Command` seam for keyboard, palette, and hitbox intents |
 | `src/tui/terminal.rs` | alternate screen, raw mode, brand color ownership, mouse/bracketed-paste setup, panic/exit guard |
-| `src/tui/tab_session.rs` | per-tab transcript session state, mutation interface, render snapshot, and render-cache revision |
+| `src/tui/tab_session.rs` | per-tab transcript session state (identity, transcript, turn/usage/job lifecycle, queues, dispatch marker), mutation interface, render snapshot, and render-cache revision |
 | `src/tui/transcript.rs` | structured transcript artifact (rows, copy text, hitboxes) and interaction registry |
 | `src/tui/markdown.rs` | brand markdown styling, code/diff cards, width-aware tables, and safe local image references |
 | `src/tui/mission.rs` | `F3` mission-control overlay and capped, hover-aware agent toasts |
@@ -411,9 +409,8 @@ through `conversation()` and performs user, assistant, tool-result, and
 system-note mutations only through the working context's narrow mutation
 methods (which wrap `Conversation`'s own mutations); it never obtains a mutable
 reference to the underlying conversation, and no lifecycle operation accepts a
-separate history argument from the caller. File and archive helpers stay
-private to the module except crate-internal helpers shared with
-`codec_identity`. - `src/tui/tabs.rs` owns the live `TabRegistry`: tab identity and order, active selection, subagent job and session routing, per-tab pending dispatches and pending compact replies, closing marks, and close/removal cleanup. Lifecycle operations — activation, session lookup, queue/compact-reply registration, close requests, settle-driven removal, removal with left-neighbour fallback, and subagent registration — cross its interface; renderers read tabs through slice/index access while production mutations go through tab-scoped methods. `TabRegistry::request_close` owns close arbitration (unknown, main protection, duplicate close, cancelling a running tab into the closing set and dropping its pending dispatches, or removing a settled tab immediately), and `TabRegistry::remove_if_closing` removes a tab only after its cancelled turn or compaction settles; removal drops the tab's routing, pending dispatches, and any pending compact reply with an error. `App::apply_tab_removal` handles the remaining view-local side effects (toasts, mission hitboxes, and view reset) after the registry reports which tab left and whether the active tab changed; immediate and settled close paths share it.
+separate history argument from the caller. File, archive, and codec-sidecar
+helpers stay private to the module. - `src/tui/tabs.rs` owns the live `TabRegistry`: tab identity and order, active selection, subagent job and session routing, per-tab pending dispatches and pending compact replies, closing marks, auto-close policy and deferral state, and close/removal cleanup. Lifecycle operations — activation, session lookup, queue/compact-reply registration, close requests, settle-driven removal, auto-close evaluation and deferred-close sweeps, finished-subagent close batching, removal with left-neighbour fallback, and subagent registration — cross its interface; renderers read tabs through slice/index access while production mutations go through tab-scoped methods. `TabRegistry::request_close` owns close arbitration (unknown, main protection, duplicate close, cancelling a running tab into the closing set and dropping its pending dispatches, or removing a settled tab immediately), and `TabRegistry::remove_if_closing` removes a tab only after its cancelled turn or compaction settles; removal drops the tab's routing, pending dispatches, deferrals, and any pending compact reply with an error. Every removal returns a complete `RemovedTab` outcome (the tab, whether the active tab changed, and whether completion toasts survive); auto-close keeps toasts while manual/settled/finished closes dismiss them. `TabRegistry::consider_auto_close` and `TabRegistry::close_deferred_auto_closes` own the policy decision and return `AutoCloseOutcome::{None, Deferred, Removed}`; `App::apply_tab_removal` only handles the remaining view-local side effects (mission hitboxes and view reset) and status for that outcome. Immediate, settled, auto-close, and finished-close paths share it.
 - `src/tui/attachments.rs` owns the pending composer `AttachmentDraft` and its capacity rule; attachment storage stays in `attachment.rs`.
 
 Every history mutation through `Conversation` advances
@@ -432,9 +429,24 @@ hash/length; a last-good failure does not undo working-file bookkeeping.
 `write_last_good` shares its last-good write and warning path.
 `read_changed_file` hashes the on-disk working file and returns `None` when
 bytes match the last synced hash (or are missing/unreadable), so unchanged
-turns skip decoding. `reserialize_if_codec_changed` delegates identity
-detection, sidecar I/O, and re-serialization to `CodecIdentityStore` (see
-`codec_identity.rs`).
+turns skip decoding.
+Both `sync` and `reserialize_if_codec_changed` record the returned hash/length
+and last-good length through one shared bookkeeping apply site so the two write
+paths cannot drift. `reserialize_if_codec_changed` is owned by `WorkingContext`
+itself: it builds the provider identity from the codec name, wire format,
+model, and base URL and compares it against the cached identity, reading the
+`context.codec.json` sidecar lazily from disk on first use so provider and
+wire-format switches are detected after a crash/resume; a malformed sidecar is
+treated as stale with a warning, and an unchanged identity writes nothing and
+returns false. On change it invokes `write_context_files` (with last-good
+advance enabled only while no model edit is pending) before updating identity;
+only when the working write succeeds does it update the in-memory identity and
+atomically persist the sidecar (pretty JSON plus newline), so a failed working
+write leaves the old sidecar for retry, a crash after the working rewrite but
+before the sidecar write makes the next resume detect a mismatch and
+re-serialize idempotently, and a sidecar write failure is logged without
+rolling back the working rewrite. It returns true on a changed identity even
+when the working write failed.
 Archive snapshots are written atomically in the active codec schema under
 `Session::context_archive_path` (for an adopted rewrite or a successful
 last-resort compaction); a concurrent edit can remove a compaction archive when
@@ -545,41 +557,6 @@ plus the kept recent tail, advances the conversation change counter, clears
 rewrites the working and last-good files through `sync`. The pure
 planner/serializer/validator/formatter
 stay in `src/compaction.rs`.
-
-### codec_identity.rs
-
-`codec_identity` owns the provider identity sidecar (`context.codec.json`) and
-detects provider name, wire format, model, or base URL changes. The working
-context delegates to a `CodecIdentityStore` and applies only the returned
-bookkeeping to its hash, saved-length, and last-good state.
-
-```rust
-pub struct ResyncOutcome {
-    pub working_hash: Option<u64>, // None when the working-file write failed
-    pub history_len: usize,
-    pub advanced_last_good: bool,
-}
-
-pub struct CodecIdentityStore { /* cached or on-disk identity */ }
-impl CodecIdentityStore {
-    pub fn new() -> Self;
-    pub fn reserialize_if_changed<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C, provider_config: &ProviderConfig,
-        history: &[ChatMessage], advance_last_good: bool,
-    ) -> Option<ResyncOutcome>; // None when identity is unchanged
-}
-```
-
-A fresh store reads the sidecar lazily from disk, so provider/wire-format
-switches are detected after a crash/resume; a malformed sidecar is treated as
-stale. On change it invokes `write_context_files` (described under
-`working_context.rs` above) to re-serialize the working file before any edit
-check. Only after the working write succeeds does it update the in-memory
-identity and persist the sidecar, so a failed working write leaves the old
-sidecar for retry; a crash after the working rewrite but before the sidecar
-write makes the next resume detect a mismatch and re-serialize idempotently.
-A sidecar write failure is logged and does not roll back the working rewrite.
-An unchanged identity writes nothing.
 
 ### edit_validation.rs
 
@@ -1342,9 +1319,9 @@ usage counters (`tokens_in`, `tokens_out`, `cached_tokens`, `turns_used`,
 name/role, session identity, spawn-frozen
 model/context-window/turn-cap, skills, runtime, the
 spawn job id, the job-finished terminal latch, per-tab pending-dispatch marker,
-and auto-close deferral, plus the manual-compaction busy flag and pre-compaction
-status. The shell, controller, transcript
-renderer, mission control, and overlays mutate state only through `TabSession`
+plus the manual-compaction busy flag and pre-compaction
+status. The shell, transcript renderer, mission control, and overlays mutate
+state only through `TabSession`
 and read it only through `TabSessionSnapshot`; the raw fields stay private.
 
 ```rust
@@ -1369,8 +1346,6 @@ impl TabSession {
     pub fn runtime_mut(&mut self) -> Option<&mut AgentRuntime>;
     pub fn note_skill(&mut self, name: impl Into<String>, source: &str);
     pub fn note_job_state(&mut self, state: JobState) -> bool;
-    pub fn defer_auto_close(&mut self) -> bool;
-    pub fn clear_auto_close_deferral(&mut self);
     pub fn set_dispatch_pending(&mut self, pending: bool);
     pub fn begin_turn(&mut self, now: Instant);
     pub fn admit_turn(&mut self, cancel: CancellationToken, now: Instant);
@@ -1461,7 +1436,6 @@ impl TabTelemetry {
     pub fn short_session_id(&self) -> &str;
 }
 
-pub enum AutoCloseDisposition { Inapplicable, Disqualified, Deferred, CloseNow }
 pub enum TabEventStatus { Info(String), Error(String), Notice(String) }
 pub struct CompletedAssistant { pub block_index: usize, pub text: String }
 pub struct TabEventOutcome {
@@ -1498,7 +1472,7 @@ pub struct TabSessionSnapshot<'a> {
     pub name: &'a str,
     pub role: &'a str,
     /* private: kind, telemetry, job_id, runtime, job_finished,
-       auto_close_deferred, pending_dispatch, queue, cancel */
+       pending_dispatch, queue, cancel */
 }
 
 impl<'a> TabSessionSnapshot<'a> {
@@ -1517,22 +1491,15 @@ impl<'a> TabSessionSnapshot<'a> {
     pub fn is_interrupted(&self) -> bool;
     pub fn job_id(&self) -> Option<&'a str>;
     pub fn job_finished(&self) -> bool;
-    pub fn auto_close_deferred(&self) -> bool;
     pub fn has_pending_dispatch(&self) -> bool;
     pub fn runtime(&self) -> Option<&'a AgentRuntime>;
-    pub fn auto_close_disposition(
-        &self,
-        mode: AutoCloseMode,
-        active: bool,
-    ) -> AutoCloseDisposition;
     pub fn telemetry(&self) -> &'a TabTelemetry;
     pub fn activity_line(&self) -> Option<&'a str>;
 }
 ```
 
 The snapshot is a read-only borrow for one frame and is the only read seam for
-production shell, controller, transcript, mission-control, overlay, and
-telemetry code. `TabSession` owns one `TabTelemetry` value and exposes it
+production shell, transcript, mission-control, overlay, and telemetry code. `TabSession` owns one `TabTelemetry` value and exposes it
 borrowed through `TabSessionSnapshot::telemetry`; there is no second
 field-by-field telemetry copy. `TabTelemetry` is the single per-agent telemetry
 and formatting interface: it owns model, context window/used, token and cache
@@ -1599,10 +1566,11 @@ idempotently and updates status only for the original job turn before any
 follow-up starts; late running or finished updates never overwrite a started or
 settled follow-up. Per-tab pending-dispatch state is marked when a completed
 turn drains a queued message and cleared when the shell takes or cancels that
-dispatch. Auto-close policy asks the snapshot `auto_close_disposition`, which
-covers main vs subagent, running vs settled, done/failed/interrupted, queued or
-pending dispatch, policy mode, and whether the active tab defers until switch;
-deferral state lives in the session. The shell still validates
+dispatch. Auto-close policy and deferral state are owned by `TabRegistry`
+rather than the session snapshot: the registry inspects the tab snapshot for
+main vs subagent, running vs settled, done/failed/interrupted, queued or
+pending dispatch, policy mode, and whether the active tab defers until switch.
+The shell still validates
 vision/attachments, builds main-tab runtimes, and forwards events. `AgentTab`
 holds only the stable `TabId` and its `TabSession` and exposes `session_mut()`
 for mutations and `transcript_snapshot()` for reads.
@@ -1702,8 +1670,11 @@ The TUI owns:
   spawn/event/finish routing, queued dispatches, completion-toast targets, tab
   hitboxes, and mission-control cards all target that identity in production,
   and only rendering/ordinal navigation resolves it back to a position.
-  `App::remove_tab` (with `remove_tab_with` for auto-close's toast-preserving
-  variant) is the single removal seam. Closing a settled subagent
+  `TabRegistry` owns the whole close and auto-close lifecycle and returns
+  complete removal outcomes (`RemovedTab` carries the tab, whether the active
+  tab changed, and whether completion toasts survive; `AutoCloseOutcome`
+  distinguishes deferral from removal). `App` is only an adapter that applies
+  view-local side effects and footer status. Closing a settled subagent
   removes it immediately; closing a live one marks it closing, cancels its
   current turn, and removes the tab (and its routing entry) when that turn
   settles. The cancel token, not the runtime's transient busy flag, decides
@@ -1712,13 +1683,14 @@ The TUI owns:
   events, clicks, toasts, or queued dispatches for a removed tab are discarded
   safely and can never focus or update a different tab. When the active tab
   closes, the nearest surviving tab is activated, preferring the left
-  neighbour. Opt-in auto-close (`off`/`successful`/`all`) applies this same
-  removal seam to settled subagent tabs: only inactive tabs close immediately;
-  an active finished tab is deferred until the user switches away, and a
-  follow-up turn cancels that deferral. A queued follow-up means the job is not
-  finished, so its turn starts instead of closing. Interrupted turns are
-  settled but never count as successful. Auto-close never touches main, keeps
-  the completion toast alive, and leaves the manager's job and answer intact.
+  neighbour. Opt-in auto-close (`off`/`successful`/`all`) applies the same
+  registry-owned removal lifecycle to settled subagent tabs: only inactive
+  tabs close immediately; an active finished tab is deferred until the user
+  switches away, and a follow-up turn cancels that deferral. A queued
+  follow-up means the job is not finished, so its turn starts instead of
+  closing. Interrupted turns are settled but never count as successful.
+  Auto-close never touches main, keeps the completion toast alive, and leaves
+  the manager's job and answer intact.
 - main window: markdown transcript per tab, streaming; distinct error blocks.
 - right rail: trust panel scoped to the active agent tab. Telemetry shows that
   tab's model (in a `TELEMETRY · <agent>` header), context and turn budgets as
@@ -1853,11 +1825,11 @@ impl InputOwner {
   restores the composer text, appends the error block, and sets the status for
   both keyboard and mouse paths. Tests assert the returned command/outcome and
   state at the `App` seam without terminal side effects.
-- `tui/controller.rs` owns settings application/persistence, subagent bridge
-  routing, and queued-message dispatch to keep `tui/mod.rs` focused on layout,
-  rendering, and event-loop sequencing. Known debt: transcript rendering and
-  layout still live in `tui/mod.rs`; splitting them further is intentionally
-  deferred.
+- `tui/mod.rs` also owns shell-local state transitions folded back from the
+  former controller seam: settings application/persistence, subagent bridge
+  routing, and queued-message dispatch, with tests beside it in
+  `src/tui/controller_tests.rs`. Known debt: transcript rendering and layout
+  still live in `tui/mod.rs`; splitting them further is intentionally deferred.
 
 ### terminal profile + effects seam
 
@@ -2892,7 +2864,7 @@ busy glow.
   in-sandbox path/ro-bind ordering/forced env, allowlist non-override,
   unsafe-posture ignore, and clone/mount/argv retention across
   `with_socket_override` (including proxy lifetime across clones).
-- keyring settings rebuild and failure cleanup (`src/tui/controller.rs` tests):
+- keyring settings rebuild and failure cleanup (`src/tui/controller_tests.rs` tests):
   rebuilding the sandbox when either keyring field changes, old-proxy lifetime
   for a frozen clone, socket cleanup when disabled, and failed resolution
   reporting without persisting.

@@ -1,8 +1,8 @@
 //! Per-tab transcript session state and its read-only render snapshot.
 //!
 //! Ownership, snapshot contract, and revision rules live in
-//! `docs/architecture.md#tab-session`. Shell, controller, rendering, mission
-//! control, and overlays mutate through [`TabSession`] and read through
+//! `docs/architecture.md#tab-session`. Shell, rendering, mission control, and
+//! overlays mutate through [`TabSession`] and read through
 //! [`TabSessionSnapshot`].
 
 use std::collections::{HashMap, VecDeque};
@@ -18,7 +18,6 @@ use super::transcript::{tool_block_body, tool_call_failed, RetryCall, ToolCard};
 use crate::agent::{AgentEvent, AgentRuntime, INTERRUPTED_NOTICE};
 use crate::attachment::{self, Attachment};
 use crate::bash::BashOutcome;
-use crate::config::AutoCloseMode;
 use crate::provider::{Usage, UsagePurpose};
 use crate::subagent::{JobState, SubagentTabInfo};
 
@@ -199,19 +198,6 @@ pub struct TabEventOutcome {
     /// Next queued message drained on turn completion, for dispatch by the
     /// shell after the tab's transcript state was updated.
     pub queued: Option<QueuedMessage>,
-}
-
-/// Eligibility disposition for the subagent auto-close policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutoCloseDisposition {
-    /// Main, running, or non-terminal tabs keep any existing deferral state.
-    Inapplicable,
-    /// Policy/queue state disqualifies the tab; clear any deferral.
-    Disqualified,
-    /// Eligible, but the tab is active: defer until the user switches away.
-    Deferred,
-    /// Eligible and inactive: remove the tab now.
-    CloseNow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,7 +455,6 @@ pub struct TabSessionSnapshot<'a> {
     job_id: Option<&'a str>,
     runtime: Option<&'a AgentRuntime>,
     job_finished: bool,
-    auto_close_deferred: bool,
     pending_dispatch: bool,
     queue: &'a VecDeque<QueuedMessage>,
     cancel: Option<&'a CancellationToken>,
@@ -564,10 +549,6 @@ impl<'a> TabSessionSnapshot<'a> {
         self.job_finished
     }
 
-    pub fn auto_close_deferred(&self) -> bool {
-        self.auto_close_deferred
-    }
-
     pub fn has_pending_dispatch(&self) -> bool {
         self.pending_dispatch
     }
@@ -578,34 +559,6 @@ impl<'a> TabSessionSnapshot<'a> {
 
     pub fn telemetry(&self) -> &'a TabTelemetry {
         self.telemetry
-    }
-
-    pub fn auto_close_disposition(
-        &self,
-        mode: AutoCloseMode,
-        active: bool,
-    ) -> AutoCloseDisposition {
-        if mode == AutoCloseMode::Off {
-            return AutoCloseDisposition::Disqualified;
-        }
-        if self.is_main() || self.is_running() {
-            return AutoCloseDisposition::Inapplicable;
-        }
-        if !matches!(self.status, TabStatus::Done | TabStatus::Failed) {
-            return AutoCloseDisposition::Inapplicable;
-        }
-        if self.has_queued_messages() || self.pending_dispatch {
-            return AutoCloseDisposition::Disqualified;
-        }
-        let successful = self.status == TabStatus::Done && !self.interrupted;
-        if !mode.should_close(successful) {
-            return AutoCloseDisposition::Disqualified;
-        }
-        if active {
-            AutoCloseDisposition::Deferred
-        } else {
-            AutoCloseDisposition::CloseNow
-        }
     }
 
     #[cfg(test)]
@@ -674,7 +627,6 @@ pub struct TabSession {
     runtime: Option<AgentRuntime>,
     job_finished: bool,
     followup_started: bool,
-    auto_close_deferred: bool,
     pending_dispatch: bool,
     blocks: Vec<TranscriptBlock>,
     streaming: Option<String>,
@@ -720,7 +672,6 @@ impl TabSession {
             runtime: None,
             job_finished: false,
             followup_started: false,
-            auto_close_deferred: false,
             pending_dispatch: false,
             blocks: Vec::new(),
             streaming: None,
@@ -787,7 +738,6 @@ impl TabSession {
             job_id: self.job_id.as_deref(),
             runtime: self.runtime.as_ref(),
             job_finished: self.job_finished,
-            auto_close_deferred: self.auto_close_deferred,
             pending_dispatch: self.pending_dispatch,
             queue: &self.queue,
             cancel: self.cancel.as_ref(),
@@ -853,19 +803,6 @@ impl TabSession {
         }
         self.job_finished |= terminal;
         terminal
-    }
-
-    pub fn defer_auto_close(&mut self) -> bool {
-        if self.auto_close_deferred {
-            false
-        } else {
-            self.auto_close_deferred = true;
-            true
-        }
-    }
-
-    pub fn clear_auto_close_deferral(&mut self) {
-        self.auto_close_deferred = false;
     }
 
     pub fn set_dispatch_pending(&mut self, pending: bool) {

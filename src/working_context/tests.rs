@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::Role;
@@ -2684,4 +2683,250 @@ fn successful_compaction_clears_pending_edit_state_and_promotes_last_good() {
         ]
     );
     assert!(!context.accept_provider_result(&session, &codec));
+}
+
+fn codec_config(wire_format: WireFormat, model: &str) -> crate::config::ProviderConfig {
+    crate::config::ProviderConfig {
+        model: model.to_string(),
+        wire_format,
+        ..Default::default()
+    }
+}
+
+fn sidecar(session: &Session) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(session.context_codec_path()).unwrap()).unwrap()
+}
+
+#[test]
+fn first_codec_identity_use_writes_sidecar_working_file_and_last_good() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let codec = FakeCodec::chat();
+    let config = codec_config(WireFormat::Chat, "model-a");
+    let history = vec![ChatMessage::text(Role::User, "hello")];
+    let mut context = working_context(history.clone());
+
+    assert!(context.reserialize_if_codec_changed(&session, &codec, &config));
+
+    let working_raw = std::fs::read(session.context_path()).unwrap();
+    assert_eq!(context.file_hash, Some(hash_bytes(&working_raw)));
+    assert_eq!(context.saved_len, 1);
+    assert_eq!(context.last_good_len, 1);
+    assert_eq!(codec.decode_context(&working_raw).unwrap(), history);
+    assert_eq!(
+        codec
+            .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+            .unwrap(),
+        history
+    );
+    let raw_sidecar = std::fs::read(session.context_codec_path()).unwrap();
+    assert!(raw_sidecar.ends_with(b"\n"));
+    let sidecar = sidecar(&session);
+    assert_eq!(sidecar["provider"], codec.name());
+    assert_eq!(sidecar["wire_format"], "chat");
+    assert_eq!(sidecar["model"], "model-a");
+    assert_eq!(sidecar["base_url"], config.base_url);
+}
+
+#[test]
+fn unchanged_codec_identity_leaves_stale_working_edit_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let codec = FakeCodec::chat();
+    let config = codec_config(WireFormat::Chat, "model-a");
+    let history = vec![ChatMessage::text(Role::User, "hello")];
+    let mut context = working_context(history);
+    assert!(context.reserialize_if_codec_changed(&session, &codec, &config));
+
+    std::fs::write(session.context_path(), b"stale edit").unwrap();
+    assert!(!context.reserialize_if_codec_changed(&session, &codec, &config));
+    assert_eq!(
+        std::fs::read(session.context_path()).unwrap(),
+        b"stale edit"
+    );
+}
+
+#[test]
+fn fresh_working_context_reads_sidecar_from_disk_and_detects_wire_format_switch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let chat = FakeCodec::chat();
+    let responses = FakeCodec::responses();
+    let chat_config = codec_config(WireFormat::Chat, "model-a");
+    let responses_config = codec_config(WireFormat::Responses, "model-a");
+    let history = vec![ChatMessage::text(Role::User, "hello")];
+    let mut original = working_context(history.clone());
+    assert!(original.reserialize_if_codec_changed(&session, &chat, &chat_config));
+
+    let mut resumed = working_context(history.clone());
+    assert!(!resumed.reserialize_if_codec_changed(&session, &chat, &chat_config));
+
+    std::fs::write(
+        session.context_path(),
+        br#"{"messages":[{"role":"user","content":"stale chat edit"}]}"#,
+    )
+    .unwrap();
+    let mut resumed_new_codec = working_context(history.clone());
+    assert!(resumed_new_codec.reserialize_if_codec_changed(
+        &session,
+        &responses,
+        &responses_config
+    ));
+    let bytes = std::fs::read(session.context_path()).unwrap();
+    assert_eq!(resumed_new_codec.file_hash, Some(hash_bytes(&bytes)));
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(value.get("input").is_some());
+    assert!(value.get("messages").is_none());
+    assert_eq!(responses.decode_context(&bytes).unwrap(), history);
+    assert_eq!(sidecar(&session)["wire_format"], "responses");
+    assert!(!resumed_new_codec.reserialize_if_codec_changed(
+        &session,
+        &responses,
+        &responses_config
+    ));
+}
+
+#[test]
+fn model_change_reserializes_while_pending_edit_keeps_last_good_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let codec = FakeCodec::chat();
+    let first_config = codec_config(WireFormat::Chat, "model-a");
+    let second_config = codec_config(WireFormat::Chat, "model-b");
+    let first = vec![ChatMessage::text(Role::User, "hello")];
+    let second = vec![
+        ChatMessage::text(Role::User, "hello"),
+        ChatMessage::text(Role::User, "unsynced tail"),
+    ];
+    let mut context = working_context(first.clone());
+    assert!(context.reserialize_if_codec_changed(&session, &codec, &first_config));
+
+    context.edit_pending = true;
+    context.append_user_message("unsynced tail");
+    assert!(context.reserialize_if_codec_changed(&session, &codec, &second_config));
+
+    assert_eq!(context.saved_len, 2);
+    assert_eq!(context.last_good_len, 1);
+    assert_eq!(
+        codec
+            .decode_context(&std::fs::read(session.context_path()).unwrap())
+            .unwrap(),
+        second
+    );
+    assert_eq!(
+        codec
+            .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
+            .unwrap(),
+        first,
+        "pending edit must not advance last-good"
+    );
+    assert_eq!(sidecar(&session)["model"], "model-b");
+}
+
+#[test]
+fn malformed_sidecar_forces_reserialization() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let codec = FakeCodec::chat();
+    let config = codec_config(WireFormat::Chat, "model-a");
+    let history = vec![ChatMessage::text(Role::User, "hello")];
+    std::fs::write(session.context_codec_path(), b"not json").unwrap();
+    let mut context = working_context(history.clone());
+
+    assert!(context.reserialize_if_codec_changed(&session, &codec, &config));
+    let bytes = std::fs::read(session.context_path()).unwrap();
+    assert_eq!(context.file_hash, Some(hash_bytes(&bytes)));
+    assert_eq!(context.saved_len, 1);
+    assert_eq!(context.last_good_len, 1);
+    assert_eq!(codec.decode_context(&bytes).unwrap(), history);
+    assert_eq!(sidecar(&session)["model"], "model-a");
+}
+
+#[test]
+fn failed_working_write_leaves_sidecar_and_identity_unchanged_and_retries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let chat = FakeCodec::chat();
+    let responses = FakeCodec::responses();
+    let chat_config = codec_config(WireFormat::Chat, "model-a");
+    let responses_config = codec_config(WireFormat::Responses, "model-a");
+    let history = vec![ChatMessage::text(Role::User, "hello")];
+    let mut original = working_context(history.clone());
+    assert!(original.reserialize_if_codec_changed(&session, &chat, &chat_config));
+    std::fs::remove_file(session.context_path()).unwrap();
+    std::fs::create_dir(session.context_path()).unwrap();
+
+    let mut switched = working_context(history.clone());
+    assert!(switched.reserialize_if_codec_changed(&session, &responses, &responses_config));
+    assert_eq!(switched.file_hash, None);
+    assert_eq!(switched.last_good_len, 0);
+    assert_eq!(
+        sidecar(&session)["wire_format"],
+        "chat",
+        "sidecar must not name a codec the working file was not rewritten for"
+    );
+
+    std::fs::remove_dir(session.context_path()).unwrap();
+    std::fs::write(
+        session.context_path(),
+        br#"{"messages":[{"role":"user","content":"stale chat"}]}"#,
+    )
+    .unwrap();
+    assert!(switched.reserialize_if_codec_changed(&session, &responses, &responses_config));
+    let bytes = std::fs::read(session.context_path()).unwrap();
+    assert_eq!(switched.file_hash, Some(hash_bytes(&bytes)));
+    assert_eq!(switched.saved_len, 1);
+    assert_eq!(switched.last_good_len, 1);
+    assert_eq!(responses.decode_context(&bytes).unwrap(), history);
+    assert_eq!(sidecar(&session)["wire_format"], "responses");
+
+    let mut resumed = working_context(history);
+    assert!(!resumed.reserialize_if_codec_changed(&session, &responses, &responses_config));
+}
+
+#[test]
+fn crash_after_working_rewrite_before_sidecar_reserializes_idempotently_on_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let chat = FakeCodec::chat();
+    let responses = FakeCodec::responses();
+    let chat_config = codec_config(WireFormat::Chat, "model-a");
+    let responses_config = codec_config(WireFormat::Responses, "model-a");
+    let history = vec![ChatMessage::text(Role::User, "hello")];
+    let mut original = working_context(history.clone());
+    assert!(original.reserialize_if_codec_changed(&session, &chat, &chat_config));
+
+    let rewritten = encode_context_bytes(&responses, &history);
+    std::fs::write(session.context_path(), &rewritten).unwrap();
+    assert_eq!(sidecar(&session)["wire_format"], "chat");
+
+    let mut resumed = working_context(history.clone());
+    assert!(resumed.reserialize_if_codec_changed(&session, &responses, &responses_config));
+    assert_eq!(resumed.file_hash, Some(hash_bytes(&rewritten)));
+    assert_eq!(resumed.saved_len, 1);
+    assert_eq!(resumed.last_good_len, 1);
+    assert_eq!(std::fs::read(session.context_path()).unwrap(), rewritten);
+    assert_eq!(responses.decode_context(&rewritten).unwrap(), history);
+    assert_eq!(sidecar(&session)["wire_format"], "responses");
+    assert!(!resumed.reserialize_if_codec_changed(&session, &responses, &responses_config));
+}
+
+#[test]
+fn sidecar_write_failure_is_non_fatal_after_working_rewrite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let codec = FakeCodec::chat();
+    let config = codec_config(WireFormat::Chat, "model-a");
+    let history = vec![ChatMessage::text(Role::User, "hello")];
+    std::fs::create_dir(session.context_codec_path()).unwrap();
+    let mut context = working_context(history.clone());
+
+    assert!(context.reserialize_if_codec_changed(&session, &codec, &config));
+    let bytes = std::fs::read(session.context_path()).unwrap();
+    assert_eq!(context.file_hash, Some(hash_bytes(&bytes)));
+    assert_eq!(context.saved_len, 1);
+    assert_eq!(context.last_good_len, 1);
+    assert_eq!(codec.decode_context(&bytes).unwrap(), history);
+    assert!(session.context_codec_path().is_dir());
+    assert!(!context.reserialize_if_codec_changed(&session, &codec, &config));
 }

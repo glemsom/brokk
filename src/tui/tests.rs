@@ -8782,8 +8782,7 @@ fn set_auto_close(app: &mut App, mode: AutoCloseMode) {
 }
 
 fn tab_deferred(app: &App, id: TabId) -> bool {
-    app.tab_index(id)
-        .is_some_and(|index| app.tabs[index].transcript_snapshot().auto_close_deferred())
+    app.tabs.is_auto_close_deferred(id)
 }
 
 /// Spawns a subagent and delivers the manager's terminal `Finished` event.

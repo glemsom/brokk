@@ -19,7 +19,6 @@
 pub mod attachments;
 pub mod autocomplete;
 pub mod composer;
-pub mod controller;
 pub mod effects;
 pub mod frame;
 pub mod graphics;
@@ -59,7 +58,7 @@ use crate::attachment::{self, Attachment, AttachmentOrigin, KittyClipboardAssemb
 use crate::config::{AutoCloseMode, Config, GraphicsMode};
 use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
-use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
+use crate::subagent::{JobState, SubagentTabInfo, SubagentUiEvent};
 use crate::tui::attachments::AttachmentDraft;
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::Composer;
@@ -70,7 +69,7 @@ use crate::tui::mission::ToastStack;
 use crate::tui::selection::{Position, Selection};
 use crate::tui::skill_picker::SkillPicker;
 use crate::tui::tab_session::{TabEventStatus, TabSession, TabTelemetry};
-use crate::tui::tabs::{CloseRequest, RemovedTab, TabRegistry};
+use crate::tui::tabs::{AutoCloseOutcome, CloseRequest, RemovedTab, TabRegistry};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
     Hitbox, HitboxAction, LinkTarget, TranscriptArtifact, TranscriptRow, PRIORITY_TRANSCRIPT,
@@ -89,6 +88,13 @@ pub struct SkillInvocation {
     pub session_id: String,
     pub name: String,
     pub source: String,
+}
+
+/// A subagent that reached a terminal state, for out-of-band notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedSubagent {
+    pub name: String,
+    pub failed: bool,
 }
 
 /// Everything the TUI needs from the rest of the program.
@@ -144,15 +150,6 @@ impl TabId {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
-}
-
-/// How a tab removal treats toasts that target the removed tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Dismiss {
-    /// Drop the tab's completion toasts (manual close).
-    Toasts,
-    /// Keep them alive; a click falls back to main (auto-close).
-    Keep,
 }
 
 const WHEEL_SCROLL_ROWS: isize = 3;
@@ -930,10 +927,16 @@ impl App {
     /// its turn is cancelled, and it is removed by [`Self::apply_agent_event`]
     /// when the turn settles. The main tab is never closable.
     pub fn close_tab(&mut self, id: TabId) {
-        match self.tabs.request_close(id) {
-            CloseRequest::Unknown | CloseRequest::AlreadyClosing => {}
+        let request = self.tabs.request_close(id);
+        self.apply_close_request(id, request);
+    }
+
+    fn apply_close_request(&mut self, id: TabId, request: CloseRequest) -> bool {
+        match request {
+            CloseRequest::Unknown | CloseRequest::AlreadyClosing => false,
             CloseRequest::MainProtected => {
                 self.set_status("main tab cannot be closed", Duration::from_secs(3));
+                false
             }
             CloseRequest::Cancelled { name, active } => {
                 self.dismiss_tab_toasts(id);
@@ -944,9 +947,11 @@ impl App {
                     format!("closing {name} when its turn ends…"),
                     Duration::from_secs(4),
                 );
+                false
             }
             CloseRequest::Removed(removed) => {
-                self.apply_tab_removal(*removed, Dismiss::Toasts);
+                self.apply_tab_removal(*removed);
+                true
             }
         }
     }
@@ -954,23 +959,13 @@ impl App {
     /// Closes every settled subagent tab, leaving main and running tabs alone.
     /// Returns how many tabs were removed.
     pub fn close_finished_tabs(&mut self) -> usize {
-        let ids: Vec<TabId> = self
-            .tabs
-            .iter()
-            .filter(|tab| {
-                let snapshot = tab.transcript_snapshot();
-                snapshot.is_subagent() && !snapshot.is_running()
-            })
-            .map(|tab| tab.id)
-            .collect();
-        let before = self.tabs.len();
-        for id in ids {
-            // Same close policy as Ctrl+W/mission control; a tab that becomes
-            // running between the snapshot and this call is cancelled instead
-            // of being removed underneath live work.
-            self.close_tab(id);
+        let requests = self.tabs.close_finished_subagent_tabs();
+        let mut closed = 0;
+        for (id, request) in requests {
+            if self.apply_close_request(id, request) {
+                closed += 1;
+            }
         }
-        let closed = before.saturating_sub(self.tabs.len());
         if closed > 0 {
             self.set_status(
                 format!("closed {closed} finished subagent tab(s)"),
@@ -992,25 +987,15 @@ impl App {
     /// it are ignored. The main tab is never removed here.
     #[cfg(test)]
     pub(crate) fn remove_tab(&mut self, id: TabId) -> Option<AgentTab> {
-        self.remove_tab_with(id, Dismiss::Toasts)
-    }
-
-    /// Removes a tab, optionally keeping toasts that target it.
-    ///
-    /// Auto-close keeps the completion toast alive so the user can still see
-    /// what finished; clicking it then falls back to the main tab. Manual
-    /// closes discard the tab's toasts as before.
-    pub(crate) fn remove_tab_with(&mut self, id: TabId, dismiss: Dismiss) -> Option<AgentTab> {
         let removed = self.tabs.remove(id)?;
-        Some(self.apply_tab_removal(removed, dismiss))
+        Some(self.apply_tab_removal(removed))
     }
 
     /// Applies the view-local side effects of a tab the registry removed.
-    fn apply_tab_removal(&mut self, removed: RemovedTab, dismiss: Dismiss) -> AgentTab {
+    fn apply_tab_removal(&mut self, removed: RemovedTab) -> AgentTab {
         let id = removed.tab.id;
-        match dismiss {
-            Dismiss::Toasts => self.dismiss_tab_toasts(id),
-            Dismiss::Keep => {}
+        if !removed.keep_toasts {
+            self.dismiss_tab_toasts(id);
         }
         self.frame
             .mission_card_rects
@@ -1677,9 +1662,7 @@ impl App {
         // Only an accepted turn means the tab is not finished. A rejected
         // follow-up (bad image/vision off) leaves any deferred auto-close and
         // cancelled marker intact.
-        if let Some(tab) = self.tabs.tab_mut(id) {
-            tab.session_mut().clear_auto_close_deferral();
-        }
+        self.tabs.clear_auto_close_deferral(id);
         for attachment in &attachments {
             let _ = self
                 .deps
@@ -1770,7 +1753,7 @@ impl App {
                 // The cancelled turn or compaction settled: remove the tab now
                 // and skip the normal completion path so no queued follow-up
                 // can be dispatched.
-                self.apply_tab_removal(removed, Dismiss::Toasts);
+                self.apply_tab_removal(removed);
                 return;
             }
         }
@@ -1812,6 +1795,297 @@ impl App {
         {
             self.consider_auto_close(id);
         }
+    }
+
+    /// Persists and applies a settings config without resetting the session.
+    ///
+    /// The sandbox is rebuilt only when a field baked into it at
+    /// construction changed (writable paths, forwarding, agent socket), and
+    /// the main runtime's stable system prompt and sandbox are pointed at the
+    /// new environment for its next turn. Subagent tabs are spawn-frozen: they
+    /// keep the sandbox and system prompt they were created with. Provider,
+    /// model, and context settings are read from the shared config at each
+    /// turn start, so only the shared `Arc<RwLock<Config>>` needs updating for
+    /// them to take effect.
+    pub(crate) fn save_settings(&mut self, config: Config) {
+        let extras_changed = {
+            let current = self
+                .deps
+                .config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Every field is baked into the sandbox at construction, so a
+            // change to any of them requires a rebuild.
+            current.sandbox.extra_writable_paths != config.sandbox.extra_writable_paths
+                || current.sandbox.forward_ssh_agent != config.sandbox.forward_ssh_agent
+                || current.sandbox.ssh_agent_socket != config.sandbox.ssh_agent_socket
+                || current.sandbox.forward_keyring != config.sandbox.forward_keyring
+                || current.sandbox.keyring_bus_address != config.sandbox.keyring_bus_address
+                || current.sandbox.shadow_ssh_config != config.sandbox.shadow_ssh_config
+        };
+
+        let new_sandbox = if extras_changed {
+            let posture = if self.deps.sandbox_posture == Posture::Unsafe.label() {
+                Posture::Unsafe
+            } else {
+                Posture::Bubblewrap
+            };
+            match Sandbox::with_posture(
+                &config,
+                &self.deps.workspace,
+                self.deps.session.dir(),
+                posture,
+            ) {
+                Ok(sandbox) => Some(sandbox),
+                Err(error) => {
+                    let message = format!("cannot apply sandbox settings: {error:#}");
+                    if let Some(settings) = self.input.settings.as_mut() {
+                        settings.set_error(message.clone());
+                    }
+                    self.set_status(message, Duration::from_secs(6));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(error) = persist_config(&config, self.deps.config_path.as_ref()) {
+            let message = format!("could not save config: {error:#}");
+            if let Some(settings) = self.input.settings.as_mut() {
+                settings.set_error(message.clone());
+            }
+            self.set_status(message, Duration::from_secs(6));
+            return;
+        }
+
+        *self
+            .deps
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
+        if config.subagent_auto_close == AutoCloseMode::Off {
+            self.tabs.clear_auto_close_deferrals();
+        }
+        if let Some(sandbox) = new_sandbox {
+            self.deps.sandbox = Arc::new(sandbox);
+        }
+        // Re-derive the rail's forwarding indicators from the sandbox that now
+        // governs execution: the same rebuilt sandbox the agent runs bash
+        // through, so the rail can never disagree with the mount and
+        // environment passed to bwrap.
+        self.trust.ssh_forwarding = self.deps.sandbox.forwards_ssh_agent();
+        self.trust.keyring_forwarding = self.deps.sandbox.forwards_keyring();
+        // Rebuild only from workspace/sandbox: the stable system
+        // prompt never embeds project instructions or the skills catalog.
+        self.deps.system_prompt = crate::prompt::system_prompt(
+            &self.deps.workspace,
+            &self.deps.sandbox,
+            &self.deps.session.context_path(),
+        );
+
+        if let Some(main) = self.tabs.main_mut() {
+            if let Some(runtime) = main.session_mut().runtime_mut() {
+                runtime.update_session(self.deps.sandbox.clone(), self.deps.system_prompt.clone());
+            }
+        }
+
+        // Main's rail telemetry follows the saved config immediately (the next
+        // turn picks it up). Subagent tabs keep their spawn-frozen values.
+        if let Some(main) = self.tabs.main_mut() {
+            main.session_mut().update_limits(
+                config.provider.model.clone(),
+                config.provider.context_window,
+                config.session_turn_cap,
+            );
+        }
+        self.input.settings = None;
+        self.set_status(
+            "✔ settings saved — provider/model apply to the next turn",
+            Duration::from_secs(4),
+        );
+    }
+
+    /// Takes the prompts whose turns became due, for the event loop to start.
+    pub fn drain_pending_dispatches(&mut self) -> Vec<(TabId, QueuedMessage)> {
+        self.tabs.take_pending_dispatches()
+    }
+
+    /// Starts every due queued turn, restoring the queue entry on failure.
+    ///
+    /// Targets are resolved by stable identity at dispatch time. A queued
+    /// message for a tab removed in the meantime is dropped safely.
+    pub(crate) fn dispatch_pending(&mut self, ui_tx: &mpsc::UnboundedSender<(TabId, AgentEvent)>) {
+        for (id, message) in self.drain_pending_dispatches() {
+            if let Err(error) = self.start_turn_in_with_attachments(
+                id,
+                message.text.clone(),
+                message.attachments.clone(),
+                ui_tx,
+            ) {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.session_mut().requeue_front(message);
+                }
+                self.apply_agent_event(id, AgentEvent::Error(error.to_string()));
+            }
+        }
+    }
+
+    /// Applies one bridge event from the subagent manager.
+    ///
+    /// A spawned job becomes a tab after `main`; its runtime is the job's own,
+    /// so `start_turn_in` and the per-tab queue work unchanged. Job events are
+    /// routed through the same [`Self::apply_agent_event`] path as the main
+    /// agent, so markdown/tool/error rendering is identical.
+    pub fn apply_subagent_event(&mut self, event: SubagentUiEvent) -> Option<FinishedSubagent> {
+        match event {
+            SubagentUiEvent::Spawned(info) => {
+                self.add_subagent_tab(info);
+                None
+            }
+            SubagentUiEvent::Event { id, event } => {
+                if let Some(tab_id) = self.tabs.job_tab(&id) {
+                    self.apply_agent_event(tab_id, event);
+                }
+                None
+            }
+            SubagentUiEvent::Finished { id, state } => {
+                let tab_id = self.tabs.job_tab(&id)?;
+                if let Some(removed) = self.tabs.remove_if_closing(tab_id) {
+                    // A close requested while this job was running wins over
+                    // its finish marker and toast.
+                    self.apply_tab_removal(removed);
+                    return None;
+                }
+                let terminal = self
+                    .tabs
+                    .tab_mut(tab_id)?
+                    .session_mut()
+                    .note_job_state(state);
+                let name = self
+                    .tabs
+                    .tab(tab_id)?
+                    .transcript_snapshot()
+                    .name
+                    .to_string();
+                if self.tabs.is_active(tab_id) {
+                    self.set_status(
+                        format!("subagent {name} {}", state.as_str()),
+                        Duration::from_secs(3),
+                    );
+                }
+                // Completion and failure raise a capped, clickable toast.
+                // Running finishes are not a terminal transition.
+                let finished = match state {
+                    JobState::Done => {
+                        self.raise_subagent_toast(tab_id, false);
+                        Some(FinishedSubagent {
+                            name,
+                            failed: false,
+                        })
+                    }
+                    JobState::Failed => {
+                        self.raise_subagent_toast(tab_id, true);
+                        Some(FinishedSubagent { name, failed: true })
+                    }
+                    JobState::Running => None,
+                };
+                // Toast/notification paths have already run; closing the tab
+                // now keeps its completion toast alive for the fallback.
+                if terminal {
+                    self.consider_auto_close(tab_id);
+                }
+                finished
+            }
+        }
+    }
+
+    /// Emits the optional desktop notification for a finished subagent.
+    ///
+    /// The in-app toast is always raised; this only adds the out-of-band
+    /// notification path, gated by focus, settings, and the shared rate limit.
+    pub fn notify_subagent_finished(
+        &mut self,
+        finished: &FinishedSubagent,
+        effects: &mut effects::Effects,
+        now: Instant,
+    ) -> bool {
+        self.terminal_chrome.notify_subagent_finished(
+            finished.name.clone(),
+            finished.failed,
+            effects,
+            now,
+        )
+    }
+
+    fn add_subagent_tab(&mut self, info: SubagentTabInfo) {
+        let (_, job_id) = self.tabs.push_subagent(info);
+        self.set_status(
+            format!("subagent {} spawned", job_id),
+            Duration::from_secs(3),
+        );
+    }
+
+    fn subagent_auto_close_mode(&self) -> AutoCloseMode {
+        self.deps
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .subagent_auto_close
+    }
+
+    /// Applies the live auto-close policy to one settled tab.
+    pub(crate) fn consider_auto_close(&mut self, id: TabId) {
+        let mode = self.subagent_auto_close_mode();
+        let outcome = self.tabs.consider_auto_close(id, mode);
+        self.apply_auto_close_outcome(outcome);
+    }
+
+    /// Closes deferred tabs once the user has activated another tab.
+    pub(crate) fn close_deferred_auto_closes(&mut self, newly_active: TabId) {
+        let mode = self.subagent_auto_close_mode();
+        for outcome in self.tabs.close_deferred_auto_closes(newly_active, mode) {
+            self.apply_auto_close_outcome(outcome);
+        }
+    }
+
+    fn apply_auto_close_outcome(&mut self, outcome: AutoCloseOutcome) {
+        match outcome {
+            AutoCloseOutcome::None => {}
+            AutoCloseOutcome::Deferred { name } => {
+                self.set_status(
+                    format!("{name} finished · closes when you switch tabs"),
+                    Duration::from_secs(4),
+                );
+            }
+            AutoCloseOutcome::Removed(removed) => {
+                let tab = self.apply_tab_removal(*removed);
+                let name = tab.transcript_snapshot().name.to_string();
+                self.set_status(
+                    format!("auto-closed {name} · result stays available to main"),
+                    Duration::from_secs(3),
+                );
+            }
+        }
+    }
+}
+
+/// Persists config without stalling the async TUI event loop.
+///
+/// The write is tiny, but `block_in_place` keeps it off the reactor thread on
+/// the multi-thread runtime. Tests and sync callers (no runtime, or a
+/// current-thread runtime where `block_in_place` panics) write directly.
+fn persist_config(config: &Config, path: Option<&PathBuf>) -> crate::error::Result<()> {
+    let save = || match path {
+        Some(path) => config.save_to(path),
+        None => config.save(),
+    };
+
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(save)
+        }
+        _ => save(),
     }
 }
 
@@ -3176,5 +3450,7 @@ fn skill_block_body(skill: &Skill) -> String {
     body
 }
 
+#[cfg(test)]
+mod controller_tests;
 #[cfg(test)]
 mod tests;

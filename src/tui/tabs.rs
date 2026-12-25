@@ -16,8 +16,9 @@ use std::slice;
 
 use tokio::sync::oneshot;
 
+use crate::config::AutoCloseMode;
 use crate::subagent::SubagentTabInfo;
-use crate::tui::tab_session::QueuedMessage;
+use crate::tui::tab_session::{QueuedMessage, TabStatus};
 use crate::tui::{AgentTab, TabId};
 
 /// The result of activating a tab position.
@@ -29,12 +30,39 @@ pub struct Activated {
     pub switched: bool,
 }
 
-/// A tab removed by [`TabRegistry::remove`].
+/// A tab removed by [`TabRegistry::remove`] or an auto-close outcome.
 pub struct RemovedTab {
     pub tab: AgentTab,
     /// True when the removed tab was active, so the caller must reset the
     /// per-view state for the newly selected survivor.
     pub active_changed: bool,
+    /// True when the removal came from auto-close, so the tab's completion
+    /// toast stays available and falls back to main when clicked.
+    pub keep_toasts: bool,
+}
+
+/// Eligibility disposition for the subagent auto-close policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoCloseDisposition {
+    /// Main, running, or non-terminal tabs keep any existing deferral state.
+    Inapplicable,
+    /// Policy/queue state disqualifies the tab; clear any deferral.
+    Disqualified,
+    /// Eligible, but the tab is active: defer until the user switches away.
+    Deferred,
+    /// Eligible and inactive: remove the tab now.
+    CloseNow,
+}
+
+/// The result of one registry-owned auto-close evaluation.
+pub enum AutoCloseOutcome {
+    /// Nothing observable changed (inapplicable, disqualified, already
+    /// deferred, or already gone).
+    None,
+    /// The tab is eligible but active; its close waits for a tab switch.
+    Deferred { name: String },
+    /// The tab was removed now; completion toasts targeting it survive.
+    Removed(Box<RemovedTab>),
 }
 
 /// The outcome of [`TabRegistry::request_close`].
@@ -63,6 +91,7 @@ pub struct TabRegistry {
     active: usize,
     subagent_tabs: HashMap<String, TabId>,
     closing_tabs: HashSet<TabId>,
+    auto_close_deferred: HashSet<TabId>,
     pending_dispatches: Vec<(TabId, QueuedMessage)>,
     compact_replies: HashMap<TabId, PendingCompactReply>,
 }
@@ -74,6 +103,7 @@ impl TabRegistry {
             active: 0,
             subagent_tabs: HashMap::new(),
             closing_tabs: HashSet::new(),
+            auto_close_deferred: HashSet::new(),
             pending_dispatches: Vec::new(),
             compact_replies: HashMap::new(),
         }
@@ -165,9 +195,124 @@ impl TabRegistry {
     }
 
     pub fn clear_auto_close_deferrals(&mut self) {
-        for tab in &mut self.tabs {
-            tab.session_mut().clear_auto_close_deferral();
+        self.auto_close_deferred.clear();
+    }
+
+    pub fn clear_auto_close_deferral(&mut self, id: TabId) {
+        self.auto_close_deferred.remove(&id);
+    }
+
+    pub fn is_auto_close_deferred(&self, id: TabId) -> bool {
+        self.auto_close_deferred.contains(&id)
+    }
+
+    fn auto_close_disposition(&self, id: TabId, mode: AutoCloseMode) -> AutoCloseDisposition {
+        let Some(tab) = self.tab(id) else {
+            return AutoCloseDisposition::Inapplicable;
+        };
+        let snapshot = tab.transcript_snapshot();
+        if mode == AutoCloseMode::Off {
+            return AutoCloseDisposition::Disqualified;
         }
+        if snapshot.is_main() || snapshot.is_running() {
+            return AutoCloseDisposition::Inapplicable;
+        }
+        if !matches!(snapshot.status, TabStatus::Done | TabStatus::Failed) {
+            return AutoCloseDisposition::Inapplicable;
+        }
+        if snapshot.has_queued_messages() || snapshot.has_pending_dispatch() {
+            return AutoCloseDisposition::Disqualified;
+        }
+        let successful = snapshot.status == TabStatus::Done && !snapshot.is_interrupted();
+        if !mode.should_close(successful) {
+            return AutoCloseDisposition::Disqualified;
+        }
+        if self.is_active(id) {
+            AutoCloseDisposition::Deferred
+        } else {
+            AutoCloseDisposition::CloseNow
+        }
+    }
+
+    /// Evaluates the live auto-close policy for one settled tab.
+    ///
+    /// An active eligible tab is deferred until the user switches away, while
+    /// an inactive eligible tab is removed immediately with its completion
+    /// toast preserved. A disqualified tab clears any earlier deferral; an
+    /// inapplicable tab leaves deferral state untouched.
+    pub fn consider_auto_close(&mut self, id: TabId, mode: AutoCloseMode) -> AutoCloseOutcome {
+        match self.auto_close_disposition(id, mode) {
+            AutoCloseDisposition::Inapplicable => AutoCloseOutcome::None,
+            AutoCloseDisposition::Disqualified => {
+                self.auto_close_deferred.remove(&id);
+                AutoCloseOutcome::None
+            }
+            AutoCloseDisposition::Deferred => {
+                let Some(name) = self
+                    .tab(id)
+                    .map(|tab| tab.transcript_snapshot().name.to_string())
+                else {
+                    return AutoCloseOutcome::None;
+                };
+                if self.auto_close_deferred.insert(id) {
+                    AutoCloseOutcome::Deferred { name }
+                } else {
+                    AutoCloseOutcome::None
+                }
+            }
+            AutoCloseDisposition::CloseNow => {
+                self.auto_close_deferred.remove(&id);
+                match self.remove(id) {
+                    Some(mut removed) => {
+                        removed.keep_toasts = true;
+                        AutoCloseOutcome::Removed(Box::new(removed))
+                    }
+                    None => AutoCloseOutcome::None,
+                }
+            }
+        }
+    }
+
+    /// Closes deferred tabs once the user has activated another tab. The live
+    /// policy is re-checked per tab so turning auto-close off cancels pending
+    /// closes by clearing their deferrals.
+    pub fn close_deferred_auto_closes(
+        &mut self,
+        newly_active: TabId,
+        mode: AutoCloseMode,
+    ) -> Vec<AutoCloseOutcome> {
+        let deferred: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.id != newly_active && self.auto_close_deferred.contains(&tab.id))
+            .map(|tab| tab.id)
+            .collect();
+        let mut outcomes = Vec::new();
+        for id in deferred {
+            match self.consider_auto_close(id, mode) {
+                AutoCloseOutcome::None => {}
+                outcome => outcomes.push(outcome),
+            }
+        }
+        outcomes
+    }
+
+    /// Requests closing every settled subagent tab, leaving main and running
+    /// tabs alone. The caller applies each close request through the same
+    /// path as a manual close so cancellation and removal stay consistent.
+    pub fn close_finished_subagent_tabs(&mut self) -> Vec<(TabId, CloseRequest)> {
+        let ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                let snapshot = tab.transcript_snapshot();
+                snapshot.is_subagent() && !snapshot.is_running()
+            })
+            .map(|tab| tab.id)
+            .collect();
+        ids.into_iter()
+            .map(|id| (id, self.request_close(id)))
+            .collect()
     }
 
     /// Marks the target session dispatch-pending (when its tab still exists)
@@ -342,6 +487,7 @@ impl TabRegistry {
         let tab = self.tabs.remove(index);
         self.subagent_tabs.retain(|_, tab_id| *tab_id != id);
         self.closing_tabs.remove(&id);
+        self.auto_close_deferred.remove(&id);
         self.pending_dispatches.retain(|(target, _)| *target != id);
         if let Some(pending) = self.compact_replies.remove(&id) {
             let _ = pending.reply.send(Err(
@@ -363,6 +509,7 @@ impl TabRegistry {
         Some(RemovedTab {
             tab,
             active_changed,
+            keep_toasts: false,
         })
     }
 }
@@ -773,5 +920,254 @@ mod tests {
         assert!(tabs.tab(id).is_some());
         assert_eq!(tabs.job_tab("job-1"), Some(id));
         assert!(tabs.pending_dispatches().is_empty());
+    }
+
+    fn done_sub(name: &str) -> AgentTab {
+        let mut tab = sub(name);
+        tab.session_mut().set_status(TabStatus::Done);
+        tab
+    }
+
+    fn failed_sub(name: &str) -> AgentTab {
+        let mut tab = sub(name);
+        tab.session_mut().record_error("boom");
+        tab
+    }
+
+    #[test]
+    fn auto_close_disposition_covers_main_running_terminal_queue_and_interruption() {
+        let mut tabs = TabRegistry::new(main());
+        let main_id = tabs.active_id().unwrap();
+        tabs.tab_mut(main_id)
+            .unwrap()
+            .session_mut()
+            .set_status(TabStatus::Done);
+        assert!(matches!(
+            tabs.consider_auto_close(main_id, AutoCloseMode::All),
+            AutoCloseOutcome::None
+        ));
+        assert!(tabs.tab(main_id).is_some());
+
+        let mut running = sub("running");
+        let cancel = CancellationToken::new();
+        running
+            .session_mut()
+            .admit_turn(cancel.clone(), Instant::now());
+        let running_id = tabs.push(running);
+        assert!(matches!(
+            tabs.consider_auto_close(running_id, AutoCloseMode::All),
+            AutoCloseOutcome::None
+        ));
+        assert!(tabs.tab(running_id).is_some());
+        assert!(!cancel.is_cancelled());
+
+        let done_id = tabs.push(done_sub("done"));
+        match tabs.consider_auto_close(done_id, AutoCloseMode::All) {
+            AutoCloseOutcome::Removed(removed) => {
+                assert!(removed.keep_toasts);
+                assert_eq!(removed.tab.id, done_id);
+            }
+            _ => panic!("expected inactive done tab to close immediately"),
+        }
+        assert!(tabs.tab(done_id).is_none());
+
+        let pending_id = tabs.push(done_sub("pending"));
+        tabs.queue_dispatch(pending_id, QueuedMessage::text("queued dispatch"));
+        assert!(matches!(
+            tabs.consider_auto_close(pending_id, AutoCloseMode::All),
+            AutoCloseOutcome::None
+        ));
+        assert!(tabs.tab(pending_id).is_some());
+
+        let queued_id = tabs.push(done_sub("queued"));
+        tabs.tab_mut(queued_id)
+            .unwrap()
+            .session_mut()
+            .queue_message(QueuedMessage::text("follow up"));
+        assert!(matches!(
+            tabs.consider_auto_close(queued_id, AutoCloseMode::All),
+            AutoCloseOutcome::None
+        ));
+        assert!(tabs.tab(queued_id).is_some());
+
+        let failed_id = tabs.push(failed_sub("failed"));
+        assert!(matches!(
+            tabs.consider_auto_close(failed_id, AutoCloseMode::Successful),
+            AutoCloseOutcome::None
+        ));
+        assert!(tabs.tab(failed_id).is_some());
+        match tabs.consider_auto_close(failed_id, AutoCloseMode::All) {
+            AutoCloseOutcome::Removed(removed) => assert_eq!(removed.tab.id, failed_id),
+            _ => panic!("expected inactive failed tab to close under All"),
+        }
+
+        let mut interrupted = sub("interrupted");
+        interrupted
+            .session_mut()
+            .admit_turn(CancellationToken::new(), Instant::now());
+        assert!(interrupted.session_mut().interrupt_turn());
+        interrupted
+            .session_mut()
+            .apply_event(crate::agent::AgentEvent::Done, Instant::now(), None);
+        let interrupted_id = tabs.push(interrupted);
+        assert!(matches!(
+            tabs.consider_auto_close(interrupted_id, AutoCloseMode::Successful),
+            AutoCloseOutcome::None
+        ));
+        assert!(tabs.tab(interrupted_id).is_some());
+        match tabs.consider_auto_close(interrupted_id, AutoCloseMode::All) {
+            AutoCloseOutcome::Removed(removed) => assert_eq!(removed.tab.id, interrupted_id),
+            _ => panic!("expected interrupted tab to close under All"),
+        }
+    }
+
+    #[test]
+    fn auto_close_off_disqualifies_and_clears_deferrals() {
+        let mut tabs = TabRegistry::new(main());
+        let id = tabs.push(done_sub("worker"));
+        assert!(matches!(
+            tabs.consider_auto_close(id, AutoCloseMode::Off),
+            AutoCloseOutcome::None
+        ));
+        assert!(tabs.tab(id).is_some());
+
+        assert!(tabs.activate_id(id).unwrap().switched);
+        match tabs.consider_auto_close(id, AutoCloseMode::All) {
+            AutoCloseOutcome::Deferred { name } => assert_eq!(name, "worker"),
+            _ => panic!("expected active eligible tab to defer"),
+        }
+        assert!(tabs.is_auto_close_deferred(id));
+        assert!(matches!(
+            tabs.consider_auto_close(id, AutoCloseMode::Off),
+            AutoCloseOutcome::None
+        ));
+        assert!(!tabs.is_auto_close_deferred(id));
+        assert!(tabs.tab(id).is_some());
+    }
+
+    #[test]
+    fn auto_close_defers_only_on_first_consideration_and_clears_on_demand() {
+        let mut tabs = TabRegistry::new(main());
+        let id = tabs.push(done_sub("worker"));
+        tabs.activate_id(id);
+
+        match tabs.consider_auto_close(id, AutoCloseMode::Successful) {
+            AutoCloseOutcome::Deferred { name } => assert_eq!(name, "worker"),
+            _ => panic!("expected first consideration to defer"),
+        }
+        assert!(tabs.is_auto_close_deferred(id));
+        assert!(matches!(
+            tabs.consider_auto_close(id, AutoCloseMode::Successful),
+            AutoCloseOutcome::None
+        ));
+
+        tabs.clear_auto_close_deferral(id);
+        assert!(!tabs.is_auto_close_deferred(id));
+        assert!(matches!(
+            tabs.consider_auto_close(id, AutoCloseMode::Successful),
+            AutoCloseOutcome::Deferred { .. }
+        ));
+        tabs.clear_auto_close_deferrals();
+        assert!(!tabs.is_auto_close_deferred(id));
+    }
+
+    #[test]
+    fn disqualifying_a_deferred_tab_clears_deferral_but_inapplicable_keeps_it() {
+        let mut tabs = TabRegistry::new(main());
+        let id = tabs.push(done_sub("worker"));
+        tabs.activate_id(id);
+        assert!(matches!(
+            tabs.consider_auto_close(id, AutoCloseMode::All),
+            AutoCloseOutcome::Deferred { .. }
+        ));
+
+        tabs.tab_mut(id)
+            .unwrap()
+            .session_mut()
+            .admit_turn(CancellationToken::new(), Instant::now());
+        assert!(matches!(
+            tabs.consider_auto_close(id, AutoCloseMode::All),
+            AutoCloseOutcome::None
+        ));
+        assert!(
+            tabs.is_auto_close_deferred(id),
+            "running tab is inapplicable and keeps deferral state"
+        );
+
+        let queued_id = tabs.push(done_sub("queued"));
+        tabs.activate_id(queued_id);
+        assert!(matches!(
+            tabs.consider_auto_close(queued_id, AutoCloseMode::All),
+            AutoCloseOutcome::Deferred { .. }
+        ));
+        tabs.tab_mut(queued_id)
+            .unwrap()
+            .session_mut()
+            .queue_message(QueuedMessage::text("follow up"));
+        assert!(matches!(
+            tabs.consider_auto_close(queued_id, AutoCloseMode::All),
+            AutoCloseOutcome::None
+        ));
+        assert!(!tabs.is_auto_close_deferred(queued_id));
+    }
+
+    #[test]
+    fn close_deferred_auto_closes_closes_switched_away_tab_and_off_cancels() {
+        let mut tabs = TabRegistry::new(main());
+        let main_id = tabs.active_id().unwrap();
+        let id = tabs.push(done_sub("worker"));
+        tabs.activate_id(id);
+        assert!(matches!(
+            tabs.consider_auto_close(id, AutoCloseMode::All),
+            AutoCloseOutcome::Deferred { .. }
+        ));
+        assert!(tabs
+            .close_deferred_auto_closes(id, AutoCloseMode::All)
+            .is_empty());
+
+        tabs.activate_id(main_id);
+        let outcomes = tabs.close_deferred_auto_closes(main_id, AutoCloseMode::All);
+        assert_eq!(outcomes.len(), 1);
+        match &outcomes[0] {
+            AutoCloseOutcome::Removed(removed) => {
+                assert_eq!(removed.tab.id, id);
+                assert!(removed.keep_toasts);
+            }
+            _ => panic!("expected deferred tab to be removed"),
+        }
+        assert!(tabs.tab(id).is_none());
+
+        let id = tabs.push(done_sub("worker"));
+        tabs.activate_id(id);
+        assert!(matches!(
+            tabs.consider_auto_close(id, AutoCloseMode::All),
+            AutoCloseOutcome::Deferred { .. }
+        ));
+        tabs.activate_id(main_id);
+        assert!(tabs
+            .close_deferred_auto_closes(main_id, AutoCloseMode::Off)
+            .is_empty());
+        assert!(tabs.tab(id).is_some());
+        assert!(!tabs.is_auto_close_deferred(id));
+    }
+
+    #[test]
+    fn close_finished_subagent_tabs_leaves_main_and_running_tabs_alone() {
+        let mut tabs = TabRegistry::new(main());
+        let main_id = tabs.active_id().unwrap();
+        let finished = tabs.push(done_sub("finished"));
+        let mut running = sub("running");
+        running
+            .session_mut()
+            .admit_turn(CancellationToken::new(), Instant::now());
+        let running_id = tabs.push(running);
+
+        let requests = tabs.close_finished_subagent_tabs();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, finished);
+        assert!(matches!(requests[0].1, CloseRequest::Removed(_)));
+        assert!(tabs.tab(finished).is_none());
+        assert_eq!(tabs.tab(main_id).map(|tab| tab.id), Some(main_id));
+        assert!(tabs.tab(running_id).is_some());
     }
 }
