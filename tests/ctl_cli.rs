@@ -70,8 +70,9 @@ impl CtlHandler for SubagentMockCtl {
         Ok(json!({ "notified": true }))
     }
 
-    async fn subagent_spawn(&self, _prompt: String) -> CtlResult<Value> {
-        Ok(json!({ "id": "job-7", "name": "do the thing", "role": "subagent" }))
+    async fn subagent_spawn(&self, _prompt: String, name: Option<String>) -> CtlResult<Value> {
+        let name = name.unwrap_or_else(|| "do the thing".to_string());
+        Ok(json!({ "id": "job-7", "name": name, "role": "subagent" }))
     }
 
     async fn subagent_wait(&self, id: String) -> CtlResult<Value> {
@@ -287,6 +288,27 @@ fn subagent_cli_prints_id_status_and_final_answer() {
         .assert()
         .success()
         .stdout(predicate::str::contains("job-7"));
+
+    fixture
+        .command()
+        .args([
+            "ctl",
+            "subagent",
+            "--name",
+            "Do the thing",
+            "--prompt",
+            "do the thing",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("job-7"));
+
+    fixture
+        .command()
+        .args(["ctl", "subagent", "--name", "Orphan"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("requires --prompt"));
 
     fixture
         .command()

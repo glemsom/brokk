@@ -2582,6 +2582,13 @@ cannot cover it.
   `set_skill_catalog` and deliver an independent update note at their next turn
   boundary. The server for a subagent's socket rejects `subagent` (depth 1).
   At most `subagent_max_concurrent_jobs` (default 4) run in parallel.
+- `subagent --name <title> --prompt <p>` lets the model supply a short
+  user-facing job title; `--name` requires `--prompt` and is omitted from the
+  wire params when absent. The manager normalizes a supplied title (first
+  non-empty line, control characters stripped, trimmed, capped at 40 chars with
+  an ellipsis) and falls back to `derive_name` (first four prompt words) when it
+  is missing or blank. The resolved name is fixed at spawn and used by tabs,
+  mission cards, toasts, notifications, and status output.
 - `subagent --wait` blocks up to the bash call timeout; Esc kills the wait,
   not the job. A failed job's wait is a method error (exit 1) carrying the
   failure message, never a successful empty answer.

@@ -213,9 +213,12 @@ pub async fn dispatch(method: Method, params: &Value, handler: &dyn CtlHandler) 
             (Ok(title), Ok(body)) => handler.notify(title, body).await,
             (Err(error), _) | (_, Err(error)) => Err(error),
         },
-        Method::SubagentSpawn => match string_param(params, "prompt") {
-            Ok(prompt) => handler.subagent_spawn(prompt).await,
-            Err(error) => Err(error),
+        Method::SubagentSpawn => match (
+            string_param(params, "prompt"),
+            optional_string_param(params, "name"),
+        ) {
+            (Ok(prompt), Ok(name)) => handler.subagent_spawn(prompt, name).await,
+            (Err(error), _) | (_, Err(error)) => Err(error),
         },
         Method::SubagentWait => match string_param(params, "id") {
             Ok(id) => handler.subagent_wait(id).await,
@@ -250,6 +253,16 @@ fn string_param(params: &Value, key: &str) -> CtlResult<String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| CtlError::method(format!("missing string parameter: {key}")))
+}
+
+fn optional_string_param(params: &Value, key: &str) -> CtlResult<Option<String>> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(CtlError::method(format!(
+            "parameter {key} must be a string"
+        ))),
+    }
 }
 
 #[cfg(test)]

@@ -68,6 +68,10 @@ pub enum CtlMethod {
         /// Spawn a subagent and print its job id.
         #[arg(long, conflicts_with_all = ["wait", "status"])]
         prompt: Option<String>,
+        /// Short user-facing title for the spawned job (defaults to the
+        /// prompt's opening words).
+        #[arg(long, conflicts_with_all = ["wait", "status"])]
+        name: Option<String>,
         /// Block until the job finishes and print its answer.
         #[arg(long, conflicts_with_all = ["prompt", "status"])]
         wait: Option<String>,
@@ -115,9 +119,13 @@ impl CtlMethod {
             ),
             Self::Subagent {
                 prompt,
+                name,
                 wait,
                 status,
             } => {
+                if name.is_some() && prompt.is_none() {
+                    return Err("subagent --name requires --prompt".to_string());
+                }
                 let selected = [prompt.as_ref(), wait.as_ref(), status.as_ref()]
                     .into_iter()
                     .flatten()
@@ -129,10 +137,11 @@ impl CtlMethod {
                     );
                 }
                 if let Some(prompt) = prompt {
-                    (
-                        "subagent_spawn",
-                        Request::new("subagent_spawn", json!({ "prompt": prompt })),
-                    )
+                    let mut params = json!({ "prompt": prompt });
+                    if let Some(name) = name {
+                        params["name"] = json!(name);
+                    }
+                    ("subagent_spawn", Request::new("subagent_spawn", params))
                 } else if let Some(id) = wait {
                     (
                         "subagent_wait",
@@ -236,6 +245,37 @@ mod tests {
             assert_eq!(prepared.method, method);
             assert_eq!(prepared.request.params, json!({ key: value }));
         }
+    }
+
+    #[test]
+    fn parses_subagent_spawn_with_name() {
+        let prepared = parse(&[
+            "ctl",
+            "subagent",
+            "--name",
+            "Flaky test investigation",
+            "--prompt",
+            "do it",
+        ])
+        .method
+        .unwrap()
+        .prepare()
+        .unwrap();
+        assert_eq!(prepared.method, "subagent_spawn");
+        assert_eq!(
+            prepared.request.params,
+            json!({ "prompt": "do it", "name": "Flaky test investigation" })
+        );
+    }
+
+    #[test]
+    fn subagent_name_requires_prompt() {
+        let error = parse(&["ctl", "subagent", "--name", "Title"])
+            .method
+            .unwrap()
+            .prepare()
+            .unwrap_err();
+        assert!(error.contains("requires --prompt"));
     }
 
     #[test]

@@ -22,7 +22,7 @@ For the internal architecture contract, see
 ## Requirements
 
 - GNU/Linux (Bubblewrap is required for the default sandbox posture).
-- Rust 1.99, `cargo`, and the tools pinned in `devbox.json`; the repository is
+- Rust 1.100, `cargo`, and the tools pinned in `devbox.json`; the repository is
   set up for [Devbox](https://www.jetify.com/devbox):
   `devbox run cargo build --release`.
 - `bwrap` (Bubblewrap) and `xdg-open` (`xdg-utils`) on `PATH` for a sandboxed
@@ -274,7 +274,7 @@ Methods:
 ```text
 brokk ctl open_in_browser <path|url>
 brokk ctl notify --title <t> --body <b>
-brokk ctl subagent --prompt <p> | --wait <id> | --status <id>
+brokk ctl subagent --prompt <p> [--name <title>] | --wait <id> | --status <id>
 brokk ctl skill [--force] <name>
 brokk ctl compact
 ```
@@ -284,10 +284,12 @@ harness unreachable (missing/nonexistent `BROKK_SOCK` or transport failure).
 
 `brokk ctl subagent` jobs run at most `subagent_max_concurrent_jobs` (config, default four) at a time, get their own
 session, socket, config snapshot, prompt, and sandbox, and cannot spawn further
-subagents. `--wait` blocks up to the bash call timeout; Esc cancels the wait,
-not the job. A failed job's wait exits 1 with its failure message. `brokk ctl
-skill` and `brokk ctl compact` operate on the calling session (main or
-subagent) and its own tab.
+subagents. `--name` sets the short title shown in the tab rail, mission cards,
+notifications, and status output; without it the name falls back to the
+prompt's opening words, and a supplied title is fixed at spawn. `--wait` blocks
+up to the bash call timeout; Esc cancels the wait, not the job. A failed job's
+wait exits 1 with its failure message. `brokk ctl skill` and `brokk ctl compact`
+operate on the calling session (main or subagent) and its own tab.
 
 ## Files and logs
 

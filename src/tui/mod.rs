@@ -12780,7 +12780,7 @@ mod tests {
             },
         ));
 
-        let spawned = manager.spawn("keep this result".to_string()).unwrap();
+        let spawned = manager.spawn("keep this result".to_string(), None).unwrap();
         let info = loop {
             match events.recv().await.unwrap() {
                 SubagentUiEvent::Spawned(info) => break info,
@@ -13119,7 +13119,7 @@ mod tests {
             },
         ));
 
-        let first = manager.spawn("first job".to_string()).unwrap();
+        let first = manager.spawn("first job".to_string(), None).unwrap();
         let first_info = loop {
             match events.recv().await.unwrap() {
                 SubagentUiEvent::Spawned(info) => break info,
@@ -13176,7 +13176,7 @@ mod tests {
 
         // A subagent spawned after the rescan starts with the updated catalog
         // in its own initial context, not a stale startup snapshot.
-        let second = manager.spawn("second job".to_string()).unwrap();
+        let second = manager.spawn("second job".to_string(), None).unwrap();
         let second_info = loop {
             match events.recv().await.unwrap() {
                 SubagentUiEvent::Spawned(info) => break info,

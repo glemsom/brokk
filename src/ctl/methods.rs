@@ -96,7 +96,9 @@ pub trait CtlHandler: Send + Sync {
     /// `{"notified": true}`.
     async fn notify(&self, title: String, body: String) -> CtlResult<Value>;
 
-    async fn subagent_spawn(&self, _prompt: String) -> CtlResult<Value> {
+    /// Spawns a background subagent. `name` is an optional short user-facing
+    /// title; when absent or blank the manager derives one from the prompt.
+    async fn subagent_spawn(&self, _prompt: String, _name: Option<String>) -> CtlResult<Value> {
         Err(CtlError::method(
             "subagent spawning is not available in this context",
         ))
@@ -281,7 +283,7 @@ pub fn method_documentation() -> Vec<(String, String)> {
             "Show a desktop notification via the user's session bus.".to_string(),
         ),
         (
-            "subagent --prompt <p> | --wait <id> | --status <id>".to_string(),
+            "subagent --prompt <p> [--name <title>] | --wait <id> | --status <id>".to_string(),
             "Spawn, wait for, or inspect a subagent job.".to_string(),
         ),
         (
@@ -509,7 +511,7 @@ mod tests {
         }
 
         let bare = Bare;
-        assert!(bare.subagent_spawn("p".into()).await.is_err());
+        assert!(bare.subagent_spawn("p".into(), None).await.is_err());
         assert!(bare.subagent_wait("id".into()).await.is_err());
         assert!(bare.subagent_status("id".into()).await.is_err());
         assert!(bare.skill("deploy".into(), false).await.is_err());

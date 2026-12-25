@@ -230,12 +230,20 @@ impl SubagentManager {
 
     /// Spawns a background subagent and returns its id immediately.
     ///
+    /// `name` is an optional short title; blank or missing titles fall back to
+    /// [`derive_name`]. The resolved name is fixed at spawn so tabs, toasts,
+    /// and mission cards refer to the job consistently.
+    ///
     /// Returns a method error when the job limit is reached or when the
     /// subagent's session/socket/sandbox cannot be created.
-    pub fn spawn(&self, prompt: String) -> CtlResult<SpawnedSubagent> {
+    pub fn spawn(&self, prompt: String, name: Option<String>) -> CtlResult<SpawnedSubagent> {
         if prompt.trim().is_empty() {
             return Err(CtlError::method("subagent prompt must not be empty"));
         }
+        let name = match name.as_deref().and_then(normalize_name) {
+            Some(name) => name,
+            None => derive_name(&prompt),
+        };
 
         let config = self
             .params
@@ -313,7 +321,6 @@ impl SubagentManager {
         } = AgentHandleParts::from(handle);
 
         let id = uuid::Uuid::now_v7().to_string();
-        let name = derive_name(&prompt);
         let role = "subagent".to_string();
         let (finished, _) = watch::channel(false);
         let job = Arc::new(Job {
@@ -520,6 +527,8 @@ async fn forward_job(
     }
 }
 
+const MAX_NAME_CHARS: usize = 40;
+
 pub fn derive_name(prompt: &str) -> String {
     let mut name = prompt
         .split_whitespace()
@@ -529,12 +538,28 @@ pub fn derive_name(prompt: &str) -> String {
     if name.is_empty() {
         name = "subagent".to_string();
     }
-    const MAX_CHARS: usize = 28;
-    if name.chars().count() > MAX_CHARS {
-        name = name.chars().take(MAX_CHARS - 1).collect();
-        name.push('…');
+    clip_name(&name)
+}
+
+fn clip_name(name: &str) -> String {
+    if name.chars().count() <= MAX_NAME_CHARS {
+        return name.to_string();
     }
-    name
+    let mut clipped: String = name.chars().take(MAX_NAME_CHARS - 1).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Normalizes a caller-supplied title: first non-empty line, control
+/// characters removed, trimmed, clipped. Returns `None` when nothing remains.
+fn normalize_name(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let cleaned: String = line.chars().filter(|c| !c.is_control()).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(clip_name(cleaned))
 }
 
 /// Delegates every method except `subagent_*` to `inner`.
@@ -562,7 +587,7 @@ impl<H: CtlHandler + ?Sized> CtlHandler for DepthLimited<H> {
         compact(),
     );
 
-    async fn subagent_spawn(&self, _prompt: String) -> CtlResult<Value> {
+    async fn subagent_spawn(&self, _prompt: String, _name: Option<String>) -> CtlResult<Value> {
         Err(depth_error())
     }
 
@@ -601,8 +626,8 @@ impl<H: CtlHandler + ?Sized> CtlHandler for SubagentCtl<H> {
         compact(),
     );
 
-    async fn subagent_spawn(&self, prompt: String) -> CtlResult<Value> {
-        let spawned = self.manager.spawn(prompt)?;
+    async fn subagent_spawn(&self, prompt: String, name: Option<String>) -> CtlResult<Value> {
+        let spawned = self.manager.spawn(prompt, name)?;
         Ok(json!({
             "id": spawned.id,
             "name": spawned.name,
@@ -903,7 +928,7 @@ mod tests {
 
         let spawned = harness
             .manager
-            .spawn("investigate the flaky test".to_string())
+            .spawn("investigate the flaky test".to_string(), None)
             .unwrap();
         assert!(!spawned.id.is_empty());
         assert_eq!(spawned.name, "investigate the flaky test");
@@ -983,7 +1008,7 @@ mod tests {
             session_root: Some(session_root),
         });
 
-        let spawned = manager.spawn("use a skill".to_string()).unwrap();
+        let spawned = manager.spawn("use a skill".to_string(), None).unwrap();
         let socket = spawned.session_dir.join("brokk.sock");
         let response = client::call(&socket, &Request::new("skill", json!({ "name": "deploy" })))
             .await
@@ -1008,12 +1033,63 @@ mod tests {
         manager.cancel_all();
     }
 
+    #[test]
+    fn requested_name_is_normalized_and_blank_falls_back_to_prompt() {
+        assert_eq!(
+            normalize_name("  \n  Flaky test\t investigation \nsecond line"),
+            Some("Flaky test investigation".to_string())
+        );
+        assert_eq!(normalize_name(" \n\t "), None);
+        assert_eq!(normalize_name("\u{7}"), None);
+        assert_eq!(
+            derive_name("  \n  "),
+            "subagent",
+            "an empty prompt still gets a fallback label"
+        );
+        let long = "a".repeat(MAX_NAME_CHARS + 5);
+        let clipped = normalize_name(&long).unwrap();
+        assert_eq!(clipped.chars().count(), MAX_NAME_CHARS);
+        assert!(clipped.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn explicit_name_wins_and_is_fixed_at_spawn() {
+        let gate = Arc::new(Notify::new());
+        let mut harness = Harness::new(Arc::new(GatedProvider { gate: gate.clone() }));
+
+        let spawned = harness
+            .manager
+            .spawn(
+                "please investigate the flaky test in the CI pipeline".to_string(),
+                Some("  Flaky test investigation\nignored".to_string()),
+            )
+            .unwrap();
+        assert_eq!(spawned.name, "Flaky test investigation");
+
+        let tab = harness.drain_spawned().expect("spawned tab");
+        assert_eq!(tab.name, "Flaky test investigation");
+        let status = harness.manager.status(&spawned.id).unwrap();
+        assert_eq!(status.name, "Flaky test investigation");
+
+        let blank = harness
+            .manager
+            .spawn(
+                "investigate the flaky test".to_string(),
+                Some("   ".to_string()),
+            )
+            .unwrap();
+        assert_eq!(blank.name, "investigate the flaky test");
+
+        gate.notify_one();
+        harness.manager.cancel_all();
+    }
+
     #[tokio::test]
     async fn failed_wait_is_a_method_error_with_the_failure_message() {
         let provider = ScriptedProvider::new(vec![Script::Error("model exploded".to_string())]);
         let harness = Harness::new(provider);
 
-        let spawned = harness.manager.spawn("break".to_string()).unwrap();
+        let spawned = harness.manager.spawn("break".to_string(), None).unwrap();
         let error = harness.manager.wait(&spawned.id).await.unwrap_err();
 
         assert!(error.to_string().contains("model exploded"), "{error}");
@@ -1054,7 +1130,7 @@ mod tests {
             session_root: Some(tmp.path().join("sessions")),
         });
 
-        let spawned = manager.spawn("first".to_string()).unwrap();
+        let spawned = manager.spawn("first".to_string(), None).unwrap();
         let tab = loop {
             match events.recv().await.unwrap() {
                 SubagentUiEvent::Spawned(info) => break info,
@@ -1105,11 +1181,14 @@ mod tests {
         for index in 0..Config::default().subagent_max_concurrent_jobs {
             harness
                 .manager
-                .spawn(format!("job {index}"))
+                .spawn(format!("job {index}"), None)
                 .expect("spawn within limit");
         }
 
-        let error = harness.manager.spawn("fifth".to_string()).unwrap_err();
+        let error = harness
+            .manager
+            .spawn("fifth".to_string(), None)
+            .unwrap_err();
         assert!(
             error.to_string().contains("too many concurrent subagents"),
             "{error}"
@@ -1125,11 +1204,14 @@ mod tests {
         for index in 0..2 {
             harness
                 .manager
-                .spawn(format!("job {index}"))
+                .spawn(format!("job {index}"), None)
                 .expect("spawn within configured limit");
         }
 
-        let error = harness.manager.spawn("third".to_string()).unwrap_err();
+        let error = harness
+            .manager
+            .spawn("third".to_string(), None)
+            .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1161,7 +1243,7 @@ mod tests {
         assert_eq!(base.skills.load(Ordering::SeqCst), 1);
 
         for result in [
-            limited.subagent_spawn("nested".to_string()).await,
+            limited.subagent_spawn("nested".to_string(), None).await,
             limited.subagent_wait("id".to_string()).await,
             limited.subagent_status("id".to_string()).await,
         ] {
@@ -1182,7 +1264,7 @@ mod tests {
         let socket = socket_dir.path().join("main.sock");
         let server = CtlServer::start(socket.clone(), handler).unwrap();
 
-        let spawned = harness.manager.spawn("slow job".to_string()).unwrap();
+        let spawned = harness.manager.spawn("slow job".to_string(), None).unwrap();
         let request = Request::new("subagent_wait", json!({ "id": spawned.id }));
         let line = serde_json::to_string(&request).unwrap();
 
@@ -1223,11 +1305,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ctl_subagent_spawn_forwards_the_optional_name() {
+        let harness = Harness::new(Arc::new(HangingProvider));
+        let handler: Arc<dyn CtlHandler> = Arc::new(SubagentCtl::new(
+            harness.base.clone(),
+            harness.manager.clone(),
+        ));
+        let socket_dir = tempfile::tempdir().unwrap();
+        let socket = socket_dir.path().join("main.sock");
+        let server = CtlServer::start(socket.clone(), handler).unwrap();
+
+        let response = client::call(
+            &socket,
+            &Request::new(
+                "subagent_spawn",
+                json!({
+                    "prompt": "please investigate the flaky test",
+                    "name": "Flaky test investigation",
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(response.ok, "{response:?}");
+        assert_eq!(response.result.unwrap()["name"], "Flaky test investigation");
+
+        let bad = client::call(
+            &socket,
+            &Request::new("subagent_spawn", json!({ "prompt": "do it", "name": 7 })),
+        )
+        .await
+        .unwrap();
+        assert!(!bad.ok);
+        assert!(bad.error.unwrap().contains("name must be a string"));
+
+        server.shutdown().await.unwrap();
+        harness.manager.cancel_all();
+    }
+
+    #[tokio::test]
     async fn subagent_socket_is_owner_only_and_removed_when_the_job_finishes() {
         let gate = Arc::new(Notify::new());
         let harness = Harness::new(Arc::new(GatedProvider { gate: gate.clone() }));
 
-        let spawned = harness.manager.spawn("socket test".to_string()).unwrap();
+        let spawned = harness
+            .manager
+            .spawn("socket test".to_string(), None)
+            .unwrap();
         let socket = spawned.session_dir.join("brokk.sock");
         assert!(socket.exists(), "subagent ctl socket should be listening");
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
@@ -1259,7 +1383,7 @@ mod tests {
         // Give the filesystem a workspace the agent tool can write to.
         let spawned = harness
             .manager
-            .spawn("record the socket".to_string())
+            .spawn("record the socket".to_string(), None)
             .unwrap();
         let answer = harness.manager.wait(&spawned.id).await.unwrap();
         assert_eq!(answer, "done");
@@ -1293,7 +1417,7 @@ mod tests {
         let mut harness = Harness::new(provider);
         let spawned = harness
             .manager
-            .spawn("run a long-timeout bash call".to_string())
+            .spawn("run a long-timeout bash call".to_string(), None)
             .unwrap();
         let answer = harness.manager.wait(&spawned.id).await.unwrap();
         assert_eq!(answer, "done");
@@ -1386,7 +1510,9 @@ mod tests {
             session_root: Some(tmp.path().join("sessions")),
         });
 
-        let spawned = manager.spawn("check the profile".to_string()).unwrap();
+        let spawned = manager
+            .spawn("check the profile".to_string(), None)
+            .unwrap();
         manager.wait(&spawned.id).await.unwrap();
 
         let requests = provider
@@ -1481,9 +1607,9 @@ mod tests {
         );
         let parent_before = parent.history();
 
-        let first = manager.spawn("first child".to_string()).unwrap();
+        let first = manager.spawn("first child".to_string(), None).unwrap();
         manager.wait(&first.id).await.unwrap();
-        let second = manager.spawn("second child".to_string()).unwrap();
+        let second = manager.spawn("second child".to_string(), None).unwrap();
         manager.wait(&second.id).await.unwrap();
 
         assert_eq!(
@@ -1594,9 +1720,15 @@ mod tests {
             .system_prompt()
             .contains(&parent_context_path.display().to_string()));
 
-        let first = harness.manager.spawn("first child".to_string()).unwrap();
+        let first = harness
+            .manager
+            .spawn("first child".to_string(), None)
+            .unwrap();
         harness.manager.wait(&first.id).await.unwrap();
-        let second = harness.manager.spawn("second child".to_string()).unwrap();
+        let second = harness
+            .manager
+            .spawn("second child".to_string(), None)
+            .unwrap();
         harness.manager.wait(&second.id).await.unwrap();
 
         assert_ne!(first.session_dir, second.session_dir);
@@ -1648,11 +1780,17 @@ mod tests {
         let provider = RecordingProvider::new();
         let mut harness = Harness::new(provider.clone());
 
-        let first = harness.manager.spawn("first job".to_string()).unwrap();
+        let first = harness
+            .manager
+            .spawn("first job".to_string(), None)
+            .unwrap();
         let first_info = harness.drain_spawned().expect("first spawned tab");
         harness.manager.wait(&first.id).await.unwrap();
 
-        let second = harness.manager.spawn("second job".to_string()).unwrap();
+        let second = harness
+            .manager
+            .spawn("second job".to_string(), None)
+            .unwrap();
         let second_info = harness.drain_spawned().expect("second spawned tab");
         harness.manager.wait(&second.id).await.unwrap();
 
@@ -1747,7 +1885,7 @@ mod tests {
             session_root: Some(tmp.path().join("sessions")),
         });
 
-        let first = manager.spawn("first job".to_string()).unwrap();
+        let first = manager.spawn("first job".to_string(), None).unwrap();
         manager.wait(&first.id).await.unwrap();
 
         // Rescan after adding a skill; the next spawn must use the updated
@@ -1763,7 +1901,7 @@ mod tests {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .scan();
-        let second = manager.spawn("second job".to_string()).unwrap();
+        let second = manager.spawn("second job".to_string(), None).unwrap();
         manager.wait(&second.id).await.unwrap();
 
         let requests = provider
