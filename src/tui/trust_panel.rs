@@ -3,10 +3,11 @@
 //! session provenance, and skills describe the active agent tab; posture,
 //! workspace/branch, writable paths, and instructions are session-wide.
 //!
-//! [`plan`] owns the rail's fit policy and computes every reserved rectangle
-//! (face, sections, pixel micro-cards) from [`TrustInfo`]; [`render`] is a text
-//! adapter over that plan. Values that the provider has not reported yet render
-//! as `—`, never as fabricated zeroes. The rail also returns [`CopyHitbox`]es
+//! [`plan`] owns the rail's fit policy and content plan: every reserved
+//! rectangle (face, sections, pixel micro-cards), the telemetry layout class,
+//! and the wrapped provenance lines are computed from [`TrustInfo`]; [`render`]
+//! is a text adapter over that plan. Values that the provider has not reported
+//! yet render as `—`, never as fabricated zeroes. The rail also returns [`CopyHitbox`]es
 //! for its full session GUID and temp path so the shell can wire mouse clicks
 //! (and a focused-key shortcut) to OSC 52.
 
@@ -57,6 +58,33 @@ pub struct CopyHitbox {
     pub value: String,
 }
 
+/// Telemetry card layout selected by the planned card's inner geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TelemetryLayout {
+    Wide,
+    Full,
+    Compact,
+    #[default]
+    Tiny,
+}
+
+/// Provenance card content planned ahead of rendering: either wrapped full
+/// values or one ellipsized line per value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProvenanceLayout {
+    pub compact: bool,
+    pub guid_lines: Vec<String>,
+    pub temp_lines: Vec<String>,
+}
+
+impl ProvenanceLayout {
+    /// Card height including the two border rows.
+    fn height(&self) -> u16 {
+        let content = 1 + 1 + 1 + self.guid_lines.len() + 1 + self.temp_lines.len();
+        (content as u16).saturating_add(2)
+    }
+}
+
 /// The trust rail's layout for one frame: the face reservation and every
 /// section rectangle, in reading order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -67,8 +95,10 @@ pub struct RailPlan {
     pub face: Option<Rect>,
     /// Sections in reading order; each becomes one pixel micro-card.
     pub cards: Vec<RailCard>,
-    /// Whether provenance uses the single-line compact layout.
-    pub provenance_compact: bool,
+    /// The telemetry card's selected layout.
+    pub telemetry_layout: TelemetryLayout,
+    /// Planned provenance content, when the provenance card is present.
+    pub provenance: Option<ProvenanceLayout>,
 }
 
 impl RailPlan {
@@ -324,9 +354,9 @@ fn face_height_for(height: u16) -> u16 {
 /// Computes the trust rail's layout for one frame.
 ///
 /// This is the single owner of the fit policy: which sections survive at a
-/// given height, how tall the face is, whether provenance renders compact, and
-/// the exact rectangle of every section. The text renderer and the shell's
-/// pixel-chrome hints both consume this plan.
+/// given height, how tall the face is, the telemetry layout class, the wrapped
+/// or compact provenance content, and the exact rectangle of every section.
+/// The text renderer and the shell's pixel-chrome hints both consume this plan.
 pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
     let mut plan = RailPlan {
         area,
@@ -384,6 +414,17 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
     };
     if remaining.height >= 3 {
         let area = take(&mut remaining, metrics_height);
+        let inner_width = area.width.saturating_sub(2);
+        let inner_height = area.height.saturating_sub(2);
+        plan.telemetry_layout = if inner_height >= 6 && inner_width >= 38 {
+            TelemetryLayout::Wide
+        } else if inner_height >= 7 {
+            TelemetryLayout::Full
+        } else if inner_height >= 5 {
+            TelemetryLayout::Compact
+        } else {
+            TelemetryLayout::Tiny
+        };
         plan.cards.push(RailCard {
             key: KEY_TELEMETRY,
             rect: area,
@@ -396,17 +437,31 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
     // card so both values and copy targets stay visible. Dropping the whole
     // card is the last resort.
     const COMPACT_PROVENANCE_HEIGHT: u16 = 8;
-    let full_provenance = provenance_height(info, remaining.width);
-    let (provenance_height, compact_provenance) = if remaining.height > full_provenance {
-        (full_provenance, false)
-    } else if remaining.height >= COMPACT_PROVENANCE_HEIGHT {
-        (COMPACT_PROVENANCE_HEIGHT, true)
-    } else if remaining.height >= full_provenance {
-        (full_provenance, false)
-    } else {
-        (0, false)
+    let inner_width = remaining.width.saturating_sub(2).max(1);
+    let session_id = info.telemetry.session_id.clone();
+    let temp = info.telemetry.session_dir.display().to_string();
+    let full_provenance = ProvenanceLayout {
+        compact: false,
+        guid_lines: wrap_text(&session_id, inner_width),
+        temp_lines: wrap_text(&temp, inner_width),
     };
-    if provenance_height > 0 {
+    let compact_provenance = ProvenanceLayout {
+        compact: true,
+        guid_lines: vec![ellipsize(&session_id, inner_width)],
+        temp_lines: vec![ellipsize(&temp, inner_width)],
+    };
+    let full_height = full_provenance.height();
+    let selected_provenance = if remaining.height > full_height {
+        Some(full_provenance)
+    } else if remaining.height >= COMPACT_PROVENANCE_HEIGHT {
+        Some(compact_provenance)
+    } else if remaining.height >= full_height {
+        Some(full_provenance)
+    } else {
+        None
+    };
+    if let Some(provenance) = selected_provenance {
+        let provenance_height = provenance.height();
         if remaining.height > provenance_height {
             gap(&mut remaining);
         }
@@ -416,7 +471,7 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
             rect: area,
             accent: accent(provenance_accent(info.is_sandboxed())),
         });
-        plan.provenance_compact = compact_provenance;
+        plan.provenance = Some(provenance);
     }
 
     // Project instructions: what repo content is steering the agent, so the
@@ -492,16 +547,16 @@ pub fn render(
         render_posture(frame, area, info, pixel_chrome);
     }
     if let Some(area) = plan.card(KEY_TELEMETRY) {
-        render_metrics(frame, area, info, pixel_chrome);
+        render_metrics(frame, area, info, plan.telemetry_layout, pixel_chrome);
     }
     let mut copies = Vec::new();
-    if let Some(area) = plan.card(KEY_PROVENANCE) {
+    if let (Some(area), Some(provenance)) = (plan.card(KEY_PROVENANCE), plan.provenance.as_ref()) {
         copies = render_provenance(
             frame,
             area,
             info,
             highlighted_copy,
-            plan.provenance_compact,
+            provenance,
             pixel_chrome,
         );
     }
@@ -959,7 +1014,13 @@ fn turns_color(fraction: f64) -> Color {
     }
 }
 
-fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
+fn render_metrics(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    info: &TrustInfo,
+    layout: TelemetryLayout,
+    pixel_chrome: bool,
+) {
     if area.height < 3 {
         return;
     }
@@ -971,14 +1032,11 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chr
     let inner = section_header(frame, area, &title, telemetry_accent(info), pixel_chrome);
 
     let width = inner.width;
-    let lines = if inner.height >= 6 && width >= 38 {
-        layout_wide(info, width)
-    } else if inner.height >= 7 {
-        layout_full(info, width)
-    } else if inner.height >= 5 {
-        layout_compact(info, width)
-    } else {
-        layout_tiny(info, width)
+    let lines = match layout {
+        TelemetryLayout::Wide => layout_wide(info, width),
+        TelemetryLayout::Full => layout_full(info, width),
+        TelemetryLayout::Compact => layout_compact(info, width),
+        TelemetryLayout::Tiny => layout_tiny(info, width),
     };
 
     frame.render_widget(
@@ -1068,24 +1126,12 @@ fn copy_row(
 const WORKSPACE_LABEL: &str = "Workspace   ";
 const WORKSPACE_ICON: &str = "⌂ ";
 
-fn provenance_height(info: &TrustInfo, width: u16) -> u16 {
-    let inner_width = width.saturating_sub(2).max(1);
-    let temp = info.telemetry.session_dir.display().to_string();
-    let content = 1
-        + 1
-        + 1
-        + wrap_text(&info.telemetry.session_id, inner_width).len()
-        + 1
-        + wrap_text(&temp, inner_width).len();
-    (content as u16).saturating_add(2)
-}
-
 fn render_provenance(
     frame: &mut Frame<'_>,
     area: Rect,
     info: &TrustInfo,
     focused: Option<CopyField>,
-    compact: bool,
+    layout: &ProvenanceLayout,
     pixel_chrome: bool,
 ) -> Vec<CopyHitbox> {
     if area.height < 3 {
@@ -1123,27 +1169,16 @@ fn render_provenance(
         copy_row("Session GUID", CopyField::SessionGuid, width, focused);
     lines.push(guid_label);
     templates.push(guid_template);
-    let guid_chunks = if compact {
-        vec![ellipsize(&info.telemetry.session_id, width)]
-    } else {
-        wrap_text(&info.telemetry.session_id, width)
-    };
-    for chunk in guid_chunks {
-        lines.push(Line::from(Span::styled(chunk, theme::text())));
+    for chunk in &layout.guid_lines {
+        lines.push(Line::from(Span::styled(chunk.clone(), theme::text())));
         templates.push(None);
     }
 
     let (temp_label, temp_template) = copy_row("Temp Path", CopyField::SessionTemp, width, focused);
     lines.push(temp_label);
     templates.push(temp_template);
-    let temp = info.telemetry.session_dir.display().to_string();
-    let temp_chunks = if compact {
-        vec![ellipsize(&temp, width)]
-    } else {
-        wrap_text(&temp, width)
-    };
-    for chunk in temp_chunks {
-        lines.push(Line::from(Span::styled(chunk, theme::text())));
+    for chunk in &layout.temp_lines {
+        lines.push(Line::from(Span::styled(chunk.clone(), theme::text())));
         templates.push(None);
     }
 
@@ -1709,7 +1744,8 @@ mod tests {
             .expect("mid rail keeps provenance");
         // The freed telemetry row lets the full wrapped layout fit here.
         assert_eq!(provenance.rect.height, 10);
-        assert!(!rail.provenance_compact);
+        let layout = rail.provenance.as_ref().expect("planned provenance");
+        assert!(!layout.compact);
 
         let tall = plan(Rect::new(0, 0, 40, 50), &populated());
         let tall_provenance = tall
@@ -1718,7 +1754,62 @@ mod tests {
             .find(|card| card.key == KEY_PROVENANCE)
             .expect("tall rail keeps provenance");
         assert!(tall_provenance.rect.height >= provenance.rect.height);
-        assert!(!tall.provenance_compact);
+        let tall_layout = tall.provenance.as_ref().expect("planned provenance");
+        assert!(!tall_layout.compact);
+    }
+
+    #[test]
+    fn plan_selects_the_telemetry_layout_from_the_planned_card_geometry() {
+        let wide = plan(Rect::new(0, 0, 60, 50), &populated());
+        assert_eq!(wide.telemetry_layout, TelemetryLayout::Wide);
+
+        let full = plan(Rect::new(0, 0, 39, 50), &populated());
+        assert_eq!(full.telemetry_layout, TelemetryLayout::Full);
+
+        // Inner card width is 36 (<38), so the wide rule misses even though
+        // the card is six content rows tall; compact takes over.
+        let compact = plan(Rect::new(0, 0, 40, 50), &populated());
+        assert_eq!(compact.telemetry_layout, TelemetryLayout::Compact);
+
+        let tiny = plan(Rect::new(0, 0, 80, 20), &populated());
+        assert_eq!(tiny.telemetry_layout, TelemetryLayout::Tiny);
+    }
+
+    #[test]
+    fn plan_full_provenance_reconstructs_the_values_and_matches_card_height() {
+        let info = populated();
+        let rail = plan(Rect::new(0, 0, 40, 50), &info);
+        let layout = rail.provenance.as_ref().expect("planned provenance");
+        assert!(!layout.compact);
+        assert_eq!(layout.guid_lines.concat(), info.telemetry.session_id);
+        assert_eq!(
+            layout.temp_lines.concat(),
+            info.telemetry.session_dir.display().to_string()
+        );
+        let card = rail
+            .cards
+            .iter()
+            .find(|card| card.key == KEY_PROVENANCE)
+            .expect("provenance card");
+        assert_eq!(card.rect.height, layout.height());
+    }
+
+    #[test]
+    fn plan_compact_provenance_ellipsizes_to_one_line_each() {
+        let info = populated();
+        let rail = plan(Rect::new(0, 0, 20, 30), &info);
+        let layout = rail.provenance.as_ref().expect("planned provenance");
+        assert!(layout.compact);
+        assert_eq!(layout.guid_lines.len(), 1);
+        assert_eq!(layout.temp_lines.len(), 1);
+        assert_eq!(layout.height(), 8);
+        let card = rail
+            .cards
+            .iter()
+            .find(|card| card.key == KEY_PROVENANCE)
+            .expect("provenance card");
+        assert_eq!(card.rect.height, 8);
+        assert_eq!(card.rect.height, layout.height());
     }
 
     #[test]

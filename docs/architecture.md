@@ -2013,12 +2013,15 @@ This is why the same inner rectangles drive transcript, composer, and rail
 geometry in both modes.
 
 The trust rail uses the same rule one level down. `tui/trust_panel.rs` owns the
-rail's fit policy in a pure `plan(area, info) -> RailPlan`: the reserved face
-rectangle, one `graphics::RailCard` per surviving section in reading order, and
-whether provenance uses its compact layout. The shell calls `plan` once per
-frame, uses `plan.face` for the pixel face placement and passes `plan.cards` to
-the chrome plan through `ShellChromeHints`; `trust_panel::render` is the text
-adapter over the same plan and returns only the provenance copy hitboxes.
+rail's fit policy and content plan in a pure `plan(area, info) -> RailPlan`:
+the reserved face rectangle, one `graphics::RailCard` per surviving section in
+reading order, the telemetry card's selected layout, and the wrapped or
+ellipsized provenance lines. The shell calls `plan` once per frame, uses
+`plan.face` for the pixel face placement and passes `plan.cards` to the chrome
+plan through `ShellChromeHints`; `trust_panel::render` is the text adapter over
+the same plan and returns only the provenance copy hitboxes. Renderers consume
+the planned telemetry layout and provenance lines instead of re-measuring the
+card or re-wrapping values.
 The card type lives in `graphics.rs` beside
 `ChromeSurface`, so the graphics layer stays independent of the trust renderer. Each card
 becomes a rounded `ChromeSurface` at `z = -4` (above the trust card, below the
@@ -2039,11 +2042,18 @@ pub struct RailCard {
     pub rect: Rect,          // the section block that was drawn
     pub accent: Rgba,        // semantic hairline/header accent
 }
+pub enum TelemetryLayout { Wide, Full, Compact, Tiny }
+pub struct ProvenanceLayout {
+    pub compact: bool,
+    pub guid_lines: Vec<String>, // wrapped full values, or one ellipsized line
+    pub temp_lines: Vec<String>,
+}
 pub struct RailPlan {
     pub area: Rect,           // the rail rectangle the plan was computed for
     pub face: Option<Rect>,   // reserved face rectangle, when it fits
     pub cards: Vec<RailCard>, // surviving sections in reading order
-    pub provenance_compact: bool,
+    pub telemetry_layout: TelemetryLayout, // chosen from the planned card inner size
+    pub provenance: Option<ProvenanceLayout>, // planned content when the card survives
 }
 pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan;
 pub fn render(frame, plan: &RailPlan, info, highlighted_copy, pixel_chrome)
