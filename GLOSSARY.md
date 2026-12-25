@@ -22,3 +22,8 @@ planner.
 The optional pixel-drawn card surfaces, rims, pills, shadows, and glows placed
 behind the text cells on terminals that support Kitty graphics. Text layout and
 interaction stay in ordinary cells.
+
+## Transcript block
+
+One entry in an agent tab's transcript; owns its kind and body, image
+attachments, tool call card, and expansion state.

@@ -7637,7 +7637,7 @@ fn dragging_across_a_tool_row_copies_instead_of_expanding() {
         "a drag must copy, got {action:?}"
     );
     assert!(
-        app.tabs[0].transcript_snapshot().expanded_calls.is_empty(),
+        !app.tabs[0].transcript_snapshot().is_expanded("call-a"),
         "drag-selection must win over the row's expand hitbox"
     );
 }

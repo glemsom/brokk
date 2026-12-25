@@ -1331,9 +1331,10 @@ independent totals starting at zero.
 ### Tab session
 
 `src/tui/tab_session.rs` owns one agent tab's identity, transcript,
-turn-admission, usage, and subagent lifecycle state: blocks, streaming
-assistant text, live tool-call cards and their internal call/block maps, block
-attachments, expanded calls, retry calls, tracked activity, lifecycle status
+turn-admission, usage, and subagent lifecycle state: transcript blocks (each
+owning its kind/body, attachments, optional live tool-call card, and expansion
+state; there are no parallel index-keyed maps), streaming
+assistant text, retry calls, tracked activity, lifecycle status
 (`TabStatus`), the wrapping monotonic `revision` used by the transcript render
 cache, queued follow-up messages, cancellation/interruption state, per-tab
 usage counters (`tokens_in`, `tokens_out`, `cached_tokens`, `turns_used`,
@@ -1473,12 +1474,21 @@ pub struct TabEventOutcome {
     pub queued: Option<QueuedMessage>,
 }
 
+pub struct TranscriptBlock {
+    pub kind: BlockKind,
+    pub body: String,
+    /* private: card, attachments, expanded */
+}
+
+impl TranscriptBlock {
+    pub fn card(&self) -> Option<&ToolCard>;
+    pub fn attachments(&self) -> &[Attachment];
+    pub fn is_expanded(&self) -> bool;
+}
+
 pub struct TabSessionSnapshot<'a> {
     pub blocks: &'a [TranscriptBlock],
     pub streaming: Option<&'a str>,
-    pub tool_cards: &'a HashMap<usize, ToolCard>,
-    pub block_attachments: &'a HashMap<usize, Vec<Attachment>>,
-    pub expanded_calls: &'a HashSet<String>,
     pub retry_calls: &'a HashMap<String, RetryCall>,
     pub last_activity: Option<&'a str>,
     pub status: TabStatus,
@@ -1601,11 +1611,12 @@ Every mutation goes through `TabSession`; operations that change transcript
 state advance `revision`, while no-op operations (unknown tool-call completion,
 identical status writes, no-op expansion changes, and already-settled turn
 completion) do not. Usage-only and turn-count events do not reparse the
-transcript. `clear_welcome` clears only blocks and block attachments like the
-legacy welcome clear; `remove_first_block` drops stale index-0 entries and
-rebases all index-keyed state (including `block:<index>` expansion keys).
-`restore_failed_submit` retains the legacy failed-submit restore behavior (pop
-the matching block only, without touching attachments or revision). Behavior
+transcript. `clear_welcome` clears the blocks and all state they own (cards,
+attachments, expansion). `remove_first_block` drops the first block and its
+owned state without rebasing anything; expansion keys follow their block, and a
+replayed tool block's `block:<index>` key follows its current index.
+`restore_failed_submit` pops only the matching trailing block with its owned
+state, without touching revision. Behavior
 tests for every event variant, usage accumulation, queueing, dispatch on
 completion, failed-submit restoration, interrupted turns, subagent spawn
 initialization, job finish, auto-close eligibility, streaming, completion,
@@ -2275,8 +2286,8 @@ Spacing rules:
 
 ### Inline transcript images and zoom
 
-Attachments recorded by ticket 41 are referenced from the tab by user-block
-index (`AgentTab::block_attachments`). `tui/transcript.rs` reserves a stable
+Attachments recorded by ticket 41 are owned by their transcript block
+(`TranscriptBlock::attachments`). `tui/transcript.rs` reserves a stable
 image block after each user message and records its geometry in
 `TranscriptArtifact::images` plus a `HitboxAction::ZoomImage` hitbox. The block
 height is computed from the image's pixel aspect ratio and the terminal cell
@@ -2491,9 +2502,10 @@ non-inline output yields its pointer, empty output yields nothing, and inline
 output yields every line. Because only expanded calls render a card body, no
 card ever hides output behind an in-card preview marker.
 
-Expansion state lives in the tab's `expanded_calls` set, keyed by call id (or
-`block:<index>` for a replayed call) rather than row position, so scrolling,
-streaming deltas, tab switches, and resizes preserve it. Running timers are
+Expansion state lives on each `TranscriptBlock` rather than at a row position,
+so scrolling, streaming deltas, tab switches, and resizes preserve it. A live
+call is addressed by its call id; a replayed tool block without a card is
+addressed by `block:<index>`, following its current index. Running timers are
 derived from `Instant` on render and the transcript cache keys on whole elapsed
 seconds, so they update in place without reparsing on every frame. Tests can pin
 `ToolCard::fixed_elapsed` for deterministic snapshots.

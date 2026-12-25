@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::agent::{AgentParams, ProviderFactory};
 use crate::attachment::AttachmentOrigin;
@@ -86,7 +85,7 @@ fn tool_calls_track_running_card_and_failed_retry() {
     let snapshot = session.snapshot();
     assert!(snapshot.has_active_tool_calls());
     assert_eq!(snapshot.activity_line(), Some("false"));
-    let card = snapshot.tool_cards.get(&0).unwrap();
+    let card = snapshot.blocks[0].card().unwrap();
     assert!(card.is_running());
     assert_eq!(card.command, "false\necho");
 
@@ -94,7 +93,7 @@ fn tool_calls_track_running_card_and_failed_retry() {
     let snapshot = session.snapshot();
     assert!(!snapshot.has_active_tool_calls());
     assert!(snapshot.blocks[0].body.contains("exit 101"));
-    assert!(!snapshot.tool_cards.get(&0).unwrap().is_running());
+    assert!(!snapshot.blocks[0].card().unwrap().is_running());
     assert!(snapshot.can_retry("call-1"));
     let retry = snapshot.retry_call("call-1").unwrap();
     assert_eq!(retry.command, "false\necho");
@@ -130,7 +129,7 @@ fn record_retry_is_visible_through_snapshot_and_advances_revision() {
 }
 
 #[test]
-fn attachments_are_keyed_by_block_and_findable_by_id() {
+fn attachments_are_owned_by_blocks_and_findable_by_id() {
     let mut session = TabSession::new();
     let before = session.snapshot().revision;
     let index =
@@ -138,15 +137,13 @@ fn attachments_are_keyed_by_block_and_findable_by_id() {
     assert_eq!(index, 0);
     let snapshot = session.snapshot();
     assert!(snapshot.revision > before);
-    assert_eq!(
-        snapshot.block_attachments.get(&index).unwrap()[0].id,
-        "img-1"
-    );
+    assert_eq!(snapshot.blocks[index].attachments()[0].id, "img-1");
     assert_eq!(snapshot.find_attachment("img-1").unwrap().id, "img-1");
     assert!(snapshot.find_attachment("missing").is_none());
 
     session.attach_to_block(index, vec![attachment("img-2")]);
     let snapshot = session.snapshot();
+    assert_eq!(snapshot.blocks[index].attachments()[0].id, "img-2");
     assert_eq!(snapshot.find_attachment("img-2").unwrap().id, "img-2");
     assert!(snapshot.find_attachment("img-1").is_none());
 }
@@ -154,16 +151,25 @@ fn attachments_are_keyed_by_block_and_findable_by_id() {
 #[test]
 fn expansion_changes_revision_only_when_the_set_changes() {
     let mut session = TabSession::new();
+    session.start_tool_call("call-1", "true", 30);
     let before = session.snapshot().revision;
+    assert!(!session.expand_call("unknown"));
+    assert_eq!(session.snapshot().revision, before);
+    assert!(!session.snapshot().is_expanded("unknown"));
     assert!(session.expand_call("call-1"));
     assert!(session.snapshot().is_expanded("call-1"));
+    assert!(session.snapshot().blocks[0].is_expanded());
     let expanded_revision = session.snapshot().revision;
     assert!(expanded_revision > before);
     assert!(!session.expand_call("call-1"));
     assert_eq!(session.snapshot().revision, expanded_revision);
     assert!(session.collapse_call("call-1"));
     assert!(!session.snapshot().is_expanded("call-1"));
+    assert!(!session.snapshot().blocks[0].is_expanded());
+    let collapsed_revision = session.snapshot().revision;
+    assert!(collapsed_revision > expanded_revision);
     assert!(!session.collapse_call("call-1"));
+    assert_eq!(session.snapshot().revision, collapsed_revision);
 }
 
 #[test]
@@ -238,7 +244,7 @@ fn welcome_clear_replaces_placeholder_and_marks_revision() {
     assert!(!session.snapshot().is_welcome());
     assert!(session.snapshot().revision > before);
     assert!(session.snapshot().blocks.is_empty());
-    assert!(session.snapshot().block_attachments.is_empty());
+    assert!(session.snapshot().find_attachment("img").is_none());
 
     let revision = session.snapshot().revision;
     assert!(!session.clear_welcome());
@@ -246,50 +252,61 @@ fn welcome_clear_replaces_placeholder_and_marks_revision() {
 }
 
 #[test]
-fn clear_welcome_leaves_other_state_untouched_like_legacy_clear() {
+fn clear_welcome_clears_blocks_and_owned_state() {
     let mut session = TabSession::new();
     session.push_block(BlockKind::Welcome, "welcome");
+    session.attach_to_block(0, vec![attachment("welcome-img")]);
     let tool_card = ToolCard::new("call-1", "true", 30);
-    session.push_tool_card(tool_card, String::new());
-    session.expand_call("call-1");
+    let tool_index = session.push_tool_card(tool_card, String::new());
+    session.attach_to_block(tool_index, vec![attachment("tool-img")]);
+    assert!(session.expand_call("call-1"));
     assert!(session.clear_welcome());
     let snapshot = session.snapshot();
     assert!(snapshot.blocks.is_empty());
-    assert!(snapshot.tool_cards.contains_key(&1));
-    assert!(snapshot.is_expanded("call-1"));
+    assert!(snapshot.find_attachment("welcome-img").is_none());
+    assert!(snapshot.find_attachment("tool-img").is_none());
+    assert!(!snapshot.is_expanded("call-1"));
+    assert!(!snapshot.has_active_tool_calls());
 }
 
 #[test]
-fn remove_first_block_rebases_index_keyed_state_without_saturating() {
+fn remove_first_block_drops_only_the_first_block_and_its_owned_state() {
     let mut session = TabSession::new();
     session.start_tool_call("call-first", "echo first", 30);
     session.attach_to_block(0, vec![attachment("drop-me")]);
+    assert!(session.expand_call("call-first"));
+    let replay_index = session.push_block(BlockKind::Tool, "$ replay\n  ✓ exit 0");
+    assert_eq!(replay_index, 1);
+    assert!(session.expand_call("block:1"));
     session.push_block_with_attachments(BlockKind::User, "look", vec![attachment("keep-me")]);
-    session.start_tool_call("call-second", "echo second", 30);
-    session.expand_call("block:0");
-    session.expand_call("block:2");
-    session.expand_call("block:not-a-number");
-    session.expand_call("call-first");
+    let second_index = session.start_tool_call("call-second", "echo second", 30);
+    assert_eq!(second_index, 3);
+    assert!(session.expand_call("call-second"));
 
     let before = session.snapshot().revision;
     assert!(session.remove_first_block());
     let snapshot = session.snapshot();
     assert!(snapshot.revision > before);
-    assert_eq!(snapshot.blocks.len(), 2);
-    // Index 0 maps were dropped; the old block 1 is now block 0.
+    assert_eq!(snapshot.blocks.len(), 3);
+    // The replay block moved to index 0 and keeps its own expansion; its
+    // block key follows the new index.
+    assert_eq!(snapshot.blocks[0].kind, BlockKind::Tool);
+    assert!(snapshot.blocks[0].card().is_none());
+    assert!(snapshot.blocks[0].is_expanded());
+    assert!(snapshot.is_expanded("block:0"));
+    assert!(!snapshot.is_expanded("block:1"));
+    // The surviving user block keeps its owned attachment; the removed
+    // block's attachment is gone with it.
     assert_eq!(snapshot.find_attachment("keep-me").unwrap().id, "keep-me");
     assert!(snapshot.find_attachment("drop-me").is_none());
-    assert!(snapshot.block_attachments.contains_key(&0));
-    assert!(!snapshot.tool_cards.contains_key(&0));
-    assert!(snapshot.tool_cards.contains_key(&1));
-    assert_eq!(snapshot.tool_cards.get(&1).unwrap().call_id, "call-second");
+    assert_eq!(snapshot.blocks[1].attachments().len(), 1);
+    // The surviving tool card keeps its card and expansion.
+    assert_eq!(snapshot.blocks[2].card().unwrap().call_id, "call-second");
+    assert!(snapshot.blocks[2].is_expanded());
+    assert!(snapshot.is_expanded("call-second"));
+    assert!(!snapshot.is_expanded("call-first"));
     assert_eq!(snapshot.active_tool_calls, 1);
-    // block:0 dropped, block:* shifted down, call-id keys preserved.
-    assert!(!snapshot.is_expanded("block:0"));
-    assert!(snapshot.is_expanded("block:1"));
-    assert!(snapshot.is_expanded("block:not-a-number"));
-    assert!(snapshot.is_expanded("call-first"));
-    assert_eq!(snapshot.blocks[0].body, "look");
+    assert_eq!(snapshot.blocks[1].body, "look");
 }
 
 #[test]
@@ -301,38 +318,38 @@ fn remove_first_block_ignores_empty_session() {
 }
 
 #[test]
-fn restore_failed_submit_matches_legacy_pop_only_behavior() {
+fn restore_failed_submit_pops_block_with_its_owned_state_without_bumping_revision() {
     let mut session = TabSession::new();
-    let index =
-        session.push_block_with_attachments(BlockKind::User, "prompt", vec![attachment("img")]);
+    session.push_block_with_attachments(BlockKind::User, "prompt", vec![attachment("img")]);
     let revision = session.snapshot().revision;
     assert!(!session.restore_failed_submit("other"));
     assert_eq!(session.snapshot().revision, revision);
     assert!(session.restore_failed_submit("prompt"));
     assert!(session.snapshot().blocks.is_empty());
     assert!(
-        session.snapshot().block_attachments.contains_key(&index),
-        "legacy restore popped only the block"
+        session.snapshot().find_attachment("img").is_none(),
+        "the popped block's attachment goes with it"
     );
     assert_eq!(
         session.snapshot().revision,
         revision,
-        "legacy restore did not bump revision"
+        "restore does not bump revision"
     );
 }
 
 #[test]
-fn clear_transcript_clears_blocks_and_index_keyed_state() {
+fn clear_transcript_clears_blocks_and_owned_state() {
     let mut session = TabSession::new();
     session.start_tool_call("call-1", "true", 30);
     session.attach_to_block(0, vec![attachment("img")]);
+    assert!(session.expand_call("call-1"));
     let before = session.snapshot().revision;
     session.clear_transcript();
     let snapshot = session.snapshot();
     assert!(snapshot.revision > before);
     assert!(snapshot.blocks.is_empty());
-    assert!(snapshot.tool_cards.is_empty());
-    assert!(snapshot.block_attachments.is_empty());
+    assert!(snapshot.find_attachment("img").is_none());
+    assert!(!snapshot.is_expanded("call-1"));
     assert!(!snapshot.has_active_tool_calls());
 
     let revision = snapshot.revision;
@@ -412,7 +429,7 @@ fn tool_started_event_carries_description_to_the_live_card() {
         None,
     );
     let snapshot = session.snapshot();
-    let card = snapshot.tool_cards.get(&0).unwrap();
+    let card = snapshot.blocks[0].card().unwrap();
     assert_eq!(card.command, "git reset --hard origin/main");
     assert_eq!(
         card.description,
@@ -437,7 +454,7 @@ fn tool_events_apply_cards_retries_and_activity() {
     let snapshot = session.snapshot();
     assert!(snapshot.has_active_tool_calls());
     assert_eq!(snapshot.activity_line(), Some("false"));
-    assert!(snapshot.tool_cards.get(&0).unwrap().is_running());
+    assert!(snapshot.blocks[0].card().unwrap().is_running());
 
     let finished = session.apply_event(
         AgentEvent::ToolCallFinished {
@@ -732,7 +749,7 @@ fn submit_and_queue_preserve_order_image_only_messages_and_summary() {
     let snapshot = session.snapshot();
     assert!(snapshot.blocks[image_index].body.contains("[attachment:"));
     assert_eq!(
-        snapshot.block_attachments.get(&image_index).unwrap()[0].id,
+        snapshot.blocks[image_index].attachments()[0].id,
         "only-image"
     );
 }
@@ -775,8 +792,8 @@ fn done_event_drains_next_queued_message_and_clears_cancellation() {
     assert!(snapshot.blocks[block_index].body.contains("second"));
     assert!(snapshot.blocks[block_index].body.contains("[attachment:"));
     assert_eq!(
-        snapshot.block_attachments.get(&block_index).unwrap(),
-        &vec![queued_image]
+        snapshot.blocks[block_index].attachments(),
+        &[queued_image][..]
     );
 }
 

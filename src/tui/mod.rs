@@ -2634,8 +2634,9 @@ fn render_main(
     let tab_busy = app.tabs[tab_index].is_busy();
     let snapshot = app.tabs[tab_index].transcript_snapshot();
     let elapsed_secs = snapshot
-        .tool_cards
-        .values()
+        .blocks
+        .iter()
+        .filter_map(|block| block.card())
         .filter(|card| card.is_running() && card.fixed_elapsed.is_none())
         .map(|card| now.saturating_duration_since(card.started).as_secs())
         .max()

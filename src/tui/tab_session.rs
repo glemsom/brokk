@@ -5,7 +5,7 @@
 //! control, and overlays mutate through [`TabSession`] and read through
 //! [`TabSessionSnapshot`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -41,6 +41,32 @@ pub enum BlockKind {
 pub struct TranscriptBlock {
     pub kind: BlockKind,
     pub body: String,
+    card: Option<ToolCard>,
+    attachments: Vec<Attachment>,
+    expanded: bool,
+}
+
+impl TranscriptBlock {
+    pub fn card(&self) -> Option<&ToolCard> {
+        self.card.as_ref()
+    }
+
+    pub fn attachments(&self) -> &[Attachment] {
+        &self.attachments
+    }
+
+    pub fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    /// A carded tool block is keyed by its call id; a replayed tool block
+    /// without a card is keyed by its current index.
+    fn matches_expansion_key(&self, index: usize, key: &str) -> bool {
+        match &self.card {
+            Some(card) => card.key() == key,
+            None => self.kind == BlockKind::Tool && key == format!("block:{index}"),
+        }
+    }
 }
 
 /// One user message waiting for a busy tab.
@@ -430,9 +456,6 @@ impl TabTelemetry {
 pub struct TabSessionSnapshot<'a> {
     pub blocks: &'a [TranscriptBlock],
     pub streaming: Option<&'a str>,
-    pub tool_cards: &'a HashMap<usize, ToolCard>,
-    pub block_attachments: &'a HashMap<usize, Vec<Attachment>>,
-    pub expanded_calls: &'a HashSet<String>,
     pub retry_calls: &'a HashMap<String, RetryCall>,
     pub last_activity: Option<&'a str>,
     pub status: TabStatus,
@@ -467,7 +490,11 @@ impl fmt::Debug for TabSessionSnapshot<'_> {
 
 impl<'a> TabSessionSnapshot<'a> {
     pub fn is_expanded(&self, key: &str) -> bool {
-        self.expanded_calls.contains(key)
+        self.blocks
+            .iter()
+            .enumerate()
+            .find(|(index, block)| block.matches_expansion_key(*index, key))
+            .is_some_and(|(_, block)| block.is_expanded())
     }
 
     pub fn can_retry(&self, call_id: &str) -> bool {
@@ -480,9 +507,9 @@ impl<'a> TabSessionSnapshot<'a> {
 
     /// Finds an attachment by its stable id across all blocks.
     pub fn find_attachment(&self, id: &str) -> Option<&'a Attachment> {
-        self.block_attachments
-            .values()
-            .flatten()
+        self.blocks
+            .iter()
+            .flat_map(|block| block.attachments())
             .find(|attachment| attachment.id == id)
     }
 
@@ -651,10 +678,6 @@ pub struct TabSession {
     pending_dispatch: bool,
     blocks: Vec<TranscriptBlock>,
     streaming: Option<String>,
-    tool_blocks: HashMap<String, usize>,
-    tool_cards: HashMap<usize, ToolCard>,
-    block_attachments: HashMap<usize, Vec<Attachment>>,
-    expanded_calls: HashSet<String>,
     retry_calls: HashMap<String, RetryCall>,
     last_activity: Option<String>,
     status: TabStatus,
@@ -701,10 +724,6 @@ impl TabSession {
             pending_dispatch: false,
             blocks: Vec::new(),
             streaming: None,
-            tool_blocks: HashMap::new(),
-            tool_cards: HashMap::new(),
-            block_attachments: HashMap::new(),
-            expanded_calls: HashSet::new(),
             retry_calls: HashMap::new(),
             last_activity: None,
             status: TabStatus::Idle,
@@ -751,14 +770,15 @@ impl TabSession {
         TabSessionSnapshot {
             blocks: &self.blocks,
             streaming: self.streaming.as_deref(),
-            tool_cards: &self.tool_cards,
-            block_attachments: &self.block_attachments,
-            expanded_calls: &self.expanded_calls,
             retry_calls: &self.retry_calls,
             last_activity: self.last_activity.as_deref(),
             status: self.status,
             revision: self.revision,
-            active_tool_calls: self.tool_blocks.len(),
+            active_tool_calls: self
+                .blocks
+                .iter()
+                .filter(|block| block.card().is_some_and(ToolCard::is_running))
+                .count(),
             interrupted: self.interrupted,
             name: &self.name,
             role: &self.role,
@@ -1114,6 +1134,9 @@ impl TabSession {
         self.blocks.push(TranscriptBlock {
             kind,
             body: body.into(),
+            card: None,
+            attachments: Vec::new(),
+            expanded: false,
         });
         index
     }
@@ -1134,22 +1157,25 @@ impl TabSession {
         body: impl Into<String>,
         attachments: Vec<Attachment>,
     ) -> usize {
-        let index = self.push_raw_block(kind, body);
-        if !attachments.is_empty() {
-            self.block_attachments.insert(index, attachments);
-        }
+        let index = self.blocks.len();
+        self.blocks.push(TranscriptBlock {
+            kind,
+            body: body.into(),
+            card: None,
+            attachments,
+            expanded: false,
+        });
         self.bump();
         index
     }
 
-    /// Clears the welcome landing block and its attachments when it is still
-    /// the first block, so the first real message replaces it.
+    /// Clears the welcome landing block and any block-owned state when it is
+    /// still the first block, so the first real message replaces it.
     pub fn clear_welcome(&mut self) -> bool {
         if !self.has_welcome_first() {
             return false;
         }
         self.blocks.clear();
-        self.block_attachments.clear();
         self.bump();
         true
     }
@@ -1159,53 +1185,17 @@ impl TabSession {
             return false;
         }
         self.blocks.remove(0);
-        // Keep index-keyed state aligned after the shift; stale index 0 entries
-        // are dropped rather than saturating back onto block 0.
-        self.block_attachments = self
-            .block_attachments
-            .drain()
-            .filter_map(|(index, attachments)| index.checked_sub(1).map(|i| (i, attachments)))
-            .collect();
-        self.tool_cards = self
-            .tool_cards
-            .drain()
-            .filter_map(|(index, card)| index.checked_sub(1).map(|i| (i, card)))
-            .collect();
-        self.tool_blocks = self
-            .tool_blocks
-            .drain()
-            .filter_map(|(call_id, index)| index.checked_sub(1).map(|i| (call_id, i)))
-            .collect();
-        self.expanded_calls = self
-            .expanded_calls
-            .drain()
-            .filter_map(|key| {
-                let Some(index) = key.strip_prefix("block:") else {
-                    return Some(key);
-                };
-                let Ok(index) = index.parse::<usize>() else {
-                    return Some(key);
-                };
-                index.checked_sub(1).map(|i| format!("block:{i}"))
-            })
-            .collect();
         self.bump();
         true
     }
 
-    /// Clears every block and its index-keyed transcript state.
+    /// Clears every block and its owned transcript state.
     pub fn clear_transcript(&mut self) {
-        let changed = !self.blocks.is_empty()
-            || !self.tool_blocks.is_empty()
-            || !self.tool_cards.is_empty()
-            || !self.block_attachments.is_empty();
-        self.blocks.clear();
-        self.tool_blocks.clear();
-        self.tool_cards.clear();
-        self.block_attachments.clear();
-        if changed {
-            self.bump();
+        if self.blocks.is_empty() {
+            return;
         }
+        self.blocks.clear();
+        self.bump();
     }
 
     /// Appends streamed assistant text. The text stays pending until
@@ -1257,16 +1247,17 @@ impl TabSession {
     ) -> usize {
         let call_id = call_id.into();
         let command = command.into();
-        let block_index = self.push_raw_block(
-            BlockKind::Tool,
-            format!("$ {command}\n  running · timeout {timeout_secs}s"),
-        );
-        self.tool_blocks.insert(call_id.clone(), block_index);
-        self.last_activity = Some(command.lines().next().unwrap_or_default().to_string());
-        self.tool_cards.insert(
-            block_index,
-            ToolCard::new(call_id, command, timeout_secs).with_description(description),
-        );
+        let body = format!("$ {command}\n  running · timeout {timeout_secs}s");
+        let last_activity = command.lines().next().unwrap_or_default().to_string();
+        let block_index = self.blocks.len();
+        self.blocks.push(TranscriptBlock {
+            kind: BlockKind::Tool,
+            body,
+            card: Some(ToolCard::new(call_id, command, timeout_secs).with_description(description)),
+            attachments: Vec::new(),
+            expanded: false,
+        });
+        self.last_activity = Some(last_activity);
         self.bump();
         block_index
     }
@@ -1275,8 +1266,14 @@ impl TabSession {
     /// deterministic replay-style rendering fixtures).
     #[cfg(test)]
     pub(crate) fn push_tool_card(&mut self, card: ToolCard, body: impl Into<String>) -> usize {
-        let index = self.push_raw_block(BlockKind::Tool, body);
-        self.tool_cards.insert(index, card);
+        let index = self.blocks.len();
+        self.blocks.push(TranscriptBlock {
+            kind: BlockKind::Tool,
+            body: body.into(),
+            card: Some(card),
+            attachments: Vec::new(),
+            expanded: false,
+        });
         self.bump();
         index
     }
@@ -1284,17 +1281,19 @@ impl TabSession {
     /// Records a tool call's completion, updating its card, block body, and
     /// retry record.
     pub fn finish_tool_call(&mut self, call_id: &str, outcome: BashOutcome) {
-        let Some(block_index) = self.tool_blocks.remove(call_id) else {
+        let Some(index) = self.blocks.iter().position(|block| {
+            block
+                .card
+                .as_ref()
+                .is_some_and(|card| card.call_id == call_id && card.is_running())
+        }) else {
             return;
         };
-        let mut command = String::new();
-        if let Some(card) = self.tool_cards.get_mut(&block_index) {
-            card.finish(outcome.clone());
-            command = card.command.clone();
-        }
-        if let Some(block) = self.blocks.get_mut(block_index) {
-            block.body = tool_block_body(&command, &outcome);
-        }
+        let block = &mut self.blocks[index];
+        let card = block.card.as_mut().expect("matched block owns a tool card");
+        card.finish(outcome.clone());
+        let command = card.command.clone();
+        block.body = tool_block_body(&command, &outcome);
         if !command.is_empty() && tool_call_failed(&outcome) {
             self.retry_calls.insert(
                 call_id.to_string(),
@@ -1307,26 +1306,49 @@ impl TabSession {
     }
 
     pub fn attach_to_block(&mut self, block_index: usize, attachments: Vec<Attachment>) {
-        self.block_attachments.insert(block_index, attachments);
-        self.bump();
+        if let Some(block) = self.blocks.get_mut(block_index) {
+            block.attachments = attachments;
+            self.bump();
+        }
     }
 
+    fn block_index_for_key(&self, key: &str) -> Option<usize> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .find(|(index, block)| block.matches_expansion_key(*index, key))
+            .map(|(index, _)| index)
+    }
+
+    /// Expands the block matching `key`; unknown keys and already-expanded
+    /// blocks are no-ops.
     pub fn expand_call(&mut self, key: impl Into<String>) -> bool {
-        if self.expanded_calls.insert(key.into()) {
-            self.bump();
-            true
-        } else {
-            false
+        let key = key.into();
+        let Some(index) = self.block_index_for_key(&key) else {
+            return false;
+        };
+        let block = &mut self.blocks[index];
+        if block.expanded {
+            return false;
         }
+        block.expanded = true;
+        self.bump();
+        true
     }
 
+    /// Collapses the block matching `key`; unknown keys and already-collapsed
+    /// blocks are no-ops.
     pub fn collapse_call(&mut self, key: &str) -> bool {
-        if self.expanded_calls.remove(key) {
-            self.bump();
-            true
-        } else {
-            false
+        let Some(index) = self.block_index_for_key(key) else {
+            return false;
+        };
+        let block = &mut self.blocks[index];
+        if !block.expanded {
+            return false;
         }
+        block.expanded = false;
+        self.bump();
+        true
     }
 
     /// Records a failed call's retry data, keyed by provider call id (test
@@ -1337,8 +1359,8 @@ impl TabSession {
         self.bump();
     }
 
-    /// Pops only a matching trailing user block; index-keyed maps and revision
-    /// stay unchanged.
+    /// Pops only a matching trailing user block, dropping its owned attachments
+    /// and expansion state; revision stays unchanged.
     pub fn restore_failed_submit(&mut self, prompt: &str) -> bool {
         let matches = self
             .blocks

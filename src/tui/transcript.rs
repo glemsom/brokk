@@ -24,7 +24,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::inline_images::{self, InlineImage};
 use super::markdown;
 use super::selection::Selection;
-use super::tab_session::TabSessionSnapshot;
+use super::tab_session::{TabSessionSnapshot, TranscriptBlock};
 use super::theme;
 use super::{AgentTab, BlockKind};
 use crate::attachment::Attachment;
@@ -1423,6 +1423,9 @@ fn append_tool_card_rows(
 }
 
 /// Stable expansion key for a replayed tool block with no live card state.
+///
+/// The block stores its own expansion flag; this key only routes hitbox input
+/// back to the block at its current index.
 fn replay_key(index: usize) -> String {
     format!("block:{index}")
 }
@@ -1452,15 +1455,19 @@ fn replay_tool_call(body: &str) -> ReplayToolCall {
 
 /// Appends one replayed tool block as a compact row, revealing its persisted
 /// body underneath while expanded.
+///
+/// Without a live card, the body text is a one-way persisted/display
+/// representation; [`replay_tool_call`] parses the command and status back out
+/// of it.
 fn append_replay_tool_block(
     artifact: &mut TranscriptArtifact,
-    snapshot: &TabSessionSnapshot<'_>,
+    block: &TranscriptBlock,
     index: usize,
     width: usize,
 ) {
     let key = replay_key(index);
-    let expanded = snapshot.is_expanded(&key);
-    let call = replay_tool_call(&snapshot.blocks[index].body);
+    let expanded = block.is_expanded();
+    let call = replay_tool_call(&block.body);
     let status_style = if call.failed {
         theme::error()
     } else {
@@ -1483,12 +1490,7 @@ fn append_replay_tool_block(
         },
     );
     if expanded {
-        append_block_rows(
-            artifact,
-            BlockKind::Tool,
-            &snapshot.blocks[index].body,
-            width,
-        );
+        append_block_rows(artifact, BlockKind::Tool, &block.body, width);
         if artifact.rows.last().is_some_and(|row| row.text.is_empty()) {
             artifact.rows.pop();
         }
@@ -1506,12 +1508,12 @@ fn append_block_entry(
     cell: super::effects::CellSize,
 ) {
     let block = &snapshot.blocks[index];
-    match snapshot.tool_cards.get(&index) {
+    match block.card() {
         Some(card) => append_tool_card_rows(
             artifact,
             card,
             ToolCardRender {
-                expanded: snapshot.is_expanded(card.key()),
+                expanded: block.is_expanded(),
                 can_retry: !busy && snapshot.can_retry(card.key()),
                 trailing_blank: true,
             },
@@ -1519,14 +1521,12 @@ fn append_block_entry(
             now,
         ),
         None if block.kind == BlockKind::Tool => {
-            append_replay_tool_block(artifact, snapshot, index, width);
+            append_replay_tool_block(artifact, block, index, width);
         }
         None => {
             append_block_rows(artifact, block.kind, &block.body, width);
-            if let Some(attachments) = snapshot.block_attachments.get(&index) {
-                for attachment in attachments {
-                    append_attachment_rows(artifact, attachment, width, cell);
-                }
+            for attachment in block.attachments() {
+                append_attachment_rows(artifact, attachment, width, cell);
             }
         }
     }
