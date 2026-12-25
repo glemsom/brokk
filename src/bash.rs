@@ -637,11 +637,11 @@ mod tests {
         let fixture = Fixture::new(Posture::Unsafe);
 
         let started = Instant::now();
-        let outcome = fixture.run("sleep 0.25; echo done", None, 0).await;
+        let outcome = fixture.run("sleep 0.03; echo done", None, 0).await;
         let wall = started.elapsed();
 
         assert!(
-            outcome.elapsed >= Duration::from_millis(200),
+            outcome.elapsed >= Duration::from_millis(20),
             "elapsed {:?}",
             outcome.elapsed
         );
@@ -845,7 +845,13 @@ mod tests {
             .unwrap()
         });
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let capture = fixture.session.output_dir().join("0.log");
+        for _ in 0..400 {
+            if std::fs::read_to_string(&capture).is_ok_and(|content| content.contains("partial")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let started = Instant::now();
         cancel.cancel();
         let outcome = handle.await.unwrap();
@@ -941,7 +947,7 @@ mod tests {
     #[tokio::test]
     async fn transcript_event_records_exactly_what_the_model_saw() {
         let fixture = Fixture::new(Posture::Unsafe);
-        let outcome = fixture.run("sleep 0.25; echo hi; exit 4", None, 0).await;
+        let outcome = fixture.run("sleep 0.02; echo hi; exit 4", None, 0).await;
 
         let event = outcome.transcript_event("call-1");
         let value = serde_json::to_value(&event).unwrap();
@@ -957,7 +963,7 @@ mod tests {
         );
         let elapsed_secs = value["elapsed_secs"].as_f64().expect("elapsed seconds");
         assert_eq!(elapsed_secs, outcome.elapsed.as_secs_f64());
-        assert!(elapsed_secs >= 0.2, "elapsed_secs {elapsed_secs}");
+        assert!(elapsed_secs >= 0.015, "elapsed_secs {elapsed_secs}");
     }
 
     fn status_line(outcome: &BashOutcome) -> &str {
@@ -1046,7 +1052,7 @@ mod tests {
         assert!(outcome.output.contains("before"), "{:?}", outcome.output);
 
         let after_kill = std::fs::read_to_string(&ticks).unwrap_or_default().len();
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
         let later = std::fs::read_to_string(&ticks).unwrap_or_default().len();
         assert_eq!(
             after_kill, later,

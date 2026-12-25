@@ -537,6 +537,7 @@ impl App {
     /// Hover is visual/timer-only and never starts a selection.
     pub fn hover_toast_at(&mut self, column: u16, row: u16, now: Instant) {
         let id = self
+            .frame
             .toast_hitboxes
             .iter()
             .find(|(rect, _)| rect.contains((column, row).into()))
@@ -820,7 +821,7 @@ mod tests {
         let text = draw(&mut app, 120, 40);
         assert!(text.contains("mission control"), "{text}");
 
-        let rect = app.mission_card_rects[1].0;
+        let rect = app.frame.mission_card_rects[1].0;
         let mouse = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: rect.x + 2,
@@ -842,9 +843,9 @@ mod tests {
         assert!(text.contains("x/Delete/× close"), "{text}");
         assert!(text.contains("X close finished"), "{text}");
 
-        assert_eq!(app.mission_close_rects.len(), 1);
-        assert_eq!(app.mission_close_rects[0].1, app.tabs[1].id);
-        assert_ne!(app.mission_close_rects[0].1, app.tabs[0].id);
+        assert_eq!(app.frame.mission_close_rects.len(), 1);
+        assert_eq!(app.frame.mission_close_rects[0].1, app.tabs[1].id);
+        assert_ne!(app.frame.mission_close_rects[0].1, app.tabs[0].id);
     }
 
     #[test]
@@ -932,7 +933,7 @@ mod tests {
         let mut app = app();
         app.toasts.push("done", "body", app.tabs[0].id);
         let _ = draw(&mut app, 120, 40);
-        let rect = app.toast_hitboxes[0].0;
+        let rect = app.frame.toast_hitboxes[0].0;
 
         let mouse = MouseEvent {
             kind: MouseEventKind::Moved,
@@ -952,8 +953,8 @@ mod tests {
         app.toasts
             .push("subagent worker1 done", "result", app.tabs[1].id);
         let _ = draw(&mut app, 120, 40);
-        assert_eq!(app.toast_hitboxes.len(), 1);
-        let rect = app.toast_hitboxes[0].0;
+        assert_eq!(app.frame.toast_hitboxes.len(), 1);
+        let rect = app.frame.toast_hitboxes[0].0;
 
         let mouse = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -978,9 +979,9 @@ mod tests {
         }
         let _ = draw(&mut app, 120, 40);
 
-        assert_eq!(app.toast_hitboxes.len(), 3);
-        let composer = app.layout.composer_input;
-        for (rect, _) in &app.toast_hitboxes {
+        assert_eq!(app.frame.toast_hitboxes.len(), 3);
+        let composer = app.frame.layout.composer_input;
+        for (rect, _) in &app.frame.toast_hitboxes {
             assert!(
                 rect.bottom() <= composer.y,
                 "toast {rect:?} overlaps composer {composer:?}"

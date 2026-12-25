@@ -109,7 +109,11 @@ impl ServerFixture {
         let socket = tmp.path().join("brokk.sock");
         // A multi-thread runtime keeps serving while this thread runs the
         // compiled binary with `assert_cmd`.
-        let runtime = Runtime::new().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
         let handle = {
             let _guard = runtime.enter();
             CtlServer::start(socket.clone(), handler).expect("start ctl server")
@@ -366,7 +370,11 @@ impl SkillFixture {
         let handler: Arc<dyn CtlHandler> =
             Arc::new(SkillCtl::new(MockCtl, loader.clone(), session.clone()));
         let socket = tmp.path().join("brokk.sock");
-        let runtime = Runtime::new().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
         let handle = {
             let _guard = runtime.enter();
             CtlServer::start(socket.clone(), handler).expect("start skill ctl server")

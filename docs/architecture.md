@@ -63,7 +63,8 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
 | `src/subagent.rs` | subagent manager/jobs |
-| `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, and terminal ownership. `mod tests` starts at ~line 3281; read the code above it |
+| `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, and terminal ownership. `mod tests` starts at ~line 3204; read the code above it |
+| `src/tui/frame.rs` | per-frame render output (`FrameOutput`): layout, hitboxes, copy rows, inline image blocks, chrome hints, zoom geometry, and the composed interaction registry; `render` replaces it atomically each frame |
 | `src/tui/controller.rs` | `App` state transitions grouped out of the shell (settings, tabs, compaction, ctl) |
 | `src/tui/tabs.rs` | owned tab registry: tab identity/order, active selection, subagent job routing, closing marks, non-main removal |
 | `src/tui/attachments.rs` | pending composer attachment draft: order, capacity policy, and hand-off/restore to a turn |
@@ -1871,6 +1872,21 @@ Clipboard reads (`Effect::ReadClipboard`) and hyperlinks
 (`Effect::Hyperlink`/`ResetHyperlink`/`HyperlinkPreview`) use the same seam and
 capability gates.
 
+```rust
+pub struct FrameOutput { /* layout: LayoutAreas, max_scroll, inline_images,
+                             rendered_rows, transcript_hitboxes,
+                             trust_copy_hitboxes, rail_cards, tab_hitboxes,
+                             mission_card_rects, mission_close_rects,
+                             toast_hitboxes, interaction, face_rect, zoom_rect */ }
+```
+
+`src/tui/frame.rs` owns one frame's derived output as a single value:
+`App::frame` is replaced atomically at the end of `render`, and input dispatch,
+interaction hit testing, chrome planning, and inline image planning read only
+that current artifact. Early returns while drawing a tiny or hidden area
+therefore clear the previous frame's hitboxes, copy rows, and zoom geometry
+instead of leaving them live.
+
 The capability profile is advisory and session-scoped:
 
 ```rust
@@ -2528,7 +2544,7 @@ Cards are derived from the same state the rail and trust panel render:
 The overlay is a centered elevated card, dimmed through the existing overlay
 chrome plan when the resolved pixel mode is active, and identical in text-only mode. Card
 rows are ordinary cells; the renderer returns `MissionRects { cards, close_rects }`,
-each paired with a stable `TabId`. `App::compose_interaction` registers card
+each paired with a stable `TabId`. `FrameOutput::compose_interaction` registers card
 rectangles as `HitboxAction::MissionCard(TabId)` and non-main close affordances
 as `HitboxAction::CloseTab(TabId)`, both with `PRIORITY_OVERLAY` (the close
 hitbox has the higher z so it wins over the card it overlaps). Up/Down move the

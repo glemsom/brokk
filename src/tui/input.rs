@@ -215,7 +215,6 @@ pub struct InputOwner {
     pub picker: SkillPicker,
     pub autocomplete: Autocomplete,
     pub zoom: Option<ZoomImage>,
-    pub zoom_rect: Option<Rect>,
 }
 
 impl InputOwner {
@@ -227,7 +226,6 @@ impl InputOwner {
             picker: SkillPicker::new(),
             autocomplete,
             zoom: None,
-            zoom_rect: None,
         }
     }
 
@@ -303,12 +301,7 @@ impl InputOwner {
     }
 
     pub fn close_zoom(&mut self) -> bool {
-        if self.zoom.take().is_some() {
-            self.zoom_rect = None;
-            true
-        } else {
-            false
-        }
+        self.zoom.take().is_some()
     }
 
     pub fn open_settings(&mut self, config: &Config) {
@@ -335,7 +328,6 @@ impl InputOwner {
 
     pub fn open_zoom(&mut self, attachment: crate::attachment::Attachment) {
         self.zoom = Some(ZoomImage::new(attachment));
-        self.zoom_rect = None;
     }
 
     pub fn handle_paste(&mut self, text: &str) -> Command {
@@ -540,6 +532,7 @@ impl App {
 
     pub fn close_zoom(&mut self) {
         self.input.close_zoom();
+        self.frame.zoom_rect = None;
     }
 
     pub fn zoom_open(&self) -> bool {
@@ -702,12 +695,12 @@ impl App {
                 None
             }
             CopyTranscript => {
-                let text = self.rendered_rows.join("\n");
+                let text = self.frame.rendered_rows.join("\n");
                 if text.is_empty() {
                     self.set_status("nothing to copy yet", Duration::from_secs(2));
                     None
                 } else {
-                    let rows = self.rendered_rows.len();
+                    let rows = self.frame.rendered_rows.len();
                     self.set_status(
                         format!("✔ copied {rows} transcript rows"),
                         Duration::from_millis(1500),
@@ -727,12 +720,12 @@ impl App {
                 None
             }
             PageUp => {
-                let step = self.layout.main_inner.height.max(1) as isize;
+                let step = self.frame.layout.main_inner.height.max(1) as isize;
                 self.scroll_by(-step);
                 None
             }
             PageDown => {
-                let step = self.layout.main_inner.height.max(1) as isize;
+                let step = self.frame.layout.main_inner.height.max(1) as isize;
                 self.scroll_by(step);
                 None
             }
@@ -839,7 +832,7 @@ impl App {
             }
             MouseHover { column, row } => {
                 self.hover_toast_at(column, row, Instant::now());
-                let hit = self.interaction.hit(column, row).cloned();
+                let hit = self.frame.interaction.hit(column, row).cloned();
                 self.hover_hitbox = hit.clone();
                 if let Some((id, rect)) = hit.as_ref().and_then(|hit| match &hit.action {
                     HitboxAction::ActivateTab(id) => Some((*id, hit.rect)),
@@ -859,6 +852,7 @@ impl App {
                 }
                 let command = match &hit.action {
                     HitboxAction::Copy(value) => self
+                        .frame
                         .trust_copy_hitboxes
                         .iter()
                         .find(|copy| copy.rect == hit.rect && copy.value == *value)
@@ -877,7 +871,7 @@ impl App {
                 None
             }
             SelectionDrag { position } => {
-                if self.selection.dragging && self.layout.main_inner.width > 0 {
+                if self.selection.dragging && self.frame.layout.main_inner.width > 0 {
                     self.selection.drag_to(position);
                     self.pending_hitbox = Option::None;
                 }
@@ -885,7 +879,7 @@ impl App {
             }
             SelectionFinish => {
                 self.selection.finish();
-                let text = selected_text(&self.rendered_rows, &self.selection);
+                let text = selected_text(&self.frame.rendered_rows, &self.selection);
                 if !text.is_empty() {
                     self.pending_hitbox = Option::None;
                     return self.apply_command(Copy(text));
@@ -1205,7 +1199,7 @@ impl App {
             return self.apply_command(Command::ScrollRows(delta * super::WHEEL_SCROLL_ROWS));
         }
         let modal_hit = if self.input.modal_owner(InputKind::Mouse).is_some() {
-            self.interaction.hit(mouse.column, mouse.row).cloned()
+            self.frame.interaction.hit(mouse.column, mouse.row).cloned()
         } else {
             None
         };
@@ -1214,7 +1208,7 @@ impl App {
             return self.apply_command(command);
         }
 
-        let layout = self.layout;
+        let layout = self.frame.layout;
         let point = (mouse.column, mouse.row).into();
         match mouse.kind {
             MouseEventKind::Moved => self.apply_command(Command::MouseHover {
@@ -1222,7 +1216,7 @@ impl App {
                 row: mouse.row,
             }),
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(hit) = self.interaction.hit(mouse.column, mouse.row).cloned() {
+                if let Some(hit) = self.frame.interaction.hit(mouse.column, mouse.row).cloned() {
                     if hit.priority <= PRIORITY_TRANSCRIPT {
                         if layout.main_inner.contains(point) {
                             let position = self.position_at(mouse.column, mouse.row);

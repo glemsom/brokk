@@ -28,5 +28,5 @@ fn devbox_runs_cargo_test() {
 fn rust_toolchain_is_pinned() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(root.join("rust-toolchain.toml")).unwrap();
-    assert!(text.contains("1.99.0"));
+    assert!(text.contains("1.100.1"));
 }

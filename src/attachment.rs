@@ -790,7 +790,7 @@ mod tests {
     #[test]
     fn downscales_large_images_to_the_documented_maximum() {
         let (_root, session) = session();
-        let data = png(4096, 1024);
+        let data = png(2052, 513);
 
         let attachment =
             store(&session, &data, Some("image/png"), AttachmentOrigin::Paste).unwrap();
@@ -799,7 +799,7 @@ mod tests {
         assert_eq!(attachment.height, MAX_DIMENSION / 4);
         assert_eq!(attachment.mime, "image/png");
         let note = attachment.note.as_deref().unwrap_or_default();
-        assert!(note.contains("downscaled from 4096x1024"), "{note}");
+        assert!(note.contains("downscaled from 2052x513"), "{note}");
         assert!(attachment.bytes < data.len());
     }
 
