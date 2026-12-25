@@ -38,6 +38,7 @@ pub enum BlockKind {
 /// One transcript block in an agent tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptBlock {
+    id: u64,
     pub kind: BlockKind,
     pub body: String,
     card: Option<ToolCard>,
@@ -95,6 +96,25 @@ impl QueuedMessage {
 pub struct QueuedSummary {
     pub pending: usize,
     pub images: usize,
+}
+
+/// Identifies one submitted user block so a failed turn start can roll back
+/// exactly that block instead of matching transcript bodies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmissionReceipt {
+    block_id: u64,
+    block_index: usize,
+    prompt: String,
+}
+
+impl SubmissionReceipt {
+    pub fn block_index(&self) -> usize {
+        self.block_index
+    }
+
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
 }
 
 fn user_block_body(text: &str, attachments: &[Attachment]) -> String {
@@ -629,6 +649,7 @@ pub struct TabSession {
     followup_started: bool,
     pending_dispatch: bool,
     blocks: Vec<TranscriptBlock>,
+    next_block_id: u64,
     streaming: Option<String>,
     retry_calls: HashMap<String, RetryCall>,
     last_activity: Option<String>,
@@ -674,6 +695,7 @@ impl TabSession {
             followup_started: false,
             pending_dispatch: false,
             blocks: Vec::new(),
+            next_block_id: 0,
             streaming: None,
             retry_calls: HashMap::new(),
             last_activity: None,
@@ -881,10 +903,19 @@ impl TabSession {
         true
     }
 
-    pub fn submit_message(&mut self, text: &str, attachments: Vec<Attachment>) -> usize {
+    pub fn submit_message(
+        &mut self,
+        text: &str,
+        attachments: Vec<Attachment>,
+    ) -> SubmissionReceipt {
         self.clear_welcome();
         let body = user_block_body(text, &attachments);
-        self.push_block_with_attachments(BlockKind::User, body, attachments)
+        let block_index = self.push_block_with_attachments(BlockKind::User, body, attachments);
+        SubmissionReceipt {
+            block_id: self.blocks[block_index].id,
+            block_index,
+            prompt: text.to_string(),
+        }
     }
 
     pub fn push_user_message(&mut self, text: impl Into<String>) -> usize {
@@ -1064,18 +1095,36 @@ impl TabSession {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// Appends a block without advancing the revision; callers bump once after
-    /// all related state for the operation is in place.
-    fn push_raw_block(&mut self, kind: BlockKind, body: impl Into<String>) -> usize {
+    fn next_block_id(&mut self) -> u64 {
+        let id = self.next_block_id;
+        self.next_block_id = self.next_block_id.wrapping_add(1);
+        id
+    }
+
+    fn append_block(
+        &mut self,
+        kind: BlockKind,
+        body: impl Into<String>,
+        card: Option<ToolCard>,
+        attachments: Vec<Attachment>,
+    ) -> usize {
+        let id = self.next_block_id();
         let index = self.blocks.len();
         self.blocks.push(TranscriptBlock {
+            id,
             kind,
             body: body.into(),
-            card: None,
-            attachments: Vec::new(),
+            card,
+            attachments,
             expanded: false,
         });
         index
+    }
+
+    /// Appends a block without advancing the revision; callers bump once after
+    /// all related state for the operation is in place.
+    fn push_raw_block(&mut self, kind: BlockKind, body: impl Into<String>) -> usize {
+        self.append_block(kind, body, None, Vec::new())
     }
 
     fn has_welcome_first(&self) -> bool {
@@ -1094,14 +1143,7 @@ impl TabSession {
         body: impl Into<String>,
         attachments: Vec<Attachment>,
     ) -> usize {
-        let index = self.blocks.len();
-        self.blocks.push(TranscriptBlock {
-            kind,
-            body: body.into(),
-            card: None,
-            attachments,
-            expanded: false,
-        });
+        let index = self.append_block(kind, body, None, attachments);
         self.bump();
         index
     }
@@ -1186,14 +1228,12 @@ impl TabSession {
         let command = command.into();
         let body = format!("$ {command}\n  running · timeout {timeout_secs}s");
         let last_activity = command.lines().next().unwrap_or_default().to_string();
-        let block_index = self.blocks.len();
-        self.blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
+        let block_index = self.append_block(
+            BlockKind::Tool,
             body,
-            card: Some(ToolCard::new(call_id, command, timeout_secs).with_description(description)),
-            attachments: Vec::new(),
-            expanded: false,
-        });
+            Some(ToolCard::new(call_id, command, timeout_secs).with_description(description)),
+            Vec::new(),
+        );
         self.last_activity = Some(last_activity);
         self.bump();
         block_index
@@ -1203,14 +1243,7 @@ impl TabSession {
     /// deterministic replay-style rendering fixtures).
     #[cfg(test)]
     pub(crate) fn push_tool_card(&mut self, card: ToolCard, body: impl Into<String>) -> usize {
-        let index = self.blocks.len();
-        self.blocks.push(TranscriptBlock {
-            kind: BlockKind::Tool,
-            body: body.into(),
-            card: Some(card),
-            attachments: Vec::new(),
-            expanded: false,
-        });
+        let index = self.append_block(BlockKind::Tool, body, Some(card), Vec::new());
         self.bump();
         index
     }
@@ -1296,19 +1329,21 @@ impl TabSession {
         self.bump();
     }
 
-    /// Pops only a matching trailing user block, dropping its owned attachments
-    /// and expansion state; revision stays unchanged.
-    pub fn restore_failed_submit(&mut self, prompt: &str) -> bool {
-        let matches = self
+    /// Removes exactly the user block identified by `receipt`, dropping its
+    /// owned attachments and expansion state; revision stays unchanged.
+    pub fn rollback_submission(&mut self, receipt: &SubmissionReceipt) -> bool {
+        let Some(index) = self
             .blocks
-            .last()
-            .is_some_and(|block| block.kind == BlockKind::User && block.body == prompt);
-        if matches {
-            self.blocks.pop();
-            true
-        } else {
-            false
+            .iter()
+            .position(|block| block.id == receipt.block_id)
+        else {
+            return false;
+        };
+        if self.blocks[index].kind != BlockKind::User {
+            return false;
         }
+        self.blocks.remove(index);
+        true
     }
 
     pub fn set_status(&mut self, status: TabStatus) {

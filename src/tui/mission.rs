@@ -641,7 +641,9 @@ mod tests {
         app.tabs[0]
             .session_mut()
             .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
-        app.trust.git_branch = "main".to_string();
+        let git = app.deps.workspace.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         app
     }
 

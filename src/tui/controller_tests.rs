@@ -86,7 +86,7 @@ fn settings_save_rebuilds_the_sandbox_when_forwarding_changes() {
     );
     // The trust rail's indicator is derived from the live rebuilt sandbox.
     assert!(
-        app.trust.ssh_forwarding,
+        app.active_trust().ssh_forwarding,
         "the trust rail must reflect the rebuilt sandbox, not a stale flag"
     );
 }
@@ -122,7 +122,7 @@ async fn settings_save_rebuilds_the_sandbox_when_keyring_bus_address_changes() {
 
     let mut app = App::new(deps);
     assert!(!app.deps.sandbox.forwards_keyring());
-    assert!(!app.trust.keyring_forwarding);
+    assert!(!app.active_trust().keyring_forwarding);
     assert!(keyring_proxy_sockets(app.deps.session.dir()).is_empty());
 
     let mut config = Config::default();
@@ -136,7 +136,7 @@ async fn settings_save_rebuilds_the_sandbox_when_keyring_bus_address_changes() {
         .unwrap_or_default();
     assert!(status.contains("settings saved"), "save failed: {status:?}");
     assert!(app.deps.sandbox.forwards_keyring());
-    assert!(app.trust.keyring_forwarding);
+    assert!(app.active_trust().keyring_forwarding);
     let first_proxy = keyring_proxy_socket_from_argv(&app.deps.sandbox);
     assert!(
         first_proxy.exists(),
@@ -177,7 +177,7 @@ async fn settings_save_rebuilds_the_sandbox_when_keyring_bus_address_changes() {
         .unwrap_or_default();
     assert!(status.contains("settings saved"), "save failed: {status:?}");
     assert!(!app.deps.sandbox.forwards_keyring());
-    assert!(!app.trust.keyring_forwarding);
+    assert!(!app.active_trust().keyring_forwarding);
     assert!(
         !second_proxy.exists(),
         "disabling keyring must shut down the old proxy: {second_proxy:?}"
@@ -209,7 +209,7 @@ async fn settings_save_rebuilds_the_sandbox_when_forward_keyring_toggle_changes(
         .unwrap_or_default();
     let enabled = app.deps.sandbox.forwards_keyring();
     let proxy_socket = keyring_proxy_socket_from_argv(&app.deps.sandbox);
-    let trust_on = app.trust.keyring_forwarding;
+    let trust_on = app.active_trust().keyring_forwarding;
     app.save_settings(Config::default());
     let toggle_off_status = app
         .status
@@ -217,7 +217,7 @@ async fn settings_save_rebuilds_the_sandbox_when_forward_keyring_toggle_changes(
         .map(|line| line.text.clone())
         .unwrap_or_default();
     let disabled = app.deps.sandbox.forwards_keyring();
-    let trust_off = app.trust.keyring_forwarding;
+    let trust_off = app.active_trust().keyring_forwarding;
     let socket_gone = !proxy_socket.exists();
 
     match previous {
@@ -341,7 +341,7 @@ async fn settings_save_reports_keyring_resolution_error_without_persisting() {
         .keyring_bus_address
         .is_none());
     assert!(!app.deps.sandbox.forwards_keyring());
-    assert!(!app.trust.keyring_forwarding);
+    assert!(!app.active_trust().keyring_forwarding);
 }
 
 /// `ssh_agent_socket` is as baked into the sandbox at construction as
@@ -386,7 +386,7 @@ fn settings_save_rebuilds_the_sandbox_when_ssh_agent_socket_changes() {
     );
     // The trust rail's indicator is derived from the live rebuilt sandbox.
     assert!(
-        app.trust.ssh_forwarding,
+        app.active_trust().ssh_forwarding,
         "the trust rail must reflect the rebuilt sandbox, not a stale flag"
     );
     drop(listener);

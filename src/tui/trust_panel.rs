@@ -141,8 +141,8 @@ pub struct TrustInfo {
     /// Sandbox posture string (`bubblewrap` or `unsafe`).
     pub posture: String,
     /// Whether the live sandbox exposes a host SSH agent. Derived from the
-    /// running [`crate::sandbox::Sandbox`] seed and refreshed on every sandbox
-    /// rebuild, so the rail cannot disagree with bwrap's argv.
+    /// running [`crate::sandbox::Sandbox`] on each read, so the rail cannot
+    /// disagree with bwrap's argv.
     pub ssh_forwarding: bool,
     /// Whether the live sandbox exposes the scoped host keyring proxy.
     pub keyring_forwarding: bool,

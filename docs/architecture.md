@@ -814,9 +814,12 @@ with "Bad owner or permissions". The fix is a shadow copy, not an env var:
   saves rebuild the main sandbox when `forward_keyring`,
   `keyring_bus_address`, or the other construction-baked sandbox fields change,
   so an obsolete proxy is shut down once no clone still holds it.
-- Trust rail and settings: the trust rail's `TrustInfo` carries
-  `keyring_forwarding` alongside `ssh_forwarding`, derived from the live
-  sandbox's `forwards_keyring()` so it cannot disagree with the mounts. The
+- Trust rail and settings: the trust rail's `TrustInfo` is derived from live
+  sources on every read. `keyring_forwarding` and `ssh_forwarding` come from
+  the live sandbox (`forwards_keyring()`, `forwards_ssh_agent()`) and
+  `writable_paths` from `sandbox.writable().all()`, so after a settings save
+  rebuilds the sandbox the rail cannot disagree with the mounts or writable
+  paths. The
   posture line names `KEYRING` only when active (`BUBBLEWRAP + KEYRING`,
   `BUBBLEWRAP + SSH/KEYRING`), the description adds
   `Keyring: Secret Service proxied.`, and the unsafe posture never claims it.
@@ -1328,6 +1331,11 @@ and read it only through `TabSessionSnapshot`; the raw fields stay private.
 pub struct TabSession { /* private identity + transcript + usage + lifecycle state */ }
 pub struct QueuedMessage { pub text: String, pub attachments: Vec<Attachment> }
 pub struct QueuedSummary { pub pending: usize, pub images: usize }
+pub struct SubmissionReceipt { /* block identity/index + prompt */ }
+impl SubmissionReceipt {
+    pub fn block_index(&self) -> usize;
+    pub fn prompt(&self) -> &str;
+}
 
 impl TabSession {
     pub fn new() -> Self;
@@ -1354,11 +1362,11 @@ impl TabSession {
     pub fn adopt_running_turn(&mut self, cancel: CancellationToken);
     pub fn interrupt_turn(&mut self) -> bool;
     pub fn cancel_for_close(&mut self) -> bool;
-    pub fn submit_message(&mut self, text: &str, attachments: Vec<Attachment>) -> usize;
+    pub fn submit_message(&mut self, text: &str, attachments: Vec<Attachment>) -> SubmissionReceipt;
     pub fn push_user_message(&mut self, text: impl Into<String>) -> usize;
     pub fn queue_message(&mut self, message: QueuedMessage) -> QueuedSummary;
     pub fn requeue_front(&mut self, message: QueuedMessage);
-    pub fn restore_failed_submit(&mut self, prompt: &str) -> bool;
+    pub fn rollback_submission(&mut self, receipt: &SubmissionReceipt) -> bool;
     pub fn apply_event(
         &mut self,
         event: AgentEvent,
@@ -1519,9 +1527,10 @@ artifact from the snapshot plus the tab's busy bit. Mission cards and the trust
 rail format through `TabTelemetry`; terminal chrome state reads the same
 snapshot lifecycle fields (name, status, running/tool activity) and has no
 usage-total fields of its own. The trust-rail `TrustInfo` carries shared
-session facts (including `ssh_forwarding` and `keyring_forwarding`) plus one
-cloned `TabTelemetry` value rather than duplicating active-tab telemetry
-fields; token/elapsed formatting exists only on `TabTelemetry`.
+session facts derived from live deps (including `ssh_forwarding`,
+`keyring_forwarding`, and `writable_paths`) plus one cloned `TabTelemetry`
+value rather than duplicating active-tab telemetry fields; token/elapsed
+formatting exists only on `TabTelemetry`.
 
 Every agent event enters `TabSession::apply_event`, including a closing tab's
 completion event; the shell applies the returned outcome rather than matching
@@ -1550,8 +1559,9 @@ Queue ownership, turn admission, and subagent lifecycle stay deep in the
 tab-session interface: `from_subagent` is the single spawn constructor that
 installs the spawn-frozen job id, name/role, session identity, runtime,
 model/context/turn-cap, the running job's cancellation token, and the initial
-prompt block; `submit_message` clears the welcome block and appends the user
-block with attachments; `queue_message`/`requeue_front` maintain per-tab FIFO
+prompt block; `submit_message` clears the welcome block, appends the user
+block with attachments, and returns a `SubmissionReceipt` identifying that
+exact block; `queue_message`/`requeue_front` maintain per-tab FIFO
 order (including image-only messages) and return the pending/image counts for
 the busy chip; `admit_turn` installs the cancellation token, clears
 interruption, marks that a follow-up turn has started, and anchors running
@@ -1583,10 +1593,10 @@ transcript. `clear_welcome` clears the blocks and all state they own (cards,
 attachments, expansion). `remove_first_block` drops the first block and its
 owned state without rebasing anything; expansion keys follow their block, and a
 replayed tool block's `block:<index>` key follows its current index.
-`restore_failed_submit` pops only the matching trailing block with its owned
-state, without touching revision. Behavior
-tests for every event variant, usage accumulation, queueing, dispatch on
-completion, failed-submit restoration, interrupted turns, subagent spawn
+`rollback_submission` removes exactly the block named by its receipt, with
+its owned state, without matching bodies or touching revision. Behavior tests
+for every event variant, usage accumulation, queueing, dispatch on
+completion, failed-submit rollback, interrupted turns, subagent spawn
 initialization, job finish, auto-close eligibility, streaming, completion,
 tool cards, retries, attachments, expansion, activity, status, and revision
 live beside the module.
@@ -1626,12 +1636,15 @@ edit-won, or a tab closed/removed before completion. The main and each subagent
 socket share this request channel but tag their own session id, so a subagent's
 `brokk ctl compact` compacts only that subagent's tab.
 
-`App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab:
-shared session facts (posture, SSH and keyring forwarding, workspace, branch,
-writable paths, instructions) come from the session-level `TrustInfo` base,
-while the
-telemetry header's agent name and one cloned `TabTelemetry` value come from the
-active tab's `TabSessionSnapshot::telemetry()`. That telemetry owns model, context
+`App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab
+from live sources: shared session facts come from `deps` (posture from
+`sandbox_posture`, SSH/keyring forwarding and writable paths from the current
+sandbox, workspace and branch read from `deps.workspace`, and instructions from
+`deps.instructions.rail_lines()`), while the telemetry header's agent name and
+one cloned `TabTelemetry` value come from the active tab's
+`TabSessionSnapshot::telemetry()`. There is no mutable session-level `TrustInfo`
+cache to refresh; each frame derives one snapshot and reuses it for the rail,
+top-rail chip, and welcome posture. That telemetry owns model, context
 window/used, token/cache totals, turns/cap, usage-reported flag, elapsed time,
 session GUID/temp, and invoked skills. Each tab owns its own counters; `Usage`
 events update only that tab, so one agent can never overwrite another's context
@@ -1821,10 +1834,13 @@ impl InputOwner {
   input state transition routed through commands in one place (components keep
   their own local editing state), returning only the residual terminal/async outcome
   (`Copy`, `OpenLink`, `ReadClipboard`, `Quit`, `Submit`, `InvokeSkill`).
-  `App::finish_command` is the one place a failed turn start recovers: it
-  restores the composer text, appends the error block, and sets the status for
-  both keyboard and mouse paths. Tests assert the returned command/outcome and
-  state at the `App` seam without terminal side effects.
+  `Command::Submit` is produced after the user block is appended (by composer
+  submission and retry) and carries the `SubmissionReceipt` for that exact
+  block. `App::finish_command` is the one place a failed turn start recovers:
+  it rolls back the receipt's block, restores the composer text, appends the
+  error block, and sets the status for both keyboard and mouse paths. Tests
+  assert the returned command/outcome and state at the `App` seam without
+  terminal side effects.
 - `tui/mod.rs` also owns shell-local state transitions folded back from the
   former controller seam: settings application/persistence, subagent bridge
   routing, and queued-message dispatch, with tests beside it in
@@ -2496,8 +2512,9 @@ Activating the hitbox goes through the interaction registry and
 `Notice` in the tab (and in the main session transcript), then starts a normal
 agent turn with a visible user message containing the original command and a
 compact failure summary (exit code, signal, timeout, or interrupt, plus the
-first few output lines). It uses the same `start_turn_in`/`Command::Submit`
-path as typed input, so the agent records the `UserMessage`. If the tab became
+first few output lines). It uses the same `submit_message`/`start_turn_in`/
+`Command::Submit { prompt, receipt }` path as typed input, so the agent records
+the `UserMessage` and a failed start rolls back that retry block. If the tab became
 busy after the card was drawn, the retry message is pushed onto the existing
 per-tab queue and dispatched on the next `Done`, never as a duplicate
 concurrent turn. Esc cancels a retried turn exactly like any other turn. Retry

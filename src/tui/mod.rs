@@ -68,7 +68,7 @@ use crate::tui::inline_images::InlineImageController;
 use crate::tui::mission::ToastStack;
 use crate::tui::selection::{Position, Selection};
 use crate::tui::skill_picker::SkillPicker;
-use crate::tui::tab_session::{TabEventStatus, TabSession, TabTelemetry};
+use crate::tui::tab_session::{TabEventStatus, TabSession};
 use crate::tui::tabs::{AutoCloseOutcome, CloseRequest, RemovedTab, TabRegistry};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
@@ -76,7 +76,9 @@ use crate::tui::transcript::{
 };
 use crate::tui::trust_panel::TrustInfo;
 
-pub use crate::tui::tab_session::{BlockKind, QueuedMessage, TabStatus, TranscriptBlock};
+pub use crate::tui::tab_session::{
+    BlockKind, QueuedMessage, SubmissionReceipt, TabStatus, TranscriptBlock,
+};
 pub use crate::tui::transcript::{build_transcript_rows, tool_block_body, wrap_text};
 #[cfg(test)]
 pub(crate) use crate::tui::transcript::{error_kind, plain_row, wrap_line_spans};
@@ -407,7 +409,6 @@ pub struct App {
     /// Reassembles Kitty clipboard chunks across paste events.
     clipboard: KittyClipboardAssembler,
     pub input: input::InputOwner,
-    pub trust: TrustInfo,
     /// Output of the most recent rendered frame. Replaced atomically by
     /// [`render`]; input, interaction, and graphics planning read only this.
     pub frame: FrameOutput,
@@ -474,24 +475,6 @@ impl App {
                 config.terminal.notifications,
             )
         };
-        let mut trust = TrustInfo {
-            agent_name: "main".to_string(),
-            posture: deps.sandbox_posture.clone(),
-            ssh_forwarding: deps.sandbox.forwards_ssh_agent(),
-            keyring_forwarding: deps.sandbox.forwards_keyring(),
-            workspace: deps.workspace.clone(),
-            git_branch: crate::tui::trust_panel::read_git_branch(&deps.workspace),
-            instructions: Vec::new(),
-            writable_paths: deps
-                .sandbox
-                .writable()
-                .all()
-                .into_iter()
-                .map(PathBuf::from)
-                .collect(),
-            telemetry: TabTelemetry::default(),
-        };
-        trust.set_instructions(&deps.instructions);
         let mut tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
         tab.session_mut().set_session_identity(
             deps.session.id().to_string(),
@@ -510,7 +493,6 @@ impl App {
             attachments: AttachmentDraft::new(),
             clipboard: KittyClipboardAssembler::new(),
             input,
-            trust,
             frame: FrameOutput::default(),
             hover_hitbox: None,
             hover_tab_index: None,
@@ -727,21 +709,27 @@ impl App {
         self.close_zoom();
     }
 
-    /// The trust-rail snapshot for the active tab: shared trust sections come
-    /// from the session-level base, while telemetry, session provenance, and
-    /// skills come from the active agent tab.
+    /// The trust-rail snapshot for the active tab, derived from the live deps
+    /// and active tab so sandbox rebuilds and instruction loads cannot leave
+    /// stale session facts in the rail.
     pub fn active_trust(&self) -> TrustInfo {
-        let shared = &self.trust;
         let snapshot = self.active().transcript_snapshot();
         TrustInfo {
             agent_name: snapshot.name.to_string(),
-            posture: shared.posture.clone(),
-            ssh_forwarding: shared.ssh_forwarding,
-            keyring_forwarding: shared.keyring_forwarding,
-            workspace: shared.workspace.clone(),
-            git_branch: shared.git_branch.clone(),
-            instructions: shared.instructions.clone(),
-            writable_paths: shared.writable_paths.clone(),
+            posture: self.deps.sandbox_posture.clone(),
+            ssh_forwarding: self.deps.sandbox.forwards_ssh_agent(),
+            keyring_forwarding: self.deps.sandbox.forwards_keyring(),
+            workspace: self.deps.workspace.clone(),
+            git_branch: trust_panel::read_git_branch(&self.deps.workspace),
+            instructions: self.deps.instructions.rail_lines(),
+            writable_paths: self
+                .deps
+                .sandbox
+                .writable()
+                .all()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
             telemetry: snapshot.telemetry().clone(),
         }
     }
@@ -1702,14 +1690,14 @@ impl App {
         Ok(())
     }
 
-    /// Undoes a user block for a turn that could not start and restores the
-    /// composer text.
-    pub fn restore_after_failed_submit(&mut self, prompt: String) {
+    /// Undoes the exact user block for a turn that could not start and
+    /// restores the composer text.
+    pub fn restore_after_failed_submit(&mut self, receipt: &SubmissionReceipt) {
         self.tabs
             .active_mut()
             .session_mut()
-            .restore_failed_submit(&prompt);
-        self.composer.insert_text(&prompt);
+            .rollback_submission(receipt);
+        self.composer.insert_text(receipt.prompt());
         self.scroll_to_end();
     }
 
@@ -1870,12 +1858,6 @@ impl App {
         if let Some(sandbox) = new_sandbox {
             self.deps.sandbox = Arc::new(sandbox);
         }
-        // Re-derive the rail's forwarding indicators from the sandbox that now
-        // governs execution: the same rebuilt sandbox the agent runs bash
-        // through, so the rail can never disagree with the mount and
-        // environment passed to bwrap.
-        self.trust.ssh_forwarding = self.deps.sandbox.forwards_ssh_agent();
-        self.trust.keyring_forwarding = self.deps.sandbox.forwards_keyring();
         // Rebuild only from workspace/sandbox: the stable system
         // prompt never embeds project instructions or the skills catalog.
         self.deps.system_prompt = crate::prompt::system_prompt(
@@ -2590,8 +2572,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         layout: areas,
         ..FrameOutput::default()
     };
-    render_top_rail(frame, &mut out, app, pixel_mode);
-    render_main(frame, &mut out, app, pixel_mode);
+    let rail_info = app.active_trust();
+    render_top_rail(frame, &mut out, app, pixel_mode, &rail_info);
+    render_main(frame, &mut out, app, pixel_mode, &rail_info);
     let trust_highlight = app.trust_copy_focus.or_else(|| app.hovered_copy_field());
     // The face is a pixel surface too, but it now goes through the shared
     // graphics layer. With graphics off (or unusable) the rail keeps its text
@@ -2599,7 +2582,6 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // One overlay selection style: filled accent bar with chrome off, foreground
     // emphasis with it on (see `theme::selection`).
     let overlay_selection = theme::selection(pixel_chrome);
-    let rail_info = app.active_trust();
     let rail_plan = trust_panel::plan(out.layout.trust, &rail_info);
     out.face_rect = pixel_chrome.then_some(rail_plan.face).flatten();
     out.trust_copy_hitboxes =
@@ -2652,12 +2634,12 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.update_inline_images(pixel_mode);
 }
 
-fn workspace_chip(app: &App) -> Option<String> {
+fn workspace_chip(app: &App, branch: &str) -> Option<String> {
     let workspace = app.deps.workspace.file_name()?.to_string_lossy();
     if workspace.is_empty() {
         return None;
     }
-    let branch = app.trust.git_branch.trim();
+    let branch = branch.trim();
     Some(if branch.is_empty() {
         format!("⌂ {workspace}")
     } else {
@@ -2670,6 +2652,7 @@ fn render_top_rail(
     out: &mut FrameOutput,
     app: &mut App,
     pixel_mode: effects::PixelMode,
+    rail_info: &TrustInfo,
 ) {
     let area = out.layout.top_rail;
     if area.width == 0 || area.height == 0 {
@@ -2738,7 +2721,7 @@ fn render_top_rail(
     let mut tabs_right = inner_right;
     let mut chip = None;
     if pixel_chrome {
-        if let Some(text) = workspace_chip(app) {
+        if let Some(text) = workspace_chip(app, &rail_info.git_branch) {
             let chip_width = text.width() as u16;
             let tabs_width = pills
                 .iter()
@@ -2860,6 +2843,7 @@ fn render_main(
     out: &mut FrameOutput,
     app: &mut App,
     pixel_mode: effects::PixelMode,
+    rail_info: &TrustInfo,
 ) {
     let area = out.layout.main;
     if area.width < 4 || area.height < 3 {
@@ -2930,7 +2914,7 @@ fn render_main(
     let artifact: &TranscriptArtifact = if welcome {
         // The empty state is a designed landing page, not a bare paragraph.
         let workspace = app.deps.workspace.display().to_string();
-        let posture = app.trust.posture.clone();
+        let posture = rail_info.posture.clone();
         app.transcript_cache.artifact(key, now, || {
             transcript::welcome_rows(width, inner.height as usize, &workspace, &posture)
         })

@@ -318,23 +318,33 @@ fn remove_first_block_ignores_empty_session() {
 }
 
 #[test]
-fn restore_failed_submit_pops_block_with_its_owned_state_without_bumping_revision() {
+fn rollback_submission_removes_only_the_receipt_block_with_its_owned_state_without_bumping_revision(
+) {
     let mut session = TabSession::new();
-    session.push_block_with_attachments(BlockKind::User, "prompt", vec![attachment("img")]);
+    let first = session.submit_message("same", vec![attachment("first-img")]);
+    let second = session.submit_message("same", vec![attachment("second-img")]);
+    session.push_block(BlockKind::Notice, "later block");
     let revision = session.snapshot().revision;
-    assert!(!session.restore_failed_submit("other"));
-    assert_eq!(session.snapshot().revision, revision);
-    assert!(session.restore_failed_submit("prompt"));
-    assert!(session.snapshot().blocks.is_empty());
-    assert!(
-        session.snapshot().find_attachment("img").is_none(),
-        "the popped block's attachment goes with it"
-    );
+
+    assert!(session.rollback_submission(&first));
+    let snapshot = session.snapshot();
+    assert_eq!(snapshot.blocks.len(), 2);
+    assert!(snapshot.find_attachment("first-img").is_none());
     assert_eq!(
-        session.snapshot().revision,
-        revision,
-        "restore does not bump revision"
+        snapshot.find_attachment("second-img").unwrap().id,
+        "second-img"
     );
+    assert_eq!(snapshot.blocks[1].body, "later block");
+    assert_eq!(
+        snapshot.revision, revision,
+        "rollback does not bump revision"
+    );
+    assert!(!session.rollback_submission(&first));
+    assert_eq!(session.snapshot().revision, revision);
+
+    assert!(session.rollback_submission(&second));
+    assert_eq!(session.snapshot().blocks.len(), 1);
+    assert!(session.snapshot().find_attachment("second-img").is_none());
 }
 
 #[test]
@@ -710,8 +720,8 @@ fn every_transcript_mutation_advances_the_render_revision() {
 fn submit_and_queue_preserve_order_image_only_messages_and_summary() {
     let mut session = TabSession::new();
     session.push_block(BlockKind::Welcome, "welcome");
-    let index = session.submit_message("first", Vec::new());
-    assert_eq!(index, 0);
+    let receipt = session.submit_message("first", Vec::new());
+    assert_eq!(receipt.block_index(), 0);
     let snapshot = session.snapshot();
     assert!(!snapshot.is_welcome());
     assert_eq!(snapshot.blocks[0].kind, BlockKind::User);
@@ -745,8 +755,9 @@ fn submit_and_queue_preserve_order_image_only_messages_and_summary() {
     assert_eq!(session.snapshot().queued_front(), Some(&restored));
     assert_eq!(session.snapshot().queued_count(), 3);
 
-    let image_index = session.submit_message("", vec![attachment("only-image")]);
+    let image_receipt = session.submit_message("", vec![attachment("only-image")]);
     let snapshot = session.snapshot();
+    let image_index = image_receipt.block_index();
     assert!(snapshot.blocks[image_index].body.contains("[attachment:"));
     assert_eq!(
         snapshot.blocks[image_index].attachments()[0].id,

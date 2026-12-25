@@ -16,7 +16,7 @@ expression: text
 │                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││
 │                 Enter send    @ files    / skills    ⇧Enter newline                  │  ││Writable  workspace + tmp ││
 │                                                                                      │  │╰──────────────────────────╯│
-│             workspace  /work/project    sandbox  bubblewrap · read-only              │  │                            │
+│      workspace  /tmp/brokk-tui-tests/project    sandbox  bubblewrap · read-only      │  │                            │
 │                                                                                      │  │╭ TELEMETRY · main ────────╮│
 │                                                                                      │  ││Model  gpt-5              ││
 │                                                                                      │  ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
@@ -25,7 +25,7 @@ expression: text
 │                                                                                      │  │                            │
 │                                                                                      │  │╭ SESSION ─────────────────╮│
 │                                                                                      │  ││Git Branch  ⑂ main        ││
-│                                                                                      │  ││Workspace   ⌂ workspace   ││
+│                                                                                      │  ││Workspace   ⌂ project     ││
 │                                                                                      │  ││Session GUID        [copy]││
 │                                                                                      │  ││018f0a2c-1234-7abc-9def-01││
 │                                                                                      │  ││23456789ab                ││

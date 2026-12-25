@@ -51,6 +51,24 @@ fn fixed_deps() -> TuiDeps {
     }
 }
 
+fn pin_git_branch(workspace: &std::path::Path, branch: &str) {
+    let git = workspace.join(".git");
+    std::fs::create_dir_all(&git).unwrap();
+    let head = git.join("HEAD");
+    let content = format!("ref: refs/heads/{branch}\n");
+    if std::fs::read_to_string(&head).ok().as_deref() == Some(content.as_str()) {
+        return;
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let tmp = git.join(format!(
+        "HEAD.tmp.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, content).unwrap();
+    std::fs::rename(&tmp, &head).unwrap();
+}
+
 fn sample_app() -> App {
     let mut app = App::new(fixed_deps());
     // Keep snapshots deterministic: a real session has a time-ordered id
@@ -61,10 +79,10 @@ fn sample_app() -> App {
     app.tabs[0]
         .session_mut()
         .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
-    app.trust.git_branch = "main".to_string();
     // The splash prints the workspace path; pin it so snapshots survive
     // running under the sandbox, where the real temp path is session-scoped.
     app.deps.workspace = PathBuf::from("/tmp/brokk-tui-tests/workspace");
+    pin_git_branch(&app.deps.workspace, "main");
     app
 }
 
@@ -261,6 +279,13 @@ fn test_attachment(app: &App, id: &str, width: u32, height: u32) -> Attachment {
     }
 }
 
+fn assert_submit(action: &AppAction, expected: &str) {
+    match action {
+        AppAction::Submit { prompt, .. } => assert_eq!(prompt, expected),
+        other => panic!("expected Submit({expected:?}), got {other:?}"),
+    }
+}
+
 fn push_user_image(app: &mut App, text: &str, attachment: Attachment) {
     let tab = &mut app.tabs[0];
     tab.session_mut().clear_transcript();
@@ -415,7 +440,7 @@ fn multiple_images_keep_their_order_in_chips_and_in_the_sent_message() {
 
     app.composer.insert_text("order");
     let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(action, AppAction::Submit("order".to_string()));
+    assert_submit(&action, "order");
     let body = app.tabs[0]
         .transcript_snapshot()
         .blocks
@@ -1842,9 +1867,9 @@ fn submitting_a_text_prompt_keeps_every_shell_surface_placed() {
     // the prompt leaving the welcome block.
     settle_chrome(&mut app, 120, 40);
     app.composer.insert_text("first");
-    assert_eq!(
-        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
-        AppAction::Submit("first".to_string())
+    assert_submit(
+        &app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+        "first",
     );
     settle_chrome(&mut app, 120, 40);
     let before = chrome_surfaces(&app);
@@ -1853,7 +1878,7 @@ fn submitting_a_text_prompt_keeps_every_shell_surface_placed() {
 
     app.composer.insert_text("hello there");
     let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(action, AppAction::Submit("hello there".to_string()));
+    assert_submit(&action, "hello there");
 
     let mut effects = Vec::new();
     for _ in 0..2 {
@@ -1879,9 +1904,9 @@ fn submitting_a_prompt_with_an_image_keeps_chrome_and_zoom_on_disjoint_ids() {
     // the inline attachment.
     settle_chrome(&mut app, 120, 40);
     app.composer.insert_text("first");
-    assert_eq!(
-        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
-        AppAction::Submit("first".to_string())
+    assert_submit(
+        &app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+        "first",
     );
     settle_chrome(&mut app, 120, 40);
     let shell = chrome_surfaces(&app);
@@ -1891,9 +1916,9 @@ fn submitting_a_prompt_with_an_image_keeps_chrome_and_zoom_on_disjoint_ids() {
         .attach_image_bytes(&png_bytes(80, 40), Some("image/png"))
         .unwrap();
     app.composer.insert_text("what is this?");
-    assert_eq!(
-        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
-        AppAction::Submit("what is this?".to_string())
+    assert_submit(
+        &app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
+        "what is this?",
     );
     // The event loop's `start_turn` consumes the pending chips.
     app.attachments.clear();
@@ -3217,7 +3242,7 @@ fn enter_appends_a_user_message_and_clears_the_composer() {
     }
     let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
-    assert_eq!(action, AppAction::Submit("list the files".to_string()));
+    assert_submit(&action, "list the files");
     assert!(app.composer.is_empty());
     let last = app.tabs[0].transcript_snapshot().blocks.last().unwrap();
     assert_eq!(last.kind, BlockKind::User);
@@ -3320,7 +3345,7 @@ fn slash_on_a_subagent_tab_is_ordinary_text() {
     assert_eq!(app.composer.text(), "/deploy fix");
 
     let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(action, AppAction::Submit("/deploy fix".to_string()));
+    assert_submit(&action, "/deploy fix");
 }
 
 #[test]
@@ -3336,7 +3361,7 @@ fn compact_on_a_subagent_tab_is_ordinary_text_even_while_busy() {
     }
     assert!(!app.input.picker.open, "subagent tabs have no skill picker");
     let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(action, AppAction::Submit("/compact".to_string()));
+    assert_submit(&action, "/compact");
     assert!(app.tabs[1]
         .transcript_snapshot()
         .blocks
@@ -5934,7 +5959,7 @@ async fn retry_click_starts_the_normal_loop_with_command_and_failure_summary() {
         })
     );
     let action = click(&mut app, &hit);
-    let AppAction::Submit(prompt) = action else {
+    let AppAction::Submit { prompt, .. } = action else {
         panic!("retry did not submit a turn: {action:?}");
     };
     assert!(prompt.contains("cargo test --quiet"), "{prompt}");
@@ -5976,6 +6001,58 @@ async fn retry_click_starts_the_normal_loop_with_command_and_failure_summary() {
     let transcript = std::fs::read_to_string(app.deps.session.transcript_path()).unwrap();
     assert!(transcript.contains("retry requested"), "{transcript}");
     assert!(transcript.contains("cargo test --quiet"), "{transcript}");
+}
+
+#[tokio::test]
+async fn failed_retry_start_rolls_back_the_retry_block_through_its_receipt() {
+    use crate::tui::input::Command;
+    let provider = ScriptedProvider::new();
+    let mut deps = fixed_deps();
+    deps.provider_factory = {
+        let provider = provider.clone();
+        Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+    };
+    let mut app = App::new(deps);
+    let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+    apply_failed_tool_call(&mut app, "call-8", "false");
+    app.tabs[0].session_mut().expand_call("call-8".to_string());
+    let _ = draw(&mut app, 120, 30);
+    let hit = retry_hitbox(&app).expect("retry hitbox");
+    let action = click(&mut app, &hit);
+    let AppAction::Submit { prompt, .. } = &action else {
+        panic!("retry did not submit: {action:?}");
+    };
+    let prompt = prompt.clone();
+    assert_eq!(
+        app.tabs[0]
+            .transcript_snapshot()
+            .blocks
+            .last()
+            .map(|block| block.body.as_str()),
+        Some(prompt.as_str())
+    );
+
+    app.start_turn_in(app.tabs[0].id, "concurrent turn".to_string(), &tx)
+        .unwrap();
+    assert!(app.tabs[0].is_busy());
+    assert_eq!(app.finish_command(action, &tx), Command::None);
+
+    assert_eq!(app.composer.text(), prompt);
+    let blocks = app.tabs[0].transcript_snapshot().blocks;
+    assert!(
+        !blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::User && block.body == prompt),
+        "the failed retry block is removed: {blocks:?}"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::Error && block.body.contains("already running")),
+        "the failure is surfaced: {blocks:?}"
+    );
+    provider.release.notify_one();
+    let _ = drain_turn(&mut app, &mut rx).await;
 }
 
 #[tokio::test]
@@ -6046,7 +6123,7 @@ async fn failed_turn_start_recovers_through_the_single_command_seam() {
 
     app.composer.insert_text("first");
     let first = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(first, Command::Submit("first".to_string()));
+    assert_submit(&first, "first");
     assert_eq!(app.finish_command(first, &tx), Command::None);
     for _ in 0..100 {
         if provider.count() >= 1 {
@@ -6058,8 +6135,12 @@ async fn failed_turn_start_recovers_through_the_single_command_seam() {
 
     // A submit command whose turn cannot start (the tab is already busy)
     // fails at the shared finish seam, not in the key or mouse handler.
-    let command = app.apply_command(Command::Submit("second".to_string()));
-    assert_eq!(command, Command::Submit("second".to_string()));
+    app.composer.insert_text("second");
+    let command = app.apply_command(Command::ComposerKey(key(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_submit(&command, "second");
     assert_eq!(app.finish_command(command, &tx), Command::None);
 
     assert_eq!(app.composer.text(), "second", "composer text is restored");
@@ -6086,6 +6167,58 @@ async fn failed_turn_start_recovers_through_the_single_command_seam() {
 }
 
 #[tokio::test]
+async fn failed_submit_with_attachment_rolls_back_exact_block_and_restores_draft() {
+    use crate::tui::input::Command;
+    let deps = fixed_deps();
+    deps.config.write().unwrap().provider.vision = false;
+    let mut app = App::new(deps);
+    let (tx, _rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+    let attachment = app
+        .attach_image_bytes(&png_bytes(4, 3), Some("image/png"))
+        .unwrap();
+    app.composer.insert_text("describe this");
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let Command::Submit { prompt, receipt } = &action else {
+        panic!("submit did not produce a receipt: {action:?}");
+    };
+    assert_eq!(prompt, "describe this");
+    assert_eq!(receipt.prompt(), "describe this");
+    let before = app.tabs[0].transcript_snapshot();
+    let user = before
+        .blocks
+        .iter()
+        .find(|block| block.kind == BlockKind::User)
+        .expect("submit appended the user block");
+    assert!(user.body.contains("[attachment:"), "{:?}", user.body);
+    assert_eq!(user.attachments()[0].id, attachment.id);
+
+    assert_eq!(app.finish_command(action, &tx), Command::None);
+
+    assert_eq!(app.composer.text(), "describe this");
+    assert_eq!(app.attachments.as_slice(), &[attachment.clone()][..]);
+    let blocks = app.tabs[0].transcript_snapshot().blocks;
+    assert!(
+        !blocks.iter().any(|block| block.kind == BlockKind::User),
+        "the failed submit and its attachment are removed: {blocks:?}"
+    );
+    assert!(app.tabs[0]
+        .transcript_snapshot()
+        .find_attachment(&attachment.id)
+        .is_none());
+    assert!(
+        blocks.iter().any(
+            |block| block.kind == BlockKind::Error && block.body.contains("vision is disabled")
+        ),
+        "the failure is surfaced: {blocks:?}"
+    );
+    assert_eq!(
+        app.status.as_ref().map(|line| line.text.as_str()),
+        Some("could not start turn")
+    );
+}
+
+#[tokio::test]
 async fn esc_cancels_a_retried_turn_like_any_other_turn() {
     let provider = ScriptedProvider::new();
     let mut deps = fixed_deps();
@@ -6099,7 +6232,7 @@ async fn esc_cancels_a_retried_turn_like_any_other_turn() {
     app.tabs[0].session_mut().expand_call("call-5".to_string());
     let _ = draw(&mut app, 120, 30);
     let hit = retry_hitbox(&app).expect("retry hitbox");
-    let AppAction::Submit(prompt) = click(&mut app, &hit) else {
+    let AppAction::Submit { prompt, .. } = click(&mut app, &hit) else {
         panic!("retry did not submit");
     };
 
@@ -7278,14 +7411,14 @@ fn pending_chip_snapshot() {
 #[test]
 fn skill_picker_surface_snapshot() {
     let mut app = app_with_fixture_skill();
-    app.deps.workspace = PathBuf::from("/work/project");
+    app.deps.workspace = PathBuf::from("/tmp/brokk-tui-tests/project");
+    pin_git_branch(&app.deps.workspace, "main");
     app.tabs[0]
         .session_mut()
         .set_session_id("018f0a2c-1234-7abc-9def-0123456789ab".to_string());
     app.tabs[0]
         .session_mut()
         .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
-    app.trust.git_branch = "main".to_string();
     app.open_skill_picker();
     let text = draw(&mut app, 120, 40);
     insta::assert_snapshot!("surface_skill_picker_120x40", text);
@@ -9717,7 +9850,6 @@ fn a_catalog_rescan_leaves_the_stable_system_prompt_untouched() {
             source: crate::instructions::InstructionSource::Workspace,
             body: "Run tests with devbox.\n".to_string(),
         }]);
-    app.trust.set_instructions(&app.deps.instructions);
     let before = app.deps.system_prompt.clone();
 
     app.open_skill_picker();
@@ -9733,7 +9865,7 @@ fn a_catalog_rescan_leaves_the_stable_system_prompt_untouched() {
         "the system prompt never embeds instruction provenance"
     );
     assert!(
-        app.trust
+        app.active_trust()
             .instructions
             .iter()
             .any(|(name, _, _)| name == "AGENTS.md"),
@@ -9788,6 +9920,24 @@ fn saved_extras_rebuild_the_sandbox_and_system_prompt() {
         app.deps.sandbox.writable().extras,
         vec![extra.clone()],
         "sandbox should be rebuilt with the new extras"
+    );
+    let expected_writable: Vec<PathBuf> = app
+        .deps
+        .sandbox
+        .writable()
+        .all()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let trust = app.active_trust();
+    assert_eq!(
+        trust.writable_paths, expected_writable,
+        "the trust rail must derive writable paths from the rebuilt sandbox"
+    );
+    assert!(
+        trust.writable_paths.contains(&extra),
+        "the new extra writable path must appear in the trust rail: {:?}",
+        trust.writable_paths
     );
     assert!(
         app.deps
@@ -10058,7 +10208,6 @@ async fn first_tui_request_has_one_initial_context_message_and_rescan_keeps_syst
             source: crate::instructions::InstructionSource::Workspace,
             body: "Run tests with devbox.\n".to_string(),
         }]);
-    app.trust.set_instructions(&app.deps.instructions);
     app.deps.system_prompt = crate::prompt::system_prompt(
         &app.deps.workspace,
         &app.deps.sandbox,

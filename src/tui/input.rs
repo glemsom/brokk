@@ -20,7 +20,7 @@ use crate::tui::palette::{CommandPalette, PaletteOutcome};
 use crate::tui::selection::{selected_text, Position};
 use crate::tui::settings::{SettingsAction, SettingsPane};
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
-use crate::tui::tab_session::BlockKind;
+use crate::tui::tab_session::{BlockKind, SubmissionReceipt};
 use crate::tui::transcript::{Hitbox, HitboxAction, LinkTarget, PRIORITY_TRANSCRIPT};
 use crate::tui::trust_panel::CopyField;
 use crate::tui::TabId;
@@ -89,7 +89,12 @@ pub enum Command {
     Quit,
     Copy(String),
     CopyTrust(CopyField),
-    Submit(String),
+    /// Residual submit after the user block was appended, carrying the receipt
+    /// that rolls back exactly that block if the turn cannot start.
+    Submit {
+        prompt: String,
+        receipt: SubmissionReceipt,
+    },
     /// Run manual context compaction on the active tab.
     Compact,
     InvokeSkill {
@@ -566,7 +571,7 @@ impl App {
                 );
                 Copy(value)
             }
-            Submit(text) => self.apply_submit(text),
+            Submit { prompt, receipt } => Submit { prompt, receipt },
             Compact => Compact,
             InvokeSkill { skill, args } => InvokeSkill { skill, args },
             OpenLink(target) => {
@@ -794,7 +799,7 @@ impl App {
             }
             ComposerKey(key) => match self.composer.handle_key(key) {
                 ComposerAction::Handled => self.apply_command(SyncAutocomplete),
-                ComposerAction::Submit(text) => self.apply_command(Submit(text)),
+                ComposerAction::Submit(text) => self.apply_submit(text),
             },
             PasteText(text) => self.apply_paste_text(&text),
             AcceptAutocomplete => {
@@ -959,12 +964,16 @@ impl App {
         }
         if !text.trim().is_empty() || !self.attachments.is_empty() {
             let recorded = self.attachments.as_slice().to_vec();
-            self.tabs
+            let receipt = self
+                .tabs
                 .active_mut()
                 .session_mut()
                 .submit_message(&text, recorded);
             self.scroll_to_end();
-            Command::Submit(text)
+            Command::Submit {
+                prompt: text,
+                receipt,
+            }
         } else {
             Command::None
         }
@@ -1010,11 +1019,12 @@ impl App {
             return Command::None;
         }
 
-        if let Some(tab) = self.tabs.tab_mut(id) {
-            tab.session_mut().push_user_message(prompt.clone());
-        }
+        let Some(tab) = self.tabs.tab_mut(id) else {
+            return Command::None;
+        };
+        let receipt = tab.session_mut().submit_message(&prompt, Vec::new());
         self.scroll_to_end();
-        Command::Submit(prompt)
+        Command::Submit { prompt, receipt }
     }
 
     /// Performs the async/terminal side effects of a residual command and
@@ -1025,9 +1035,9 @@ impl App {
         ui_tx: &tokio::sync::mpsc::UnboundedSender<(TabId, crate::agent::AgentEvent)>,
     ) -> Command {
         match command {
-            Command::Submit(prompt) => {
-                if let Err(error) = self.start_turn(prompt.clone(), ui_tx) {
-                    self.restore_after_failed_submit(prompt);
+            Command::Submit { prompt, receipt } => {
+                if let Err(error) = self.start_turn(prompt, ui_tx) {
+                    self.restore_after_failed_submit(&receipt);
                     self.push_block(BlockKind::Error, error.to_string());
                     self.set_status("could not start turn", Duration::from_secs(4));
                 }
@@ -1186,7 +1196,7 @@ impl App {
         {
             if self.active_tab() == 0 && is_compact_command(&self.composer.text()) {
                 let text = self.composer.take_text();
-                return self.apply_command(C::Submit(text));
+                return self.apply_submit(text);
             }
             return self.apply_command(C::QueueComposer);
         }
