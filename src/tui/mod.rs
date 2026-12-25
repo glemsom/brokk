@@ -71,7 +71,7 @@ use crate::tui::mission::ToastStack;
 use crate::tui::selection::{Position, Selection};
 use crate::tui::skill_picker::SkillPicker;
 use crate::tui::tab_session::{TabEventStatus, TabSession, TabTelemetry};
-use crate::tui::tabs::TabRegistry;
+use crate::tui::tabs::{CloseRequest, RemovedTab, TabRegistry};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
     Hitbox, HitboxAction, LinkTarget, TranscriptArtifact, TranscriptRow, PRIORITY_TRANSCRIPT,
@@ -944,35 +944,25 @@ impl App {
     /// its turn is cancelled, and it is removed by [`Self::apply_agent_event`]
     /// when the turn settles. The main tab is never closable.
     pub fn close_tab(&mut self, id: TabId) {
-        let Some(index) = self.tab_index(id) else {
-            return;
-        };
-        if self.tabs[index].is_main() {
-            self.set_status("main tab cannot be closed", Duration::from_secs(3));
-            return;
-        }
-        if self.tabs.is_closing(id) {
-            return;
-        }
-
-        let name = self.tabs[index].transcript_snapshot().name.to_string();
-        if self.tabs[index].session_mut().cancel_for_close() {
-            self.tabs.mark_closing(id);
-            self.discard_tab_targets(id);
-            if self.tabs.is_active(id) {
-                self.reset_tab_view(true, true);
+        match self.tabs.request_close(id) {
+            CloseRequest::Unknown | CloseRequest::AlreadyClosing => {}
+            CloseRequest::MainProtected => {
+                self.set_status("main tab cannot be closed", Duration::from_secs(3));
             }
-            self.set_status(
-                format!("closing {name} when its turn ends…"),
-                Duration::from_secs(4),
-            );
-            return;
+            CloseRequest::Cancelled { name, active } => {
+                self.discard_tab_targets(id);
+                if active {
+                    self.reset_tab_view(true, true);
+                }
+                self.set_status(
+                    format!("closing {name} when its turn ends…"),
+                    Duration::from_secs(4),
+                );
+            }
+            CloseRequest::Removed(removed) => {
+                self.apply_tab_removal(*removed, Dismiss::Toasts);
+            }
         }
-
-        // Settled, including a tab in the post-`Done` window whose runtime is
-        // still clearing its busy flag: there is no later `Done` to wait for,
-        // so remove it now.
-        self.remove_tab(id);
     }
 
     /// Closes every settled subagent tab, leaving main and running tabs alone.
@@ -1015,6 +1005,7 @@ impl App {
     ///
     /// Routing tables drop the removed identity, so later events or clicks for
     /// it are ignored. The main tab is never removed here.
+    #[cfg(test)]
     pub(crate) fn remove_tab(&mut self, id: TabId) -> Option<AgentTab> {
         self.remove_tab_with(id, Dismiss::Toasts)
     }
@@ -1026,6 +1017,12 @@ impl App {
     /// closes discard the tab's toasts as before.
     pub(crate) fn remove_tab_with(&mut self, id: TabId, dismiss: Dismiss) -> Option<AgentTab> {
         let removed = self.tabs.remove(id)?;
+        Some(self.apply_tab_removal(removed, dismiss))
+    }
+
+    /// Applies the shell-owned side effects of a tab the registry removed.
+    fn apply_tab_removal(&mut self, removed: RemovedTab, dismiss: Dismiss) -> AgentTab {
+        let id = removed.tab.id;
         if let Some(pending) = self.compact_replies.remove(&id) {
             let _ = pending.reply.send(Err(
                 "agent tab closed before compaction finished".to_string()
@@ -1053,7 +1050,7 @@ impl App {
                 .selected
                 .min(self.tabs.len().saturating_sub(1));
         }
-        Some(removed.tab)
+        removed.tab
     }
 
     /// Records a main-agent skill invocation in its tab's rail data.
@@ -1796,12 +1793,14 @@ impl App {
                 let _ = pending.reply.send(result);
             }
         }
-        if (outcome.turn_finished || outcome.compaction_finished) && self.tabs.is_closing(id) {
-            // The cancelled turn or compaction settled: remove the tab now and
-            // skip the normal completion path so no queued follow-up can be
-            // dispatched.
-            self.remove_tab(id);
-            return;
+        if outcome.turn_finished || outcome.compaction_finished {
+            if let Some(removed) = self.tabs.remove_if_closing(id) {
+                // The cancelled turn or compaction settled: remove the tab now
+                // and skip the normal completion path so no queued follow-up
+                // can be dispatched.
+                self.apply_tab_removal(removed, Dismiss::Toasts);
+                return;
+            }
         }
         if is_active {
             if let Some(status) = outcome.status {

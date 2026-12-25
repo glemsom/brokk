@@ -9325,6 +9325,7 @@ fn closing_a_running_subagent_waits_for_done_and_discards_its_state() {
 fn closing_tab_done_uses_tab_session_outcome_and_discards_queued_followup() {
     let mut app = sample_app();
     let info = subagent_info(&app, "job-closing-outcome", "worker");
+    let cancel = info.cancel.clone();
     app.apply_subagent_event(SubagentUiEvent::Spawned(info));
     let tab_id = app.tabs[1].id;
     app.tabs[1]
@@ -9333,7 +9334,9 @@ fn closing_tab_done_uses_tab_session_outcome_and_discards_queued_followup() {
     app.tabs[1]
         .session_mut()
         .note_job_state(crate::subagent::JobState::Done);
-    app.tabs.mark_closing(tab_id);
+    app.close_tab(tab_id);
+    assert!(cancel.is_cancelled());
+    assert!(app.tabs.is_closing(tab_id));
 
     app.apply_agent_event(tab_id, AgentEvent::Done);
 

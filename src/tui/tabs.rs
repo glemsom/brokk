@@ -1,9 +1,12 @@
 //! Owned registry of live agent tabs.
 //!
 //! This module is the single owner of tab identity, active-tab selection,
-//! subagent job routing, and deferred closing. Rendering reads tabs by index
-//! or iteration; every lifecycle transition goes through a method here so
-//! callers cannot leave the active index or routing tables stale.
+//! subagent job routing, and the close/removal lifecycle. Close requests decide
+//! between cancelling a running tab into a deferred closing state and removing
+//! a settled tab immediately; settle events remove closing tabs through
+//! [`TabRegistry::remove_if_closing`]. Rendering reads tabs by index or
+//! iteration; every lifecycle transition goes through a method here so callers
+//! cannot leave the active index or routing tables stale.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::{Index, IndexMut};
@@ -27,6 +30,21 @@ pub struct RemovedTab {
     /// True when the removed tab was active, so the caller must reset the
     /// per-view state for the newly selected survivor.
     pub active_changed: bool,
+}
+
+/// The outcome of [`TabRegistry::request_close`].
+pub enum CloseRequest {
+    /// No tab has this identity.
+    Unknown,
+    /// The main tab is never closable.
+    MainProtected,
+    /// A close is already pending for this running tab.
+    AlreadyClosing,
+    /// A running tab was cancelled and marked closing; removal waits for its
+    /// turn or compaction to settle.
+    Cancelled { name: String, active: bool },
+    /// A settled tab was removed immediately.
+    Removed(Box<RemovedTab>),
 }
 
 pub struct TabRegistry {
@@ -115,29 +133,29 @@ impl TabRegistry {
         &self.tabs
     }
 
-    /// Appends a tab and returns its stable identity.
-    pub fn push(&mut self, tab: AgentTab) -> TabId {
+    fn insert(&mut self, tab: AgentTab) -> TabId {
         let id = tab.id;
         self.tabs.push(tab);
         id
     }
 
+    /// Appends a tab and returns its stable identity.
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, tab: AgentTab) -> TabId {
+        self.insert(tab)
+    }
+
     /// Adds a subagent tab and registers its job id for event routing.
     /// Returns `(tab_id, job_id)`.
     pub fn push_subagent(&mut self, info: SubagentTabInfo) -> (TabId, String) {
+        let job_id = info.id.clone();
         let tab = AgentTab::from_subagent(info);
-        let id = tab.id;
-        let job_id = tab
-            .transcript_snapshot()
-            .job_id()
-            .expect("subagent spawn carries job identity")
-            .to_string();
-        self.push(tab);
-        self.subagent_tabs.insert(job_id.clone(), id);
+        let id = self.insert(tab);
+        self.register_job(job_id.clone(), id);
         (id, job_id)
     }
 
-    pub fn register_job(&mut self, job_id: impl Into<String>, tab_id: TabId) {
+    fn register_job(&mut self, job_id: impl Into<String>, tab_id: TabId) {
         self.subagent_tabs.insert(job_id.into(), tab_id);
     }
 
@@ -174,19 +192,40 @@ impl TabRegistry {
         !self.closing_tabs.is_empty()
     }
 
-    /// Marks a tab as waiting for its turn to settle before removal.
-    /// Returns false when the tab is unknown.
-    pub fn mark_closing(&mut self, id: TabId) -> bool {
-        if self.index_of(id).is_none() {
-            return false;
+    /// Requests closing a tab by identity.
+    ///
+    /// A running tab is cancelled and marked closing; its removal waits for the
+    /// turn or compaction to settle. A settled tab is removed immediately. The
+    /// main tab is never closable.
+    pub fn request_close(&mut self, id: TabId) -> CloseRequest {
+        let Some(index) = self.index_of(id) else {
+            return CloseRequest::Unknown;
+        };
+        if self.tabs[index].is_main() {
+            return CloseRequest::MainProtected;
         }
-        self.closing_tabs.insert(id)
+        if self.closing_tabs.contains(&id) {
+            return CloseRequest::AlreadyClosing;
+        }
+        let active = index == self.active;
+        let name = self.tabs[index].transcript_snapshot().name.to_string();
+        if self.tabs[index].session_mut().cancel_for_close() {
+            self.closing_tabs.insert(id);
+            return CloseRequest::Cancelled { name, active };
+        }
+        match self.remove(id) {
+            Some(removed) => CloseRequest::Removed(Box::new(removed)),
+            None => CloseRequest::Unknown,
+        }
     }
 
-    /// Clears the closing mark, returning whether it was set. A finish event
-    /// uses this to detect that a close request won over the finish marker.
-    pub fn take_closing(&mut self, id: TabId) -> bool {
-        self.closing_tabs.remove(&id)
+    /// Removes a tab if a close request marked it closing. Returns `None` when
+    /// the tab is not closing or no longer exists.
+    pub fn remove_if_closing(&mut self, id: TabId) -> Option<RemovedTab> {
+        if !self.closing_tabs.contains(&id) {
+            return None;
+        }
+        self.remove(id)
     }
 
     /// Removes a non-main tab by identity, keeping the active position on a
@@ -256,7 +295,14 @@ impl<'a> IntoIterator for &'a mut TabRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{AgentParams, AgentRuntime, ProviderFactory};
+    use crate::config::Config;
+    use crate::sandbox::{Posture, Sandbox};
+    use crate::session::Session;
     use std::path::Path;
+    use std::sync::{Arc, RwLock};
+    use std::time::Instant;
+    use tokio_util::sync::CancellationToken;
 
     fn main() -> AgentTab {
         AgentTab::main(Path::new("."), "unsafe")
@@ -264,6 +310,50 @@ mod tests {
 
     fn sub(name: &str) -> AgentTab {
         AgentTab::new(name, "subagent")
+    }
+
+    fn subagent_info(job_id: &str) -> SubagentTabInfo {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let session = Session::create_in(&root.path().join("session")).unwrap();
+        let config = Config::default();
+        let sandbox = Arc::new(
+            Sandbox::with_brokk_exe(
+                &config,
+                &workspace,
+                session.dir(),
+                Posture::Unsafe,
+                &std::env::current_exe().unwrap(),
+            )
+            .unwrap(),
+        );
+        let provider_factory: ProviderFactory =
+            Arc::new(|_, _| Err(anyhow::anyhow!("no provider in tabs tests")));
+        let runtime = AgentRuntime::new(
+            AgentParams {
+                provider_factory,
+                sandbox,
+                session: session.clone(),
+                config: Arc::new(RwLock::new(config)),
+                initial_context: String::new(),
+                skills_catalog: String::new(),
+            },
+            "You are Brokk.",
+        );
+        SubagentTabInfo {
+            id: job_id.to_string(),
+            name: "worker".to_string(),
+            role: "subagent".to_string(),
+            prompt: "do the work".to_string(),
+            runtime,
+            cancel: CancellationToken::new(),
+            session_id: session.id().to_string(),
+            session_dir: session.dir().to_path_buf(),
+            model: "worker-model".to_string(),
+            context_window: 64_000,
+            turn_cap: 12,
+        }
     }
 
     #[test]
@@ -317,18 +407,118 @@ mod tests {
     }
 
     #[test]
-    fn closing_marks_are_cleared_on_take_and_removal() {
+    fn request_close_rejects_unknown_and_main_tabs() {
+        let mut tabs = TabRegistry::new(main());
+        let main_id = tabs.active_id().unwrap();
+        assert!(matches!(
+            tabs.request_close(main_id),
+            CloseRequest::MainProtected
+        ));
+        let ghost = AgentTab::new("ghost", "subagent").id;
+        assert!(matches!(tabs.request_close(ghost), CloseRequest::Unknown));
+        assert_eq!(tabs.len(), 1);
+        assert!(!tabs.has_closing());
+    }
+
+    #[test]
+    fn request_close_cancels_running_tab_and_defers_removal() {
+        let mut tabs = TabRegistry::new(main());
+        let mut tab = sub("worker");
+        let cancel = CancellationToken::new();
+        tab.session_mut().admit_turn(cancel.clone(), Instant::now());
+        let id = tabs.push(tab);
+        assert!(tabs.activate_id(id).unwrap().switched);
+
+        match tabs.request_close(id) {
+            CloseRequest::Cancelled { name, active } => {
+                assert_eq!(name, "worker");
+                assert!(active);
+            }
+            _ => panic!("expected a deferred close for a running tab"),
+        }
+        assert!(cancel.is_cancelled());
+        assert!(tabs.is_closing(id));
+        assert!(tabs.has_closing());
+        assert!(tabs.tab(id).is_some());
+
+        assert!(matches!(
+            tabs.request_close(id),
+            CloseRequest::AlreadyClosing
+        ));
+        assert_eq!(tabs.len(), 2);
+    }
+
+    #[test]
+    fn request_close_removes_settled_tab_immediately() {
         let mut tabs = TabRegistry::new(main());
         let one = tabs.push(sub("one"));
-        assert!(tabs.mark_closing(one));
-        assert!(tabs.is_closing(one));
-        assert!(tabs.has_closing());
-        assert!(tabs.take_closing(one));
-        assert!(!tabs.is_closing(one));
+        let two = tabs.push(sub("two"));
+        tabs.activate_id(two);
 
-        tabs.mark_closing(one);
-        tabs.remove(one);
+        match tabs.request_close(two) {
+            CloseRequest::Removed(removed) => {
+                assert!(removed.active_changed);
+                assert_eq!(removed.tab.id, two);
+            }
+            _ => panic!("expected immediate removal for a settled tab"),
+        }
+        assert_eq!(tabs.active_id(), Some(one));
+        assert_eq!(tabs.len(), 2);
+
+        let three = tabs.push(sub("three"));
+        match tabs.request_close(three) {
+            CloseRequest::Removed(removed) => assert!(!removed.active_changed),
+            _ => panic!("expected immediate removal for a settled tab"),
+        }
+        assert_eq!(tabs.active_id(), Some(one));
         assert!(!tabs.has_closing());
+    }
+
+    #[test]
+    fn remove_if_closing_removes_only_closing_tabs_and_clears_marks() {
+        let mut tabs = TabRegistry::new(main());
+        let open = tabs.push(sub("open"));
+        assert!(tabs.remove_if_closing(open).is_none());
+        assert!(tabs.tab(open).is_some());
+
+        let mut running = sub("running");
+        running
+            .session_mut()
+            .admit_turn(CancellationToken::new(), Instant::now());
+        let closing = tabs.push(running);
+        assert!(matches!(
+            tabs.request_close(closing),
+            CloseRequest::Cancelled { .. }
+        ));
+        assert!(tabs.is_closing(closing));
+
+        let removed = tabs
+            .remove_if_closing(closing)
+            .expect("closing tab is removed");
+        assert_eq!(removed.tab.id, closing);
+        assert!(!tabs.is_closing(closing));
+        assert!(!tabs.has_closing());
+        assert!(tabs.remove_if_closing(closing).is_none());
+    }
+
+    #[test]
+    fn push_subagent_registers_job_routing_and_removal_drops_it() {
+        let mut tabs = TabRegistry::new(main());
+        let (id, job_id) = tabs.push_subagent(subagent_info("job-1"));
+        assert_eq!(job_id, "job-1");
+        assert_eq!(tabs.job_tab("job-1"), Some(id));
+        assert_eq!(
+            tabs.tab(id).unwrap().transcript_snapshot().job_id(),
+            Some("job-1")
+        );
+
+        assert!(matches!(
+            tabs.request_close(id),
+            CloseRequest::Cancelled { .. }
+        ));
+        assert_eq!(tabs.job_tab("job-1"), Some(id));
+        tabs.remove_if_closing(id).expect("closing tab is removed");
+        assert_eq!(tabs.job_tab("job-1"), None);
     }
 
     #[test]

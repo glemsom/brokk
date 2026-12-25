@@ -593,6 +593,7 @@ mod tests {
     use ratatui::Terminal;
     use std::path::PathBuf;
     use std::sync::{Arc, RwLock};
+    use tokio_util::sync::CancellationToken;
 
     fn fixed_deps() -> TuiDeps {
         let root = std::env::temp_dir().join("brokk-mission-tests");
@@ -989,15 +990,59 @@ mod tests {
         }
     }
 
+    fn spawn_worker(app: &mut App, job_id: &str, answer: &str) -> crate::tui::TabId {
+        let root = app.deps.session.dir().join("mission-test-subagent");
+        let session = crate::session::Session::create_in(&root).unwrap();
+        let session_id = session.id().to_string();
+        let session_dir = session.dir().to_path_buf();
+        let (model, context_window, turn_cap) = {
+            let config = app
+                .deps
+                .config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                config.provider.model.clone(),
+                config.provider.context_window,
+                config.session_turn_cap,
+            )
+        };
+        let runtime = crate::agent::AgentRuntime::new(
+            crate::agent::AgentParams {
+                provider_factory: app.deps.provider_factory.clone(),
+                sandbox: app.deps.sandbox.clone(),
+                session,
+                config: app.deps.config.clone(),
+                initial_context: String::new(),
+                skills_catalog: String::new(),
+            },
+            "You are Brokk.",
+        );
+        let info = crate::subagent::SubagentTabInfo {
+            id: job_id.to_string(),
+            name: "worker".to_string(),
+            role: "subagent".to_string(),
+            prompt: "do the work".to_string(),
+            runtime,
+            cancel: CancellationToken::new(),
+            session_id,
+            session_dir,
+            model,
+            context_window,
+            turn_cap,
+        };
+        app.apply_subagent_event(crate::subagent::SubagentUiEvent::Spawned(info));
+        let index = app.tabs.len() - 1;
+        app.tabs[index]
+            .session_mut()
+            .push_block(BlockKind::Assistant, answer.to_string());
+        app.tabs[index].id
+    }
+
     #[test]
     fn subagent_finish_raises_a_toast_only_for_done_or_failed() {
         let mut app = app();
-        let mut tab = AgentTab::new("worker", "subagent");
-        tab.session_mut()
-            .push_block(BlockKind::Assistant, "the answer".to_string());
-        app.tabs.push(tab);
-        let job_tab = app.tabs[1].id;
-        app.tabs.register_job("job-1", job_tab);
+        let job_tab = spawn_worker(&mut app, "job-1", "the answer");
 
         app.apply_subagent_event(crate::subagent::SubagentUiEvent::Finished {
             id: "job-1".to_string(),
@@ -1005,7 +1050,7 @@ mod tests {
         });
         assert_eq!(app.toasts.len(), 1);
         let toast = app.toasts.iter().next().unwrap();
-        assert_eq!(toast.target_tab, app.tabs[1].id);
+        assert_eq!(toast.target_tab, job_tab);
         assert!(toast.title.contains("done"), "{}", toast.title);
         assert_eq!(toast.body, "the answer");
     }

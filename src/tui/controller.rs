@@ -182,10 +182,10 @@ impl App {
             }
             SubagentUiEvent::Finished { id, state } => {
                 let tab_id = self.tabs.job_tab(&id)?;
-                if self.tabs.take_closing(tab_id) {
+                if let Some(removed) = self.tabs.remove_if_closing(tab_id) {
                     // A close requested while this job was running wins over
                     // its finish marker and toast.
-                    self.remove_tab(tab_id);
+                    self.apply_tab_removal(removed, Dismiss::Toasts);
                     return None;
                 }
                 let index = self.tab_index(tab_id)?;
