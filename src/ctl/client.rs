@@ -10,6 +10,7 @@ use serde_json::Value;
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
+use crate::ctl::longpath::connect_socket;
 use crate::ctl::proto::{Request, Response};
 use crate::ctl::server::MAX_LINE_BYTES;
 
@@ -35,12 +36,15 @@ pub enum ClientError {
 
 /// Sends one request and awaits exactly one reply.
 pub async fn call(path: &Path, request: &Request) -> Result<Response, ClientError> {
-    let stream = UnixStream::connect(path)
-        .await
-        .map_err(|source| ClientError::Connect {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    let std_stream = connect_socket(path).map_err(|source| ClientError::Connect {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    std_stream.set_nonblocking(true)?;
+    let stream = UnixStream::from_std(std_stream).map_err(|source| ClientError::Connect {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(MAX_LINE_BYTES));
 
     let line = serde_json::to_string(request)

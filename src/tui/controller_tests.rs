@@ -293,7 +293,7 @@ async fn settings_save_keeps_old_keyring_proxy_alive_for_a_frozen_subagent_clone
         old_proxy.exists(),
         "old proxy socket disappeared while a frozen clone still holds it"
     );
-    let old_client = std::os::unix::net::UnixStream::connect(&old_proxy)
+    let old_client = crate::ctl::longpath::connect_socket(&old_proxy)
         .expect("old proxy must stay usable while a frozen clone holds it");
 
     drop(old_client);

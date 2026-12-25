@@ -32,6 +32,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use crate::ctl::longpath::{bind_socket, connect_socket, socket_is_live};
 use crate::error::{Error, Result};
 
 const HOST_AUTH_GUID: &str = "0123456789abcdef0123456789abcdef";
@@ -159,9 +160,16 @@ impl DbusProxy {
         let host_path = parse_unix_bus_address(host_bus_address).map_err(Error::other)?;
         let socket_path = socket_path.as_ref().to_path_buf();
         prepare_socket_path(&socket_path)?;
-        let listener = UnixListener::bind(&socket_path).map_err(|source| {
+        let std_listener = bind_socket(&socket_path).map_err(|source| {
             Error::other(format!(
                 "failed to bind dbus proxy socket {}: {source}",
+                socket_path.display()
+            ))
+        })?;
+        std_listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(std_listener).map_err(|source| {
+            Error::other(format!(
+                "failed to adopt dbus proxy socket {}: {source}",
                 socket_path.display()
             ))
         })?;
@@ -664,7 +672,9 @@ type HostReader = BufReader<OwnedReadHalf>;
 type HostWriter = OwnedWriteHalf;
 
 async fn connect_host(path: &Path) -> io::Result<(HostReader, HostWriter)> {
-    let stream = UnixStream::connect(path).await?;
+    let std_stream = connect_socket(path)?;
+    std_stream.set_nonblocking(true)?;
+    let stream = UnixStream::from_std(std_stream)?;
     let (read_half, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let uid_hex = hex_encode(current_uid().to_string().as_bytes());
@@ -851,7 +861,9 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 fn prepare_socket_path(path: &Path) -> Result<()> {
     if path.exists() {
-        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+        // Probe via the helper so a live proxy bound through the long-path
+        // route is detected the same way.
+        if socket_is_live(path) {
             return Err(Error::other(format!(
                 "dbus proxy socket is already in use: {}",
                 path.display()

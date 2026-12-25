@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::{Framed, LinesCodec};
 use tokio_util::sync::CancellationToken;
 
+use crate::ctl::longpath::{bind_socket, socket_is_live};
 use crate::ctl::methods::{CtlError, CtlHandler, CtlResult};
 use crate::ctl::proto::{Method, Request, Response, PROTOCOL_VERSION};
 use crate::error::{Error, Result};
@@ -75,9 +76,16 @@ impl CtlServer {
     pub fn start(path: PathBuf, handler: Arc<dyn CtlHandler>) -> Result<CtlServerHandle> {
         prepare_socket_path(&path)?;
 
-        let listener = UnixListener::bind(&path).map_err(|source| {
+        let std_listener = bind_socket(&path).map_err(|source| {
             Error::other(format!(
                 "failed to bind ctl socket {}: {source}",
+                path.display()
+            ))
+        })?;
+        std_listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(std_listener).map_err(|source| {
+            Error::other(format!(
+                "failed to adopt ctl socket {}: {source}",
                 path.display()
             ))
         })?;
@@ -108,7 +116,9 @@ impl CtlServer {
 /// Removes a stale socket file, refusing to clobber a live one.
 fn prepare_socket_path(path: &Path) -> Result<()> {
     if path.exists() {
-        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+        // Probe via the helper so a live server bound through the long-path
+        // route is detected the same way.
+        if socket_is_live(path) {
             return Err(Error::other(format!(
                 "ctl socket is already in use: {}",
                 path.display()
