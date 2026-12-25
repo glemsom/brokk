@@ -69,8 +69,8 @@ pub enum CtlMethod {
         #[arg(long, conflicts_with_all = ["wait", "status"])]
         prompt: Option<String>,
         /// Short user-facing title for the spawned job (defaults to the
-        /// prompt's opening words).
-        #[arg(long, conflicts_with_all = ["wait", "status"])]
+        /// prompt's opening words; requires --prompt).
+        #[arg(long)]
         name: Option<String>,
         /// Block until the job finishes and print its answer.
         #[arg(long, conflicts_with_all = ["prompt", "status"])]

@@ -60,8 +60,10 @@ files on disk are not a confidentiality boundary.
 
 Host-side capabilities live outside the sandbox; reach them via `brokk ctl`:
 `brokk ctl open_in_browser <path|url>`, `brokk ctl notify --title T --body B`,
-`brokk ctl subagent --name "Short title" --prompt P` (pass a 2–4 word title
-the user can scan in the tab rail; then `--wait <id>` or `--status <id>`),
+`brokk ctl subagent --name "Short title" --prompt P` (spawn; 2–4 word title
+the user can scan in the tab rail; prints a job id), then a separate call
+`brokk ctl subagent --status <id>` or `brokk ctl subagent --wait <id>` (`--name`
+applies only at spawn time),
 `brokk ctl skill <name>`, `brokk ctl compact`, and `brokk ctl --list` / `--help`.
 Exit codes: `0` ok · `1` method error (stderr) · `2` bad usage · `3` harness
 unreachable.
