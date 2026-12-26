@@ -1492,7 +1492,9 @@ mod tests {
     #[test]
     fn body_is_capped_at_thirty_two_kib_with_a_truncation_line() {
         let (_tmp, user, workspace) = fixture();
-        let body = "x".repeat(MAX_BODY_BYTES + 100);
+        // Overshoot by more than the truncation line, so capping still leaves
+        // the result shorter than the raw body.
+        let body = "x".repeat(MAX_BODY_BYTES + 200);
         write_skill(
             &user,
             "big",
@@ -1502,7 +1504,7 @@ mod tests {
         let loader = SkillLoader::with_roots(&user, &workspace);
         let skill = loader.get("big").unwrap();
 
-        assert_eq!(skill.body.len(), MAX_BODY_BYTES + 100);
+        assert_eq!(skill.body.len(), MAX_BODY_BYTES + 200);
         let capped = skill.capped_body();
         assert!(capped.len() < skill.body.len());
         assert!(capped.starts_with(&"x".repeat(MAX_BODY_BYTES)));

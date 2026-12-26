@@ -14,8 +14,32 @@ use tempfile::TempDir;
 use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
+/// The fixture workspace root, which is also the literal snapshots record.
+///
+/// The rail truncates the rendered path to the frame width before any snapshot
+/// sees it, so a snapshot only matches when the fixture really lives at this
+/// path. `/tmp` is read-only under Brokk's own sandbox, where the root moves to
+/// the session temp dir instead; the pid keeps concurrent test binaries from
+/// sharing one tree.
+const FIXTURE_ROOT: &str = "/tmp/brokk-tui-tests";
+
+fn fixture_root() -> std::path::PathBuf {
+    let pinned = std::path::PathBuf::from(FIXTURE_ROOT);
+    if std::fs::create_dir_all(pinned.join("workspace")).is_ok() {
+        return pinned;
+    }
+    std::env::temp_dir().join(format!("brokk-tui-tests-{}", std::process::id()))
+}
+
+/// Creates `name` under the fixture root and returns it.
+fn fixture_dir(name: &str) -> std::path::PathBuf {
+    let dir = fixture_root().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn fixed_deps() -> TuiDeps {
-    let root = std::env::temp_dir().join("brokk-tui-tests");
+    let root = fixture_root();
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let session = crate::session::Session::create_in(&root.join("sessions")).unwrap();
@@ -79,9 +103,6 @@ fn sample_app() -> App {
     app.tabs[0]
         .session_mut()
         .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
-    // The splash prints the workspace path; pin it so snapshots survive
-    // running under the sandbox, where the real temp path is session-scoped.
-    app.deps.workspace = PathBuf::from("/tmp/brokk-tui-tests/workspace");
     pin_git_branch(&app.deps.workspace, "main");
     app
 }
@@ -7411,7 +7432,7 @@ fn pending_chip_snapshot() {
 #[test]
 fn skill_picker_surface_snapshot() {
     let mut app = app_with_fixture_skill();
-    app.deps.workspace = PathBuf::from("/tmp/brokk-tui-tests/project");
+    app.deps.workspace = fixture_dir("project");
     pin_git_branch(&app.deps.workspace, "main");
     app.tabs[0]
         .session_mut()

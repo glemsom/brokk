@@ -595,8 +595,24 @@ mod tests {
     use std::sync::{Arc, RwLock};
     use tokio_util::sync::CancellationToken;
 
+    /// The fixture workspace root, which is also the literal snapshots record.
+    ///
+    /// The trust panel renders this path, and the rail reads the git branch by
+    /// walking up from it, so snapshots only match when the fixture really lives
+    /// here. `/tmp` is read-only under Brokk's own sandbox, where the root moves to
+    /// the session temp dir instead.
+    const FIXTURE_ROOT: &str = "/tmp/brokk-mission-tests";
+
+    fn fixture_root() -> PathBuf {
+        let pinned = PathBuf::from(FIXTURE_ROOT);
+        if std::fs::create_dir_all(pinned.join("workspace")).is_ok() {
+            return pinned;
+        }
+        std::env::temp_dir().join(format!("brokk-mission-tests-{}", std::process::id()))
+    }
+
     fn fixed_deps() -> TuiDeps {
-        let root = std::env::temp_dir().join("brokk-mission-tests");
+        let root = fixture_root();
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let session = crate::session::Session::create_in(&root.join("sessions")).unwrap();
@@ -641,7 +657,7 @@ mod tests {
         app.tabs[0]
             .session_mut()
             .set_session_dir(PathBuf::from("/run/brokk/018f0a2c"));
-        let git = app.deps.workspace.join(".git");
+        let git = fixture_root().join("workspace").join(".git");
         std::fs::create_dir_all(&git).unwrap();
         std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         app
