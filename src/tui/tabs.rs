@@ -355,7 +355,12 @@ impl TabRegistry {
         );
     }
 
-    pub fn note_compact_event(&mut self, id: TabId, notice: Option<String>, error: Option<String>) {
+    pub(crate) fn note_compact_event(
+        &mut self,
+        id: TabId,
+        notice: Option<String>,
+        error: Option<String>,
+    ) {
         if let Some(pending) = self.compact_replies.get_mut(&id) {
             if let Some(notice) = notice {
                 pending.notice = Some(notice);
@@ -366,7 +371,11 @@ impl TabRegistry {
         }
     }
 
-    pub fn settle_compact_reply(&mut self, id: TabId) {
+    /// Settles the tab's pending compact reply: the recorded error wins,
+    /// else the compaction notice text, else a generic success. Callers must
+    /// record the notice/error events first (see
+    /// [`crate::tui::event_application`]).
+    pub(crate) fn settle_compact_reply(&mut self, id: TabId) {
         if let Some(pending) = self.compact_replies.remove(&id) {
             let result = match pending.error {
                 Some(error) => Err(error),

@@ -62,8 +62,9 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
 | `src/subagent.rs` | subagent manager/jobs |
-| `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, terminal ownership, and shell-local state transitions (settings application/persistence, subagent bridge routing, queued-message dispatch, and adapting registry removal outcomes to view/status effects). `mod tests` starts at ~line 3456; read the code above it |
+| `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, terminal ownership, and shell-local state transitions (settings application/persistence, subagent bridge routing, queued-message dispatch, and executing the event applier's `EventEffects`). `mod tests` starts at ~line 3456; read the code above it |
 | `src/tui/frame.rs` | per-frame render output (`FrameOutput`): layout, hitboxes, copy rows, inline image blocks, chrome hints, zoom geometry, and the composed interaction registry; `render` replaces it atomically each frame |
+| `src/tui/event_application.rs` | tab-level event applier: orders session mutation, compaction-reply settlement, closing-tab removal, queued dispatch, and auto-close for one agent event or job state; returns `EventEffects` for the shell to execute |
 | `src/tui/tabs.rs` | owned tab registry: tab identity/order, active selection, subagent job and session routing, per-tab pending dispatches and compact replies, close arbitration and settle-driven removal, subagent auto-close policy and deferral state, finished-subagent close batching, and complete removal outcomes including whether completion toasts survive |
 | `src/tui/attachments.rs` | pending composer attachment draft: order, capacity policy, and hand-off/restore to a turn |
 | `src/tui/composer.rs` | multiline composer widget and its text/cursor state |
@@ -410,7 +411,10 @@ system-note mutations only through the working context's narrow mutation
 methods (which wrap `Conversation`'s own mutations); it never obtains a mutable
 reference to the underlying conversation, and no lifecycle operation accepts a
 separate history argument from the caller. File, archive, and codec-sidecar
-helpers stay private to the module. - `src/tui/tabs.rs` owns the live `TabRegistry`: tab identity and order, active selection, subagent job and session routing, per-tab pending dispatches and pending compact replies, closing marks, auto-close policy and deferral state, and close/removal cleanup. Lifecycle operations — activation, session lookup, queue/compact-reply registration, close requests, settle-driven removal, auto-close evaluation and deferred-close sweeps, finished-subagent close batching, removal with left-neighbour fallback, and subagent registration — cross its interface; renderers read tabs through slice/index access while production mutations go through tab-scoped methods. `TabRegistry::request_close` owns close arbitration (unknown, main protection, duplicate close, cancelling a running tab into the closing set and dropping its pending dispatches, or removing a settled tab immediately), and `TabRegistry::remove_if_closing` removes a tab only after its cancelled turn or compaction settles; removal drops the tab's routing, pending dispatches, deferrals, and any pending compact reply with an error. Every removal returns a complete `RemovedTab` outcome (the tab, whether the active tab changed, and whether completion toasts survive); auto-close keeps toasts while manual/settled/finished closes dismiss them. `TabRegistry::consider_auto_close` and `TabRegistry::close_deferred_auto_closes` own the policy decision and return `AutoCloseOutcome::{None, Deferred, Removed}`; `App::apply_tab_removal` only handles the remaining view-local side effects (mission hitboxes and view reset) and status for that outcome. Immediate, settled, auto-close, and finished-close paths share it.
+helpers stay private to the module.
+
+- `src/tui/event_application.rs` owns the tab-level rules for applying one agent event or manager job state: the ordering between the session mutation, compaction-reply settlement, closing-tab removal, queued dispatch, and auto-close evaluation, returning `EventEffects` (including each removal's toast disposition) for the shell to execute. Its module docs carry the interface contract.
+- `src/tui/tabs.rs` owns the live `TabRegistry`: tab identity and order, active selection, subagent job and session routing, per-tab pending dispatches and pending compact replies, closing marks, auto-close policy and deferral state, and close/removal cleanup. Lifecycle operations — activation, session lookup, queue/compact-reply registration, close requests, settle-driven removal, auto-close evaluation and deferred-close sweeps, finished-subagent close batching, removal with left-neighbour fallback, and subagent registration — cross its interface; renderers read tabs through slice/index access while production mutations go through tab-scoped methods. `TabRegistry::request_close` owns close arbitration (unknown, main protection, duplicate close, cancelling a running tab into the closing set and dropping its pending dispatches, or removing a settled tab immediately), and `TabRegistry::remove_if_closing` removes a tab only after its cancelled turn or compaction settles; removal drops the tab's routing, pending dispatches, deferrals, and any pending compact reply with an error. Every removal returns a complete `RemovedTab` outcome (the tab, whether the active tab changed, and whether completion toasts survive); auto-close keeps toasts while manual/settled/finished closes dismiss them. `TabRegistry::consider_auto_close` and `TabRegistry::close_deferred_auto_closes` own the policy decision and return `AutoCloseOutcome::{None, Deferred, Removed}`; `App::apply_tab_removal` only handles the remaining view-local side effects (mission hitboxes and view reset) and status for that outcome. Immediate, settled, auto-close, and finished-close paths share it.
 - `src/tui/attachments.rs` owns the pending composer `AttachmentDraft` and its capacity rule; attachment storage stays in `attachment.rs`.
 
 Every history mutation through `Conversation` advances
@@ -1538,8 +1542,15 @@ formatting exists only on `TabTelemetry`.
 
 Every agent event enters `TabSession::apply_event`, including a closing tab's
 completion event; the shell applies the returned outcome rather than matching
-events against tab fields. `TabEventOutcome` carries the app-level effects the
-shell owns: footer status kind/text, active-tab scroll request, interrupt-notice
+events against tab fields. `src/tui/event_application.rs` is the tab-level
+applier above the session: `apply_event` and `apply_job_state` own the whole
+ordering (runtime turn count before the session mutation, compaction
+notice/error recorded before `Done` settles the reply, closing-tab removal
+skipping the completion path so no queued follow-up dispatches and auto-close
+is not consulted, queued dispatch, then the auto-close verdict) and return
+`EventEffects` for the shell to execute; late events for a removed tab are
+ignored. `TabEventOutcome` carries the session-level effects the applier
+consumes: footer status kind/text, active-tab scroll request, interrupt-notice
 chrome flag, turn-completion marker for closing-tab removal and auto-close
 eligibility, manual-compaction completion marker (`compaction_finished`, which
 never drains the queue or triggers auto-close), a committed assistant block
