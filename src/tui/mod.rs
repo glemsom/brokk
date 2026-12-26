@@ -58,6 +58,7 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Para
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
+use uuid::Uuid;
 
 use render::{
     render_composer, render_main, render_skill_picker, render_tab_tooltip, render_top_rail,
@@ -79,7 +80,7 @@ use crate::tui::inline_images::InlineImageController;
 use crate::tui::mission::ToastStack;
 use crate::tui::selection::{Position, Selection};
 use crate::tui::skill_picker::SkillPicker;
-use crate::tui::tab_session::{TabEventStatus, TabSession};
+use crate::tui::tab_session::{QueuedSummary, TabEventStatus, TabSession};
 use crate::tui::tabs::{AutoCloseOutcome, CloseRequest, RemovedTab, TabRegistry};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
@@ -209,13 +210,32 @@ impl AgentTab {
         }
     }
 
-    /// Escape hatch: the live session, for the shell's own modules.
-    ///
-    /// Sibling modules reach tab state through the typed forwarders below;
-    /// this stays for `mod.rs` and tests. New call sites should add a
-    /// forwarder rather than borrow the session.
+    /// The tab's live session. Crate-visible, so sibling modules and their
+    /// tests drive it directly; callers outside this file should prefer a
+    /// named method here whenever one can say what the shell intends.
     pub(crate) fn session_mut(&mut self) -> &mut TabSession {
         &mut self.session
+    }
+
+    /// Adopts the session that backs this tab's telemetry, so the tab and the
+    /// harness agree on where its transcript is written.
+    pub fn adopt_session(&mut self, id: Uuid, dir: &std::path::Path) {
+        self.session
+            .set_session_identity(id.to_string(), dir.to_path_buf());
+    }
+
+    /// Drops the welcome landing block and appends the skill's transcript
+    /// block, the pair every skill activation starts from.
+    pub fn announce_skill(&mut self, body: &str) {
+        self.session.clear_welcome();
+        self.session.push_block(BlockKind::Skill, body.to_string());
+    }
+
+    /// Queues `text` behind the tab's running turn and reports what is now
+    /// pending.
+    pub fn queue_message(&mut self, text: String, attachments: Vec<Attachment>) -> QueuedSummary {
+        self.session
+            .queue_message(QueuedMessage { text, attachments })
     }
 
     pub fn set_dispatch_pending(&mut self, pending: bool) {
@@ -514,10 +534,7 @@ impl App {
             )
         };
         let mut tab = AgentTab::main(&deps.workspace, &deps.sandbox_posture);
-        tab.session_mut().set_session_identity(
-            deps.session.id().to_string(),
-            deps.session.dir().to_path_buf(),
-        );
+        tab.adopt_session(deps.session.id(), deps.session.dir());
         tab.session_mut()
             .update_limits(model, context_window, turn_cap);
         let input = input::InputOwner::new(Autocomplete::new(deps.workspace.clone()));
@@ -1161,9 +1178,7 @@ impl App {
         self.note_skill_invoked(&skill.name, skill.source.as_str());
 
         if let Some(tab) = self.tabs.tab_mut(id) {
-            let session = tab.session_mut();
-            session.clear_welcome();
-            session.push_block(BlockKind::Skill, skill_block_body(&skill));
+            tab.announce_skill(&skill_block_body(&skill));
         }
         self.scroll_to_end();
 
@@ -1192,10 +1207,11 @@ impl App {
         let Some(id) = self.tabs.active_id() else {
             return;
         };
-        let Some(summary) = self.tabs.tab_mut(id).map(|tab| {
-            tab.session_mut()
-                .queue_message(QueuedMessage { text, attachments })
-        }) else {
+        let Some(summary) = self
+            .tabs
+            .tab_mut(id)
+            .map(|tab| tab.queue_message(text, attachments))
+        else {
             return;
         };
         self.scroll_to_end();

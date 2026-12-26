@@ -1586,8 +1586,9 @@ main vs subagent, running vs settled, done/failed/interrupted, queued or
 pending dispatch, policy mode, and whether the active tab defers until switch.
 The shell still validates
 vision/attachments, builds main-tab runtimes, and forwards events. `AgentTab`
-holds only the stable `TabId` and its `TabSession` and exposes `session_mut()`
-for mutations and `transcript_snapshot()` for reads.
+pairs the stable `TabId` with its private `TabSession`; the shell reaches the
+session through `session_mut()` and reads it through `transcript_snapshot()`,
+naming a method only where the session call cannot say what the shell intends.
 
 Every mutation goes through `TabSession`; operations that change transcript
 state advance `revision`, while no-op operations (unknown tool-call completion,
