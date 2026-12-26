@@ -84,7 +84,7 @@ fn recorder(caps: effects::Capabilities) -> effects::Effects {
 }
 
 #[test]
-fn viewport_mismatch_after_plan_schedules_revalidation_for_the_next_flush() {
+fn a_full_screen_clear_is_revalidated_and_flushed_in_the_same_frame() {
     let mut pixel = PixelChrome::new(graphical_caps());
     pixel.resolve(GraphicsMode::Auto);
     let frame_facts = facts();
@@ -94,11 +94,18 @@ fn viewport_mismatch_after_plan_schedules_revalidation_for_the_next_flush() {
     pixel.plan(frame_facts);
     assert!(chrome_plans(pixel.chrome()) > 0, "chrome is placed");
 
+    let before: Vec<_> = pixel
+        .chrome()
+        .layer()
+        .placements()
+        .map(|placement| placement.id)
+        .collect();
+
     let mut effects = recorder(graphical_caps());
-    // A resize clears the screen outside any plan: the next frame restores
-    // the surviving placements before flushing.
+    // A resize clears the screen outside any plan: the same frame that
+    // revalidates restores the surviving placements before flushing.
     pixel.note_full_screen_clear();
-    let before = pixel.chrome().layer().placement_count();
+    pixel.revalidate_after_draw();
     pixel.finish_frame(&mut effects);
     let recorded = effects.recording_effects().unwrap().to_vec();
     assert!(
@@ -108,11 +115,14 @@ fn viewport_mismatch_after_plan_schedules_revalidation_for_the_next_flush() {
         )),
         "revalidation retransmits: {recorded:?}"
     );
-    assert_eq!(
-        pixel.chrome().layer().placement_count(),
-        before,
-        "surviving placements are re-placed"
-    );
+    let after: Vec<_> = pixel
+        .chrome()
+        .layer()
+        .placements()
+        .map(|placement| placement.id)
+        .collect();
+    assert!(!before.is_empty(), "placements survived the clear");
+    assert_ne!(before, after, "revalidation re-places with fresh ids");
 }
 
 #[test]
@@ -130,6 +140,7 @@ fn a_plan_for_a_different_viewport_schedules_the_same_revalidation() {
     resized.viewport = Rect::new(0, 0, 100, 40);
     let mut effects = recorder(graphical_caps());
     pixel.plan(resized);
+    pixel.revalidate_after_draw();
     pixel.finish_frame(&mut effects);
     let recorded = effects.recording_effects().unwrap().to_vec();
     assert!(
@@ -182,27 +193,16 @@ fn finish_frame_flushes_chrome_before_inline_effects() {
     let mut effects = recorder(graphical_caps());
     pixel.finish_frame(&mut effects);
     let recorded = effects.recording_effects().unwrap().to_vec();
-    let mut saw_inline_transmit = false;
-    let mut inline_index = None;
+    let mut inline_place_index = None;
     for (index, effect) in recorded.iter().enumerate() {
-        match effect {
-            effects::Effect::Graphics(effects::GraphicsEffect::Transmit { png, .. })
-                if !png.is_empty() => {}
-            _ => {}
-        }
         if matches!(
             effect,
             effects::Effect::Graphics(effects::GraphicsEffect::Place { z: 0, .. })
         ) {
-            saw_inline_transmit = true;
-            inline_index = Some(index);
+            inline_place_index = Some(index);
         }
     }
-    assert!(
-        saw_inline_transmit,
-        "inline effects were emitted: {recorded:?}"
-    );
-    let inline_index = inline_index.unwrap();
+    let inline_index = inline_place_index.expect("inline effects were emitted");
     assert!(
         recorded[..inline_index].iter().any(|effect| matches!(
             effect,

@@ -560,17 +560,14 @@ impl App {
         self.pixel.capabilities()
     }
 
-    fn graphics_policy(&self) -> crate::config::GraphicsMode {
-        self.deps
+    fn resolve_pixel_mode(&mut self) -> effects::PixelMode {
+        let policy = self
+            .deps
             .config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .terminal
-            .graphics
-    }
-
-    fn resolve_pixel_mode(&mut self) -> effects::PixelMode {
-        let policy = self.graphics_policy();
+            .graphics;
         self.pixel.resolve(policy)
     }
 
@@ -586,8 +583,7 @@ impl App {
         self.pixel.inline_controller()
     }
 
-    /// Drains the inline controller's recorded effects, exactly as the
-    /// pre-extraction `App::inline.take_effects()` did.
+    /// Drains the inline controller's recorded effects.
     pub fn take_inline_effects(&mut self) -> Vec<effects::Effect> {
         self.pixel.take_inline_effects()
     }
@@ -645,14 +641,15 @@ impl App {
     }
 
     /// Handles a terminal resize event; ratatui autoresizes (and clears the
-    /// whole viewport) inside the next `terminal.draw`, so the same
-    /// re-placement an explicit clear schedules applies here.
+    /// whole viewport) inside the next `terminal.draw`, so a resize is one
+    /// full-screen clear and shares the re-placement scheduling below.
     pub fn handle_resize(&mut self) {
-        self.pixel.note_full_screen_clear();
+        self.note_full_screen_clear();
     }
 
-    /// Handles any other full-screen clear (for example an explicit
-    /// `terminal.clear()`), scheduling the same re-placement as a resize.
+    /// Handles any full-screen clear — a resize, an explicit
+    /// `terminal.clear()`, or ratatui's autoresize — scheduling the
+    /// re-placement of the surviving graphics.
     pub fn note_full_screen_clear(&mut self) {
         self.pixel.note_full_screen_clear();
     }

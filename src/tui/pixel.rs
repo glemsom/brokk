@@ -120,9 +120,7 @@ impl PixelChrome {
 
     /// Resolves the configured graphics policy against the owned
     /// capabilities, stores it as the mode for the frame in flight, and
-    /// returns it. [`Self::plan`] and [`Self::finish_frame`] read the stored
-    /// mode, so a policy change resolves once per frame and is never applied
-    /// half a frame late.
+    /// returns it.
     pub fn resolve(&mut self, policy: GraphicsMode) -> effects::PixelMode {
         self.pixel_mode = effects::PixelMode::resolve(policy, &self.capabilities);
         self.pixel_mode
@@ -141,8 +139,8 @@ impl PixelChrome {
 
     /// The cell size the graphics layer draws at: the probed size, or the
     /// fallback when the terminal did not answer the probe. The one place
-    /// this fallback lives; callers planning placements ask instead of
-    /// duplicating it.
+    /// this probe-miss fallback lives; callers planning placements ask
+    /// instead of duplicating it.
     pub fn cell_size(&self) -> effects::CellSize {
         self.capabilities
             .cell_size
@@ -275,9 +273,7 @@ impl PixelChrome {
     /// A full-screen clear frees the terminal's image data, so the surviving
     /// placements are restored with fresh ids and retransmitted PNGs. Only
     /// the applied plan is re-emitted; a plan still debouncing is left to its
-    /// normal apply. Runs before [`Self::finish_frame`] in the event loop,
-    /// exactly as `App::revalidate_graphics_after_draw` did before the
-    /// extraction.
+    /// normal apply.
     pub fn revalidate_after_draw(&mut self) {
         if !self.pending_graphics_revalidation {
             return;
