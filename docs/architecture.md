@@ -76,6 +76,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/settings.rs` | settings overlay for non-secret configuration |
 | `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, provenance, instructions, skills, face image |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
+| `src/tui/pixel.rs` | pixel-chrome choreography: capabilities, resolved pixel mode, chrome and inline controllers, and the per-frame plan/revalidate/flush ordering |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan. `mod tests` starts at ~line 1968 |
 | `src/tui/inline_images.rs` | inline transcript image layout, sliced placement controller, and zoom overlay |
 | `src/tui/input.rs` | input owner: modal/overlay state plus key/mouse/paste dispatch, modal ownership decision, and the single `Command` seam for keyboard, palette, and hitbox intents |
@@ -415,6 +416,7 @@ helpers stay private to the module.
 
 - `src/tui/event_application.rs` owns the tab-level rules for applying one agent event or manager job state: the ordering between the session mutation, compaction-reply settlement, closing-tab removal, queued dispatch, and auto-close evaluation, returning `EventEffects` (including each removal's toast disposition) for the shell to execute. Its module docs carry the interface contract.
 - `src/tui/tabs.rs` owns the live `TabRegistry`: tab identity and order, active selection, subagent job and session routing, per-tab pending dispatches and pending compact replies, closing marks, auto-close policy and deferral state, and close/removal cleanup. Lifecycle operations — activation, session lookup, queue/compact-reply registration, close requests, settle-driven removal, auto-close evaluation and deferred-close sweeps, finished-subagent close batching, removal with left-neighbour fallback, and subagent registration — cross its interface; renderers read tabs through slice/index access while production mutations go through tab-scoped methods. `TabRegistry::request_close` owns close arbitration (unknown, main protection, duplicate close, cancelling a running tab into the closing set and dropping its pending dispatches, or removing a settled tab immediately), and `TabRegistry::remove_if_closing` removes a tab only after its cancelled turn or compaction settles; removal drops the tab's routing, pending dispatches, deferrals, and any pending compact reply with an error. Every removal returns a complete `RemovedTab` outcome (the tab, whether the active tab changed, and whether completion toasts survive); auto-close keeps toasts while manual/settled/finished closes dismiss them. `TabRegistry::consider_auto_close` and `TabRegistry::close_deferred_auto_closes` own the policy decision and return `AutoCloseOutcome::{None, Deferred, Removed}`; `App::apply_tab_removal` only handles the remaining view-local side effects (mission hitboxes and view reset) and status for that outcome. Immediate, settled, auto-close, and finished-close paths share it.
+- `src/tui/pixel.rs` owns the pixel-chrome choreography: the probed capabilities, the resolved pixel mode, the chrome and inline-image controllers, and the per-frame ordering that connects them (`plan` after the layout is known, `revalidate_after_draw` then `finish_frame` after the draw). The shell only sequences frames and snapshots view facts into `PlanFacts`; the single `capabilities.cell_size` fallback and the ratatui-autoresize viewport check live here, not in the shell. Terminal chrome (title/progress/notifications) stays in `tui/effects.rs`.
 - `src/tui/attachments.rs` owns the pending composer `AttachmentDraft` and its capacity rule; attachment storage stays in `attachment.rs`.
 
 Every history mutation through `Conversation` advances
@@ -1947,13 +1949,14 @@ impl PixelMode {
 ```
 
 `PixelMode` is the one resolved pixel gate: policy (`terminal.graphics ==
-Auto`) AND usable capability. `App::render` resolves it once per frame and
-passes the decision to every render helper (shell, top rail, main transcript,
-zoom, composer, chrome planning, and inline images), so no render site
-re-derives the conjunction. `ChromeController::update`/`update_face` and
+Auto`) AND usable capability. `App::render` resolves it once per frame through
+`PixelChrome::resolve` (`tui/pixel.rs` owns the resolved mode between frames)
+and passes the decision to every render helper (shell, top rail, main
+transcript, zoom, composer, chrome planning, and inline images), so no render
+site re-derives the conjunction. `ChromeController::update`/`update_face` and
 `InlineImageController::update_inline`/`update_zoom` take that `PixelMode`
-instead of re-checking capabilities, and `flush_graphics` hands the resolved
-decision to the effects seam each frame/flush.
+instead of re-checking capabilities, and `PixelChrome::finish_frame` hands the
+resolved decision to the effects seam each frame/flush.
 
 The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 `EndSynchronizedOutput` when the profile supports it. The clean-exit guard and
@@ -2232,11 +2235,12 @@ Integration rules:
   surviving placement. The `Event::Resize` alone cannot be the trigger: the
   event travels SIGWINCH -> reader thread -> `EventStream` and can be drawn
   behind other ready `select!` branches, so the first frame at the new size
-  may perform the clear before the event is processed. `App::update_chrome`
-  therefore also compares the frame's rendered viewport with the viewport the
-  last planned chrome spec was built for (`App::chrome_plan_viewport`) and
-  schedules the re-placement when they differ, so an autoresize clear is
-  detected from the rendered geometry even when no event has arrived. No PNG is retransmitted: the ids and cached
+  may perform the clear before the event is processed. `PixelChrome::plan`
+  (`tui/pixel.rs`) therefore also compares the frame's rendered viewport with
+  the viewport the last planned chrome spec was built for
+  (`PixelChrome::planned_viewport`) and schedules the re-placement when they
+  differ, so an autoresize clear is detected from the rendered geometry even
+  when no event has arrived. No PNG is retransmitted: the ids and cached
   transmissions survive the clear. Nothing filters which placements come back,
   because the controller cannot know which images the terminal still holds:
   a surface whose geometry the resize changed is placed again by the debounce

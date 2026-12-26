@@ -255,10 +255,7 @@ pub(super) fn render_main(
 
     let width = inner.width as usize;
     let now = Instant::now();
-    let cell = app
-        .capabilities
-        .cell_size
-        .unwrap_or(graphics::DEFAULT_CELL_SIZE);
+    let cell = app.cell_size();
     let tab_index = app.active_tab().min(app.tabs.len() - 1);
     let tab_busy = app.tabs[tab_index].is_busy();
     let snapshot = app.tabs[tab_index].transcript_snapshot();
@@ -378,10 +375,7 @@ pub(super) fn render_zoom(
     if area.width < 8 || area.height < 5 {
         return;
     }
-    let cell = app
-        .capabilities
-        .cell_size
-        .unwrap_or(graphics::DEFAULT_CELL_SIZE);
+    let cell = app.cell_size();
     let outer = inline_images::zoom_rect(&zoom.attachment, area, cell);
     if outer.width < 4 || outer.height < 3 {
         return;

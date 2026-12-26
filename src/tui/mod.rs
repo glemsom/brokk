@@ -28,6 +28,7 @@ pub mod input;
 pub mod markdown;
 pub mod mission;
 pub mod palette;
+pub mod pixel;
 pub mod selection;
 pub mod settings;
 pub mod skill_picker;
@@ -79,6 +80,7 @@ use crate::tui::effects::{ChromeSnapshot, ChromeState, PointerShape, TerminalChr
 use crate::tui::frame::FrameOutput;
 use crate::tui::inline_images::InlineImageController;
 use crate::tui::mission::ToastStack;
+use crate::tui::pixel::PixelChrome;
 use crate::tui::selection::{Position, Selection};
 use crate::tui::skill_picker::SkillPicker;
 use crate::tui::tab_session::{QueuedSummary, TabSession};
@@ -488,21 +490,9 @@ pub struct App {
     pub toasts: ToastStack,
     /// Frame counter for the busy spinner.
     pub spinner: usize,
-    /// Probed terminal capabilities; pixel chrome stays off until this says
-    /// graphics are usable.
-    capabilities: effects::Capabilities,
-    pixel_mode: effects::PixelMode,
-    chrome: graphics::ChromeController,
-    /// Set when the terminal cleared the screen (resize or an explicit clear);
-    /// the next frame re-places the surviving graphics, retransmitting their
-    /// PNGs because the clear freed the terminal's image data.
-    pending_graphics_revalidation: bool,
-    /// The viewport the last drawn chrome plan was built for. A frame whose
-    /// rendered viewport differs from this was cleared by ratatui's autoresize
-    /// (or another full-screen clear) even when no `Event::Resize` has been
-    /// processed yet, so the frame must re-place the surviving graphics.
-    chrome_plan_viewport: Option<ratatui::layout::Rect>,
-    inline: InlineImageController,
+    /// Capabilities, resolved pixel mode, and the chrome/inline controllers,
+    /// plus the per-frame planning and flush ordering that connect them.
+    pixel: PixelChrome,
     pub terminal_chrome: TerminalChrome,
     /// Set when Esc interrupted the active turn; cleared by the next turn.
     chrome_interrupted: bool,
@@ -532,9 +522,6 @@ impl App {
         tab.session_mut()
             .update_limits(model, context_window, turn_cap);
         let input = input::InputOwner::new(Autocomplete::new(deps.workspace.clone()));
-        // Chrome, the trust face, inline images, and zoom share one terminal
-        // image-id namespace so their placements can never collide.
-        let image_ids = graphics::ImageIdAllocator::new();
         Self {
             deps,
             tabs: TabRegistry::new(tab),
@@ -557,18 +544,7 @@ impl App {
             status: None,
             toasts: ToastStack::new(),
             spinner: 0,
-            capabilities: effects::Capabilities::text_only(),
-            pixel_mode: effects::PixelMode::TextOnly,
-            chrome: graphics::ChromeController::with_allocator(
-                graphics::DEFAULT_BUDGET_BYTES,
-                image_ids.clone(),
-            ),
-            pending_graphics_revalidation: false,
-            chrome_plan_viewport: None,
-            inline: InlineImageController::with_allocator(
-                graphics::DEFAULT_BUDGET_BYTES,
-                image_ids,
-            ),
+            pixel: PixelChrome::new(effects::Capabilities::text_only()),
             terminal_chrome: TerminalChrome::new(notifications),
             chrome_interrupted: false,
             link_preview: None,
@@ -577,26 +553,43 @@ impl App {
     }
 
     pub fn set_capabilities(&mut self, capabilities: effects::Capabilities) {
-        self.capabilities = capabilities;
+        self.pixel.set_capabilities(capabilities);
     }
 
-    fn resolve_pixel_mode(&self) -> effects::PixelMode {
-        let policy = self
-            .deps
+    pub fn capabilities(&self) -> effects::Capabilities {
+        self.pixel.capabilities()
+    }
+
+    fn graphics_policy(&self) -> crate::config::GraphicsMode {
+        self.deps
             .config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .terminal
-            .graphics;
-        effects::PixelMode::resolve(policy, &self.capabilities)
+            .graphics
+    }
+
+    fn resolve_pixel_mode(&mut self) -> effects::PixelMode {
+        let policy = self.graphics_policy();
+        self.pixel.resolve(policy)
     }
 
     pub fn pixel_mode(&self) -> effects::PixelMode {
-        self.pixel_mode
+        self.pixel.pixel_mode()
     }
 
     pub fn chrome(&self) -> &graphics::ChromeController {
-        &self.chrome
+        self.pixel.chrome()
+    }
+
+    pub fn inline_controller(&self) -> &InlineImageController {
+        self.pixel.inline_controller()
+    }
+
+    /// Drains the inline controller's recorded effects, exactly as the
+    /// pre-extraction `App::inline.take_effects()` did.
+    pub fn take_inline_effects(&mut self) -> Vec<effects::Effect> {
+        self.pixel.take_inline_effects()
     }
 
     /// Whether any modal or anchored overlay owns the frame right now.
@@ -604,155 +597,70 @@ impl App {
         self.input.overlay_open()
     }
 
-    /// Re-plans pixel chrome after the layout is known. Pure state update; the
-    /// event loop drains the resulting effects after `terminal.draw`.
-    ///
-    /// The shell plan covers every tab; an open overlay replaces it with a
-    /// dimmed backdrop plus an elevated card. Either way the controller
-    /// debounces changes and reuses unchanged image ids.
-    fn update_chrome(&mut self, pixel_mode: effects::PixelMode) {
-        // ratatui's autoresize clears the whole screen (and with it every
-        // placed image) inside `terminal.draw` whenever the backend size
-        // changed, which can happen a frame before `Event::Resize` is even
-        // processed. A frame whose rendered viewport differs from the one the
-        // last chrome plan was built for has been cleared, so schedule the
-        // re-placement immediately instead of waiting for the event.
-        let viewport = self.frame.layout.viewport;
-        let planned_for_pixel_chrome = self.chrome_plan_viewport;
-        if pixel_mode.is_active() && planned_for_pixel_chrome != Some(viewport) {
-            self.pending_graphics_revalidation = true;
-        }
-        let palette = graphics::ChromePalette::brand();
-        let spec = if !pixel_mode.is_active() {
-            // `graphics = "off"` is a policy, not just a capability fallback:
-            // no new pixel chrome is planned even on a capable terminal.
-            None
-        } else if self.overlay_open() {
-            Some(graphics::plan_overlay_chrome(
-                viewport,
-                self.input
-                    .overlay_card(viewport, &self.frame.layout, self.tabs.len())
-                    .unwrap_or_default(),
-                palette,
-            ))
-        } else {
-            let hints = graphics::ShellChromeHints {
-                active_tab: self.active_tab_rect(),
-                hovered_tab: self.hover_tab_rect,
-                composer_focused: self.input.composer_focused(),
-                composer_busy: self.active().is_busy(),
-                rail_cards: self.frame.rail_cards.clone(),
-            };
-            Some(graphics::plan_shell_chrome_with(
+    /// The pixel cell size in effect: the probed size, or the graphics
+    /// module's fallback when the terminal did not answer the probe.
+    fn cell_size(&self) -> effects::CellSize {
+        self.pixel.cell_size()
+    }
+
+    /// Snapshots the frame's view facts and re-plans the pixel chrome. Pure
+    /// state update; the event loop drains the resulting effects after
+    /// `terminal.draw` through [`App::flush_graphics`].
+    fn plan_pixel_chrome(&mut self) {
+        let zoom = self.input.zoom.as_ref().map(|zoom| {
+            let rect = self.frame.zoom_rect.unwrap_or_else(|| {
+                inline_images::zoom_rect(&zoom.attachment, self.frame.layout.main, self.cell_size())
+            });
+            (zoom.clone(), rect)
+        });
+        let facts = pixel::PlanFacts {
+            layout: self.frame.layout,
+            viewport: self.frame.layout.viewport,
+            face_rect: self.frame.face_rect,
+            overlay_open: self.overlay_open(),
+            overlay_card: self.input.overlay_card(
+                self.frame.layout.viewport,
                 &self.frame.layout,
-                palette,
-                hints,
-            ))
+                self.tabs.len(),
+            ),
+            active_tab: self.active_tab_rect(),
+            hovered_tab: self.hover_tab_rect,
+            composer_focused: self.input.composer_focused(),
+            composer_busy: self.active().is_busy(),
+            rail_cards: self.frame.rail_cards.clone(),
+            zoom,
+            inline_images: self.frame.inline_images.clone(),
+            scroll: self.scroll,
+            main_inner: self.frame.layout.main_inner,
         };
-        let cell = self
-            .capabilities
-            .cell_size
-            .unwrap_or(graphics::DEFAULT_CELL_SIZE);
-        self.chrome.set_cell_size(cell);
-        let plans_chrome = pixel_mode.is_active() && spec.is_some();
-        self.chrome.update(spec, pixel_mode);
-        self.chrome_plan_viewport = plans_chrome.then_some(viewport);
-        let face_rect = if pixel_mode.is_active() && !self.overlay_open() {
-            self.frame.face_rect
-        } else {
-            None
-        };
-        self.chrome.update_face(face_rect, pixel_mode);
+        self.pixel.plan(facts);
+    }
+
+    pub fn revalidate_graphics_after_draw(&mut self) {
+        self.pixel.revalidate_after_draw();
     }
 
     pub fn flush_graphics(&mut self, effects: &mut effects::Effects) {
-        // Canonical turn-off ordering lives in docs/architecture.md
-        // ("terminal profile + effects seam"): enable before placing, emit
-        // this frame's teardown deletes, then pin the seam to the decision.
-        if self.pixel_mode.is_active() {
-            effects.set_pixel_mode(self.pixel_mode);
-        }
-        for effect in self.chrome.take_effects() {
-            effects.emit(effect);
-        }
-        for effect in self.inline.take_effects() {
-            effects.emit(effect);
-        }
-        effects.set_pixel_mode(self.pixel_mode);
+        self.pixel.finish_frame(effects);
     }
 
-    /// Handles a terminal resize event.
-    ///
-    /// ratatui autoresizes (and clears the whole viewport) inside the next
-    /// `terminal.draw`. The clear frees the terminal's image data, so the
-    /// shell schedules a re-placement (with retransmission) for the frame
-    /// that performs the clear.
+    /// Handles a terminal resize event; ratatui autoresizes (and clears the
+    /// whole viewport) inside the next `terminal.draw`, so the same
+    /// re-placement an explicit clear schedules applies here.
     pub fn handle_resize(&mut self) {
-        self.pending_graphics_revalidation = true;
+        self.pixel.note_full_screen_clear();
     }
 
     /// Handles any other full-screen clear (for example an explicit
     /// `terminal.clear()`), scheduling the same re-placement as a resize.
     pub fn note_full_screen_clear(&mut self) {
-        self.pending_graphics_revalidation = true;
-    }
-
-    /// Re-places the chrome and inline graphics that survived a full-screen
-    /// clear, then clears the pending flag.
-    ///
-    /// A full-screen clear frees the terminal's image data, so the surviving
-    /// placements are restored with fresh ids and retransmitted PNGs. Only
-    /// the applied plan is re-emitted; a plan still debouncing is left to its
-    /// normal apply.
-    fn revalidate_graphics_after_draw(&mut self) {
-        if !self.pending_graphics_revalidation {
-            return;
-        }
-        self.pending_graphics_revalidation = false;
-        self.chrome.revalidate();
-        self.inline.revalidate();
-    }
-
-    pub fn inline_controller(&self) -> &InlineImageController {
-        &self.inline
-    }
-
-    /// Whether inline images may be drawn for the current UI state.
-    fn inline_visible(&self, pixel_mode: effects::PixelMode) -> bool {
-        pixel_mode.is_active() && self.input.composer_focused()
-    }
-
-    /// Re-plans inline images after the transcript layout is known.
-    fn update_inline_images(&mut self, pixel_mode: effects::PixelMode) {
-        let cell = self
-            .capabilities
-            .cell_size
-            .unwrap_or(graphics::DEFAULT_CELL_SIZE);
-        self.inline.set_cell_size(cell);
-        if !self.inline_visible(pixel_mode) {
-            self.inline.hide();
-            return;
-        }
-        if let Some(zoom) = &self.input.zoom {
-            let rect = self.frame.zoom_rect.unwrap_or_else(|| {
-                inline_images::zoom_rect(&zoom.attachment, self.frame.layout.main, cell)
-            });
-            self.inline.update_zoom(zoom, rect, pixel_mode);
-            return;
-        }
-        let images = self.frame.inline_images.clone();
-        self.inline.update_inline(
-            &images,
-            self.scroll,
-            self.frame.layout.main_inner,
-            pixel_mode,
-        );
+        self.pixel.note_full_screen_clear();
     }
 
     /// Drops every inline placement immediately (tab switch/overlay/explicit
     /// cleanup). Cached image bytes are released too.
     pub fn clear_inline_images(&mut self) {
-        self.inline.clear();
+        self.pixel.clear_inline();
         self.frame.inline_images.clear();
         self.frame.zoom_rect = None;
         self.close_zoom();
@@ -2340,7 +2248,6 @@ fn open_link_target_with(
 /// Renders one frame and atomically replaces `app.frame` with its output.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     let pixel_mode = app.resolve_pixel_mode();
-    app.pixel_mode = pixel_mode;
     let attachment_rows = u16::from(!app.attachments.is_empty());
     let queue_rows = u16::from(app.active().transcript_snapshot().has_queued_messages());
     let chip_rows = attachment_rows + queue_rows;
@@ -2433,8 +2340,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // controls (mission cards, toasts) are registered this frame.
     out.compose_interaction(frame.area());
     app.frame = out;
-    app.update_chrome(pixel_mode);
-    app.update_inline_images(pixel_mode);
+    app.plan_pixel_chrome();
 }
 
 /// Reserved main-tab slash command that runs manual context compaction.

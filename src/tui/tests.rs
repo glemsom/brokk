@@ -648,7 +648,7 @@ fn graphical_app() -> App {
 }
 
 fn flush_graphics(app: &mut App) -> Vec<effects::Effect> {
-    let caps = app.capabilities.clone();
+    let caps = app.capabilities();
     let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
     let mut emitter = effects::Effects::new(
         Box::new(effects::RecordingSink::default()),
@@ -735,7 +735,7 @@ fn draw_frame_recorded(
 }
 
 fn make_recorder(app: &App) -> effects::Effects {
-    let caps = app.capabilities.clone();
+    let caps = app.capabilities();
     let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
     effects::Effects::new(
         Box::new(effects::RecordingSink::default()),
@@ -2459,7 +2459,7 @@ fn pixel_mode_toggle_off_deletes_placements_then_suppresses_escapes() {
     let attachment = test_attachment(&app, "toggle-off", 80, 40);
     push_user_image(&mut app, "look", attachment);
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    let caps = app.capabilities.clone();
+    let caps = app.capabilities();
     let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
     let mut emitter = effects::Effects::new(
         Box::new(effects::RecordingSink::default()),
@@ -2680,7 +2680,7 @@ fn graphical_inline_images_place_once_and_clear_on_overlay_and_tab_switch() {
     // An unchanged frame emits nothing for inline images: no retransmission.
     draw(&mut app, 120, 40);
     assert!(
-        app.inline.take_effects().is_empty(),
+        app.take_inline_effects().is_empty(),
         "cached image is reused"
     );
 
@@ -2797,7 +2797,7 @@ fn effects_cleanup_removes_every_inline_placement_on_exit_or_panic() {
     draw(&mut app, 120, 40);
     assert_eq!(app.inline_controller().placement_count(), 1);
 
-    let caps = app.capabilities.clone();
+    let caps = app.capabilities();
     let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
     let mut emitter = effects::Effects::new(
         Box::new(effects::RecordingSink::default()),
