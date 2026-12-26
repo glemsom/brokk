@@ -739,14 +739,14 @@ impl App {
                 None
             }
             Expand { key } => {
-                self.tabs.active_mut().session_mut().expand_call(key);
+                self.tabs.active_mut().expand_call(key);
                 if self.follow_tail {
                     self.scroll_to_end();
                 }
                 None
             }
             Collapse { key } => {
-                self.tabs.active_mut().session_mut().collapse_call(&key);
+                self.tabs.active_mut().collapse_call(&key);
                 if self.follow_tail {
                     self.scroll_to_end();
                 }
@@ -782,7 +782,7 @@ impl App {
                 None
             }
             InterruptTurn => {
-                if self.tabs.active_mut().session_mut().interrupt_turn() {
+                if self.tabs.active_mut().interrupt_turn() {
                     self.chrome_interrupted = true;
                     self.set_status("interrupting…", Duration::from_secs(2));
                 }
@@ -964,11 +964,7 @@ impl App {
         }
         if !text.trim().is_empty() || !self.attachments.is_empty() {
             let recorded = self.attachments.as_slice().to_vec();
-            let receipt = self
-                .tabs
-                .active_mut()
-                .session_mut()
-                .submit_message(&text, recorded);
+            let receipt = self.tabs.active_mut().submit_message(&text, recorded);
             self.scroll_to_end();
             Command::Submit {
                 prompt: text,
@@ -992,16 +988,8 @@ impl App {
         };
         let prompt = retry.prompt();
         let notice = format!("↻ retry requested · {call_id} · {}", retry.summary());
-        let welcome = self
-            .tabs
-            .tab(id)
-            .is_some_and(|tab| tab.transcript_snapshot().is_welcome());
         if let Some(tab) = self.tabs.tab_mut(id) {
-            let session = tab.session_mut();
-            if welcome {
-                session.remove_first_block();
-            }
-            session.push_block(BlockKind::Notice, notice.clone());
+            tab.announce_on_welcome(&notice);
         }
         if self.tabs.active().is_main() {
             let _ = self
@@ -1022,7 +1010,7 @@ impl App {
         let Some(tab) = self.tabs.tab_mut(id) else {
             return Command::None;
         };
-        let receipt = tab.session_mut().submit_message(&prompt, Vec::new());
+        let receipt = tab.submit_message(&prompt, Vec::new());
         self.scroll_to_end();
         Command::Submit { prompt, receipt }
     }

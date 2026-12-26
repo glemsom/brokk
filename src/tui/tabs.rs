@@ -319,7 +319,7 @@ impl TabRegistry {
     /// and records the due message by stable tab identity.
     pub fn queue_dispatch(&mut self, id: TabId, message: QueuedMessage) {
         if let Some(tab) = self.tab_mut(id) {
-            tab.session_mut().set_dispatch_pending(true);
+            tab.set_dispatch_pending(true);
         }
         self.pending_dispatches.push((id, message));
     }
@@ -330,7 +330,7 @@ impl TabRegistry {
         let pending = std::mem::take(&mut self.pending_dispatches);
         for (id, _) in &pending {
             if let Some(tab) = self.tab_mut(*id) {
-                tab.session_mut().set_dispatch_pending(false);
+                tab.set_dispatch_pending(false);
             }
         }
         pending
@@ -454,7 +454,7 @@ impl TabRegistry {
         }
         let active = index == self.active;
         let name = self.tabs[index].transcript_snapshot().name.to_string();
-        if self.tabs[index].session_mut().cancel_for_close() {
+        if self.tabs[index].cancel_for_close() {
             self.closing_tabs.insert(id);
             self.pending_dispatches.retain(|(target, _)| *target != id);
             return CloseRequest::Cancelled { name, active };

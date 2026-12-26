@@ -209,8 +209,54 @@ impl AgentTab {
         }
     }
 
-    pub fn session_mut(&mut self) -> &mut TabSession {
+    /// Escape hatch: the live session, for the shell's own modules.
+    ///
+    /// Sibling modules reach tab state through the typed forwarders below;
+    /// this stays for `mod.rs` and tests. New call sites should add a
+    /// forwarder rather than borrow the session.
+    pub(crate) fn session_mut(&mut self) -> &mut TabSession {
         &mut self.session
+    }
+
+    pub fn set_dispatch_pending(&mut self, pending: bool) {
+        self.session.set_dispatch_pending(pending);
+    }
+
+    /// Whether closing this tab cancelled a live turn.
+    pub fn cancel_for_close(&mut self) -> bool {
+        self.session.cancel_for_close()
+    }
+
+    /// Expands a tool call card by its stable key.
+    pub fn expand_call(&mut self, key: impl Into<String>) -> bool {
+        self.session.expand_call(key)
+    }
+
+    pub fn collapse_call(&mut self, key: &str) -> bool {
+        self.session.collapse_call(key)
+    }
+
+    /// Whether a running turn was interrupted.
+    pub fn interrupt_turn(&mut self) -> bool {
+        self.session.interrupt_turn()
+    }
+
+    /// Replaces a welcome tab's opening text with a notice block.
+    pub fn announce_on_welcome(&mut self, notice: &str) {
+        let welcome = self.transcript_snapshot().is_welcome();
+        if welcome {
+            self.session.remove_first_block();
+        }
+        self.session
+            .push_block(BlockKind::Notice, notice.to_string());
+    }
+
+    pub fn submit_message(
+        &mut self,
+        text: &str,
+        attachments: Vec<Attachment>,
+    ) -> crate::tui::tab_session::SubmissionReceipt {
+        self.session.submit_message(text, attachments)
     }
 
     /// This tab's transcript session snapshot.
