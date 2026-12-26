@@ -20,6 +20,7 @@ pub mod attachments;
 pub mod autocomplete;
 pub mod composer;
 pub mod effects;
+pub mod event_application;
 pub mod frame;
 pub mod graphics;
 pub mod inline_images;
@@ -70,7 +71,7 @@ use crate::attachment::{self, Attachment, AttachmentOrigin, KittyClipboardAssemb
 use crate::config::{AutoCloseMode, Config, GraphicsMode};
 use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
-use crate::subagent::{JobState, SubagentTabInfo, SubagentUiEvent};
+use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
 use crate::tui::attachments::AttachmentDraft;
 use crate::tui::autocomplete::Autocomplete;
 use crate::tui::composer::Composer;
@@ -80,7 +81,7 @@ use crate::tui::inline_images::InlineImageController;
 use crate::tui::mission::ToastStack;
 use crate::tui::selection::{Position, Selection};
 use crate::tui::skill_picker::SkillPicker;
-use crate::tui::tab_session::{QueuedSummary, TabEventStatus, TabSession};
+use crate::tui::tab_session::{QueuedSummary, TabSession};
 use crate::tui::tabs::{AutoCloseOutcome, CloseRequest, RemovedTab, TabRegistry};
 use crate::tui::terminal::TerminalGuard;
 use crate::tui::transcript::{
@@ -102,13 +103,6 @@ pub struct SkillInvocation {
     pub session_id: String,
     pub name: String,
     pub source: String,
-}
-
-/// A subagent that reached a terminal state, for out-of-band notifications.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FinishedSubagent {
-    pub name: String,
-    pub failed: bool,
 }
 
 /// Everything the TUI needs from the rest of the program.
@@ -1756,81 +1750,45 @@ impl App {
     }
 
     /// Applies one agent event for the tab with stable identity `id` to the UI
-    /// state. Late events for a removed tab are ignored.
+    /// state. The ordering rules live in [`event_application`]; this only
+    /// executes the effects it returns. Late events for a removed tab are
+    /// ignored.
     pub fn apply_agent_event(&mut self, id: TabId, event: AgentEvent) {
-        let Some(tab) = self.tabs.tab(id) else {
+        let Some(effects) = event_application::apply_event(
+            id,
+            event,
+            &mut self.tabs,
+            event_application::ViewFacts {
+                follow_tail: self.follow_tail,
+            },
+            Instant::now(),
+        ) else {
             return;
         };
-        let is_active = self.tabs.is_active(id);
-        let runtime_turns = tab
-            .transcript_snapshot()
-            .runtime()
-            .map(AgentRuntime::turns_used);
-        let compact_notice = match &event {
-            AgentEvent::CompactionNotice(message) => Some(message.clone()),
-            _ => None,
-        };
-        let compact_error = match &event {
-            AgentEvent::Error(message) => Some(message.clone()),
-            _ => None,
-        };
-        let is_done = matches!(event, AgentEvent::Done);
-        let outcome = self
-            .tabs
-            .tab_mut(id)
-            .expect("tab existence was just checked")
-            .session_mut()
-            .apply_event(event, Instant::now(), runtime_turns);
-        self.tabs
-            .note_compact_event(id, compact_notice, compact_error);
-        if is_done {
-            self.tabs.settle_compact_reply(id);
+        self.execute_event_effects(id, effects);
+    }
+
+    /// Executes the shell-side residue of one applied agent event or job
+    /// state: footer status, markdown-image attachment, chrome interruption,
+    /// tail scroll, removal bookkeeping, auto-close evaluation, and the
+    /// finished-subagent toast/notification hand-off.
+    fn execute_event_effects(&mut self, id: TabId, effects: event_application::EventEffects) {
+        if let Some((text, duration)) = effects.status {
+            self.set_status(text, duration);
         }
-        if outcome.turn_finished || outcome.compaction_finished {
-            if let Some(removed) = self.tabs.remove_if_closing(id) {
-                // The cancelled turn or compaction settled: remove the tab now
-                // and skip the normal completion path so no queued follow-up
-                // can be dispatched.
-                self.apply_tab_removal(removed);
-                return;
-            }
+        if let Some((block_index, text)) = effects.attach_images {
+            self.attach_markdown_images(id, block_index, &text);
         }
-        if is_active {
-            if let Some(status) = outcome.status {
-                match status {
-                    TabEventStatus::Info(text) => {
-                        self.set_status(text, Duration::from_secs(2));
-                    }
-                    TabEventStatus::Error(message) => {
-                        let first = message.lines().next().unwrap_or(&message);
-                        self.set_status(format!("error: {first}"), Duration::from_secs(5));
-                    }
-                    TabEventStatus::Notice(message) => {
-                        self.set_status(message, Duration::from_secs(4));
-                    }
-                }
-            }
-        }
-        if let Some(assistant) = outcome.assistant {
-            self.attach_markdown_images(id, assistant.block_index, &assistant.text);
-        }
-        if outcome.interrupted {
+        if effects.interrupted {
             self.chrome_interrupted = true;
         }
-        if let Some(message) = outcome.queued {
-            self.tabs.queue_dispatch(id, message);
-        }
-        if outcome.scroll && is_active && self.follow_tail {
+        if effects.scroll {
             self.scroll_to_end();
         }
-        // A follow-up turn on an already-finished job is settled by its own
-        // `Done`; the manager's one-shot `Finished` event is long gone.
-        if outcome.turn_finished
-            && self
-                .tabs
-                .tab(id)
-                .is_some_and(|tab| tab.transcript_snapshot().job_finished())
-        {
+        if let Some(removed) = effects.removed {
+            self.apply_tab_removal(removed);
+        }
+        if effects.close_policy == event_application::ClosePolicy::AutoClose {
             self.consider_auto_close(id);
         }
     }
@@ -1966,67 +1924,44 @@ impl App {
     /// Applies one bridge event from the subagent manager.
     ///
     /// A spawned job becomes a tab after `main`; its runtime is the job's own,
-    /// so `start_turn_in` and the per-tab queue work unchanged. Job events are
-    /// routed through the same [`Self::apply_agent_event`] path as the main
-    /// agent, so markdown/tool/error rendering is identical.
-    pub fn apply_subagent_event(&mut self, event: SubagentUiEvent) -> Option<FinishedSubagent> {
+    /// so `start_turn_in` and the per-tab queue work unchanged. Job events and
+    /// the manager's terminal `Finished` state go through the same
+    /// [`event_application`] rules as the main agent, so markdown/tool/error
+    /// rendering and close/auto-close bookkeeping are identical.
+    pub fn apply_subagent_event(
+        &mut self,
+        event: SubagentUiEvent,
+    ) -> Option<event_application::FinishedJob> {
         match event {
             SubagentUiEvent::Spawned(info) => {
                 self.add_subagent_tab(info);
                 None
             }
             SubagentUiEvent::Event { id, event } => {
-                if let Some(tab_id) = self.tabs.job_tab(&id) {
-                    self.apply_agent_event(tab_id, event);
+                let tab_id = self.tabs.job_tab(&id)?;
+                if let Some(effects) = event_application::apply_event(
+                    tab_id,
+                    event,
+                    &mut self.tabs,
+                    event_application::ViewFacts {
+                        follow_tail: self.follow_tail,
+                    },
+                    Instant::now(),
+                ) {
+                    self.execute_event_effects(tab_id, effects);
                 }
                 None
             }
             SubagentUiEvent::Finished { id, state } => {
                 let tab_id = self.tabs.job_tab(&id)?;
-                if let Some(removed) = self.tabs.remove_if_closing(tab_id) {
-                    // A close requested while this job was running wins over
-                    // its finish marker and toast.
-                    self.apply_tab_removal(removed);
-                    return None;
+                let effects = event_application::apply_job_state(&id, state, &mut self.tabs)?;
+                let finished = effects.finished.clone();
+                // The toast/notification paths run before auto-close so a
+                // removal keeps its completion toast alive for the fallback.
+                if let Some(job) = &finished {
+                    self.raise_subagent_toast(tab_id, job.failed);
                 }
-                let terminal = self
-                    .tabs
-                    .tab_mut(tab_id)?
-                    .session_mut()
-                    .note_job_state(state);
-                let name = self
-                    .tabs
-                    .tab(tab_id)?
-                    .transcript_snapshot()
-                    .name
-                    .to_string();
-                if self.tabs.is_active(tab_id) {
-                    self.set_status(
-                        format!("subagent {name} {}", state.as_str()),
-                        Duration::from_secs(3),
-                    );
-                }
-                // Completion and failure raise a capped, clickable toast.
-                // Running finishes are not a terminal transition.
-                let finished = match state {
-                    JobState::Done => {
-                        self.raise_subagent_toast(tab_id, false);
-                        Some(FinishedSubagent {
-                            name,
-                            failed: false,
-                        })
-                    }
-                    JobState::Failed => {
-                        self.raise_subagent_toast(tab_id, true);
-                        Some(FinishedSubagent { name, failed: true })
-                    }
-                    JobState::Running => None,
-                };
-                // Toast/notification paths have already run; closing the tab
-                // now keeps its completion toast alive for the fallback.
-                if terminal {
-                    self.consider_auto_close(tab_id);
-                }
+                self.execute_event_effects(tab_id, effects);
                 finished
             }
         }
@@ -2038,7 +1973,7 @@ impl App {
     /// notification path, gated by focus, settings, and the shared rate limit.
     pub fn notify_subagent_finished(
         &mut self,
-        finished: &FinishedSubagent,
+        finished: &event_application::FinishedJob,
         effects: &mut effects::Effects,
         now: Instant,
     ) -> bool {
