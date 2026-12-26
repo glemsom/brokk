@@ -526,9 +526,9 @@ impl TurnEngine {
         let _ = self.events.send(AgentEvent::Notice(message));
     }
 
-    fn emit_notices(&self, notices: Vec<String>) {
-        for message in notices {
-            let _ = self.events.send(AgentEvent::Notice(message));
+    fn emit_notices(&self, notices: Vec<AgentEvent>) {
+        for event in notices {
+            let _ = self.events.send(event);
         }
     }
 
@@ -1215,8 +1215,8 @@ async fn run_compaction(
         (outcome, working.take_notices())
     };
     if let Some(events) = events {
-        for message in notices {
-            let _ = events.send(AgentEvent::Notice(message));
+        for event in notices {
+            let _ = events.send(event);
         }
     }
     if let Some(usage) = outcome.usage() {

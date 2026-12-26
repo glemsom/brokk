@@ -371,7 +371,7 @@ impl WorkingContext {
     pub fn replace_history<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, codec: &C, messages: Vec<ChatMessage>,
     ); // replaces history and rewrites the context files
-    pub fn take_notices(&mut self) -> Vec<String>; // queued user-facing notices for AgentEvent::Notice
+    pub fn take_notices(&mut self) -> Vec<AgentEvent>; // queued user-facing notices as AgentEvent::Notice/CompactionNotice
     pub fn accept_provider_result<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, codec: &C,
     ) -> bool; // resets retry guard; promotes a pending edit to last-good
@@ -503,13 +503,15 @@ hands that reason to `recover_corrupted_working_file`, which restores last-good
 while preserving items appended during the current turn, or falls back to
 `reject_edit` when no usable snapshot exists.
 
-User-facing working-context notices travel through the existing notice
-channel rather than a new event kind. Adoption, refusal (including
-injected-system/provenance/vision/malformed rejections, initial-load recovery,
-and provider-rejected reverts), and successful last-resort compaction each
-append an existing `TranscriptEvent::Notice` line so the audit transcript stays
-append-only, and queue the same string for the turn engine to emit as
-`AgentEvent::Notice` through `take_notices`. An adopted rewrite states the
+User-facing working-context notices ride the existing notice channel:
+adoption, refusal (including injected-system/provenance/vision/malformed
+rejections, initial-load recovery, and provider-rejected reverts), and
+successful last-resort compaction each append an existing
+`TranscriptEvent::Notice` line so the audit transcript stays append-only, and
+queue the same string for the turn engine to emit through `take_notices` — as
+`AgentEvent::Notice`, except a successful compaction's, which is tagged
+`AgentEvent::CompactionNotice` so consumers gate on the event kind rather than
+the notice text. An adopted rewrite states the
 working-context message counts before and after (`working context rewritten:
 N -> M messages`). `before` is the persisted prior working-context length: on
 initial load the decodable last-good baseline when available (falling back to
@@ -1044,6 +1046,7 @@ pub enum AgentEvent {
     UsageWithPurpose { usage: Usage, purpose: UsagePurpose },
     Error(String),
     Notice(String),
+    CompactionNotice(String), // post-compaction notice; typed so consumers gate on the kind, not the text
     Done,
 }
 
@@ -1200,8 +1203,9 @@ The runtime atomically writes the current conversation (excluding system prompt
 and tool definitions) after each round so the file matches what will be sent
 next. Harness edit notes are model context only: they are never UI transcript
 blocks or fake user/assistant audit lines. Working-context outcomes drained
-from `WorkingContext::take_notices` are emitted as `AgentEvent::Notice` on the
-existing notice channel; the corresponding `TranscriptEvent::Notice` line is
+from `WorkingContext::take_notices` are emitted as `AgentEvent::Notice` — or
+`AgentEvent::CompactionNotice` for a successful compaction — on the existing
+notice channel; the corresponding `TranscriptEvent::Notice` line is
 appended by `working_context`, and the existing tab-session path renders the
 notice in the active main or subagent transcript. Each subagent runtime has its
 own session and therefore its own independent working-context file and prompt

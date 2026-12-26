@@ -1,5 +1,6 @@
 //! See `docs/architecture.md` (working_context.rs contract).
 
+use crate::agent::AgentEvent;
 use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{ProviderConfig, WireFormat};
 use crate::conversation::Conversation;
@@ -12,8 +13,8 @@ use crate::provider::{
 };
 use crate::session::{Session, TranscriptEvent};
 
-/// Prefix of the user-facing notice emitted after a successful compaction.
-pub const COMPACTION_NOTICE_PREFIX: &str = "last-resort compaction:";
+/// Prefix of the user-facing compaction notice.
+const COMPACTION_NOTICE_PREFIX: &str = "last-resort compaction:";
 
 /// The narrow codec seam the working-context module encodes and decodes with.
 ///
@@ -145,7 +146,7 @@ pub struct WorkingContext {
     rejection_retried: bool,
     codec_identity: Option<CodecIdentity>,
     conversation: Conversation,
-    pending_notices: Vec<String>,
+    pending_notices: Vec<AgentEvent>,
 }
 
 /// Which recovery path is restoring the last-good working-context snapshot.
@@ -223,13 +224,21 @@ impl WorkingContext {
 
     /// Drains user-facing notices produced by working-context outcomes for the
     /// UI notice channel.
-    pub fn take_notices(&mut self) -> Vec<String> {
+    pub fn take_notices(&mut self) -> Vec<AgentEvent> {
         std::mem::take(&mut self.pending_notices)
     }
 
     fn record_notice(&mut self, session: &Session, message: String) {
+        self.push_notice(session, message, AgentEvent::Notice);
+    }
+
+    fn record_compaction_notice(&mut self, session: &Session, message: String) {
+        self.push_notice(session, message, AgentEvent::CompactionNotice);
+    }
+
+    fn push_notice(&mut self, session: &Session, message: String, kind: fn(String) -> AgentEvent) {
         session.record_or_warn(&TranscriptEvent::notice(&message));
-        self.pending_notices.push(message);
+        self.pending_notices.push(kind(message));
     }
 
     /// Clears pending-edit recovery bookkeeping so the next sync can advance
@@ -702,7 +711,7 @@ impl WorkingContext {
             reported.cached_tokens,
         ));
         let notice = format!("{COMPACTION_NOTICE_PREFIX} {old_len} -> {new_len} messages");
-        self.record_notice(session, notice);
+        self.record_compaction_notice(session, notice);
         self.sync(session, codec);
         CompactionOutcome::Compacted { usage }
     }

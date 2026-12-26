@@ -355,7 +355,9 @@ fn adopted_edit_records_user_facing_notice_with_before_and_after_counts() {
     assert_eq!(notices, ["working context rewritten: 1 -> 2 messages"]);
     assert_eq!(
         context.take_notices(),
-        ["working context rewritten: 1 -> 2 messages"]
+        [AgentEvent::Notice(
+            "working context rewritten: 1 -> 2 messages".to_string()
+        )]
     );
     assert!(context.take_notices().is_empty());
     let history = context.conversation().snapshot();

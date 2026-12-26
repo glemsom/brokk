@@ -4435,7 +4435,7 @@ async fn threshold_compaction_archives_replaces_and_keeps_recent_tail() {
     let notices: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
-            AgentEvent::Notice(message) => Some(message.as_str()),
+            AgentEvent::CompactionNotice(message) => Some(message.as_str()),
             _ => None,
         })
         .collect();
@@ -4561,7 +4561,7 @@ async fn manual_compaction_reuses_guarded_path_below_threshold() {
     let notices: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
-            AgentEvent::Notice(message) => Some(message.as_str()),
+            AgentEvent::CompactionNotice(message) => Some(message.as_str()),
             _ => None,
         })
         .collect();

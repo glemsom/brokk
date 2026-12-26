@@ -999,6 +999,11 @@ impl TabSession {
                 outcome.status = Some(TabEventStatus::Notice(message));
                 outcome.scroll = true;
             }
+            AgentEvent::CompactionNotice(message) => {
+                self.record_notice(message.clone());
+                outcome.status = Some(TabEventStatus::Notice(message));
+                outcome.scroll = true;
+            }
             AgentEvent::Done => {
                 if self.compacting {
                     self.finish_compaction();

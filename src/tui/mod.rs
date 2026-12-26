@@ -1751,11 +1751,7 @@ impl App {
             .runtime()
             .map(AgentRuntime::turns_used);
         let compact_notice = match &event {
-            AgentEvent::Notice(message)
-                if message.starts_with(crate::working_context::COMPACTION_NOTICE_PREFIX) =>
-            {
-                Some(message.clone())
-            }
+            AgentEvent::CompactionNotice(message) => Some(message.clone()),
             _ => None,
         };
         let compact_error = match &event {

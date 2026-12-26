@@ -3822,12 +3822,14 @@ async fn compact_request_routes_to_subagent_tab_and_done_does_not_auto_close() {
     assert!(app.tabs[1].is_busy());
 
     let mut saw_done = false;
+    let mut saw_compaction_notice = false;
     while !saw_done {
         let (id, event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("compaction event timed out")
             .expect("event stream closed");
         assert_eq!(id, tab_id, "subagent compaction events stay on its tab");
+        saw_compaction_notice |= matches!(event, AgentEvent::CompactionNotice(_));
         saw_done = matches!(event, AgentEvent::Done);
         app.apply_agent_event(id, event);
     }
@@ -3837,8 +3839,8 @@ async fn compact_request_routes_to_subagent_tab_and_done_does_not_auto_close() {
         .unwrap()
         .unwrap();
     assert!(
-        notice.starts_with(crate::working_context::COMPACTION_NOTICE_PREFIX),
-        "{notice}"
+        saw_compaction_notice,
+        "compaction must emit CompactionNotice"
     );
     assert_eq!(
         app.tab_index(tab_id),
