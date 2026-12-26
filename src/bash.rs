@@ -60,7 +60,7 @@ fn build_tool() -> ToolDefinition {
     stdout and stderr are captured together; output under 32 KiB is returned inline, \
     larger output is saved to a file and returned as a path plus metadata (inspect it \
     with head/grep/sed/wc). Output capture is hard-capped at 64 MiB; beyond that the \
-    result is marked truncated. The default timeout is {DEFAULT_TIMEOUT_SECS} seconds \
+    output is cut off and a warning is returned. The default timeout is {DEFAULT_TIMEOUT_SECS} seconds \
     and the maximum is {max_timeout} seconds; choose a timeout that fits the workload, \
     and a timeout kills the whole process group and reports exit code 124. Exit codes \
     are reported to you (0 success, non-zero failure); a process killed by a signal is \
@@ -405,13 +405,18 @@ fn pointer_text(
     lines: u64,
     truncated: bool,
 ) -> String {
+    let cap_warning = if truncated {
+        "\nwarning: capture hit the 64 MiB limit; output beyond that point is lost."
+    } else {
+        ""
+    };
     format!(
         "{status_line}\n\
          output: {}\n\
          bytes: {bytes}\n\
          lines: {lines}\n\
-         truncated: {truncated}\n\
-         hint: output is large; inspect it with head/grep/sed/wc — do not cat the whole file.",
+         hint: output is large; inspect it with head/grep/sed/wc — do not cat the whole file.\
+         {cap_warning}",
         path.display()
     )
 }
@@ -762,7 +767,7 @@ mod tests {
             .output
             .contains(&format!("output: {}", path.display())));
         assert!(outcome.output.contains("lines: 40000"));
-        assert!(outcome.output.contains("truncated: false"));
+        assert!(!outcome.output.contains("truncated"));
         assert!(outcome.output.contains("head/grep/sed/wc"));
     }
 
@@ -780,7 +785,7 @@ mod tests {
         let path = outcome.path.as_ref().expect("capture path");
         assert_eq!(std::fs::metadata(path).unwrap().len(), CAPTURE_CAP_BYTES);
         assert!(
-            outcome.output.contains("truncated: true"),
+            outcome.output.contains("hit the 64 MiB limit"),
             "{:?}",
             outcome.output
         );
