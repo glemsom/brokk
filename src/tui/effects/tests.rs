@@ -590,7 +590,11 @@ fn subagent_notifications_respect_focus_settings_and_rate_limit() {
     );
 
     chrome.note_focus(false);
-    assert!(chrome.notify_subagent_finished("worker", false, &mut emitter, now));
+    assert!(
+        !chrome.notify_subagent_finished("worker", false, &mut emitter, now),
+        "success stays silent; only in-app toasts fire"
+    );
+    assert!(chrome.notify_subagent_finished("worker", true, &mut emitter, now));
     assert!(
         !chrome.notify_subagent_finished("worker", true, &mut emitter, now),
         "the shared rate limit suppresses a burst"
@@ -611,14 +615,14 @@ fn subagent_notifications_respect_focus_settings_and_rate_limit() {
     assert_eq!(
         notifications,
         vec![
-            ("brokk · worker".to_string(), "subagent done".to_string()),
+            ("brokk · worker".to_string(), "subagent failed".to_string()),
             ("brokk · worker".to_string(), "subagent failed".to_string()),
         ]
     );
 
     let mut disabled = TerminalChrome::new(false);
     disabled.note_focus(false);
-    assert!(!disabled.notify_subagent_finished("worker", false, &mut emitter, now));
+    assert!(!disabled.notify_subagent_finished("worker", true, &mut emitter, now));
 }
 
 fn chrome_caps() -> Capabilities {

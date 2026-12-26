@@ -676,10 +676,11 @@ impl TerminalChrome {
         effects.emit(Effect::SetProgress(state));
     }
 
-    /// Emits a desktop notification for a finished subagent when the terminal
-    /// is explicitly unfocused, notifications are enabled, and the shared rate
-    /// limit allows it. This uses the same focus/settings/rate-limit gates as
-    /// active-tab completion notifications.
+    /// Emits a desktop notification when a subagent fails and the terminal is
+    /// explicitly unfocused, notifications are enabled, and the shared rate
+    /// limit allows it. Successes stay silent (in-app toasts only); this uses
+    /// the same focus/settings/rate-limit gates as active-tab completion
+    /// notifications.
     pub fn notify_subagent_finished(
         &mut self,
         tab: impl Into<String>,
@@ -687,6 +688,9 @@ impl TerminalChrome {
         effects: &mut Effects,
         now: Instant,
     ) -> bool {
+        if !failed {
+            return false;
+        }
         if !self.notifications_enabled || self.reported_focus != Some(false) {
             return false;
         }
@@ -697,21 +701,11 @@ impl TerminalChrome {
             return false;
         }
         let tab = tab.into();
-        let state = if failed {
-            ChromeState::Error
-        } else {
-            ChromeState::Done
-        };
-        let body = if failed {
-            "subagent failed"
-        } else {
-            "subagent done"
-        };
         effects.emit(Effect::Notify {
             title: format!("brokk · {tab}"),
-            body: body.to_string(),
+            body: "subagent failed".to_string(),
         });
-        self.last_notification = Some((state, tab));
+        self.last_notification = Some((ChromeState::Error, tab));
         self.last_notification_at = Some(now);
         true
     }

@@ -9210,7 +9210,7 @@ fn rejected_follow_up_keeps_the_deferral_and_cancelled_marker() {
 }
 
 #[test]
-fn auto_close_still_emits_the_subagent_desktop_notification() {
+fn auto_close_stays_silent_for_successful_subagents() {
     let mut app = sample_app();
     set_auto_close(&mut app, AutoCloseMode::Successful);
     app.note_focus(false);
@@ -9239,7 +9239,10 @@ fn auto_close_still_emits_the_subagent_desktop_notification() {
         effects::PixelMode::TextOnly,
         true,
     );
-    assert!(app.notify_subagent_finished(&finished, &mut emitter, Instant::now()));
+    assert!(
+        !app.notify_subagent_finished(&finished, &mut emitter, Instant::now()),
+        "success stays in-app only; desktop notifications are failure-only"
+    );
 
     let notifications: Vec<_> = emitter
         .recording_effects()
@@ -9250,10 +9253,7 @@ fn auto_close_still_emits_the_subagent_desktop_notification() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        notifications,
-        vec![("brokk · notify worker", "subagent done")]
-    );
+    assert!(notifications.is_empty());
 }
 
 #[test]
