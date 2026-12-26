@@ -78,6 +78,9 @@ pub struct Skill {
     pub body: String,
     pub source: SkillSource,
     pub bytes: u64,
+    /// `disable-model-invocation: true` — excluded from the model-facing
+    /// catalog, still invocable explicitly.
+    pub disable_model_invocation: bool,
 }
 
 /// The stable closing sentinel for the activation wrapper.
@@ -300,17 +303,26 @@ impl SkillLoader {
         self.scan();
     }
 
-    /// The catalog rendered into the system prompt.
+    /// The catalog rendered into the initial context.
     ///
-    /// Lists each skill's name and description only, so discovery carries no
-    /// filesystem paths or provenance; the activation payload supplies the
-    /// skill directory. With loading disabled or no skills, this is
-    /// [`empty_catalog`].
+    /// Lists each model-invocable skill's name and description only, so
+    /// discovery carries no filesystem paths or provenance; the activation
+    /// payload supplies the skill directory. Skills marked
+    /// `disable-model-invocation` are hidden entirely — the model must not
+    /// learn they exist as choices — while staying resolvable through the
+    /// `/` picker and `brokk ctl skill`. With loading disabled or no
+    /// model-invocable skills, this is [`empty_catalog`].
     pub fn catalog(&self) -> String {
-        if !self.enabled || self.skills.is_empty() {
+        let invocable: Vec<&Skill> = self
+            .enabled
+            .then(|| self.skills.iter().filter(|s| !s.disable_model_invocation))
+            .into_iter()
+            .flatten()
+            .collect();
+        if invocable.is_empty() {
             return empty_catalog();
         }
-        self.skills
+        invocable
             .iter()
             .map(|skill| format!("- {} — {}", skill.name, skill.description))
             .collect::<Vec<_>>()
@@ -438,7 +450,7 @@ fn is_lowercase_kebab_case(name: &str) -> bool {
 
 fn parse_skill(text: &str, dir: &Path, source: SkillSource) -> Result<Skill, String> {
     let (frontmatter, body) = split_frontmatter(text)?;
-    let (name, description) = parse_frontmatter(frontmatter)?;
+    let (name, description, disable_model_invocation) = parse_frontmatter(frontmatter)?;
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     Ok(Skill {
         name,
@@ -447,6 +459,7 @@ fn parse_skill(text: &str, dir: &Path, source: SkillSource) -> Result<Skill, Str
         bytes: body.len() as u64,
         body: body.to_string(),
         source,
+        disable_model_invocation,
     })
 }
 
@@ -475,10 +488,11 @@ fn split_frontmatter(text: &str) -> Result<(&str, &str), String> {
     Err("missing closing `---` line".to_string())
 }
 
-fn parse_frontmatter(frontmatter: &str) -> Result<(String, String), String> {
+fn parse_frontmatter(frontmatter: &str) -> Result<(String, String, bool), String> {
     let lines: Vec<&str> = frontmatter.lines().collect();
     let mut name = None;
     let mut description = None;
+    let mut disable_model_invocation = false;
     let mut index = 0;
 
     while index < lines.len() {
@@ -502,6 +516,10 @@ fn parse_frontmatter(frontmatter: &str) -> Result<(String, String), String> {
         match key.trim() {
             "name" => name = Some(value),
             "description" => description = Some(value),
+            // Claude Code extension key. Absent, malformed, or any other
+            // value leaves the skill model-invocable; only a literal `true`
+            // hides it.
+            "disable-model-invocation" => disable_model_invocation = is_true(&value),
             // Unknown keys are tolerated: skills written for other agents may
             // carry extra metadata. Only name/description are required. Skip
             // any indented children so nested mappings cannot masquerade as
@@ -519,10 +537,16 @@ fn parse_frontmatter(frontmatter: &str) -> Result<(String, String), String> {
     let name = name.filter(|value| !value.trim().is_empty());
     let description = description.filter(|value| !value.trim().is_empty());
     match (name, description) {
-        (Some(name), Some(description)) => Ok((name, description)),
+        (Some(name), Some(description)) => Ok((name, description, disable_model_invocation)),
         (None, _) => Err("frontmatter is missing `name`".to_string()),
         (_, None) => Err("frontmatter is missing `description`".to_string()),
     }
+}
+
+/// Whether a frontmatter scalar is the literal `true` (YAML booleans, quoted
+/// or plain). Anything else — `yes`, `1`, garbage — is not `true`.
+fn is_true(value: &str) -> bool {
+    value.eq_ignore_ascii_case("true")
 }
 
 /// The style, chomping, and optional indentation of a `|` or `>` block scalar.
@@ -1428,6 +1452,96 @@ mod tests {
         assert!(!catalog.contains("SKILL.md"), "{catalog}");
         assert!(!catalog.contains(&user.display().to_string()), "{catalog}");
         assert!(!catalog.contains('('), "{catalog}");
+    }
+
+    #[test]
+    fn disable_model_invocation_hides_a_skill_from_the_catalog_but_keeps_it_resolvable() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(&user, "deploy", deploy());
+        write_skill(
+            &user,
+            "secrets",
+            "---\nname: secrets\ndescription: User-only deploy flow\ndisable-model-invocation: true\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        let catalog = loader.catalog();
+        assert!(catalog.contains("deploy"), "{catalog}");
+        assert!(!catalog.contains("secrets"), "{catalog}");
+
+        // Still resolvable and activatable through explicit paths.
+        let skill = loader.get("secrets").expect("still loaded");
+        assert!(skill.disable_model_invocation);
+        assert!(skill.activation_payload().contains("name: secrets"));
+    }
+
+    #[test]
+    fn disable_model_invocation_only_hides_on_literal_true() {
+        let (_tmp, user, workspace) = fixture();
+        for (dir, value) in [
+            ("plain-true", "true"),
+            ("quoted-true", "\"true\""),
+            ("plain-yes", "yes"),
+            ("plain-one", "1"),
+            ("garbage", "maybe"),
+            ("absent-value", ""),
+        ] {
+            write_skill(
+                &user,
+                dir,
+                &format!(
+                    "---\nname: {dir}\ndescription: D\ndisable-model-invocation: {value}\n---\nbody\n"
+                ),
+            );
+        }
+        write_skill(
+            &user,
+            "no-key",
+            "---\nname: no-key\ndescription: D\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+        let catalog = loader.catalog();
+        let lines: Vec<&str> = catalog.lines().collect();
+
+        for hidden in ["plain-true", "quoted-true"] {
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with(&format!("- {hidden} "))),
+                "{hidden} must be hidden: {catalog}"
+            );
+        }
+        for visible in [
+            "plain-yes",
+            "plain-one",
+            "garbage",
+            "absent-value",
+            "no-key",
+        ] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with(&format!("- {visible} "))),
+                "{visible} missing: {catalog}"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_is_explicitly_empty_when_every_skill_is_model_invocation_disabled() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "hidden",
+            "---\nname: hidden\ndescription: D\ndisable-model-invocation: true\n---\nbody\n",
+        );
+
+        let loader = SkillLoader::with_roots(&user, &workspace);
+
+        assert_eq!(loader.catalog(), empty_catalog());
+        assert_eq!(loader.skills().len(), 1, "still loaded for explicit use");
     }
 
     #[test]
