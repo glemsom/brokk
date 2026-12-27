@@ -103,11 +103,13 @@ transport = "stdio"
 command = "python3"
 args = ["/path/to/docs-mcp-server.py"]
 env_from = ["DOCS_TOKEN"]   # host env var names only; never literal values
+# timeout_secs = 15         # optional positive per-server timeout override
 
 [mcp.servers.remote]
 transport = "http"
 url = "https://mcp.example.com/mcp"
 bearer_token_env = "REMOTE_MCP_TOKEN"   # env var name only; never a literal token
+# timeout_secs = 15         # optional per-server timeout for connection and calls
 ```
 
 Key points:
@@ -139,7 +141,9 @@ Key points:
   `transport = "http"`, `url` (`http` or `https`), and optional
   `bearer_token_env` (the host environment variable name holding a bearer token,
   resolved only on the host and never stored or passed to sandboxed commands).
-  `[mcp] enabled = false` disables all configured servers. Invalid entries fail
+  Both transports accept optional `timeout_secs` (a positive integer
+  overriding the 30 s default per-server connection and call timeout; the
+  startup probe is capped by it). `[mcp] enabled = false` disables all configured servers. Invalid entries fail
   config loading with an error naming the server; existing configs without
   `[mcp]` use defaults (including `workspace_servers = false`). URLs with
   embedded credentials are rejected, and errors do not echo URL secrets.
@@ -152,8 +156,11 @@ Key points:
   `${VAR}` is not expanded, host environment variables are not inherited, and
   workspace HTTP servers never use host auth variables. Only the literal
   `env` values in the file reach a workspace server. User-config servers win
-  name collisions; the shadowed workspace entry is logged and reported as
-  `shadowed_workspace` on the winning user entry rather than replacing it.
+  name collisions and stay callable; the shadowed workspace entry is logged,
+  reported as `shadowed_workspace` on the winning user entry, and also listed
+  as an explicit unavailable `workspace, untrusted` entry with a
+  shadowed-by-user reason rather than silently disappearing. The strict
+  standard `.mcp.json` shape rejects unknown fields including timeouts.
   Invalid workspace entries appear as unavailable servers with a server-named
   error without aborting session startup. Saving MCP settings re-resolves
   servers immediately and refreshes the catalog snapshot for future runtimes.
@@ -359,9 +366,12 @@ Each server line shows its name, provenance (`user`, or `workspace, untrusted`
 for workspace-provided servers), and availability (or a short reason when
 unavailable). Available servers list their tools compactly as
 `tool_name(arg1, arg2?) — description`, with optional arguments marked `?`,
-descriptions single-lined and truncated, and no JSON schemas. The section is
-capped at 4 KiB, allocates tool lines round-robin across servers, and points at
-`brokk mcp list <server>` when entries are omitted. When no servers are
+descriptions single-lined and truncated, bounded tool/argument signatures, and
+no JSON schemas. The section is capped at 4 KiB, allocates tool lines
+round-robin across servers (skipping an oversized line without stopping other
+servers), and points at `brokk mcp list <server>` when entries are omitted. A
+shadowed workspace collision lists the marked user server and an explicit
+unavailable `workspace, untrusted` line. When no servers are
 enabled it says so explicitly, and the static system prompt stays byte-stable.
 
 Mid-session MCP catalog changes are delivered as harness notes at the next turn
@@ -379,7 +389,8 @@ servers and never panic the session.
 
 `list` prints JSON with each configured server's name, transport, provenance,
 availability, and tools (names plus one-line descriptions); full input schemas
-are never included in `list`. `--server <name>` restricts the listing to one
+are never included in `list`. A shadowed workspace collision adds an explicit
+unavailable `workspace, untrusted` entry alongside the winning user entry. `--server <name>` restricts the listing to one
 server. Unavailable servers (failed spawn, crash, timeout, or listing error)
 appear in the output with `"available": false` and an `"error"` reason while
 the command still exits 0. `describe <server>` prints every tool's description
@@ -422,7 +433,8 @@ transcripts. Credentials are never written to config, and server stderr is
 drained without being logged or treated as protocol. Calling or timing out a
 client cancels the in-flight MCP request on the host with
 `notifications/cancelled` (over HTTP this POST runs independently so it is not
-blocked behind a hung request) while keeping the server connection reusable.
+blocked behind a hung request) while keeping the server connection reusable; a failed cancellation-notification POST is
+contained so it never kills the connection or unrelated pending calls.
 Workspace-provided `.mcp.json` servers are untrusted repository content and
 are off by default. Enable the `.mcp.json` row in the settings overlay (or
 set `[mcp] workspace_servers = true`) to load them; while off, the file is not
@@ -431,9 +443,11 @@ on save rebuilds the shared manager, closes old connections, refreshes the
 catalog, and queues an MCP catalog-update harness note for the next turn.
 Enabled workspace servers appear as `workspace, untrusted` in `brokk mcp list`,
 the initial-context catalog, and the trust rail. On a name collision the
-user-config server wins; the shadowed workspace entry is logged (name only)
-and stays visible as `shadowed_workspace` on the user entry and as a
-`shadows workspace, untrusted entry` marker in the trust rail. Workspace
+user-config server wins and stays the target for `describe`/`call`; the
+shadowed workspace entry is logged (name only) and stays visible as
+`shadowed_workspace` metadata plus `shadows workspace, untrusted entry` on the
+user entry, and as an explicit unavailable `workspace, untrusted` entry/row in
+listings, the catalog, and the trust rail. Workspace
 servers do not inherit host environment variables, do not expand `${VAR}`,
 and receive only literal values from the file's `env` map; workspace HTTP
 entries never use host bearer tokens. Invalid workspace entries show up as
@@ -447,8 +461,8 @@ availability (`available`, `unavailable — <reason>`, or `unknown` before the
 first probe). It reflects settings toggles and the refreshed catalog without a
 restart and adds no card when MCP is unconfigured. Trusted user servers use the
 healthy/neutral accent, workspace/untrusted and unavailable entries use the
-warning accent, and shadowed workspace collisions are marked under the winning
-user server.
+warning accent, and shadowed workspace collisions show both the marker under
+the winning user server and the explicit unavailable workspace server row.
 
 ## Files and logs
 

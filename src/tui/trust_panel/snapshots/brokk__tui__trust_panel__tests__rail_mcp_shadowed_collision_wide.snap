@@ -53,6 +53,26 @@ expression: text
                                                                                                                                        │╭ MCP SERVERS ────────────────────────────╮│
                                                                                                                                        ││team [user] available                    ││
                                                                                                                                        ││↳ shadows workspace, untrusted entry     ││
+                                                                                                                                       ││team [workspace, untrusted] unavailable —││
+                                                                                                                                       ││  shadowed by user-configured server     ││
+                                                                                                                                       ││  `team`                                 ││
                                                                                                                                        │╰─────────────────────────────────────────╯│
+                                                                                                                                       │                                           │
+                                                                                                                                       │╭ SKILLS INVOKED ─────────────────────────╮│
+                                                                                                                                       ││deploy [W]                               ││
+                                                                                                                                       ││review [U]                               ││
+                                                                                                                                       ││                                         ││
+                                                                                                                                       │╰─────────────────────────────────────────╯│
+                                                                                                                                       │                                           │
+                                                                                                                                       │                                           │
+                                                                                                                                       │                                           │
+                                                                                                                                       │                                           │
+                                                                                                                                       │                                           │
+                                                                                                                                       │                                           │
+                                                                                                                                       │                                           │
+                                                                                                                                       │                                           │
+                                                                                                                                       │                                           │
+                                                                                                                                       │                                           │
+                                                                                                                                       │                                           │
                                                                                                                                        │                                           │
                                                                                                                                        ╰───────────────────────────────────────────╯

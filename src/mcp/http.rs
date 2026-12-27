@@ -1,11 +1,5 @@
-//! Streamable-HTTP MCP transport.
-//!
-//! Every outgoing JSON-RPC message is POSTed independently so cancellation
-//! notifications can overtake a long in-flight request. Responses may be plain
-//! `application/json` or an SSE stream; SSE messages are forwarded as they
-//! arrive and the stream is dropped once the matching response is seen. The
-//! `Mcp-Session-Id` returned by `initialize` is attached to later requests,
-//! along with the negotiated MCP protocol version header.
+//! Streamable-HTTP MCP transport (JSON/SSE responses, session header, host bearer auth).
+//! Contract: `docs/architecture.md` — MCP bridge.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,13 +45,7 @@ impl HttpTransport {
     /// Prepares an HTTP transport for `url`, resolving the optional bearer
     /// token named by `bearer_token_env` from the host environment.
     pub fn new(url: &str, bearer_token_env: Option<&str>) -> Result<Arc<Self>, String> {
-        let parsed = Url::parse(url).map_err(|_| "url is not a valid absolute URL".to_string())?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err("url must use http or https".to_string());
-        }
-        if parsed.host_str().map(str::is_empty).unwrap_or(true) {
-            return Err("url must include a host".to_string());
-        }
+        let parsed = crate::config::validate_http_url(url)?;
         let origin = redacted_origin(&parsed);
 
         let authorization = match bearer_token_env {
@@ -178,7 +166,10 @@ impl TaskContext {
             self.initialized_notify.notify_waiters();
         }
         if let Err(error) = outcome {
-            if !self.closed.load(Ordering::SeqCst) {
+            // Notification POSTs (notably notifications/cancelled) are
+            // best-effort: a failed notification must not tear down the
+            // reader or fail unrelated pending requests.
+            if self.expected_id.is_some() && !self.closed.load(Ordering::SeqCst) {
                 let _ = self.recv_tx.send(Err(error));
             }
         }
@@ -461,6 +452,21 @@ fn redacted_origin(url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_validation_uses_shared_config_rules() {
+        for bad in [
+            "",
+            "not a url",
+            "ftp://example.com/mcp",
+            "http://user:url-secret@127.0.0.1/mcp",
+            "http://127.0.0.1/mcp path",
+        ] {
+            let error = HttpTransport::new(bad, None).err().unwrap();
+            assert!(!error.is_empty(), "{bad}");
+            assert!(!error.contains("url-secret"), "{bad}: {error}");
+        }
+    }
 
     #[test]
     fn redacted_origin_drops_userinfo_path_and_query() {

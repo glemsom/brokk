@@ -1,10 +1,5 @@
-//! MCP catalog model, bounded model-facing rendering, and pipe-friendly JSON
-//! projections for `brokk mcp list` / `describe`.
-//!
-//! The catalog is rendered into the harness-generated initial context message
-//! alongside the project instructions and skills catalog. Full input schemas
-//! are retained on the model only to derive compact argument signatures and are
-//! never rendered; `brokk mcp describe` remains the drill-down for schemas.
+//! MCP catalog model, bounded rendering, and pipe-friendly list projections.
+//! Contract: `docs/architecture.md` — MCP bridge.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -17,6 +12,12 @@ pub const MAX_CATALOG_BYTES: usize = 4096;
 pub const MAX_DESCRIPTION_CHARS: usize = 60;
 /// Fixed character cap for an unavailable server's reason.
 pub const MAX_REASON_CHARS: usize = 100;
+/// Fixed character cap for one tool name in a rendered signature.
+pub(crate) const MAX_TOOL_NAME_CHARS: usize = 64;
+/// Fixed character cap for one argument name in a rendered signature.
+pub(crate) const MAX_ARGUMENT_NAME_CHARS: usize = 24;
+/// Fixed character cap for the whole rendered argument signature.
+pub(crate) const MAX_SIGNATURE_CHARS: usize = 120;
 
 const SECTION_HEADING: &str = "## MCP servers";
 const GUIDANCE: &str = "\
@@ -92,21 +93,25 @@ impl McpToolSummary {
         }
     }
 
-    /// Compact signature: `name(required, optional?)`.
+    /// Compact signature: `name(required, optional?)`, with bounded tool and
+    /// argument names and a bounded overall length so one large schema cannot
+    /// starve other servers in the catalog.
     pub fn signature(&self) -> String {
+        let name = truncate_chars(&self.name, MAX_TOOL_NAME_CHARS);
         let args = self
             .arguments
             .iter()
             .map(|argument| {
+                let name = truncate_chars(&argument.name, MAX_ARGUMENT_NAME_CHARS);
                 if argument.required {
-                    argument.name.clone()
+                    name
                 } else {
-                    format!("{}?", argument.name)
+                    format!("{name}?")
                 }
             })
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{}({args})", self.name)
+        truncate_chars(&format!("{name}({args})"), MAX_SIGNATURE_CHARS)
     }
 
     /// Rendered tool line without the leading bullet: `name(args) — desc`.
@@ -280,7 +285,6 @@ impl McpCatalog {
                 selected_count += 1;
             } else {
                 selected[block_index].pop();
-                break;
             }
         }
         render_selection(&prefix, &blocks, &selected, total_tools - selected_count)
@@ -403,7 +407,7 @@ fn clamp_to_bytes(text: String, limit: usize) -> String {
     text[..end].to_string()
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
     }
@@ -422,19 +426,7 @@ pub fn server_listing(
     tools: Option<&[Value]>,
     error: Option<&str>,
 ) -> Value {
-    server_listing_with_provenance(name, transport, McpProvenance::User, tools, error)
-}
-
-/// Pipe-friendly JSON listing for one server with explicit transport and
-/// provenance.
-pub fn server_listing_with_provenance(
-    name: &str,
-    transport: &str,
-    provenance: McpProvenance,
-    tools: Option<&[Value]>,
-    error: Option<&str>,
-) -> Value {
-    server_listing_with_metadata(name, transport, provenance, tools, error, false)
+    server_listing_with_metadata(name, transport, McpProvenance::User, tools, error, false)
 }
 
 /// Pipe-friendly JSON listing including shadowed-workspace provenance.
@@ -479,7 +471,7 @@ pub fn server_listing_with_metadata(
     entry
 }
 
-fn one_line(description: &str) -> String {
+pub(crate) fn one_line(description: &str) -> String {
     description
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|part| !part.is_empty())
@@ -767,6 +759,99 @@ mod tests {
         assert!(text.contains("brokk mcp list <server>"), "{text}");
         assert!(!text.contains("inputSchema"), "{text}");
         assert!(!text.contains("\"properties\""), "{text}");
+    }
+
+    #[test]
+    fn huge_argument_names_are_bounded_in_signatures() {
+        let properties = (0..40)
+            .map(|index| {
+                (
+                    format!("very_long_property_name_{index:03}_that_must_not_starve_others"),
+                    json!({"type": "string"}),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let tool = json!({
+            "name": "huge",
+            "description": "Huge signature",
+            "inputSchema": {"type": "object", "properties": properties},
+        });
+        let summary = McpToolSummary::from_tool(&tool);
+        let signature = summary.signature();
+        assert!(
+            signature.chars().count() <= MAX_SIGNATURE_CHARS,
+            "signature not capped ({} chars): {signature}",
+            signature.chars().count()
+        );
+        assert!(signature.ends_with('…'), "{signature}");
+        assert!(!signature.contains("must_not_starve_others"), "{signature}");
+
+        let server = McpServerCatalogEntry::available("huge", McpProvenance::User, &[tool]);
+        let catalog = McpCatalog {
+            servers: vec![server],
+        };
+        let line = catalog
+            .render()
+            .lines()
+            .find(|line| line.contains("huge("))
+            .expect("huge tool line")
+            .to_string();
+        let description = line.split_once(" — ").unwrap().1;
+        assert!(
+            description.chars().count() <= MAX_DESCRIPTION_CHARS,
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn oversized_tool_does_not_stop_selection_of_other_servers() {
+        let properties = (0..30)
+            .map(|index| {
+                (
+                    format!("long_property_name_{index:03}_padding_padding"),
+                    json!({"type": "string"}),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let big = json!({
+            "name": "big",
+            "description": "A long description ".repeat(8),
+            "inputSchema": {"type": "object", "properties": properties},
+        });
+        let small = json!({
+            "name": "short",
+            "description": "tiny",
+            "inputSchema": {"type": "object", "properties": {}},
+        });
+        let catalog = McpCatalog {
+            servers: vec![
+                McpServerCatalogEntry::available("big", McpProvenance::User, &[big]),
+                McpServerCatalogEntry::available("small", McpProvenance::User, &[small]),
+            ],
+        };
+        let prefix = format!("{SECTION_HEADING}\n\n{GUIDANCE}\n\n");
+        let big_header = catalog.servers[0].header_line();
+        let small_header = catalog.servers[1].header_line();
+        let big_line = format!("  - {}", catalog.servers[0].tools[0].catalog_line());
+        let small_line = format!("  - {}", catalog.servers[1].tools[0].catalog_line());
+        assert!(big_line.len() > small_line.len());
+        let headers_len = prefix.len() + big_header.len() + 1 + small_header.len() + 1;
+        let omission = tool_omission_line(1).len() + 1;
+        let limit = headers_len + omission + small_line.len() + 1 + 2;
+        assert!(
+            headers_len + omission + big_line.len() + 1 > limit,
+            "test setup: big line must not fit"
+        );
+        let text = catalog.render_with_limit(limit);
+        assert!(
+            text.len() <= limit,
+            "{} bytes > {limit}: {text}",
+            text.len()
+        );
+        assert!(text.contains(&small_line), "{text}");
+        assert!(text.contains(&big_header), "{text}");
+        assert!(text.contains("1 more tool omitted"), "{text}");
+        assert!(!text.contains(&big_line), "{text}");
     }
 
     #[test]

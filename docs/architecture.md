@@ -194,6 +194,7 @@ pub struct McpServerConfig {
     pub env_from: Vec<String>,                             // stdio only; host env var names
     pub url: Option<String>,                               // http only
     pub bearer_token_env: Option<String>,                  // http only; env var name
+    pub timeout_secs: Option<u64>,                         // optional per-server timeout; > 0
 }
 ```
 
@@ -222,7 +223,10 @@ MCP server entries live under `[mcp.servers.<name>]`. Stdio entries use
 environment). HTTP entries use `transport = "http"`, `url` (an `http://` or
 `https://` endpoint), and optional `bearer_token_env` (the host environment
 variable name holding a bearer token; the value is resolved on the host at
-connection time and never stored). Transport-specific fields on the wrong
+connection time and never stored). Both transports accept optional
+`timeout_secs` (a positive integer overriding the manager's default 30 s
+timeout for that server's connection and calls; `0` is rejected and the field
+is omitted when unset). Transport-specific fields on the wrong
 transport, missing/invalid URLs, invalid environment-variable names, and
 malformed entries fail config loading with an error naming the offending
 server. URL credentials are rejected and error messages never echo URL
@@ -236,15 +240,18 @@ callable) unless both `[mcp] enabled` and `[mcp] workspace_servers` are true.
 Supported entries are stdio (`command`, optional string `args`, optional
 literal string `env` map, optional `type = "stdio"`) and streamable HTTP
 (`url`, optional `type = "http"`); unknown fields such as HTTP headers or
-host auth variables are rejected. Workspace values are literal: `${VAR}`
+host auth variables are rejected (and the standard shape has no
+`timeout_secs` field). Workspace values are literal: `${VAR}`
 references are not expanded, no host environment variables are inherited, and
 only the file's literal `env` values reach the child (the executable is still
 looked up on host `PATH` without passing `PATH` into the child). Workspace
 HTTP servers never read host bearer-token variables. On a name collision the
-user-config server wins, the shadowed workspace entry is logged via
-`tracing::warn` (server name only) and stays visible as `shadowed_workspace`
-metadata on the user entry in listings/catalog/trust metadata rather than
-silently disappearing. Invalid entries in an otherwise valid file become
+user-config server wins and remains the target for `describe`/`call`; the
+shadowed workspace entry is logged via `tracing::warn` (server name only) and
+stays visible both as `shadowed_workspace` metadata on the winning user entry
+and as an explicit unavailable `workspace, untrusted` entry (with a
+`shadowed by user-configured server` reason) in listings, the catalog, and the
+trust rail rather than silently disappearing. Invalid entries in an otherwise valid file become
 unavailable servers with server-named errors; a malformed file is logged and
 does not abort startup or hide user servers, while a settings save that turns
 the toggle on surfaces the file error and keeps the settings pane open.
@@ -1803,8 +1810,9 @@ The TUI owns:
   session GUID/temp with copy affordances alongside the shared workspace and git
   branch; the MCP servers card lists every configured/active server with its
   `[user]` / `[workspace, untrusted]` provenance, availability status or short
-  unavailable reason, and a shadowed-workspace marker when a user server wins a
-  name collision; the skills card lists that tab's invocations with U/W.
+  unavailable reason, a shadowed-workspace marker on the winning user server,
+  and an explicit unavailable workspace row when a user server wins a name
+  collision; the skills card lists that tab's invocations with U/W.
   Posture, writable paths, project instructions, and MCP servers stay
   session-wide. Wide rails place the two gauges side by side; short rails fall
   back to inline meters.
@@ -2758,9 +2766,11 @@ cannot cover it.
     usage (exit 2). It prints exactly one normalized JSON value to stdout.
   - `brokk mcp list [--server <name>]` prints `{"servers":[...]}` with name,
     transport, provenance (`user` or `workspace, untrusted`), availability,
-    error, optional `shadowed_workspace`, and compact tool summaries (tool
-    name plus a one-line description). Full input schemas are
-    never printed by `list`. `--server <name>` restricts to one configured
+    error, optional `shadowed_workspace` marker on a winning user entry, and
+    compact tool summaries (tool name plus a one-line description). A shadowed
+    workspace collision also emits an explicit unavailable
+    `workspace, untrusted` entry with a `shadowed by user-configured server`
+    reason. Full input schemas are never printed by `list`. `--server <name>` restricts to one configured
     server; an unknown server is exit 4. Server spawn/list failures mark that
     server unavailable with an error reason without failing `list` (exit 0).
   - `brokk mcp describe <server> [tool]` prints full tool definitions (or one
@@ -2794,12 +2804,15 @@ cannot cover it.
   connection is replaced on the next call. `list` reports each server's actual
   `transport` (`"stdio"` or `"http"`, or `"unknown"` for an invalid entry).
   Resolution combines user servers and, when enabled, workspace `.mcp.json`
-  entries; user servers win collisions and the shadowed workspace marker is
-  exposed through `McpManager::resolved_servers()` and `shadowed_workspace`
-  in listings/catalog headers. The manager stores the workspace root and
-  exposes construction and replacement seams (`from_config_with_workspace`,
-  `replace_config_with_workspace`, sync `reconfigure_with_workspace`) plus the
-  `tools/list_changed` notification stream. Notifications are published on a
+  entries; user servers win collisions and the shadowed workspace entry is
+  exposed both through `McpManager::resolved_servers()` (`shadowed_workspace`
+  on the winner, `shadowed_by_user` on the explicit unavailable workspace
+  entry) and as an explicit unavailable entry in listings, catalog headers,
+  and the trust rail. The manager stores the workspace root and exposes
+  construction and staged replacement seams (`from_config_with_workspace`,
+  `prepare_reconfigure_with_workspace` + `apply_prepared_reconfigure`,
+  `reconfigure_with_workspace`) plus the `tools/list_changed` notification
+  stream. Notifications are published on a
   watch channel (`McpManager::subscribe_list_changed() ->
   watch::Receiver<McpListChangedEvent>`, with a generation and originating
   server) so a notification arriving while a consumer is busy is observed on
@@ -2822,12 +2835,15 @@ cannot cover it.
   the main runtime initial context: invocation guidance (`brokk mcp call
   <server> <tool>`, JSON stdin, `describe` for schemas, `list` for the current
   view), the untrusted-description/result trust reminder, one
-  `- name (provenance): available|unavailable — reason` line per server, and
-  `tool(arg, optional?) — description` lines with descriptions single-lined and
-  truncated to 60 chars. Tool lines are allocated round-robin across servers
-  so one large server cannot crowd out others; omitted tools add a factual
-  truncation line naming the omitted count and pointing at
-  `brokk mcp list <server>`. Full
+  `- name (provenance): available|unavailable — reason` line per server (a
+  shadowed workspace collision adds both the marked user line and the explicit
+  unavailable workspace line), and `tool(arg, optional?) — description` lines
+  with descriptions single-lined and truncated to 60 chars, tool/argument
+  names and overall signatures bounded with an ellipsis. Tool lines are
+  allocated round-robin across servers so one large server cannot crowd out
+  others; a candidate that does not fit is skipped and remaining round-robin
+  candidates are still tried. Omitted tools add a factual truncation line
+  naming the omitted count and pointing at `brokk mcp list <server>`. Full
   JSON Schema is never rendered. No enabled servers renders the explicit
   `No MCP servers are enabled.` note. The rendered snapshot is passed to
   `TuiDeps.mcp_catalog` for `App::ensure_runtime` and to
@@ -2846,13 +2862,16 @@ cannot cover it.
   `[harness] MCP catalog updated — ... Current MCP catalog:` note at its next
   turn boundary if changed; the initial context message and system prompt are
   never rewritten. The task stops when the receiver drops and `main` aborts it
-  at session shutdown. Settings saves that change `config.mcp` re-resolve the
-  shared manager (closing stale connections), refresh the catalog on a helper
-  runtime (updating the manager's cached snapshot), store it in
-  `deps.mcp_catalog`, and broadcast it to all live runtimes; the next subagent
-  spawn reads that updated snapshot and the shared manager's new workspace/toggle
-  resolution. Refresh/probe failures become unavailable server entries and
-  never panic the session.
+  at session shutdown. Settings saves that change `config.mcp` validate/resolve
+  a staged manager resolution first without swapping live connections, persist
+  the config, then apply the resolution (closing stale connections), refresh
+  the catalog on a helper runtime (updating the manager's cached snapshot),
+  store it in `deps.mcp_catalog`, and broadcast it to all live runtimes; a
+  persist failure leaves the shared config, catalog, and live manager
+  untouched while surfacing the error and keeping the settings pane open. The
+  next subagent spawn reads that updated snapshot and the shared manager's new
+  workspace/toggle resolution. Refresh/probe failures become unavailable server
+  entries and never panic the session.
 - Transports: stdio uses newline-delimited JSON-RPC 2.0 over stdin/stdout.
   User-config children receive only a fixed base environment plus `env_from`
   host resolution; workspace children receive no host environment at all, only
@@ -2868,25 +2887,30 @@ cannot cover it.
   and never appears in sandbox env, stdout, stderr, errors, logs, or
   transcripts. Missing env vars and 401/403 responses are secret-free
   unavailable errors. Each POST runs independently so cancellation
-  notifications overtake a long in-flight request.
+  notifications overtake a long in-flight request; a failed notification POST
+  (including cancellation) is contained and never tears down the connection or
+  fails unrelated pending calls.
 - Protocol: the client sends `initialize` (protocol version `2025-03-26`,
   client info `brokk`), `notifications/initialized`, `tools/list` (following
   `nextCursor`), and `tools/call`. Server `sampling/createMessage`,
   `elicitation/create`, and any other server-initiated request are declined
   with a JSON-RPC error (`-32601`); unknown notifications are ignored across
   both transports.
-- Cancellation/timeout: every request has a per-call timeout (default 30s;
-  injectable on `McpManager` and overridable for tests via
-  `BROKK_MCP_TIMEOUT_MS`/`BROKK_MCP_TIMEOUT_SECS`). Dropping or timing out an
-  in-flight request sends `notifications/cancelled` with its `requestId`,
-  removes the pending entry, and keeps the connection alive.
+- Cancellation/timeout: every request has a per-call timeout (default 30 s,
+  overridden per server by `timeout_secs`, and injectable on `McpManager` via
+  `with_timeout`/`with_probe_timeout` for tests; there are no timeout
+  environment variables). The startup catalog probe uses the configured probe
+  timeout capped by any per-server timeout. Dropping or timing out an in-flight
+  request sends `notifications/cancelled` with its `requestId`, removes the
+  pending entry, and keeps the connection alive.
 - Result normalization: `tools/call` results keep `content` text blocks,
   `structuredContent`, and other fields as JSON. Image/audio `data` base64 and
   `resource.blob` base64 are decoded and written under `<session>/mcp/`
   (unique filename with a MIME-derived extension) and replaced by a `"path"`
   field; raw base64 is never printed. Invalid base64 or malformed content is a
-  method error that does not echo the payload. `isError: true` becomes a method
-  error on stderr (exit 1).
+  method error that does not echo the payload. `isError: true` always becomes
+  a method error on stderr (exit 1), regardless of its text; only JSON-RPC
+  unknown-tool errors map to exit 4.
 - Security: user config is the trust boundary for user MCP servers. Stdio
   children receive a fixed base environment (`PATH`, `HOME`, user/locale/temp
   vars) plus only the host variables named in `env_from`; env values and
@@ -2898,7 +2922,10 @@ cannot cover it.
   untrusted: off by default, labeled `workspace, untrusted` everywhere, run
   without host environment inheritance or `${VAR}` expansion, never receive
   host bearer tokens, cannot override user servers of the same name, and fail
-  per-entry as unavailable servers rather than aborting the session. The
+  per-entry as unavailable servers rather than aborting the session. A
+  shadowed workspace collision is reported as an explicit unavailable
+  workspace entry in listings, catalog, and trust metadata while the user
+  server stays callable. The
   settings overlay's `.mcp.json` toggle persists to `[mcp] workspace_servers`;
   saving MCP config re-resolves the shared manager immediately, closes stale
   connections, refreshes the stored catalog snapshot, and broadcasts it to all
@@ -3051,7 +3078,9 @@ single contract: identity and the
   name, provenance (`[user]` healthy/neutral, `[workspace, untrusted]` warning
   accent), and availability (`available`, `unavailable — <reason>`, or
   `unknown` before probing); a shadowed workspace collision adds
-  `↳ shadows workspace, untrusted entry` under the winning user server. Rows
+  `↳ shadows workspace, untrusted entry` under the winning user server and an
+  explicit unavailable `[workspace, untrusted]` row naming the shadowing user
+  server. Rows
   wrap within the card width. On a rail too short for both, the skills card
   gives way before the MCP card, and no MCP card exists when the server list is
   empty.

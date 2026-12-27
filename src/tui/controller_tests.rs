@@ -402,6 +402,104 @@ fn settings_save_surfaces_malformed_workspace_mcp_and_keeps_pane_open() {
     assert!(manager.resolved_servers().is_empty());
 }
 
+#[test]
+fn settings_save_persist_failure_leaves_config_catalog_and_live_manager_unchanged() {
+    let (mut deps, config_path) = deps();
+    let workspace = deps.workspace.clone();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_server.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy().into_owned()).unwrap();
+    let init_log = workspace.join("init.log");
+    let init_log_json = serde_json::to_string(&init_log.to_string_lossy().into_owned()).unwrap();
+    std::fs::write(
+        workspace.join(".mcp.json"),
+        format!(
+            r#"{{"mcpServers":{{"team":{{"command":"python3","args":[{script_json},"--init-log",{init_log_json}]}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let mut initial_config = Config::default();
+    initial_config.mcp.workspace_servers = true;
+    deps.config = Arc::new(RwLock::new(initial_config.clone()));
+    deps.mcp_catalog = "existing catalog".to_string();
+    let manager = Arc::new(
+        crate::mcp::McpManager::from_config_with_workspace(&initial_config, &workspace)
+            .with_timeout(std::time::Duration::from_secs(5)),
+    );
+    deps.mcp_manager = Some(manager.clone());
+    let session_dir = deps.session.dir().to_path_buf();
+    let mut app = App::new(deps);
+    app.input.settings = Some(crate::tui::settings::SettingsPane::new(&initial_config));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let before = runtime
+        .block_on(manager.call(
+            "team",
+            "echo",
+            serde_json::json!({"message":"before"}),
+            &session_dir,
+        ))
+        .unwrap();
+    assert_eq!(before["content"][0]["text"], "before");
+
+    // Force config persistence to fail after MCP resolution succeeds.
+    std::fs::create_dir(&config_path).unwrap();
+    let mut changed = initial_config.clone();
+    changed.mcp.workspace_servers = false;
+    app.save_settings(changed);
+
+    let status = app
+        .status
+        .as_ref()
+        .map(|line| line.text.clone())
+        .unwrap_or_default();
+    assert!(status.contains("could not save config"), "{status:?}");
+    assert!(app.input.settings.is_some(), "settings pane must stay open");
+    assert!(app
+        .input
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.error())
+        .is_some_and(|error| error.contains("could not save config")));
+    assert!(
+        app.deps.config.read().unwrap().mcp.workspace_servers,
+        "shared config must not change on persist failure"
+    );
+    assert_eq!(app.deps.mcp_catalog, "existing catalog");
+    let resolved = manager.resolved_servers();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].provenance, crate::mcp::McpProvenance::Workspace);
+    assert!(
+        app.active_trust()
+            .mcp_servers
+            .iter()
+            .any(|entry| entry.provenance == crate::mcp::McpProvenance::Workspace),
+        "live manager resolution must not be swapped on persist failure"
+    );
+
+    let after = runtime
+        .block_on(manager.call(
+            "team",
+            "echo",
+            serde_json::json!({"message":"after"}),
+            &session_dir,
+        ))
+        .unwrap();
+    assert_eq!(after["content"][0]["text"], "after");
+    let init_lines = std::fs::read_to_string(&init_log).unwrap_or_default();
+    assert_eq!(
+        init_lines
+            .lines()
+            .filter(|line| *line == "initialize")
+            .count(),
+        1,
+        "failed save must not close and respawn the live connection: {init_lines}"
+    );
+    runtime.block_on(manager.shutdown());
+}
+
 #[tokio::test]
 async fn settings_save_keeps_old_keyring_proxy_alive_for_a_frozen_subagent_clone() {
     let (deps, _config_path) = deps();

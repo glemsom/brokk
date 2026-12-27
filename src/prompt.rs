@@ -221,12 +221,7 @@ and harness notes for this session, with their provenance and trust labels.
 /// system prompt are not re-rendered. An empty catalog is made explicit just
 /// like in [`initial_context`].
 pub fn catalog_update_note(catalog: &str) -> String {
-    let catalog = normalized_catalog(catalog);
-    format!(
-        "{} skills catalog updated — the system prompt and project instructions are unchanged. Current catalog:\n{}",
-        crate::meter::HARNESS_PREFIX,
-        catalog
-    )
+    catalog_update_note_for("skills", "catalog", normalized_catalog(catalog))
 }
 
 /// Builds the compact harness context note delivered when the MCP catalog
@@ -236,11 +231,13 @@ pub fn catalog_update_note(catalog: &str) -> String {
 /// the system prompt and project instructions are untouched, and an empty
 /// catalog becomes the explicit no-servers-enabled note.
 pub fn mcp_catalog_update_note(mcp_catalog: &str) -> String {
-    let mcp_catalog = normalized_mcp_catalog(mcp_catalog);
+    catalog_update_note_for("MCP", "MCP catalog", normalized_mcp_catalog(mcp_catalog))
+}
+
+fn catalog_update_note_for(kind: &str, current_label: &str, catalog: String) -> String {
     format!(
-        "{} MCP catalog updated — the system prompt and project instructions are unchanged. Current MCP catalog:\n{}",
+        "{} {kind} catalog updated — the system prompt and project instructions are unchanged. Current {current_label}:\n{catalog}",
         crate::meter::HARNESS_PREFIX,
-        mcp_catalog
     )
 }
 

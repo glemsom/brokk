@@ -1,17 +1,7 @@
-//! Session-lived MCP server manager: lazy stdio/HTTP connect, connection reuse,
-//! `tools/list`/`tools/call`, cancellation, and list/describe projections.
-//! One manager is shared by the main session and every subagent; each call
-//! carries the calling session's temp directory for binary normalization.
-//! The manager caches the last completed catalog probe (`catalog_snapshot`) so
-//! subagent spawns can read the current rendered catalog synchronously via
-//! [`McpManager::catalog_snapshot_text`] without probing on the spawn path.
-//!
-//! User configuration is resolved together with the workspace `.mcp.json`
-//! (only when `[mcp] enabled` and `[mcp] workspace_servers` are both on). User
-//! servers win name collisions; the shadowed workspace entry is logged and
-//! kept as metadata on the active user entry instead of silently disappearing.
+//! Session-lived MCP server manager: resolution, lazy connections, catalog
+//! probing, and list/describe/call projections. Contract: `docs/architecture.md` — MCP bridge.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -23,7 +13,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::config::{Config, McpConfig, McpServerConfig, McpServerTransport};
 use crate::mcp::catalog::{
-    server_listing_with_metadata, McpCatalog, McpProvenance, McpServerCatalogEntry,
+    one_line, server_listing_with_metadata, McpCatalog, McpProvenance, McpServerCatalogEntry,
 };
 use crate::mcp::connection::{Connection, RequestError};
 use crate::mcp::error::McpError;
@@ -37,10 +27,6 @@ use crate::mcp::workspace::load_workspace_mcp;
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Short per-server timeout for the startup catalog probe.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Optional test/development override for the default timeout, in milliseconds.
-pub const TIMEOUT_MS_ENV: &str = "BROKK_MCP_TIMEOUT_MS";
-/// Optional test/development override for the default timeout, in seconds.
-pub const TIMEOUT_SECS_ENV: &str = "BROKK_MCP_TIMEOUT_SECS";
 
 /// Converts config shapes into a server map. `McpConfig` honors its master
 /// `enabled` switch; a bare map is used as-is.
@@ -76,6 +62,11 @@ impl IntoMcpServers for &Config {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ShadowedWorkspace {
+    transport: Option<McpServerTransport>,
+}
+
 struct ServerEntry {
     name: String,
     /// `Err` holds a secret-free validation reason for an invalid workspace
@@ -84,7 +75,8 @@ struct ServerEntry {
     provenance: McpProvenance,
     /// Literal environment from `.mcp.json`; only used for workspace servers.
     literal_env: BTreeMap<String, String>,
-    shadowed_workspace: bool,
+    /// Present on a winning user entry when it shadows a workspace entry.
+    shadowed_workspace: Option<ShadowedWorkspace>,
     connection: tokio::sync::Mutex<Option<Arc<Connection>>>,
 }
 
@@ -94,7 +86,7 @@ impl ServerEntry {
         config: McpServerConfig,
         provenance: McpProvenance,
         literal_env: BTreeMap<String, String>,
-        shadowed_workspace: bool,
+        shadowed_workspace: Option<ShadowedWorkspace>,
     ) -> Self {
         Self {
             name,
@@ -112,9 +104,13 @@ impl ServerEntry {
             config: Err(reason),
             provenance: McpProvenance::Workspace,
             literal_env: BTreeMap::new(),
-            shadowed_workspace: false,
+            shadowed_workspace: None,
             connection: tokio::sync::Mutex::new(None),
         }
+    }
+
+    fn shadows_workspace(&self) -> bool {
+        self.shadowed_workspace.is_some()
     }
 
     fn transport_label(&self) -> &'static str {
@@ -125,9 +121,10 @@ impl ServerEntry {
     }
 }
 
-/// Resolved metadata for one active server, exposed for the catalog, trust
-/// rail, and later live-refresh work. Shadowed workspace entries are reported
-/// on the winning user entry via `shadowed_workspace`.
+/// Resolved metadata for one server as exposed to the catalog and trust rail.
+/// A shadowed workspace collision yields both the winning user entry
+/// (`shadowed_workspace`) and the explicit shadowed workspace entry
+/// (`shadowed_by_user`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpResolvedServer {
     pub name: String,
@@ -135,6 +132,7 @@ pub struct McpResolvedServer {
     pub transport: Option<McpServerTransport>,
     pub invalid_reason: Option<String>,
     pub shadowed_workspace: bool,
+    pub shadowed_by_user: bool,
 }
 
 /// Availability of a configured MCP server for synchronous trust-rail reads.
@@ -168,6 +166,12 @@ pub struct McpListChangedEvent {
     pub generation: u64,
 }
 
+/// Staged workspace-aware resolution produced without touching live servers.
+pub struct PreparedMcpResolution {
+    entries: BTreeMap<String, Arc<ServerEntry>>,
+    workspace: PathBuf,
+}
+
 /// Shared MCP server connection manager.
 pub struct McpManager {
     servers: RwLock<BTreeMap<String, Arc<ServerEntry>>>,
@@ -188,9 +192,7 @@ impl Default for McpManager {
 }
 
 impl McpManager {
-    /// Builds a manager from a config/server map. Reads the optional timeout
-    /// environment override once; use [`Self::with_timeout`] to override it
-    /// explicitly (tests).
+    /// Builds a manager from a config/server map using the default timeout.
     pub fn new(config: impl IntoMcpServers) -> Self {
         Self::new_with_provenance(
             config
@@ -215,25 +217,12 @@ impl McpManager {
                         config,
                         provenance,
                         BTreeMap::new(),
-                        false,
+                        None,
                     )),
                 )
             })
             .collect();
-        Self {
-            servers: RwLock::new(servers),
-            workspace: RwLock::new(None),
-            timeout: timeout_from_env(),
-            probe_timeout: DEFAULT_PROBE_TIMEOUT,
-            list_changed: watch::channel(McpListChangedEvent::default()).0,
-            catalog_snapshot: RwLock::new(None),
-            resolution_generation: AtomicU64::new(0),
-        }
-    }
-
-    /// Builds a manager from the loaded user configuration only.
-    pub fn from_config(config: &Config) -> Self {
-        Self::from_config_with_workspace(config, Path::new(""))
+        Self::with_entries(servers, None)
     }
 
     /// Builds a manager from the loaded configuration and workspace root,
@@ -246,13 +235,20 @@ impl McpManager {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(%error, "workspace MCP configuration could not be loaded; using user servers only");
-                user_entries(&config.mcp, &BTreeSet::new())
+                user_entries_with_shadowed(&config.mcp, &BTreeMap::new())
             }
         };
+        Self::with_entries(resolved, workspace_option)
+    }
+
+    fn with_entries(
+        servers: BTreeMap<String, Arc<ServerEntry>>,
+        workspace: Option<PathBuf>,
+    ) -> Self {
         Self {
-            servers: RwLock::new(resolved),
-            workspace: RwLock::new(workspace_option),
-            timeout: timeout_from_env(),
+            servers: RwLock::new(servers),
+            workspace: RwLock::new(workspace),
+            timeout: DEFAULT_CALL_TIMEOUT,
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
             list_changed: watch::channel(McpListChangedEvent::default()).0,
             catalog_snapshot: RwLock::new(None),
@@ -345,18 +341,33 @@ impl McpManager {
     }
 
     /// Resolved server metadata in name order, including invalid workspace
-    /// entries and shadowed-workspace markers on winning user entries.
+    /// entries, shadowed-workspace markers on winning user entries, and an
+    /// explicit shadowed workspace entry for each collision.
     pub fn resolved_servers(&self) -> Vec<McpResolvedServer> {
         self.servers
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
-            .map(|entry| McpResolvedServer {
-                name: entry.name.clone(),
-                provenance: entry.provenance,
-                transport: entry.config.as_ref().ok().map(|config| config.transport),
-                invalid_reason: entry.config.as_ref().err().cloned(),
-                shadowed_workspace: entry.shadowed_workspace,
+            .flat_map(|entry| {
+                let mut resolved = vec![McpResolvedServer {
+                    name: entry.name.clone(),
+                    provenance: entry.provenance,
+                    transport: entry.config.as_ref().ok().map(|config| config.transport),
+                    invalid_reason: entry.config.as_ref().err().cloned(),
+                    shadowed_workspace: entry.shadows_workspace(),
+                    shadowed_by_user: false,
+                }];
+                if let Some(shadowed) = entry.shadowed_workspace {
+                    resolved.push(McpResolvedServer {
+                        name: entry.name.clone(),
+                        provenance: McpProvenance::Workspace,
+                        transport: shadowed.transport,
+                        invalid_reason: None,
+                        shadowed_workspace: false,
+                        shadowed_by_user: true,
+                    });
+                }
+                resolved
             })
             .collect()
     }
@@ -374,7 +385,9 @@ impl McpManager {
         self.resolved_servers()
             .into_iter()
             .map(|server| {
-                let availability = if let Some(reason) = server.invalid_reason {
+                let availability = if server.shadowed_by_user {
+                    McpAvailability::Unavailable(shadowed_by_user_reason(&server.name))
+                } else if let Some(reason) = server.invalid_reason {
                     McpAvailability::Unavailable(format!(
                         "invalid workspace .mcp.json entry: {reason}"
                     ))
@@ -425,44 +438,27 @@ impl McpManager {
         }
     }
 
-    /// Replaces the configured server set, closing existing connections. Used
-    /// when settings change (extension point for catalog refresh).
-    pub async fn replace_config(&self, config: impl IntoMcpServers) {
-        self.shutdown().await;
-        let servers = config
-            .into_servers()
-            .into_iter()
-            .map(|(name, config)| {
-                (
-                    name.clone(),
-                    Arc::new(ServerEntry::new(
-                        name,
-                        config,
-                        McpProvenance::User,
-                        BTreeMap::new(),
-                        false,
-                    )),
-                )
-            })
-            .collect();
-        *self
-            .servers
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = servers;
-        self.invalidate_catalog_snapshot();
-    }
-
-    /// Async workspace-aware reconfiguration: resolves first, so a file-level
-    /// workspace error leaves the current resolution and connections intact.
-    pub async fn replace_config_with_workspace(
+    /// Resolves and validates a new workspace-aware configuration without
+    /// swapping the live server map or closing existing connections. Persist
+    /// first, then apply with [`Self::apply_prepared_reconfigure`] so a failed
+    /// save leaves the running session untouched.
+    pub fn prepare_reconfigure_with_workspace(
         &self,
         config: &Config,
         workspace: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<PreparedMcpResolution, String> {
         let entries = resolve_entries(&config.mcp, Some(workspace))?;
-        self.shutdown().await;
-        self.swap_entries(entries, Some(workspace));
-        Ok(())
+        Ok(PreparedMcpResolution {
+            entries,
+            workspace: workspace.to_path_buf(),
+        })
+    }
+
+    /// Applies a resolution prepared by
+    /// [`Self::prepare_reconfigure_with_workspace`], closing old connections.
+    pub fn apply_prepared_reconfigure(&self, prepared: PreparedMcpResolution) {
+        let PreparedMcpResolution { entries, workspace } = prepared;
+        self.swap_entries(entries, Some(&workspace));
     }
 
     /// Synchronous workspace-aware reconfiguration for the settings-save path.
@@ -474,8 +470,8 @@ impl McpManager {
         config: &Config,
         workspace: &Path,
     ) -> Result<(), String> {
-        let entries = resolve_entries(&config.mcp, Some(workspace))?;
-        self.swap_entries(entries, Some(workspace));
+        let prepared = self.prepare_reconfigure_with_workspace(config, workspace)?;
+        self.apply_prepared_reconfigure(prepared);
         Ok(())
     }
 
@@ -600,11 +596,19 @@ impl McpManager {
             entry.name.clone(),
             transport,
             self.list_changed.clone(),
-            self.timeout,
+            self.server_timeout(config),
         )
         .await?;
         *guard = Some(connection.clone());
         Ok(connection)
+    }
+
+    fn server_timeout(&self, config: &McpServerConfig) -> Duration {
+        config
+            .timeout_secs
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs)
+            .unwrap_or(self.timeout)
     }
 
     async fn list_tools_for(&self, entry: &Arc<ServerEntry>) -> Result<Vec<Value>, McpError> {
@@ -615,8 +619,10 @@ impl McpManager {
             .map_err(|error| connection.rpc_to_mcp(error))
     }
 
-    /// Lists configured servers and their compact tool summaries. A spawn or
-    /// list failure marks that server unavailable without failing the listing.
+    /// Lists configured servers and their compact tool summaries, including
+    /// explicit unavailable entries for workspace servers shadowed by user
+    /// configuration. A spawn or list failure marks that server unavailable
+    /// without failing the listing.
     pub async fn list(&self, only_server: Option<&str>) -> Result<Value, McpError> {
         let entries: Vec<Arc<ServerEntry>> = match only_server {
             Some(server) => vec![self.entry(server)?],
@@ -630,14 +636,15 @@ impl McpManager {
         };
         let listings = join_all(entries.into_iter().map(|entry| async move {
             let transport = entry.transport_label();
-            match self.list_tools_for(&entry).await {
+            let mut listings = Vec::new();
+            listings.push(match self.list_tools_for(&entry).await {
                 Ok(tools) => server_listing_with_metadata(
                     &entry.name,
                     transport,
                     entry.provenance,
                     Some(&tools),
                     None,
-                    entry.shadowed_workspace,
+                    entry.shadows_workspace(),
                 ),
                 Err(error) => server_listing_with_metadata(
                     &entry.name,
@@ -645,17 +652,33 @@ impl McpManager {
                     entry.provenance,
                     None,
                     Some(&error.to_string()),
-                    entry.shadowed_workspace,
+                    entry.shadows_workspace(),
                 ),
+            });
+            if let Some(shadowed) = entry.shadowed_workspace {
+                let shadowed_transport = shadowed
+                    .transport
+                    .map(McpServerTransport::as_str)
+                    .unwrap_or("unknown");
+                listings.push(server_listing_with_metadata(
+                    &entry.name,
+                    shadowed_transport,
+                    McpProvenance::Workspace,
+                    None,
+                    Some(&shadowed_by_user_reason(&entry.name)),
+                    false,
+                ));
             }
+            listings
         }))
         .await;
-        Ok(json!({ "servers": listings }))
+        Ok(json!({ "servers": listings.into_iter().flatten().collect::<Vec<_>>() }))
     }
 
     /// Probes every enabled server in parallel with a short per-server
-    /// timeout and builds the model-facing catalog. Probe failures mark that
-    /// server unavailable; this never fails or blocks session startup for long.
+    /// timeout (capped by any configured per-server timeout) and builds the
+    /// model-facing catalog. Probe failures mark that server unavailable; this
+    /// never fails or blocks session startup for long.
     pub async fn catalog(&self) -> McpCatalog {
         let generation = self.resolution_generation.load(Ordering::SeqCst);
         let entries: Vec<Arc<ServerEntry>> = self
@@ -667,9 +690,19 @@ impl McpManager {
             .collect();
         let probe_timeout = self.probe_timeout;
         let servers = join_all(entries.into_iter().map(|entry| async move {
-            let shadowed = entry.shadowed_workspace;
+            let effective_probe_timeout = match &entry.config {
+                Ok(config) => config
+                    .timeout_secs
+                    .filter(|secs| *secs > 0)
+                    .map(|secs| probe_timeout.min(Duration::from_secs(secs)))
+                    .unwrap_or(probe_timeout),
+                Err(_) => probe_timeout,
+            };
+            let mut catalog_entries = Vec::new();
             let mut catalog_entry =
-                match tokio::time::timeout(probe_timeout, self.list_tools_for(&entry)).await {
+                match tokio::time::timeout(effective_probe_timeout, self.list_tools_for(&entry))
+                    .await
+                {
                     Ok(Ok(tools)) => McpServerCatalogEntry::available(
                         entry.name.clone(),
                         entry.provenance,
@@ -678,21 +711,34 @@ impl McpManager {
                     Ok(Err(error)) => McpServerCatalogEntry::unavailable(
                         entry.name.clone(),
                         entry.provenance,
-                        probe_reason(error.to_string()),
+                        one_line(&error.to_string()),
                     ),
                     Err(_) => McpServerCatalogEntry::unavailable(
                         entry.name.clone(),
                         entry.provenance,
-                        format!("probe timed out after {} ms", probe_timeout.as_millis()),
+                        format!(
+                            "probe timed out after {} ms",
+                            effective_probe_timeout.as_millis()
+                        ),
                     ),
                 };
-            if shadowed {
+            if entry.shadows_workspace() {
                 catalog_entry = catalog_entry.with_shadowed_workspace();
             }
-            catalog_entry
+            catalog_entries.push(catalog_entry);
+            if entry.shadowed_workspace.is_some() {
+                catalog_entries.push(McpServerCatalogEntry::unavailable(
+                    entry.name.clone(),
+                    McpProvenance::Workspace,
+                    shadowed_by_user_reason(&entry.name),
+                ));
+            }
+            catalog_entries
         }))
         .await;
-        let catalog = McpCatalog { servers };
+        let catalog = McpCatalog {
+            servers: servers.into_iter().flatten().collect(),
+        };
         if self.resolution_generation.load(Ordering::SeqCst) == generation {
             *self
                 .catalog_snapshot
@@ -775,27 +821,40 @@ fn resolve_entries(
     if !config.enabled {
         return Ok(BTreeMap::new());
     }
-    let workspace_entries = match (workspace, config.workspace_servers) {
-        (Some(workspace), true) => load_workspace_mcp(workspace)?.unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    let workspace_names: BTreeSet<String> = workspace_entries
+    let workspace_entries: BTreeMap<String, crate::mcp::workspace::WorkspaceMcpEntry> =
+        match (workspace, config.workspace_servers) {
+            (Some(workspace), true) => load_workspace_mcp(workspace)?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| (entry.name.clone(), entry))
+                .collect(),
+            _ => BTreeMap::new(),
+        };
+    let shadowed_lookup: BTreeMap<String, Option<McpServerTransport>> = workspace_entries
         .iter()
-        .map(|entry| entry.name.clone())
+        .map(|(name, entry)| {
+            (
+                name.clone(),
+                entry
+                    .server
+                    .as_ref()
+                    .ok()
+                    .map(|server| server.config.transport),
+            )
+        })
         .collect();
-    let mut entries = user_entries(config, &workspace_names);
-    for workspace_entry in workspace_entries {
-        if entries.contains_key(&workspace_entry.name) {
+    let mut entries = user_entries_with_shadowed(config, &shadowed_lookup);
+    for (name, workspace_entry) in workspace_entries {
+        if entries.contains_key(&name) {
             continue;
         }
-        let name = workspace_entry.name;
         let server = match workspace_entry.server {
             Ok(server) => Arc::new(ServerEntry::new(
                 name.clone(),
                 server.config,
                 McpProvenance::Workspace,
                 server.env,
-                false,
+                None,
             )),
             Err(reason) => Arc::new(ServerEntry::invalid(name.clone(), reason)),
         };
@@ -804,19 +863,21 @@ fn resolve_entries(
     Ok(entries)
 }
 
-fn user_entries(
+fn user_entries_with_shadowed(
     config: &McpConfig,
-    workspace_names: &BTreeSet<String>,
+    shadowed_lookup: &BTreeMap<String, Option<McpServerTransport>>,
 ) -> BTreeMap<String, Arc<ServerEntry>> {
     let mut entries = BTreeMap::new();
     for (name, server) in &config.servers {
-        let shadowed = workspace_names.contains(name);
-        if shadowed {
+        let shadowed = shadowed_lookup.get(name).map(|transport| {
             tracing::warn!(
                 server = %name,
                 "workspace MCP server shadowed by user-configured server"
             );
-        }
+            ShadowedWorkspace {
+                transport: *transport,
+            }
+        });
         entries.insert(
             name.clone(),
             Arc::new(ServerEntry::new(
@@ -829,6 +890,10 @@ fn user_entries(
         );
     }
     entries
+}
+
+fn shadowed_by_user_reason(name: &str) -> String {
+    format!("shadowed by user-configured server `{name}`")
 }
 
 fn close_entries(entries: BTreeMap<String, Arc<ServerEntry>>) {
@@ -875,17 +940,10 @@ fn finish_call_result(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if is_error {
-        let message = error_text(result);
-        if is_unknown_tool_error(-32000, &message) {
-            return Err(McpError::UnknownTool {
-                server: server.to_string(),
-                tool: tool.to_string(),
-            });
-        }
         return Err(McpError::ToolError {
             server: server.to_string(),
             tool: tool.to_string(),
-            message,
+            message: error_text(result),
         });
     }
     normalize_call_result(result, server, session_dir)
@@ -909,37 +967,4 @@ fn error_text(result: &Value) -> String {
     } else {
         text
     }
-}
-
-fn probe_reason(reason: String) -> String {
-    reason
-        .split(|c: char| c.is_whitespace() || c.is_control())
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn timeout_from_env() -> Duration {
-    if let Ok(value) = std::env::var(TIMEOUT_MS_ENV) {
-        if let Ok(ms) = value.trim().parse::<u64>() {
-            if ms > 0 {
-                return Duration::from_millis(ms);
-            }
-        }
-    }
-    if let Ok(value) = std::env::var(TIMEOUT_SECS_ENV) {
-        if let Ok(secs) = value.trim().parse::<u64>() {
-            if secs > 0 {
-                return Duration::from_secs(secs);
-            }
-        }
-    }
-    if let Ok(value) = std::env::var("BROKK_MCP_TIMEOUT") {
-        if let Ok(secs) = value.trim().parse::<f64>() {
-            if secs.is_finite() && secs > 0.0 {
-                return Duration::from_secs_f64(secs);
-            }
-        }
-    }
-    DEFAULT_CALL_TIMEOUT
 }

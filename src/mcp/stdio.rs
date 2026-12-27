@@ -1,6 +1,5 @@
-//! Stdio MCP transport: a child process speaking newline-delimited JSON-RPC on
-//! stdin/stdout. Stderr is drained and discarded so diagnostics never become
-//! protocol output and server noise cannot leak secrets into logs.
+//! Stdio MCP transport: child process speaking newline-delimited JSON-RPC.
+//! Contract: `docs/architecture.md` — MCP bridge.
 
 use std::collections::BTreeMap;
 use std::path::Path;

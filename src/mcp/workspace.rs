@@ -1,12 +1,5 @@
-//! Standard workspace `.mcp.json` loading and validation.
-//!
-//! Workspace files are untrusted repository content. They are only read when
-//! both `[mcp] enabled` and `[mcp] workspace_servers` are on. Values are
-//! literals from the file: `${VAR}` references are not expanded, host
-//! environment variables are never inherited or read, and HTTP auth fields are
-//! not supported. File-level failures are returned as an error for the caller
-//! to log or surface on save; per-entry failures become server-named
-//! unavailable entries instead of discarding the rest of the file.
+//! Untrusted workspace `.mcp.json` loading and validation.
+//! Contract: `docs/architecture.md` — MCP bridge / config.rs.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -250,6 +243,21 @@ mod tests {
             Some("http://127.0.0.1:9000/mcp")
         );
         assert!(remote.config.bearer_token_env.is_none());
+    }
+
+    #[test]
+    fn standard_workspace_shape_rejects_timeout_fields() {
+        for field in [r#""timeout_secs": 5"#, r#""timeout": 5"#] {
+            let entries = load_text(&format!(
+                r#"{{"mcpServers":{{"local":{{"command":"python3",{field}}}}}}}"#
+            ))
+            .unwrap()
+            .unwrap();
+            assert!(
+                entries[0].server.is_err(),
+                "unknown workspace field must be rejected: {field}"
+            );
+        }
     }
 
     #[test]

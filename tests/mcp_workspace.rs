@@ -196,23 +196,69 @@ async fn user_server_wins_collision_and_shadowed_workspace_entry_is_visible_and_
     });
 
     let listed = manager.list(None).await.unwrap();
-    assert_eq!(listed["servers"].as_array().unwrap().len(), 1);
-    let server = &listed["servers"][0];
-    assert_eq!(server["name"], "team");
-    assert_eq!(server["provenance"], "user");
-    assert_eq!(server["available"], true);
-    assert_eq!(server["shadowed_workspace"], true);
-    assert_eq!(server["tools"].as_array().unwrap().len(), 9);
+    let servers = listed["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2);
+    let user = servers
+        .iter()
+        .find(|server| server["provenance"] == "user")
+        .unwrap();
+    assert_eq!(user["name"], "team");
+    assert_eq!(user["available"], true);
+    assert_eq!(user["shadowed_workspace"], true);
+    assert_eq!(user["tools"].as_array().unwrap().len(), 9);
+    let shadowed = servers
+        .iter()
+        .find(|server| server["provenance"] == "workspace, untrusted")
+        .unwrap();
+    assert_eq!(shadowed["name"], "team");
+    assert_eq!(shadowed["transport"], "stdio");
+    assert_eq!(shadowed["available"], false);
+    assert_eq!(shadowed["tools"], json!([]));
+    assert!(
+        shadowed["error"]
+            .as_str()
+            .unwrap()
+            .contains("shadowed by user-configured server"),
+        "{shadowed}"
+    );
 
     let rendered = manager.catalog().await.render();
     assert!(
         rendered.contains("- team (user): available [shadows workspace, untrusted entry]"),
         "{rendered}"
     );
+    assert!(
+        rendered.contains(
+            "- team (workspace, untrusted): unavailable — shadowed by user-configured server `team`"
+        ),
+        "{rendered}"
+    );
     let resolved = manager.resolved_servers();
-    assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved[0].provenance, McpProvenance::User);
-    assert!(resolved[0].shadowed_workspace);
+    assert_eq!(resolved.len(), 2);
+    let resolved_user = resolved
+        .iter()
+        .find(|server| server.provenance == McpProvenance::User)
+        .unwrap();
+    assert!(resolved_user.shadowed_workspace);
+    assert!(!resolved_user.shadowed_by_user);
+    let resolved_shadowed = resolved
+        .iter()
+        .find(|server| server.shadowed_by_user)
+        .unwrap();
+    assert_eq!(resolved_shadowed.provenance, McpProvenance::Workspace);
+    assert_eq!(
+        resolved_shadowed.transport,
+        Some(brokk::config::McpServerTransport::Stdio)
+    );
+    assert!(resolved_shadowed.invalid_reason.is_none());
+
+    let described = manager.describe("team", None).await.unwrap();
+    assert_eq!(described["tools"].as_array().unwrap().len(), 9);
+    let called = manager
+        .call("team", "echo", json!({"message":"user wins"}), dir.path())
+        .await
+        .unwrap();
+    assert_eq!(called["content"][0]["text"], "user wins");
 
     let logged = std::fs::read_to_string(log_dir.path().join(brokk::logging::LOG_FILE)).unwrap();
     assert!(logged.contains("team"), "{logged}");
@@ -308,22 +354,30 @@ async fn trust_metadata_is_live_and_probe_cached_across_toggle_changes() {
         .with_timeout(Duration::from_secs(5))
         .with_probe_timeout(Duration::from_secs(3));
 
-    // Before probing, valid servers are unknown; invalid workspace entries
-    // already carry their unavailable/error status.
+    // Before probing, valid servers are unknown; invalid workspace entries and
+    // shadowed workspace entries already carry their unavailable status.
+    let key = |entry: &brokk::mcp::McpTrustEntry| (entry.name.clone(), entry.provenance.label());
     let before = manager.trust_servers();
-    assert_eq!(before.len(), 3);
+    assert_eq!(before.len(), 4);
     let by_name: BTreeMap<_, _> = before
         .into_iter()
-        .map(|entry| (entry.name.clone(), entry))
+        .map(|entry| (key(&entry), entry))
         .collect();
-    assert_eq!(by_name["team"].provenance, McpProvenance::User);
-    assert!(by_name["team"].shadowed_workspace);
-    assert_eq!(by_name["team"].availability, McpAvailability::Unknown);
-    assert_eq!(by_name["other"].provenance, McpProvenance::Workspace);
-    assert_eq!(by_name["other"].availability, McpAvailability::Unknown);
-    assert_eq!(by_name["broken"].provenance, McpProvenance::Workspace);
+    let user_team = &by_name[&("team".to_string(), "user")];
+    assert!(user_team.shadowed_workspace);
+    assert_eq!(user_team.availability, McpAvailability::Unknown);
+    let shadowed_team = &by_name[&("team".to_string(), "workspace, untrusted")];
     assert!(matches!(
-        by_name["broken"].availability,
+        shadowed_team.availability,
+        McpAvailability::Unavailable(ref reason)
+            if reason.contains("shadowed by user-configured server")
+    ));
+    assert_eq!(
+        by_name[&("other".to_string(), "workspace, untrusted")].availability,
+        McpAvailability::Unknown
+    );
+    assert!(matches!(
+        by_name[&("broken".to_string(), "workspace, untrusted")].availability,
         McpAvailability::Unavailable(ref reason) if reason.contains("invalid workspace")
     ));
 
@@ -331,14 +385,24 @@ async fn trust_metadata_is_live_and_probe_cached_across_toggle_changes() {
     let probed = manager.trust_servers();
     let by_name: BTreeMap<_, _> = probed
         .into_iter()
-        .map(|entry| (entry.name.clone(), entry))
+        .map(|entry| (key(&entry), entry))
         .collect();
-    assert_eq!(by_name["team"].availability, McpAvailability::Available);
-    assert!(by_name["team"].shadowed_workspace);
-    assert_eq!(by_name["other"].availability, McpAvailability::Available);
-    assert_eq!(by_name["other"].provenance, McpProvenance::Workspace);
+    assert_eq!(
+        by_name[&("team".to_string(), "user")].availability,
+        McpAvailability::Available
+    );
+    assert!(by_name[&("team".to_string(), "user")].shadowed_workspace);
     assert!(matches!(
-        by_name["broken"].availability,
+        by_name[&("team".to_string(), "workspace, untrusted")].availability,
+        McpAvailability::Unavailable(ref reason)
+            if reason.contains("shadowed by user-configured server")
+    ));
+    assert_eq!(
+        by_name[&("other".to_string(), "workspace, untrusted")].availability,
+        McpAvailability::Available
+    );
+    assert!(matches!(
+        by_name[&("broken".to_string(), "workspace, untrusted")].availability,
         McpAvailability::Unavailable(ref reason)
             if reason.contains("invalid workspace")
     ));
@@ -355,11 +419,19 @@ async fn trust_metadata_is_live_and_probe_cached_across_toggle_changes() {
         .reconfigure_with_workspace(&config, workspace)
         .unwrap();
     let after_reconfigure = manager.trust_servers();
-    assert_eq!(after_reconfigure.len(), 3);
+    assert_eq!(after_reconfigure.len(), 4);
     assert!(after_reconfigure
         .iter()
-        .filter(|entry| entry.name != "broken")
+        .filter(|entry| entry.name != "broken" && entry.name != "team")
         .all(|entry| entry.availability == McpAvailability::Unknown));
+    let after_by_key: BTreeMap<_, _> = after_reconfigure
+        .into_iter()
+        .map(|entry| (key(&entry), entry))
+        .collect();
+    assert_eq!(
+        after_by_key[&("team".to_string(), "user")].availability,
+        McpAvailability::Unknown
+    );
     manager.catalog().await;
     let reprobed = manager.trust_servers();
     assert!(reprobed

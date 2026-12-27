@@ -42,4 +42,5 @@ It is ignored unless the `workspace_servers` toggle is enabled, its servers
 are labeled `workspace, untrusted`, user-config servers win name collisions,
 and its servers run without host environment inheritance or `${VAR}`
 expansion. A shadowed workspace entry stays visible as metadata on the winning
-user server.
+user server and as an explicit unavailable `workspace, untrusted` entry in
+listings, the catalog, and the trust rail.
