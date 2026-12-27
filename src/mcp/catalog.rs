@@ -61,8 +61,9 @@ mod tests {
                 "required": ["message"],
             },
         })];
-        let entry = server_listing("docs", Some(&tools), None);
+        let entry = server_listing("docs", "stdio", Some(&tools), None);
         assert_eq!(entry["name"], "docs");
+        assert_eq!(entry["transport"], "stdio");
         assert_eq!(entry["provenance"], "user");
         assert_eq!(entry["available"], true);
         assert_eq!(
@@ -74,9 +75,11 @@ mod tests {
 
         let unavailable = server_listing(
             "broken",
+            "http",
             None,
             Some("MCP server `broken` is unavailable: boom"),
         );
+        assert_eq!(unavailable["transport"], "http");
         assert_eq!(unavailable["available"], false);
         assert_eq!(unavailable["tools"], json!([]));
         assert_eq!(
