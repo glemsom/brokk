@@ -14,7 +14,8 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   desktop notifications, subagents, skill activation, and manual compaction.
 - **MCP bridge** (`brokk mcp`) for calling configured stdio MCP servers from the
   sandbox through the same session socket, with JSON in/out and binary content
-  saved to session temp files.
+  saved to session temp files. Enabled servers and compact tool signatures are
+  delivered in the initial context message without inlining JSON schemas.
 - **Project instructions and skills** via `AGENTS.md`, `CLAUDE.md`, and
   `.agents/skills/<name>/SKILL.md`.
 
@@ -325,6 +326,18 @@ brokk mcp list [--server <name>]      # servers, provenance, availability, tool 
 brokk mcp describe <server> [tool]    # full JSON schemas on demand
 brokk mcp call <server> <tool>        # JSON args on stdin, normalized JSON out
 ```
+
+At startup Brokk probes every enabled server in parallel with a short per-server
+timeout and includes a bounded `MCP servers` catalog in the harness-generated
+initial context message alongside project instructions and the skills catalog.
+Each server line shows its name, provenance (`user`, or `workspace, untrusted`
+for workspace-provided servers), and availability (or a short reason when
+unavailable). Available servers list their tools compactly as
+`tool_name(arg1, arg2?) — description`, with optional arguments marked `?`,
+descriptions single-lined and truncated, and no JSON schemas. The section is
+capped at 4 KiB, allocates tool lines round-robin across servers, and points at
+`brokk mcp list <server>` when entries are omitted. When no servers are
+enabled it says so explicitly, and the static system prompt stays byte-stable.
 
 `list` prints JSON with each configured server's name, transport, provenance,
 availability, and tools (names plus one-line descriptions); full input schemas

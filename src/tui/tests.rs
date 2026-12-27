@@ -71,6 +71,7 @@ fn fixed_deps() -> TuiDeps {
         compact_requests: None,
         skills,
         instructions: crate::instructions::InstructionSet::default(),
+        mcp_catalog: String::new(),
         config_path: None,
     }
 }
@@ -144,6 +145,7 @@ fn app_with_fixture_skill() -> App {
         compact_requests: None,
         skills: Arc::new(RwLock::new(loader)),
         instructions: crate::instructions::InstructionSet::default(),
+        mcp_catalog: String::new(),
         config_path: None,
     })
 }
@@ -190,6 +192,7 @@ fn app_with_override_skill() -> App {
         compact_requests: None,
         skills: Arc::new(RwLock::new(loader)),
         instructions: crate::instructions::InstructionSet::default(),
+        mcp_catalog: String::new(),
         config_path: None,
     })
 }
@@ -8533,6 +8536,7 @@ fn subagent_info(app: &App, id: &str, prompt: &str) -> SubagentTabInfo {
             initial_context: crate::prompt::initial_context(
                 &app.deps.instructions,
                 &crate::prompt::empty_catalog(),
+                "",
             ),
             skills_catalog: crate::prompt::empty_catalog(),
         },
@@ -9697,6 +9701,7 @@ async fn closing_a_settled_subagent_tab_keeps_the_manager_result_retrievable() {
             posture: crate::sandbox::Posture::Unsafe,
             instructions: crate::instructions::InstructionSet::default(),
             skills,
+            mcp_catalog: String::new(),
             handler_factory,
             event_tx: Some(event_tx),
             session_root: Some(root.path().join("sessions")),
@@ -10051,6 +10056,7 @@ async fn rescan_updates_existing_subagent_runtimes_and_new_spawns_use_current_ca
             posture: crate::sandbox::Posture::Unsafe,
             instructions: app.deps.instructions.clone(),
             skills: app.deps.skills.clone(),
+            mcp_catalog: String::new(),
             handler_factory,
             event_tx: Some(event_tx),
             session_root: Some(session_root),

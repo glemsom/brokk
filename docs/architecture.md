@@ -63,7 +63,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
-| `src/mcp/` | host-side MCP bridge: config resolution, session-lived server manager, stdio transport (HTTP-ready transport seam), JSON-RPC connection/cancellation, result normalization, catalog/list projections, `McpCtl` handler, and `brokk mcp` CLI framing |
+| `src/mcp/` | host-side MCP bridge: config resolution, session-lived server manager, startup parallel catalog probe and bounded model-facing catalog model/renderer (`catalog.rs`), stdio transport (HTTP-ready transport seam), JSON-RPC connection/cancellation, result normalization, list/describe projections, `McpCtl` handler, and `brokk mcp` CLI framing |
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, terminal ownership, and shell-local state transitions (settings application/persistence, subagent bridge routing, queued-message dispatch, and executing the event applier's `EventEffects`). `mod tests` starts at ~line 3456; read the code above it |
 | `src/tui/frame.rs` | per-frame render output (`FrameOutput`): layout, hitboxes, copy rows, inline image blocks, chrome hints, zoom geometry, and the composed interaction registry; `render` replaces it atomically each frame |
@@ -1068,8 +1068,8 @@ pub struct AgentParams {
     pub sandbox: Arc<Sandbox>,
     pub session: Session,
     pub config: Arc<RwLock<Config>>,       // turn cap + provider/model/context_window
-    pub initial_context: String,           // one harness-generated message: instructions + catalog
-    pub skills_catalog: String,            // catalog already delivered in initial_context
+    pub initial_context: String,           // one harness-generated message: instructions + skills/MCP catalogs
+    pub skills_catalog: String,            // skills catalog already delivered in initial_context
 }
 
 pub enum AgentEvent {
@@ -1670,6 +1670,7 @@ pub struct TuiDeps {
     pub compact_requests: Option<mpsc::UnboundedReceiver<CompactRequest>>,
     pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this; subagent manager shares it
     pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
+    pub mcp_catalog: String,               // rendered startup MCP catalog; blank = explicit none-enabled note
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
 }
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
@@ -2722,6 +2723,29 @@ cannot cover it.
   connection is replaced on the next call. The manager also exposes a
   `tools/list_changed` notification hook and config replacement seam for later
   catalog work.
+- Startup catalog: `main` probes every enabled server once after creating the
+  shared `McpManager`, via `McpManager::catalog()`, using `tools/list` in
+  parallel with a short per-server probe timeout (default 2 s, injectable with
+  `with_probe_timeout`). Probe failure or timeout marks only that server
+  unavailable with a short secret-free reason; it never aborts startup. The
+  resulting `McpCatalog` carries per-server name, extensible `McpProvenance`
+  (`user` or `workspace, untrusted`), availability/reason, and compact tool
+  summaries with full `inputSchema` retained only to derive signatures.
+  `McpCatalog::render()` (capped at `MAX_CATALOG_BYTES` = 4 KiB, tighter than
+  the 32 KiB instructions/skills cap) produces the `## MCP servers` section for
+  the main runtime initial context: invocation guidance (`brokk mcp call
+  <server> <tool>`, JSON stdin, `describe` for schemas, `list` for the current
+  view), the untrusted-description/result trust reminder, one
+  `- name (provenance): available|unavailable — reason` line per server, and
+  `tool(arg, optional?) — description` lines with descriptions single-lined and
+  truncated to 60 chars. Tool lines are allocated round-robin across servers
+  so one large server cannot crowd out others; omitted tools add a factual
+  truncation line naming the omitted count and pointing at
+  `brokk mcp list <server>`. Full
+  JSON Schema is never rendered. No enabled servers renders the explicit
+  `No MCP servers are enabled.` note. The rendered snapshot is passed to
+  `TuiDeps.mcp_catalog` for `App::ensure_runtime` and to
+  `SubagentManagerParams.mcp_catalog` for subagent initial context.
 - Protocol: newline-delimited JSON-RPC 2.0 over stdin/stdout. The client sends
   `initialize` (protocol version `2025-03-26`, client info `brokk`),
   `notifications/initialized`, `tools/list` (following `nextCursor`), and
@@ -2788,12 +2812,15 @@ single contract: identity and the
   differ. `prompt::system_prompt(workspace, sandbox, context_path)` renders
   the stable system prompt at startup and on explicit workspace/sandbox
   changes; `PromptContext` + `render(context)` expose the same
-  renderer to tests. `prompt::initial_context(instructions, catalog)` is the
-  single renderer for the one harness-generated `Role::User` initial context
-  message delivered before the first user prompt; it carries the harness notes
-  (status-meter format, working-context/compaction mechanics, skills
-  activation), reuses `InstructionSet::render` and the catalog, and makes empty
-  instructions/catalog explicit through the shared catalog normalizer.
+  renderer to tests. `prompt::initial_context(instructions, catalog, mcp_catalog)`
+  is the single renderer for the one harness-generated `Role::User` initial
+  context message delivered before the first user prompt; it carries the
+  harness notes (status-meter format, working-context/compaction mechanics,
+  skills activation), reuses `InstructionSet::render`, the skills catalog, and
+  the rendered `MCP servers` section from `mcp::catalog::McpCatalog::render`,
+  and makes empty instructions, skills, or MCP catalogs explicit. The static
+  template/system prompt stays byte-stable and contains no MCP details.
+  Prompt snapshots cover the empty MCP note and a fixture-server MCP catalog.
   `prompt::INITIAL_CONTEXT_HEADER` is the shared marker for its first line (used
   by production and absence assertions). It is model history only (never a
   visible transcript block or audit transcript line).

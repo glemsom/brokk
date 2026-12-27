@@ -137,6 +137,9 @@ pub struct TuiDeps {
     pub skills: Arc<RwLock<SkillLoader>>,
     /// The session's `AGENTS.md` files, loaded once at startup.
     pub instructions: crate::instructions::InstructionSet,
+    /// Rendered MCP catalog snapshot built at startup by probing enabled
+    /// servers. Blank renders the explicit no-servers-enabled note.
+    pub mcp_catalog: String,
     /// Explicit config file written by the settings pane (the `--config`
     /// override). `None` means [`Config::save`], which honors `BROKK_CONFIG`.
     pub config_path: Option<PathBuf>,
@@ -1439,7 +1442,11 @@ impl App {
                 sandbox: self.deps.sandbox.clone(),
                 session: self.deps.session.clone(),
                 config: self.deps.config.clone(),
-                initial_context: crate::prompt::initial_context(&self.deps.instructions, &catalog),
+                initial_context: crate::prompt::initial_context(
+                    &self.deps.instructions,
+                    &catalog,
+                    &self.deps.mcp_catalog,
+                ),
                 skills_catalog: catalog,
             },
             self.deps.system_prompt.clone(),

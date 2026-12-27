@@ -150,6 +150,9 @@ pub struct SubagentManagerParams {
     /// Shared skill loader; each spawn reads the current catalog so newly
     /// spawned subagents see rescans without restarting.
     pub skills: Arc<std::sync::RwLock<SkillLoader>>,
+    /// Rendered MCP catalog snapshot for subagent initial context. Blank
+    /// renders the explicit no-servers-enabled note.
+    pub mcp_catalog: String,
     /// Called with the subagent's own [`Session`] so `brokk ctl skill` records
     /// into that subagent's transcript, never the main one. The result is
     /// wrapped in [`DepthLimited`] before serving.
@@ -297,8 +300,11 @@ impl SubagentManager {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .catalog();
-        let initial_context =
-            crate::prompt::initial_context(&self.params.instructions, &skills_catalog);
+        let initial_context = crate::prompt::initial_context(
+            &self.params.instructions,
+            &skills_catalog,
+            &self.params.mcp_catalog,
+        );
         let frozen_config = Arc::new(std::sync::RwLock::new(config.clone()));
         let runtime = AgentRuntime::new(
             AgentParams {

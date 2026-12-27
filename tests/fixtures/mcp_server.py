@@ -283,6 +283,47 @@ def main():
         elif arg == "--init-log" and index + 1 < len(args):
             LOG_PATHS["init"] = args[index + 1]
             index += 2
+        elif arg == "--catalog-tools":
+            TOOLS.append(
+                {
+                    "name": "search",
+                    "description": (
+                        "Search the documentation index with a query and an optional "
+                        "result limit; this description is deliberately long enough "
+                        "to be truncated by the MCP catalog renderer"
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string"},
+                            "limit": {"type": "integer"},
+                        },
+                        "required": ["query"],
+                    },
+                }
+            )
+            index += 1
+        elif arg == "--many-tools" and index + 1 < len(args):
+            count = int(args[index + 1])
+            for number in range(count):
+                TOOLS.append(
+                    {
+                        "name": f"bulk_{number:03d}",
+                        "description": (
+                            f"Bulk catalog tool {number} with a deliberately long "
+                            "description so the bounded catalog must truncate and cap"
+                        ),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "item": {"type": "string"},
+                                "dry_run": {"type": "boolean"},
+                            },
+                            "required": ["item"],
+                        },
+                    }
+                )
+            index += 2
         else:
             index += 1
     for line in sys.stdin:

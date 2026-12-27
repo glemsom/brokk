@@ -58,6 +58,7 @@ impl Harness {
             posture: Posture::Unsafe,
             instructions: InstructionSet::default(),
             skills: empty_skill_loader(&workspace),
+            mcp_catalog: String::new(),
             handler_factory,
             event_tx: Some(event_tx),
             session_root: Some(tmp.path().join("sessions")),
@@ -349,6 +350,7 @@ async fn subagent_skill_call_records_in_the_subagent_transcript_not_the_main_one
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: empty_skill_loader(&workspace),
+        mcp_catalog: String::new(),
         handler_factory,
         event_tx: None,
         session_root: Some(session_root),
@@ -471,6 +473,7 @@ async fn subagent_config_is_frozen_at_spawn_time() {
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: empty_skill_loader(&workspace),
+        mcp_catalog: String::new(),
         handler_factory,
         event_tx: Some(event_tx),
         session_root: Some(tmp.path().join("sessions")),
@@ -850,6 +853,7 @@ async fn subagents_render_the_full_system_prompt() {
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: empty_skill_loader(&workspace),
+        mcp_catalog: String::new(),
         handler_factory,
         event_tx: None,
         session_root: Some(tmp.path().join("sessions")),
@@ -897,7 +901,7 @@ async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_h
     )
     .unwrap();
     let catalog = "- deploy — Deploy the app to staging";
-    let expected_context = crate::prompt::initial_context(&instructions, catalog);
+    let expected_context = crate::prompt::initial_context(&instructions, catalog, "");
     let config = Arc::new(RwLock::new(Config::default()));
     let provider = RecordingProvider::new();
     let factory_provider = provider.clone();
@@ -912,6 +916,7 @@ async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_h
         posture: Posture::Unsafe,
         instructions: instructions.clone(),
         skills: empty_skill_loader(&workspace),
+        mcp_catalog: String::new(),
         handler_factory,
         event_tx: None,
         session_root: Some(tmp.path().join("sessions")),
@@ -1222,6 +1227,7 @@ async fn newly_spawned_subagents_use_the_current_shared_catalog() {
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: skills.clone(),
+        mcp_catalog: String::new(),
         handler_factory,
         event_tx: None,
         session_root: Some(tmp.path().join("sessions")),

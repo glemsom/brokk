@@ -81,6 +81,7 @@ impl Harness {
             crate::prompt::initial_context(
                 &crate::instructions::InstructionSet::default(),
                 &catalog,
+                "",
             ),
             &catalog,
         )
@@ -591,7 +592,7 @@ async fn first_request_has_one_initial_context_message_and_later_turns_keep_the_
         },
     ]);
     let catalog = "- deploy — Deploy the app to staging";
-    let initial_context = crate::prompt::initial_context(&instructions, catalog);
+    let initial_context = crate::prompt::initial_context(&instructions, catalog, "");
     let provider = MockProvider::new(vec![
         Script::Events(vec![text_delta("first answer"), StreamEvent::Done]),
         Script::Events(vec![text_delta("second answer"), StreamEvent::Done]),
@@ -687,6 +688,7 @@ async fn mid_session_catalog_change_adds_one_harness_note_at_the_next_turn_bound
     let initial_context = crate::prompt::initial_context(
         &crate::instructions::InstructionSet::default(),
         initial_catalog,
+        "",
     );
     let updated_catalog = "- deploy — Deploy the app to staging\n- review — Review a change";
     let provider = MockProvider::new(vec![
@@ -798,8 +800,11 @@ async fn mid_session_catalog_change_adds_one_harness_note_at_the_next_turn_bound
 async fn unchanged_catalog_across_turns_adds_no_update_note() {
     let harness = Harness::new(Posture::Unsafe);
     let catalog = "- deploy — Deploy the app to staging";
-    let initial_context =
-        crate::prompt::initial_context(&crate::instructions::InstructionSet::default(), catalog);
+    let initial_context = crate::prompt::initial_context(
+        &crate::instructions::InstructionSet::default(),
+        catalog,
+        "",
+    );
     let provider = MockProvider::new(vec![
         Script::Events(vec![text_delta("first answer"), StreamEvent::Done]),
         Script::Events(vec![text_delta("second answer"), StreamEvent::Done]),
@@ -906,6 +911,7 @@ async fn catalog_change_during_an_in_flight_turn_waits_for_the_next_turn_boundar
     let initial_context = crate::prompt::initial_context(
         &crate::instructions::InstructionSet::default(),
         initial_catalog,
+        "",
     );
     let runtime_slot = Arc::new(Mutex::new(None));
     let provider = CatalogChangeDuringTurnProvider::new(runtime_slot.clone(), updated_catalog);
@@ -2981,6 +2987,7 @@ async fn current_turn_items_survive_a_model_edit_to_earlier_context() {
     let initial_context = crate::prompt::initial_context(
         &crate::instructions::InstructionSet::default(),
         &crate::prompt::empty_catalog(),
+        "",
     );
     let edited = vec![
         ChatMessage::text(Role::User, initial_context),
@@ -3674,6 +3681,7 @@ async fn responses_current_turn_items_survive_a_model_edit_to_earlier_context() 
     let initial_context = crate::prompt::initial_context(
         &crate::instructions::InstructionSet::default(),
         &crate::prompt::empty_catalog(),
+        "",
     );
     let edited = vec![
         ChatMessage::text(Role::User, initial_context),
@@ -5121,6 +5129,7 @@ async fn concurrent_model_edit_during_compaction_wins_and_is_adopted_next() {
     let initial_context = crate::prompt::initial_context(
         &crate::instructions::InstructionSet::default(),
         &crate::prompt::empty_catalog(),
+        "",
     );
     let old_a = format!("old a {}", text_with_tokens(13_000));
     let old_b = format!("old b {}", text_with_tokens(13_000));

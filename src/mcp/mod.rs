@@ -16,7 +16,11 @@ pub mod protocol;
 pub mod stdio;
 pub mod transport;
 
+pub use catalog::{
+    McpArgument, McpCatalog, McpProvenance, McpServerCatalogEntry, McpToolSummary,
+    MAX_CATALOG_BYTES,
+};
 pub use cli::McpArgs;
 pub use ctl::McpCtl;
 pub use error::McpError;
-pub use manager::{IntoMcpServers, McpManager, DEFAULT_CALL_TIMEOUT};
+pub use manager::{IntoMcpServers, McpManager, DEFAULT_CALL_TIMEOUT, DEFAULT_PROBE_TIMEOUT};
