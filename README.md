@@ -386,7 +386,17 @@ the command still exits 0. `describe <server>` prints every tool's description
 and full input schema; `describe <server> <tool>` prints one tool. Describing
 an unavailable server is a method error (exit 1) without panicking.
 Connections spawn lazily through the host session's shared MCP manager on the
-first `list`, `describe`, or `call` that needs them.
+first `list`, `describe`, or `call` that needs them. Subagents share that same
+manager over their own sockets, so calling a server from main and a subagent
+reuses one live server connection instead of spawning a duplicate, while binary
+results still land in the calling session's own `mcp/` temp directory and the
+same user/workspace trust resolution applies to both. Each subagent's initial
+context contains the current main-session MCP catalog snapshot (provenance,
+availability, compact tool signatures, caps, and explicit empty/unavailable
+notes) rendered through the same path as main, including workspace `.mcp.json`
+and toggle changes saved before the spawn. An unavailable or failing shared
+server reports a normal method error on either socket without affecting
+unrelated sessions or servers.
 
 `call` reads one JSON object from stdin (empty stdin means `{}`), sends one
 request over the session socket, and prints exactly one normalized JSON value.

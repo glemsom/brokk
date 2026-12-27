@@ -2,6 +2,9 @@
 //! `tools/list`/`tools/call`, cancellation, and list/describe projections.
 //! One manager is shared by the main session and every subagent; each call
 //! carries the calling session's temp directory for binary normalization.
+//! The manager caches the last completed catalog probe (`catalog_snapshot`) so
+//! subagent spawns can read the current rendered catalog synchronously via
+//! [`McpManager::catalog_snapshot_text`] without probing on the spawn path.
 //!
 //! User configuration is resolved together with the workspace `.mcp.json`
 //! (only when `[mcp] enabled` and `[mcp] workspace_servers` are both on). User
@@ -288,6 +291,17 @@ impl McpManager {
     /// Current global list-changed generation (0 before any notification).
     pub fn list_changed_generation(&self) -> u64 {
         self.list_changed.borrow().generation
+    }
+
+    /// Renders the cached last-probed catalog snapshot synchronously. `None`
+    /// before the first probe and after a resolution change invalidates the
+    /// cache, until the next `catalog()` / `refresh_catalog()` probe.
+    pub fn catalog_snapshot_text(&self) -> Option<String> {
+        self.catalog_snapshot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(McpCatalog::render)
     }
 
     /// Probes every enabled server and returns the bounded rendered catalog

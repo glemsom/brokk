@@ -126,6 +126,76 @@ impl Drop for McpFixture {
     }
 }
 
+/// Two real session sockets (main + subagent) served by separate session-bound
+/// `McpCtl` handlers over one shared `McpManager`.
+struct SharedMcpFixture {
+    _tmp: tempfile::TempDir,
+    sessions: [Session; 2],
+    sockets: [PathBuf; 2],
+    runtime: Runtime,
+    manager: Arc<McpManager>,
+    handles: Vec<Option<CtlServerHandle>>,
+}
+
+impl SharedMcpFixture {
+    fn start(servers: BTreeMap<String, McpServerConfig>, timeout: Duration) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_session = Session::create_in(&tmp.path().join("main-sessions")).unwrap();
+        let sub_session = Session::create_in(&tmp.path().join("sub-sessions")).unwrap();
+        let main_socket = main_session.dir().join("main.sock");
+        let sub_socket = sub_session.dir().join("sub.sock");
+        let manager = Arc::new(
+            McpManager::new(McpConfig {
+                enabled: true,
+                workspace_servers: false,
+                servers,
+            })
+            .with_timeout(timeout),
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut handles = Vec::new();
+        for (socket, session) in [
+            (main_socket.clone(), main_session.clone()),
+            (sub_socket.clone(), sub_session.clone()),
+        ] {
+            let handler: Arc<dyn CtlHandler> =
+                Arc::new(McpCtl::new(MockCtl, manager.clone(), session.clone()));
+            let handle = {
+                let _guard = runtime.enter();
+                CtlServer::start(socket, handler).expect("start shared ctl server")
+            };
+            handles.push(Some(handle));
+        }
+        Self {
+            _tmp: tmp,
+            sessions: [main_session, sub_session],
+            sockets: [main_socket, sub_socket],
+            runtime,
+            manager,
+            handles,
+        }
+    }
+
+    fn command(&self, socket_index: usize) -> Command {
+        let mut command = Command::cargo_bin("brokk").unwrap();
+        command.env("BROKK_SOCK", &self.sockets[socket_index]);
+        command
+    }
+}
+
+impl Drop for SharedMcpFixture {
+    fn drop(&mut self) {
+        self.runtime.block_on(self.manager.shutdown());
+        for handle in self.handles.iter_mut().filter_map(Option::take) {
+            let _ = self.runtime.block_on(handle.shutdown());
+        }
+    }
+}
+
 fn bare_command() -> Command {
     let mut command = Command::cargo_bin("brokk").unwrap();
     command.env_remove("BROKK_SOCK");
@@ -700,6 +770,171 @@ fn list_and_describe_spawn_lazily_and_reuse_the_shared_connection() {
     assert!(all.status.success(), "{all:?}");
     let value = parse_stdout(&all);
     assert_eq!(value["servers"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn two_session_sockets_share_one_manager_and_one_server_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let init_log = dir.path().join("init.log");
+    let server = stdio_server_with_args(
+        &fixture_script(),
+        vec![
+            "--init-log".to_string(),
+            init_log.to_string_lossy().into_owned(),
+        ],
+        Vec::new(),
+    );
+    let fixture = SharedMcpFixture::start(
+        BTreeMap::from([("fixture".to_string(), server)]),
+        Duration::from_secs(5),
+    );
+
+    let main_call = fixture
+        .command(0)
+        .args(["mcp", "call", "fixture", "echo"])
+        .write_stdin(r#"{"message":"from-main"}"#)
+        .output()
+        .unwrap();
+    assert!(main_call.status.success(), "{main_call:?}");
+    assert_eq!(parse_stdout(&main_call)["content"][0]["text"], "from-main");
+
+    let sub_list = fixture.command(1).args(["mcp", "list"]).output().unwrap();
+    assert!(sub_list.status.success(), "{sub_list:?}");
+    let listed = parse_stdout(&sub_list);
+    assert_eq!(listed["servers"][0]["name"], "fixture");
+    assert_eq!(listed["servers"][0]["available"], true);
+
+    let sub_call = fixture
+        .command(1)
+        .args(["mcp", "call", "fixture", "echo"])
+        .write_stdin(r#"{"message":"from-sub"}"#)
+        .output()
+        .unwrap();
+    assert!(sub_call.status.success(), "{sub_call:?}");
+    assert_eq!(parse_stdout(&sub_call)["content"][0]["text"], "from-sub");
+
+    let main_list = fixture
+        .command(0)
+        .args(["mcp", "list", "--server", "fixture"])
+        .output()
+        .unwrap();
+    assert!(main_list.status.success(), "{main_list:?}");
+    assert_eq!(parse_stdout(&main_list)["servers"][0]["available"], true);
+
+    // Binary content is normalized into the calling session's own temp dir.
+    let sub_binary = fixture
+        .command(1)
+        .args(["mcp", "call", "fixture", "binary"])
+        .write_stdin("{}")
+        .output()
+        .unwrap();
+    assert!(sub_binary.status.success(), "{sub_binary:?}");
+    let binary = parse_stdout(&sub_binary);
+    let image_path = binary["content"][1]["path"].as_str().unwrap();
+    assert_eq!(std::fs::read(image_path).unwrap(), b"PNG-DATA");
+    assert!(
+        image_path.starts_with(
+            fixture.sessions[1]
+                .dir()
+                .join("mcp")
+                .to_string_lossy()
+                .as_ref()
+        ),
+        "{image_path}"
+    );
+    assert!(
+        !fixture.sessions[0].dir().join("mcp").exists(),
+        "subagent binary artifacts must stay in the subagent session temp dir"
+    );
+
+    let init_lines = std::fs::read_to_string(&init_log).unwrap();
+    assert_eq!(
+        init_lines
+            .lines()
+            .filter(|line| *line == "initialize")
+            .count(),
+        1,
+        "both session sockets must reuse one server process: {init_lines}"
+    );
+}
+
+#[test]
+fn unavailable_or_failing_shared_server_isolated_across_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let init_log = dir.path().join("init.log");
+    let healthy = stdio_server_with_args(
+        &fixture_script(),
+        vec![
+            "--init-log".to_string(),
+            init_log.to_string_lossy().into_owned(),
+        ],
+        Vec::new(),
+    );
+    let broken = McpServerConfig::stdio(
+        "python3",
+        vec![
+            "-c".to_string(),
+            "import sys; sys.stderr.write('boom\\n'); sys.exit(1)".to_string(),
+        ],
+        Vec::new(),
+    );
+    let fixture = SharedMcpFixture::start(
+        BTreeMap::from([
+            ("broken".to_string(), broken),
+            ("fixture".to_string(), healthy),
+        ]),
+        Duration::from_secs(5),
+    );
+
+    for socket in [0, 1] {
+        fixture
+            .command(socket)
+            .args(["mcp", "call", "broken", "echo"])
+            .write_stdin(r#"{"message":"nope"}"#)
+            .assert()
+            .code(1)
+            .stdout(predicate::str::is_empty());
+
+        fixture
+            .command(socket)
+            .args(["mcp", "call", "fixture", "fail"])
+            .write_stdin("{}")
+            .assert()
+            .code(1)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("tool exploded"));
+    }
+
+    for (socket, message) in [(0, "main-still-ok"), (1, "sub-still-ok")] {
+        let output = fixture
+            .command(socket)
+            .args(["mcp", "call", "fixture", "echo"])
+            .write_stdin(format!(r#"{{"message":"{message}"}}"#))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(parse_stdout(&output)["content"][0]["text"], message);
+    }
+
+    let listed = fixture.command(1).args(["mcp", "list"]).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let value = parse_stdout(&listed);
+    let servers = value["servers"].as_array().unwrap();
+    let broken = servers.iter().find(|s| s["name"] == "broken").unwrap();
+    let healthy = servers.iter().find(|s| s["name"] == "fixture").unwrap();
+    assert_eq!(broken["available"], false);
+    assert!(broken["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert_eq!(healthy["available"], true);
+
+    let init_lines = std::fs::read_to_string(&init_log).unwrap();
+    assert_eq!(
+        init_lines
+            .lines()
+            .filter(|line| *line == "initialize")
+            .count(),
+        1,
+        "failure isolation must not respawn the healthy server: {init_lines}"
+    );
 }
 
 #[test]

@@ -12,11 +12,18 @@
 //! `main.rs` composes the handlers explicitly:
 //!
 //! ```text
-//! base     = SkillCtl::new(HostCtl::new(), skills, session)
-//! manager  = SubagentManager::new(... base.clone() ...)
+//! base     = McpCtl::new(SkillCtl::new(CompactCtl::new(HostCtl, ...), skills, session), mcp_manager, session)
+//! manager  = SubagentManager::new(... base_factory ...)
 //! main ctl = SubagentCtl::new(base, manager)   -> start on the main socket
-//! sub ctl  = DepthLimited::new(base)            -> start on each subagent socket
+//! sub ctl  = DepthLimited::new(base_for(sub_session)) -> start on each subagent socket
 //! ```
+//!
+//! Each session's `McpCtl` supplies only its own session temp directory for
+//! binary normalization while sharing the host `McpManager` and its
+//! connections/resolution. Each spawn reads the current shared skills catalog
+//! and the manager's cached last-probed MCP catalog snapshot for its own
+//! initial context, falling back to `SubagentManagerParams.mcp_catalog` when
+//! no manager is present.
 //!
 //! If skills are unavailable, pass a plain `HostCtl` as `base`; the
 //! `DepthLimited` wrapper delegates `skill` unchanged and the base decides
@@ -150,8 +157,13 @@ pub struct SubagentManagerParams {
     /// Shared skill loader; each spawn reads the current catalog so newly
     /// spawned subagents see rescans without restarting.
     pub skills: Arc<std::sync::RwLock<SkillLoader>>,
-    /// Rendered MCP catalog snapshot for subagent initial context. Blank
-    /// renders the explicit no-servers-enabled note.
+    /// Shared host MCP manager. When present, each spawn reads its cached
+    /// last-probed catalog snapshot so subagents see the current main-session
+    /// MCP catalog; the fallback `mcp_catalog` is used when absent or before
+    /// the first probe.
+    pub mcp_manager: Option<Arc<crate::mcp::McpManager>>,
+    /// Fallback rendered MCP catalog snapshot for subagent initial context.
+    /// Blank renders the explicit no-servers-enabled note.
     pub mcp_catalog: String,
     /// Called with the subagent's own [`Session`] so `brokk ctl skill` records
     /// into that subagent's transcript, never the main one. The result is
@@ -300,10 +312,16 @@ impl SubagentManager {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .catalog();
+        let mcp_catalog = self
+            .params
+            .mcp_manager
+            .as_ref()
+            .and_then(|manager| manager.catalog_snapshot_text())
+            .unwrap_or_else(|| self.params.mcp_catalog.clone());
         let initial_context = crate::prompt::initial_context(
             &self.params.instructions,
             &skills_catalog,
-            &self.params.mcp_catalog,
+            &mcp_catalog,
         );
         let frozen_config = Arc::new(std::sync::RwLock::new(config.clone()));
         let runtime = AgentRuntime::new(
@@ -314,7 +332,7 @@ impl SubagentManager {
                 config: frozen_config,
                 initial_context,
                 skills_catalog,
-                mcp_catalog: self.params.mcp_catalog.clone(),
+                mcp_catalog,
             },
             system_prompt,
         );
