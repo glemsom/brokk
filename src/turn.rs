@@ -23,6 +23,7 @@ use crate::estimator::{
 };
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
 use crate::pricing;
+use crate::provider::failure;
 use crate::provider::retry::{self, RetryPolicy};
 use crate::provider::{
     is_provider_context_overflow, sanitize_tool_arguments, ChatMessage, ImagePart, Provider,
@@ -432,6 +433,14 @@ impl StreamSink for TurnEventSink<'_> {
     }
 }
 
+fn return_next(tried: &mut failure::TriedRules, revert: bool, repair: bool) {
+    *tried = failure::TriedRules {
+        compact: true,
+        revert,
+        repair,
+    };
+}
+
 enum RoundDisposition {
     Continue,
     Done,
@@ -439,7 +448,7 @@ enum RoundDisposition {
 
 /// What the next loop iteration is doing relative to the provider turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LoopRetry {
+pub(crate) enum LoopRetry {
     /// A normal iteration: count a new agent turn and apply threshold gating.
     None,
     /// Retry the same provider turn after reverting a rejected context edit;
@@ -753,57 +762,80 @@ impl TurnEngine {
             };
 
             if let RoundEnd::Failed { message, .. } = &end {
-                let overflow = is_provider_context_overflow(message);
-                let mut compaction_retried = false;
-                if overflow && iteration_retry != LoopRetry::OverflowCompacted {
-                    match self.attempt_compaction(&provider, &provider_config).await {
-                        CompactionOutcome::Compacted { .. } | CompactionOutcome::EditWon { .. } => {
-                            loop_state.retry = LoopRetry::OverflowCompacted;
-                            compaction_retried = true;
-                        }
-                        CompactionOutcome::Failed { reason, .. } => {
-                            tracing::warn!(%reason, "overflow-triggered compaction failed; keeping original context");
-                        }
-                    }
-                }
-                if compaction_retried {
-                    continue;
-                }
-                let reverted = self.revert_rejected_edit(provider.as_ref(), message);
-                if reverted {
-                    loop_state.retry = LoopRetry::EditReverted;
-                    continue;
-                }
-                // A malformed tool call survives as invalid context even after
-                // an edit revert, so the runtime heals history itself before
-                // the next attempt.
-                if self.repair_invalid_tool_calls(provider.as_ref()) {
-                    loop_state.retry = LoopRetry::InvalidToolCallsRepaired;
-                    continue;
-                }
-                let policy = RetryPolicy::default();
-                if retry::is_retryable_provider_error(message)
-                    && loop_state.transient_attempts < policy.max_attempts
-                    && !self.cancel.is_cancelled()
-                {
-                    loop_state.transient_attempts += 1;
-                    let jitter = fastrand::f64();
-                    let delay =
-                        retry::backoff_delay(&policy, loop_state.transient_attempts - 1, jitter);
-                    let _ = self.events.send(AgentEvent::Status(format!(
-                        "transient provider error — retrying in {:.1}s (attempt {}/{})",
-                        delay.as_secs_f64(),
+                let mut tried = failure::TriedRules::default();
+                loop {
+                    match failure::next_recovery(
+                        message,
+                        iteration_retry,
                         loop_state.transient_attempts,
-                        policy.max_attempts
-                    )));
-                    tokio::select! {
-                        _ = self.cancel.cancelled() => {
-                            self.commit_assistant_segment("", true, &[]);
-                            return Ok(());
+                        tried,
+                    ) {
+                        None => break,
+                        Some(failure::RecoveryAction::CompactOverflow) => {
+                            match self.attempt_compaction(&provider, &provider_config).await {
+                                CompactionOutcome::Compacted { .. }
+                                | CompactionOutcome::EditWon { .. } => {
+                                    loop_state.retry = LoopRetry::OverflowCompacted;
+                                    break;
+                                }
+                                CompactionOutcome::Failed { reason, .. } => {
+                                    tracing::warn!(%reason, "overflow-triggered compaction failed; keeping original context");
+                                    return_next(&mut tried, true, false);
+                                }
+                            }
                         }
-                        _ = tokio::time::sleep(delay) => {}
+                        Some(failure::RecoveryAction::RevertEdit) => {
+                            if self.revert_rejected_edit(provider.as_ref(), message) {
+                                loop_state.retry = LoopRetry::EditReverted;
+                                break;
+                            }
+                            // Overflow errors never revert, so a planned
+                            // revert that reports no change must fall through
+                            // without re-planning.
+                            if is_provider_context_overflow(message) {
+                                break;
+                            }
+                            return_next(&mut tried, true, false);
+                        }
+                        // A malformed tool call survives as invalid context
+                        // even after an edit revert, so the runtime heals
+                        // history itself before the next attempt.
+                        Some(failure::RecoveryAction::RepairToolCalls) => {
+                            if self.repair_invalid_tool_calls(provider.as_ref()) {
+                                loop_state.retry = LoopRetry::InvalidToolCallsRepaired;
+                                break;
+                            }
+                            return_next(&mut tried, true, true);
+                        }
+                        // The planned delay carries no jitter; the actual
+                        // sleep delay is drawn here so the plan stays pure.
+                        Some(failure::RecoveryAction::Backoff(attempt, _)) => {
+                            if self.cancel.is_cancelled() {
+                                break;
+                            }
+                            let policy = RetryPolicy::default();
+                            let jitter = fastrand::f64();
+                            let delay = retry::backoff_delay(&policy, attempt - 1, jitter);
+                            let _ = self.events.send(AgentEvent::Status(format!(
+                                "transient provider error — retrying in {:.1}s (attempt {}/{})",
+                                delay.as_secs_f64(),
+                                attempt,
+                                policy.max_attempts
+                            )));
+                            tokio::select! {
+                                _ = self.cancel.cancelled() => {
+                                    self.commit_assistant_segment("", true, &[]);
+                                    return Ok(());
+                                }
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                            loop_state.transient_attempts = attempt;
+                            loop_state.retry = LoopRetry::TransientBackoff;
+                            break;
+                        }
                     }
-                    loop_state.retry = LoopRetry::TransientBackoff;
+                }
+                if loop_state.same_turn() {
                     continue;
                 }
             }

@@ -11,6 +11,7 @@ use crate::session::Session;
 
 pub mod auth;
 pub mod chat;
+pub mod failure;
 pub mod responses;
 pub mod retry;
 mod sse;

@@ -57,6 +57,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/meter.rs` | model-facing per-turn status meter formatting |
 | `src/pricing.rs` | optional per-model token price table and cost estimate |
 | `src/provider/retry.rs` | transient-failure classifier and bounded backoff policy |
+| `src/provider/failure.rs` | pure failed-round recovery rule table (compaction, edit revert, tool-call repair, bounded backoff) consumed by the turn loop; async actions stay in `src/turn.rs` |
 | `src/prompt.rs`, `templates/` | versioned system prompt template |
 | `src/skills.rs` | skill loader, frontmatter, catalog, activation payload |
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
