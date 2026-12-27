@@ -682,6 +682,12 @@ impl App {
             workspace: self.deps.workspace.clone(),
             git_branch: trust_panel::read_git_branch(&self.deps.workspace),
             instructions: self.deps.instructions.rail_lines(),
+            mcp_servers: self
+                .deps
+                .mcp_manager
+                .as_ref()
+                .map(|manager| manager.trust_servers())
+                .unwrap_or_default(),
             writable_paths: self
                 .deps
                 .sandbox

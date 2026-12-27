@@ -277,6 +277,11 @@ fn settings_save_reconfigures_mcp_workspace_resolution_and_refreshes_catalog() {
         .build()
         .unwrap();
 
+    assert!(
+        app.active_trust().mcp_servers.is_empty(),
+        "toggle off shows no MCP servers on the trust rail"
+    );
+
     let mut config = Config::default();
     config.mcp.workspace_servers = true;
     app.save_settings(config);
@@ -296,6 +301,17 @@ fn settings_save_reconfigures_mcp_workspace_resolution_and_refreshes_catalog() {
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].name, "team");
     assert_eq!(resolved[0].provenance, crate::mcp::McpProvenance::Workspace);
+    let trust_servers = app.active_trust().mcp_servers;
+    assert_eq!(
+        trust_servers,
+        vec![crate::mcp::McpTrustEntry {
+            name: "team".to_string(),
+            provenance: crate::mcp::McpProvenance::Workspace,
+            availability: crate::mcp::McpAvailability::Available,
+            shadowed_workspace: false,
+        }],
+        "trust rail reflects the saved toggle and probed catalog without a restart"
+    );
     assert!(
         app.deps
             .mcp_catalog
@@ -330,6 +346,10 @@ fn settings_save_reconfigures_mcp_workspace_resolution_and_refreshes_catalog() {
             .workspace_servers
     );
     assert!(manager.resolved_servers().is_empty());
+    assert!(
+        app.active_trust().mcp_servers.is_empty(),
+        "turning the toggle back off removes the MCP rows without a restart"
+    );
     assert!(
         app.deps.mcp_catalog.contains("No MCP servers are enabled."),
         "{}",

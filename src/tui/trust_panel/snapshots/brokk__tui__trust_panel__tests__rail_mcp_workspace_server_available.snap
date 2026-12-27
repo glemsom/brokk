@@ -1,0 +1,68 @@
+---
+source: src/tui/trust_panel/tests.rs
+expression: text
+---
+                                                                                
+                                                  ╭────────────────────────────╮
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
+                                                  │          ◈ BROKK ◈         │
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
+                                                  │╭ SANDBOX POSTURE ─────────╮│
+                                                  ││🛡 BUBBLEWRAP (isolated)   ││
+                                                  ││Writable  workspace + tmp ││
+                                                  ││+ 1x                      ││
+                                                  │╰──────────────────────────╯│
+                                                  │                            │
+                                                  │╭ TELEMETRY · main ────────╮│
+                                                  ││Model  gpt-5              ││
+                                                  ││CONTEXT              27.6%││
+                                                  ││55.1k / 200.0k 144.9k free││
+                                                  ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+                                                  ││TURNS    14 / 50 · 36 left││
+                                                  ││▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱││
+                                                  ││cache 84%                 ││
+                                                  │╰──────────────────────────╯│
+                                                  │                            │
+                                                  │╭ SESSION ─────────────────╮│
+                                                  ││Git Branch  ⑂ feat/trust-p││
+                                                  ││Workspace   ⌂ project     ││
+                                                  ││Session GUID        [copy]││
+                                                  ││0192c1c4-407a-7d91-a3e8-7c││
+                                                  ││10f29bd401                ││
+                                                  ││Temp Path           [copy]││
+                                                  ││/home/user/.local/state/br││
+                                                  ││okk/sessions/0192c1c4-407a││
+                                                  ││-7d91-a3e8-7c10f29bd401   ││
+                                                  │╰──────────────────────────╯│
+                                                  │                            │
+                                                  │╭ INSTRUCTIONS ────────────╮│
+                                                  ││AGENTS.md [workspace]     ││
+                                                  ││                          ││
+                                                  ││                          ││
+                                                  │╰──────────────────────────╯│
+                                                  │                            │
+                                                  │╭ MCP SERVERS ─────────────╮│
+                                                  ││team                      ││
+                                                  ││  [workspace, untrusted]  ││
+                                                  ││  available               ││
+                                                  │╰──────────────────────────╯│
+                                                  │                            │
+                                                  │╭ SKILLS INVOKED ──────────╮│
+                                                  ││deploy [W]                ││
+                                                  ││review [U]                ││
+                                                  ││                          ││
+                                                  │╰──────────────────────────╯│
+                                                  │                            │
+                                                  ╰────────────────────────────╯

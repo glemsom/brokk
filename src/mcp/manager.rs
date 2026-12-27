@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -133,6 +134,26 @@ pub struct McpResolvedServer {
     pub shadowed_workspace: bool,
 }
 
+/// Availability of a configured MCP server for synchronous trust-rail reads.
+/// `Unknown` means resolution exists but the catalog has not been probed since
+/// the last configuration change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAvailability {
+    Available,
+    Unavailable(String),
+    Unknown,
+}
+
+/// One configured MCP server as shown by the trust rail: live resolution
+/// metadata plus the cached last-probed availability, without probing on read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpTrustEntry {
+    pub name: String,
+    pub provenance: McpProvenance,
+    pub availability: McpAvailability,
+    pub shadowed_workspace: bool,
+}
+
 /// Shared MCP server connection manager.
 pub struct McpManager {
     servers: RwLock<BTreeMap<String, Arc<ServerEntry>>>,
@@ -140,6 +161,10 @@ pub struct McpManager {
     timeout: Duration,
     probe_timeout: Duration,
     list_changed: Arc<Notify>,
+    /// Last completed catalog probe, keyed implicitly by server name within
+    /// the current resolution generation. Cleared on resolution changes.
+    catalog_snapshot: RwLock<Option<McpCatalog>>,
+    resolution_generation: AtomicU64,
 }
 
 impl Default for McpManager {
@@ -187,6 +212,8 @@ impl McpManager {
             timeout: timeout_from_env(),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
             list_changed: Arc::new(Notify::new()),
+            catalog_snapshot: RwLock::new(None),
+            resolution_generation: AtomicU64::new(0),
         }
     }
 
@@ -214,6 +241,8 @@ impl McpManager {
             timeout: timeout_from_env(),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
             list_changed: Arc::new(Notify::new()),
+            catalog_snapshot: RwLock::new(None),
+            resolution_generation: AtomicU64::new(0),
         }
     }
 
@@ -265,6 +294,53 @@ impl McpManager {
             .collect()
     }
 
+    /// Live resolved server metadata combined with the last-probed catalog
+    /// availability, for synchronous trust-rail rendering. Invalid workspace
+    /// entries are unavailable immediately; servers not yet probed since the
+    /// last configuration change report [`McpAvailability::Unknown`].
+    pub fn trust_servers(&self) -> Vec<McpTrustEntry> {
+        let snapshot = self
+            .catalog_snapshot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        self.resolved_servers()
+            .into_iter()
+            .map(|server| {
+                let availability = if let Some(reason) = server.invalid_reason {
+                    McpAvailability::Unavailable(format!(
+                        "invalid workspace .mcp.json entry: {reason}"
+                    ))
+                } else if let Some(entry) = snapshot.as_ref().and_then(|catalog| {
+                    catalog.servers.iter().find(|entry| {
+                        entry.name == server.name
+                            && entry.provenance == server.provenance
+                            && entry.shadowed_workspace == server.shadowed_workspace
+                    })
+                }) {
+                    if entry.available {
+                        McpAvailability::Available
+                    } else {
+                        McpAvailability::Unavailable(
+                            entry
+                                .unavailable_reason
+                                .clone()
+                                .unwrap_or_else(|| "unavailable".to_string()),
+                        )
+                    }
+                } else {
+                    McpAvailability::Unknown
+                };
+                McpTrustEntry {
+                    name: server.name,
+                    provenance: server.provenance,
+                    availability,
+                    shadowed_workspace: server.shadowed_workspace,
+                }
+            })
+            .collect()
+    }
+
     /// Closes every live connection and kills child processes.
     pub async fn shutdown(&self) {
         let entries: Vec<Arc<ServerEntry>> = self
@@ -306,6 +382,7 @@ impl McpManager {
             .servers
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = servers;
+        self.invalidate_catalog_snapshot();
     }
 
     /// Async workspace-aware reconfiguration: resolves first, so a file-level
@@ -347,7 +424,16 @@ impl McpManager {
             .workspace
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = workspace.map(Path::to_path_buf);
+        self.invalidate_catalog_snapshot();
         close_entries(old);
+    }
+
+    fn invalidate_catalog_snapshot(&self) {
+        self.resolution_generation.fetch_add(1, Ordering::SeqCst);
+        *self
+            .catalog_snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// Renders the catalog from synchronous code (settings save) using a
@@ -504,6 +590,7 @@ impl McpManager {
     /// timeout and builds the model-facing catalog. Probe failures mark that
     /// server unavailable; this never fails or blocks session startup for long.
     pub async fn catalog(&self) -> McpCatalog {
+        let generation = self.resolution_generation.load(Ordering::SeqCst);
         let entries: Vec<Arc<ServerEntry>> = self
             .servers
             .read()
@@ -538,7 +625,14 @@ impl McpManager {
             catalog_entry
         }))
         .await;
-        McpCatalog { servers }
+        let catalog = McpCatalog { servers };
+        if self.resolution_generation.load(Ordering::SeqCst) == generation {
+            *self
+                .catalog_snapshot
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(catalog.clone());
+        }
+        catalog
     }
 
     /// Returns full tool definitions for a server, or one tool definition.

@@ -14,6 +14,7 @@ fn info(posture: &str) -> TrustInfo {
         workspace: PathBuf::from("/work"),
         git_branch: "main".to_string(),
         instructions: Vec::new(),
+        mcp_servers: Vec::new(),
         writable_paths: vec![PathBuf::from("/work"), PathBuf::from("/tmp/brokk/018f0a2c")],
         telemetry: TabTelemetry {
             model: "gpt-5".to_string(),
@@ -1029,6 +1030,205 @@ fn rail_snapshot_180x50_empty() {
 #[test]
 fn rail_snapshot_180x50_populated() {
     insta::assert_snapshot!("rail_180x50_populated", draw(&populated(), 180, 50));
+}
+
+fn mcp_entry(
+    name: &str,
+    provenance: McpProvenance,
+    availability: McpAvailability,
+    shadowed_workspace: bool,
+) -> McpTrustEntry {
+    McpTrustEntry {
+        name: name.to_string(),
+        provenance,
+        availability,
+        shadowed_workspace,
+    }
+}
+
+fn with_mcp(servers: Vec<McpTrustEntry>) -> TrustInfo {
+    let mut info = populated();
+    info.mcp_servers = servers;
+    info
+}
+
+#[test]
+fn rail_snapshot_mcp_user_server_available() {
+    let info = with_mcp(vec![mcp_entry(
+        "docs",
+        McpProvenance::User,
+        McpAvailability::Available,
+        false,
+    )]);
+    let text = draw(&info, 80, 70);
+    assert!(text.contains("MCP SERVERS"), "{text}");
+    assert!(text.contains("docs"), "{text}");
+    assert!(text.contains("[user]"), "{text}");
+    assert!(text.contains("available"), "{text}");
+    insta::assert_snapshot!("rail_mcp_user_server_available", text);
+}
+
+#[test]
+fn rail_snapshot_mcp_workspace_server_available() {
+    let info = with_mcp(vec![mcp_entry(
+        "team",
+        McpProvenance::Workspace,
+        McpAvailability::Available,
+        false,
+    )]);
+    let text = draw(&info, 80, 70);
+    assert!(text.contains("MCP SERVERS"), "{text}");
+    assert!(text.contains("team"), "{text}");
+    assert!(text.contains("workspace, untrusted"), "{text}");
+    assert!(text.contains("available"), "{text}");
+    insta::assert_snapshot!("rail_mcp_workspace_server_available", text);
+}
+
+#[test]
+fn rail_snapshot_mcp_unavailable_server_with_reason() {
+    let info = with_mcp(vec![mcp_entry(
+        "broken",
+        McpProvenance::User,
+        McpAvailability::Unavailable("spawn failed: python3 missing".to_string()),
+        false,
+    )]);
+    let text = draw(&info, 80, 70);
+    assert!(text.contains("MCP SERVERS"), "{text}");
+    assert!(text.contains("broken"), "{text}");
+    assert!(text.contains("unavailable"), "{text}");
+    assert!(text.contains("spawn failed"), "{text}");
+    insta::assert_snapshot!("rail_mcp_unavailable_server", text);
+}
+
+#[test]
+fn rail_snapshot_mcp_shadowed_workspace_collision() {
+    let info = with_mcp(vec![mcp_entry(
+        "team",
+        McpProvenance::User,
+        McpAvailability::Available,
+        true,
+    )]);
+    let text = draw(&info, 80, 70);
+    assert!(text.contains("MCP SERVERS"), "{text}");
+    assert!(text.contains("team [user] available"), "{text}");
+    assert!(text.contains("shadows workspace,"), "{text}");
+    assert!(text.contains("untrusted entry"), "{text}");
+    insta::assert_snapshot!("rail_mcp_shadowed_collision", text);
+}
+
+#[test]
+fn rail_snapshot_mcp_shadowed_collision_wide() {
+    let info = with_mcp(vec![mcp_entry(
+        "team",
+        McpProvenance::User,
+        McpAvailability::Available,
+        true,
+    )]);
+    let text = draw(&info, 180, 60);
+    assert!(
+        text.contains("↳ shadows workspace, untrusted entry"),
+        "{text}"
+    );
+    insta::assert_snapshot!("rail_mcp_shadowed_collision_wide", text);
+}
+
+#[test]
+fn rail_snapshot_mcp_empty_unconfigured_omits_section() {
+    let info = info("bubblewrap");
+    let text = draw(&info, 80, 70);
+    assert!(!text.contains("MCP SERVERS"), "{text}");
+    assert!(!draw(&populated(), 80, 70).contains("MCP SERVERS"));
+    let rail = plan(Rect::new(0, 0, 40, 70), &info);
+    assert!(!rail.cards.iter().any(|card| card.key == KEY_MCP));
+    insta::assert_snapshot!("rail_mcp_empty_unconfigured", text);
+}
+
+#[test]
+fn mcp_card_plans_between_instructions_and_skills_without_overlap() {
+    let info = with_mcp(vec![
+        mcp_entry(
+            "docs",
+            McpProvenance::User,
+            McpAvailability::Available,
+            false,
+        ),
+        mcp_entry(
+            "team",
+            McpProvenance::Workspace,
+            McpAvailability::Unavailable("spawn failed".to_string()),
+            false,
+        ),
+        mcp_entry(
+            "shared",
+            McpProvenance::User,
+            McpAvailability::Available,
+            true,
+        ),
+    ]);
+    let area = Rect::new(4, 1, 40, 90);
+    let rail = plan(area, &info);
+    let keys: Vec<&str> = rail.cards.iter().map(|card| card.key).collect();
+    assert_eq!(
+        keys,
+        vec![
+            KEY_POSTURE,
+            KEY_TELEMETRY,
+            KEY_PROVENANCE,
+            KEY_INSTRUCTIONS,
+            KEY_MCP,
+            KEY_SKILLS
+        ]
+    );
+    for pair in rail.cards.windows(2) {
+        assert!(
+            pair[0].rect.bottom() <= pair[1].rect.y,
+            "{} overlaps {}",
+            pair[0].key,
+            pair[1].key
+        );
+    }
+    let mcp = rail
+        .cards
+        .iter()
+        .find(|card| card.key == KEY_MCP)
+        .expect("MCP card");
+    assert_eq!(
+        mcp.accent,
+        Rgba::from_color(theme::WARN).unwrap(),
+        "untrusted/unavailable MCP entries use the warning accent"
+    );
+}
+
+#[test]
+fn mcp_card_accent_is_healthy_for_available_user_servers_only() {
+    let user_only = with_mcp(vec![mcp_entry(
+        "docs",
+        McpProvenance::User,
+        McpAvailability::Available,
+        false,
+    )]);
+    let rail = plan(Rect::new(0, 0, 40, 90), &user_only);
+    let accent = rail
+        .cards
+        .iter()
+        .find(|card| card.key == KEY_MCP)
+        .expect("MCP card")
+        .accent;
+    assert_eq!(accent, Rgba::from_color(theme::HEALTHY).unwrap());
+}
+
+#[test]
+fn mcp_unknown_availability_falls_back_gracefully() {
+    let info = with_mcp(vec![mcp_entry(
+        "pending",
+        McpProvenance::User,
+        McpAvailability::Unknown,
+        false,
+    )]);
+    let text = draw(&info, 80, 70);
+    assert!(text.contains("MCP SERVERS"), "{text}");
+    assert!(text.contains("pending"), "{text}");
+    assert!(text.contains("unknown"), "{text}");
 }
 
 #[test]
