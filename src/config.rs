@@ -8,6 +8,7 @@
 //! [`ProviderConfig::api_key_env`], the *name* of the environment variable
 //! that holds the key.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,7 @@ pub struct Config {
     pub terminal: TerminalConfig,
     pub skills: SkillsConfig,
     pub instructions: InstructionsConfig,
+    pub mcp: McpConfig,
     pub subagent_auto_close: AutoCloseMode,
     /// Maximum number of subagent jobs allowed to run in parallel; local LLM
     /// setups with limited capacity may want a smaller value.
@@ -218,6 +220,106 @@ impl Default for InstructionsConfig {
     }
 }
 
+/// MCP bridge configuration. User servers are trusted by configuration;
+/// credentials are named via `env_from` and resolved only on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Master switch for configured MCP servers.
+    pub enabled: bool,
+    #[serde(deserialize_with = "deserialize_mcp_servers")]
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            servers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Transport used to reach an MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpServerTransport {
+    Stdio,
+}
+
+/// Short alias for the server transport enum.
+pub type McpTransport = McpServerTransport;
+
+/// One configured MCP server. Fields are transport-specific; unsupported
+/// fields fail config loading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    pub transport: McpServerTransport,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Host environment variable names resolved into the child environment.
+    /// Values, never names, stay out of config and logs.
+    #[serde(default)]
+    pub env_from: Vec<String>,
+}
+
+impl McpServerConfig {
+    fn validate(&self) -> std::result::Result<(), String> {
+        match self.transport {
+            McpServerTransport::Stdio => {
+                if self.command.trim().is_empty() {
+                    return Err("command must not be empty".to_string());
+                }
+                if self.command.contains('\0') {
+                    return Err("command must not contain NUL bytes".to_string());
+                }
+                if self.args.iter().any(|arg| arg.contains('\0')) {
+                    return Err("args must not contain NUL bytes".to_string());
+                }
+            }
+        }
+        for name in &self.env_from {
+            if name.is_empty()
+                || name.contains('=')
+                || name.contains('\0')
+                || name.chars().any(char::is_whitespace)
+            {
+                return Err(format!(
+                    "env_from entry {name:?} is not a valid environment variable name"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_mcp_servers<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, McpServerConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    let raw = BTreeMap::<String, toml::Value>::deserialize(deserializer)?;
+    let mut servers = BTreeMap::new();
+    for (name, value) in raw {
+        if name.trim().is_empty() {
+            return Err(D::Error::custom("mcp server name must not be empty"));
+        }
+        let config: McpServerConfig = value
+            .try_into()
+            .map_err(|error| D::Error::custom(format!("mcp server {name:?}: {error}")))?;
+        config
+            .validate()
+            .map_err(|message| D::Error::custom(format!("mcp server {name:?}: {message}")))?;
+        servers.insert(name, config);
+    }
+    Ok(servers)
+}
+
 /// Automatic closing policy for settled subagent tabs.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -279,6 +381,7 @@ impl Default for Config {
             terminal: TerminalConfig::default(),
             skills: SkillsConfig::default(),
             instructions: InstructionsConfig::default(),
+            mcp: McpConfig::default(),
             subagent_auto_close: AutoCloseMode::default(),
             subagent_max_concurrent_jobs: 4,
         }
@@ -571,6 +674,7 @@ notifications = false
             },
             skills: SkillsConfig { enabled: false },
             instructions: InstructionsConfig { enabled: false },
+            mcp: McpConfig::default(),
             subagent_auto_close: AutoCloseMode::All,
             subagent_max_concurrent_jobs: 4,
         };
@@ -676,5 +780,79 @@ notifications = false
         }
 
         assert_eq!(loaded.session_turn_cap, 7);
+    }
+
+    #[test]
+    fn mcp_defaults_and_missing_section_load_cleanly() {
+        let config = Config::default();
+        assert!(config.mcp.enabled);
+        assert!(config.mcp.servers.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-mcp.toml");
+        std::fs::write(&path, "[provider]\nmodel = \"m\"\n").unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert!(loaded.mcp.enabled);
+        assert!(loaded.mcp.servers.is_empty());
+    }
+
+    #[test]
+    fn mcp_stdio_server_round_trips_and_uses_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.toml");
+        std::fs::write(
+            &path,
+            r#"
+[mcp]
+enabled = true
+
+[mcp.servers.docs]
+transport = "stdio"
+command = "python3"
+args = ["server.py"]
+env_from = ["DOCS_TOKEN"]
+"#,
+        )
+        .unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        let server = loaded.mcp.servers.get("docs").unwrap();
+        assert_eq!(server.transport, McpServerTransport::Stdio);
+        assert_eq!(server.command, "python3");
+        assert_eq!(server.args, vec!["server.py"]);
+        assert_eq!(server.env_from, vec!["DOCS_TOKEN"]);
+
+        loaded.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path).unwrap(), loaded);
+
+        std::fs::write(
+            &path,
+            r#"
+[mcp.servers.minimal]
+transport = "stdio"
+command = "true"
+"#,
+        )
+        .unwrap();
+        let minimal = Config::load_from(&path).unwrap();
+        let server = minimal.mcp.servers.get("minimal").unwrap();
+        assert!(server.args.is_empty());
+        assert!(server.env_from.is_empty());
+    }
+
+    #[test]
+    fn invalid_mcp_server_entry_names_the_offending_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad-mcp.toml");
+        for body in [
+            "[mcp.servers.broken]\ntransport = \"stdio\"\n",
+            "[mcp.servers.broken]\ncommand = \"x\"\n",
+            "[mcp.servers.broken]\ntransport = \"carrier-pigeon\"\ncommand = \"x\"\n",
+            "[mcp.servers.broken]\ntransport = \"stdio\"\ncommand = \"x\"\nenv_from = [\"BAD=NAME\"]\n",
+            "[mcp.servers.broken]\ntransport = \"stdio\"\ncommand = \"x\"\napi_key = \"literal-secret\"\n",
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let error = Config::load_from(&path).unwrap_err().to_string();
+            assert!(error.contains("broken"), "{body}: {error}");
+        }
     }
 }

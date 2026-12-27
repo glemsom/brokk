@@ -12,6 +12,9 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   ends, with validation and last-good recovery.
 - **Escape hatch** (`brokk ctl`) for host-side actions such as opening a file,
   desktop notifications, subagents, skill activation, and manual compaction.
+- **MCP bridge** (`brokk mcp`) for calling configured stdio MCP servers from the
+  sandbox through the same session socket, with JSON in/out and binary content
+  saved to session temp files.
 - **Project instructions and skills** via `AGENTS.md`, `CLAUDE.md`, and
   `.agents/skills/<name>/SKILL.md`.
 
@@ -89,6 +92,15 @@ enabled = true
 
 [instructions]
 enabled = true
+
+[mcp]
+enabled = true
+
+[mcp.servers.docs]
+transport = "stdio"
+command = "python3"
+args = ["/path/to/docs-mcp-server.py"]
+env_from = ["DOCS_TOKEN"]   # host env var names only; never literal values
 ```
 
 Key points:
@@ -113,6 +125,12 @@ Key points:
   silently dropped.
 - **`context_window`** is the token budget used for context gauges, the ~90%
   stop warning, and last-resort compaction.
+- **MCP servers** live under `[mcp.servers.<name>]` with
+  `transport = "stdio"`, `command`, optional `args`, and optional `env_from`
+  (host environment variable names resolved into the child by the host process,
+  never stored in config or logs). `[mcp] enabled = false` disables all
+  configured servers. Invalid entries fail config loading with an error naming
+  the server; existing configs without `[mcp]` use defaults.
 - **`subagent_auto_close`** is UI-only: `successful` closes settled subagent
   tabs whose turn completed without error or interruption; `all` also closes
   failed/cancelled ones. Main is never closed, and subagent jobs/answers stay
@@ -123,6 +141,9 @@ Key points:
 ```text
 brokk [--yolo-unsafe] [--config PATH] [--ssh-agent]
 brokk ctl <method> [args...]
+brokk mcp list [--server <name>]
+brokk mcp describe <server> [tool]
+brokk mcp call <server> <tool>
 ```
 
 - `--yolo-unsafe` opts out of Bubblewrap for the whole session and runs `bash`
@@ -131,6 +152,8 @@ brokk ctl <method> [args...]
 - `--ssh-agent` forwards the host SSH agent into the sandbox for this session,
   in addition to `sandbox.forward_ssh_agent`.
 - `brokk ctl --list` and `brokk ctl --help` document the escape-hatch methods.
+- `brokk mcp --list` and `brokk mcp --help` document the MCP bridge commands
+  and exit codes.
 
 ## Using the TUI
 
@@ -291,6 +314,41 @@ up to the bash call timeout; Esc cancels the wait, not the job. A failed job's
 wait exits 1 with its failure message. `brokk ctl skill` and `brokk ctl compact`
 operate on the calling session (main or subagent) and its own tab.
 
+## MCP bridge: `brokk mcp`
+
+`brokk mcp` is the host-side bridge to configured MCP servers. Like `brokk ctl`
+it is stateless: it loads no config, creates no session or sandbox, and works
+inside Bubblewrap with only `BROKK_SOCK` pointing at the running session.
+
+```text
+brokk mcp list [--server <name>]      # servers, availability, tool summaries
+brokk mcp describe <server> [tool]    # full JSON schemas on demand
+brokk mcp call <server> <tool>        # JSON args on stdin, normalized JSON out
+```
+
+`call` reads one JSON object from stdin (empty stdin means `{}`), sends one
+request over the session socket, and prints exactly one normalized JSON value.
+Text content and `structuredContent` stay JSON. Image/audio/resource binary
+blocks are decoded by the host into `<session-temp>/mcp/` files and replaced in
+the JSON with a `"path"` reference; raw base64 is never printed. `tools/list` is
+paginated; server failures/timeouts mark a server unavailable or return an
+error instead of crashing the session.
+
+Exit codes extend `brokk ctl` by one: `0` ok; `1` MCP protocol error, timeout,
+unavailable server, or tool `isError` (secret-free message on stderr); `2` bad
+usage (including invalid/non-object stdin JSON); `3` harness unreachable
+(missing/nonexistent `BROKK_SOCK` or transport failure); `4` unknown server or
+tool (stderr points at `brokk mcp list` / `describe`).
+
+Security caveats: user config is the trust boundary for configured servers.
+The host resolves only the host environment variable names listed in
+`env_from` into the child (alongside a fixed base environment) and kills a
+server connection when the host exits. Credentials are never written to config,
+stdout, stderr, or logs, and server stderr is drained without being logged or
+treated as protocol. Calling or timing out a client cancels the in-flight MCP
+request on the host with `notifications/cancelled` while keeping the server
+connection reusable. Workspace-provided `.mcp.json` servers are not enabled yet.
+
 ## Files and logs
 
 - Session directory: `~/.local/state/brokk/sessions/<guid>` (respecting
@@ -302,6 +360,7 @@ operate on the calling session (main or subagent) and its own tab.
   - `context.last-good.json`, `context.codec.json`, `context.archive-<id>.json`
     — recovery and codec artifacts.
   - `attachments/` — normalized uploaded images.
+  - `mcp/` — normalized binary content blocks returned by MCP tools.
   - `output/` — captured tool output files.
   - `brokk.sock` — per-session escape-hatch socket.
   - `skills.json` — per-session skill activation state.

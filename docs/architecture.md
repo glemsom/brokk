@@ -63,6 +63,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
+| `src/mcp/` | host-side MCP bridge: config resolution, session-lived server manager, stdio transport (HTTP-ready transport seam), JSON-RPC connection/cancellation, result normalization, catalog/list projections, `McpCtl` handler, and `brokk mcp` CLI framing |
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, terminal ownership, and shell-local state transitions (settings application/persistence, subagent bridge routing, queued-message dispatch, and executing the event applier's `EventEffects`). `mod tests` starts at ~line 3456; read the code above it |
 | `src/tui/frame.rs` | per-frame render output (`FrameOutput`): layout, hitboxes, copy rows, inline image blocks, chrome hints, zoom geometry, and the composed interaction registry; `render` replaces it atomically each frame |
@@ -142,6 +143,7 @@ pub struct Config {
     pub terminal: TerminalConfig,
     pub skills: SkillsConfig,
     pub instructions: InstructionsConfig,
+    pub mcp: McpConfig,
     pub subagent_auto_close: AutoCloseMode, // Off | Successful | All
     pub subagent_max_concurrent_jobs: usize, // default 4; parallel subagent job cap
 }
@@ -179,6 +181,17 @@ pub struct TerminalConfig {
 pub enum GraphicsMode { Auto, Off }   // serde snake_case
 pub struct SkillsConfig { pub enabled: bool }  // default true
 pub struct InstructionsConfig { pub enabled: bool }  // default true
+
+pub struct McpConfig {
+    pub enabled: bool,                                     // default true
+    pub servers: BTreeMap<String, McpServerConfig>,        // default empty
+}
+pub struct McpServerConfig {
+    pub transport: McpServerTransport,                     // Stdio = "stdio"
+    pub command: String,
+    pub args: Vec<String>,                                 // default empty
+    pub env_from: Vec<String>,                             // host env var names only
+}
 ```
 
 `manage_colors = false` keeps the terminal's own default foreground/background
@@ -199,6 +212,14 @@ UI-only policy: the `SubagentManager` keeps every job and answer.
 `subagent_max_concurrent_jobs` caps how many subagent jobs may run in
 parallel (default 4); lower it when serving from a capacity-limited local
 model. A spawn past the cap is a method error naming the current count.
+
+MCP server entries live under `[mcp.servers.<name>]` with
+`transport = "stdio"`, `command`, optional `args`, and optional `env_from`
+(environment variable names resolved only on the host into the child
+environment). Missing `[mcp]` keys load defaults (`enabled = true`, no
+servers), config round-trips preserve entries, and an invalid entry fails
+config loading with an error naming the offending server. Literal secrets are
+never stored in config or logs.
 
 `Config::load()` reads `~/.config/brokk/config.toml` (respecting the
 `BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
@@ -2615,10 +2636,18 @@ cannot cover it.
   `{"v":1,"ok":true,"result":...}` or `{"v":1,"ok":false,"error":"..."}`.
   The server accepts one request per connection and rejects connections from a
   different uid.
-- Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable.
+- Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable;
+  `brokk mcp` adds 4 for unknown server/tool. Errors that should map to exit 4
+  carry the additive response field `"error_kind":"not_found"`; ordinary
+  method errors keep the original envelope unchanged.
 - `brokk ctl --list` and `--help` self-document.
 - Methods: `open_in_browser`, `notify`, `subagent` (spawn/wait/status),
-  `skill`, `compact`.
+  `skill`, `compact`, plus the MCP bridge methods `mcp_call`, `mcp_list`,
+  `mcp_describe`.
+- The server cancels an in-flight handler future when the client disconnects
+  (drops the future without replying), so killing `brokk mcp call` sends MCP
+  `notifications/cancelled` for the in-flight request id and leaves the
+  connection usable for subsequent calls.
 - `SubagentManagerParams.handler_factory: Arc<dyn Fn(&Session) -> Arc<dyn CtlHandler> + Send + Sync>`
   builds a base handler bound to each subagent's own `Session` (so `brokk ctl
   skill` records in that subagent's transcript and uses that subagent's
@@ -2656,6 +2685,64 @@ cannot cover it.
 - `subagent --wait` blocks up to the bash call timeout; Esc kills the wait,
   not the job. A failed job's wait is a method error (exit 1) carrying the
   failure message, never a successful empty answer.
+
+### MCP bridge
+
+- `brokk mcp` is a stateless client like `brokk ctl`: it loads no config,
+  creates no session or sandbox, reads `BROKK_SOCK`, and works inside
+  Bubblewrap with only the session socket.
+- CLI:
+  - `brokk mcp call <server> <tool>` reads one JSON object from stdin
+    (empty/whitespace stdin means `{}`); invalid JSON or a non-object is bad
+    usage (exit 2). It prints exactly one normalized JSON value to stdout.
+  - `brokk mcp list [--server <name>]` prints `{"servers":[...]}` with name,
+    transport, provenance (`user`), availability, error, and compact tool
+    summaries. Server spawn/list failures mark that server unavailable without
+    failing `list`.
+  - `brokk mcp describe <server> [tool]` prints full tool definitions (or one
+    tool) from live `tools/list`.
+  - `brokk mcp --help` and `--list` document commands and exit codes.
+- Exit codes: `0` ok; `1` MCP protocol/transport error, timeout, unavailable
+  server, or tool `isError` (message on stderr); `2` bad usage; `3` harness
+  unreachable (missing/nonexistent socket/transport failure); `4` unknown
+  server or tool with an actionable stderr hint pointing at `brokk mcp list` /
+  `describe`.
+- Wire methods: `mcp_call {server,tool,arguments}`, `mcp_list {server?}`, and
+  `mcp_describe {server,tool?}`. `McpCtl` wraps the other ctl handlers per
+  session (supplying that session's temp directory) while main and subagents
+  share one `Arc<McpManager>`; `SkillCtl`, `CompactCtl`, `DepthLimited`, and
+  `SubagentCtl` delegate the MCP methods.
+- Server lifecycle: stdio servers spawn lazily on first `list`/`describe`/`call`
+  and stay connected for the host session. Spawn failure, process crash/EOF, or
+  a timeout is reported as unavailable/protocol error and never panics; a dead
+  connection is replaced on the next call. The manager also exposes a
+  `tools/list_changed` notification hook and config replacement seam for later
+  catalog work.
+- Protocol: newline-delimited JSON-RPC 2.0 over stdin/stdout. The client sends
+  `initialize` (protocol version `2025-03-26`, client info `brokk`),
+  `notifications/initialized`, `tools/list` (following `nextCursor`), and
+  `tools/call`. Server `sampling/createMessage`, `elicitation/create`, and any
+  other server-initiated request are declined with a JSON-RPC error
+  (`-32601`); unknown notifications are ignored. Server stderr is drained and
+  discarded, never treated as protocol output or logged.
+- Cancellation/timeout: every request has a per-call timeout (default 30s;
+  injectable on `McpManager` and overridable for tests via
+  `BROKK_MCP_TIMEOUT_MS`/`BROKK_MCP_TIMEOUT_SECS`). Dropping or timing out an
+  in-flight request sends `notifications/cancelled` with its `requestId`,
+  removes the pending entry, and keeps the connection alive.
+- Result normalization: `tools/call` results keep `content` text blocks,
+  `structuredContent`, and other fields as JSON. Image/audio `data` base64 and
+  `resource.blob` base64 are decoded and written under `<session>/mcp/`
+  (unique filename with a MIME-derived extension) and replaced by a `"path"`
+  field; raw base64 is never printed. Invalid base64 or malformed content is a
+  method error that does not echo the payload. `isError: true` becomes a method
+  error on stderr (exit 1).
+- Security: user config is the trust boundary for user MCP servers. Stdio
+  children receive a fixed base environment (`PATH`, `HOME`, user/locale/temp
+  vars) plus only the host variables named in `env_from`; env values and
+  server stderr are never included in output, errors, or logs. Unknown
+  server/tool errors and config errors are secret-free. Workspace `.mcp.json`
+  servers are out of scope for this ticket.
 
 ### prompt and skills
 
@@ -2901,6 +2988,13 @@ busy glow.
 - `brokk` CLI startup/help/non-TTY/malformed-config paths via `assert_cmd`.
 - `brokk ctl` CLI via `assert_cmd` (exit codes, method list, skill activation
   payload snapshot).
+- `brokk mcp` CLI via `assert_cmd` against the real `CtlServer` + shared
+  `McpManager` + fixture stdio MCP server script (`tests/fixtures/mcp_server.py`):
+  call/list/describe, JSON stdin and empty stdin, exit codes 0–4, binary block
+  normalization under session temp, client-kill and timeout cancellation
+  observed by the fixture, server crash/respawn and failed spawn containment,
+  `isError`, `env_from` resolution without secret leakage, sampling decline,
+  and stateless operation with a broken config.
 - bash execution/output capture (inline boundary, pointer, 64 MiB cap).
 - sandbox argv and real bwrap runs where available.
 - D-Bus proxy behavior against an in-process fake host bus
