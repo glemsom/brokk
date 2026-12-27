@@ -63,6 +63,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
+| `src/mcp/` | host-side MCP bridge: config resolution, session-lived server manager, stdio and streamable-HTTP transports, JSON-RPC connection/cancellation, result normalization, startup parallel catalog probe and bounded model-facing catalog model/renderer (`catalog.rs`), list/describe projections, `McpCtl` handler, and `brokk mcp` CLI framing |
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, terminal ownership, and shell-local state transitions (settings application/persistence, subagent bridge routing, queued-message dispatch, and executing the event applier's `EventEffects`). `mod tests` starts at ~line 3456; read the code above it |
 | `src/tui/frame.rs` | per-frame render output (`FrameOutput`): layout, hitboxes, copy rows, inline image blocks, chrome hints, zoom geometry, and the composed interaction registry; `render` replaces it atomically each frame |
@@ -76,7 +77,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/autocomplete.rs` | `@` file/folder autocomplete for the composer |
 | `src/tui/selection.rs` | drag-selection over the transcript and plain-text extraction |
 | `src/tui/settings.rs` | settings overlay for non-secret configuration |
-| `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, provenance, instructions, skills, face image |
+| `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, provenance, instructions, MCP servers, skills, face image |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/pixel.rs` | pixel-chrome choreography: capabilities, resolved pixel mode, chrome and inline controllers, and the per-frame plan/revalidate/flush ordering |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan. `mod tests` starts at ~line 1968 |
@@ -142,6 +143,7 @@ pub struct Config {
     pub terminal: TerminalConfig,
     pub skills: SkillsConfig,
     pub instructions: InstructionsConfig,
+    pub mcp: McpConfig,
     pub subagent_auto_close: AutoCloseMode, // Off | Successful | All
     pub subagent_max_concurrent_jobs: usize, // default 4; parallel subagent job cap
 }
@@ -179,6 +181,21 @@ pub struct TerminalConfig {
 pub enum GraphicsMode { Auto, Off }   // serde snake_case
 pub struct SkillsConfig { pub enabled: bool }  // default true
 pub struct InstructionsConfig { pub enabled: bool }  // default true
+
+pub struct McpConfig {
+    pub enabled: bool,                                     // default true
+    pub workspace_servers: bool,                           // default false; untrusted .mcp.json
+    pub servers: BTreeMap<String, McpServerConfig>,        // default empty
+}
+pub struct McpServerConfig {
+    pub transport: McpServerTransport,                     // Stdio = "stdio" | Http = "http"
+    pub command: String,                                   // stdio only
+    pub args: Vec<String>,                                 // stdio only; default empty
+    pub env_from: Vec<String>,                             // stdio only; host env var names
+    pub url: Option<String>,                               // http only
+    pub bearer_token_env: Option<String>,                  // http only; env var name
+    pub timeout_secs: Option<u64>,                         // optional per-server timeout; > 0
+}
 ```
 
 `manage_colors = false` keeps the terminal's own default foreground/background
@@ -199,6 +216,45 @@ UI-only policy: the `SubagentManager` keeps every job and answer.
 `subagent_max_concurrent_jobs` caps how many subagent jobs may run in
 parallel (default 4); lower it when serving from a capacity-limited local
 model. A spawn past the cap is a method error naming the current count.
+
+MCP server entries live under `[mcp.servers.<name>]`. Stdio entries use
+`transport = "stdio"`, `command`, optional `args`, and optional `env_from`
+(environment variable names resolved only on the host into the child
+environment). HTTP entries use `transport = "http"`, `url` (an `http://` or
+`https://` endpoint), and optional `bearer_token_env` (the host environment
+variable name holding a bearer token; the value is resolved on the host at
+connection time and never stored). Both transports accept optional
+`timeout_secs` (a positive integer overriding the manager's default 30 s
+timeout for that server's connection and calls; `0` is rejected and the field
+is omitted when unset). Transport-specific fields on the wrong
+transport, missing/invalid URLs, invalid environment-variable names, and
+malformed entries fail config loading with an error naming the offending
+server. URL credentials are rejected and error messages never echo URL
+userinfo/query secrets. Missing `[mcp]` keys load defaults (`enabled = true`,
+`workspace_servers = false`, no servers); config round-trips preserve entries.
+Literal secrets are never stored in config or logs.
+
+The workspace root may also ship a standard `.mcp.json` with an
+`mcpServers` object. It is ignored entirely (not read, listed, spawned, or
+callable) unless both `[mcp] enabled` and `[mcp] workspace_servers` are true.
+Supported entries are stdio (`command`, optional string `args`, optional
+literal string `env` map, optional `type = "stdio"`) and streamable HTTP
+(`url`, optional `type = "http"`); unknown fields such as HTTP headers or
+host auth variables are rejected (and the standard shape has no
+`timeout_secs` field). Workspace values are literal: `${VAR}`
+references are not expanded, no host environment variables are inherited, and
+only the file's literal `env` values reach the child (the executable is still
+looked up on host `PATH` without passing `PATH` into the child). Workspace
+HTTP servers never read host bearer-token variables. On a name collision the
+user-config server wins and remains the target for `describe`/`call`; the
+shadowed workspace entry is logged via `tracing::warn` (server name only) and
+stays visible both as `shadowed_workspace` metadata on the winning user entry
+and as an explicit unavailable `workspace, untrusted` entry (with a
+`shadowed by user-configured server` reason) in listings, the catalog, and the
+trust rail rather than silently disappearing. Invalid entries in an otherwise valid file become
+unavailable servers with server-named errors; a malformed file is logged and
+does not abort startup or hide user servers, while a settings save that turns
+the toggle on surfaces the file error and keeps the settings pane open.
 
 `Config::load()` reads `~/.config/brokk/config.toml` (respecting the
 `BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
@@ -1047,8 +1103,9 @@ pub struct AgentParams {
     pub sandbox: Arc<Sandbox>,
     pub session: Session,
     pub config: Arc<RwLock<Config>>,       // turn cap + provider/model/context_window
-    pub initial_context: String,           // one harness-generated message: instructions + catalog
-    pub skills_catalog: String,            // catalog already delivered in initial_context
+    pub initial_context: String,           // one harness-generated message: instructions + skills/MCP catalogs
+    pub skills_catalog: String,            // skills catalog already delivered in initial_context
+    pub mcp_catalog: String,               // MCP catalog section already delivered in initial_context (blank normalizes to the none-enabled note)
 }
 
 pub enum AgentEvent {
@@ -1090,6 +1147,7 @@ impl AgentRuntime {
     pub fn set_system_prompt(&self, prompt: impl Into<String>);
     pub fn system_prompt(&self) -> String;
     pub fn set_skill_catalog(&self, catalog: impl Into<String>);
+    pub fn set_mcp_catalog(&self, catalog: impl Into<String>);
     pub fn inject_user_message(&self, content: impl Into<String>);
     pub fn history(&self) -> Vec<ChatMessage>;
     /// Agent turns (provider requests) started by this runtime.
@@ -1118,16 +1176,21 @@ The turn (started by the user prompt) snapshots the provider config (including
 the provider once, so a settings change applies only to the next turn, never
 between agent turns in the current one. `inject_user_message` adds a skill body as its own context
 message without recreating the runtime. `set_system_prompt` is reserved for
-explicit workspace/sandbox/profile changes; skill catalog changes never rewrite
-the stable system prompt. Each runtime tracks the catalog delivered in its
-initial context and the latest catalog observed via `set_skill_catalog` (called
-by the TUI after a rescan and at each new turn). At the next turn boundary,
-before the new user prompt, the runtime appends one compact `Role::System`
-harness note via `prompt::catalog_update_note` only if the catalog differs from
-the last delivered one. The note is model context only, never a UI block or
-audit transcript event; an in-flight prompt is never mutated, unchanged
-catalogs produce no note, and each runtime (main or subagent) has independent
-delivered/current catalog state.
+explicit workspace/sandbox/profile changes; skill and MCP catalog changes never
+rewrite the stable system prompt or the initial context message. Each runtime
+tracks both catalogs delivered in its initial context and the latest observed
+values via `set_skill_catalog` and `set_mcp_catalog` (both called by the TUI at
+each new turn/compaction boundary and after rescans or host refreshes). Empty
+or whitespace-only MCP catalogs normalize to the explicit none-enabled render,
+matching `initial_context`. At the next turn boundary, before the new user
+prompt, the runtime appends an independent compact `Role::System` harness note
+via `prompt::catalog_update_note` (skills) or
+`prompt::mcp_catalog_update_note` (MCP) only for each catalog that differs from
+its last delivered value; when both changed, both notes are appended once in
+that order. Notes are model context only, never UI blocks or audit transcript
+events; an in-flight prompt is never mutated, unchanged catalogs produce no
+note, and each runtime (main or subagent) has independent delivered/current
+state for each catalog.
 
 Each runtime delegates its session's editable working context to
 `src/working_context.rs`, which owns the files, bookkeeping, and model-edit
@@ -1649,6 +1712,9 @@ pub struct TuiDeps {
     pub compact_requests: Option<mpsc::UnboundedReceiver<CompactRequest>>,
     pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this; subagent manager shares it
     pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
+    pub mcp_catalog: String,               // rendered MCP catalog snapshot; blank = explicit none-enabled note
+    pub mcp_manager: Option<Arc<McpManager>>, // shared manager; settings save re-resolves it
+    pub mcp_catalog_updates: Option<mpsc::UnboundedReceiver<String>>, // host list_changed refresh snapshots; None in tests
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
 }
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
@@ -1742,9 +1808,14 @@ The TUI owns:
   time when available (the flaky last-turn row is not
   rendered); provenance shows the tab's own
   session GUID/temp with copy affordances alongside the shared workspace and git
-  branch; the skills card lists that tab's invocations with U/W. Posture,
-  writable paths, and project instructions stay session-wide. Wide rails place
-  the two gauges side by side; short rails fall back to inline meters.
+  branch; the MCP servers card lists every configured/active server with its
+  `[user]` / `[workspace, untrusted]` provenance, availability status or short
+  unavailable reason, a shadowed-workspace marker on the winning user server,
+  and an explicit unavailable workspace row when a user server wins a name
+  collision; the skills card lists that tab's invocations with U/W.
+  Posture, writable paths, project instructions, and MCP servers stay
+  session-wide. Wide rails place the two gauges side by side; short rails fall
+  back to inline meters.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
   busy queue chip; Enter sends. A row of image chips (type, size, remove with
   Ctrl+X) appears above the composer while attachments are pending; the busy
@@ -2076,7 +2147,10 @@ face and text) with the elevated fill one step above the trust card, a
 small contact shadow, one-cell bleed, one-cell inset, and `clip = Some(trust)` so
 the micro-card light never leaves the rail. Keys are stable
 (`rail:posture`, `rail:telemetry`, `rail:provenance`, `rail:instructions`,
-`rail:skills`). The
+`rail:mcp`, `rail:skills`). The `rail:mcp` card is planned only when MCP
+servers are configured/active (after instructions, before skills), so an
+unconfigured session adds no empty card and existing empty-rail snapshots stay
+unchanged. The
 bordered block still computes the section's inner rectangle, so in pixel mode
 only the top border row is replaced by a typographic header (accent dot +
 muted label); every value and gauge keeps the exact text-mode row and column.
@@ -2615,17 +2689,31 @@ cannot cover it.
   `{"v":1,"ok":true,"result":...}` or `{"v":1,"ok":false,"error":"..."}`.
   The server accepts one request per connection and rejects connections from a
   different uid.
-- Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable.
+- Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable;
+  `brokk mcp` adds 4 for unknown server/tool. Errors that should map to exit 4
+  carry the additive response field `"error_kind":"not_found"`; ordinary
+  method errors keep the original envelope unchanged.
 - `brokk ctl --list` and `--help` self-document.
 - Methods: `open_in_browser`, `notify`, `subagent` (spawn/wait/status),
-  `skill`, `compact`.
+  `skill`, `compact`, plus the MCP bridge methods `mcp_call`, `mcp_list`,
+  `mcp_describe`.
+- The server cancels an in-flight handler future when the client disconnects
+  (drops the future without replying), so killing `brokk mcp call` sends MCP
+  `notifications/cancelled` for the in-flight request id and leaves the
+  connection usable for subsequent calls.
 - `SubagentManagerParams.handler_factory: Arc<dyn Fn(&Session) -> Arc<dyn CtlHandler> + Send + Sync>`
   builds a base handler bound to each subagent's own `Session` (so `brokk ctl
   skill` records in that subagent's transcript and uses that subagent's
   activation set, and `brokk ctl compact` targets that subagent's tab);
-  `DepthLimited` wraps it. The main handler is
-  `SubagentCtl::new(SkillCtl::new(CompactCtl::new(HostCtl), ...), manager)`, and
-  the per-subagent factory builds `SkillCtl::new(CompactCtl::new(HostCtl), ...)`.
+  `DepthLimited` wraps it. The main handler is `SubagentCtl` (owning subagent
+  methods) wrapping a base of `McpCtl(SkillCtl(CompactCtl(HostCtl)))`; the
+  per-subagent factory builds the
+  same `McpCtl(SkillCtl(CompactCtl(HostCtl)))` chain bound to that subagent's
+  `Session`, with the *same* `Arc<McpManager>` as main. Each `McpCtl` supplies
+  only its calling session's temp directory for binary normalization while
+  reusing the shared manager's connections. `SkillCtl`, `CompactCtl`,
+  `DepthLimited`, and `SubagentCtl` all forward the MCP methods so subagent
+  sockets reach the shared manager without bypassing the depth cap.
   Main and subagent `SkillCtl` handlers each carry a notifier tagged with their
   session id, feeding the TUI's per-tab skills; each `CompactCtl` carries its
   session id and forwards `compact` over the shared TUI request channel. The
@@ -2644,8 +2732,18 @@ cannot cover it.
   each spawn reads the current catalog for its initial context, while existing
   subagent runtimes in TUI tabs receive the rescan catalog through
   `set_skill_catalog` and deliver an independent update note at their next turn
-  boundary. The server for a subagent's socket rejects `subagent` (depth 1).
-  At most `subagent_max_concurrent_jobs` (default 4) run in parallel.
+  boundary. Likewise, live main and subagent runtimes receive MCP catalog
+  refreshes through `set_mcp_catalog`; each spawn also reads the shared MCP
+  manager's cached last-probed catalog snapshot (`catalog_snapshot_text()`,
+  the same `McpCatalog::render()` path as main) for its initial context, so a
+  subagent spawned after a settings save/workspace-toggle reconfigure and
+  catalog refresh sees the updated resolution and catalog, and a toggle-off
+  spawn sees the explicit no-servers-enabled note. `SubagentManagerParams`
+  carries the shared `Arc<McpManager>` (`mcp_manager: Option<...>`) plus a
+  static `mcp_catalog` fallback for tests/consumers without a manager (used
+  before the first probe as well). The server for a subagent's socket rejects
+  `subagent` (depth 1). At most `subagent_max_concurrent_jobs` (default 4) run
+  in parallel.
 - `subagent --name <title> --prompt <p>` lets the model supply a short
   user-facing job title; `--name` requires `--prompt` and is omitted from the
   wire params when absent. The manager normalizes a supplied title (first
@@ -2656,6 +2754,188 @@ cannot cover it.
 - `subagent --wait` blocks up to the bash call timeout; Esc kills the wait,
   not the job. A failed job's wait is a method error (exit 1) carrying the
   failure message, never a successful empty answer.
+
+### MCP bridge
+
+- `brokk mcp` is a stateless client like `brokk ctl`: it loads no config,
+  creates no session or sandbox, reads `BROKK_SOCK`, and works inside
+  Bubblewrap with only the session socket.
+- CLI:
+  - `brokk mcp call <server> <tool>` reads one JSON object from stdin
+    (empty/whitespace stdin means `{}`); invalid JSON or a non-object is bad
+    usage (exit 2). It prints exactly one normalized JSON value to stdout.
+  - `brokk mcp list [--server <name>]` prints `{"servers":[...]}` with name,
+    transport, provenance (`user` or `workspace, untrusted`), availability,
+    error, optional `shadowed_workspace` marker on a winning user entry, and
+    compact tool summaries (tool name plus a one-line description). A shadowed
+    workspace collision also emits an explicit unavailable
+    `workspace, untrusted` entry with a `shadowed by user-configured server`
+    reason. Full input schemas are never printed by `list`. `--server <name>` restricts to one configured
+    server; an unknown server is exit 4. Server spawn/list failures mark that
+    server unavailable with an error reason without failing `list` (exit 0).
+  - `brokk mcp describe <server> [tool]` prints full tool definitions (or one
+    tool) with descriptions and JSON input schemas from live `tools/list`.
+    An unavailable server is a method error (exit 1), never a panic; an
+    unknown server or tool is exit 4.
+  - `brokk mcp --help` and `--list` document commands and exit codes.
+- Exit codes: `0` ok; `1` MCP protocol/transport error, timeout, unavailable
+  server, or tool `isError` (message on stderr); `2` bad usage; `3` harness
+  unreachable (missing/nonexistent socket/transport failure); `4` unknown
+  server or tool with an actionable stderr hint pointing at `brokk mcp list` /
+  `describe`.
+- Wire methods: `mcp_call {server,tool,arguments}`, `mcp_list {server?}`, and
+  `mcp_describe {server,tool?}`. `McpCtl` wraps the other ctl handlers per
+  session (supplying that session's temp directory) while main and subagents
+  share one `Arc<McpManager>`; `SkillCtl`, `CompactCtl`, `DepthLimited`, and
+  `SubagentCtl` delegate the MCP methods. Each session keeps its own socket,
+  session temp directory (binary normalization lands under that session's
+  `mcp/`), activation set, and runtime state; the shared manager owns the
+  server connections, so calling the same server from main and subagent
+  sockets reuses one live connection/process instead of spawning a duplicate
+  and applies the same user/workspace trust resolution to both. A shared
+  server that is unavailable, crashes, times out, or returns a tool/JSON-RPC
+  error reports that failure normally on whichever socket called it (method
+  error / `brokk mcp` exit 1) and never affects unrelated sessions or servers;
+  the next call can reconnect without impacting other servers.
+- Server lifecycle: stdio servers spawn lazily and HTTP servers connect lazily
+  on first `list`/`describe`/`call`, then stay connected for the host session.
+  Spawn/connect failure, process crash/EOF, HTTP refusal/error status, or a
+  timeout is reported as unavailable/protocol error and never panics; a dead
+  connection is replaced on the next call. `list` reports each server's actual
+  `transport` (`"stdio"` or `"http"`, or `"unknown"` for an invalid entry).
+  Resolution combines user servers and, when enabled, workspace `.mcp.json`
+  entries; user servers win collisions and the shadowed workspace entry is
+  exposed both through `McpManager::resolved_servers()` (`shadowed_workspace`
+  on the winner, `shadowed_by_user` on the explicit unavailable workspace
+  entry) and as an explicit unavailable entry in listings, catalog headers,
+  and the trust rail. The manager stores the workspace root and exposes
+  construction and staged replacement seams (`from_config_with_workspace`,
+  `prepare_reconfigure_with_workspace` + `apply_prepared_reconfigure`,
+  `reconfigure_with_workspace`) plus the `tools/list_changed` notification
+  stream. Notifications are published on a
+  watch channel (`McpManager::subscribe_list_changed() ->
+  watch::Receiver<McpListChangedEvent>`, with a generation and originating
+  server) so a notification arriving while a consumer is busy is observed on
+  its next `changed()` instead of being lost; `refresh_catalog()` re-probes
+  and renders the bounded section. Startup construction logs workspace file
+  errors and continues with user servers; settings saves surface errors
+  without panicking. Reconfiguration swaps the server map and closes old
+  connections (in-flight calls receive a clean closed error; reader tasks are
+  aborted and child processes killed), and never panics on a stale connection.
+- Startup catalog: `main` probes every enabled server once after creating the
+  shared `McpManager`, via `McpManager::catalog()`, using `tools/list` in
+  parallel with a short per-server probe timeout (default 2 s, injectable with
+  `with_probe_timeout`). Probe failure or timeout marks only that server
+  unavailable with a short secret-free reason; it never aborts startup. The
+  resulting `McpCatalog` carries per-server name, extensible `McpProvenance`
+  (`user` or `workspace, untrusted`), availability/reason, and compact tool
+  summaries with full `inputSchema` retained only to derive signatures.
+  `McpCatalog::render()` (capped at `MAX_CATALOG_BYTES` = 4 KiB, tighter than
+  the 32 KiB instructions/skills cap) produces the `## MCP servers` section for
+  the main runtime initial context: invocation guidance (`brokk mcp call
+  <server> <tool>`, JSON stdin, `describe` for schemas, `list` for the current
+  view), the untrusted-description/result trust reminder, one
+  `- name (provenance): available|unavailable — reason` line per server (a
+  shadowed workspace collision adds both the marked user line and the explicit
+  unavailable workspace line), and `tool(arg, optional?) — description` lines
+  with descriptions single-lined and truncated to 60 chars, tool/argument
+  names and overall signatures bounded with an ellipsis. Tool lines are
+  allocated round-robin across servers so one large server cannot crowd out
+  others; a candidate that does not fit is skipped and remaining round-robin
+  candidates are still tried. Omitted tools add a factual truncation line
+  naming the omitted count and pointing at `brokk mcp list <server>`. Full
+  JSON Schema is never rendered. No enabled servers renders the explicit
+  `No MCP servers are enabled.` note. The rendered snapshot is passed to
+  `TuiDeps.mcp_catalog` for `App::ensure_runtime` and to
+  `SubagentManagerParams.mcp_catalog` as the fallback; `McpManager` also caches
+  the last-probed `McpCatalog` and exposes `catalog_snapshot_text()` so each
+  subagent spawn renders the current main-session snapshot through the same
+  `McpCatalog::render()` path (invalidated by reconfigure until the next probe,
+  updated by every `catalog()` / `refresh_catalog()`).
+- Mid-session catalog refresh: `main` subscribes to the manager's list-changed
+  watch before the startup probe and spawns
+  `McpManager::spawn_catalog_refresh_task`, which refreshes and sends each new
+  rendered catalog over `TuiDeps.mcp_catalog_updates`
+  (`mpsc::UnboundedReceiver<String>`). The TUI event loop drains that receiver
+  and applies each snapshot to `deps.mcp_catalog` plus every live runtime (main
+  and subagent tabs) via `set_mcp_catalog`, so each emits one independent
+  `[harness] MCP catalog updated — ... Current MCP catalog:` note at its next
+  turn boundary if changed; the initial context message and system prompt are
+  never rewritten. The task stops when the receiver drops and `main` aborts it
+  at session shutdown. Settings saves that change `config.mcp` validate/resolve
+  a staged manager resolution first without swapping live connections, persist
+  the config, then apply the resolution (closing stale connections), refresh
+  the catalog on a helper runtime (updating the manager's cached snapshot),
+  store it in `deps.mcp_catalog`, and broadcast it to all live runtimes; a
+  persist failure leaves the shared config, catalog, and live manager
+  untouched while surfacing the error and keeping the settings pane open. The
+  next subagent spawn reads that updated snapshot and the shared manager's new
+  workspace/toggle resolution. Refresh/probe failures become unavailable server
+  entries and never panic the session.
+- Transports: stdio uses newline-delimited JSON-RPC 2.0 over stdin/stdout.
+  User-config children receive only a fixed base environment plus `env_from`
+  host resolution; workspace children receive no host environment at all, only
+  the literal `.mcp.json` `env` map. Stderr is drained and discarded.
+  Streamable HTTP POSTs JSON-RPC to `url` with
+  `Content-Type: application/json` and `Accept: application/json,
+  text/event-stream`, handles both JSON and SSE responses, forwards
+  notifications/server requests from SSE, and matches response ids. The
+  `Mcp-Session-Id` returned by `initialize` and the negotiated
+  `MCP-Protocol-Version` header are sent on subsequent requests. The optional
+  bearer token is resolved on the host from `bearer_token_env` and attached as
+  `Authorization: Bearer <token>`; it is held only in a sensitive header value
+  and never appears in sandbox env, stdout, stderr, errors, logs, or
+  transcripts. Missing env vars and 401/403 responses are secret-free
+  unavailable errors. Each POST runs independently so cancellation
+  notifications overtake a long in-flight request; a failed notification POST
+  (including cancellation) is contained and never tears down the connection or
+  fails unrelated pending calls.
+- Protocol: the client sends `initialize` (protocol version `2025-03-26`,
+  client info `brokk`), `notifications/initialized`, `tools/list` (following
+  `nextCursor`), and `tools/call`. Server `sampling/createMessage`,
+  `elicitation/create`, and any other server-initiated request are declined
+  with a JSON-RPC error (`-32601`); unknown notifications are ignored across
+  both transports.
+- Cancellation/timeout: every request has a per-call timeout (default 30 s,
+  overridden per server by `timeout_secs`, and injectable on `McpManager` via
+  `with_timeout`/`with_probe_timeout` for tests; there are no timeout
+  environment variables). The startup catalog probe uses the configured probe
+  timeout capped by any per-server timeout. Dropping or timing out an in-flight
+  request sends `notifications/cancelled` with its `requestId`, removes the
+  pending entry, and keeps the connection alive.
+- Result normalization: `tools/call` results keep `content` text blocks,
+  `structuredContent`, and other fields as JSON. Image/audio `data` base64 and
+  `resource.blob` base64 are decoded and written under `<session>/mcp/`
+  (unique filename with a MIME-derived extension) and replaced by a `"path"`
+  field; raw base64 is never printed. Invalid base64 or malformed content is a
+  method error that does not echo the payload. `isError: true` always becomes
+  a method error on stderr (exit 1), regardless of its text; only JSON-RPC
+  unknown-tool errors map to exit 4.
+- Security: user config is the trust boundary for user MCP servers. Stdio
+  children receive a fixed base environment (`PATH`, `HOME`, user/locale/temp
+  vars) plus only the host variables named in `env_from`; env values and
+  server stderr are never included in output, errors, or logs. HTTP bearer
+  tokens are resolved only on the host from the named `bearer_token_env`
+  variable and never enter sandbox env or command output; URL userinfo is
+  rejected and transport errors redact URL secrets. Unknown server/tool errors
+  and config errors are secret-free. Workspace `.mcp.json` servers are
+  untrusted: off by default, labeled `workspace, untrusted` everywhere, run
+  without host environment inheritance or `${VAR}` expansion, never receive
+  host bearer tokens, cannot override user servers of the same name, and fail
+  per-entry as unavailable servers rather than aborting the session. A
+  shadowed workspace collision is reported as an explicit unavailable
+  workspace entry in listings, catalog, and trust metadata while the user
+  server stays callable. The
+  settings overlay's `.mcp.json` toggle persists to `[mcp] workspace_servers`;
+  saving MCP config re-resolves the shared manager immediately, closes stale
+  connections, refreshes the stored catalog snapshot, and broadcasts it to all
+  live runtimes so the next turn emits a catalog-update note. The trust rail
+  reads `McpManager::trust_servers()` every frame: live resolved names,
+  provenance, and shadowed-workspace markers plus the last-probed availability
+  cache that `catalog()` updates (startup, settings-save refresh, and
+  list_changed refresh). Invalid workspace entries report unavailable
+  immediately; servers not yet probed since a resolution change report unknown
+  without probing per frame.
 
 ### prompt and skills
 
@@ -2697,21 +2977,28 @@ single contract: identity and the
   differ. `prompt::system_prompt(workspace, sandbox, context_path)` renders
   the stable system prompt at startup and on explicit workspace/sandbox
   changes; `PromptContext` + `render(context)` expose the same
-  renderer to tests. `prompt::initial_context(instructions, catalog)` is the
-  single renderer for the one harness-generated `Role::User` initial context
-  message delivered before the first user prompt; it carries the harness notes
-  (status-meter format, working-context/compaction mechanics, skills
-  activation), reuses `InstructionSet::render` and the catalog, and makes empty
-  instructions/catalog explicit through the shared catalog normalizer.
+  renderer to tests. `prompt::initial_context(instructions, catalog, mcp_catalog)`
+  is the single renderer for the one harness-generated `Role::User` initial
+  context message delivered before the first user prompt; it carries the
+  harness notes (status-meter format, working-context/compaction mechanics,
+  skills activation), reuses `InstructionSet::render`, the skills catalog, and
+  the rendered `MCP servers` section from `mcp::catalog::McpCatalog::render`,
+  and makes empty instructions, skills, or MCP catalogs explicit. The static
+  template/system prompt stays byte-stable and contains no MCP details.
+  Prompt snapshots cover the empty MCP note and a fixture-server MCP catalog.
   `prompt::INITIAL_CONTEXT_HEADER` is the shared marker for its first line (used
   by production and absence assertions). It is model history only (never a
   visible transcript block or audit transcript line).
-  `prompt::catalog_update_note(catalog)` renders the compact `[harness]` catalog
-  change note appended at turn boundaries without rewriting the system prompt.
-  A catalog rescan updates every live runtime's (main and subagent) pending
-  catalog via `set_skill_catalog` and never rewrites or pushes the system
-  prompt; new turns check the current catalog at the boundary, newly spawned
-  subagents read the current shared catalog, and unchanged catalogs stay quiet.
+  `prompt::catalog_update_note(catalog)` renders the compact `[harness]` skills
+  catalog change note appended at turn boundaries without rewriting the system
+  prompt, and `prompt::mcp_catalog_update_note(mcp_catalog)` renders the
+  parallel compact `[harness] MCP catalog updated — ... Current MCP catalog:`
+  note with the same normalization/empty-state rules. A catalog rescan updates
+  every live runtime's (main and subagent) pending skills catalog via
+  `set_skill_catalog`; host MCP refreshes update every live runtime via
+  `set_mcp_catalog`. Neither rewrites or pushes the system prompt; new turns
+  check both catalogs independently at the boundary, newly spawned subagents
+  read the current shared catalogs, and unchanged catalogs stay quiet.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to
@@ -2783,9 +3070,20 @@ single contract: identity and the
   file applies to the next session. `[instructions] enabled = false` renders the
   explicit `No project instructions are loaded for this workspace.` line.
 - The trust rail exposes an `INSTRUCTIONS` card (`rail:instructions`, warning
-  accent) above the skills card, listing each loaded file with its
-  `[user]`/`[workspace]` source and a `(capped)` marker, or `— no AGENTS.md
-  loaded`. On a rail too short for both, the skills card gives way.
+  accent) above the MCP servers card and skills card, listing each loaded file
+  with its `[user]`/`[workspace]` source and a `(capped)` marker, or
+  `— no AGENTS.md loaded`.
+- The trust rail exposes an `MCP SERVERS` card (`rail:mcp`) above skills only
+  when at least one MCP server is configured/active. Each row shows the server
+  name, provenance (`[user]` healthy/neutral, `[workspace, untrusted]` warning
+  accent), and availability (`available`, `unavailable — <reason>`, or
+  `unknown` before probing); a shadowed workspace collision adds
+  `↳ shadows workspace, untrusted entry` under the winning user server and an
+  explicit unavailable `[workspace, untrusted]` row naming the shadowing user
+  server. Rows
+  wrap within the card width. On a rail too short for both, the skills card
+  gives way before the MCP card, and no MCP card exists when the server list is
+  empty.
 
 ### Degradation matrix
 
@@ -2901,6 +3199,28 @@ busy glow.
 - `brokk` CLI startup/help/non-TTY/malformed-config paths via `assert_cmd`.
 - `brokk ctl` CLI via `assert_cmd` (exit codes, method list, skill activation
   payload snapshot).
+- `brokk mcp` CLI via `assert_cmd` against the real `CtlServer` + shared
+  `McpManager` + fixture stdio MCP server script (`tests/fixtures/mcp_server.py`):
+  call/list/describe (including per-server list, one-line summaries with no
+  full schema in `list`, full schemas in `describe`, lazy spawn and connection
+  reuse, unavailable server listing/describe), JSON stdin and empty stdin,
+  exit codes 0–4, binary block normalization under session temp, client-kill
+  and timeout cancellation
+  observed by the fixture, server crash/respawn and failed spawn containment,
+  `isError`, `env_from` resolution without secret leakage, sampling decline,
+  stateless operation with a broken config, and workspace `.mcp.json` tests
+  (`tests/mcp_workspace.rs`): toggle off ignores even malformed files and
+  never spawns, toggle on provenance in list/initial context, user collision
+  precedence with visible/logged shadowing, literal-env/no-host-inheritance/
+  no-`${VAR}` hardening, invalid entry statuses, and settings-save
+  reconfiguration.
+- Streamable HTTP transport via `tests/mcp_http.rs` against a loopback stub
+  bound to `127.0.0.1:0` (no external network): call/list/describe over JSON
+  and SSE responses, session-id and protocol-header propagation, bearer header
+  presence without token leakage, missing-token/401 secret-free failures, HTTP
+  refusal containment, timeout and client-kill cancellation, SSE
+  `tools/list_changed` delivery, server-request decline, and HTTP config
+  validation naming the offending server.
 - bash execution/output capture (inline boundary, pointer, 64 MiB cap).
 - sandbox argv and real bwrap runs where available.
 - D-Bus proxy behavior against an in-process fake host bus

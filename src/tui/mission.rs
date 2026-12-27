@@ -644,6 +644,9 @@ mod tests {
             compact_requests: None,
             skills,
             instructions: crate::instructions::InstructionSet::default(),
+            mcp_catalog: String::new(),
+            mcp_manager: None,
+            mcp_catalog_updates: None,
             config_path: None,
         }
     }
@@ -1033,6 +1036,7 @@ mod tests {
                 config: app.deps.config.clone(),
                 initial_context: String::new(),
                 skills_catalog: String::new(),
+                mcp_catalog: String::new(),
             },
             "You are Brokk.",
         );
@@ -1131,6 +1135,7 @@ mod tests {
                 config: app.deps.config.clone(),
                 initial_context: String::new(),
                 skills_catalog: String::new(),
+                mcp_catalog: String::new(),
             },
             "You are Brokk.",
         );

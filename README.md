@@ -12,6 +12,10 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   ends, with validation and last-good recovery.
 - **Escape hatch** (`brokk ctl`) for host-side actions such as opening a file,
   desktop notifications, subagents, skill activation, and manual compaction.
+- **MCP bridge** (`brokk mcp`) for calling configured stdio and streamable-HTTP MCP servers from the
+  sandbox through the same session socket, with JSON in/out and binary content
+  saved to session temp files. Enabled servers and compact tool signatures are
+  delivered in the initial context message without inlining JSON schemas.
 - **Project instructions and skills** via `AGENTS.md`, `CLAUDE.md`, and
   `.agents/skills/<name>/SKILL.md`.
 
@@ -89,6 +93,23 @@ enabled = true
 
 [instructions]
 enabled = true
+
+[mcp]
+enabled = true
+workspace_servers = false   # opt in to untrusted workspace .mcp.json servers
+
+[mcp.servers.docs]
+transport = "stdio"
+command = "python3"
+args = ["/path/to/docs-mcp-server.py"]
+env_from = ["DOCS_TOKEN"]   # host env var names only; never literal values
+# timeout_secs = 15         # optional positive per-server timeout override
+
+[mcp.servers.remote]
+transport = "http"
+url = "https://mcp.example.com/mcp"
+bearer_token_env = "REMOTE_MCP_TOKEN"   # env var name only; never a literal token
+# timeout_secs = 15         # optional per-server timeout for connection and calls
 ```
 
 Key points:
@@ -113,6 +134,36 @@ Key points:
   silently dropped.
 - **`context_window`** is the token budget used for context gauges, the ~90%
   stop warning, and last-resort compaction.
+- **MCP servers** live under `[mcp.servers.<name>]`. Stdio servers use
+  `transport = "stdio"`, `command`, optional `args`, and optional `env_from`
+  (host environment variable names resolved into the child by the host process,
+  never stored in config or logs). Streamable-HTTP servers use
+  `transport = "http"`, `url` (`http` or `https`), and optional
+  `bearer_token_env` (the host environment variable name holding a bearer token,
+  resolved only on the host and never stored or passed to sandboxed commands).
+  Both transports accept optional `timeout_secs` (a positive integer
+  overriding the 30 s default per-server connection and call timeout; the
+  startup probe is capped by it). `[mcp] enabled = false` disables all configured servers. Invalid entries fail
+  config loading with an error naming the server; existing configs without
+  `[mcp]` use defaults (including `workspace_servers = false`). URLs with
+  embedded credentials are rejected, and errors do not echo URL secrets.
+- **Workspace `.mcp.json`** is ignored unless both `mcp.enabled` and
+  `mcp.workspace_servers` are on (the settings overlay has a `.mcp.json`
+  toggle, off by default). When enabled, the workspace root's standard
+  `mcpServers` map loads stdio entries (`command`, optional string `args`,
+  optional literal `env` map, optional `type = "stdio"`) and streamable-HTTP
+  entries (`url`, optional `type = "http"`). Workspace values are literal:
+  `${VAR}` is not expanded, host environment variables are not inherited, and
+  workspace HTTP servers never use host auth variables. Only the literal
+  `env` values in the file reach a workspace server. User-config servers win
+  name collisions and stay callable; the shadowed workspace entry is logged,
+  reported as `shadowed_workspace` on the winning user entry, and also listed
+  as an explicit unavailable `workspace, untrusted` entry with a
+  shadowed-by-user reason rather than silently disappearing. The strict
+  standard `.mcp.json` shape rejects unknown fields including timeouts.
+  Invalid workspace entries appear as unavailable servers with a server-named
+  error without aborting session startup. Saving MCP settings re-resolves
+  servers immediately and refreshes the catalog snapshot for future runtimes.
 - **`subagent_auto_close`** is UI-only: `successful` closes settled subagent
   tabs whose turn completed without error or interruption; `all` also closes
   failed/cancelled ones. Main is never closed, and subagent jobs/answers stay
@@ -123,6 +174,9 @@ Key points:
 ```text
 brokk [--yolo-unsafe] [--config PATH] [--ssh-agent]
 brokk ctl <method> [args...]
+brokk mcp list [--server <name>]
+brokk mcp describe <server> [tool]
+brokk mcp call <server> <tool>
 ```
 
 - `--yolo-unsafe` opts out of Bubblewrap for the whole session and runs `bash`
@@ -131,6 +185,8 @@ brokk ctl <method> [args...]
 - `--ssh-agent` forwards the host SSH agent into the sandbox for this session,
   in addition to `sandbox.forward_ssh_agent`.
 - `brokk ctl --list` and `brokk ctl --help` document the escape-hatch methods.
+- `brokk mcp --list` and `brokk mcp --help` document the MCP bridge commands
+  and exit codes.
 
 ## Using the TUI
 
@@ -291,6 +347,123 @@ up to the bash call timeout; Esc cancels the wait, not the job. A failed job's
 wait exits 1 with its failure message. `brokk ctl skill` and `brokk ctl compact`
 operate on the calling session (main or subagent) and its own tab.
 
+## MCP bridge: `brokk mcp`
+
+`brokk mcp` is the host-side bridge to configured MCP servers. Like `brokk ctl`
+it is stateless: it loads no config, creates no session or sandbox, and works
+inside Bubblewrap with only `BROKK_SOCK` pointing at the running session.
+
+```text
+brokk mcp list [--server <name>]      # servers, provenance, availability, tool summaries
+brokk mcp describe <server> [tool]    # full JSON schemas on demand
+brokk mcp call <server> <tool>        # JSON args on stdin, normalized JSON out
+```
+
+At startup Brokk probes every enabled server in parallel with a short per-server
+timeout and includes a bounded `MCP servers` catalog in the harness-generated
+initial context message alongside project instructions and the skills catalog.
+Each server line shows its name, provenance (`user`, or `workspace, untrusted`
+for workspace-provided servers), and availability (or a short reason when
+unavailable). Available servers list their tools compactly as
+`tool_name(arg1, arg2?) — description`, with optional arguments marked `?`,
+descriptions single-lined and truncated, bounded tool/argument signatures, and
+no JSON schemas. The section is capped at 4 KiB, allocates tool lines
+round-robin across servers (skipping an oversized line without stopping other
+servers), and points at `brokk mcp list <server>` when entries are omitted. A
+shadowed workspace collision lists the marked user server and an explicit
+unavailable `workspace, untrusted` line. When no servers are
+enabled it says so explicitly, and the static system prompt stays byte-stable.
+
+Mid-session MCP catalog changes are delivered as harness notes at the next turn
+boundary rather than rewriting the initial context or system prompt. A server
+sending `notifications/tools/list_changed` refreshes that server's live tool
+list; the host re-renders the bounded catalog and delivers it to the TUI, which
+queues an independent compact note of the form `[harness] MCP catalog updated —
+the system prompt and project instructions are unchanged. Current MCP catalog:`
+followed by the same rendered section (empty servers still say so explicitly).
+Saving settings that change MCP resolution (for example flipping the workspace
+`.mcp.json` toggle or adding/removing servers) rebuilds server resolution,
+tears down stale connections safely, refreshes the catalog, and queues the same
+note for the next turn. Probe failures during a refresh render as unavailable
+servers and never panic the session.
+
+`list` prints JSON with each configured server's name, transport, provenance,
+availability, and tools (names plus one-line descriptions); full input schemas
+are never included in `list`. A shadowed workspace collision adds an explicit
+unavailable `workspace, untrusted` entry alongside the winning user entry. `--server <name>` restricts the listing to one
+server. Unavailable servers (failed spawn, crash, timeout, or listing error)
+appear in the output with `"available": false` and an `"error"` reason while
+the command still exits 0. `describe <server>` prints every tool's description
+and full input schema; `describe <server> <tool>` prints one tool. Describing
+an unavailable server is a method error (exit 1) without panicking.
+Connections spawn lazily through the host session's shared MCP manager on the
+first `list`, `describe`, or `call` that needs them. Subagents share that same
+manager over their own sockets, so calling a server from main and a subagent
+reuses one live server connection instead of spawning a duplicate, while binary
+results still land in the calling session's own `mcp/` temp directory and the
+same user/workspace trust resolution applies to both. Each subagent's initial
+context contains the current main-session MCP catalog snapshot (provenance,
+availability, compact tool signatures, caps, and explicit empty/unavailable
+notes) rendered through the same path as main, including workspace `.mcp.json`
+and toggle changes saved before the spawn. An unavailable or failing shared
+server reports a normal method error on either socket without affecting
+unrelated sessions or servers.
+
+`call` reads one JSON object from stdin (empty stdin means `{}`), sends one
+request over the session socket, and prints exactly one normalized JSON value.
+Text content and `structuredContent` stay JSON. Image/audio/resource binary
+blocks are decoded by the host into `<session-temp>/mcp/` files and replaced in
+the JSON with a `"path"` reference; raw base64 is never printed. `tools/list` is
+paginated; server failures/timeouts mark a server unavailable or return an
+error instead of crashing the session.
+
+Exit codes extend `brokk ctl` by one: `0` ok; `1` MCP protocol error, timeout,
+unavailable server, or tool `isError` (secret-free message on stderr); `2` bad
+usage (including invalid/non-object stdin JSON); `3` harness unreachable
+(missing/nonexistent `BROKK_SOCK` or transport failure); `4` unknown server or
+tool (stderr points at `brokk mcp list` / `describe`).
+
+Security caveats: user config is the trust boundary for configured servers.
+The host resolves only the host environment variable names listed in
+`env_from` into the child (alongside a fixed base environment) and closes a
+server connection when the host exits. For HTTP servers, the bearer token is
+resolved only on the host from `bearer_token_env` and attached to host-side
+requests; it never enters sandbox env, stdout, stderr, errors, logs, or
+transcripts. Credentials are never written to config, and server stderr is
+drained without being logged or treated as protocol. Calling or timing out a
+client cancels the in-flight MCP request on the host with
+`notifications/cancelled` (over HTTP this POST runs independently so it is not
+blocked behind a hung request) while keeping the server connection reusable; a failed cancellation-notification POST is
+contained so it never kills the connection or unrelated pending calls.
+Workspace-provided `.mcp.json` servers are untrusted repository content and
+are off by default. Enable the `.mcp.json` row in the settings overlay (or
+set `[mcp] workspace_servers = true`) to load them; while off, the file is not
+read for the catalog or resolution, not spawned, and not callable. Toggling it
+on save rebuilds the shared manager, closes old connections, refreshes the
+catalog, and queues an MCP catalog-update harness note for the next turn.
+Enabled workspace servers appear as `workspace, untrusted` in `brokk mcp list`,
+the initial-context catalog, and the trust rail. On a name collision the
+user-config server wins and stays the target for `describe`/`call`; the
+shadowed workspace entry is logged (name only) and stays visible as
+`shadowed_workspace` metadata plus `shadows workspace, untrusted entry` on the
+user entry, and as an explicit unavailable `workspace, untrusted` entry/row in
+listings, the catalog, and the trust rail. Workspace
+servers do not inherit host environment variables, do not expand `${VAR}`,
+and receive only literal values from the file's `env` map; workspace HTTP
+entries never use host bearer tokens. Invalid workspace entries show up as
+unavailable with a server-named error, and a malformed `.mcp.json` is logged
+without crashing startup (saving the toggle on surfaces the error and keeps
+the settings pane open).
+
+The trust rail's `MCP SERVERS` card lists configured/active servers at a
+glance with their provenance (`[user]` vs `[workspace, untrusted]`) and
+availability (`available`, `unavailable — <reason>`, or `unknown` before the
+first probe). It reflects settings toggles and the refreshed catalog without a
+restart and adds no card when MCP is unconfigured. Trusted user servers use the
+healthy/neutral accent, workspace/untrusted and unavailable entries use the
+warning accent, and shadowed workspace collisions show both the marker under
+the winning user server and the explicit unavailable workspace server row.
+
 ## Files and logs
 
 - Session directory: `~/.local/state/brokk/sessions/<guid>` (respecting
@@ -302,6 +475,7 @@ operate on the calling session (main or subagent) and its own tab.
   - `context.last-good.json`, `context.codec.json`, `context.archive-<id>.json`
     — recovery and codec artifacts.
   - `attachments/` — normalized uploaded images.
+  - `mcp/` — normalized binary content blocks returned by MCP tools.
   - `output/` — captured tool output files.
   - `brokk.sock` — per-session escape-hatch socket.
   - `skills.json` — per-session skill activation state.

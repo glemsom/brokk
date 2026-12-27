@@ -71,6 +71,9 @@ fn fixed_deps() -> TuiDeps {
         compact_requests: None,
         skills,
         instructions: crate::instructions::InstructionSet::default(),
+        mcp_catalog: String::new(),
+        mcp_manager: None,
+        mcp_catalog_updates: None,
         config_path: None,
     }
 }
@@ -144,6 +147,9 @@ fn app_with_fixture_skill() -> App {
         compact_requests: None,
         skills: Arc::new(RwLock::new(loader)),
         instructions: crate::instructions::InstructionSet::default(),
+        mcp_catalog: String::new(),
+        mcp_manager: None,
+        mcp_catalog_updates: None,
         config_path: None,
     })
 }
@@ -190,6 +196,9 @@ fn app_with_override_skill() -> App {
         compact_requests: None,
         skills: Arc::new(RwLock::new(loader)),
         instructions: crate::instructions::InstructionSet::default(),
+        mcp_catalog: String::new(),
+        mcp_manager: None,
+        mcp_catalog_updates: None,
         config_path: None,
     })
 }
@@ -8533,8 +8542,10 @@ fn subagent_info(app: &App, id: &str, prompt: &str) -> SubagentTabInfo {
             initial_context: crate::prompt::initial_context(
                 &app.deps.instructions,
                 &crate::prompt::empty_catalog(),
+                "",
             ),
             skills_catalog: crate::prompt::empty_catalog(),
+            mcp_catalog: String::new(),
         },
         "You are Brokk.",
     );
@@ -9697,6 +9708,8 @@ async fn closing_a_settled_subagent_tab_keeps_the_manager_result_retrievable() {
             posture: crate::sandbox::Posture::Unsafe,
             instructions: crate::instructions::InstructionSet::default(),
             skills,
+            mcp_manager: None,
+            mcp_catalog: String::new(),
             handler_factory,
             event_tx: Some(event_tx),
             session_root: Some(root.path().join("sessions")),
@@ -10051,6 +10064,8 @@ async fn rescan_updates_existing_subagent_runtimes_and_new_spawns_use_current_ca
             posture: crate::sandbox::Posture::Unsafe,
             instructions: app.deps.instructions.clone(),
             skills: app.deps.skills.clone(),
+            mcp_manager: None,
+            mcp_catalog: String::new(),
             handler_factory,
             event_tx: Some(event_tx),
             session_root: Some(session_root),
@@ -10460,6 +10475,330 @@ async fn mid_session_catalog_update_note_is_delivered_at_the_next_turn_without_s
         "{transcript}"
     );
     assert!(!transcript.contains("Review a change"), "{transcript}");
+}
+
+#[tokio::test]
+async fn mcp_catalog_update_note_is_delivered_independently_at_turn_boundaries() {
+    let catalog_a =
+        "## MCP servers\n\n- alpha (user): available\n  - echo(message) — Echo a message\n";
+    let catalog_b = "## MCP servers\n\n- beta (user): available\n  - search(query) — Search docs\n";
+    let catalog_c = "## MCP servers\n\n- gamma (user): available\n  - list() — List entries\n";
+    let skill_tmp = tempfile::tempdir().unwrap();
+    let skills_root = skill_tmp.path().join("workspace-skills");
+    std::fs::create_dir_all(&skills_root).unwrap();
+    let mut deps = fixed_deps();
+    deps.mcp_catalog = catalog_a.to_string();
+    deps.skills = Arc::new(RwLock::new(SkillLoader::with_roots(
+        skill_tmp.path().join("user-skills"),
+        skills_root.clone(),
+    )));
+    deps.system_prompt =
+        crate::prompt::system_prompt(&deps.workspace, &deps.sandbox, &deps.session.context_path());
+    let mut app = App::new(deps);
+    let provider = RequestRecordingProvider::new();
+    let factory_provider = provider.clone();
+    app.deps.provider_factory =
+        Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+    let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+    let mut run_turn = async |app: &mut App, prompt: &str| {
+        app.start_turn(prompt.to_string(), &tx).unwrap();
+        while let Some((index, event)) = rx.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+    };
+
+    run_turn(&mut app, "first prompt").await;
+    run_turn(&mut app, "second prompt").await;
+
+    app.apply_mcp_catalog_update(catalog_b.to_string());
+    run_turn(&mut app, "third prompt").await;
+    run_turn(&mut app, "fourth prompt").await;
+
+    app.apply_mcp_catalog_update(catalog_c.to_string());
+    let review = skills_root.join("review");
+    std::fs::create_dir_all(&review).unwrap();
+    std::fs::write(
+        review.join(crate::skills::SKILL_FILE),
+        "---\nname: review\ndescription: Review a change\n---\n\nReview the diff.\n",
+    )
+    .unwrap();
+    app.open_skill_picker();
+    run_turn(&mut app, "fifth prompt").await;
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 5);
+    let stable_system = requests[0].system.clone();
+    let initial = requests[0].messages[0].content.clone();
+    for request in &requests {
+        assert_eq!(request.system, stable_system);
+        assert_eq!(request.messages[0].content, initial);
+        assert!(initial.contains("- alpha (user): available"), "{initial}");
+        assert!(!initial.contains("- beta (user)"), "{initial}");
+        assert!(!initial.contains("- gamma (user)"), "{initial}");
+        assert_eq!(
+            request
+                .messages
+                .iter()
+                .filter(|message| message.content == initial)
+                .count(),
+            1
+        );
+    }
+
+    let mcp_notes = |request: &ProviderRequest| -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .filter(|message| {
+                message.content.starts_with(crate::meter::HARNESS_PREFIX)
+                    && message.content.contains("Current MCP catalog:")
+            })
+            .map(|message| message.content.clone())
+            .collect()
+    };
+    let skill_notes = |request: &ProviderRequest| -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .filter(|message| {
+                message.content.starts_with(crate::meter::HARNESS_PREFIX)
+                    && message.content.contains("skills catalog updated")
+            })
+            .map(|message| message.content.clone())
+            .collect()
+    };
+
+    assert!(mcp_notes(&requests[0]).is_empty());
+    assert!(mcp_notes(&requests[1]).is_empty());
+    assert!(
+        mcp_notes(&requests[2]).len() == 1,
+        "{:?}",
+        requests[2].messages
+    );
+    assert!(mcp_notes(&requests[2])[0].contains("- beta (user): available"));
+    assert!(mcp_notes(&requests[2])[0].contains("search(query) — Search docs"));
+    assert!(skill_notes(&requests[2]).is_empty());
+    assert_eq!(
+        mcp_notes(&requests[3]).len(),
+        1,
+        "an unchanged MCP catalog must not add another update note"
+    );
+    assert_eq!(mcp_notes(&requests[4]).len(), 2);
+    assert!(mcp_notes(&requests[4])[1].contains("- gamma (user): available"));
+    assert_eq!(skill_notes(&requests[4]).len(), 1);
+    assert!(
+        skill_notes(&requests[4])[0].contains("review — Review a change"),
+        "{:?}",
+        skill_notes(&requests[4])
+    );
+    for note in mcp_notes(&requests[4]) {
+        assert!(!note.contains("## Project instructions"), "{note}");
+        assert!(
+            !note.contains(crate::prompt::INITIAL_CONTEXT_HEADER),
+            "{note}"
+        );
+    }
+    let third_prompt_index = requests[2]
+        .messages
+        .iter()
+        .position(|message| message.content == "third prompt")
+        .unwrap();
+    let mcp_update_index = requests[2]
+        .messages
+        .iter()
+        .position(|message| message.content == mcp_notes(&requests[2])[0])
+        .unwrap();
+    assert!(mcp_update_index < third_prompt_index);
+    let fifth_prompt_index = requests[4]
+        .messages
+        .iter()
+        .position(|message| message.content == "fifth prompt")
+        .unwrap();
+    let latest_mcp_update_index = requests[4]
+        .messages
+        .iter()
+        .position(|message| message.content == mcp_notes(&requests[4])[1])
+        .unwrap();
+    let skill_update_index = requests[4]
+        .messages
+        .iter()
+        .position(|message| message.content == skill_notes(&requests[4])[0])
+        .unwrap();
+    assert!(latest_mcp_update_index < fifth_prompt_index);
+    assert!(skill_update_index < fifth_prompt_index);
+}
+
+#[tokio::test]
+async fn settings_save_mcp_rebuild_queues_catalog_update_note_and_contains_refresh_failures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let session = crate::session::Session::create_in(&root.join("sessions")).unwrap();
+    let config = Config::default();
+    let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
+        &config,
+        &workspace,
+        session.dir(),
+        crate::sandbox::Posture::Unsafe,
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_server.py");
+    let manager = Arc::new(crate::mcp::McpManager::from_config_with_workspace(
+        &config, &workspace,
+    ));
+    let provider_factory: ProviderFactory =
+        Arc::new(|_, _| Err(anyhow::anyhow!("no provider in TUI tests")));
+    let skills = Arc::new(RwLock::new(SkillLoader::with_roots(
+        root.join("user-skills"),
+        workspace.join(".agents/skills"),
+    )));
+    let mut app = App::new(TuiDeps {
+        config: Arc::new(RwLock::new(config)),
+        session,
+        workspace: workspace.clone(),
+        sandbox_posture: "unsafe".to_string(),
+        provider_factory,
+        sandbox: Arc::new(sandbox),
+        system_prompt: "You are Brokk.".to_string(),
+        subagent_events: None,
+        skill_invocations: None,
+        compact_requests: None,
+        skills,
+        instructions: crate::instructions::InstructionSet::default(),
+        mcp_catalog: crate::mcp::McpCatalog::default().render(),
+        mcp_manager: Some(manager.clone()),
+        mcp_catalog_updates: None,
+        config_path: Some(root.join("config.toml")),
+    });
+    let provider = RequestRecordingProvider::new();
+    let factory_provider = provider.clone();
+    app.deps.provider_factory =
+        Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
+    let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+    let mut run_turn = async |app: &mut App, prompt: &str| {
+        app.start_turn(prompt.to_string(), &tx).unwrap();
+        while let Some((index, event)) = rx.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            app.apply_agent_event(index, event);
+            if done {
+                break;
+            }
+        }
+    };
+
+    run_turn(&mut app, "before mcp").await;
+
+    let scripts_json = serde_json::to_string(&scripts.to_string_lossy().into_owned()).unwrap();
+    std::fs::write(
+        workspace.join(".mcp.json"),
+        format!(r#"{{"mcpServers":{{"team":{{"command":"python3","args":[{scripts_json}]}}}}}}"#),
+    )
+    .unwrap();
+    let mut config = Config::default();
+    config.mcp.workspace_servers = true;
+    app.save_settings(config);
+    let status = app
+        .status
+        .as_ref()
+        .map(|line| line.text.clone())
+        .unwrap_or_default();
+    assert!(status.contains("settings saved"), "{status:?}");
+    run_turn(&mut app, "after toggle on").await;
+
+    let requests = provider.requests();
+    let mcp_notes = |request: &ProviderRequest| -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .filter(|message| {
+                message.content.starts_with(crate::meter::HARNESS_PREFIX)
+                    && message.content.contains("Current MCP catalog:")
+            })
+            .map(|message| message.content.clone())
+            .collect()
+    };
+    assert!(mcp_notes(&requests[0]).is_empty());
+    let updated = mcp_notes(&requests[1]);
+    assert_eq!(updated.len(), 1, "{:?}", requests[1].messages);
+    assert!(
+        updated[0].contains("- team (workspace, untrusted): available"),
+        "{}",
+        updated[0]
+    );
+    assert!(
+        updated[0].contains("echo(message) — Echo a message"),
+        "{}",
+        updated[0]
+    );
+
+    app.save_settings(Config::default());
+    let status = app
+        .status
+        .as_ref()
+        .map(|line| line.text.clone())
+        .unwrap_or_default();
+    assert!(status.contains("settings saved"), "{status:?}");
+    run_turn(&mut app, "after toggle off").await;
+    let requests = provider.requests();
+    let updated = mcp_notes(&requests[2]);
+    assert_eq!(updated.len(), 2, "{:?}", requests[2].messages);
+    assert!(
+        updated[1].contains("No MCP servers are enabled."),
+        "{}",
+        updated[1]
+    );
+    assert!(!updated[1].contains("- team"), "{}", updated[1]);
+
+    // A server that cannot spawn during a settings-triggered refresh is
+    // recorded as unavailable and never panics the save or the next turn.
+    std::fs::write(
+        workspace.join(".mcp.json"),
+        r#"{"mcpServers":{"broken":{"command":"/definitely/missing-brokk-mcp-server","args":[]}}}"#,
+    )
+    .unwrap();
+    let mut config = Config::default();
+    config.mcp.workspace_servers = true;
+    app.save_settings(config);
+    let status = app
+        .status
+        .as_ref()
+        .map(|line| line.text.clone())
+        .unwrap_or_default();
+    assert!(status.contains("settings saved"), "{status:?}");
+    assert!(
+        app.deps
+            .mcp_catalog
+            .contains("- broken (workspace, untrusted): unavailable"),
+        "{}",
+        app.deps.mcp_catalog
+    );
+    run_turn(&mut app, "after broken server").await;
+    let requests = provider.requests();
+    let updated = mcp_notes(&requests[3]);
+    assert!(
+        updated
+            .last()
+            .is_some_and(|note| note.contains("- broken (workspace, untrusted): unavailable")),
+        "{:?}",
+        updated
+    );
+    for request in &requests {
+        assert!(
+            !request.messages[0]
+                .content
+                .contains("- team (workspace, untrusted)"),
+            "the initial context must never be rewritten in place"
+        );
+    }
+    drop(manager);
 }
 
 #[tokio::test]

@@ -9,6 +9,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::ctl::methods::CtlErrorKind;
+
 /// Protocol version understood by this build.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -47,6 +49,10 @@ pub struct Response {
     /// Human-readable method error; omitted on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Additive error classification; omitted for ordinary method errors so
+    /// old peers and snapshots stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<CtlErrorKind>,
 }
 
 impl Response {
@@ -56,6 +62,7 @@ impl Response {
             ok: true,
             result: Some(result),
             error: None,
+            error_kind: None,
         }
     }
 
@@ -66,6 +73,21 @@ impl Response {
             ok: false,
             result: None,
             error: Some(message.into()),
+            error_kind: None,
+        }
+    }
+
+    /// Failed reply with an explicit error classification.
+    pub fn error_with_kind(message: impl Into<String>, kind: CtlErrorKind) -> Self {
+        match kind {
+            CtlErrorKind::Method => Self::error(message),
+            other => Self {
+                v: PROTOCOL_VERSION,
+                ok: false,
+                result: None,
+                error: Some(message.into()),
+                error_kind: Some(other),
+            },
         }
     }
 }
@@ -86,11 +108,17 @@ pub enum Method {
     Skill,
     /// Run manual working-context compaction now.
     Compact,
+    /// Call one MCP tool with JSON arguments.
+    McpCall,
+    /// List configured MCP servers and tools.
+    McpList,
+    /// Describe MCP tool schemas.
+    McpDescribe,
 }
 
 impl Method {
     /// Every method, in documentation order.
-    pub const ALL: [Method; 7] = [
+    pub const ALL: [Method; 10] = [
         Method::OpenInBrowser,
         Method::Notify,
         Method::SubagentSpawn,
@@ -98,6 +126,9 @@ impl Method {
         Method::SubagentStatus,
         Method::Skill,
         Method::Compact,
+        Method::McpCall,
+        Method::McpList,
+        Method::McpDescribe,
     ];
 
     /// Parses a wire method name.
@@ -110,6 +141,9 @@ impl Method {
             "subagent_status" => Some(Self::SubagentStatus),
             "skill" => Some(Self::Skill),
             "compact" => Some(Self::Compact),
+            "mcp_call" => Some(Self::McpCall),
+            "mcp_list" => Some(Self::McpList),
+            "mcp_describe" => Some(Self::McpDescribe),
             _ => None,
         }
     }
@@ -124,6 +158,9 @@ impl Method {
             Self::SubagentStatus => "subagent_status",
             Self::Skill => "skill",
             Self::Compact => "compact",
+            Self::McpCall => "mcp_call",
+            Self::McpList => "mcp_list",
+            Self::McpDescribe => "mcp_describe",
         }
     }
 }

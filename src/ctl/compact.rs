@@ -52,6 +52,9 @@ impl<H: CtlHandler> CtlHandler for CompactCtl<H> {
         subagent_wait(id: String),
         subagent_status(id: String),
         skill(name: String, force: bool),
+        mcp_call(server: String, tool: String, arguments: Value),
+        mcp_list(server: Option<String>),
+        mcp_describe(server: String, tool: Option<String>),
     );
 
     async fn compact(&self) -> CtlResult<Value> {

@@ -27,3 +27,20 @@ interaction stay in ordinary cells.
 
 One entry in an agent tab's transcript; owns its kind and body, image
 attachments, tool call card, and expansion state.
+
+## MCP server
+
+A configured Model Context Protocol server (stdio or streamable HTTP) reached
+only through the host-side bridge and the `brokk mcp` CLI. User-configured
+servers are the trusted side of the MCP trust boundary; their tools are invoked
+with JSON arguments and normalized JSON results.
+
+## Workspace `.mcp.json`
+
+The standard repository-root MCP configuration, untrusted workspace content.
+It is ignored unless the `workspace_servers` toggle is enabled, its servers
+are labeled `workspace, untrusted`, user-config servers win name collisions,
+and its servers run without host environment inheritance or `${VAR}`
+expansion. A shadowed workspace entry stays visible as metadata on the winning
+user server and as an explicit unavailable `workspace, untrusted` entry in
+listings, the catalog, and the trust rail.

@@ -595,6 +595,7 @@ mod tests {
                 config: Arc::new(RwLock::new(config)),
                 initial_context: String::new(),
                 skills_catalog: String::new(),
+                mcp_catalog: String::new(),
             },
             "You are Brokk.",
         );

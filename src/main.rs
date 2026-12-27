@@ -1,6 +1,6 @@
 //! Brokk command-line entry point.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
@@ -10,9 +10,11 @@ use serde_json::Value;
 
 use brokk::config::Config;
 use brokk::ctl::{
-    cli, client, CompactCtl, CompactRequest, CtlArgs, CtlHandler, CtlServer, HostCtl, SkillCtl,
+    cli, client, CompactCtl, CompactRequest, CtlArgs, CtlErrorKind, CtlHandler, CtlServer, HostCtl,
+    SkillCtl,
 };
 use brokk::instructions;
+use brokk::mcp::{McpArgs, McpCtl, McpManager};
 use brokk::sandbox::{Posture, Sandbox};
 use brokk::session::Session;
 use brokk::skills::SkillLoader;
@@ -46,6 +48,8 @@ struct Cli {
 enum Command {
     /// Talk to the running session's escape-hatch socket.
     Ctl(CtlArgs),
+    /// Call MCP tools through the running session.
+    Mcp(McpArgs),
 }
 
 fn main() -> ExitCode {
@@ -58,6 +62,7 @@ fn main() -> ExitCode {
 
     match cli.command {
         Some(Command::Ctl(args)) => run_ctl(args),
+        Some(Command::Mcp(args)) => run_mcp(args),
         None => run(cli),
     }
 }
@@ -123,6 +128,90 @@ fn run_ctl(args: CtlArgs) -> ExitCode {
         Err(error) => {
             eprintln!("brokk ctl: {error}");
             ExitCode::from(cli::EXIT_UNREACHABLE)
+        }
+    }
+}
+
+/// `brokk mcp`: a stateless client. Like `brokk ctl`, it loads no config and
+/// creates no session/sandbox, so it works inside bwrap with only `BROKK_SOCK`.
+fn run_mcp(args: McpArgs) -> ExitCode {
+    use brokk::mcp::cli::{self as mcp_cli, McpCommand};
+
+    if args.list {
+        print!("{}", mcp_cli::list_text());
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(command) = args.command else {
+        eprintln!(
+            "brokk mcp: a command is required (try `brokk mcp --list` or `brokk mcp --help`)"
+        );
+        return ExitCode::from(mcp_cli::EXIT_BAD_USAGE);
+    };
+
+    let stdin = if matches!(command, McpCommand::Call { .. }) {
+        let mut buffer = String::new();
+        if let Err(error) = io::stdin().read_to_string(&mut buffer) {
+            eprintln!("brokk mcp: failed to read stdin: {error}");
+            return ExitCode::from(mcp_cli::EXIT_BAD_USAGE);
+        }
+        buffer
+    } else {
+        String::new()
+    };
+
+    let prepared = match command.prepare(&stdin) {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            eprintln!("brokk mcp: {message}");
+            return ExitCode::from(mcp_cli::EXIT_BAD_USAGE);
+        }
+    };
+
+    let Some(socket) = std::env::var_os("BROKK_SOCK") else {
+        eprintln!("brokk mcp: BROKK_SOCK is not set; are you running inside a Brokk session?");
+        return ExitCode::from(mcp_cli::EXIT_UNREACHABLE);
+    };
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("brokk mcp: cannot initialize runtime: {error}");
+            return ExitCode::from(mcp_cli::EXIT_UNREACHABLE);
+        }
+    };
+
+    match runtime.block_on(client::call(&PathBuf::from(socket), &prepared.request)) {
+        Ok(response) if response.ok => {
+            let result = response.result.unwrap_or(Value::Null);
+            match serde_json::to_string_pretty(&result) {
+                Ok(rendered) => {
+                    println!("{rendered}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("brokk mcp: cannot render result: {error}");
+                    ExitCode::from(mcp_cli::EXIT_MCP_ERROR)
+                }
+            }
+        }
+        Ok(response) => {
+            let message = response
+                .error
+                .unwrap_or_else(|| "harness reported an error".to_string());
+            eprintln!("{message}");
+            if response.error_kind == Some(CtlErrorKind::NotFound) {
+                ExitCode::from(mcp_cli::EXIT_NOT_FOUND)
+            } else {
+                ExitCode::from(mcp_cli::EXIT_MCP_ERROR)
+            }
+        }
+        Err(error) => {
+            eprintln!("brokk mcp: {error}");
+            ExitCode::from(mcp_cli::EXIT_UNREACHABLE)
         }
     }
 }
@@ -220,6 +309,21 @@ fn run(cli: Cli) -> ExitCode {
     // Keeping the base separate from the manager's spawn methods is what
     // enforces the one-level depth cap and lets skills and compact work
     // underneath both.
+    let mcp_manager = Arc::new(McpManager::from_config_with_workspace(&config, &workspace));
+    // Subscribe before probing so a `tools/list_changed` notification emitted
+    // during startup cannot be lost. The listener refresh task delivers a
+    // freshly rendered catalog to the TUI shell whenever a server announces a
+    // changed tool list.
+    let mcp_list_changed = mcp_manager.subscribe_list_changed();
+    let (mcp_catalog_tx, mcp_catalog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    // Probe every enabled server once in parallel with a short per-server
+    // timeout. Probe failures are recorded in the catalog and never abort
+    // startup.
+    let mcp_catalog = runtime.block_on(mcp_manager.catalog()).render();
+    let mcp_catalog_task = {
+        let _guard = runtime.enter();
+        mcp_manager.spawn_catalog_refresh_task(mcp_list_changed, mcp_catalog_tx)
+    };
     let (skill_tx, skill_rx) = tokio::sync::mpsc::unbounded_channel::<SkillInvocation>();
     let (compact_tx, compact_rx) = tokio::sync::mpsc::unbounded_channel::<CompactRequest>();
     let main_skill_tx = skill_tx.clone();
@@ -232,16 +336,19 @@ fn run(cli: Cli) -> ExitCode {
             source: source.to_string(),
         });
     });
-    let base: Arc<dyn CtlHandler> = Arc::new(
+    let base: Arc<dyn CtlHandler> = Arc::new(McpCtl::new(
         SkillCtl::new(
             CompactCtl::new(HostCtl::new(), compact_tx.clone(), main_ctl_session_id),
             skills.clone(),
             session.clone(),
         )
         .with_notifier(main_notifier),
-    );
+        mcp_manager.clone(),
+        session.clone(),
+    ));
     let sub_skills = skills.clone();
     let sub_skill_tx = skill_tx.clone();
+    let sub_mcp_manager = mcp_manager.clone();
     let handler_factory: CtlHandlerFactory = Arc::new(move |session| {
         let session_id = session.id().to_string();
         let compact_session_id = session_id.clone();
@@ -255,14 +362,16 @@ fn run(cli: Cli) -> ExitCode {
                     source: source.to_string(),
                 });
             });
-        Arc::new(
+        Arc::new(McpCtl::new(
             SkillCtl::new(
                 CompactCtl::new(HostCtl::new(), compact_requests, compact_session_id),
                 sub_skills.clone(),
                 session.clone(),
             )
             .with_notifier(notifier),
-        )
+            sub_mcp_manager.clone(),
+            session.clone(),
+        ))
     });
     // `AGENTS.md` is read once here, like skills at startup: editing a file
     // applies to the next session, and the trust rail reports the same set the
@@ -279,6 +388,8 @@ fn run(cli: Cli) -> ExitCode {
         posture: sandbox.posture(),
         instructions: instructions.clone(),
         skills: skills.clone(),
+        mcp_manager: Some(mcp_manager.clone()),
+        mcp_catalog: mcp_catalog.clone(),
         handler_factory,
         event_tx: Some(subagent_tx),
         session_root: None,
@@ -313,12 +424,18 @@ fn run(cli: Cli) -> ExitCode {
         compact_requests: Some(compact_rx),
         skills,
         instructions,
+        mcp_catalog,
+        mcp_manager: Some(mcp_manager.clone()),
+        mcp_catalog_updates: Some(mcp_catalog_rx),
         config_path: cli.config,
     };
 
     let ui_result = runtime.block_on(tui::run(deps));
+    mcp_catalog_task.abort();
+    let _ = runtime.block_on(mcp_catalog_task);
     manager.cancel_all();
     let ctl_result = runtime.block_on(ctl.shutdown());
+    runtime.block_on(mcp_manager.shutdown());
 
     if let Err(error) = ui_result {
         eprintln!("brokk: {error}");

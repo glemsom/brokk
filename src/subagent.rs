@@ -1,38 +1,5 @@
-//! Subagents: parallel agent jobs with their own session, socket, and
-//! transcript.
-//!
-//! The [`SubagentManager`] owns the jobs. Spawning creates a fresh [`Session`]
-//! (own temp dir + `BROKK_SOCK`), an [`AgentRuntime`] that shares the main
-//! agent's provider factory/config/workspace, and a depth-limited ctl server so
-//! the job's own `bash` calls can use the escape hatch but *cannot* spawn more
-//! subagents.
-//!
-//! ## Composition
-//!
-//! `main.rs` composes the handlers explicitly:
-//!
-//! ```text
-//! base     = SkillCtl::new(HostCtl::new(), skills, session)
-//! manager  = SubagentManager::new(... base.clone() ...)
-//! main ctl = SubagentCtl::new(base, manager)   -> start on the main socket
-//! sub ctl  = DepthLimited::new(base)            -> start on each subagent socket
-//! ```
-//!
-//! If skills are unavailable, pass a plain `HostCtl` as `base`; the
-//! `DepthLimited` wrapper delegates `skill` unchanged and the base decides
-//! whether to answer or return its method error.
-//!
-//! Keeping the base handler separate from [`SubagentCtl`] is what prevents a
-//! cycle: subagent servers never see the spawn methods. Skills and other
-//! handlers wrap [`DepthLimited`]/[`SubagentCtl`] without touching the manager.
-//!
-//! ## Lifecycle
-//!
-//! `spawn` returns a job id immediately and runs the turn in the background.
-//! At most `Config::subagent_max_concurrent_jobs` jobs may be running; completed jobs stay in
-//! the manager so their status and final answer remain retrievable. When a job
-//! finishes, its ctl server is shut down and its socket removed; the session
-//! directory and transcript are kept.
+//! Subagent manager/jobs with per-job session, socket, transcript, and shared host services.
+//! Contract: `docs/architecture.md` — ctl and subagents, MCP bridge.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -150,6 +117,14 @@ pub struct SubagentManagerParams {
     /// Shared skill loader; each spawn reads the current catalog so newly
     /// spawned subagents see rescans without restarting.
     pub skills: Arc<std::sync::RwLock<SkillLoader>>,
+    /// Shared host MCP manager. When present, each spawn reads its cached
+    /// last-probed catalog snapshot so subagents see the current main-session
+    /// MCP catalog; the fallback `mcp_catalog` is used when absent or before
+    /// the first probe.
+    pub mcp_manager: Option<Arc<crate::mcp::McpManager>>,
+    /// Fallback rendered MCP catalog snapshot for subagent initial context.
+    /// Blank renders the explicit no-servers-enabled note.
+    pub mcp_catalog: String,
     /// Called with the subagent's own [`Session`] so `brokk ctl skill` records
     /// into that subagent's transcript, never the main one. The result is
     /// wrapped in [`DepthLimited`] before serving.
@@ -297,8 +272,17 @@ impl SubagentManager {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .catalog();
-        let initial_context =
-            crate::prompt::initial_context(&self.params.instructions, &skills_catalog);
+        let mcp_catalog = self
+            .params
+            .mcp_manager
+            .as_ref()
+            .and_then(|manager| manager.catalog_snapshot_text())
+            .unwrap_or_else(|| self.params.mcp_catalog.clone());
+        let initial_context = crate::prompt::initial_context(
+            &self.params.instructions,
+            &skills_catalog,
+            &mcp_catalog,
+        );
         let frozen_config = Arc::new(std::sync::RwLock::new(config.clone()));
         let runtime = AgentRuntime::new(
             AgentParams {
@@ -308,6 +292,7 @@ impl SubagentManager {
                 config: frozen_config,
                 initial_context,
                 skills_catalog,
+                mcp_catalog,
             },
             system_prompt,
         );
@@ -585,6 +570,9 @@ impl<H: CtlHandler + ?Sized> CtlHandler for DepthLimited<H> {
         notify(title: String, body: String),
         skill(name: String, force: bool),
         compact(),
+        mcp_call(server: String, tool: String, arguments: Value),
+        mcp_list(server: Option<String>),
+        mcp_describe(server: String, tool: Option<String>),
     );
 
     async fn subagent_spawn(&self, _prompt: String, _name: Option<String>) -> CtlResult<Value> {
@@ -624,6 +612,9 @@ impl<H: CtlHandler + ?Sized> CtlHandler for SubagentCtl<H> {
         notify(title: String, body: String),
         skill(name: String, force: bool),
         compact(),
+        mcp_call(server: String, tool: String, arguments: Value),
+        mcp_list(server: Option<String>),
+        mcp_describe(server: String, tool: Option<String>),
     );
 
     async fn subagent_spawn(&self, prompt: String, name: Option<String>) -> CtlResult<Value> {

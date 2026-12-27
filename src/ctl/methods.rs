@@ -36,17 +36,44 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+/// Classification of an escape-hatch method error. `NotFound` is surfaced
+/// additively on the wire so `brokk mcp` can distinguish unknown server/tool
+/// (exit 4) from other method/protocol errors (exit 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CtlErrorKind {
+    Method,
+    NotFound,
+}
+
 /// Error returned by an escape-hatch method.
 ///
 /// The message is what the model sees on stderr (CLI exit code 1), so write it
 /// as a complete, actionable sentence.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct CtlError(String);
+#[error("{message}")]
+pub struct CtlError {
+    message: String,
+    kind: CtlErrorKind,
+}
 
 impl CtlError {
     pub fn method(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            kind: CtlErrorKind::Method,
+        }
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: CtlErrorKind::NotFound,
+        }
+    }
+
+    pub fn kind(&self) -> CtlErrorKind {
+        self.kind
     }
 }
 
@@ -131,6 +158,32 @@ pub trait CtlHandler: Send + Sync {
     async fn compact(&self) -> CtlResult<Value> {
         Err(CtlError::method(
             "context compaction is not available in this context",
+        ))
+    }
+
+    /// Calls one MCP tool with a JSON object of arguments.
+    async fn mcp_call(
+        &self,
+        _server: String,
+        _tool: String,
+        _arguments: Value,
+    ) -> CtlResult<Value> {
+        Err(CtlError::method(
+            "MCP tool calls are not available in this context",
+        ))
+    }
+
+    /// Lists configured MCP servers and compact tool summaries.
+    async fn mcp_list(&self, _server: Option<String>) -> CtlResult<Value> {
+        Err(CtlError::method(
+            "MCP listing is not available in this context",
+        ))
+    }
+
+    /// Returns full MCP tool definitions for a server or one tool.
+    async fn mcp_describe(&self, _server: String, _tool: Option<String>) -> CtlResult<Value> {
+        Err(CtlError::method(
+            "MCP description is not available in this context",
         ))
     }
 }
@@ -516,5 +569,11 @@ mod tests {
         assert!(bare.subagent_status("id".into()).await.is_err());
         assert!(bare.skill("deploy".into(), false).await.is_err());
         assert!(bare.compact().await.is_err());
+        assert!(bare
+            .mcp_call("s".into(), "t".into(), json!({}))
+            .await
+            .is_err());
+        assert!(bare.mcp_list(None).await.is_err());
+        assert!(bare.mcp_describe("s".into(), None).await.is_err());
     }
 }

@@ -167,10 +167,35 @@ async fn serve_connection(stream: UnixStream, handler: Arc<dyn CtlHandler>) {
     }
 
     let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(MAX_LINE_BYTES));
-    let response = match framed.next().await {
-        Some(Ok(line)) => dispatch_line(&line, handler.as_ref()).await,
-        Some(Err(source)) => Response::error(format!("invalid request frame: {source}")),
+    let line = match framed.next().await {
+        Some(Ok(line)) => line,
+        Some(Err(source)) => {
+            let response = Response::error(format!("invalid request frame: {source}"));
+            if let Ok(encoded) = serde_json::to_string(&response) {
+                let _ = framed.send(encoded).await;
+            }
+            return;
+        }
         None => return,
+    };
+
+    // Dropping the dispatch future when the peer disconnects cancels the
+    // in-flight method; MCP call guards send `notifications/cancelled` on drop.
+    let response = {
+        let dispatch = dispatch_line(&line, handler.as_ref());
+        tokio::pin!(dispatch);
+        loop {
+            tokio::select! {
+                response = &mut dispatch => break Some(response),
+                incoming = framed.next() => match incoming {
+                    Some(Ok(_)) => continue,
+                    _ => break None,
+                },
+            }
+        }
+    };
+    let Some(response) = response else {
+        return;
     };
 
     if let Ok(encoded) = serde_json::to_string(&response) {
@@ -249,11 +274,32 @@ pub async fn dispatch(method: Method, params: &Value, handler: &dyn CtlHandler) 
             }
         }
         Method::Compact => handler.compact().await,
+        Method::McpCall => match (
+            string_param(params, "server"),
+            string_param(params, "tool"),
+            object_param(params, "arguments"),
+        ) {
+            (Ok(server), Ok(tool), Ok(arguments)) => {
+                handler.mcp_call(server, tool, arguments).await
+            }
+            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(error),
+        },
+        Method::McpList => match optional_string_param(params, "server") {
+            Ok(server) => handler.mcp_list(server).await,
+            Err(error) => Err(error),
+        },
+        Method::McpDescribe => match (
+            string_param(params, "server"),
+            optional_string_param(params, "tool"),
+        ) {
+            (Ok(server), Ok(tool)) => handler.mcp_describe(server, tool).await,
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        },
     };
 
     match result {
         Ok(value) => Response::ok(value),
-        Err(error) => Response::error(error.to_string()),
+        Err(error) => Response::error_with_kind(error.to_string(), error.kind()),
     }
 }
 
@@ -263,6 +309,16 @@ fn string_param(params: &Value, key: &str) -> CtlResult<String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| CtlError::method(format!("missing string parameter: {key}")))
+}
+
+fn object_param(params: &Value, key: &str) -> CtlResult<Value> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(serde_json::json!({})),
+        Some(value @ Value::Object(_)) => Ok(value.clone()),
+        Some(_) => Err(CtlError::method(format!(
+            "parameter {key} must be a JSON object"
+        ))),
+    }
 }
 
 fn optional_string_param(params: &Value, key: &str) -> CtlResult<Option<String>> {
