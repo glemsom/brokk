@@ -2697,10 +2697,14 @@ cannot cover it.
     usage (exit 2). It prints exactly one normalized JSON value to stdout.
   - `brokk mcp list [--server <name>]` prints `{"servers":[...]}` with name,
     transport, provenance (`user`), availability, error, and compact tool
-    summaries. Server spawn/list failures mark that server unavailable without
-    failing `list`.
+    summaries (tool name plus a one-line description). Full input schemas are
+    never printed by `list`. `--server <name>` restricts to one configured
+    server; an unknown server is exit 4. Server spawn/list failures mark that
+    server unavailable with an error reason without failing `list` (exit 0).
   - `brokk mcp describe <server> [tool]` prints full tool definitions (or one
-    tool) from live `tools/list`.
+    tool) with descriptions and JSON input schemas from live `tools/list`.
+    An unavailable server is a method error (exit 1), never a panic; an
+    unknown server or tool is exit 4.
   - `brokk mcp --help` and `--list` document commands and exit codes.
 - Exit codes: `0` ok; `1` MCP protocol/transport error, timeout, unavailable
   server, or tool `isError` (message on stderr); `2` bad usage; `3` harness
@@ -2990,8 +2994,11 @@ busy glow.
   payload snapshot).
 - `brokk mcp` CLI via `assert_cmd` against the real `CtlServer` + shared
   `McpManager` + fixture stdio MCP server script (`tests/fixtures/mcp_server.py`):
-  call/list/describe, JSON stdin and empty stdin, exit codes 0–4, binary block
-  normalization under session temp, client-kill and timeout cancellation
+  call/list/describe (including per-server list, one-line summaries with no
+  full schema in `list`, full schemas in `describe`, lazy spawn and connection
+  reuse, unavailable server listing/describe), JSON stdin and empty stdin,
+  exit codes 0–4, binary block normalization under session temp, client-kill
+  and timeout cancellation
   observed by the fixture, server crash/respawn and failed spawn containment,
   `isError`, `env_from` resolution without secret leakage, sampling decline,
   and stateless operation with a broken config.

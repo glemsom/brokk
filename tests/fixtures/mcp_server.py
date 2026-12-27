@@ -25,7 +25,7 @@ TOOLS = [
     },
     {
         "name": "structured",
-        "description": "Return structured content",
+        "description": "Return structured content\nacross multiple lines",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -241,6 +241,7 @@ def handle_message(message):
         return
 
     if method == "initialize":
+        append_log("init", "initialize")
         send(
             result(
                 request_id,
@@ -278,6 +279,9 @@ def main():
             index += 2
         elif arg == "--server-request-log" and index + 1 < len(args):
             LOG_PATHS["server_request"] = args[index + 1]
+            index += 2
+        elif arg == "--init-log" and index + 1 < len(args):
+            LOG_PATHS["init"] = args[index + 1]
             index += 2
         else:
             index += 1

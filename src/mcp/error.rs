@@ -5,7 +5,9 @@
 /// errors (exit 1).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum McpError {
-    #[error("unknown MCP server: {server}; run `brokk mcp list` to see configured servers")]
+    #[error(
+        "unknown MCP server: {server}; run `brokk mcp list` to see configured servers, then `brokk mcp describe <server>` for its tools"
+    )]
     UnknownServer { server: String },
 
     #[error(

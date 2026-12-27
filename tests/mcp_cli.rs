@@ -243,7 +243,8 @@ fn unknown_server_and_tool_exit_4_with_actionable_hints() {
         .code(4)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("missing"))
-        .stderr(predicate::str::contains("brokk mcp list"));
+        .stderr(predicate::str::contains("brokk mcp list"))
+        .stderr(predicate::str::contains("brokk mcp describe"));
 
     fixture
         .command()
@@ -260,6 +261,29 @@ fn unknown_server_and_tool_exit_4_with_actionable_hints() {
         .args(["mcp", "describe", "fixture", "no_such_tool"])
         .assert()
         .code(4)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("no_such_tool"))
+        .stderr(predicate::str::contains("brokk mcp describe"))
+        .stderr(predicate::str::contains("brokk mcp list"));
+
+    fixture
+        .command()
+        .args(["mcp", "list", "--server", "missing"])
+        .assert()
+        .code(4)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("missing"))
+        .stderr(predicate::str::contains("brokk mcp list"))
+        .stderr(predicate::str::contains("brokk mcp describe"));
+
+    fixture
+        .command()
+        .args(["mcp", "describe", "missing"])
+        .assert()
+        .code(4)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("missing"))
+        .stderr(predicate::str::contains("brokk mcp list"))
         .stderr(predicate::str::contains("brokk mcp describe"));
 }
 
@@ -449,6 +473,49 @@ fn failed_spawn_is_reported_as_unavailable_without_crashing() {
     let value = parse_stdout(&output);
     assert_eq!(value["servers"][0]["name"], "broken");
     assert_eq!(value["servers"][0]["available"], false);
+    assert_eq!(value["servers"][0]["tools"], json!([]));
+    assert!(value["servers"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("unavailable"));
+
+    let per_server = fixture
+        .command()
+        .args(["mcp", "list", "--server", "broken"])
+        .output()
+        .unwrap();
+    assert!(
+        per_server.status.success(),
+        "per-server list must not fail for unavailable server: {per_server:?}"
+    );
+    let value = parse_stdout(&per_server);
+    assert_eq!(value["servers"].as_array().unwrap().len(), 1);
+    assert_eq!(value["servers"][0]["name"], "broken");
+    assert_eq!(value["servers"][0]["available"], false);
+    assert_eq!(value["servers"][0]["tools"], json!([]));
+    assert!(value["servers"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("unavailable"));
+
+    fixture
+        .command()
+        .args(["mcp", "describe", "broken"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("broken"))
+        .stderr(predicate::str::contains("unavailable"))
+        .stderr(predicate::str::contains("panic").not());
+
+    fixture
+        .command()
+        .args(["mcp", "describe", "broken", "echo"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("unavailable"))
+        .stderr(predicate::str::contains("panic").not());
 }
 
 #[test]
@@ -456,19 +523,42 @@ fn list_and_describe_print_json_and_paginate_tools() {
     let fixture = McpFixture::start();
     let output = fixture.command().args(["mcp", "list"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
+    let list_stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(
+        !list_stdout.contains("inputSchema"),
+        "list must not print full schemas: {list_stdout}"
+    );
+    assert!(!list_stdout.contains("\"properties\""));
+    assert!(!list_stdout.contains("\"required\""));
     let value = parse_stdout(&output);
     let server = &value["servers"][0];
     assert_eq!(server["name"], "fixture");
     assert_eq!(server["provenance"], "user");
     assert_eq!(server["available"], true);
-    let tool_names: Vec<&str> = server["tools"]
-        .as_array()
-        .unwrap()
+    let tools = server["tools"].as_array().unwrap();
+    let tool_names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert!(tool_names.contains(&"sampling"), "{tool_names:?}");
     assert!(tool_names.contains(&"echo"), "{tool_names:?}");
+    for tool in tools {
+        let fields = tool.as_object().unwrap();
+        assert_eq!(fields.len(), 2, "list only has name/description: {tool}");
+        assert!(tool.get("inputSchema").is_none());
+        assert!(!tool["description"].as_str().unwrap().is_empty());
+        assert!(!tool["description"].as_str().unwrap().contains('\n'));
+    }
+    let structured = tools
+        .iter()
+        .find(|tool| tool["name"] == "structured")
+        .unwrap();
+    assert_eq!(
+        structured["description"],
+        "Return structured content across multiple lines"
+    );
+    let echo = tools.iter().find(|tool| tool["name"] == "echo").unwrap();
+    assert_eq!(echo["description"], "Echo a message");
 
     let described = fixture
         .command()
@@ -478,10 +568,12 @@ fn list_and_describe_print_json_and_paginate_tools() {
     assert!(described.status.success(), "{described:?}");
     let value = parse_stdout(&described);
     assert_eq!(value["tool"]["name"], "echo");
+    assert_eq!(value["tool"]["description"], "Echo a message");
     assert_eq!(
         value["tool"]["inputSchema"]["properties"]["message"]["type"],
         "string"
     );
+    assert_eq!(value["tool"]["inputSchema"]["required"], json!(["message"]));
 
     let all = fixture
         .command()
@@ -490,7 +582,126 @@ fn list_and_describe_print_json_and_paginate_tools() {
         .unwrap();
     assert!(all.status.success(), "{all:?}");
     let value = parse_stdout(&all);
+    let tools = value["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 9);
+    for tool in tools {
+        assert!(tool["name"].as_str().is_some_and(|name| !name.is_empty()));
+        assert!(tool["description"].is_string());
+        let schema = tool["inputSchema"].as_object().unwrap();
+        assert_eq!(schema["type"], "object");
+        assert!(schema.get("properties").is_some());
+    }
+    let structured = tools
+        .iter()
+        .find(|tool| tool["name"] == "structured")
+        .unwrap();
+    assert_eq!(
+        structured["description"],
+        "Return structured content\nacross multiple lines"
+    );
+
+    let filtered = fixture
+        .command()
+        .args(["mcp", "list", "--server", "fixture"])
+        .output()
+        .unwrap();
+    assert!(filtered.status.success(), "{filtered:?}");
+    let value = parse_stdout(&filtered);
+    assert_eq!(value["servers"].as_array().unwrap().len(), 1);
+    assert_eq!(value["servers"][0]["name"], "fixture");
+    assert_eq!(value["servers"][0]["available"], true);
+}
+
+#[test]
+fn list_and_describe_spawn_lazily_and_reuse_the_shared_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let listed_init = dir.path().join("listed-init.log");
+    let described_init = dir.path().join("described-init.log");
+    let listed = stdio_server_with_args(
+        &fixture_script(),
+        vec![
+            "--init-log".to_string(),
+            listed_init.to_string_lossy().into_owned(),
+        ],
+        Vec::new(),
+    );
+    let described = stdio_server_with_args(
+        &fixture_script(),
+        vec![
+            "--init-log".to_string(),
+            described_init.to_string_lossy().into_owned(),
+        ],
+        Vec::new(),
+    );
+    let fixture = McpFixture::start_with(
+        BTreeMap::from([
+            ("listed".to_string(), listed),
+            ("described".to_string(), described),
+        ]),
+        Duration::from_secs(5),
+    );
+    assert!(
+        !listed_init.exists() && !described_init.exists(),
+        "servers must not spawn when the manager is constructed"
+    );
+
+    let output = fixture
+        .command()
+        .args(["mcp", "list", "--server", "listed"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let value = parse_stdout(&output);
+    assert_eq!(value["servers"].as_array().unwrap().len(), 1);
+    assert_eq!(value["servers"][0]["name"], "listed");
+    assert!(
+        poll_file_contains(&listed_init, "initialize", Duration::from_secs(5)),
+        "list did not spawn the requested server lazily"
+    );
+    assert!(
+        !described_init.exists(),
+        "listing one server must not spawn another"
+    );
+
+    // A second list and a describe reuse the already-spawned connection.
+    fixture
+        .command()
+        .args(["mcp", "list", "--server", "listed"])
+        .assert()
+        .success();
+    fixture
+        .command()
+        .args(["mcp", "describe", "listed"])
+        .assert()
+        .success();
+    let init_lines = std::fs::read_to_string(&listed_init).unwrap();
+    assert_eq!(
+        init_lines
+            .lines()
+            .filter(|line| *line == "initialize")
+            .count(),
+        1,
+        "manager must reuse one connection: {init_lines}"
+    );
+
+    let output = fixture
+        .command()
+        .args(["mcp", "describe", "described"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let value = parse_stdout(&output);
+    assert_eq!(value["server"], "described");
     assert_eq!(value["tools"].as_array().unwrap().len(), 9);
+    assert!(
+        poll_file_contains(&described_init, "initialize", Duration::from_secs(5)),
+        "describe did not spawn its server lazily"
+    );
+
+    let all = fixture.command().args(["mcp", "list"]).output().unwrap();
+    assert!(all.status.success(), "{all:?}");
+    let value = parse_stdout(&all);
+    assert_eq!(value["servers"].as_array().unwrap().len(), 2);
 }
 
 #[test]

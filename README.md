@@ -321,10 +321,21 @@ it is stateless: it loads no config, creates no session or sandbox, and works
 inside Bubblewrap with only `BROKK_SOCK` pointing at the running session.
 
 ```text
-brokk mcp list [--server <name>]      # servers, availability, tool summaries
+brokk mcp list [--server <name>]      # servers, provenance, availability, tool summaries
 brokk mcp describe <server> [tool]    # full JSON schemas on demand
 brokk mcp call <server> <tool>        # JSON args on stdin, normalized JSON out
 ```
+
+`list` prints JSON with each configured server's name, transport, provenance,
+availability, and tools (names plus one-line descriptions); full input schemas
+are never included in `list`. `--server <name>` restricts the listing to one
+server. Unavailable servers (failed spawn, crash, timeout, or listing error)
+appear in the output with `"available": false` and an `"error"` reason while
+the command still exits 0. `describe <server>` prints every tool's description
+and full input schema; `describe <server> <tool>` prints one tool. Describing
+an unavailable server is a method error (exit 1) without panicking.
+Connections spawn lazily through the host session's shared MCP manager on the
+first `list`, `describe`, or `call` that needs them.
 
 `call` reads one JSON object from stdin (empty stdin means `{}`), sends one
 request over the session socket, and prints exactly one normalized JSON value.
