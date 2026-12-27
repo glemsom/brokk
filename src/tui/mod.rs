@@ -143,6 +143,11 @@ pub struct TuiDeps {
     /// Shared MCP manager; when present, settings saves rebuild its server
     /// resolution and refresh `mcp_catalog` for future runtimes.
     pub mcp_manager: Option<Arc<crate::mcp::McpManager>>,
+    /// Optional bridge from the host MCP manager's `tools/list_changed`
+    /// listener. Each message is a freshly rendered MCP catalog section: the
+    /// shell updates `mcp_catalog` and pushes it to every live runtime so the
+    /// next turn emits a catalog-update note. `None` in tests.
+    pub mcp_catalog_updates: Option<mpsc::UnboundedReceiver<String>>,
     /// Explicit config file written by the settings pane (the `--config`
     /// override). `None` means [`Config::save`], which honors `BROKK_CONFIG`.
     pub config_path: Option<PathBuf>,
@@ -1048,6 +1053,26 @@ impl App {
         }
     }
 
+    /// Records the current MCP catalog on every live runtime (main and
+    /// subagent tabs alike) so each independently delivers a compact MCP
+    /// catalog-update note at its next turn boundary if it changed. Never
+    /// rewrites the stable system prompt or the initial context message.
+    fn broadcast_mcp_catalog(&mut self, catalog: String) {
+        for tab in &self.tabs {
+            if let Some(runtime) = tab.transcript_snapshot().runtime() {
+                runtime.set_mcp_catalog(catalog.clone());
+            }
+        }
+    }
+
+    /// Applies a refreshed MCP catalog from the host listener: stores it for
+    /// future runtimes and queues an independent update note on every live
+    /// runtime. Safe to call between turns or while a turn is in flight.
+    pub(crate) fn apply_mcp_catalog_update(&mut self, catalog: String) {
+        self.deps.mcp_catalog = catalog.clone();
+        self.broadcast_mcp_catalog(catalog);
+    }
+
     pub fn resolve_skill(&self, name: &str) -> Option<Skill> {
         self.deps
             .skills
@@ -1451,6 +1476,7 @@ impl App {
                     &self.deps.mcp_catalog,
                 ),
                 skills_catalog: catalog,
+                mcp_catalog: self.deps.mcp_catalog.clone(),
             },
             self.deps.system_prompt.clone(),
         );
@@ -1510,6 +1536,7 @@ impl App {
             .and_then(|tab| tab.transcript_snapshot().runtime().cloned())
             .expect("runtime was just ensured");
         runtime.set_skill_catalog(catalog);
+        runtime.set_mcp_catalog(self.deps.mcp_catalog.clone());
         let handle = runtime
             .spawn_compaction()
             .map_err(|error| anyhow::anyhow!("cannot compact: {error}"))?;
@@ -1600,10 +1627,12 @@ impl App {
             .tab(id)
             .and_then(|tab| tab.transcript_snapshot().runtime().cloned())
             .expect("runtime was just ensured");
-        // New-turn catalog check: record the current catalog so the runtime can
-        // emit a single harness update note at this turn boundary if it differs
-        // from what was last delivered. This never touches the system prompt.
+        // New-turn catalog check: record the current catalogs so the runtime
+        // can emit independent harness update notes at this turn boundary when
+        // either differs from what was last delivered. This never touches the
+        // system prompt or initial context.
         runtime.set_skill_catalog(catalog);
+        runtime.set_mcp_catalog(self.deps.mcp_catalog.clone());
         let handle = if parts.is_empty() {
             runtime.spawn_turn(prompt)?
         } else {
@@ -1805,7 +1834,8 @@ impl App {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
         if let Some(catalog) = refreshed_mcp_catalog {
-            self.deps.mcp_catalog = catalog;
+            self.deps.mcp_catalog = catalog.clone();
+            self.broadcast_mcp_catalog(catalog);
         }
         if config.subagent_auto_close == AutoCloseMode::Off {
             self.tabs.clear_auto_close_deferrals();
@@ -2040,6 +2070,7 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         subagent_events: app.deps.subagent_events.take(),
         skill_invocations: app.deps.skill_invocations.take(),
         compact_requests: app.deps.compact_requests.take(),
+        mcp_catalog_updates: app.deps.mcp_catalog_updates.take(),
     };
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
     let result = event_loop(
@@ -2059,11 +2090,13 @@ type UiEvents = mpsc::UnboundedReceiver<(TabId, AgentEvent)>;
 type SubagentEvents = mpsc::UnboundedReceiver<SubagentUiEvent>;
 type SkillInvocations = mpsc::UnboundedReceiver<SkillInvocation>;
 type CompactRequests = mpsc::UnboundedReceiver<crate::ctl::CompactRequest>;
+type McpCatalogUpdates = mpsc::UnboundedReceiver<String>;
 
 struct ExternalEvents {
     subagent_events: Option<SubagentEvents>,
     skill_invocations: Option<SkillInvocations>,
     compact_requests: Option<CompactRequests>,
+    mcp_catalog_updates: Option<McpCatalogUpdates>,
 }
 
 async fn next_compact_request(
@@ -2083,6 +2116,13 @@ async fn next_subagent_event(rx: &mut Option<SubagentEvents>) -> Option<Subagent
 }
 
 async fn next_skill_invocation(rx: &mut Option<SkillInvocations>) -> Option<SkillInvocation> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_mcp_catalog_update(rx: &mut Option<McpCatalogUpdates>) -> Option<String> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -2207,6 +2247,12 @@ async fn event_loop(
             maybe = next_compact_request(&mut external.compact_requests) => {
                 if let Some(request) = maybe {
                     app.handle_compact_request(request, ui_tx);
+                }
+            }
+            maybe = next_mcp_catalog_update(&mut external.mcp_catalog_updates) => {
+                match maybe {
+                    Some(catalog) => app.apply_mcp_catalog_update(catalog),
+                    None => external.mcp_catalog_updates = None,
                 }
             }
             _ = tick.tick() => {}

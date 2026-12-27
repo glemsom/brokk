@@ -40,6 +40,10 @@ pub struct AgentParams {
     /// tracks this as the last delivered catalog and reports later changes as
     /// compact harness notes at turn boundaries.
     pub skills_catalog: String,
+    /// The MCP catalog section already embedded in `initial_context`. Tracked
+    /// independently from the skills catalog and delivered as its own compact
+    /// harness note at the next turn boundary when it changes.
+    pub mcp_catalog: String,
 }
 
 /// The notice emitted when a turn is interrupted (Esc).
@@ -138,6 +142,16 @@ impl AgentRuntime {
     /// boundary and appends one compact harness note only when they differ.
     pub fn set_skill_catalog(&self, catalog: impl Into<String>) {
         self.core.set_skill_catalog(catalog.into());
+    }
+
+    /// Records the latest MCP catalog without mutating history or the system
+    /// prompt.
+    ///
+    /// Independent of the skills catalog: the next turn boundary appends one
+    /// compact MCP harness note only if this differs from the last delivered
+    /// catalog. An empty string normalizes to the explicit none-enabled note.
+    pub fn set_mcp_catalog(&self, catalog: impl Into<String>) {
+        self.core.set_mcp_catalog(catalog.into());
     }
 
     /// Injects an extra leading user message into the conversation history.

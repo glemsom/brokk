@@ -301,6 +301,72 @@ async fn malformed_workspace_file_does_not_block_startup_or_hide_user_servers() 
     manager.shutdown().await;
 }
 
+#[tokio::test]
+async fn reconfigure_during_an_in_flight_call_fails_cleanly_and_next_resolution_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path();
+    let start_log = dir.path().join("start.log");
+    write_mcp_json(
+        workspace,
+        &workspace_stdio_json(
+            &fixture_script(),
+            &["--start-log", start_log.to_str().unwrap()],
+            None,
+        ),
+    );
+    let manager = Arc::new(
+        McpManager::from_config_with_workspace(&config_with_workspace(true), workspace)
+            .with_timeout(Duration::from_secs(5)),
+    );
+    let session_dir = dir.path().join("session");
+    let call_manager = manager.clone();
+    let call_session = session_dir.clone();
+    let call = tokio::spawn(async move {
+        call_manager
+            .call("team", "slow", json!({}), &call_session)
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(&start_log)
+            .ok()
+            .is_some_and(|text| text.contains("start "))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fixture slow call never started"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Same sync reconfigure seam as settings save while the call is in flight.
+    manager
+        .reconfigure_with_workspace(&config_with_workspace(false), workspace)
+        .unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("in-flight call hung after reconfigure")
+        .expect("call task panicked");
+    assert!(
+        outcome.is_err(),
+        "stale connection call must fail cleanly: {outcome:?}"
+    );
+    assert!(manager.resolved_servers().is_empty());
+
+    manager
+        .reconfigure_with_workspace(&config_with_workspace(true), workspace)
+        .unwrap();
+    let called = manager
+        .call("team", "echo", json!({"message":"again"}), &session_dir)
+        .await
+        .unwrap();
+    assert_eq!(called["content"][0]["text"], "again");
+    manager.shutdown().await;
+}
+
 struct MockCtl;
 
 #[async_trait]

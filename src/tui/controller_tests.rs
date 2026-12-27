@@ -42,6 +42,7 @@ fn deps() -> (TuiDeps, PathBuf) {
         instructions: crate::instructions::InstructionSet::default(),
         mcp_catalog: String::new(),
         mcp_manager: None,
+        mcp_catalog_updates: None,
         config_path: Some(config_path.clone()),
     };
     (deps, config_path)

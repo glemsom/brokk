@@ -921,15 +921,18 @@ fn killing_client_posts_cancellation_and_connection_stays_usable() {
 fn sse_list_changed_notification_reaches_manager_hook() {
     let fixture = McpFixture::start(StubServer::start(), None, Duration::from_secs(5));
     fixture.server().set_emit_list_changed(true);
-    let notify = fixture.manager.subscribe_list_changed();
+    let mut changes = fixture.manager.subscribe_list_changed();
+    let baseline = changes.borrow_and_update().generation;
     let outcome = fixture.runtime.block_on(async {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+        let changed = changes.changed();
+        tokio::pin!(changed);
         let list = fixture.manager.list(None);
         tokio::pin!(list);
         tokio::select! {
-            _ = &mut notified => true,
+            result = &mut changed => {
+                assert!(result.is_ok(), "list-changed channel closed");
+                true
+            }
             result = &mut list => {
                 assert!(result.is_ok(), "list failed: {result:?}");
                 false
@@ -940,6 +943,9 @@ fn sse_list_changed_notification_reaches_manager_hook() {
         outcome,
         "tools/list_changed notification did not reach manager hook"
     );
+    let event = changes.borrow_and_update().clone();
+    assert_eq!(event.server, "fixture");
+    assert!(event.generation > baseline);
 }
 
 #[test]

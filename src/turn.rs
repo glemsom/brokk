@@ -70,6 +70,8 @@ impl RuntimeCore {
                 started: Instant::now(),
                 delivered_catalog: params.skills_catalog.clone(),
                 current_catalog: params.skills_catalog.clone(),
+                delivered_mcp_catalog: crate::prompt::normalized_mcp_catalog(&params.mcp_catalog),
+                current_mcp_catalog: crate::prompt::normalized_mcp_catalog(&params.mcp_catalog),
                 working: WorkingContext::new(conversation),
             })),
             params: Box::new(params),
@@ -93,6 +95,10 @@ impl RuntimeCore {
 
     pub(crate) fn set_skill_catalog(&self, catalog: String) {
         self.lock().current_catalog = catalog;
+    }
+
+    pub(crate) fn set_mcp_catalog(&self, catalog: String) {
+        self.lock().current_mcp_catalog = crate::prompt::normalized_mcp_catalog(&catalog);
     }
 
     pub(crate) fn inject_user_message(&self, content: String) {
@@ -251,6 +257,12 @@ pub(crate) struct AgentState {
     /// update this while idle or in flight; it is delivered at the next turn
     /// boundary so an in-flight prompt is never mutated.
     current_catalog: String,
+    /// MCP catalog section most recently delivered to the model (initially the
+    /// one embedded in `initial_context`, normalized like that message).
+    delivered_mcp_catalog: String,
+    /// Latest MCP catalog section observed by this runtime, delivered at the
+    /// next turn boundary only when it differs from the delivered one.
+    current_mcp_catalog: String,
     /// Editable working-context bookkeeping and its provider codec identity.
     pub(crate) working: WorkingContext,
 }
@@ -268,6 +280,8 @@ impl AgentState {
             started: Instant::now(),
             delivered_catalog: String::new(),
             current_catalog: String::new(),
+            delivered_mcp_catalog: crate::prompt::normalized_mcp_catalog(""),
+            current_mcp_catalog: crate::prompt::normalized_mcp_catalog(""),
             working,
         }
     }
@@ -294,12 +308,16 @@ impl AgentState {
     /// so in-flight prompts see a stable history and unchanged catalogs are
     /// silent.
     fn deliver_catalog_update(&mut self) {
-        if self.current_catalog == self.delivered_catalog {
-            return;
+        if self.current_catalog != self.delivered_catalog {
+            let note = crate::prompt::catalog_update_note(&self.current_catalog);
+            self.working.append_system_note(note);
+            self.delivered_catalog = self.current_catalog.clone();
         }
-        let note = crate::prompt::catalog_update_note(&self.current_catalog);
-        self.working.append_system_note(note);
-        self.delivered_catalog = self.current_catalog.clone();
+        if self.current_mcp_catalog != self.delivered_mcp_catalog {
+            let note = crate::prompt::mcp_catalog_update_note(&self.current_mcp_catalog);
+            self.working.append_system_note(note);
+            self.delivered_mcp_catalog = self.current_mcp_catalog.clone();
+        }
     }
 
     /// Applies the latest usage snapshot from one provider round trip exactly
@@ -1334,6 +1352,7 @@ mod tests {
                 config: self.config.clone(),
                 initial_context: String::new(),
                 skills_catalog: String::new(),
+                mcp_catalog: String::new(),
             }
         }
 
@@ -1365,6 +1384,8 @@ mod tests {
             started: Instant::now(),
             delivered_catalog: String::new(),
             current_catalog: String::new(),
+            delivered_mcp_catalog: crate::prompt::normalized_mcp_catalog(""),
+            current_mcp_catalog: crate::prompt::normalized_mcp_catalog(""),
             working: WorkingContext::new(conversation),
         }
     }
