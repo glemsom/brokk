@@ -5,7 +5,7 @@ use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{ProviderConfig, WireFormat};
 use crate::conversation::Conversation;
 use crate::edit_validation::EditValidator;
-use crate::estimator::estimate_messages_tokens;
+use crate::estimator::{context_estimate, estimate_messages_tokens};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{
     is_provider_context_overflow, is_provider_context_rejection, ChatMessage, ContextCodecError,
@@ -147,6 +147,10 @@ pub struct WorkingContext {
     codec_identity: Option<CodecIdentity>,
     conversation: Conversation,
     pending_notices: Vec<AgentEvent>,
+    /// Authoritative token base from the last reported round usage plus the
+    /// history length it covered. The anchor is stale once history is rewritten;
+    /// only a reported usage round re-anchors it.
+    usage_anchor: Option<(u64, usize)>,
 }
 
 /// Which recovery path is restoring the last-good working-context snapshot.
@@ -173,7 +177,19 @@ impl WorkingContext {
             codec_identity: None,
             conversation,
             pending_notices: Vec::new(),
+            usage_anchor: None,
         }
+    }
+
+    /// Anchors the context estimate to the history this provider round covered.
+    pub(crate) fn anchor_round_usage(&mut self, usage: &Usage) {
+        let total = usage.input_tokens.saturating_add(usage.output_tokens);
+        self.usage_anchor = Some((total, self.conversation.len()));
+    }
+
+    /// Estimates the context size of the next provider request.
+    pub(crate) fn context_estimate(&self, system: &str) -> usize {
+        context_estimate(self.conversation.messages(), system, self.usage_anchor)
     }
 
     pub fn conversation(&self) -> &Conversation {
@@ -219,6 +235,7 @@ impl WorkingContext {
         messages: Vec<ChatMessage>,
     ) {
         self.conversation.replace_history(messages);
+        self.usage_anchor = None;
         self.sync(session, codec);
     }
 
@@ -428,6 +445,7 @@ impl WorkingContext {
                     ),
                 ));
                 self.conversation.replace_history(new_history);
+                self.usage_anchor = None;
                 self.mark_edit_adopted(recovery_tail);
                 session.record_or_warn(&TranscriptEvent::context_edit_loaded(loaded));
                 let notice =
@@ -458,6 +476,7 @@ impl WorkingContext {
             "{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"
         ));
         session.record_or_warn(&TranscriptEvent::context_edit_rejected(reason));
+        self.usage_anchor = None;
         let notice = format!("working context rewrite refused: {reason}");
         self.record_notice(session, notice);
         self.sync(session, codec);
@@ -558,6 +577,7 @@ impl WorkingContext {
         restored.extend(tail);
         restored.push(ChatMessage::text(crate::provider::Role::System, note));
         self.conversation.replace_history(restored);
+        self.usage_anchor = None;
         self.sync(session, codec);
         true
     }
@@ -623,18 +643,16 @@ impl WorkingContext {
     pub fn finish_compaction<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
-        usage_base: &mut Option<(u64, usize)>,
         codec: &C,
         job: CompactionJob,
         summary: CompactionSummary,
     ) -> CompactionOutcome {
-        self.finish_compaction_with(session, usage_base, codec, job, summary, |_| {})
+        self.finish_compaction_with(session, codec, job, summary, |_| {})
     }
 
     fn finish_compaction_with<C: ContextCodec + ?Sized, F: FnOnce(&Session)>(
         &mut self,
         session: &Session,
-        usage_base: &mut Option<(u64, usize)>,
         codec: &C,
         job: CompactionJob,
         summary: CompactionSummary,
@@ -701,7 +719,7 @@ impl WorkingContext {
         let old_len = job.old_history.len();
         let new_len = new_history.len();
         self.conversation.replace_history(new_history);
-        *usage_base = None;
+        self.usage_anchor = None;
         self.clear_edit_pending();
         let reported = usage.unwrap_or_default();
         session.record_or_warn(&TranscriptEvent::context_compacted(

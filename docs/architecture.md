@@ -395,9 +395,11 @@ impl WorkingContext {
         &mut self, session: &Session, codec: &C, provider_config: &ProviderConfig,
     ) -> bool;
     pub fn begin_compaction(&self, session: &Session) -> CompactionBegin;
+    pub(crate) fn anchor_round_usage(&mut self, usage: &Usage);
+    pub(crate) fn context_estimate(&self, system: &str) -> usize;
     pub fn finish_compaction<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, usage_base: &mut Option<(u64, usize)>, codec: &C,
-        job: CompactionJob, summary: CompactionSummary,
+        &mut self, session: &Session, codec: &C, job: CompactionJob,
+        summary: CompactionSummary,
     ) -> CompactionOutcome;
 }
 ```
@@ -541,9 +543,8 @@ when the guard is unused; context-overflow errors and unrelated bad requests
 never revert. On revert it preserves the current turn's tail, appends the
 cause-specific `[harness]` note, advances the conversation change counter,
 records `ContextEditReverted` then `ContextRestored`, and rewrites the working file
-(and last-good) through `sync`. The turn engine clears `usage_base` whenever edit
-state or history changed and owns loop retry mechanics; `WorkingContext` owns
-live history.
+(and last-good) through `sync`. `WorkingContext` also owns the
+context-estimator anchor, which only a reported usage round re-establishes.
 
 Compaction orchestration is a two-step seam so the turn engine supplies the
 isolated provider summary call without owning context files or race checks.
@@ -561,7 +562,7 @@ back by removing the archive. On success it writes exactly one atomic archive
 of the original context (independent of any earlier adoption archive), replaces
 the summarized prefix with the formatted summary message
 plus the kept recent tail, advances the conversation change counter, clears
-`usage_base` and pending edit bookkeeping, records `ContextCompacted`, and
+the estimator anchor and pending edit bookkeeping, records `ContextCompacted`, and
 rewrites the working and last-good files through `sync`. The pure
 planner/serializer/validator/formatter
 stay in `src/compaction.rs`.
@@ -1142,8 +1143,9 @@ Unchanged files are not parsed. The module owns the behavior:
   image parts inserted into the file are decoded into `ChatMessage::attachments`
   and appear as native image parts in the next request; a later edit removing
   them removes them from the next request. A short `Role::System` `[harness]`
-  loaded note is appended, `ContextEditLoaded` is recorded, `usage_base` is
-  invalidated, and the file is atomically rewritten to the new history.
+  loaded note is appended, `ContextEditLoaded` is recorded, the estimator
+  anchor is invalidated, and the file is atomically rewritten to the new
+  history.
 - Vision gate: when the active provider's frozen `provider_config.vision` is
   false, an edit whose decoded messages contain any image attachments is
   rejected at adoption (same path as a malformed edit) with a `[harness]` note
@@ -1239,7 +1241,8 @@ reasoning effort always omitted regardless of the configured level; its text is
 not emitted as UI/audit assistant messages, it does not consume a turn slot or
 increment `turns_used`, and its usage is added to the runtime's cumulative spend
 and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
-(without anchoring `usage_base` or overwriting the task context gauge).
+(without re-anchoring the context estimate or overwriting the task context
+gauge).
 `WorkingContext::begin_compaction`/`finish_compaction` own validation, race
 checks, archive and file effects, state reset, and the `ContextCompacted` audit
 event; the turn engine only supplies the isolated summary result and handles its

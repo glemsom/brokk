@@ -2223,10 +2223,9 @@ fn compaction_success_archives_replaces_resets_and_rewrites_files() {
         output_tokens: 50,
         cached_tokens: Some(100),
     };
-    let mut usage_base = Some((1234, 2));
+    context.anchor_round_usage(&usage);
     let outcome = context.finish_compaction(
         &session,
-        &mut usage_base,
         &codec,
         job,
         compaction_summary(&summary_text(), Some(usage)),
@@ -2234,7 +2233,13 @@ fn compaction_success_archives_replaces_resets_and_rewrites_files() {
 
     let history = context.conversation().snapshot();
     assert_eq!(outcome, CompactionOutcome::Compacted { usage: Some(usage) });
-    assert_eq!(usage_base, None);
+    // Compaction shrinks the history below the anchor's index, which makes the
+    // estimator fall back to a full estimate either way; the clear is only
+    // observable on the anchor itself.
+    assert!(
+        context.usage_anchor.is_none(),
+        "compaction invalidated the reported usage anchor"
+    );
     assert_eq!(history[0].role, Role::System);
     assert!(history[0]
         .content
@@ -2291,10 +2296,8 @@ fn compaction_success_records_distinct_user_facing_notice_with_counts() {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
-    let mut usage_base = Some((1234, 2));
     let outcome = context.finish_compaction(
         &session,
-        &mut usage_base,
         &codec,
         job,
         compaction_summary(&summary_text(), None),
@@ -2335,10 +2338,9 @@ fn concurrent_model_edit_between_begin_and_finish_wins_without_archive_or_event(
         output_tokens: 20,
         cached_tokens: None,
     };
-    let mut usage_base = Some((900, 2));
+    context.anchor_round_usage(&usage);
     let outcome = context.finish_compaction(
         &session,
-        &mut usage_base,
         &codec,
         job,
         compaction_summary(&summary_text(), Some(usage)),
@@ -2346,7 +2348,11 @@ fn concurrent_model_edit_between_begin_and_finish_wins_without_archive_or_event(
 
     assert_eq!(outcome, CompactionOutcome::EditWon { usage: Some(usage) });
     assert_eq!(context.conversation().snapshot(), old_history);
-    assert_eq!(usage_base, Some((900, 2)));
+    assert_eq!(
+        context.context_estimate(""),
+        320,
+        "an edit won before the summary leaves the anchor intact"
+    );
     assert_eq!(std::fs::read(session.context_path()).unwrap(), edited_bytes);
     assert_eq!(
         codec
@@ -2377,10 +2383,8 @@ fn in_memory_history_mutation_between_begin_and_finish_wins() {
     context.append_system_note("[harness] concurrent in-memory note");
     let mutated = context.conversation().snapshot();
 
-    let mut usage_base = None;
     let outcome = context.finish_compaction(
         &session,
-        &mut usage_base,
         &codec,
         job,
         compaction_summary(&summary_text(), None),
@@ -2420,10 +2424,9 @@ fn concurrent_model_edit_after_archive_rolls_back_the_archive() {
         output_tokens: 15,
         cached_tokens: None,
     };
-    let mut usage_base = Some((500, 1));
+    context.anchor_round_usage(&usage);
     let outcome = context.finish_compaction_with(
         &session,
-        &mut usage_base,
         &codec,
         job,
         compaction_summary(&summary_text(), Some(usage)),
@@ -2435,7 +2438,11 @@ fn concurrent_model_edit_after_archive_rolls_back_the_archive() {
     assert_eq!(outcome, CompactionOutcome::EditWon { usage: Some(usage) });
     assert!(archive_files(&session).is_empty());
     assert_eq!(context.conversation().snapshot(), old_history);
-    assert_eq!(usage_base, Some((500, 1)));
+    assert_eq!(
+        context.context_estimate(""),
+        265,
+        "an edit won after the archive leaves the anchor intact"
+    );
     assert_eq!(
         codec
             .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
@@ -2472,10 +2479,9 @@ fn non_shrinking_summary_is_rejected_preserving_context_files_and_usage() {
         cached_tokens: None,
     };
     let oversized_summary = format!("## Task state\n{}", text_with_tokens(24_000));
-    let mut usage_base = Some((1000, 3));
+    context.anchor_round_usage(&usage);
     let outcome = context.finish_compaction(
         &session,
-        &mut usage_base,
         &codec,
         job,
         compaction_summary(&oversized_summary, Some(usage)),
@@ -2492,7 +2498,11 @@ fn non_shrinking_summary_is_rejected_preserving_context_files_and_usage() {
         other => panic!("expected non-shrinking failure, got {other:?}"),
     }
     assert_eq!(context.conversation().snapshot(), old_history);
-    assert_eq!(usage_base, Some((1000, 3)));
+    assert_eq!(
+        context.context_estimate(""),
+        430,
+        "a rejected summary leaves the anchor intact"
+    );
     assert_eq!(
         std::fs::read(session.context_path()).unwrap(),
         working_bytes
@@ -2566,8 +2576,8 @@ fn failed_refused_empty_tool_calling_and_interrupted_summaries_keep_usage_and_co
             cached_tokens: Some(3),
         };
         summary.usage = Some(usage);
-        let mut usage_base = Some((777, 2));
-        let outcome = context.finish_compaction(&session, &mut usage_base, &codec, job, summary);
+        context.anchor_round_usage(&usage);
+        let outcome = context.finish_compaction(&session, &codec, job, summary);
 
         match outcome {
             CompactionOutcome::Failed {
@@ -2578,7 +2588,11 @@ fn failed_refused_empty_tool_calling_and_interrupted_summaries_keep_usage_and_co
             other => panic!("{label}: expected failure, got {other:?}"),
         }
         assert_eq!(context.conversation().snapshot(), old_history, "{label}");
-        assert_eq!(usage_base, Some((777, 2)), "{label}");
+        assert_eq!(
+            context.context_estimate(""),
+            133,
+            "{label}: a failed summary leaves the anchor intact"
+        );
         assert_eq!(
             std::fs::read(session.context_path()).unwrap(),
             working_bytes,
@@ -2635,10 +2649,13 @@ fn successful_compaction_clears_pending_edit_state_and_promotes_last_good() {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
-    let mut usage_base = Some((5000, 1));
+    context.anchor_round_usage(&crate::provider::Usage {
+        input_tokens: 4_999,
+        output_tokens: 1,
+        cached_tokens: None,
+    });
     let outcome = context.finish_compaction(
         &session,
-        &mut usage_base,
         &codec,
         job,
         compaction_summary(&summary_text(), Some(Default::default())),
@@ -2662,7 +2679,13 @@ fn successful_compaction_clears_pending_edit_state_and_promotes_last_good() {
             .unwrap(),
         before_compaction
     );
-    assert_eq!(usage_base, None);
+    // Compaction shrinks the history below the anchor's index, which makes the
+    // estimator fall back to a full estimate either way; the clear is only
+    // observable on the anchor itself.
+    assert!(
+        context.usage_anchor.is_none(),
+        "compaction invalidated the reported usage anchor"
+    );
     assert_eq!(
         codec
             .decode_context(&std::fs::read(session.context_path()).unwrap())

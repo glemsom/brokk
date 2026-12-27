@@ -18,8 +18,8 @@ use crate::compaction;
 use crate::config::{ProviderConfig, ReasoningEffort};
 use crate::conversation::Conversation;
 use crate::estimator::{
-    compaction_eligible, compaction_threshold, context_estimate, context_percent,
-    context_threshold, estimate_messages_tokens,
+    compaction_eligible, compaction_threshold, context_percent, context_threshold,
+    estimate_messages_tokens,
 };
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
 use crate::pricing;
@@ -65,7 +65,6 @@ impl RuntimeCore {
                 turns_used: 0,
                 busy: false,
                 next_seq,
-                usage_base: None,
                 usage_totals: UsageTotals::default(),
                 estimated_cost: 0.0,
                 provider_model: String::new(),
@@ -236,9 +235,6 @@ struct AgentState {
     turns_used: u32,
     busy: bool,
     next_seq: usize,
-    /// Authoritative token base from the last API usage plus the history
-    /// length it covered.
-    usage_base: Option<(u64, usize)>,
     usage_totals: UsageTotals,
     /// Cumulative estimated cost in USD across every round whose model has
     /// known pricing; stays 0.0 (and renders no cost) when pricing is unknown.
@@ -267,37 +263,13 @@ impl AgentState {
         provider: &dyn Provider,
         vision: bool,
     ) {
-        let Self {
-            working,
-            usage_base,
-            ..
-        } = self;
-        match working.adopt_edit_if_changed(session, provider, vision) {
-            EditOutcome::Unchanged => {}
-            EditOutcome::Adopted | EditOutcome::Rejected => *usage_base = None,
-            EditOutcome::Corrupted { reason } => {
-                working.recover_corrupted_working_file(session, provider, &reason);
-                *usage_base = None;
-            }
+        if let EditOutcome::Corrupted { reason } = self
+            .working
+            .adopt_edit_if_changed(session, provider, vision)
+        {
+            self.working
+                .recover_corrupted_working_file(session, provider, &reason);
         }
-    }
-
-    fn revert_rejected_edit(
-        &mut self,
-        session: &Session,
-        provider: &dyn Provider,
-        error_message: &str,
-    ) -> bool {
-        let Self {
-            working,
-            usage_base,
-            ..
-        } = self;
-        let reverted = working.revert_rejected_edit_if_needed(session, provider, error_message);
-        if reverted {
-            *usage_base = None;
-        }
-        reverted
     }
 
     /// Appends one compact harness catalog-update note if the latest observed
@@ -316,12 +288,11 @@ impl AgentState {
     }
 
     /// Applies the latest usage snapshot from one provider round trip exactly
-    /// once, and anchors the context estimator to the history length it covered.
+    /// once.
     fn apply_round_usage(&mut self, usage: Option<Usage>, model: &str) {
         if let Some(usage) = usage {
+            self.working.anchor_round_usage(&usage);
             self.usage_totals.apply(&usage);
-            let total = usage.input_tokens.saturating_add(usage.output_tokens);
-            self.usage_base = Some((total, self.working.conversation().len()));
             if let Some(cost) = pricing::estimate_cost(model, &usage) {
                 self.estimated_cost += cost;
             }
@@ -385,11 +356,7 @@ impl AgentState {
     /// formatted number depends on its own token count, it iterates until the
     /// rendered line and estimate agree.
     fn append_meter_note(&mut self, system: &str, context_window: usize) {
-        let base_estimate = context_estimate(
-            self.working.conversation().messages(),
-            system,
-            self.usage_base,
-        );
+        let base_estimate = self.working.context_estimate(system);
         let elapsed = self.started.elapsed();
         let mut context_tokens = base_estimate;
         for _ in 0..8 {
@@ -574,8 +541,11 @@ impl TurnEngine {
     fn revert_rejected_edit(&self, provider: &dyn Provider, error_message: &str) -> bool {
         let (reverted, notices) = {
             let mut state = self.lock_state();
-            let reverted =
-                state.revert_rejected_edit(&self.params.session, provider, error_message);
+            let reverted = state.working.revert_rejected_edit_if_needed(
+                &self.params.session,
+                provider,
+                error_message,
+            );
             (reverted, state.working.take_notices())
         };
         self.emit_notices(notices);
@@ -675,14 +645,16 @@ impl TurnEngine {
                 .sync(&self.params.session, provider.as_ref());
 
             let model = provider_config.model.clone();
-            let (history, usage_base) = {
+            let system = self.system_prompt_string();
+            let (history, estimate) = {
                 let mut state = self.lock_state();
                 state.provider_model = model.clone();
-                (state.working.conversation().snapshot(), state.usage_base)
+                let working = &state.working;
+                (
+                    working.conversation().snapshot(),
+                    working.context_estimate(&system),
+                )
             };
-
-            let system = self.system_prompt_string();
-            let estimate = context_estimate(&history, &system, usage_base);
             let iteration_retry = loop_state.retry;
             let bypass_threshold_gate = iteration_retry == LoopRetry::OverflowCompacted;
             if !bypass_threshold_gate {
@@ -1205,13 +1177,8 @@ async fn run_compaction(
     .await;
     let (outcome, notices) = {
         let mut state = lock_agent_state(state);
-        let AgentState {
-            working,
-            usage_base,
-            ..
-        } = &mut *state;
-        let outcome =
-            working.finish_compaction(session, usage_base, provider.as_ref(), job, summary);
+        let AgentState { working, .. } = &mut *state;
+        let outcome = working.finish_compaction(session, provider.as_ref(), job, summary);
         (outcome, working.take_notices())
     };
     if let Some(events) = events {
@@ -1276,6 +1243,7 @@ fn next_output_sequence(session: &Session) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::estimator::context_estimate;
     use std::sync::RwLock;
 
     use crate::agent::ProviderFactory;
@@ -1349,7 +1317,6 @@ mod tests {
             turns_used: 0,
             busy: false,
             next_seq: 0,
-            usage_base: None,
             usage_totals: UsageTotals::default(),
             estimated_cost: 0.0,
             provider_model: String::new(),
@@ -1872,7 +1839,7 @@ mod tests {
             }),
             "unknown-model",
         );
-        assert_eq!(state.usage_base, Some((15, 1)));
+        assert_eq!(state.working.context_estimate("ignored"), 15);
         assert_eq!(state.usage_totals.input_tokens, 10);
         assert_eq!(state.usage_totals.cached_input_tokens, 2);
         assert_eq!(state.usage_totals.output_tokens, 5);
@@ -1885,18 +1852,22 @@ mod tests {
             },
             "unknown-model",
         );
-        assert_eq!(state.usage_base, Some((15, 1)));
+        assert_eq!(state.working.context_estimate("ignored"), 15);
         assert_eq!(state.usage_totals.input_tokens, 17);
         assert_eq!(state.usage_totals.output_tokens, 8);
     }
 
     #[test]
-    fn adopting_a_model_edit_clears_usage_base() {
+    fn adopting_a_model_edit_invalidates_the_context_estimate_anchor() {
         let fixture = Fixture::new();
         let mut state = state_with(Conversation::new("old"));
         let provider = ChatProvider;
         state.working.sync(&fixture.session, &provider);
-        state.usage_base = Some((42, 1));
+        // A zero-token anchor over the single-message history: the anchored
+        // estimate is 0, so anything above it means the anchor is gone.
+        state.working.anchor_round_usage(&Usage::default());
+        assert_eq!(state.working.conversation().len(), 1);
+        assert_eq!(state.working.context_estimate(""), 0);
         std::fs::write(
             fixture.session.context_path(),
             r#"{"messages":[{"role":"user","content":"old"},{"role":"user","content":"edited"}]}"#,
@@ -1905,7 +1876,11 @@ mod tests {
 
         state.adopt_context_edit_if_changed(&fixture.session, &provider, true);
 
-        assert_eq!(state.usage_base, None);
+        assert_eq!(
+            state.working.context_estimate("ignored"),
+            context_estimate(state.working.conversation().messages(), "ignored", None),
+            "an adopted edit invalidates the anchor"
+        );
         assert!(state
             .working
             .conversation()
