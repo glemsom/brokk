@@ -141,7 +141,7 @@ pub fn system_prompt(workspace: &Path, sandbox: &Sandbox, context_path: &Path) -
 }
 
 /// Normalizes a rendered MCP catalog section, making an empty one explicit.
-fn normalized_mcp_catalog(catalog: &str) -> String {
+pub(crate) fn normalized_mcp_catalog(catalog: &str) -> String {
     let trimmed = catalog.trim();
     if trimmed.is_empty() {
         crate::mcp::catalog::McpCatalog::default().render()
@@ -226,6 +226,21 @@ pub fn catalog_update_note(catalog: &str) -> String {
         "{} skills catalog updated — the system prompt and project instructions are unchanged. Current catalog:\n{}",
         crate::meter::HARNESS_PREFIX,
         catalog
+    )
+}
+
+/// Builds the compact harness context note delivered when the MCP catalog
+/// changes mid-session.
+///
+/// It mirrors [`catalog_update_note`]: only the changed catalog is rendered,
+/// the system prompt and project instructions are untouched, and an empty
+/// catalog becomes the explicit no-servers-enabled note.
+pub fn mcp_catalog_update_note(mcp_catalog: &str) -> String {
+    let mcp_catalog = normalized_mcp_catalog(mcp_catalog);
+    format!(
+        "{} MCP catalog updated — the system prompt and project instructions are unchanged. Current MCP catalog:\n{}",
+        crate::meter::HARNESS_PREFIX,
+        mcp_catalog
     )
 }
 
@@ -743,6 +758,30 @@ mod tests {
         let note = catalog_update_note("   ");
 
         assert!(note.contains(&empty_catalog()), "{note}");
+    }
+    #[test]
+    fn mcp_catalog_update_note_is_a_compact_harness_note_with_the_current_catalog() {
+        let catalog =
+            "## MCP servers\n\n- docs (user): available\n  - search(query) — Search docs\n";
+        let note = mcp_catalog_update_note(catalog);
+
+        assert!(note.starts_with(crate::meter::HARNESS_PREFIX), "{note}");
+        assert!(note.contains("MCP catalog updated"), "{note}");
+        assert!(note.contains("Current MCP catalog:"), "{note}");
+        assert!(note.contains("- docs (user): available"), "{note}");
+        assert!(note.contains("search(query) — Search docs"), "{note}");
+        assert!(
+            !note.contains("## Project instructions") && !note.contains(INITIAL_CONTEXT_HEADER),
+            "the update note only renders the MCP catalog: {note}"
+        );
+    }
+
+    #[test]
+    fn mcp_catalog_update_note_renders_an_empty_catalog_explicitly() {
+        let note = mcp_catalog_update_note("   ");
+        let empty = crate::mcp::catalog::McpCatalog::default().render();
+
+        assert!(note.contains(&empty), "{note}");
     }
 
     #[test]

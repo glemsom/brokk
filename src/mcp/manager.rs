@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, watch};
 
 use crate::config::{Config, McpConfig, McpServerConfig, McpServerTransport};
 use crate::mcp::catalog::{
@@ -154,13 +154,24 @@ pub struct McpTrustEntry {
     pub shadowed_workspace: bool,
 }
 
+/// One server's `notifications/tools/list_changed` event.
+///
+/// `generation` increases globally across all servers; watchers retain the
+/// latest event so a notification arriving while a consumer is not actively
+/// awaiting is observed on its next `changed()` rather than lost.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpListChangedEvent {
+    pub server: String,
+    pub generation: u64,
+}
+
 /// Shared MCP server connection manager.
 pub struct McpManager {
     servers: RwLock<BTreeMap<String, Arc<ServerEntry>>>,
     workspace: RwLock<Option<PathBuf>>,
     timeout: Duration,
     probe_timeout: Duration,
-    list_changed: Arc<Notify>,
+    list_changed: watch::Sender<McpListChangedEvent>,
     /// Last completed catalog probe, keyed implicitly by server name within
     /// the current resolution generation. Cleared on resolution changes.
     catalog_snapshot: RwLock<Option<McpCatalog>>,
@@ -211,7 +222,7 @@ impl McpManager {
             workspace: RwLock::new(None),
             timeout: timeout_from_env(),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
-            list_changed: Arc::new(Notify::new()),
+            list_changed: watch::channel(McpListChangedEvent::default()).0,
             catalog_snapshot: RwLock::new(None),
             resolution_generation: AtomicU64::new(0),
         }
@@ -240,7 +251,7 @@ impl McpManager {
             workspace: RwLock::new(workspace_option),
             timeout: timeout_from_env(),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
-            list_changed: Arc::new(Notify::new()),
+            list_changed: watch::channel(McpListChangedEvent::default()).0,
             catalog_snapshot: RwLock::new(None),
             resolution_generation: AtomicU64::new(0),
         }
@@ -264,9 +275,51 @@ impl McpManager {
         self.probe_timeout
     }
 
-    /// Hook notified when any server announces `notifications/tools/list_changed`.
-    pub fn subscribe_list_changed(&self) -> Arc<Notify> {
-        self.list_changed.clone()
+    /// Subscribes to server `notifications/tools/list_changed` events.
+    ///
+    /// The watch channel retains the latest event generation: a subscriber
+    /// that is busy when a notification arrives still observes the change on
+    /// its next `changed()` call. Use [`McpManager::refresh_catalog`] to fetch
+    /// the updated rendered catalog for a calling session.
+    pub fn subscribe_list_changed(&self) -> watch::Receiver<McpListChangedEvent> {
+        self.list_changed.subscribe()
+    }
+
+    /// Current global list-changed generation (0 before any notification).
+    pub fn list_changed_generation(&self) -> u64 {
+        self.list_changed.borrow().generation
+    }
+
+    /// Probes every enabled server and returns the bounded rendered catalog
+    /// section. Notification handling uses this to deliver a refreshed
+    /// snapshot after a server changes its tool list; probe failures stay
+    /// contained as unavailable server entries.
+    pub async fn refresh_catalog(&self) -> String {
+        self.catalog().await.render()
+    }
+
+    /// Spawns a listener task that refreshes and sends the rendered MCP
+    /// catalog on every `tools/list_changed` notification until the update
+    /// receiver is dropped. The caller owns the returned handle and may abort
+    /// it on session shutdown.
+    pub fn spawn_catalog_refresh_task(
+        self: &Arc<Self>,
+        mut changes: watch::Receiver<McpListChangedEvent>,
+        updates: mpsc::UnboundedSender<String>,
+    ) -> tokio::task::JoinHandle<()> {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if changes.changed().await.is_err() {
+                    break;
+                }
+                let _ = changes.borrow_and_update();
+                let catalog = manager.refresh_catalog().await;
+                if updates.send(catalog).is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     /// Workspace root currently stored for resolution, if any.

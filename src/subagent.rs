@@ -314,6 +314,7 @@ impl SubagentManager {
                 config: frozen_config,
                 initial_context,
                 skills_catalog,
+                mcp_catalog: self.params.mcp_catalog.clone(),
             },
             system_prompt,
         );

@@ -952,6 +952,7 @@ async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_h
             config: Arc::new(RwLock::new(parent_config)),
             initial_context: "parent-only context".to_string(),
             skills_catalog: catalog.to_string(),
+            mcp_catalog: String::new(),
         },
         "parent stable system",
     );
@@ -1051,6 +1052,7 @@ async fn each_subagent_runtime_has_its_own_editable_context_file() {
             config: Arc::new(RwLock::new(parent_config)),
             initial_context: "parent context".to_string(),
             skills_catalog: crate::prompt::empty_catalog(),
+            mcp_catalog: String::new(),
         },
         parent_system_prompt,
     );

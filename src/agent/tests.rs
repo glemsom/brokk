@@ -117,6 +117,7 @@ impl Harness {
                 config: self.config.clone(),
                 initial_context,
                 skills_catalog: skills_catalog.to_string(),
+                mcp_catalog: String::new(),
             },
             system_prompt,
         )

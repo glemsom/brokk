@@ -310,10 +310,20 @@ fn run(cli: Cli) -> ExitCode {
     // enforces the one-level depth cap and lets skills and compact work
     // underneath both.
     let mcp_manager = Arc::new(McpManager::from_config_with_workspace(&config, &workspace));
+    // Subscribe before probing so a `tools/list_changed` notification emitted
+    // during startup cannot be lost. The listener refresh task delivers a
+    // freshly rendered catalog to the TUI shell whenever a server announces a
+    // changed tool list.
+    let mcp_list_changed = mcp_manager.subscribe_list_changed();
+    let (mcp_catalog_tx, mcp_catalog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     // Probe every enabled server once in parallel with a short per-server
     // timeout. Probe failures are recorded in the catalog and never abort
     // startup.
     let mcp_catalog = runtime.block_on(mcp_manager.catalog()).render();
+    let mcp_catalog_task = {
+        let _guard = runtime.enter();
+        mcp_manager.spawn_catalog_refresh_task(mcp_list_changed, mcp_catalog_tx)
+    };
     let (skill_tx, skill_rx) = tokio::sync::mpsc::unbounded_channel::<SkillInvocation>();
     let (compact_tx, compact_rx) = tokio::sync::mpsc::unbounded_channel::<CompactRequest>();
     let main_skill_tx = skill_tx.clone();
@@ -415,10 +425,13 @@ fn run(cli: Cli) -> ExitCode {
         instructions,
         mcp_catalog,
         mcp_manager: Some(mcp_manager.clone()),
+        mcp_catalog_updates: Some(mcp_catalog_rx),
         config_path: cli.config,
     };
 
     let ui_result = runtime.block_on(tui::run(deps));
+    mcp_catalog_task.abort();
+    let _ = runtime.block_on(mcp_catalog_task);
     manager.cancel_all();
     let ctl_result = runtime.block_on(ctl.shutdown());
     runtime.block_on(mcp_manager.shutdown());

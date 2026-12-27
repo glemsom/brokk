@@ -212,6 +212,28 @@ def handle_call(request_id, params):
         )
         send(result(request_id, {"content": text_content("sampling declined")}))
         return
+    if name == "announce_change":
+        with STATE_LOCK:
+            if not any(tool.get("name") == "added_after_change" for tool in TOOLS):
+                TOOLS.append(
+                    {
+                        "name": "added_after_change",
+                        "description": "Tool added after a list_changed notification",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"value": {"type": "string"}},
+                            "required": ["value"],
+                        },
+                    }
+                )
+        send(result(request_id, {"content": text_content("tools changed")}))
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed",
+            }
+        )
+        return
     send(rpc_error(request_id, -32602, f"Unknown tool: {name}"))
 
 
@@ -283,6 +305,15 @@ def main():
         elif arg == "--init-log" and index + 1 < len(args):
             LOG_PATHS["init"] = args[index + 1]
             index += 2
+        elif arg == "--list-changed":
+            TOOLS.append(
+                {
+                    "name": "announce_change",
+                    "description": "Add a tool and announce tools/list_changed",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            )
+            index += 1
         elif arg == "--catalog-tools":
             TOOLS.append(
                 {

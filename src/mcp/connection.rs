@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::mcp::error::McpError;
+use crate::mcp::manager::McpListChangedEvent;
 use crate::mcp::protocol::{
     error_response, notification, parse_rpc_error, request, RpcError, MCP_PROTOCOL_VERSION,
     METHOD_CANCELLED, METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
@@ -62,7 +63,7 @@ pub(crate) struct Connection {
     next_id: AtomicU64,
     alive: AtomicBool,
     timeout: Duration,
-    list_changed: Arc<Notify>,
+    list_changed: watch::Sender<McpListChangedEvent>,
     reader: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -105,7 +106,7 @@ impl Connection {
     pub(crate) async fn connect(
         server: String,
         transport: Arc<dyn McpTransport>,
-        list_changed: Arc<Notify>,
+        list_changed: watch::Sender<McpListChangedEvent>,
         timeout: Duration,
     ) -> Result<Arc<Self>, McpError> {
         let conn = Arc::new(Self {
@@ -217,7 +218,11 @@ impl Connection {
                 }
             }
             if method == METHOD_TOOLS_LIST_CHANGED {
-                self.list_changed.notify_waiters();
+                let server = self.server.clone();
+                self.list_changed.send_modify(|event| {
+                    event.generation = event.generation.saturating_add(1);
+                    event.server = server;
+                });
             }
             return;
         }

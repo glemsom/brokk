@@ -1098,6 +1098,7 @@ pub struct AgentParams {
     pub config: Arc<RwLock<Config>>,       // turn cap + provider/model/context_window
     pub initial_context: String,           // one harness-generated message: instructions + skills/MCP catalogs
     pub skills_catalog: String,            // skills catalog already delivered in initial_context
+    pub mcp_catalog: String,               // MCP catalog section already delivered in initial_context (blank normalizes to the none-enabled note)
 }
 
 pub enum AgentEvent {
@@ -1139,6 +1140,7 @@ impl AgentRuntime {
     pub fn set_system_prompt(&self, prompt: impl Into<String>);
     pub fn system_prompt(&self) -> String;
     pub fn set_skill_catalog(&self, catalog: impl Into<String>);
+    pub fn set_mcp_catalog(&self, catalog: impl Into<String>);
     pub fn inject_user_message(&self, content: impl Into<String>);
     pub fn history(&self) -> Vec<ChatMessage>;
     /// Agent turns (provider requests) started by this runtime.
@@ -1167,16 +1169,21 @@ The turn (started by the user prompt) snapshots the provider config (including
 the provider once, so a settings change applies only to the next turn, never
 between agent turns in the current one. `inject_user_message` adds a skill body as its own context
 message without recreating the runtime. `set_system_prompt` is reserved for
-explicit workspace/sandbox/profile changes; skill catalog changes never rewrite
-the stable system prompt. Each runtime tracks the catalog delivered in its
-initial context and the latest catalog observed via `set_skill_catalog` (called
-by the TUI after a rescan and at each new turn). At the next turn boundary,
-before the new user prompt, the runtime appends one compact `Role::System`
-harness note via `prompt::catalog_update_note` only if the catalog differs from
-the last delivered one. The note is model context only, never a UI block or
-audit transcript event; an in-flight prompt is never mutated, unchanged
-catalogs produce no note, and each runtime (main or subagent) has independent
-delivered/current catalog state.
+explicit workspace/sandbox/profile changes; skill and MCP catalog changes never
+rewrite the stable system prompt or the initial context message. Each runtime
+tracks both catalogs delivered in its initial context and the latest observed
+values via `set_skill_catalog` and `set_mcp_catalog` (both called by the TUI at
+each new turn/compaction boundary and after rescans or host refreshes). Empty
+or whitespace-only MCP catalogs normalize to the explicit none-enabled render,
+matching `initial_context`. At the next turn boundary, before the new user
+prompt, the runtime appends an independent compact `Role::System` harness note
+via `prompt::catalog_update_note` (skills) or
+`prompt::mcp_catalog_update_note` (MCP) only for each catalog that differs from
+its last delivered value; when both changed, both notes are appended once in
+that order. Notes are model context only, never UI blocks or audit transcript
+events; an in-flight prompt is never mutated, unchanged catalogs produce no
+note, and each runtime (main or subagent) has independent delivered/current
+state for each catalog.
 
 Each runtime delegates its session's editable working context to
 `src/working_context.rs`, which owns the files, bookkeeping, and model-edit
@@ -1700,6 +1707,7 @@ pub struct TuiDeps {
     pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
     pub mcp_catalog: String,               // rendered MCP catalog snapshot; blank = explicit none-enabled note
     pub mcp_manager: Option<Arc<McpManager>>, // shared manager; settings save re-resolves it
+    pub mcp_catalog_updates: Option<mpsc::UnboundedReceiver<String>>, // host list_changed refresh snapshots; None in tests
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
 }
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
@@ -2710,7 +2718,10 @@ cannot cover it.
   each spawn reads the current catalog for its initial context, while existing
   subagent runtimes in TUI tabs receive the rescan catalog through
   `set_skill_catalog` and deliver an independent update note at their next turn
-  boundary. The server for a subagent's socket rejects `subagent` (depth 1).
+  boundary. Likewise, live main and subagent runtimes receive MCP catalog
+  refreshes through `set_mcp_catalog`; newly spawned subagents snapshot
+  `SubagentManagerParams.mcp_catalog` at spawn (dynamic spawn catalog snapshot
+  is deferred to a later ticket). The server for a subagent's socket rejects `subagent` (depth 1).
   At most `subagent_max_concurrent_jobs` (default 4) run in parallel.
 - `subagent --name <title> --prompt <p>` lets the model supply a short
   user-facing job title; `--name` requires `--prompt` and is omitted from the
@@ -2766,9 +2777,16 @@ cannot cover it.
   in listings/catalog headers. The manager stores the workspace root and
   exposes construction and replacement seams (`from_config_with_workspace`,
   `replace_config_with_workspace`, sync `reconfigure_with_workspace`) plus the
-  `tools/list_changed` notification hook. Startup construction logs
-  workspace file errors and continues with user servers; settings saves
-  surface errors without panicking.
+  `tools/list_changed` notification stream. Notifications are published on a
+  watch channel (`McpManager::subscribe_list_changed() ->
+  watch::Receiver<McpListChangedEvent>`, with a generation and originating
+  server) so a notification arriving while a consumer is busy is observed on
+  its next `changed()` instead of being lost; `refresh_catalog()` re-probes
+  and renders the bounded section. Startup construction logs workspace file
+  errors and continues with user servers; settings saves surface errors
+  without panicking. Reconfiguration swaps the server map and closes old
+  connections (in-flight calls receive a clean closed error; reader tasks are
+  aborted and child processes killed), and never panics on a stale connection.
 - Startup catalog: `main` probes every enabled server once after creating the
   shared `McpManager`, via `McpManager::catalog()`, using `tools/list` in
   parallel with a short per-server probe timeout (default 2 s, injectable with
@@ -2792,6 +2810,21 @@ cannot cover it.
   `No MCP servers are enabled.` note. The rendered snapshot is passed to
   `TuiDeps.mcp_catalog` for `App::ensure_runtime` and to
   `SubagentManagerParams.mcp_catalog` for subagent initial context.
+- Mid-session catalog refresh: `main` subscribes to the manager's list-changed
+  watch before the startup probe and spawns
+  `McpManager::spawn_catalog_refresh_task`, which refreshes and sends each new
+  rendered catalog over `TuiDeps.mcp_catalog_updates`
+  (`mpsc::UnboundedReceiver<String>`). The TUI event loop drains that receiver
+  and applies each snapshot to `deps.mcp_catalog` plus every live runtime (main
+  and subagent tabs) via `set_mcp_catalog`, so each emits one independent
+  `[harness] MCP catalog updated — ... Current MCP catalog:` note at its next
+  turn boundary if changed; the initial context message and system prompt are
+  never rewritten. The task stops when the receiver drops and `main` aborts it
+  at session shutdown. Settings saves that change `config.mcp` re-resolve the
+  shared manager (closing stale connections), refresh the catalog on a helper
+  runtime, store it in `deps.mcp_catalog`, and broadcast it to all live
+  runtimes. Refresh/probe failures become unavailable server entries and never
+  panic the session.
 - Transports: stdio uses newline-delimited JSON-RPC 2.0 over stdin/stdout.
   User-config children receive only a fixed base environment plus `env_from`
   host resolution; workspace children receive no host environment at all, only
@@ -2839,14 +2872,15 @@ cannot cover it.
   host bearer tokens, cannot override user servers of the same name, and fail
   per-entry as unavailable servers rather than aborting the session. The
   settings overlay's `.mcp.json` toggle persists to `[mcp] workspace_servers`;
-  saving MCP config re-resolves the shared manager immediately and refreshes
-  the stored catalog snapshot for future runtimes. The trust rail reads
-  `McpManager::trust_servers()` every frame: live resolved names, provenance,
-  and shadowed-workspace markers plus the last-probed availability cache that
-  `catalog()` updates (startup, settings-save refresh, and list_changed
-  refresh). Invalid workspace entries report unavailable immediately; servers
-  not yet probed since a resolution change report unknown without probing per
-  frame.
+  saving MCP config re-resolves the shared manager immediately, closes stale
+  connections, refreshes the stored catalog snapshot, and broadcasts it to all
+  live runtimes so the next turn emits a catalog-update note. The trust rail
+  reads `McpManager::trust_servers()` every frame: live resolved names,
+  provenance, and shadowed-workspace markers plus the last-probed availability
+  cache that `catalog()` updates (startup, settings-save refresh, and
+  list_changed refresh). Invalid workspace entries report unavailable
+  immediately; servers not yet probed since a resolution change report unknown
+  without probing per frame.
 
 ### prompt and skills
 
@@ -2900,12 +2934,16 @@ single contract: identity and the
   `prompt::INITIAL_CONTEXT_HEADER` is the shared marker for its first line (used
   by production and absence assertions). It is model history only (never a
   visible transcript block or audit transcript line).
-  `prompt::catalog_update_note(catalog)` renders the compact `[harness]` catalog
-  change note appended at turn boundaries without rewriting the system prompt.
-  A catalog rescan updates every live runtime's (main and subagent) pending
-  catalog via `set_skill_catalog` and never rewrites or pushes the system
-  prompt; new turns check the current catalog at the boundary, newly spawned
-  subagents read the current shared catalog, and unchanged catalogs stay quiet.
+  `prompt::catalog_update_note(catalog)` renders the compact `[harness]` skills
+  catalog change note appended at turn boundaries without rewriting the system
+  prompt, and `prompt::mcp_catalog_update_note(mcp_catalog)` renders the
+  parallel compact `[harness] MCP catalog updated — ... Current MCP catalog:`
+  note with the same normalization/empty-state rules. A catalog rescan updates
+  every live runtime's (main and subagent) pending skills catalog via
+  `set_skill_catalog`; host MCP refreshes update every live runtime via
+  `set_mcp_catalog`. Neither rewrites or pushes the system prompt; new turns
+  check both catalogs independently at the boundary, newly spawned subagents
+  read the current shared catalogs, and unchanged catalogs stay quiet.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to
