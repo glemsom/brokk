@@ -73,7 +73,8 @@ const RUN_BROKK_DIR: &str = "/run/brokk";
 /// Basename of the shadow copy under the session temp dir.
 pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
 
-/// Host tools verified at startup, in the order the system prompt lists them.
+/// Host tools the sandbox provides and `boot_check` verifies; these are
+/// what the system prompt is allowed to promise.
 pub const REQUIRED_HOST_TOOLS: &[&str] = &[
     "bwrap", "bash", "rg", "curl", "lynx", "patch", "python3", "git", "jq", "yq", "xdg-open",
 ];

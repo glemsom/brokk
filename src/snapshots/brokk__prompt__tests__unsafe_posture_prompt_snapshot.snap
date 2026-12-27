@@ -20,6 +20,7 @@ inputs — files, commits, matches, attempts — do the whole iteration in one
 `bash` call (`for`/`while`, `find | xargs`, or a throw-away `python3` heredoc in
 `$TMPDIR`), printing only the lines that drive the next decision. Otherwise
 batch independent work into one command or pipeline instead of many calls.
+Prefer `rg` for recursive search.
 
 ## Web
 
