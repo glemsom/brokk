@@ -12,8 +12,6 @@ use crate::estimator::{
 use crate::stream_collector::RoundEnd;
 use std::time::Duration;
 
-use crate::turn::LoopRetry;
-
 /// Which recovery rule the turn loop should attempt next for a failed round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecoveryAction {
@@ -52,6 +50,27 @@ pub(crate) fn plan_round_disposition(end: &RoundEnd, has_calls: bool) -> RoundDi
     }
 }
 
+/// What the next loop iteration is doing relative to the provider turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopRetry {
+    /// A normal iteration: count a new agent turn and apply threshold gating.
+    None,
+    /// Retry the same provider turn after reverting a rejected context edit;
+    /// threshold gating stays active and no new turn slot is consumed.
+    EditReverted,
+    /// Retry the same provider turn after overflow-triggered compaction; the
+    /// threshold gate is bypassed for this retry and no new turn slot is used.
+    OverflowCompacted,
+    /// Retry the same provider turn after a transient failure (HTTP 429/5xx,
+    /// overload, dropped stream) with bounded exponential backoff; like the
+    /// other same-turn retries it consumes no new turn slot and emits no
+    /// duplicate TurnStarted.
+    TransientBackoff,
+    /// Retry the same provider turn after malformed tool-call arguments in the
+    /// history were repaired in place; no new turn slot and no TurnStarted.
+    InvalidToolCallsRepaired,
+}
+
 /// Rules already attempted for this failure without effect. Each excluded
 /// rule is passed as tried by the caller when its async action reported no
 /// effect, so the next rule in precedence order is planned next.
@@ -63,6 +82,14 @@ pub(crate) struct TriedRules {
 }
 
 impl TriedRules {
+    pub(crate) fn mark_tried(&mut self, revert: bool, repair: bool) {
+        *self = Self {
+            compact: true,
+            revert,
+            repair,
+        };
+    }
+
     #[cfg(test)]
     fn repaired() -> Self {
         Self {

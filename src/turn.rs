@@ -20,6 +20,7 @@ use crate::conversation::Conversation;
 use crate::estimator::estimate_messages_tokens;
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
 use crate::pricing;
+pub(crate) use crate::provider::failure::LoopRetry;
 use crate::provider::failure::{self, RoundDisposition};
 use crate::provider::retry::{self, RetryPolicy};
 use crate::provider::{
@@ -430,35 +431,6 @@ impl StreamSink for TurnEventSink<'_> {
     }
 }
 
-fn return_next(tried: &mut failure::TriedRules, revert: bool, repair: bool) {
-    *tried = failure::TriedRules {
-        compact: true,
-        revert,
-        repair,
-    };
-}
-
-/// What the next loop iteration is doing relative to the provider turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LoopRetry {
-    /// A normal iteration: count a new agent turn and apply threshold gating.
-    None,
-    /// Retry the same provider turn after reverting a rejected context edit;
-    /// threshold gating stays active and no new turn slot is consumed.
-    EditReverted,
-    /// Retry the same provider turn after overflow-triggered compaction; the
-    /// threshold gate is bypassed for this retry and no new turn slot is used.
-    OverflowCompacted,
-    /// Retry the same provider turn after a transient failure (HTTP 429/5xx,
-    /// overload, dropped stream) with bounded exponential backoff; like the
-    /// other same-turn retries it consumes no new turn slot and emits no
-    /// duplicate TurnStarted.
-    TransientBackoff,
-    /// Retry the same provider turn after malformed tool-call arguments in the
-    /// history were repaired in place; no new turn slot and no TurnStarted.
-    InvalidToolCallsRepaired,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TurnLoopState {
     retry: LoopRetry,
@@ -778,7 +750,7 @@ impl TurnEngine {
                                 }
                                 CompactionOutcome::Failed { reason, .. } => {
                                     tracing::warn!(%reason, "overflow-triggered compaction failed; keeping original context");
-                                    return_next(&mut tried, true, false);
+                                    tried.mark_tried(true, false);
                                 }
                             }
                         }
@@ -793,7 +765,7 @@ impl TurnEngine {
                             if is_provider_context_overflow(message) {
                                 break;
                             }
-                            return_next(&mut tried, true, false);
+                            tried.mark_tried(true, false);
                         }
                         // A malformed tool call survives as invalid context
                         // even after an edit revert, so the runtime heals
@@ -803,7 +775,7 @@ impl TurnEngine {
                                 loop_state.retry = LoopRetry::InvalidToolCallsRepaired;
                                 break;
                             }
-                            return_next(&mut tried, true, true);
+                            tried.mark_tried(true, true);
                         }
                         // The planned delay carries no jitter; the actual
                         // sleep delay is drawn here so the plan stays pure.
