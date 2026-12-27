@@ -3,7 +3,12 @@
 
 use serde_json::{json, Value};
 
-pub fn server_listing(name: &str, tools: Option<&[Value]>, error: Option<&str>) -> Value {
+pub fn server_listing(
+    name: &str,
+    transport: &str,
+    tools: Option<&[Value]>,
+    error: Option<&str>,
+) -> Value {
     let available = tools.is_some();
     let tools = tools
         .map(|tools| {
@@ -20,7 +25,7 @@ pub fn server_listing(name: &str, tools: Option<&[Value]>, error: Option<&str>) 
         .unwrap_or_default();
     let mut entry = json!({
         "name": name,
-        "transport": "stdio",
+        "transport": transport,
         "provenance": "user",
         "available": available,
         "tools": tools,

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use async_trait::async_trait;
-use brokk::config::{McpConfig, McpServerConfig, McpServerTransport};
+use brokk::config::{McpConfig, McpServerConfig};
 use brokk::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle};
 use brokk::mcp::{McpCtl, McpManager};
 use brokk::session::Session;
@@ -38,12 +38,11 @@ fn fixture_script() -> String {
 }
 
 fn stdio_server(script: &str, env_from: Vec<&str>) -> McpServerConfig {
-    McpServerConfig {
-        transport: McpServerTransport::Stdio,
-        command: "python3".to_string(),
-        args: vec![script.to_string()],
-        env_from: env_from.into_iter().map(str::to_string).collect(),
-    }
+    McpServerConfig::stdio(
+        "python3",
+        vec![script.to_string()],
+        env_from.into_iter().map(str::to_string).collect(),
+    )
 }
 
 fn stdio_server_with_args(
@@ -53,12 +52,11 @@ fn stdio_server_with_args(
 ) -> McpServerConfig {
     let mut args = vec![script.to_string()];
     args.extend(extra_args);
-    McpServerConfig {
-        transport: McpServerTransport::Stdio,
-        command: "python3".to_string(),
+    McpServerConfig::stdio(
+        "python3",
         args,
-        env_from: env_from.into_iter().map(str::to_string).collect(),
-    }
+        env_from.into_iter().map(str::to_string).collect(),
+    )
 }
 
 struct McpFixture {
@@ -423,12 +421,11 @@ fn server_crash_is_contained_and_next_call_respawns() {
 
 #[test]
 fn failed_spawn_is_reported_as_unavailable_without_crashing() {
-    let bad = McpServerConfig {
-        transport: McpServerTransport::Stdio,
-        command: "definitely-not-a-real-brokk-mcp-command".to_string(),
-        args: Vec::new(),
-        env_from: Vec::new(),
-    };
+    let bad = McpServerConfig::stdio(
+        "definitely-not-a-real-brokk-mcp-command",
+        Vec::new(),
+        Vec::new(),
+    );
     let fixture = McpFixture::start_with(
         BTreeMap::from([("broken".to_string(), bad)]),
         Duration::from_secs(1),

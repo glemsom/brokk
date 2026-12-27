@@ -63,7 +63,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
-| `src/mcp/` | host-side MCP bridge: config resolution, session-lived server manager, stdio transport (HTTP-ready transport seam), JSON-RPC connection/cancellation, result normalization, catalog/list projections, `McpCtl` handler, and `brokk mcp` CLI framing |
+| `src/mcp/` | host-side MCP bridge: config resolution, session-lived server manager, stdio and streamable-HTTP transports, JSON-RPC connection/cancellation, result normalization, catalog/list projections, `McpCtl` handler, and `brokk mcp` CLI framing |
 | `src/subagent.rs` | subagent manager/jobs |
 | `src/tui/mod.rs` | TUI shell: top rail, main window, trust rail, composer, terminal ownership, and shell-local state transitions (settings application/persistence, subagent bridge routing, queued-message dispatch, and executing the event applier's `EventEffects`). `mod tests` starts at ~line 3456; read the code above it |
 | `src/tui/frame.rs` | per-frame render output (`FrameOutput`): layout, hitboxes, copy rows, inline image blocks, chrome hints, zoom geometry, and the composed interaction registry; `render` replaces it atomically each frame |
@@ -187,10 +187,12 @@ pub struct McpConfig {
     pub servers: BTreeMap<String, McpServerConfig>,        // default empty
 }
 pub struct McpServerConfig {
-    pub transport: McpServerTransport,                     // Stdio = "stdio"
-    pub command: String,
-    pub args: Vec<String>,                                 // default empty
-    pub env_from: Vec<String>,                             // host env var names only
+    pub transport: McpServerTransport,                     // Stdio = "stdio" | Http = "http"
+    pub command: String,                                   // stdio only
+    pub args: Vec<String>,                                 // stdio only; default empty
+    pub env_from: Vec<String>,                             // stdio only; host env var names
+    pub url: Option<String>,                               // http only
+    pub bearer_token_env: Option<String>,                  // http only; env var name
 }
 ```
 
@@ -213,13 +215,19 @@ UI-only policy: the `SubagentManager` keeps every job and answer.
 parallel (default 4); lower it when serving from a capacity-limited local
 model. A spawn past the cap is a method error naming the current count.
 
-MCP server entries live under `[mcp.servers.<name>]` with
+MCP server entries live under `[mcp.servers.<name>]`. Stdio entries use
 `transport = "stdio"`, `command`, optional `args`, and optional `env_from`
 (environment variable names resolved only on the host into the child
-environment). Missing `[mcp]` keys load defaults (`enabled = true`, no
-servers), config round-trips preserve entries, and an invalid entry fails
-config loading with an error naming the offending server. Literal secrets are
-never stored in config or logs.
+environment). HTTP entries use `transport = "http"`, `url` (an `http://` or
+`https://` endpoint), and optional `bearer_token_env` (the host environment
+variable name holding a bearer token; the value is resolved on the host at
+connection time and never stored). Transport-specific fields on the wrong
+transport, missing/invalid URLs, invalid environment-variable names, and
+malformed entries fail config loading with an error naming the offending
+server. URL credentials are rejected and error messages never echo URL
+userinfo/query secrets. Missing `[mcp]` keys load defaults (`enabled = true`,
+no servers); config round-trips preserve entries. Literal secrets are never
+stored in config or logs.
 
 `Config::load()` reads `~/.config/brokk/config.toml` (respecting the
 `BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
@@ -2712,19 +2720,34 @@ cannot cover it.
   session (supplying that session's temp directory) while main and subagents
   share one `Arc<McpManager>`; `SkillCtl`, `CompactCtl`, `DepthLimited`, and
   `SubagentCtl` delegate the MCP methods.
-- Server lifecycle: stdio servers spawn lazily on first `list`/`describe`/`call`
-  and stay connected for the host session. Spawn failure, process crash/EOF, or
-  a timeout is reported as unavailable/protocol error and never panics; a dead
-  connection is replaced on the next call. The manager also exposes a
+- Server lifecycle: stdio servers spawn lazily and HTTP servers connect lazily
+  on first `list`/`describe`/`call`, then stay connected for the host session.
+  Spawn/connect failure, process crash/EOF, HTTP refusal/error status, or a
+  timeout is reported as unavailable/protocol error and never panics; a dead
+  connection is replaced on the next call. `list` reports each server's actual
+  `transport` (`"stdio"` or `"http"`). The manager also exposes a
   `tools/list_changed` notification hook and config replacement seam for later
   catalog work.
-- Protocol: newline-delimited JSON-RPC 2.0 over stdin/stdout. The client sends
-  `initialize` (protocol version `2025-03-26`, client info `brokk`),
-  `notifications/initialized`, `tools/list` (following `nextCursor`), and
-  `tools/call`. Server `sampling/createMessage`, `elicitation/create`, and any
-  other server-initiated request are declined with a JSON-RPC error
-  (`-32601`); unknown notifications are ignored. Server stderr is drained and
-  discarded, never treated as protocol output or logged.
+- Transports: stdio uses newline-delimited JSON-RPC 2.0 over stdin/stdout (the
+  child receives only a fixed base environment plus `env_from`; stderr is
+  drained and discarded). Streamable HTTP POSTs JSON-RPC to `url` with
+  `Content-Type: application/json` and `Accept: application/json,
+  text/event-stream`, handles both JSON and SSE responses, forwards
+  notifications/server requests from SSE, and matches response ids. The
+  `Mcp-Session-Id` returned by `initialize` and the negotiated
+  `MCP-Protocol-Version` header are sent on subsequent requests. The optional
+  bearer token is resolved on the host from `bearer_token_env` and attached as
+  `Authorization: Bearer <token>`; it is held only in a sensitive header value
+  and never appears in sandbox env, stdout, stderr, errors, logs, or
+  transcripts. Missing env vars and 401/403 responses are secret-free
+  unavailable errors. Each POST runs independently so cancellation
+  notifications overtake a long in-flight request.
+- Protocol: the client sends `initialize` (protocol version `2025-03-26`,
+  client info `brokk`), `notifications/initialized`, `tools/list` (following
+  `nextCursor`), and `tools/call`. Server `sampling/createMessage`,
+  `elicitation/create`, and any other server-initiated request are declined
+  with a JSON-RPC error (`-32601`); unknown notifications are ignored across
+  both transports.
 - Cancellation/timeout: every request has a per-call timeout (default 30s;
   injectable on `McpManager` and overridable for tests via
   `BROKK_MCP_TIMEOUT_MS`/`BROKK_MCP_TIMEOUT_SECS`). Dropping or timing out an
@@ -2740,9 +2763,12 @@ cannot cover it.
 - Security: user config is the trust boundary for user MCP servers. Stdio
   children receive a fixed base environment (`PATH`, `HOME`, user/locale/temp
   vars) plus only the host variables named in `env_from`; env values and
-  server stderr are never included in output, errors, or logs. Unknown
-  server/tool errors and config errors are secret-free. Workspace `.mcp.json`
-  servers are out of scope for this ticket.
+  server stderr are never included in output, errors, or logs. HTTP bearer
+  tokens are resolved only on the host from the named `bearer_token_env`
+  variable and never enter sandbox env or command output; URL userinfo is
+  rejected and transport errors redact URL secrets. Unknown server/tool errors
+  and config errors are secret-free. Workspace `.mcp.json` servers are out of
+  scope for this ticket.
 
 ### prompt and skills
 
@@ -2995,6 +3021,13 @@ busy glow.
   observed by the fixture, server crash/respawn and failed spawn containment,
   `isError`, `env_from` resolution without secret leakage, sampling decline,
   and stateless operation with a broken config.
+- Streamable HTTP transport via `tests/mcp_http.rs` against a loopback stub
+  bound to `127.0.0.1:0` (no external network): call/list/describe over JSON
+  and SSE responses, session-id and protocol-header propagation, bearer header
+  presence without token leakage, missing-token/401 secret-free failures, HTTP
+  refusal containment, timeout and client-kill cancellation, SSE
+  `tools/list_changed` delivery, server-request decline, and HTTP config
+  validation naming the offending server.
 - bash execution/output capture (inline boundary, pointer, 64 MiB cap).
 - sandbox argv and real bwrap runs where available.
 - D-Bus proxy behavior against an in-process fake host bus
