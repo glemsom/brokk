@@ -2697,9 +2697,15 @@ cannot cover it.
   builds a base handler bound to each subagent's own `Session` (so `brokk ctl
   skill` records in that subagent's transcript and uses that subagent's
   activation set, and `brokk ctl compact` targets that subagent's tab);
-  `DepthLimited` wraps it. The main handler is
-  `SubagentCtl::new(SkillCtl::new(CompactCtl::new(HostCtl), ...), manager)`, and
-  the per-subagent factory builds `SkillCtl::new(CompactCtl::new(HostCtl), ...)`.
+  `DepthLimited` wraps it. The main handler is `SubagentCtl` (owning subagent
+  methods) wrapping a base of `McpCtl(SkillCtl(CompactCtl(HostCtl)))`; the
+  per-subagent factory builds the
+  same `McpCtl(SkillCtl(CompactCtl(HostCtl)))` chain bound to that subagent's
+  `Session`, with the *same* `Arc<McpManager>` as main. Each `McpCtl` supplies
+  only its calling session's temp directory for binary normalization while
+  reusing the shared manager's connections. `SkillCtl`, `CompactCtl`,
+  `DepthLimited`, and `SubagentCtl` all forward the MCP methods so subagent
+  sockets reach the shared manager without bypassing the depth cap.
   Main and subagent `SkillCtl` handlers each carry a notifier tagged with their
   session id, feeding the TUI's per-tab skills; each `CompactCtl` carries its
   session id and forwards `compact` over the shared TUI request channel. The
@@ -2719,10 +2725,17 @@ cannot cover it.
   subagent runtimes in TUI tabs receive the rescan catalog through
   `set_skill_catalog` and deliver an independent update note at their next turn
   boundary. Likewise, live main and subagent runtimes receive MCP catalog
-  refreshes through `set_mcp_catalog`; newly spawned subagents snapshot
-  `SubagentManagerParams.mcp_catalog` at spawn (dynamic spawn catalog snapshot
-  is deferred to a later ticket). The server for a subagent's socket rejects `subagent` (depth 1).
-  At most `subagent_max_concurrent_jobs` (default 4) run in parallel.
+  refreshes through `set_mcp_catalog`; each spawn also reads the shared MCP
+  manager's cached last-probed catalog snapshot (`catalog_snapshot_text()`,
+  the same `McpCatalog::render()` path as main) for its initial context, so a
+  subagent spawned after a settings save/workspace-toggle reconfigure and
+  catalog refresh sees the updated resolution and catalog, and a toggle-off
+  spawn sees the explicit no-servers-enabled note. `SubagentManagerParams`
+  carries the shared `Arc<McpManager>` (`mcp_manager: Option<...>`) plus a
+  static `mcp_catalog` fallback for tests/consumers without a manager (used
+  before the first probe as well). The server for a subagent's socket rejects
+  `subagent` (depth 1). At most `subagent_max_concurrent_jobs` (default 4) run
+  in parallel.
 - `subagent --name <title> --prompt <p>` lets the model supply a short
   user-facing job title; `--name` requires `--prompt` and is omitted from the
   wire params when absent. The manager normalizes a supplied title (first
@@ -2764,7 +2777,16 @@ cannot cover it.
   `mcp_describe {server,tool?}`. `McpCtl` wraps the other ctl handlers per
   session (supplying that session's temp directory) while main and subagents
   share one `Arc<McpManager>`; `SkillCtl`, `CompactCtl`, `DepthLimited`, and
-  `SubagentCtl` delegate the MCP methods.
+  `SubagentCtl` delegate the MCP methods. Each session keeps its own socket,
+  session temp directory (binary normalization lands under that session's
+  `mcp/`), activation set, and runtime state; the shared manager owns the
+  server connections, so calling the same server from main and subagent
+  sockets reuses one live connection/process instead of spawning a duplicate
+  and applies the same user/workspace trust resolution to both. A shared
+  server that is unavailable, crashes, times out, or returns a tool/JSON-RPC
+  error reports that failure normally on whichever socket called it (method
+  error / `brokk mcp` exit 1) and never affects unrelated sessions or servers;
+  the next call can reconnect without impacting other servers.
 - Server lifecycle: stdio servers spawn lazily and HTTP servers connect lazily
   on first `list`/`describe`/`call`, then stay connected for the host session.
   Spawn/connect failure, process crash/EOF, HTTP refusal/error status, or a
@@ -2809,7 +2831,11 @@ cannot cover it.
   JSON Schema is never rendered. No enabled servers renders the explicit
   `No MCP servers are enabled.` note. The rendered snapshot is passed to
   `TuiDeps.mcp_catalog` for `App::ensure_runtime` and to
-  `SubagentManagerParams.mcp_catalog` for subagent initial context.
+  `SubagentManagerParams.mcp_catalog` as the fallback; `McpManager` also caches
+  the last-probed `McpCatalog` and exposes `catalog_snapshot_text()` so each
+  subagent spawn renders the current main-session snapshot through the same
+  `McpCatalog::render()` path (invalidated by reconfigure until the next probe,
+  updated by every `catalog()` / `refresh_catalog()`).
 - Mid-session catalog refresh: `main` subscribes to the manager's list-changed
   watch before the startup probe and spawns
   `McpManager::spawn_catalog_refresh_task`, which refreshes and sends each new
@@ -2822,9 +2848,11 @@ cannot cover it.
   never rewritten. The task stops when the receiver drops and `main` aborts it
   at session shutdown. Settings saves that change `config.mcp` re-resolve the
   shared manager (closing stale connections), refresh the catalog on a helper
-  runtime, store it in `deps.mcp_catalog`, and broadcast it to all live
-  runtimes. Refresh/probe failures become unavailable server entries and never
-  panic the session.
+  runtime (updating the manager's cached snapshot), store it in
+  `deps.mcp_catalog`, and broadcast it to all live runtimes; the next subagent
+  spawn reads that updated snapshot and the shared manager's new workspace/toggle
+  resolution. Refresh/probe failures become unavailable server entries and
+  never panic the session.
 - Transports: stdio uses newline-delimited JSON-RPC 2.0 over stdin/stdout.
   User-config children receive only a fixed base environment plus `env_from`
   host resolution; workspace children receive no host environment at all, only

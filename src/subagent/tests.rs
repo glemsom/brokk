@@ -58,6 +58,7 @@ impl Harness {
             posture: Posture::Unsafe,
             instructions: InstructionSet::default(),
             skills: empty_skill_loader(&workspace),
+            mcp_manager: None,
             mcp_catalog: String::new(),
             handler_factory,
             event_tx: Some(event_tx),
@@ -350,6 +351,7 @@ async fn subagent_skill_call_records_in_the_subagent_transcript_not_the_main_one
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: empty_skill_loader(&workspace),
+        mcp_manager: None,
         mcp_catalog: String::new(),
         handler_factory,
         event_tx: None,
@@ -473,6 +475,7 @@ async fn subagent_config_is_frozen_at_spawn_time() {
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: empty_skill_loader(&workspace),
+        mcp_manager: None,
         mcp_catalog: String::new(),
         handler_factory,
         event_tx: Some(event_tx),
@@ -853,6 +856,7 @@ async fn subagents_render_the_full_system_prompt() {
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: empty_skill_loader(&workspace),
+        mcp_manager: None,
         mcp_catalog: String::new(),
         handler_factory,
         event_tx: None,
@@ -916,6 +920,7 @@ async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_h
         posture: Posture::Unsafe,
         instructions: instructions.clone(),
         skills: empty_skill_loader(&workspace),
+        mcp_manager: None,
         mcp_catalog: String::new(),
         handler_factory,
         event_tx: None,
@@ -1229,6 +1234,7 @@ async fn newly_spawned_subagents_use_the_current_shared_catalog() {
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: skills.clone(),
+        mcp_manager: None,
         mcp_catalog: String::new(),
         handler_factory,
         event_tx: None,
@@ -1276,6 +1282,236 @@ async fn newly_spawned_subagents_use_the_current_shared_catalog() {
         "a newly spawned subagent must use the current catalog: {}",
         requests[1].messages[0].content
     );
+}
+
+fn fixture_mcp_script() -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mcp_server.py")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn fixture_mcp_server(extra_args: &[&str]) -> crate::config::McpServerConfig {
+    let mut args = vec![fixture_mcp_script()];
+    args.extend(extra_args.iter().map(|arg| arg.to_string()));
+    crate::config::McpServerConfig::stdio("python3", args, Vec::new())
+}
+
+#[tokio::test]
+async fn subagent_initial_context_uses_current_mcp_catalog_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let broken = crate::config::McpServerConfig::stdio(
+        "python3",
+        vec!["-c".to_string(), "import sys; sys.exit(1)".to_string()],
+        Vec::new(),
+    );
+    let mcp_manager = Arc::new(
+        crate::mcp::McpManager::new(crate::config::McpConfig {
+            enabled: true,
+            workspace_servers: false,
+            servers: std::collections::BTreeMap::from([
+                ("broken".to_string(), broken),
+                (
+                    "fixture".to_string(),
+                    fixture_mcp_server(&["--catalog-tools"]),
+                ),
+            ]),
+        })
+        .with_timeout(Duration::from_secs(5))
+        .with_probe_timeout(Duration::from_secs(3)),
+    );
+
+    let provider = RecordingProvider::new();
+    let factory_provider = provider.clone();
+    let provider_factory: ProviderFactory =
+        Arc::new(move |_config, _session| Ok(factory_provider.clone()));
+    let base = MockBase::new();
+    let handler_factory: CtlHandlerFactory = Arc::new(move |_session| base.clone());
+    let skills = empty_skill_loader(&workspace);
+    let instructions = InstructionSet::default();
+    let manager = SubagentManager::new(SubagentManagerParams {
+        provider_factory,
+        config: Arc::new(RwLock::new(Config::default())),
+        workspace: workspace.clone(),
+        posture: Posture::Unsafe,
+        instructions: instructions.clone(),
+        skills: skills.clone(),
+        mcp_manager: Some(mcp_manager.clone()),
+        mcp_catalog: "stale fallback catalog".to_string(),
+        handler_factory,
+        event_tx: None,
+        session_root: Some(tmp.path().join("sessions")),
+    });
+
+    // Before the first probe there is no cached snapshot; spawning falls back
+    // to the static catalog instead of probing synchronously.
+    assert!(mcp_manager.catalog_snapshot_text().is_none());
+
+    let snapshot = mcp_manager.refresh_catalog().await;
+    assert_eq!(
+        mcp_manager.catalog_snapshot_text().as_deref(),
+        Some(snapshot.as_str())
+    );
+    assert!(
+        snapshot.contains("- fixture (user): available"),
+        "{snapshot}"
+    );
+    assert!(
+        snapshot.contains("search(limit?, query) — Search the documentation index"),
+        "{snapshot}"
+    );
+    assert!(
+        snapshot.contains("- broken (user): unavailable"),
+        "{snapshot}"
+    );
+
+    let spawned = manager.spawn("inspect mcp".to_string(), None).unwrap();
+    manager.wait(&spawned.id).await.unwrap();
+
+    let requests = provider
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(requests.len(), 1);
+    let skills_catalog = skills.read().unwrap().catalog();
+    let expected = crate::prompt::initial_context(&instructions, &skills_catalog, &snapshot);
+    assert_eq!(
+        requests[0].messages[0].content, expected,
+        "subagent initial context must use the same rendering path and current snapshot as main"
+    );
+    assert!(
+        !requests[0].messages[0]
+            .content
+            .contains("stale fallback catalog"),
+        "{}",
+        requests[0].messages[0].content
+    );
+    assert!(
+        !requests[0].system.contains("fixture (user): available"),
+        "MCP catalog must stay out of the static system prompt"
+    );
+    mcp_manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn next_subagent_spawn_uses_refreshed_workspace_toggle_resolution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let script = fixture_mcp_script();
+    std::fs::write(
+        workspace.join(".mcp.json"),
+        json!({
+            "mcpServers": {
+                "team": {
+                    "command": "python3",
+                    "args": [script, "--catalog-tools"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let config = Arc::new(RwLock::new(Config::default()));
+    let mcp_manager = Arc::new(crate::mcp::McpManager::from_config_with_workspace(
+        &config.read().unwrap(),
+        &workspace,
+    ));
+    let initial = mcp_manager.refresh_catalog().await;
+    assert!(initial.contains("No MCP servers are enabled."), "{initial}");
+
+    let provider = RecordingProvider::new();
+    let factory_provider = provider.clone();
+    let provider_factory: ProviderFactory =
+        Arc::new(move |_config, _session| Ok(factory_provider.clone()));
+    let base = MockBase::new();
+    let handler_factory: CtlHandlerFactory = Arc::new(move |_session| base.clone());
+    let manager = SubagentManager::new(SubagentManagerParams {
+        provider_factory,
+        config: config.clone(),
+        workspace: workspace.clone(),
+        posture: Posture::Unsafe,
+        instructions: InstructionSet::default(),
+        skills: empty_skill_loader(&workspace),
+        mcp_manager: Some(mcp_manager.clone()),
+        mcp_catalog: String::new(),
+        handler_factory,
+        event_tx: None,
+        session_root: Some(tmp.path().join("sessions")),
+    });
+
+    let first = manager.spawn("first".to_string(), None).unwrap();
+    manager.wait(&first.id).await.unwrap();
+
+    // Toggle workspace servers on, reconfigure and refresh as settings-save
+    // does; the next spawn must see the updated resolution and catalog.
+    {
+        let mut locked = config.write().unwrap();
+        locked.mcp.workspace_servers = true;
+    }
+    let enabled_config = config.read().unwrap().clone();
+    mcp_manager
+        .reconfigure_with_workspace(&enabled_config, &workspace)
+        .unwrap();
+    assert!(
+        mcp_manager.catalog_snapshot_text().is_none(),
+        "reconfigure must invalidate the cached catalog snapshot until the next probe"
+    );
+    let refreshed = mcp_manager.refresh_catalog().await;
+    assert!(
+        refreshed.contains("- team (workspace, untrusted): available"),
+        "{refreshed}"
+    );
+
+    let second = manager.spawn("second".to_string(), None).unwrap();
+    manager.wait(&second.id).await.unwrap();
+
+    // Toggle it back off; the next spawn sees the explicit no-servers state.
+    {
+        let mut locked = config.write().unwrap();
+        locked.mcp.workspace_servers = false;
+    }
+    let disabled_config = config.read().unwrap().clone();
+    mcp_manager
+        .reconfigure_with_workspace(&disabled_config, &workspace)
+        .unwrap();
+    let empty = mcp_manager.refresh_catalog().await;
+    assert!(empty.contains("No MCP servers are enabled."), "{empty}");
+    let third = manager.spawn("third".to_string(), None).unwrap();
+    manager.wait(&third.id).await.unwrap();
+
+    let requests = provider
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(requests.len(), 3);
+    let first_context = &requests[0].messages[0].content;
+    let second_context = &requests[1].messages[0].content;
+    let third_context = &requests[2].messages[0].content;
+    assert!(
+        first_context.contains("No MCP servers are enabled."),
+        "{first_context}"
+    );
+    assert!(!first_context.contains("team ("), "{first_context}");
+    assert!(
+        second_context.contains("- team (workspace, untrusted): available"),
+        "{second_context}"
+    );
+    assert!(
+        second_context.contains("search(limit?, query) — Search the documentation index"),
+        "{second_context}"
+    );
+    assert!(
+        third_context.contains("No MCP servers are enabled."),
+        "{third_context}"
+    );
+    assert!(!third_context.contains("team ("), "{third_context}");
+    mcp_manager.shutdown().await;
 }
 
 #[tokio::test]

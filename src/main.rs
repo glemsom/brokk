@@ -388,6 +388,7 @@ fn run(cli: Cli) -> ExitCode {
         posture: sandbox.posture(),
         instructions: instructions.clone(),
         skills: skills.clone(),
+        mcp_manager: Some(mcp_manager.clone()),
         mcp_catalog: mcp_catalog.clone(),
         handler_factory,
         event_tx: Some(subagent_tx),
