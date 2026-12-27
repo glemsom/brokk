@@ -795,12 +795,11 @@ mod tests {
             .join("tests/fixtures/mcp_server.py")
             .to_string_lossy()
             .into_owned();
-        let server = crate::config::McpServerConfig {
-            transport: crate::config::McpServerTransport::Stdio,
-            command: "python3".to_string(),
-            args: vec![script, "--catalog-tools".to_string()],
-            env_from: Vec::new(),
-        };
+        let server = crate::config::McpServerConfig::stdio(
+            "python3",
+            vec![script, "--catalog-tools".to_string()],
+            Vec::new(),
+        );
         let manager = crate::mcp::McpManager::new_with_provenance(vec![(
             "docs".to_string(),
             server,

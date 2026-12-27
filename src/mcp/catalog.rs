@@ -395,14 +395,21 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     shortened
 }
 
-/// Pipe-friendly JSON listing for one server.
-pub fn server_listing(name: &str, tools: Option<&[Value]>, error: Option<&str>) -> Value {
-    server_listing_with_provenance(name, McpProvenance::User, tools, error)
+/// Pipe-friendly JSON listing for one server (user provenance).
+pub fn server_listing(
+    name: &str,
+    transport: &str,
+    tools: Option<&[Value]>,
+    error: Option<&str>,
+) -> Value {
+    server_listing_with_provenance(name, transport, McpProvenance::User, tools, error)
 }
 
-/// Pipe-friendly JSON listing for one server with explicit provenance.
+/// Pipe-friendly JSON listing for one server with explicit transport and
+/// provenance.
 pub fn server_listing_with_provenance(
     name: &str,
+    transport: &str,
     provenance: McpProvenance,
     tools: Option<&[Value]>,
     error: Option<&str>,
@@ -425,7 +432,7 @@ pub fn server_listing_with_provenance(
         .unwrap_or_default();
     let mut entry = json!({
         "name": name,
-        "transport": "stdio",
+        "transport": transport,
         "provenance": provenance.label(),
         "available": available,
         "tools": tools,
@@ -450,7 +457,7 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use crate::config::{McpServerConfig, McpServerTransport};
+    use crate::config::McpServerConfig;
     use crate::mcp::McpManager;
 
     fn fixture_script() -> String {
@@ -463,12 +470,7 @@ mod tests {
     fn fixture_server(extra_args: &[&str]) -> McpServerConfig {
         let mut args = vec![fixture_script()];
         args.extend(extra_args.iter().map(|arg| arg.to_string()));
-        McpServerConfig {
-            transport: McpServerTransport::Stdio,
-            command: "python3".to_string(),
-            args,
-            env_from: Vec::new(),
-        }
+        McpServerConfig::stdio("python3", args, Vec::new())
     }
 
     async fn fixture_catalog(servers: Vec<(String, McpServerConfig, McpProvenance)>) -> String {
@@ -506,12 +508,11 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_snapshot_with_unavailable_server_probe_failure_is_contained() {
-        let broken = McpServerConfig {
-            transport: McpServerTransport::Stdio,
-            command: "python3".to_string(),
-            args: vec!["-c".to_string(), "import sys; sys.exit(1)".to_string()],
-            env_from: Vec::new(),
-        };
+        let broken = McpServerConfig::stdio(
+            "python3",
+            vec!["-c".to_string(), "import sys; sys.exit(1)".to_string()],
+            Vec::new(),
+        );
         let text = fixture_catalog(vec![("broken".to_string(), broken, McpProvenance::User)]).await;
         assert!(text.contains("- broken (user): unavailable — "), "{text}");
         assert!(
@@ -523,12 +524,11 @@ mod tests {
 
     #[tokio::test]
     async fn probe_timeout_marks_server_unavailable_without_failing_catalog() {
-        let slow = McpServerConfig {
-            transport: McpServerTransport::Stdio,
-            command: "python3".to_string(),
-            args: vec!["-c".to_string(), "import time; time.sleep(30)".to_string()],
-            env_from: Vec::new(),
-        };
+        let slow = McpServerConfig::stdio(
+            "python3",
+            vec!["-c".to_string(), "import time; time.sleep(30)".to_string()],
+            Vec::new(),
+        );
         let manager =
             McpManager::new_with_provenance(vec![("slow".to_string(), slow, McpProvenance::User)])
                 .with_timeout(Duration::from_secs(5))
@@ -620,8 +620,9 @@ mod tests {
                 "required": ["message"],
             },
         })];
-        let entry = server_listing("docs", Some(&tools), None);
+        let entry = server_listing("docs", "stdio", Some(&tools), None);
         assert_eq!(entry["name"], "docs");
+        assert_eq!(entry["transport"], "stdio");
         assert_eq!(entry["provenance"], "user");
         assert_eq!(entry["available"], true);
         assert_eq!(
@@ -633,9 +634,11 @@ mod tests {
 
         let unavailable = server_listing(
             "broken",
+            "http",
             None,
             Some("MCP server `broken` is unavailable: boom"),
         );
+        assert_eq!(unavailable["transport"], "http");
         assert_eq!(unavailable["available"], false);
         assert_eq!(unavailable["tools"], json!([]));
         assert_eq!(

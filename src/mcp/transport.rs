@@ -1,9 +1,8 @@
 //! Transport seam for MCP JSON-RPC messages.
 //!
-//! Stdio is implemented in [`super::stdio`]; streamable HTTP (ticket 155) can
-//! implement the same seam by running a background POST/SSE driver behind the
-//! non-blocking send queue and the receive channel. `send` is synchronous so a
-//! dropped in-flight request can still enqueue `notifications/cancelled`.
+//! Stdio ([`super::stdio`]) and streamable HTTP ([`super::http`]) both
+//! implement this seam. `send` is synchronous so a dropped in-flight request
+//! can still enqueue `notifications/cancelled` promptly.
 
 use async_trait::async_trait;
 use serde_json::Value;
