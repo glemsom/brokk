@@ -419,6 +419,7 @@ impl SkillFixture {
             skills: self.loader.clone(),
             instructions: brokk::instructions::InstructionSet::default(),
             mcp_catalog: String::new(),
+            mcp_manager: None,
             config_path: None,
         });
         let skill = app.resolve_skill("deploy").expect("deploy skill");

@@ -96,6 +96,7 @@ enabled = true
 
 [mcp]
 enabled = true
+workspace_servers = false   # opt in to untrusted workspace .mcp.json servers
 
 [mcp.servers.docs]
 transport = "stdio"
@@ -140,8 +141,22 @@ Key points:
   resolved only on the host and never stored or passed to sandboxed commands).
   `[mcp] enabled = false` disables all configured servers. Invalid entries fail
   config loading with an error naming the server; existing configs without
-  `[mcp]` use defaults. URLs with embedded credentials are rejected, and errors
-  do not echo URL secrets.
+  `[mcp]` use defaults (including `workspace_servers = false`). URLs with
+  embedded credentials are rejected, and errors do not echo URL secrets.
+- **Workspace `.mcp.json`** is ignored unless both `mcp.enabled` and
+  `mcp.workspace_servers` are on (the settings overlay has a `.mcp.json`
+  toggle, off by default). When enabled, the workspace root's standard
+  `mcpServers` map loads stdio entries (`command`, optional string `args`,
+  optional literal `env` map, optional `type = "stdio"`) and streamable-HTTP
+  entries (`url`, optional `type = "http"`). Workspace values are literal:
+  `${VAR}` is not expanded, host environment variables are not inherited, and
+  workspace HTTP servers never use host auth variables. Only the literal
+  `env` values in the file reach a workspace server. User-config servers win
+  name collisions; the shadowed workspace entry is logged and reported as
+  `shadowed_workspace` on the winning user entry rather than replacing it.
+  Invalid workspace entries appear as unavailable servers with a server-named
+  error without aborting session startup. Saving MCP settings re-resolves
+  servers immediately and refreshes the catalog snapshot for future runtimes.
 - **`subagent_auto_close`** is UI-only: `successful` closes settled subagent
   tabs whose turn completed without error or interruption; `all` also closes
   failed/cancelled ones. Main is never closed, and subagent jobs/answers stay
@@ -385,7 +400,19 @@ drained without being logged or treated as protocol. Calling or timing out a
 client cancels the in-flight MCP request on the host with
 `notifications/cancelled` (over HTTP this POST runs independently so it is not
 blocked behind a hung request) while keeping the server connection reusable.
-Workspace-provided `.mcp.json` servers are not enabled yet.
+Workspace-provided `.mcp.json` servers are untrusted repository content and
+are off by default. Enable the `.mcp.json` row in the settings overlay (or
+set `[mcp] workspace_servers = true`) to load them; while off, the file is not
+read for the catalog or resolution, not spawned, and not callable. Enabled
+workspace servers appear as `workspace, untrusted` in `brokk mcp list` and the
+initial-context catalog. On a name collision the user-config server wins; the
+shadowed workspace entry is logged (name only) and stays visible as
+`shadowed_workspace` on the user entry. Workspace servers do not inherit host
+environment variables, do not expand `${VAR}`, and receive only literal
+values from the file's `env` map; workspace HTTP entries never use host bearer
+tokens. Invalid workspace entries show up as unavailable with a server-named
+error, and a malformed `.mcp.json` is logged without crashing startup (saving
+the toggle on surfaces the error and keeps the settings pane open).
 
 ## Files and logs
 

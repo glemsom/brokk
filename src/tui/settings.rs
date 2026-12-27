@@ -66,6 +66,8 @@ pub enum Target {
     Notifications,
     /// Auto-close finished subagent tabs (`off` / `successful` / `all`).
     AutoClose,
+    /// Allow untrusted workspace root `.mcp.json` MCP servers.
+    McpWorkspaceServers,
     Vision,
 }
 
@@ -164,6 +166,7 @@ impl SettingsPane {
             Target::Graphics,
             Target::Notifications,
             Target::AutoClose,
+            Target::McpWorkspaceServers,
             Target::Vision,
         ]);
         targets
@@ -312,6 +315,10 @@ impl SettingsPane {
                 self.config.subagent_auto_close = self.config.subagent_auto_close.next();
                 self.error = None;
             }
+            Target::McpWorkspaceServers => {
+                self.config.mcp.workspace_servers = !self.config.mcp.workspace_servers;
+                self.error = None;
+            }
             Target::Vision => {
                 self.config.provider.vision = !self.config.provider.vision;
                 self.error = None;
@@ -339,6 +346,7 @@ impl SettingsPane {
             | Target::Graphics
             | Target::Notifications
             | Target::AutoClose
+            | Target::McpWorkspaceServers
             | Target::Vision => {
                 self.toggle_if_toggle();
             }
@@ -949,6 +957,16 @@ impl SettingsPane {
             false,
         ));
         rows.push(field(
+            Target::McpWorkspaceServers,
+            ".mcp.json",
+            if self.config.mcp.workspace_servers {
+                "on · run workspace servers (untrusted)".to_string()
+            } else {
+                "off · ignore workspace servers (untrusted)".to_string()
+            },
+            false,
+        ));
+        rows.push(field(
             Target::Vision,
             "vision",
             if self.config.provider.vision {
@@ -1150,6 +1168,40 @@ mod tests {
         navigate_to(&mut pane, Target::Vision);
         pane.handle_key(plain(KeyCode::Enter));
         assert!(!pane.config().provider.vision);
+    }
+
+    #[test]
+    fn workspace_mcp_toggle_defaults_off_flips_and_is_saved() {
+        let mut pane = SettingsPane::new(&Config::default());
+        assert!(!pane.config().mcp.workspace_servers);
+        let text = draw(&mut pane, 120, 40);
+        assert!(text.contains(".mcp.json"), "{text}");
+        assert!(
+            text.contains("off · ignore workspace servers (untrusted)"),
+            "{text}"
+        );
+
+        navigate_to(&mut pane, Target::McpWorkspaceServers);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(pane.config().mcp.workspace_servers);
+        let on = draw(&mut pane, 120, 40);
+        assert!(
+            on.contains("on · run workspace servers (untrusted)"),
+            "{on}"
+        );
+
+        let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let SettingsAction::Save(config) = action else {
+            panic!("expected save, got {action:?}");
+        };
+        assert!(config.mcp.workspace_servers);
+
+        pane.handle_key(plain(KeyCode::Char(' ')));
+        let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let SettingsAction::Save(config) = action else {
+            panic!("expected save, got {action:?}");
+        };
+        assert!(!config.mcp.workspace_servers);
     }
 
     #[test]

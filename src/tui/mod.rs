@@ -140,6 +140,9 @@ pub struct TuiDeps {
     /// Rendered MCP catalog snapshot built at startup by probing enabled
     /// servers. Blank renders the explicit no-servers-enabled note.
     pub mcp_catalog: String,
+    /// Shared MCP manager; when present, settings saves rebuild its server
+    /// resolution and refresh `mcp_catalog` for future runtimes.
+    pub mcp_manager: Option<Arc<crate::mcp::McpManager>>,
     /// Explicit config file written by the settings pane (the `--config`
     /// override). `None` means [`Config::save`], which honors `BROKK_CONFIG`.
     pub config_path: Option<PathBuf>,
@@ -1716,7 +1719,7 @@ impl App {
     /// turn start, so only the shared `Arc<RwLock<Config>>` needs updating for
     /// them to take effect.
     pub(crate) fn save_settings(&mut self, config: Config) {
-        let extras_changed = {
+        let (extras_changed, mcp_changed) = {
             let current = self
                 .deps
                 .config
@@ -1724,12 +1727,14 @@ impl App {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // Every field is baked into the sandbox at construction, so a
             // change to any of them requires a rebuild.
-            current.sandbox.extra_writable_paths != config.sandbox.extra_writable_paths
+            let extras_changed = current.sandbox.extra_writable_paths
+                != config.sandbox.extra_writable_paths
                 || current.sandbox.forward_ssh_agent != config.sandbox.forward_ssh_agent
                 || current.sandbox.ssh_agent_socket != config.sandbox.ssh_agent_socket
                 || current.sandbox.forward_keyring != config.sandbox.forward_keyring
                 || current.sandbox.keyring_bus_address != config.sandbox.keyring_bus_address
-                || current.sandbox.shadow_ssh_config != config.sandbox.shadow_ssh_config
+                || current.sandbox.shadow_ssh_config != config.sandbox.shadow_ssh_config;
+            (extras_changed, current.mcp != config.mcp)
         };
 
         let new_sandbox = if extras_changed {
@@ -1758,6 +1763,33 @@ impl App {
             None
         };
 
+        let mut refreshed_mcp_catalog = None;
+        if mcp_changed {
+            if let Some(manager) = &self.deps.mcp_manager {
+                if let Err(error) =
+                    manager.reconfigure_with_workspace(&config, &self.deps.workspace)
+                {
+                    let message = format!("cannot apply MCP settings: {error}");
+                    if let Some(settings) = self.input.settings.as_mut() {
+                        settings.set_error(message.clone());
+                    }
+                    self.set_status(message, Duration::from_secs(6));
+                    return;
+                }
+                match manager.rendered_catalog_blocking() {
+                    Ok(catalog) => refreshed_mcp_catalog = Some(catalog),
+                    Err(error) => {
+                        let message = format!("cannot refresh MCP catalog: {error}");
+                        if let Some(settings) = self.input.settings.as_mut() {
+                            settings.set_error(message.clone());
+                        }
+                        self.set_status(message, Duration::from_secs(6));
+                        return;
+                    }
+                }
+            }
+        }
+
         if let Err(error) = persist_config(&config, self.deps.config_path.as_ref()) {
             let message = format!("could not save config: {error:#}");
             if let Some(settings) = self.input.settings.as_mut() {
@@ -1772,6 +1804,9 @@ impl App {
             .config
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
+        if let Some(catalog) = refreshed_mcp_catalog {
+            self.deps.mcp_catalog = catalog;
+        }
         if config.subagent_auto_close == AutoCloseMode::Off {
             self.tabs.clear_auto_close_deferrals();
         }

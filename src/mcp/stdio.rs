@@ -2,6 +2,8 @@
 //! stdin/stdout. Stderr is drained and discarded so diagnostics never become
 //! protocol output and server noise cannot leak secrets into logs.
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +30,42 @@ pub struct StdioTransport {
     closed: AtomicBool,
 }
 
+/// Resolves a bare command name against the host `PATH` without passing that
+/// `PATH` into the child environment.
+fn resolve_host_command(command: &str) -> String {
+    if command.contains('/') {
+        return command.to_string();
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        return command.to_string();
+    };
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join(command);
+        if is_executable(&candidate) {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    command.to_string()
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 impl StdioTransport {
     /// Spawns the server lazily on first use. `env_from` entries are resolved
     /// from the host environment into the child; missing variables fail spawn
@@ -51,10 +89,37 @@ impl StdioTransport {
             })?;
             cmd.env(name, value);
         }
+        Self::finish_spawn(cmd, command)
+    }
 
+    /// Spawns an untrusted workspace server with no inherited host
+    /// environment: only the literal `env` values from `.mcp.json` reach the
+    /// child. The executable is still looked up on the host PATH before the
+    /// clear so a bare command such as `python3` resolves without leaking the
+    /// host PATH into the process environment.
+    pub fn spawn_workspace(
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<Arc<Self>, String> {
+        let resolved = resolve_host_command(command);
+        let mut cmd = Command::new(&resolved);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        cmd.env_clear();
+        for (name, value) in env {
+            cmd.env(name, value);
+        }
+        Self::finish_spawn(cmd, command)
+    }
+
+    fn finish_spawn(mut cmd: Command, display_command: &str) -> Result<Arc<Self>, String> {
         let mut child = cmd
             .spawn()
-            .map_err(|source| format!("failed to spawn command `{command}`: {source}"))?;
+            .map_err(|source| format!("failed to spawn command `{display_command}`: {source}"))?;
         let stdin = child
             .stdin
             .take()
