@@ -10,7 +10,7 @@ use assert_cmd::Command;
 use async_trait::async_trait;
 use brokk::config::{Config, McpConfig, McpServerConfig};
 use brokk::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle};
-use brokk::mcp::{McpCtl, McpManager, McpProvenance};
+use brokk::mcp::{McpAvailability, McpCtl, McpManager, McpProvenance};
 use brokk::session::Session;
 use serde_json::{json, Value};
 
@@ -279,6 +279,92 @@ async fn invalid_workspace_entries_are_unavailable_with_server_named_status() {
         .filter(|server| server.invalid_reason.is_some())
         .count();
     assert_eq!(invalid, 2);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn trust_metadata_is_live_and_probe_cached_across_toggle_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path();
+    let valid_args = serde_json::to_string(&vec![fixture_script()]).unwrap();
+    write_mcp_json(
+        workspace,
+        &format!(
+            r#"{{
+                "mcpServers": {{
+                    "team": {{"command": "python3", "args": {valid_args}}},
+                    "other": {{"command": "python3", "args": {valid_args}}},
+                    "broken": {{"args": ["missing command"]}}
+                }}
+            }}"#
+        ),
+    );
+    let mut config = config_with_workspace(true);
+    config.mcp.servers.insert(
+        "team".to_string(),
+        McpServerConfig::stdio("python3", vec![fixture_script()], Vec::new()),
+    );
+    let manager = McpManager::from_config_with_workspace(&config, workspace)
+        .with_timeout(Duration::from_secs(5))
+        .with_probe_timeout(Duration::from_secs(3));
+
+    // Before probing, valid servers are unknown; invalid workspace entries
+    // already carry their unavailable/error status.
+    let before = manager.trust_servers();
+    assert_eq!(before.len(), 3);
+    let by_name: BTreeMap<_, _> = before
+        .into_iter()
+        .map(|entry| (entry.name.clone(), entry))
+        .collect();
+    assert_eq!(by_name["team"].provenance, McpProvenance::User);
+    assert!(by_name["team"].shadowed_workspace);
+    assert_eq!(by_name["team"].availability, McpAvailability::Unknown);
+    assert_eq!(by_name["other"].provenance, McpProvenance::Workspace);
+    assert_eq!(by_name["other"].availability, McpAvailability::Unknown);
+    assert_eq!(by_name["broken"].provenance, McpProvenance::Workspace);
+    assert!(matches!(
+        by_name["broken"].availability,
+        McpAvailability::Unavailable(ref reason) if reason.contains("invalid workspace")
+    ));
+
+    manager.catalog().await;
+    let probed = manager.trust_servers();
+    let by_name: BTreeMap<_, _> = probed
+        .into_iter()
+        .map(|entry| (entry.name.clone(), entry))
+        .collect();
+    assert_eq!(by_name["team"].availability, McpAvailability::Available);
+    assert!(by_name["team"].shadowed_workspace);
+    assert_eq!(by_name["other"].availability, McpAvailability::Available);
+    assert_eq!(by_name["other"].provenance, McpProvenance::Workspace);
+    assert!(matches!(
+        by_name["broken"].availability,
+        McpAvailability::Unavailable(ref reason)
+            if reason.contains("invalid workspace")
+    ));
+
+    manager
+        .reconfigure_with_workspace(&config_with_workspace(false), workspace)
+        .unwrap();
+    assert!(
+        manager.trust_servers().is_empty(),
+        "toggle off clears the trust rows immediately"
+    );
+
+    manager
+        .reconfigure_with_workspace(&config, workspace)
+        .unwrap();
+    let after_reconfigure = manager.trust_servers();
+    assert_eq!(after_reconfigure.len(), 3);
+    assert!(after_reconfigure
+        .iter()
+        .filter(|entry| entry.name != "broken")
+        .all(|entry| entry.availability == McpAvailability::Unknown));
+    manager.catalog().await;
+    let reprobed = manager.trust_servers();
+    assert!(reprobed
+        .iter()
+        .any(|entry| entry.name == "other" && entry.availability == McpAvailability::Available));
     manager.shutdown().await;
 }
 

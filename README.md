@@ -404,15 +404,26 @@ Workspace-provided `.mcp.json` servers are untrusted repository content and
 are off by default. Enable the `.mcp.json` row in the settings overlay (or
 set `[mcp] workspace_servers = true`) to load them; while off, the file is not
 read for the catalog or resolution, not spawned, and not callable. Enabled
-workspace servers appear as `workspace, untrusted` in `brokk mcp list` and the
-initial-context catalog. On a name collision the user-config server wins; the
-shadowed workspace entry is logged (name only) and stays visible as
-`shadowed_workspace` on the user entry. Workspace servers do not inherit host
-environment variables, do not expand `${VAR}`, and receive only literal
-values from the file's `env` map; workspace HTTP entries never use host bearer
-tokens. Invalid workspace entries show up as unavailable with a server-named
-error, and a malformed `.mcp.json` is logged without crashing startup (saving
-the toggle on surfaces the error and keeps the settings pane open).
+workspace servers appear as `workspace, untrusted` in `brokk mcp list`, the
+initial-context catalog, and the trust rail. On a name collision the
+user-config server wins; the shadowed workspace entry is logged (name only)
+and stays visible as `shadowed_workspace` on the user entry and as a
+`shadows workspace, untrusted entry` marker in the trust rail. Workspace
+servers do not inherit host environment variables, do not expand `${VAR}`,
+and receive only literal values from the file's `env` map; workspace HTTP
+entries never use host bearer tokens. Invalid workspace entries show up as
+unavailable with a server-named error, and a malformed `.mcp.json` is logged
+without crashing startup (saving the toggle on surfaces the error and keeps
+the settings pane open).
+
+The trust rail's `MCP SERVERS` card lists configured/active servers at a
+glance with their provenance (`[user]` vs `[workspace, untrusted]`) and
+availability (`available`, `unavailable — <reason>`, or `unknown` before the
+first probe). It reflects settings toggles and the refreshed catalog without a
+restart and adds no card when MCP is unconfigured. Trusted user servers use the
+healthy/neutral accent, workspace/untrusted and unavailable entries use the
+warning accent, and shadowed workspace collisions are marked under the winning
+user server.
 
 ## Files and logs
 

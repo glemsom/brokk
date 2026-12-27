@@ -77,7 +77,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/autocomplete.rs` | `@` file/folder autocomplete for the composer |
 | `src/tui/selection.rs` | drag-selection over the transcript and plain-text extraction |
 | `src/tui/settings.rs` | settings overlay for non-secret configuration |
-| `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, provenance, instructions, skills, face image |
+| `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, provenance, instructions, MCP servers, skills, face image |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/pixel.rs` | pixel-chrome choreography: capabilities, resolved pixel mode, chrome and inline controllers, and the per-frame plan/revalidate/flush ordering |
 | `src/tui/graphics.rs` | pixel identities/placements/z-order/cache + declarative chrome PNG plan. `mod tests` starts at ~line 1968 |
@@ -1793,9 +1793,13 @@ The TUI owns:
   time when available (the flaky last-turn row is not
   rendered); provenance shows the tab's own
   session GUID/temp with copy affordances alongside the shared workspace and git
-  branch; the skills card lists that tab's invocations with U/W. Posture,
-  writable paths, and project instructions stay session-wide. Wide rails place
-  the two gauges side by side; short rails fall back to inline meters.
+  branch; the MCP servers card lists every configured/active server with its
+  `[user]` / `[workspace, untrusted]` provenance, availability status or short
+  unavailable reason, and a shadowed-workspace marker when a user server wins a
+  name collision; the skills card lists that tab's invocations with U/W.
+  Posture, writable paths, project instructions, and MCP servers stay
+  session-wide. Wide rails place the two gauges side by side; short rails fall
+  back to inline meters.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
   busy queue chip; Enter sends. A row of image chips (type, size, remove with
   Ctrl+X) appears above the composer while attachments are pending; the busy
@@ -2127,7 +2131,10 @@ face and text) with the elevated fill one step above the trust card, a
 small contact shadow, one-cell bleed, one-cell inset, and `clip = Some(trust)` so
 the micro-card light never leaves the rail. Keys are stable
 (`rail:posture`, `rail:telemetry`, `rail:provenance`, `rail:instructions`,
-`rail:skills`). The
+`rail:mcp`, `rail:skills`). The `rail:mcp` card is planned only when MCP
+servers are configured/active (after instructions, before skills), so an
+unconfigured session adds no empty card and existing empty-rail snapshots stay
+unchanged. The
 bordered block still computes the section's inner rectangle, so in pixel mode
 only the top border row is replaced by a typographic header (accent dot +
 muted label); every value and gauge keeps the exact text-mode row and column.
@@ -2833,7 +2840,13 @@ cannot cover it.
   per-entry as unavailable servers rather than aborting the session. The
   settings overlay's `.mcp.json` toggle persists to `[mcp] workspace_servers`;
   saving MCP config re-resolves the shared manager immediately and refreshes
-  the stored catalog snapshot for future runtimes.
+  the stored catalog snapshot for future runtimes. The trust rail reads
+  `McpManager::trust_servers()` every frame: live resolved names, provenance,
+  and shadowed-workspace markers plus the last-probed availability cache that
+  `catalog()` updates (startup, settings-save refresh, and list_changed
+  refresh). Invalid workspace entries report unavailable immediately; servers
+  not yet probed since a resolution change report unknown without probing per
+  frame.
 
 ### prompt and skills
 
@@ -2964,9 +2977,18 @@ single contract: identity and the
   file applies to the next session. `[instructions] enabled = false` renders the
   explicit `No project instructions are loaded for this workspace.` line.
 - The trust rail exposes an `INSTRUCTIONS` card (`rail:instructions`, warning
-  accent) above the skills card, listing each loaded file with its
-  `[user]`/`[workspace]` source and a `(capped)` marker, or `— no AGENTS.md
-  loaded`. On a rail too short for both, the skills card gives way.
+  accent) above the MCP servers card and skills card, listing each loaded file
+  with its `[user]`/`[workspace]` source and a `(capped)` marker, or
+  `— no AGENTS.md loaded`.
+- The trust rail exposes an `MCP SERVERS` card (`rail:mcp`) above skills only
+  when at least one MCP server is configured/active. Each row shows the server
+  name, provenance (`[user]` healthy/neutral, `[workspace, untrusted]` warning
+  accent), and availability (`available`, `unavailable — <reason>`, or
+  `unknown` before probing); a shadowed workspace collision adds
+  `↳ shadows workspace, untrusted entry` under the winning user server. Rows
+  wrap within the card width. On a rail too short for both, the skills card
+  gives way before the MCP card, and no MCP card exists when the server list is
+  empty.
 
 ### Degradation matrix
 

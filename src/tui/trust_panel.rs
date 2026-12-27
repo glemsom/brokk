@@ -1,15 +1,20 @@
 //! Right-rail trust panel: live telemetry, sandbox posture, session/VCS
-//! provenance, project instructions, skills, and the face image. Telemetry,
-//! session provenance, and skills describe the active agent tab; posture,
-//! workspace/branch, writable paths, and instructions are session-wide.
+//! provenance, project instructions, MCP servers, skills, and the face image.
+//! Telemetry, session provenance, and skills describe the active agent tab;
+//! posture, workspace/branch, writable paths, instructions, and MCP servers
+//! are session-wide.
 //!
 //! [`plan`] owns the rail's fit policy and content plan: every reserved
 //! rectangle (face, sections, pixel micro-cards), the telemetry layout class,
 //! and the wrapped provenance lines are computed from [`TrustInfo`]; [`render`]
 //! is a text adapter over that plan. Values that the provider has not reported
-//! yet render as `—`, never as fabricated zeroes. The rail also returns [`CopyHitbox`]es
-//! for its full session GUID and temp path so the shell can wire mouse clicks
-//! (and a focused-key shortcut) to OSC 52.
+//! yet render as `—`, never as fabricated zeroes. The `MCP SERVERS` card is
+//! present only when [`TrustInfo::mcp_servers`] is non-empty, so unconfigured
+//! MCP adds no empty card; each row carries provenance (`user` vs
+//! `workspace, untrusted`), last-probed availability, and any shadowed-workspace
+//! marker. The rail also returns [`CopyHitbox`]es for its full session GUID and
+//! temp path so the shell can wire mouse clicks (and a focused-key shortcut) to
+//! OSC 52.
 
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -23,12 +28,14 @@ use super::graphics::{RailCard, Rgba};
 use super::tab_session::TabTelemetry;
 use super::theme;
 use crate::instructions::{InstructionSet, InstructionSource};
+use crate::mcp::{McpAvailability, McpProvenance, McpTrustEntry};
 
 /// Stable chrome keys for the trust-rail sections, in reading order.
 pub const KEY_POSTURE: &str = "rail:posture";
 pub const KEY_TELEMETRY: &str = "rail:telemetry";
 pub const KEY_PROVENANCE: &str = "rail:provenance";
 pub const KEY_INSTRUCTIONS: &str = "rail:instructions";
+pub const KEY_MCP: &str = "rail:mcp";
 pub const KEY_SKILLS: &str = "rail:skills";
 
 /// The provenance values with a copy affordance.
@@ -132,6 +139,27 @@ fn provenance_accent(healthy: bool) -> Color {
     }
 }
 
+/// MCP card accent: amber when any server is untrusted or unavailable, a
+/// muted accent while a newly resolved server has not been probed, and green
+/// when every configured server is a trusted available user server.
+fn mcp_accent(info: &TrustInfo) -> Color {
+    let untrusted_or_unavailable = info.mcp_servers.iter().any(|server| {
+        server.provenance == McpProvenance::Workspace
+            || matches!(server.availability, McpAvailability::Unavailable(_))
+    });
+    if untrusted_or_unavailable {
+        theme::WARN
+    } else if info
+        .mcp_servers
+        .iter()
+        .any(|server| matches!(server.availability, McpAvailability::Unknown))
+    {
+        theme::ACCENT_DIM
+    } else {
+        theme::HEALTHY
+    }
+}
+
 /// The shared session facts plus active-tab telemetry shown by the trust panel.
 #[derive(Debug, Clone)]
 pub struct TrustInfo {
@@ -152,6 +180,9 @@ pub struct TrustInfo {
     /// `AGENTS.md` files loaded for this session:
     /// `(file name, source, truncated)`.
     pub instructions: Vec<(String, InstructionSource, bool)>,
+    /// Configured/active MCP servers with provenance, last-probed
+    /// availability, and shadowed-workspace markers. Empty hides the card.
+    pub mcp_servers: Vec<McpTrustEntry>,
     /// Writable paths in effect for the sandbox (workspace, session temp,
     /// extras).
     pub writable_paths: Vec<PathBuf>,
@@ -489,6 +520,29 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
         });
     }
 
+    // MCP servers: host capabilities visible beside posture. The card only
+    // exists when servers are configured, sizes to its wrapped rows, and
+    // gives way to skills last so a short rail still shows grants above
+    // invocation history.
+    if !info.mcp_servers.is_empty() {
+        let inner_width = remaining.width.saturating_sub(2).max(1);
+        let content_lines = mcp_lines(info, inner_width).len().max(1) as u16;
+        let desired_height = content_lines.saturating_add(2);
+        let available_after_gap = remaining
+            .height
+            .saturating_sub(u16::from(remaining.height > 0));
+        if available_after_gap >= 3 {
+            let height = desired_height.min(available_after_gap);
+            gap(&mut remaining);
+            let area = take(&mut remaining, height);
+            plan.cards.push(RailCard {
+                key: KEY_MCP,
+                rect: area,
+                accent: accent(mcp_accent(info)),
+            });
+        }
+    }
+
     // Skills last: useful, but the first card to drop when the face uses the
     // room.
     let skills_height = if size == RailSize::Tall { 5 } else { 3 };
@@ -562,6 +616,9 @@ pub fn render(
     }
     if let Some(area) = plan.card(KEY_INSTRUCTIONS) {
         render_instructions(frame, area, info, pixel_chrome);
+    }
+    if let Some(area) = plan.card(KEY_MCP) {
+        render_mcp(frame, area, info, pixel_chrome);
     }
     if let Some(area) = plan.card(KEY_SKILLS) {
         render_skills(frame, area, info, pixel_chrome);
@@ -1242,6 +1299,148 @@ fn render_instructions(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixe
             lines.push(Line::from(spans));
         }
     }
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme::PANEL)),
+        inner,
+    );
+}
+
+#[derive(Clone)]
+struct StyledWord {
+    text: String,
+    style: Style,
+}
+
+/// Wraps styled words at spaces, preserving each word's style. Continuation
+/// rows are indented so wrapped provenance/status/reason text stays readable at
+/// the narrow rail width.
+fn wrap_styled_words(
+    words: &[StyledWord],
+    width: u16,
+    continuation_indent: usize,
+) -> Vec<Line<'static>> {
+    let width = width.max(1) as usize;
+    let indent = continuation_indent.min(width.saturating_sub(1));
+    let mut lines = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    let mut has_word = false;
+    for word in words {
+        let word_width = word.text.width();
+        if has_word && used + 1 + word_width > width {
+            lines.push(Line::from(spans));
+            spans = Vec::new();
+            if indent > 0 {
+                spans.push(Span::raw(" ".repeat(indent)));
+            }
+            used = indent;
+            has_word = false;
+        }
+        if has_word {
+            spans.push(Span::raw(" "));
+            used += 1;
+        }
+        spans.push(Span::styled(word.text.clone(), word.style));
+        used += word_width;
+        has_word = true;
+    }
+    if !spans.is_empty() || lines.is_empty() {
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+const MAX_MCP_REASON_CHARS: usize = 100;
+
+/// Builds the MCP card's styled rows at a given inner width. The planner and
+/// renderer share this so wrapping height and rendered content cannot drift.
+fn mcp_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for server in &info.mcp_servers {
+        let workspace = server.provenance == McpProvenance::Workspace;
+        let provenance_style = if workspace {
+            theme::warn()
+        } else {
+            theme::healthy()
+        };
+        let mut words = vec![
+            StyledWord {
+                text: server.name.clone(),
+                style: theme::text(),
+            },
+            StyledWord {
+                text: format!("[{}]", server.provenance.label()),
+                style: provenance_style,
+            },
+        ];
+        match &server.availability {
+            McpAvailability::Available => words.push(StyledWord {
+                text: "available".to_string(),
+                style: if workspace {
+                    theme::warn()
+                } else {
+                    theme::healthy()
+                },
+            }),
+            McpAvailability::Unavailable(reason) => {
+                words.push(StyledWord {
+                    text: "unavailable".to_string(),
+                    style: theme::warn(),
+                });
+                let normalized = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !normalized.is_empty() {
+                    let reason_text = if normalized.chars().count() > MAX_MCP_REASON_CHARS {
+                        let mut shortened = normalized
+                            .chars()
+                            .take(MAX_MCP_REASON_CHARS - 1)
+                            .collect::<String>();
+                        shortened.push('…');
+                        shortened
+                    } else {
+                        normalized
+                    };
+                    words.push(StyledWord {
+                        text: "—".to_string(),
+                        style: theme::warn(),
+                    });
+                    for word in reason_text.split_whitespace() {
+                        words.push(StyledWord {
+                            text: word.to_string(),
+                            style: theme::muted(),
+                        });
+                    }
+                }
+            }
+            McpAvailability::Unknown => words.push(StyledWord {
+                text: "unknown".to_string(),
+                style: theme::muted(),
+            }),
+        }
+        lines.extend(wrap_styled_words(&words, width, 2));
+        if server.shadowed_workspace {
+            let shadow_words = "↳ shadows workspace, untrusted entry"
+                .split_whitespace()
+                .map(|word| StyledWord {
+                    text: word.to_string(),
+                    style: if word == "↳" {
+                        theme::warn()
+                    } else {
+                        theme::muted()
+                    },
+                })
+                .collect::<Vec<_>>();
+            lines.extend(wrap_styled_words(&shadow_words, width, 4));
+        }
+    }
+    lines
+}
+
+fn render_mcp(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
+    if area.height < 3 {
+        return;
+    }
+    let inner = section_header(frame, area, "MCP SERVERS", mcp_accent(info), pixel_chrome);
+    let lines = mcp_lines(info, inner.width);
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(theme::PANEL)),
         inner,
