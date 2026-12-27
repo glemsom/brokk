@@ -17,10 +17,7 @@ use crate::bash::{self, BashCall, BashOutcome};
 use crate::compaction;
 use crate::config::{ProviderConfig, ReasoningEffort};
 use crate::conversation::Conversation;
-use crate::estimator::{
-    compaction_eligible, compaction_threshold, context_percent, context_threshold,
-    estimate_messages_tokens,
-};
+use crate::estimator::estimate_messages_tokens;
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
 use crate::pricing;
 use crate::provider::failure::{self, RoundDisposition};
@@ -676,35 +673,41 @@ impl TurnEngine {
                 )
             };
             let iteration_retry = loop_state.retry;
-            let bypass_threshold_gate = iteration_retry == LoopRetry::OverflowCompacted;
-            if !bypass_threshold_gate {
-                let stop_threshold = context_threshold(context_window);
-                let trigger_threshold = compaction_threshold(context_window);
-                if estimate >= trigger_threshold {
-                    if !loop_state.threshold_compaction_tried && compaction_eligible(context_window)
-                    {
-                        loop_state.threshold_compaction_tried = true;
-                        match self.attempt_compaction(&provider, &provider_config).await {
-                            CompactionOutcome::Compacted { .. }
-                            | CompactionOutcome::EditWon { .. } => {
-                                continue;
-                            }
-                            CompactionOutcome::Failed { reason, .. } => {
-                                tracing::warn!(%reason, "context compaction failed; keeping original context");
+            match failure::plan_context_gate(
+                estimate,
+                context_window,
+                iteration_retry,
+                loop_state.threshold_compaction_tried,
+            ) {
+                failure::ContextGate::Proceed => {}
+                failure::ContextGate::TryCompaction => {
+                    loop_state.threshold_compaction_tried = true;
+                    match self.attempt_compaction(&provider, &provider_config).await {
+                        CompactionOutcome::Compacted { .. } | CompactionOutcome::EditWon { .. } => {
+                            continue;
+                        }
+                        CompactionOutcome::Failed { reason, .. } => {
+                            tracing::warn!(%reason, "context compaction failed; keeping original context");
+                            // A failed attempt must not defer the stop check
+                            // past this iteration: re-plan with the attempt
+                            // consumed, which can only yield the stop notice.
+                            if let failure::ContextGate::Stop(message) = failure::plan_context_gate(
+                                estimate,
+                                context_window,
+                                iteration_retry,
+                                true,
+                            ) {
+                                self.record_notice(&message);
+                                let _ = self.events.send(AgentEvent::Notice(message));
+                                return Ok(());
                             }
                         }
                     }
-                    if estimate >= stop_threshold {
-                        let message = format!(
-                            "context window nearly full ({} / {} tokens, {}%) — start a new session",
-                            estimate,
-                            context_window,
-                            context_percent(estimate, context_window)
-                        );
-                        self.record_notice(&message);
-                        let _ = self.events.send(AgentEvent::Notice(message));
-                        return Ok(());
-                    }
+                }
+                failure::ContextGate::Stop(message) => {
+                    self.record_notice(&message);
+                    let _ = self.events.send(AgentEvent::Notice(message));
+                    return Ok(());
                 }
             }
 

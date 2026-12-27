@@ -1,10 +1,14 @@
-//! Pure recovery-rule table for failed provider rounds. The async turn loop
-//! owns the actions; this module owns only the ordering and gating of the
-//! five recovery rules that `drive_turn` applies to a `RoundEnd::Failed`.
-//! Tokio-free by construction.
+//! Pure recovery-rule table for failed provider rounds plus the pre-request
+//! threshold gate. The async turn loop owns the actions; this module owns only
+//! the ordering and gating of the recovery rules `drive_turn` applies to a
+//! `RoundEnd::Failed` and the stop-vs-compact-vs-proceed decision before a
+//! request. Tokio-free by construction.
 
 use super::retry::{backoff_delay, is_retryable_provider_error, RetryPolicy};
 use super::{is_provider_context_overflow, is_provider_context_rejection};
+use crate::estimator::{
+    compaction_eligible, compaction_threshold, context_percent, context_threshold,
+};
 use crate::stream_collector::RoundEnd;
 use std::time::Duration;
 
@@ -98,6 +102,53 @@ pub(crate) fn next_recovery(
         ));
     }
     None
+}
+
+/// Pre-request threshold-gate decision for one loop iteration. The loop runs
+/// the async actions for [`ContextGate::TryCompaction`] and the notice/return
+/// for [`ContextGate::Stop`]; everything else proceeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ContextGate {
+    /// Send the request as-is.
+    Proceed,
+    /// Estimate reached the trigger threshold: attempt threshold compaction
+    /// (once per completed-tool-round), then re-plan.
+    TryCompaction,
+    /// Estimate reached the stop threshold with no compaction left to try:
+    /// record the notice and end the turn.
+    Stop(String),
+}
+
+/// Gate decision for a request of `estimate` tokens against `context_window`,
+/// given how this iteration got here (`retry`) and whether the once-per-round
+/// threshold compaction already ran (`compaction_tried`). A retry following
+/// overflow compaction bypasses the gate entirely; otherwise compaction is
+/// attempted before the stop threshold can end the turn.
+pub(crate) fn plan_context_gate(
+    estimate: usize,
+    context_window: usize,
+    retry: LoopRetry,
+    compaction_tried: bool,
+) -> ContextGate {
+    if retry == LoopRetry::OverflowCompacted {
+        return ContextGate::Proceed;
+    }
+    let trigger_threshold = compaction_threshold(context_window);
+    if estimate < trigger_threshold {
+        return ContextGate::Proceed;
+    }
+    if !compaction_tried && compaction_eligible(context_window) {
+        return ContextGate::TryCompaction;
+    }
+    if estimate >= context_threshold(context_window) {
+        return ContextGate::Stop(format!(
+            "context window nearly full ({} / {} tokens, {}%) — start a new session",
+            estimate,
+            context_window,
+            context_percent(estimate, context_window)
+        ));
+    }
+    ContextGate::Proceed
 }
 
 #[cfg(test)]
@@ -221,5 +272,116 @@ mod tests {
         );
         // Three retries per sequence, then the failure ends the round.
         assert_eq!(next_recovery(error, LoopRetry::None, 3, healed), None);
+    }
+
+    fn gate(estimate: usize, window: usize, retry: LoopRetry, tried: bool) -> ContextGate {
+        plan_context_gate(estimate, window, retry, tried)
+    }
+
+    #[test]
+    fn gate_proceeds_below_trigger_threshold() {
+        // 128K window: trigger is min(128K-16K, 90%) = 112K, stop is 90% = 115.2K.
+        assert_eq!(
+            gate(100_000, 128_000, LoopRetry::None, false),
+            ContextGate::Proceed
+        );
+        assert_eq!(
+            gate(100_000, 128_000, LoopRetry::EditReverted, true),
+            ContextGate::Proceed
+        );
+    }
+
+    #[test]
+    fn gate_triggers_compaction_before_stop_threshold() {
+        // At the trigger but below stop (e.g. 113K): compact once per round.
+        assert_eq!(
+            gate(113_000, 128_000, LoopRetry::None, false),
+            ContextGate::TryCompaction
+        );
+        // A once-per-round attempt already ran: fall through, still below stop.
+        assert_eq!(
+            gate(113_000, 128_000, LoopRetry::None, true),
+            ContextGate::Proceed
+        );
+    }
+
+    #[test]
+    fn gate_stops_at_stop_threshold() {
+        // Above stop threshold with compaction already tried: end the turn.
+        assert_eq!(
+            gate(116_000, 128_000, LoopRetry::None, true),
+            ContextGate::Stop(
+                "context window nearly full (116000 / 128000 tokens, 90%) — start a new session"
+                    .to_string()
+            )
+        );
+        // Stop threshold beats trigger: no fresh compaction attempt at/above stop.
+        assert_eq!(
+            gate(116_000, 128_000, LoopRetry::None, false),
+            ContextGate::TryCompaction
+        );
+        assert_eq!(
+            gate(120_000, 128_000, LoopRetry::None, true),
+            ContextGate::Stop(
+                "context window nearly full (120000 / 128000 tokens, 93%) — start a new session"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn gate_bypasses_entirely_after_overflow_compaction() {
+        // The post-overflow retry sends regardless of estimate or prior attempts.
+        assert_eq!(
+            gate(126_000, 128_000, LoopRetry::OverflowCompacted, false),
+            ContextGate::Proceed
+        );
+        assert_eq!(
+            gate(127_999, 128_000, LoopRetry::OverflowCompacted, true),
+            ContextGate::Proceed
+        );
+    }
+
+    #[test]
+    fn gate_never_compacts_ineligible_window_and_stops_early() {
+        // Ineligible window (<= reserve): trigger equals stop, so any gated
+        // estimate at/above it stops regardless of the tried flag.
+        assert_eq!(
+            gate(14_000, 15_000, LoopRetry::None, false),
+            ContextGate::Stop(
+                "context window nearly full (14000 / 15000 tokens, 93%) — start a new session"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            gate(14_000, 15_000, LoopRetry::None, true),
+            ContextGate::Stop(
+                "context window nearly full (14000 / 15000 tokens, 93%) — start a new session"
+                    .to_string()
+            )
+        );
+        // Below the shared trigger/stop threshold it still proceeds.
+        assert_eq!(
+            gate(13_000, 15_000, LoopRetry::None, false),
+            ContextGate::Proceed
+        );
+    }
+
+    #[test]
+    fn gate_falls_through_between_trigger_and_stop_only_once() {
+        // Window just above reserve: trigger = window-16K, stop = 90% window.
+        // 17K window: trigger 1K, stop 15.3K -> 15000 is >= stop, so with a
+        // tried attempt it stops; below stop it proceeds after one try.
+        assert_eq!(
+            gate(2_000, 17_000, LoopRetry::None, true),
+            ContextGate::Proceed
+        );
+        assert_eq!(
+            gate(15_500, 17_000, LoopRetry::None, true),
+            ContextGate::Stop(
+                "context window nearly full (15500 / 17000 tokens, 91%) — start a new session"
+                    .to_string()
+            )
+        );
     }
 }
