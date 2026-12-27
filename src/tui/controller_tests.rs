@@ -40,6 +40,7 @@ fn deps() -> (TuiDeps, PathBuf) {
         compact_requests: None,
         skills,
         instructions: crate::instructions::InstructionSet::default(),
+        mcp_catalog: String::new(),
         config_path: Some(config_path.clone()),
     };
     (deps, config_path)

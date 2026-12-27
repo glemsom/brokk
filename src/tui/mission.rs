@@ -644,6 +644,7 @@ mod tests {
             compact_requests: None,
             skills,
             instructions: crate::instructions::InstructionSet::default(),
+            mcp_catalog: String::new(),
             config_path: None,
         }
     }

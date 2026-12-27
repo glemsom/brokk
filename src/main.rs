@@ -310,6 +310,10 @@ fn run(cli: Cli) -> ExitCode {
     // enforces the one-level depth cap and lets skills and compact work
     // underneath both.
     let mcp_manager = Arc::new(McpManager::from_config(&config));
+    // Probe every enabled server once in parallel with a short per-server
+    // timeout. Probe failures are recorded in the catalog and never abort
+    // startup.
+    let mcp_catalog = runtime.block_on(mcp_manager.catalog()).render();
     let (skill_tx, skill_rx) = tokio::sync::mpsc::unbounded_channel::<SkillInvocation>();
     let (compact_tx, compact_rx) = tokio::sync::mpsc::unbounded_channel::<CompactRequest>();
     let main_skill_tx = skill_tx.clone();
@@ -374,6 +378,7 @@ fn run(cli: Cli) -> ExitCode {
         posture: sandbox.posture(),
         instructions: instructions.clone(),
         skills: skills.clone(),
+        mcp_catalog: mcp_catalog.clone(),
         handler_factory,
         event_tx: Some(subagent_tx),
         session_root: None,
@@ -408,6 +413,7 @@ fn run(cli: Cli) -> ExitCode {
         compact_requests: Some(compact_rx),
         skills,
         instructions,
+        mcp_catalog,
         config_path: cli.config,
     };
 

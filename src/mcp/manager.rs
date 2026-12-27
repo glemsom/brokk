@@ -13,7 +13,9 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use crate::config::{Config, McpConfig, McpServerConfig, McpServerTransport};
-use crate::mcp::catalog::server_listing;
+use crate::mcp::catalog::{
+    server_listing_with_provenance, McpCatalog, McpProvenance, McpServerCatalogEntry,
+};
 use crate::mcp::connection::{Connection, RequestError};
 use crate::mcp::error::McpError;
 use crate::mcp::http::HttpTransport;
@@ -23,6 +25,8 @@ use crate::mcp::transport::McpTransport;
 
 /// Default per-call timeout when no timeout is configured.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Short per-server timeout for the startup catalog probe.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Optional test/development override for the default timeout, in milliseconds.
 pub const TIMEOUT_MS_ENV: &str = "BROKK_MCP_TIMEOUT_MS";
 /// Optional test/development override for the default timeout, in seconds.
@@ -65,6 +69,7 @@ impl IntoMcpServers for &Config {
 struct ServerEntry {
     name: String,
     config: McpServerConfig,
+    provenance: McpProvenance,
     connection: tokio::sync::Mutex<Option<Arc<Connection>>>,
 }
 
@@ -72,6 +77,7 @@ struct ServerEntry {
 pub struct McpManager {
     servers: RwLock<BTreeMap<String, Arc<ServerEntry>>>,
     timeout: Duration,
+    probe_timeout: Duration,
     list_changed: Arc<Notify>,
 }
 
@@ -86,15 +92,28 @@ impl McpManager {
     /// environment override once; use [`Self::with_timeout`] to override it
     /// explicitly (tests).
     pub fn new(config: impl IntoMcpServers) -> Self {
-        let servers = config
-            .into_servers()
+        Self::new_with_provenance(
+            config
+                .into_servers()
+                .into_iter()
+                .map(|(name, config)| (name, config, McpProvenance::User)),
+        )
+    }
+
+    /// Builds a manager with explicit per-server provenance, used for
+    /// workspace-provided servers and catalog provenance tests.
+    pub fn new_with_provenance(
+        servers: impl IntoIterator<Item = (String, McpServerConfig, McpProvenance)>,
+    ) -> Self {
+        let servers = servers
             .into_iter()
-            .map(|(name, config)| {
+            .map(|(name, config, provenance)| {
                 (
                     name.clone(),
                     Arc::new(ServerEntry {
                         name,
                         config,
+                        provenance,
                         connection: tokio::sync::Mutex::new(None),
                     }),
                 )
@@ -103,6 +122,7 @@ impl McpManager {
         Self {
             servers: RwLock::new(servers),
             timeout: timeout_from_env(),
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
             list_changed: Arc::new(Notify::new()),
         }
     }
@@ -117,8 +137,17 @@ impl McpManager {
         self
     }
 
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout;
+        self
+    }
+
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    pub fn probe_timeout(&self) -> Duration {
+        self.probe_timeout
     }
 
     /// Hook notified when any server announces `notifications/tools/list_changed`.
@@ -156,6 +185,7 @@ impl McpManager {
                     Arc::new(ServerEntry {
                         name,
                         config,
+                        provenance: McpProvenance::User,
                         connection: tokio::sync::Mutex::new(None),
                     }),
                 )
@@ -260,14 +290,57 @@ impl McpManager {
         let listings = join_all(entries.into_iter().map(|entry| async move {
             let transport = entry.config.transport.as_str();
             match self.list_tools_for(&entry).await {
-                Ok(tools) => server_listing(&entry.name, transport, Some(&tools), None),
-                Err(error) => {
-                    server_listing(&entry.name, transport, None, Some(&error.to_string()))
-                }
+                Ok(tools) => server_listing_with_provenance(
+                    &entry.name,
+                    transport,
+                    entry.provenance,
+                    Some(&tools),
+                    None,
+                ),
+                Err(error) => server_listing_with_provenance(
+                    &entry.name,
+                    transport,
+                    entry.provenance,
+                    None,
+                    Some(&error.to_string()),
+                ),
             }
         }))
         .await;
         Ok(json!({ "servers": listings }))
+    }
+
+    /// Probes every enabled server in parallel with a short per-server
+    /// timeout and builds the model-facing catalog. Probe failures mark that
+    /// server unavailable; this never fails or blocks session startup for long.
+    pub async fn catalog(&self) -> McpCatalog {
+        let entries: Vec<Arc<ServerEntry>> = self
+            .servers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let probe_timeout = self.probe_timeout;
+        let servers = join_all(entries.into_iter().map(|entry| async move {
+            match tokio::time::timeout(probe_timeout, self.list_tools_for(&entry)).await {
+                Ok(Ok(tools)) => {
+                    McpServerCatalogEntry::available(entry.name.clone(), entry.provenance, &tools)
+                }
+                Ok(Err(error)) => McpServerCatalogEntry::unavailable(
+                    entry.name.clone(),
+                    entry.provenance,
+                    probe_reason(error.to_string()),
+                ),
+                Err(_) => McpServerCatalogEntry::unavailable(
+                    entry.name.clone(),
+                    entry.provenance,
+                    format!("probe timed out after {} ms", probe_timeout.as_millis()),
+                ),
+            }
+        }))
+        .await;
+        McpCatalog { servers }
     }
 
     /// Returns full tool definitions for a server, or one tool definition.
@@ -389,6 +462,14 @@ fn error_text(result: &Value) -> String {
     } else {
         text
     }
+}
+
+fn probe_reason(reason: String) -> String {
+    reason
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn timeout_from_env() -> Duration {
