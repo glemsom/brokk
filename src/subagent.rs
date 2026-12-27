@@ -585,6 +585,9 @@ impl<H: CtlHandler + ?Sized> CtlHandler for DepthLimited<H> {
         notify(title: String, body: String),
         skill(name: String, force: bool),
         compact(),
+        mcp_call(server: String, tool: String, arguments: Value),
+        mcp_list(server: Option<String>),
+        mcp_describe(server: String, tool: Option<String>),
     );
 
     async fn subagent_spawn(&self, _prompt: String, _name: Option<String>) -> CtlResult<Value> {
@@ -624,6 +627,9 @@ impl<H: CtlHandler + ?Sized> CtlHandler for SubagentCtl<H> {
         notify(title: String, body: String),
         skill(name: String, force: bool),
         compact(),
+        mcp_call(server: String, tool: String, arguments: Value),
+        mcp_list(server: Option<String>),
+        mcp_describe(server: String, tool: Option<String>),
     );
 
     async fn subagent_spawn(&self, prompt: String, name: Option<String>) -> CtlResult<Value> {

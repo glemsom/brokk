@@ -1,0 +1,22 @@
+//! Host-side MCP bridge exposed through `brokk mcp` and the escape-hatch
+//! socket. Contract: `docs/architecture.md` — MCP bridge section.
+//!
+//! [`McpManager`] owns lazy stdio connections shared by main and subagents;
+//! [`McpCtl`] binds the wire methods to a calling session; [`normalize`]
+//! stores binary content blocks under the session temp directory.
+
+pub mod catalog;
+pub mod cli;
+pub mod connection;
+pub mod ctl;
+pub mod error;
+pub mod manager;
+pub mod normalize;
+pub mod protocol;
+pub mod stdio;
+pub mod transport;
+
+pub use cli::McpArgs;
+pub use ctl::McpCtl;
+pub use error::McpError;
+pub use manager::{IntoMcpServers, McpManager, DEFAULT_CALL_TIMEOUT};

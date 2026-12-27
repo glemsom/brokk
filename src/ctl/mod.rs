@@ -17,7 +17,7 @@ pub use cli::{CtlArgs, CtlMethod};
 pub use client::{call, render_result, ClientError};
 pub use compact::{CompactCtl, CompactRequest};
 pub use longpath::{bind_socket, connect_socket, socket_is_live};
-pub use methods::{CtlError, CtlHandler, CtlResult, HostCtl};
+pub use methods::{CtlError, CtlErrorKind, CtlHandler, CtlResult, HostCtl};
 pub use proto::{Method, Request, Response, PROTOCOL_VERSION};
 pub use server::{CtlServer, CtlServerHandle};
 pub use skill::SkillCtl;

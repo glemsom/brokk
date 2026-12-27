@@ -27,3 +27,10 @@ interaction stay in ordinary cells.
 
 One entry in an agent tab's transcript; owns its kind and body, image
 attachments, tool call card, and expansion state.
+
+## MCP server
+
+A configured Model Context Protocol process (currently stdio) reached only
+through the host-side bridge and the `brokk mcp` CLI. User-configured servers
+are the trusted side of the MCP trust boundary; their tools are invoked with
+JSON arguments and normalized JSON results.

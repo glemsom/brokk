@@ -67,6 +67,9 @@ impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
         subagent_wait(id: String),
         subagent_status(id: String),
         compact(),
+        mcp_call(server: String, tool: String, arguments: Value),
+        mcp_list(server: Option<String>),
+        mcp_describe(server: String, tool: Option<String>),
     );
 
     async fn skill(&self, name: String, force: bool) -> CtlResult<Value> {
