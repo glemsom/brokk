@@ -103,12 +103,15 @@ fn keyring_proxy_sockets(session_dir: &std::path::Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn keyring_proxy_socket_from_argv(sandbox: &crate::sandbox::Sandbox) -> PathBuf {
-    let argv = sandbox.argv("true");
-    argv.windows(3)
-        .find(|window| window[0] == "--ro-bind" && window[2] == crate::sandbox::SANDBOX_KEYRING)
-        .map(|window| PathBuf::from(&window[1]))
-        .unwrap_or_else(|| panic!("missing keyring proxy mount in argv: {argv:?}"))
+fn keyring_proxy_socket_from_mounts(sandbox: &crate::sandbox::Sandbox) -> PathBuf {
+    let mount = sandbox
+        .mounts()
+        .into_iter()
+        .find(|mount| {
+            mount.target == std::path::Path::new(crate::sandbox::SANDBOX_KEYRING) && mount.read_only
+        })
+        .unwrap_or_else(|| panic!("no read-only keyring mount: {:?}", sandbox.mounts()));
+    mount.source
 }
 
 #[tokio::test]
@@ -137,7 +140,7 @@ async fn settings_save_rebuilds_the_sandbox_when_keyring_bus_address_changes() {
     assert!(status.contains("settings saved"), "save failed: {status:?}");
     assert!(app.deps.sandbox.forwards_keyring());
     assert!(app.active_trust().keyring_forwarding);
-    let first_proxy = keyring_proxy_socket_from_argv(&app.deps.sandbox);
+    let first_proxy = keyring_proxy_socket_from_mounts(&app.deps.sandbox);
     assert!(
         first_proxy.exists(),
         "first proxy socket missing: {first_proxy:?}"
@@ -161,7 +164,7 @@ async fn settings_save_rebuilds_the_sandbox_when_keyring_bus_address_changes() {
         .unwrap_or_default();
     assert!(status.contains("settings saved"), "save failed: {status:?}");
     assert!(app.deps.sandbox.forwards_keyring());
-    let second_proxy = keyring_proxy_socket_from_argv(&app.deps.sandbox);
+    let second_proxy = keyring_proxy_socket_from_mounts(&app.deps.sandbox);
     assert_ne!(first_proxy, second_proxy);
     assert!(second_proxy.exists());
     assert!(
@@ -208,7 +211,7 @@ async fn settings_save_rebuilds_the_sandbox_when_forward_keyring_toggle_changes(
         .map(|line| line.text.clone())
         .unwrap_or_default();
     let enabled = app.deps.sandbox.forwards_keyring();
-    let proxy_socket = keyring_proxy_socket_from_argv(&app.deps.sandbox);
+    let proxy_socket = keyring_proxy_socket_from_mounts(&app.deps.sandbox);
     let trust_on = app.active_trust().keyring_forwarding;
     app.save_settings(Config::default());
     let toggle_off_status = app
@@ -269,7 +272,7 @@ async fn settings_save_keeps_old_keyring_proxy_alive_for_a_frozen_subagent_clone
         .map(|line| line.text.clone())
         .unwrap_or_default();
     assert!(status.contains("settings saved"), "save failed: {status:?}");
-    let old_proxy = keyring_proxy_socket_from_argv(&app.deps.sandbox);
+    let old_proxy = keyring_proxy_socket_from_mounts(&app.deps.sandbox);
     assert!(old_proxy.exists());
 
     // A spawn-frozen subagent keeps the old sandbox (and proxy Arc) alive
@@ -286,7 +289,7 @@ async fn settings_save_keeps_old_keyring_proxy_alive_for_a_frozen_subagent_clone
         .map(|line| line.text.clone())
         .unwrap_or_default();
     assert!(status.contains("settings saved"), "save failed: {status:?}");
-    let new_proxy = keyring_proxy_socket_from_argv(&app.deps.sandbox);
+    let new_proxy = keyring_proxy_socket_from_mounts(&app.deps.sandbox);
     assert_ne!(old_proxy, new_proxy);
     assert!(new_proxy.exists());
     assert!(

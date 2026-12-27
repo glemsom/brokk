@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::config::SandboxConfig;
 use std::fs;
@@ -249,6 +248,353 @@ fn socket_override_replaces_brokk_sock_without_changing_the_writable_set() {
     );
     assert_eq!(overridden.writable(), sandbox.writable());
     assert_eq!(overridden.posture(), sandbox.posture());
+}
+
+/// Nothing is forwarded by default, so the Brokk bind is the only mount on the
+/// `/run` tmpfs.
+#[test]
+fn mount_view_marks_fixed_and_forwarded_binds_read_only() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.sandbox.shadow_ssh_config = false;
+    let sandbox = Sandbox::build(
+        &config,
+        &fixture.workspace,
+        &fixture.session_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &fixture.host(),
+    )
+    .unwrap();
+
+    assert!(!sandbox.forwards_keyring());
+    let fixed: Vec<Mount> = sandbox
+        .mounts()
+        .into_iter()
+        .filter(|mount| mount.read_only && mount.target.starts_with(SANDBOX_BROKK_EXE))
+        .collect();
+    assert_eq!(
+        fixed,
+        vec![Mount {
+            source: fixture.brokk_exe.clone(),
+            target: SANDBOX_BROKK_EXE.into(),
+            read_only: true,
+        }]
+    );
+}
+
+#[test]
+fn mount_view_lists_the_forwarded_agent_socket_as_read_only() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.sandbox.ssh_agent_socket = Some(fixture.session_tmp.join("a"));
+    let _agent = unix_listener_at(config.sandbox.ssh_agent_socket.as_ref().unwrap());
+    let sandbox = Sandbox::build(
+        &config,
+        &fixture.workspace,
+        &fixture.session_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &fixture.host(),
+    )
+    .unwrap();
+
+    let forwarded: Vec<Mount> = sandbox
+        .mounts()
+        .into_iter()
+        .filter(|mount| mount.read_only && mount.target == Path::new(SANDBOX_SSH_AGENT))
+        .collect();
+    assert_eq!(
+        forwarded,
+        vec![Mount {
+            source: config.sandbox.ssh_agent_socket.clone().unwrap(),
+            target: SANDBOX_SSH_AGENT.into(),
+            read_only: true,
+        }]
+    );
+}
+
+/// The mount view must carry exactly what the argv carries: argv is a
+/// projection of it, so structure and strings cannot disagree.
+#[test]
+fn mounts_project_into_the_argv_binds() {
+    let fixture = Fixture::new();
+    let sandbox = fixture.sandbox(Posture::Bubblewrap);
+    let argv = sandbox.argv("true");
+
+    for mount in sandbox.mounts() {
+        let flag = if mount.read_only {
+            "--ro-bind"
+        } else {
+            "--bind"
+        };
+        let (source, target) = (
+            mount.source.to_string_lossy(),
+            mount.target.to_string_lossy(),
+        );
+        assert!(
+            window_contains(&argv, &[flag, &source, &target]),
+            "mount {mount:?} has no {flag} window in argv: {argv:?}"
+        );
+    }
+}
+
+#[test]
+fn mount_list_covers_the_fixed_and_writable_binds_in_order() {
+    let fixture = Fixture::new();
+    let sandbox = fixture.sandbox(Posture::Bubblewrap);
+
+    assert_eq!(
+        sandbox.mounts(),
+        vec![
+            Mount {
+                source: "/".into(),
+                target: "/".into(),
+                read_only: true
+            },
+            Mount {
+                source: fixture.session_tmp.join(SHADOW_ETC_SSH_DIR),
+                target: SANDBOX_SSH_CONFIG_DIR.into(),
+                read_only: true,
+            },
+            Mount {
+                source: fixture.brokk_exe.clone(),
+                target: SANDBOX_BROKK_EXE.into(),
+                read_only: true
+            },
+            Mount {
+                source: fixture.workspace.clone(),
+                target: fixture.workspace.clone(),
+                read_only: false
+            },
+            Mount {
+                source: fixture.session_tmp.clone(),
+                target: fixture.session_tmp.clone(),
+                read_only: false
+            },
+            Mount {
+                source: fixture.extras.clone(),
+                target: fixture.extras.clone(),
+                read_only: false
+            },
+        ]
+    );
+}
+
+/// Builds a sandbox with each forwarding feature independently on or off. The
+/// returned listeners keep the fake host endpoints alive for the assertion.
+///
+/// Endpoint names stay short: a socket path over the kernel's `sun_path` cap
+/// fails to bind. The D-Bus proxy also binds its socket on a tokio task, so a
+/// caller that turns keyring forwarding on needs a runtime.
+fn sandbox_with_forwarding(
+    fixture: &Fixture,
+    shadow: bool,
+    agent: bool,
+    keyring: bool,
+) -> (Sandbox, Vec<std::os::unix::net::UnixListener>) {
+    let mut config = fixture.config.clone();
+    config.sandbox.shadow_ssh_config = shadow;
+    let mut host = fixture.host();
+    let mut listeners = Vec::new();
+
+    if agent {
+        let socket = fixture.session_tmp.join("a");
+        listeners.push(unix_listener_at(&socket));
+        config.sandbox.ssh_agent_socket = Some(socket);
+    }
+    // A live host bus is only a reachable Unix socket, so a listener stands in
+    // for one; no D-Bus daemon and no network are involved.
+    if keyring {
+        let bus = fixture._tmp.path().join("b");
+        listeners.push(unix_listener_at(&bus));
+        config.sandbox.forward_keyring = true;
+        host.insert(
+            OsString::from("DBUS_SESSION_BUS_ADDRESS"),
+            OsString::from(format!("unix:path={}", bus.display())),
+        );
+    }
+
+    let sandbox = Sandbox::build(
+        &config,
+        &fixture.workspace,
+        &fixture.session_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &host,
+    )
+    .unwrap();
+    (sandbox, listeners)
+}
+
+/// The keyring proxy is a host endpoint the sandboxed command must not be able
+/// to write through, so its bind is read-only and its source is the proxy's own
+/// socket under the session temp dir.
+#[tokio::test]
+async fn mount_view_marks_the_keyring_proxy_read_only() {
+    let fixture = Fixture::new();
+    let (sandbox, _listeners) = sandbox_with_forwarding(&fixture, true, false, true);
+
+    let keyring: Vec<Mount> = sandbox
+        .mounts()
+        .into_iter()
+        .filter(|mount| mount.target == Path::new(SANDBOX_KEYRING))
+        .collect();
+    assert_eq!(keyring.len(), 1, "expected exactly one keyring mount");
+    assert!(keyring[0].read_only, "keyring proxy bind must be read-only");
+    assert!(
+        keyring[0].source.starts_with(&fixture.session_tmp),
+        "keyring source is not the proxy socket: {:?}",
+        keyring[0]
+    );
+}
+
+/// The `/run` choreography is emitted from mount identity, so every combination
+/// of forwarding and shadow settings must still emit exactly: root, shadow, the
+/// tmpfs choreography around the `/run` mounts, then writables -- in that order.
+#[tokio::test]
+async fn forwarding_combinations_emit_the_run_choreography_in_one_order() {
+    for shadow in [true, false] {
+        for agent in [true, false] {
+            for keyring in [true, false] {
+                let fixture = Fixture::new();
+                let (sandbox, _listeners) =
+                    sandbox_with_forwarding(&fixture, shadow, agent, keyring);
+                let argv = sandbox.argv("true");
+
+                let mut expected: Vec<String> = vec!["--ro-bind".into(), "/".into(), "/".into()];
+                if shadow {
+                    expected.extend([
+                        "--ro-bind".into(),
+                        fixture
+                            .session_tmp
+                            .join(SHADOW_ETC_SSH_DIR)
+                            .to_string_lossy()
+                            .into_owned(),
+                        SANDBOX_SSH_CONFIG_DIR.into(),
+                    ]);
+                }
+                expected.extend([
+                    "--tmpfs".into(),
+                    "/run".into(),
+                    "--dir".into(),
+                    RUN_BROKK_DIR.into(),
+                    "--dir".into(),
+                    SANDBOX_BROKK_BIN_DIR.into(),
+                    "--ro-bind".into(),
+                    fixture.brokk_exe.to_string_lossy().into_owned(),
+                    SANDBOX_BROKK_EXE.into(),
+                ]);
+                if agent {
+                    expected.extend([
+                        "--ro-bind".into(),
+                        fixture.session_tmp.join("a").to_string_lossy().into_owned(),
+                        SANDBOX_SSH_AGENT.into(),
+                    ]);
+                }
+                if keyring {
+                    let proxy = fs::read_dir(&fixture.session_tmp)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| {
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().starts_with("keyring-"))
+                                .unwrap_or(false)
+                        })
+                        .expect("proxy socket");
+                    expected.extend([
+                        "--ro-bind".into(),
+                        proxy.to_string_lossy().into_owned(),
+                        SANDBOX_KEYRING.into(),
+                    ]);
+                }
+                expected.extend(["--remount-ro".into(), "/run".into()]);
+                for path in [&fixture.workspace, &fixture.session_tmp, &fixture.extras] {
+                    let path = path.to_string_lossy().into_owned();
+                    expected.extend(["--bind".into(), path.clone(), path]);
+                }
+
+                // argv[0] is bwrap itself; the whole prefix must match exactly.
+                let prefix: &[String] = &argv[1..1 + expected.len()];
+                assert_eq!(
+                    prefix,
+                    expected.as_slice(),
+                    "shadow={shadow} agent={agent} keyring={keyring}: {argv:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A NUL byte in a host environment value has no argv encoding, so a sandbox
+/// carrying one must fail closed at build time instead of emitting a truncated
+/// variable. Reachable because only paths, not host env values, are validated
+/// at construction.
+#[test]
+fn a_nul_byte_in_the_host_environment_fails_the_build() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.sandbox.env_allowlist = vec!["POISONED".to_string()];
+    let mut host = fixture.host();
+    host.insert(OsString::from("POISONED"), OsString::from("trunc\0ated"));
+
+    let error = Sandbox::build(
+        &config,
+        &fixture.workspace,
+        &fixture.session_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &host,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("NUL byte"), "{error}");
+}
+
+/// The emitter's two `/run`-related groups must stay disjoint, so no mount is
+/// emitted twice even when a writable path sits under `/run/brokk`. A writable
+/// path there is reachable from config, and the build does not reject it.
+#[test]
+fn the_run_group_and_the_writable_group_never_overlap() {
+    let mounts = vec![
+        Mount {
+            source: "/".into(),
+            target: "/".into(),
+            read_only: true,
+        },
+        Mount {
+            source: "/etc/ssh".into(),
+            target: SANDBOX_SSH_CONFIG_DIR.into(),
+            read_only: true,
+        },
+        Mount {
+            source: "/host/brokk".into(),
+            target: SANDBOX_BROKK_EXE.into(),
+            read_only: true,
+        },
+        Mount {
+            source: "/host/agent".into(),
+            target: SANDBOX_SSH_AGENT.into(),
+            read_only: true,
+        },
+        Mount {
+            source: "/run/brokk".into(),
+            target: "/run/brokk".into(),
+            read_only: false,
+        },
+    ];
+
+    let on_run: Vec<_> = on_run_tmpfs(&mounts).collect();
+    let writable: Vec<_> = writable_mounts(&mounts).collect();
+
+    assert_eq!(
+        on_run.iter().map(|m| &m.target).collect::<Vec<_>>(),
+        vec![Path::new(SANDBOX_BROKK_EXE), Path::new(SANDBOX_SSH_AGENT)],
+        "the /run group must keep brokk-exe-then-socket order"
+    );
+    for mount in &on_run {
+        assert!(!writable.contains(mount), "emitted twice: {mount:?}");
+    }
+    assert_eq!(writable.len(), 1);
 }
 
 #[test]

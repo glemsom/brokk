@@ -63,6 +63,13 @@ pub const SANDBOX_SSH_CONFIG_DIR: &str = "/etc/ssh";
 /// Host directory the SSH config shadow is copied from.
 pub const HOST_ETC_SSH_DIR: &str = "/etc/ssh";
 
+/// The read-only host root every sandbox bind shadows.
+const ROOT: &str = "/";
+
+/// In-sandbox directory holding every forwarded endpoint; created before the
+/// read-only remount so the sockets land on Brokk's own tmpfs.
+const RUN_BROKK_DIR: &str = "/run/brokk";
+
 /// Basename of the shadow copy under the session temp dir.
 pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
 
@@ -155,7 +162,10 @@ impl BootReport {
     }
 }
 
-/// A validated sandbox: posture, writable set, and a prebuilt bwrap argv prefix.
+/// A validated sandbox: posture, writable set, mounts, and child environment.
+///
+/// Confinement is owned here as structure (writable set, mounts, env policy);
+/// argv and `Command` are projections of it, so nothing else re-derives them.
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     posture: Posture,
@@ -164,8 +174,6 @@ pub struct Sandbox {
     brokk_exe: PathBuf,
     bash: PathBuf,
     bwrap: Option<PathBuf>,
-    /// Arguments before the per-call command, excluding the program itself.
-    prefix: Vec<OsString>,
     /// Host `PATH` snapshot used for the boot check.
     host_path: Option<OsString>,
     /// Environment passed into the bubblewrap child (`--setenv` entries).
@@ -334,6 +342,13 @@ impl Sandbox {
         );
         let share_net = true;
 
+        // Fail-closed: a NUL byte has no argv encoding, so bwrap would stop
+        // reading at it and the child would silently lose the rest of the
+        // value. Only paths are validated above; host environment values are
+        // not, so the assembled child env is checked here rather than at each
+        // launch.
+        validate_child_env(&env)?;
+
         // Fail-closed: an unreadable /etc/ssh must abort the build, not
         // silently ship a sandbox where ssh is broken again.
         let ssh_config_shadow = match posture {
@@ -342,18 +357,6 @@ impl Sandbox {
             }
             _ => None,
         };
-        let mounts = SandboxMounts {
-            ssh: ssh_forward.as_ref(),
-            keyring: keyring_proxy.as_deref(),
-            ssh_config: ssh_config_shadow.as_deref(),
-        };
-        let prefix = match posture {
-            Posture::Bubblewrap => {
-                bubblewrap_prefix(&writable, &bash, brokk_exe, share_net, &env, &mounts)?
-            }
-            Posture::Unsafe => vec!["-lc".into()],
-        };
-
         Ok(Self {
             posture,
             writable,
@@ -361,7 +364,6 @@ impl Sandbox {
             brokk_exe: brokk_exe.to_path_buf(),
             bash,
             bwrap,
-            prefix,
             host_path,
             env,
             socket_override: None,
@@ -389,22 +391,7 @@ impl Sandbox {
         sandbox
             .env
             .push((key.to_os_string(), socket.as_os_str().to_os_string()));
-
-        if sandbox.posture == Posture::Bubblewrap {
-            let mounts = SandboxMounts {
-                ssh: sandbox.ssh_forward.as_ref(),
-                keyring: sandbox.keyring_proxy.as_deref(),
-                ssh_config: sandbox.ssh_config_shadow.as_deref(),
-            };
-            sandbox.prefix = bubblewrap_prefix(
-                &sandbox.writable,
-                &sandbox.bash,
-                &sandbox.brokk_exe,
-                sandbox.share_net,
-                &sandbox.env,
-                &mounts,
-            )?;
-        }
+        validate_child_env(&sandbox.env)?;
         Ok(sandbox)
     }
 
@@ -448,26 +435,25 @@ impl Sandbox {
         &self.brokk_exe
     }
 
+    /// Every host path bound into the sandbox, in emitted order.
+    ///
+    /// Structure, not argv strings: callers that care about confinement read
+    /// the mounts themselves instead of scanning an argv for windows.
+    pub fn mounts(&self) -> Vec<Mount> {
+        self.bind_mounts()
+    }
+
     /// Full argv (including the per-call command) for tests and diagnostics.
     ///
     /// For bubblewrap this starts with `bwrap` and its mount/unshare flags; for
     /// the unsafe posture it is `[bash, "-lc", command]`.
     pub fn argv(&self, command: &str) -> Vec<String> {
-        let program = match self.posture {
-            Posture::Bubblewrap => self
-                .bwrap
-                .as_ref()
-                .expect("bubblewrap posture always resolves bwrap"),
-            Posture::Unsafe => &self.bash,
-        };
-        let mut argv = vec![program.to_string_lossy().into_owned()];
-        argv.extend(
-            self.prefix
-                .iter()
-                .map(|arg| arg.to_string_lossy().into_owned()),
-        );
-        argv.push(command.to_string());
-        argv
+        let launch = self.launch(command);
+        launch
+            .argv()
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
     }
 
     /// Builds a command ready to spawn for one `bash` call.
@@ -475,34 +461,128 @@ impl Sandbox {
     /// The returned command is intentionally not executed here. `bash.rs` owns
     /// output capture, process-group kills, and mapping a timeout to exit 124.
     pub fn command(&self, command: &str) -> Command {
+        let launch = self.launch(command);
+        let mut cmd = Command::new(&launch.program);
+        cmd.args(&launch.args);
+        launch.env.apply(&mut cmd);
+        cmd
+    }
+
+    /// The confinement contract for one call: program, full argument list, and
+    /// child-environment policy. Everything else about spawning is projected
+    /// from here.
+    fn launch(&self, command: &str) -> Launch {
+        let program = match self.posture {
+            Posture::Bubblewrap => self
+                .bwrap
+                .as_ref()
+                .expect("bubblewrap posture always resolves bwrap")
+                .clone(),
+            Posture::Unsafe => self.bash.clone(),
+        };
+        let mut args = self.launch_args();
+        args.push(OsString::from(command));
+        Launch {
+            program,
+            args,
+            env: self.child_env(),
+        }
+    }
+
+    /// Arguments between the program and the per-call command. The caller
+    /// appends the per-call command itself; nothing here reads it.
+    fn launch_args(&self) -> Vec<OsString> {
         match self.posture {
             Posture::Bubblewrap => {
-                let mut cmd = Command::new(
-                    self.bwrap
-                        .as_ref()
-                        .expect("bubblewrap posture always resolves bwrap"),
-                );
-                cmd.args(&self.prefix);
-                cmd.arg(command);
-                // bwrap's child env is set by `--clearenv`/`--setenv`; keep the
-                // bwrap process itself from inheriting Brokk's secrets too.
-                cmd.env_clear();
-                cmd
+                let mounts = self.bind_mounts();
+                bubblewrap_prefix(&self.bash, self.share_net, &self.env, &mounts)
             }
-            Posture::Unsafe => {
-                let mut cmd = Command::new(&self.bash);
-                cmd.args(&self.prefix);
-                cmd.arg(command);
-                cmd.current_dir(&self.writable.workspace);
-                for key in TEMP_ENV {
-                    cmd.env(key, &self.writable.session_tmp);
-                }
-                if let Some(socket) = &self.socket_override {
-                    cmd.env("BROKK_SOCK", socket);
-                }
-                cmd
-            }
+            Posture::Unsafe => vec!["-lc".into()],
         }
+    }
+
+    /// The mounts the sandbox actually applies, in emitted order.
+    fn bind_mounts(&self) -> Vec<Mount> {
+        let mut mounts = vec![Mount {
+            source: PathBuf::from(ROOT),
+            target: PathBuf::from(ROOT),
+            read_only: true,
+        }];
+        if let Some(shadow) = &self.ssh_config_shadow {
+            mounts.push(Mount {
+                source: shadow.clone(),
+                target: PathBuf::from(SANDBOX_SSH_CONFIG_DIR),
+                read_only: true,
+            });
+        }
+        mounts.push(Mount {
+            source: self.brokk_exe.clone(),
+            target: PathBuf::from(SANDBOX_BROKK_EXE),
+            read_only: true,
+        });
+        if let Some(forward) = &self.ssh_forward {
+            mounts.push(Mount {
+                source: forward.host_socket.clone(),
+                target: PathBuf::from(SANDBOX_SSH_AGENT),
+                read_only: true,
+            });
+        }
+        if let Some(proxy) = &self.keyring_proxy {
+            mounts.push(Mount {
+                source: proxy.socket_path().to_path_buf(),
+                target: PathBuf::from(SANDBOX_KEYRING),
+                read_only: true,
+            });
+        }
+        for path in self.writable.all() {
+            mounts.push(Mount {
+                source: path.to_path_buf(),
+                target: path.to_path_buf(),
+                read_only: false,
+            });
+        }
+        mounts
+    }
+
+    /// What the child process sees, derived once from the posture.
+    fn child_env(&self) -> ChildEnv {
+        match self.posture {
+            // bwrap clears the child env itself and applies `self.env` through
+            // `--setenv`; the bwrap process is cleared too so Brokk's own keys
+            // never reach it.
+            Posture::Bubblewrap => ChildEnv {
+                clear: true,
+                force: Vec::new(),
+                cwd: None,
+            },
+            // No allowlist here: the host environment is inherited, so only the
+            // session temp dir and a per-sandbox socket override are forced.
+            Posture::Unsafe => ChildEnv {
+                clear: false,
+                force: self.forced_env(),
+                cwd: Some(self.writable.workspace.clone()),
+            },
+        }
+    }
+
+    /// Variables the child gets regardless of the host environment.
+    fn forced_env(&self) -> Vec<(OsString, OsString)> {
+        let mut forced: Vec<(OsString, OsString)> = TEMP_ENV
+            .iter()
+            .map(|name| {
+                (
+                    OsString::from(*name),
+                    self.writable.session_tmp.as_os_str().to_os_string(),
+                )
+            })
+            .collect();
+        if let Some(socket) = &self.socket_override {
+            forced.push((
+                OsString::from("BROKK_SOCK"),
+                socket.as_os_str().to_os_string(),
+            ));
+        }
+        forced
     }
 
     /// Checks the host for required tools without executing them.
@@ -539,6 +619,17 @@ impl Sandbox {
         }
         BootReport { found, missing }
     }
+}
+
+fn validate_child_env(env: &[(OsString, OsString)]) -> Result<()> {
+    for (key, value) in env {
+        if key.as_encoded_bytes().contains(&0) || value.as_encoded_bytes().contains(&0) {
+            return Err(Error::other(
+                "sandbox environment contains a NUL byte".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_path(path: &Path, what: &str) -> Result<()> {
@@ -875,74 +966,102 @@ fn strip_prefix(dir: &Path, root: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-/// Host endpoints mounted into the sandbox: agent socket, keyring proxy, and
-/// the `/etc/ssh` shadow copy. A field being `None` means no mount.
-struct SandboxMounts<'a> {
-    ssh: Option<&'a SshForward>,
-    keyring: Option<&'a DbusProxyHandle>,
-    ssh_config: Option<&'a Path>,
+/// One host path bound into the sandbox.
+///
+/// `read_only` selects between bwrap's `--ro-bind` and `--bind`; it is the only
+/// difference, so a single view can emit both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    /// Host-side path.
+    pub source: PathBuf,
+    /// In-sandbox path. Writable binds shadow a path with itself.
+    pub target: PathBuf,
+    /// Whether the bind is read-only.
+    pub read_only: bool,
+}
+
+/// Child-environment policy for one launch. Both postures inherit the host
+/// environment; `clear` additionally removes it, `force` pins specific
+/// variables, and `cwd` pins the working directory.
+#[derive(Debug, Clone)]
+struct ChildEnv {
+    clear: bool,
+    force: Vec<(OsString, OsString)>,
+    cwd: Option<PathBuf>,
+}
+
+impl ChildEnv {
+    fn apply(&self, cmd: &mut Command) {
+        if self.clear {
+            cmd.env_clear();
+        }
+        for (key, value) in &self.force {
+            cmd.env(key, value);
+        }
+        if let Some(cwd) = &self.cwd {
+            cmd.current_dir(cwd);
+        }
+    }
+}
+
+/// Everything a spawn needs for one call.
+#[derive(Debug, Clone)]
+struct Launch {
+    program: PathBuf,
+    /// Full argument list, including the per-call command.
+    args: Vec<OsString>,
+    env: ChildEnv,
+}
+
+impl Launch {
+    /// The launch as shell-visible arguments.
+    fn argv(&self) -> Vec<&OsStr> {
+        std::iter::once(self.program.as_os_str())
+            .chain(self.args.iter().map(OsStr::new))
+            .collect()
+    }
 }
 
 fn bubblewrap_prefix(
-    writable: &WritablePaths,
     bash: &Path,
-    brokk_exe: &Path,
     share_net: bool,
     env: &[(OsString, OsString)],
-    mounts: &SandboxMounts<'_>,
-) -> Result<Vec<OsString>> {
+    mounts: &[Mount],
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
 
-    // Read-only host root first. Writables and the Brokk mount below shadow it.
-    push(&mut args, "--ro-bind");
-    push(&mut args, "/");
-    push(&mut args, "/");
+    // Read-only host root first: every other bind below shadows it. It is
+    // always the `/`-targeted root bind, never a positional pick, so the
+    // emitter cannot depend on where `bind_mounts` happens to put it.
+    push_mount(&mut args, host_root(mounts));
 
     // User-owned /etc/ssh over the nobody-owned host one: OpenSSH refuses
     // configs it does not own (root or self), and the user namespace maps
     // host root to nobody, so stock host configs make every ssh call fail.
     // Binds nest over the read-only root; no tmpfs is involved.
-    if let Some(shadow) = mounts.ssh_config {
-        push(&mut args, "--ro-bind");
-        push(&mut args, shadow);
-        push(&mut args, SANDBOX_SSH_CONFIG_DIR);
+    if let Some(shadow) = ssh_config_shadow_mount(mounts) {
+        push_mount(&mut args, shadow);
     }
 
-    // Bind Brokk's own executable at a fixed path so `brokk ctl` works for both
-    // installed and dev builds. `/` is read-only, so replace `/run` with a
-    // small tmpfs, create the parent with `--dir`, then remount it read-only so
-    // the tmpfs cannot become an extra writable hole.
+    // The `/run` tmpfs is Brokk's own scratch space inside the sandbox: `--dir`
+    // creates the fixed paths, the binds below land on it, and the read-only
+    // remount closes it so the tmpfs is never an extra writable hole. Bind
+    // order is emission order, so the choreography cannot drift from the
+    // mounts it carries.
     push(&mut args, "--tmpfs");
     push(&mut args, "/run");
     push(&mut args, "--dir");
-    push(&mut args, "/run/brokk");
+    push(&mut args, RUN_BROKK_DIR);
     push(&mut args, "--dir");
-    push(&mut args, "/run/brokk/bin");
-    push(&mut args, "--ro-bind");
-    push(&mut args, brokk_exe);
-    push(&mut args, SANDBOX_BROKK_EXE);
-    // The host agent socket is bound read-only onto the tmpfs inside
-    // /run/brokk (already created above), before the read-only remount, so
-    // SSH_AUTH_SOCK can point at a real Unix socket regardless of where the
-    // host agent lives.
-    if let Some(forward) = mounts.ssh {
-        push(&mut args, "--ro-bind");
-        push(&mut args, &forward.host_socket);
-        push(&mut args, SANDBOX_SSH_AGENT);
-    }
-    if let Some(proxy) = mounts.keyring {
-        push(&mut args, "--ro-bind");
-        push(&mut args, proxy.socket_path());
-        push(&mut args, SANDBOX_KEYRING);
-    }
+    push(&mut args, SANDBOX_BROKK_BIN_DIR);
+    // The Brokk executable and the forwarded host sockets are bound read-only
+    // onto that tmpfs, before the remount, so their fixed in-sandbox paths name
+    // real files wherever the host endpoints live.
+    push_mounts(&mut args, on_run_tmpfs(mounts));
     push(&mut args, "--remount-ro");
     push(&mut args, "/run");
 
-    for path in writable.all() {
-        push(&mut args, "--bind");
-        push(&mut args, path);
-        push(&mut args, path);
-    }
+    push_mounts(&mut args, writable_mounts(mounts));
 
     push(&mut args, "--unshare-all");
     if share_net {
@@ -955,15 +1074,10 @@ fn bubblewrap_prefix(
     push(&mut args, "--proc");
     push(&mut args, "/proc");
     push(&mut args, "--chdir");
-    push(&mut args, writable.workspace.as_os_str());
+    push(&mut args, writable_cwd(mounts).as_os_str());
 
     push(&mut args, "--clearenv");
     for (key, value) in env {
-        if key.as_encoded_bytes().contains(&0) || value.as_encoded_bytes().contains(&0) {
-            return Err(Error::other(
-                "sandbox environment contains a NUL byte".to_string(),
-            ));
-        }
         push(&mut args, "--setenv");
         args.push(key.clone());
         args.push(value.clone());
@@ -973,7 +1087,66 @@ fn bubblewrap_prefix(
     push(&mut args, bash.as_os_str());
     push(&mut args, "-lc");
 
-    Ok(args)
+    args
+}
+
+/// The read-only host root every other bind shadows.
+fn host_root(mounts: &[Mount]) -> &Mount {
+    mounts
+        .iter()
+        .find(|mount| mount.target == Path::new(ROOT) && mount.source == Path::new(ROOT))
+        .expect("the mount list always carries the read-only host root")
+}
+
+/// The user-owned `/etc/ssh` shadow. Its target is the one fixed in-sandbox
+/// directory that is not under `/run`, so it is the only mount emitted before
+/// the tmpfs choreography.
+fn ssh_config_shadow_mount(mounts: &[Mount]) -> Option<&Mount> {
+    mounts
+        .iter()
+        .find(|mount| mount.target == Path::new(SANDBOX_SSH_CONFIG_DIR))
+}
+
+/// Mounts living on the `/run` tmpfs, in emitted order: the Brokk executable,
+/// then the forwarded host sockets. Restricting to read-only keeps this group
+/// disjoint from [`writable_mounts`], so no mount is emitted twice even if a
+/// writable path happens to sit under `/run/brokk`.
+fn on_run_tmpfs(mounts: &[Mount]) -> impl Iterator<Item = &Mount> {
+    mounts
+        .iter()
+        .filter(|mount| mount.read_only && mount.target.starts_with(RUN_BROKK_DIR))
+}
+
+/// Writable binds shadow each writable path with itself.
+fn writable_mounts(mounts: &[Mount]) -> impl Iterator<Item = &Mount> {
+    mounts.iter().filter(|mount| !mount.read_only)
+}
+
+/// Every `bash` call runs in the workspace; no other mount is a cwd.
+fn writable_cwd(mounts: &[Mount]) -> &Path {
+    let workspace = writable_mounts(mounts).next().expect(
+        "the writable set always contains the workspace; a sandbox without it would not launch",
+    );
+    &workspace.target
+}
+
+fn push_mount(args: &mut Vec<OsString>, mount: &Mount) {
+    push(
+        args,
+        if mount.read_only {
+            "--ro-bind"
+        } else {
+            "--bind"
+        },
+    );
+    args.push(mount.source.as_os_str().to_os_string());
+    args.push(mount.target.as_os_str().to_os_string());
+}
+
+fn push_mounts<'a, I: IntoIterator<Item = &'a Mount>>(args: &mut Vec<OsString>, mounts: I) {
+    for mount in mounts {
+        push_mount(args, mount);
+    }
 }
 
 fn push(args: &mut Vec<OsString>, value: impl AsRef<OsStr>) {

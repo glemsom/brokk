@@ -40,7 +40,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
 | `src/working_context.rs` | editable working-context files, owned conversation history, last-good and archive snapshots, sync bookkeeping, provider/wire-format identity sidecar (`context.codec.json`) and crash-safe reserialization ordering, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
-| `src/sandbox.rs` | bwrap argv, writable-path set, env allowlist, boot check, opt-in SSH-agent and keyring forwarding |
+| `src/sandbox.rs` | confinement contract: writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding; argv and the child `Command` are projections of it |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
@@ -658,7 +658,11 @@ impl WritablePaths {
     pub fn describe(&self) -> String; // one source for model-facing docs
 }
 
-pub struct Sandbox { /* posture, writable set, share_net, exe path, prebuilt argv, env */ }
+/// One host path bound into the sandbox; `read_only` is the only difference
+/// between bwrap's `--ro-bind` and `--bind`.
+pub struct Mount { pub source: PathBuf, pub target: PathBuf, pub read_only: bool }
+
+pub struct Sandbox { /* posture, writable set, share_net, exe path, mounts, env */ }
 
 impl Sandbox {
     pub fn new(config: &Config, workspace: &Path, session_tmp: &Path) -> Result<Self>;
@@ -678,8 +682,9 @@ impl Sandbox {
     pub fn describe_paths(&self) -> String;
     pub fn share_net(&self) -> bool;                 // currently always true
     pub fn brokk_exe(&self) -> &Path;
-    pub fn argv(&self, command: &str) -> Vec<String>;
-    pub fn command(&self, command: &str) -> tokio::process::Command; // bwrap argv or plain bash
+    pub fn mounts(&self) -> Vec<Mount>;                 // structure; argv binds are emitted from it
+    pub fn argv(&self, command: &str) -> Vec<String>;   // projection of the launch
+    pub fn command(&self, command: &str) -> tokio::process::Command; // launch + stdio wiring
     pub fn boot_check(&self) -> Result<BootReport>; // verifies host tools
     pub fn boot_report(&self) -> BootReport;        // pure lookup for diagnostics
 }
@@ -696,9 +701,11 @@ pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
 ```
 
 The writable-path set is constructed once and feeds both bwrap argv and the
-model-facing description. Posture is session-wide. `with_socket_override` gives
-each subagent its own `BROKK_SOCK` while preserving the same confinement and
-writable set.
+model-facing description. `Sandbox::mounts()` is the same seam for confinement:
+one mount list is the source, the argv bind flags are emitted from it, and
+callers that care about a mount rather than a string read it structurally.
+Posture is session-wide. `with_socket_override` gives each subagent its own
+`BROKK_SOCK` while preserving the same confinement and writable set.
 
 Keyring forwarding starts a scoped D-Bus proxy at sandbox construction; see the
 Keyring forwarding section below for the runtime and lifetime contract.
