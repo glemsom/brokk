@@ -231,10 +231,10 @@ impl RuntimeCore {
 }
 
 #[derive(Debug)]
-struct AgentState {
+pub(crate) struct AgentState {
     turns_used: u32,
     busy: bool,
-    next_seq: usize,
+    pub(crate) next_seq: usize,
     usage_totals: UsageTotals,
     /// Cumulative estimated cost in USD across every round whose model has
     /// known pricing; stays 0.0 (and renders no cost) when pricing is unknown.
@@ -253,10 +253,26 @@ struct AgentState {
     /// boundary so an in-flight prompt is never mutated.
     current_catalog: String,
     /// Editable working-context bookkeeping and its provider codec identity.
-    working: WorkingContext,
+    pub(crate) working: WorkingContext,
 }
 
 impl AgentState {
+    #[cfg(test)]
+    pub(crate) fn new_for_tool_record(working: WorkingContext) -> Self {
+        Self {
+            turns_used: 0,
+            busy: false,
+            next_seq: 0,
+            usage_totals: UsageTotals::default(),
+            estimated_cost: 0.0,
+            provider_model: String::new(),
+            started: Instant::now(),
+            delivered_catalog: String::new(),
+            current_catalog: String::new(),
+            working,
+        }
+    }
+
     fn adopt_context_edit_if_changed(
         &mut self,
         session: &Session,
@@ -946,27 +962,16 @@ impl TurnEngine {
         };
 
         let timeout_secs = parsed.effective_timeout_secs();
-        let _ = self.events.send(AgentEvent::ToolCallStarted {
-            call_id: call_id.clone(),
-            command: parsed.command.clone(),
-            description: parsed.description.clone(),
+        let record = crate::tool_record::ToolCallRecord::start(
+            &self.params.session,
+            &self.events,
+            &self.state,
+            &call_id,
+            &parsed.command,
+            &parsed.description,
             timeout_secs,
-        });
-        self.params
-            .session
-            .record_or_warn(&TranscriptEvent::tool_call(
-                &call_id,
-                &parsed.command,
-                &parsed.description,
-                timeout_secs,
-            ));
-
-        let seq = {
-            let mut state = self.lock_state();
-            let seq = state.next_seq;
-            state.next_seq += 1;
-            seq
-        };
+        );
+        let seq = record.reserve_seq();
 
         let outcome = bash::execute(
             &self.params.sandbox,
@@ -978,18 +983,7 @@ impl TurnEngine {
         .await
         .map_err(|error| format!("bash tool failed: {error:#}"))?;
 
-        self.params
-            .session
-            .record_or_warn(&outcome.transcript_event(&call_id));
-        {
-            let mut state = self.lock_state();
-            state
-                .working
-                .append_tool_result(call_id.as_str(), outcome.output.as_str());
-        }
-        let _ = self
-            .events
-            .send(AgentEvent::ToolCallFinished { call_id, outcome });
+        record.finish(outcome);
         Ok(())
     }
 
@@ -1006,25 +1000,19 @@ impl TurnEngine {
     ) -> Result<(), String> {
         let feedback = format!("error: {error}");
         let timeout_secs = crate::sandbox::DEFAULT_TIMEOUT_SECS;
-        let _ = self.events.send(AgentEvent::ToolCallStarted {
-            call_id: call_id.clone(),
-            command: command.clone(),
-            description: String::new(),
+        let record = crate::tool_record::ToolCallRecord::start(
+            &self.params.session,
+            &self.events,
+            &self.state,
+            &call_id,
+            &command,
+            "",
             timeout_secs,
-        });
-        self.params
-            .session
-            .record_or_warn(&TranscriptEvent::tool_call(
-                &call_id,
-                &command,
-                "",
-                timeout_secs,
-            ));
-
+        );
         let outcome = BashOutcome {
             exit_code: None,
             signal: None,
-            output: feedback.clone(),
+            output: feedback,
             inline: true,
             path: None,
             bytes: 0,
@@ -1034,18 +1022,7 @@ impl TurnEngine {
             interrupted: false,
             elapsed: Duration::ZERO,
         };
-        self.params
-            .session
-            .record_or_warn(&outcome.transcript_event(&call_id));
-        {
-            let mut state = self.lock_state();
-            state
-                .working
-                .append_tool_result(call_id.as_str(), feedback.as_str());
-        }
-        let _ = self
-            .events
-            .send(AgentEvent::ToolCallFinished { call_id, outcome });
+        record.finish(outcome);
         Ok(())
     }
 

@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::tui::effects::{
     active_test_pixel_mode as active_mode, text_test_pixel_mode as text_mode, Capabilities,

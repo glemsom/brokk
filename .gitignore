@@ -4,3 +4,4 @@
 *.log
 copilot-test.toml
 *.snap.new
+.scratch

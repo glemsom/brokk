@@ -23,6 +23,7 @@ pub mod session;
 pub mod skills;
 mod stream_collector;
 pub mod subagent;
+mod tool_record;
 pub mod tui;
 mod turn;
 pub mod working_context;

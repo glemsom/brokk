@@ -1,4 +1,3 @@
-
 use super::super::tab_session::{record_skill, source_marker};
 use super::*;
 use ratatui::backend::TestBackend;
