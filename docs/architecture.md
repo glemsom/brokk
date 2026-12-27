@@ -184,6 +184,7 @@ pub struct InstructionsConfig { pub enabled: bool }  // default true
 
 pub struct McpConfig {
     pub enabled: bool,                                     // default true
+    pub workspace_servers: bool,                           // default false; untrusted .mcp.json
     pub servers: BTreeMap<String, McpServerConfig>,        // default empty
 }
 pub struct McpServerConfig {
@@ -226,8 +227,27 @@ transport, missing/invalid URLs, invalid environment-variable names, and
 malformed entries fail config loading with an error naming the offending
 server. URL credentials are rejected and error messages never echo URL
 userinfo/query secrets. Missing `[mcp]` keys load defaults (`enabled = true`,
-no servers); config round-trips preserve entries. Literal secrets are never
-stored in config or logs.
+`workspace_servers = false`, no servers); config round-trips preserve entries.
+Literal secrets are never stored in config or logs.
+
+The workspace root may also ship a standard `.mcp.json` with an
+`mcpServers` object. It is ignored entirely (not read, listed, spawned, or
+callable) unless both `[mcp] enabled` and `[mcp] workspace_servers` are true.
+Supported entries are stdio (`command`, optional string `args`, optional
+literal string `env` map, optional `type = "stdio"`) and streamable HTTP
+(`url`, optional `type = "http"`); unknown fields such as HTTP headers or
+host auth variables are rejected. Workspace values are literal: `${VAR}`
+references are not expanded, no host environment variables are inherited, and
+only the file's literal `env` values reach the child (the executable is still
+looked up on host `PATH` without passing `PATH` into the child). Workspace
+HTTP servers never read host bearer-token variables. On a name collision the
+user-config server wins, the shadowed workspace entry is logged via
+`tracing::warn` (server name only) and stays visible as `shadowed_workspace`
+metadata on the user entry in listings/catalog/trust metadata rather than
+silently disappearing. Invalid entries in an otherwise valid file become
+unavailable servers with server-named errors; a malformed file is logged and
+does not abort startup or hide user servers, while a settings save that turns
+the toggle on surfaces the file error and keeps the settings pane open.
 
 `Config::load()` reads `~/.config/brokk/config.toml` (respecting the
 `BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
@@ -1678,7 +1698,8 @@ pub struct TuiDeps {
     pub compact_requests: Option<mpsc::UnboundedReceiver<CompactRequest>>,
     pub skills: Arc<RwLock<SkillLoader>>,  // picker rescans this; subagent manager shares it
     pub instructions: InstructionSet,      // AGENTS.md files, loaded once at startup
-    pub mcp_catalog: String,               // rendered startup MCP catalog; blank = explicit none-enabled note
+    pub mcp_catalog: String,               // rendered MCP catalog snapshot; blank = explicit none-enabled note
+    pub mcp_manager: Option<Arc<McpManager>>, // shared manager; settings save re-resolves it
     pub config_path: Option<PathBuf>,      // --config override; None = Config::save
 }
 pub async fn run(deps: TuiDeps) -> anyhow::Result<()>;
@@ -2705,8 +2726,9 @@ cannot cover it.
     (empty/whitespace stdin means `{}`); invalid JSON or a non-object is bad
     usage (exit 2). It prints exactly one normalized JSON value to stdout.
   - `brokk mcp list [--server <name>]` prints `{"servers":[...]}` with name,
-    transport, provenance (`user`), availability, error, and compact tool
-    summaries (tool name plus a one-line description). Full input schemas are
+    transport, provenance (`user` or `workspace, untrusted`), availability,
+    error, optional `shadowed_workspace`, and compact tool summaries (tool
+    name plus a one-line description). Full input schemas are
     never printed by `list`. `--server <name>` restricts to one configured
     server; an unknown server is exit 4. Server spawn/list failures mark that
     server unavailable with an error reason without failing `list` (exit 0).
@@ -2730,9 +2752,16 @@ cannot cover it.
   Spawn/connect failure, process crash/EOF, HTTP refusal/error status, or a
   timeout is reported as unavailable/protocol error and never panics; a dead
   connection is replaced on the next call. `list` reports each server's actual
-  `transport` (`"stdio"` or `"http"`). The manager also exposes a
-  `tools/list_changed` notification hook and config replacement seam for later
-  catalog work.
+  `transport` (`"stdio"` or `"http"`, or `"unknown"` for an invalid entry).
+  Resolution combines user servers and, when enabled, workspace `.mcp.json`
+  entries; user servers win collisions and the shadowed workspace marker is
+  exposed through `McpManager::resolved_servers()` and `shadowed_workspace`
+  in listings/catalog headers. The manager stores the workspace root and
+  exposes construction and replacement seams (`from_config_with_workspace`,
+  `replace_config_with_workspace`, sync `reconfigure_with_workspace`) plus the
+  `tools/list_changed` notification hook. Startup construction logs
+  workspace file errors and continues with user servers; settings saves
+  surface errors without panicking.
 - Startup catalog: `main` probes every enabled server once after creating the
   shared `McpManager`, via `McpManager::catalog()`, using `tools/list` in
   parallel with a short per-server probe timeout (default 2 s, injectable with
@@ -2756,9 +2785,11 @@ cannot cover it.
   `No MCP servers are enabled.` note. The rendered snapshot is passed to
   `TuiDeps.mcp_catalog` for `App::ensure_runtime` and to
   `SubagentManagerParams.mcp_catalog` for subagent initial context.
-- Transports: stdio uses newline-delimited JSON-RPC 2.0 over stdin/stdout (the
-  child receives only a fixed base environment plus `env_from`; stderr is
-  drained and discarded). Streamable HTTP POSTs JSON-RPC to `url` with
+- Transports: stdio uses newline-delimited JSON-RPC 2.0 over stdin/stdout.
+  User-config children receive only a fixed base environment plus `env_from`
+  host resolution; workspace children receive no host environment at all, only
+  the literal `.mcp.json` `env` map. Stderr is drained and discarded.
+  Streamable HTTP POSTs JSON-RPC to `url` with
   `Content-Type: application/json` and `Accept: application/json,
   text/event-stream`, handles both JSON and SSE responses, forwards
   notifications/server requests from SSE, and matches response ids. The
@@ -2795,8 +2826,14 @@ cannot cover it.
   tokens are resolved only on the host from the named `bearer_token_env`
   variable and never enter sandbox env or command output; URL userinfo is
   rejected and transport errors redact URL secrets. Unknown server/tool errors
-  and config errors are secret-free. Workspace `.mcp.json` servers are out of
-  scope for this ticket.
+  and config errors are secret-free. Workspace `.mcp.json` servers are
+  untrusted: off by default, labeled `workspace, untrusted` everywhere, run
+  without host environment inheritance or `${VAR}` expansion, never receive
+  host bearer tokens, cannot override user servers of the same name, and fail
+  per-entry as unavailable servers rather than aborting the session. The
+  settings overlay's `.mcp.json` toggle persists to `[mcp] workspace_servers`;
+  saving MCP config re-resolves the shared manager immediately and refreshes
+  the stored catalog snapshot for future runtimes.
 
 ### prompt and skills
 
@@ -3054,7 +3091,12 @@ busy glow.
   and timeout cancellation
   observed by the fixture, server crash/respawn and failed spawn containment,
   `isError`, `env_from` resolution without secret leakage, sampling decline,
-  and stateless operation with a broken config.
+  stateless operation with a broken config, and workspace `.mcp.json` tests
+  (`tests/mcp_workspace.rs`): toggle off ignores even malformed files and
+  never spawns, toggle on provenance in list/initial context, user collision
+  precedence with visible/logged shadowing, literal-env/no-host-inheritance/
+  no-`${VAR}` hardening, invalid entry statuses, and settings-save
+  reconfiguration.
 - Streamable HTTP transport via `tests/mcp_http.rs` against a loopback stub
   bound to `127.0.0.1:0` (no external network): call/list/describe over JSON
   and SSE responses, session-id and protocol-header propagation, bearer header

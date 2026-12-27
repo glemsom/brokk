@@ -645,6 +645,7 @@ mod tests {
             skills,
             instructions: crate::instructions::InstructionSet::default(),
             mcp_catalog: String::new(),
+            mcp_manager: None,
             config_path: None,
         }
     }

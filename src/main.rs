@@ -309,7 +309,7 @@ fn run(cli: Cli) -> ExitCode {
     // Keeping the base separate from the manager's spawn methods is what
     // enforces the one-level depth cap and lets skills and compact work
     // underneath both.
-    let mcp_manager = Arc::new(McpManager::from_config(&config));
+    let mcp_manager = Arc::new(McpManager::from_config_with_workspace(&config, &workspace));
     // Probe every enabled server once in parallel with a short per-server
     // timeout. Probe failures are recorded in the catalog and never abort
     // startup.
@@ -414,6 +414,7 @@ fn run(cli: Cli) -> ExitCode {
         skills,
         instructions,
         mcp_catalog,
+        mcp_manager: Some(mcp_manager.clone()),
         config_path: cli.config,
     };
 

@@ -72,6 +72,7 @@ fn fixed_deps() -> TuiDeps {
         skills,
         instructions: crate::instructions::InstructionSet::default(),
         mcp_catalog: String::new(),
+        mcp_manager: None,
         config_path: None,
     }
 }
@@ -146,6 +147,7 @@ fn app_with_fixture_skill() -> App {
         skills: Arc::new(RwLock::new(loader)),
         instructions: crate::instructions::InstructionSet::default(),
         mcp_catalog: String::new(),
+        mcp_manager: None,
         config_path: None,
     })
 }
@@ -193,6 +195,7 @@ fn app_with_override_skill() -> App {
         skills: Arc::new(RwLock::new(loader)),
         instructions: crate::instructions::InstructionSet::default(),
         mcp_catalog: String::new(),
+        mcp_manager: None,
         config_path: None,
     })
 }

@@ -228,6 +228,9 @@ impl Default for InstructionsConfig {
 pub struct McpConfig {
     /// Master switch for configured MCP servers.
     pub enabled: bool,
+    /// Whether untrusted workspace `.mcp.json` servers may be loaded. Off by
+    /// default so cloning a repository cannot start host processes.
+    pub workspace_servers: bool,
     #[serde(deserialize_with = "deserialize_mcp_servers")]
     pub servers: BTreeMap<String, McpServerConfig>,
 }
@@ -236,6 +239,7 @@ impl Default for McpConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            workspace_servers: false,
             servers: BTreeMap::new(),
         }
     }
@@ -313,7 +317,7 @@ impl McpServerConfig {
         }
     }
 
-    fn validate(&self) -> std::result::Result<(), String> {
+    pub(crate) fn validate(&self) -> std::result::Result<(), String> {
         match self.transport {
             McpServerTransport::Stdio => {
                 if self.command.trim().is_empty() {
@@ -364,7 +368,7 @@ impl McpServerConfig {
     }
 }
 
-fn validate_env_name(name: &str) -> std::result::Result<(), ()> {
+pub(crate) fn validate_env_name(name: &str) -> std::result::Result<(), ()> {
     if name.is_empty()
         || name.contains('=')
         || name.contains('\0')
@@ -890,6 +894,7 @@ notifications = false
     fn mcp_defaults_and_missing_section_load_cleanly() {
         let config = Config::default();
         assert!(config.mcp.enabled);
+        assert!(!config.mcp.workspace_servers);
         assert!(config.mcp.servers.is_empty());
 
         let dir = tempfile::tempdir().unwrap();
@@ -897,7 +902,41 @@ notifications = false
         std::fs::write(&path, "[provider]\nmodel = \"m\"\n").unwrap();
         let loaded = Config::load_from(&path).unwrap();
         assert!(loaded.mcp.enabled);
+        assert!(!loaded.mcp.workspace_servers);
         assert!(loaded.mcp.servers.is_empty());
+    }
+
+    #[test]
+    fn mcp_workspace_servers_defaults_off_and_round_trips() {
+        assert!(!McpConfig::default().workspace_servers);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.toml");
+        std::fs::write(&path, "[mcp]\nenabled = true\n[mcp.servers.docs]\ntransport = \"stdio\"\ncommand = \"python3\"\n").unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert!(loaded.mcp.enabled);
+        assert!(
+            !loaded.mcp.workspace_servers,
+            "missing field must default off"
+        );
+
+        for enabled in [true, false] {
+            let config = Config {
+                mcp: McpConfig {
+                    workspace_servers: enabled,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            config.save_to(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains(&format!("workspace_servers = {enabled}")),
+                "{text}"
+            );
+            let round_tripped = Config::load_from(&path).unwrap();
+            assert_eq!(round_tripped, config);
+            assert_eq!(round_tripped.mcp.workspace_servers, enabled);
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub mod normalize;
 pub mod protocol;
 pub mod stdio;
 pub mod transport;
+pub mod workspace;
 
 pub use catalog::{
     McpArgument, McpCatalog, McpProvenance, McpServerCatalogEntry, McpToolSummary,
@@ -24,4 +25,9 @@ pub use catalog::{
 pub use cli::McpArgs;
 pub use ctl::McpCtl;
 pub use error::McpError;
-pub use manager::{IntoMcpServers, McpManager, DEFAULT_CALL_TIMEOUT, DEFAULT_PROBE_TIMEOUT};
+pub use manager::{
+    IntoMcpServers, McpManager, McpResolvedServer, DEFAULT_CALL_TIMEOUT, DEFAULT_PROBE_TIMEOUT,
+};
+pub use workspace::{
+    load_workspace_mcp, WorkspaceMcpEntry, WorkspaceMcpServer, WORKSPACE_MCP_FILE,
+};

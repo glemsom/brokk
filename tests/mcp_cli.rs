@@ -84,6 +84,7 @@ impl McpFixture {
         let manager = Arc::new(
             McpManager::new(McpConfig {
                 enabled: true,
+                workspace_servers: false,
                 servers,
             })
             .with_timeout(timeout),

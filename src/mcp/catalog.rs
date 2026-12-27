@@ -127,6 +127,10 @@ pub struct McpServerCatalogEntry {
     pub provenance: McpProvenance,
     pub available: bool,
     pub unavailable_reason: Option<String>,
+    /// True when a usable user server of this name shadowed a workspace
+    /// `.mcp.json` entry. The shadowed workspace entry is not callable, but it
+    /// stays visible in listings and the trust surface.
+    pub shadowed_workspace: bool,
     pub tools: Vec<McpToolSummary>,
 }
 
@@ -137,6 +141,7 @@ impl McpServerCatalogEntry {
             provenance,
             available: true,
             unavailable_reason: None,
+            shadowed_workspace: false,
             tools: tools.iter().map(McpToolSummary::from_tool).collect(),
         }
     }
@@ -151,8 +156,14 @@ impl McpServerCatalogEntry {
             provenance,
             available: false,
             unavailable_reason: Some(reason.into()),
+            shadowed_workspace: false,
             tools: Vec::new(),
         }
+    }
+
+    pub fn with_shadowed_workspace(mut self) -> Self {
+        self.shadowed_workspace = true;
+        self
     }
 
     fn header_line(&self) -> String {
@@ -170,7 +181,16 @@ impl McpServerCatalogEntry {
                 None => "unavailable".to_string(),
             }
         };
-        format!("- {} ({}): {status}", self.name, self.provenance.label())
+        let shadow = if self.shadowed_workspace {
+            " [shadows workspace, untrusted entry]"
+        } else {
+            ""
+        };
+        format!(
+            "- {} ({}): {status}{shadow}",
+            self.name,
+            self.provenance.label()
+        )
     }
 }
 
@@ -414,6 +434,18 @@ pub fn server_listing_with_provenance(
     tools: Option<&[Value]>,
     error: Option<&str>,
 ) -> Value {
+    server_listing_with_metadata(name, transport, provenance, tools, error, false)
+}
+
+/// Pipe-friendly JSON listing including shadowed-workspace provenance.
+pub fn server_listing_with_metadata(
+    name: &str,
+    transport: &str,
+    provenance: McpProvenance,
+    tools: Option<&[Value]>,
+    error: Option<&str>,
+    shadowed_workspace: bool,
+) -> Value {
     let available = tools.is_some();
     let tools = tools
         .map(|tools| {
@@ -439,6 +471,10 @@ pub fn server_listing_with_provenance(
     });
     if let Some(error) = error {
         entry["error"] = Value::String(error.to_string());
+    }
+    if shadowed_workspace {
+        entry["shadowed_workspace"] = Value::Bool(true);
+        entry["shadowed_provenance"] = Value::String(McpProvenance::Workspace.label().to_string());
     }
     entry
 }
