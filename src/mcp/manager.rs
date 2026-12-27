@@ -1,4 +1,4 @@
-//! Session-lived MCP server manager: lazy stdio spawn, connection reuse,
+//! Session-lived MCP server manager: lazy stdio/HTTP connect, connection reuse,
 //! `tools/list`/`tools/call`, cancellation, and list/describe projections.
 //! One manager is shared by the main session and every subagent; each call
 //! carries the calling session's temp directory for binary normalization.
@@ -16,6 +16,7 @@ use crate::config::{Config, McpConfig, McpServerConfig, McpServerTransport};
 use crate::mcp::catalog::server_listing;
 use crate::mcp::connection::{Connection, RequestError};
 use crate::mcp::error::McpError;
+use crate::mcp::http::HttpTransport;
 use crate::mcp::normalize::normalize_call_result;
 use crate::mcp::stdio::StdioTransport;
 use crate::mcp::transport::McpTransport;
@@ -196,6 +197,7 @@ impl McpManager {
                 command,
                 args,
                 env_from,
+                ..
             } => {
                 let transport =
                     StdioTransport::spawn(command, args, env_from).map_err(|reason| {
@@ -204,6 +206,22 @@ impl McpManager {
                             reason,
                         }
                     })?;
+                transport as Arc<dyn McpTransport>
+            }
+            McpServerConfig {
+                transport: McpServerTransport::Http,
+                url,
+                bearer_token_env,
+                ..
+            } => {
+                let transport = HttpTransport::new(
+                    url.as_deref().unwrap_or_default(),
+                    bearer_token_env.as_deref(),
+                )
+                .map_err(|reason| McpError::Unavailable {
+                    server: entry.name.clone(),
+                    reason,
+                })?;
                 transport as Arc<dyn McpTransport>
             }
         };
@@ -240,9 +258,12 @@ impl McpManager {
                 .collect(),
         };
         let listings = join_all(entries.into_iter().map(|entry| async move {
+            let transport = entry.config.transport.as_str();
             match self.list_tools_for(&entry).await {
-                Ok(tools) => server_listing(&entry.name, Some(&tools), None),
-                Err(error) => server_listing(&entry.name, None, Some(&error.to_string())),
+                Ok(tools) => server_listing(&entry.name, transport, Some(&tools), None),
+                Err(error) => {
+                    server_listing(&entry.name, transport, None, Some(&error.to_string()))
+                }
             }
         }))
         .await;

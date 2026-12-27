@@ -12,7 +12,7 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   ends, with validation and last-good recovery.
 - **Escape hatch** (`brokk ctl`) for host-side actions such as opening a file,
   desktop notifications, subagents, skill activation, and manual compaction.
-- **MCP bridge** (`brokk mcp`) for calling configured stdio MCP servers from the
+- **MCP bridge** (`brokk mcp`) for calling configured stdio and streamable-HTTP MCP servers from the
   sandbox through the same session socket, with JSON in/out and binary content
   saved to session temp files.
 - **Project instructions and skills** via `AGENTS.md`, `CLAUDE.md`, and
@@ -101,6 +101,11 @@ transport = "stdio"
 command = "python3"
 args = ["/path/to/docs-mcp-server.py"]
 env_from = ["DOCS_TOKEN"]   # host env var names only; never literal values
+
+[mcp.servers.remote]
+transport = "http"
+url = "https://mcp.example.com/mcp"
+bearer_token_env = "REMOTE_MCP_TOKEN"   # env var name only; never a literal token
 ```
 
 Key points:
@@ -125,12 +130,17 @@ Key points:
   silently dropped.
 - **`context_window`** is the token budget used for context gauges, the ~90%
   stop warning, and last-resort compaction.
-- **MCP servers** live under `[mcp.servers.<name>]` with
+- **MCP servers** live under `[mcp.servers.<name>]`. Stdio servers use
   `transport = "stdio"`, `command`, optional `args`, and optional `env_from`
   (host environment variable names resolved into the child by the host process,
-  never stored in config or logs). `[mcp] enabled = false` disables all
-  configured servers. Invalid entries fail config loading with an error naming
-  the server; existing configs without `[mcp]` use defaults.
+  never stored in config or logs). Streamable-HTTP servers use
+  `transport = "http"`, `url` (`http` or `https`), and optional
+  `bearer_token_env` (the host environment variable name holding a bearer token,
+  resolved only on the host and never stored or passed to sandboxed commands).
+  `[mcp] enabled = false` disables all configured servers. Invalid entries fail
+  config loading with an error naming the server; existing configs without
+  `[mcp]` use defaults. URLs with embedded credentials are rejected, and errors
+  do not echo URL secrets.
 - **`subagent_auto_close`** is UI-only: `successful` closes settled subagent
   tabs whose turn completed without error or interruption; `all` also closes
   failed/cancelled ones. Main is never closed, and subagent jobs/answers stay
@@ -353,12 +363,16 @@ tool (stderr points at `brokk mcp list` / `describe`).
 
 Security caveats: user config is the trust boundary for configured servers.
 The host resolves only the host environment variable names listed in
-`env_from` into the child (alongside a fixed base environment) and kills a
-server connection when the host exits. Credentials are never written to config,
-stdout, stderr, or logs, and server stderr is drained without being logged or
-treated as protocol. Calling or timing out a client cancels the in-flight MCP
-request on the host with `notifications/cancelled` while keeping the server
-connection reusable. Workspace-provided `.mcp.json` servers are not enabled yet.
+`env_from` into the child (alongside a fixed base environment) and closes a
+server connection when the host exits. For HTTP servers, the bearer token is
+resolved only on the host from `bearer_token_env` and attached to host-side
+requests; it never enters sandbox env, stdout, stderr, errors, logs, or
+transcripts. Credentials are never written to config, and server stderr is
+drained without being logged or treated as protocol. Calling or timing out a
+client cancels the in-flight MCP request on the host with
+`notifications/cancelled` (over HTTP this POST runs independently so it is not
+blocked behind a hung request) while keeping the server connection reusable.
+Workspace-provided `.mcp.json` servers are not enabled yet.
 
 ## Files and logs
 

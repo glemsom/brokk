@@ -221,7 +221,8 @@ impl Default for InstructionsConfig {
 }
 
 /// MCP bridge configuration. User servers are trusted by configuration;
-/// credentials are named via `env_from` and resolved only on the host.
+/// credentials are named via `env_from` (stdio) or `bearer_token_env` (HTTP)
+/// and resolved only on the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpConfig {
@@ -245,6 +246,22 @@ impl Default for McpConfig {
 #[serde(rename_all = "snake_case")]
 pub enum McpServerTransport {
     Stdio,
+    Http,
+}
+
+impl McpServerTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+        }
+    }
+}
+
+impl std::fmt::Display for McpServerTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
 }
 
 /// Short alias for the server transport enum.
@@ -256,16 +273,46 @@ pub type McpTransport = McpServerTransport;
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
     pub transport: McpServerTransport,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     /// Host environment variable names resolved into the child environment.
     /// Values, never names, stay out of config and logs.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_from: Vec<String>,
+    /// Streamable-HTTP endpoint; only valid with `transport = "http"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Host environment variable holding the optional bearer token for an
+    /// HTTP server. Only the variable name is stored in config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token_env: Option<String>,
 }
 
 impl McpServerConfig {
+    pub fn stdio(command: impl Into<String>, args: Vec<String>, env_from: Vec<String>) -> Self {
+        Self {
+            transport: McpServerTransport::Stdio,
+            command: command.into(),
+            args,
+            env_from,
+            url: None,
+            bearer_token_env: None,
+        }
+    }
+
+    pub fn http(url: impl Into<String>, bearer_token_env: Option<String>) -> Self {
+        Self {
+            transport: McpServerTransport::Http,
+            command: String::new(),
+            args: Vec::new(),
+            env_from: Vec::new(),
+            url: Some(url.into()),
+            bearer_token_env,
+        }
+    }
+
     fn validate(&self) -> std::result::Result<(), String> {
         match self.transport {
             McpServerTransport::Stdio => {
@@ -278,21 +325,78 @@ impl McpServerConfig {
                 if self.args.iter().any(|arg| arg.contains('\0')) {
                     return Err("args must not contain NUL bytes".to_string());
                 }
+                if self.url.is_some() {
+                    return Err("`url` is only valid for transport = \"http\"".to_string());
+                }
+                if self.bearer_token_env.is_some() {
+                    return Err(
+                        "`bearer_token_env` is only valid for transport = \"http\"".to_string()
+                    );
+                }
+                for name in &self.env_from {
+                    validate_env_name(name).map_err(|_| {
+                        format!("env_from entry {name:?} is not a valid environment variable name")
+                    })?;
+                }
             }
-        }
-        for name in &self.env_from {
-            if name.is_empty()
-                || name.contains('=')
-                || name.contains('\0')
-                || name.chars().any(char::is_whitespace)
-            {
-                return Err(format!(
-                    "env_from entry {name:?} is not a valid environment variable name"
-                ));
+            McpServerTransport::Http => {
+                if !self.command.trim().is_empty() {
+                    return Err("`command` is only valid for transport = \"stdio\"".to_string());
+                }
+                if !self.args.is_empty() {
+                    return Err("`args` is only valid for transport = \"stdio\"".to_string());
+                }
+                if !self.env_from.is_empty() {
+                    return Err("`env_from` is only valid for transport = \"stdio\"".to_string());
+                }
+                let url = self.url.as_deref().unwrap_or("");
+                validate_http_url(url)?;
+                if let Some(name) = &self.bearer_token_env {
+                    validate_env_name(name).map_err(|_| {
+                        format!(
+                            "bearer_token_env {name:?} is not a valid environment variable name"
+                        )
+                    })?;
+                }
             }
         }
         Ok(())
     }
+}
+
+fn validate_env_name(name: &str) -> std::result::Result<(), ()> {
+    if name.is_empty()
+        || name.contains('=')
+        || name.contains('\0')
+        || name.chars().any(char::is_whitespace)
+    {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_http_url(value: &str) -> std::result::Result<(), String> {
+    if value.trim().is_empty() {
+        return Err("http server requires `url`".to_string());
+    }
+    if value
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err("url must not contain whitespace or control characters".to_string());
+    }
+    let url = url::Url::parse(value).map_err(|_| "url is not a valid absolute URL".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("url must use http or https".to_string());
+    }
+    if url.host_str().map(str::is_empty).unwrap_or(true) {
+        return Err("url must include a host".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("url must not embed credentials; use `bearer_token_env`".to_string());
+    }
+    Ok(())
 }
 
 fn deserialize_mcp_servers<'de, D>(
@@ -840,6 +944,58 @@ command = "true"
     }
 
     #[test]
+    fn mcp_http_server_round_trips_with_optional_bearer_env_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-http.toml");
+        std::fs::write(
+            &path,
+            r#"
+[mcp.servers.docs]
+transport = "http"
+url = "http://127.0.0.1:9000/mcp"
+bearer_token_env = "DOCS_TOKEN"
+
+[mcp.servers.public]
+transport = "http"
+url = "https://example.invalid/mcp"
+"#,
+        )
+        .unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        let docs = loaded.mcp.servers.get("docs").unwrap();
+        assert_eq!(docs.transport, McpServerTransport::Http);
+        assert_eq!(docs.url.as_deref(), Some("http://127.0.0.1:9000/mcp"));
+        assert_eq!(docs.bearer_token_env.as_deref(), Some("DOCS_TOKEN"));
+        assert!(docs.command.is_empty());
+        assert!(docs.args.is_empty());
+        assert!(docs.env_from.is_empty());
+        let public = loaded.mcp.servers.get("public").unwrap();
+        assert_eq!(public.transport, McpServerTransport::Http);
+        assert_eq!(public.bearer_token_env, None);
+
+        loaded.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path).unwrap(), loaded);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("command ="));
+        assert!(!text.contains("args ="));
+        assert!(!text.contains("env_from ="));
+    }
+
+    #[test]
+    fn constructors_build_stdio_and_http_servers() {
+        let stdio = McpServerConfig::stdio("python3", vec!["s.py".to_string()], Vec::new());
+        assert_eq!(stdio.transport, McpServerTransport::Stdio);
+        assert_eq!(stdio.command, "python3");
+        assert_eq!(stdio.url, None);
+
+        let http = McpServerConfig::http("http://127.0.0.1:9000/mcp", Some("TOKEN".into()));
+        assert_eq!(http.transport, McpServerTransport::Http);
+        assert_eq!(http.url.as_deref(), Some("http://127.0.0.1:9000/mcp"));
+        assert_eq!(http.bearer_token_env.as_deref(), Some("TOKEN"));
+        assert!(http.command.is_empty());
+    }
+
+    #[test]
     fn invalid_mcp_server_entry_names_the_offending_server() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad-mcp.toml");
@@ -849,6 +1005,16 @@ command = "true"
             "[mcp.servers.broken]\ntransport = \"carrier-pigeon\"\ncommand = \"x\"\n",
             "[mcp.servers.broken]\ntransport = \"stdio\"\ncommand = \"x\"\nenv_from = [\"BAD=NAME\"]\n",
             "[mcp.servers.broken]\ntransport = \"stdio\"\ncommand = \"x\"\napi_key = \"literal-secret\"\n",
+            "[mcp.servers.broken]\ntransport = \"http\"\n",
+            "[mcp.servers.broken]\ntransport = \"http\"\nurl = \"not a url\"\n",
+            "[mcp.servers.broken]\ntransport = \"http\"\nurl = \"ftp://example.com/mcp\"\n",
+            "[mcp.servers.broken]\ntransport = \"http\"\nurl = \"http://127.0.0.1/mcp\"\nbearer_token_env = \"BAD=NAME\"\n",
+            "[mcp.servers.broken]\ntransport = \"http\"\nurl = \"http://127.0.0.1/mcp\"\ncommand = \"x\"\n",
+            "[mcp.servers.broken]\ntransport = \"http\"\nurl = \"http://127.0.0.1/mcp\"\nargs = [\"x\"]\n",
+            "[mcp.servers.broken]\ntransport = \"http\"\nurl = \"http://127.0.0.1/mcp\"\nenv_from = [\"TOKEN\"]\n",
+            "[mcp.servers.broken]\ntransport = \"stdio\"\ncommand = \"x\"\nurl = \"http://127.0.0.1/mcp\"\n",
+            "[mcp.servers.broken]\ntransport = \"stdio\"\ncommand = \"x\"\nbearer_token_env = \"TOKEN\"\n",
+            "[mcp.servers.broken]\ntransport = \"http\"\nurl = \"http://user:secret@127.0.0.1/mcp\"\n",
         ] {
             std::fs::write(&path, body).unwrap();
             let error = Config::load_from(&path).unwrap_err().to_string();
