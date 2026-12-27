@@ -137,9 +137,9 @@ pub struct Session {
 
 /// Turn indices for one session's transcript, shared by every clone.
 ///
-/// The index advances once per user message, so every event recorded while a
-/// turn is active shares it and the transcript stays groupable without
-/// reconstructing turn boundaries from timestamps.
+/// The index advances once per provider round trip, so a prompt and each tool
+/// round it triggers are their own groups and the transcript stays groupable
+/// without reconstructing round boundaries from timestamps.
 #[derive(Debug, Default)]
 struct TurnTracker {
     next: AtomicU64,
@@ -234,8 +234,8 @@ impl Session {
 
     /// Starts a new turn and returns its index.
     ///
-    /// Called once per user message, so the index is monotonic across the
-    /// session's transcript and every later event can be grouped by it.
+    /// Called once per provider round trip, so the index is monotonic across
+    /// the session's transcript and every later event can be grouped by it.
     pub fn begin_turn(&self) -> u64 {
         self.turns.start()
     }

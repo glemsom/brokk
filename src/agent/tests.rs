@@ -998,7 +998,7 @@ async fn one_tool_call_feeds_the_result_back_into_the_next_request() {
 }
 
 #[tokio::test]
-async fn one_user_message_groups_its_tool_and_answer_events_under_one_turn() {
+async fn one_user_message_groups_its_tool_round_separately_from_its_answer() {
     let harness = Harness::new(Posture::Unsafe);
     let provider = MockProvider::new(vec![
         Script::Events(vec![
@@ -1033,12 +1033,16 @@ async fn one_user_message_groups_its_tool_and_answer_events_under_one_turn() {
     // than its absolute value.
     let turns = harness.transcript_turns();
     let (first, second) = (turns[0], turns[4]);
-    assert_eq!(second, first + 1, "the next user message increments it");
     assert!(
-        turns[..4].iter().all(|turn| *turn == first),
-        "the prompt, its tool round trip, and its answer share one turn: {turns:?}"
+        turns[..3].iter().all(|turn| *turn == first),
+        "the prompt and the round that answered it share one turn: {turns:?}"
     );
-    assert_eq!(turns[5], second);
+    assert_eq!(
+        turns[3],
+        first + 1,
+        "the round after its tool calls opens the next: {turns:?}"
+    );
+    assert!(turns[4..].iter().all(|turn| *turn == second), "{turns:?}");
 }
 
 #[tokio::test]

@@ -593,7 +593,8 @@ impl TurnEngine {
                     .append_user_message_with_images(prompt, attachments.to_vec());
             }
             // Opening the turn before anything is written is what makes the
-            // prompt and everything that follows it one groupable unit.
+            // prompt and its first provider round one groupable unit; later
+            // rounds of the same prompt open their own index.
             let _ = self.params.session.begin_turn();
         }
         self.params
@@ -923,6 +924,12 @@ impl TurnEngine {
         self.lock_state()
             .working
             .sync(&self.params.session, provider);
+        // Only a round that continues with another provider request opens the
+        // next transcript index, so this round's tool events stay grouped with
+        // the round that produced them.
+        if matches!(disposition, Ok(RoundDisposition::Continue)) {
+            self.params.session.begin_turn();
+        }
         disposition
     }
 
@@ -1669,6 +1676,77 @@ mod tests {
             .messages
             .iter()
             .any(|message| message.role == Role::System));
+    }
+
+    /// One prompt spanning two provider rounds must reach the transcript as
+    /// two rounds: the prompt and the round it triggered share an index, and
+    /// the round after the tool call carries the next one.
+    #[tokio::test]
+    async fn each_provider_round_advances_the_transcript_turn_index() {
+        let fixture = Fixture::new();
+        let state = Arc::new(Mutex::new(state_with(Conversation::new("seed"))));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call_1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: r#"{"command":"printf tool-output"}"#.to_string(),
+                }),
+                StreamEvent::Done,
+            ],
+            vec![
+                StreamEvent::TextDelta("final answer".to_string()),
+                StreamEvent::Done,
+            ],
+        ]));
+        let provider: Arc<dyn Provider> = provider;
+        let factory: ProviderFactory = Arc::new(move |_, _| Ok(provider.clone()));
+        let (engine, mut events) = fixture.engine(state, factory);
+
+        engine.run_turn("hello".to_string(), Vec::new()).await;
+
+        let mut last = None;
+        while let Ok(event) = events.try_recv() {
+            last = Some(event);
+        }
+        assert_eq!(last, Some(AgentEvent::Done));
+
+        let turns: Vec<(String, u64)> = std::fs::read_to_string(fixture.session.transcript_path())
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                (
+                    value["type"].as_str().unwrap().to_string(),
+                    value["turn"].as_u64().expect("turn index"),
+                )
+            })
+            .collect();
+
+        let distinct: std::collections::BTreeSet<u64> =
+            turns.iter().map(|(_, turn)| *turn).collect();
+        assert!(
+            distinct.len() >= 2,
+            "the transcript turn index never advanced: {turns:?}"
+        );
+
+        let prompt = turns.iter().find(|(kind, _)| kind == "user_message");
+        let tool_call = turns.iter().find(|(kind, _)| kind == "tool_call");
+        let tool_result = turns.iter().find(|(kind, _)| kind == "tool_result");
+        let final_answer = turns
+            .iter()
+            .rev()
+            .find(|(kind, _)| kind == "assistant_message");
+        assert_eq!(
+            (
+                prompt.map(|(_, turn)| *turn),
+                tool_call.map(|(_, turn)| *turn),
+                tool_result.map(|(_, turn)| *turn),
+                final_answer.map(|(_, turn)| *turn)
+            ),
+            (Some(0), Some(0), Some(0), Some(1)),
+            "the prompt and its first round group together, and the next round opens a new one: {turns:?}"
+        );
     }
 
     #[tokio::test]

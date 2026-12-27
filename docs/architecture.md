@@ -1109,9 +1109,9 @@ round trip consumes two turns. `AgentEvent::TurnStarted(count)` carries each
 new count live. Transient provider failures (HTTP 429/5xx, overload, dropped
 streams) retry the same turn with bounded exponential backoff and jitter (see
 `provider/retry.rs`), distinct from overflow compaction and edit-revert.
-This counted turn is not the transcript's `turn` (see `session.rs`): the
-transcript index opens once per *user prompt*, so one prompt groups with all of
-its counted turns.
+The transcript's `turn` index (see `session.rs`) advances once per provider
+round trip: a prompt opens the first round, and each round that answers its
+tool calls opens the next, so one prompt groups with its own counted turns.
 
 The turn (started by the user prompt) snapshots the provider config (including
 `reasoning_effort`), turn cap, and context window once at turn start and builds
