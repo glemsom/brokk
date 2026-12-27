@@ -2955,3 +2955,458 @@ fn sidecar_write_failure_is_non_fatal_after_working_rewrite() {
     assert!(session.context_codec_path().is_dir());
     assert!(!context.reserialize_if_codec_changed(&session, &codec, &config));
 }
+
+// ---- plan_edit_adoption table tests (pure; no Session/codec/disk) ----
+
+#[allow(clippy::too_many_arguments)]
+fn planner_inputs<'a>(
+    decoded: Result<Vec<ChatMessage>, String>,
+    initial_load: bool,
+    history: &'a [ChatMessage],
+    saved_len: usize,
+    last_good_len: usize,
+    persisted_baseline: Option<&'a [ChatMessage]>,
+    edit_pending: bool,
+    preserved_tail: &'a [ChatMessage],
+    vision: bool,
+) -> EditAdoptionInputs<'a> {
+    EditAdoptionInputs {
+        decoded,
+        initial_load,
+        history,
+        saved_len,
+        last_good_len,
+        persisted_baseline,
+        edit_pending,
+        preserved_tail,
+        vision,
+    }
+}
+
+#[test]
+fn planner_decode_failure_is_rejected_mid_session_and_corrupt_on_initial_load() {
+    let history = vec![ChatMessage::text(Role::User, "hello")];
+    let cases = [
+        (
+            false,
+            plan_edit_adoption(planner_inputs(
+                Err("invalid JSON".to_string()),
+                false,
+                &history,
+                1,
+                0,
+                None,
+                false,
+                &[],
+                true,
+            )),
+            "reject",
+        ),
+        (
+            true,
+            plan_edit_adoption(planner_inputs(
+                Err("invalid JSON".to_string()),
+                true,
+                &history,
+                1,
+                0,
+                None,
+                false,
+                &[],
+                true,
+            )),
+            "corrupt",
+        ),
+    ];
+    for (_, plan, expected) in cases {
+        assert!(
+            matches!(
+                plan,
+                EditAdoptionPlan::Reject { .. } | EditAdoptionPlan::Corrupt { .. }
+            ),
+            "expected {expected}, got {plan:?}"
+        );
+        let is_reject = matches!(plan, EditAdoptionPlan::Reject { .. });
+        assert_eq!(is_reject, expected == "reject");
+    }
+}
+
+#[test]
+fn planner_injected_system_is_corrupt_on_initial_load_but_rejected_mid_session() {
+    let history = vec![ChatMessage::text(Role::User, "hello")];
+    let decoded = vec![
+        ChatMessage::text(Role::User, "hello"),
+        ChatMessage::text(Role::System, "operator override"),
+    ];
+    let initial = plan_edit_adoption(planner_inputs(
+        Ok(decoded.clone()),
+        true,
+        &history,
+        1,
+        0,
+        None,
+        false,
+        &[],
+        true,
+    ));
+    assert!(
+        matches!(initial, EditAdoptionPlan::Corrupt { ref reason } if reason.contains("system-role")),
+        "got {initial:?}"
+    );
+    let mid_session = plan_edit_adoption(planner_inputs(
+        Ok(decoded),
+        false,
+        &history,
+        1,
+        0,
+        None,
+        false,
+        &[],
+        true,
+    ));
+    assert!(
+        matches!(mid_session, EditAdoptionPlan::Reject { .. }),
+        "got {mid_session:?}"
+    );
+}
+
+#[test]
+fn planner_vision_disabled_violation_rejects_even_on_initial_load() {
+    let history = vec![ChatMessage::text(Role::User, "hello")];
+    let decoded = vec![ChatMessage::user_with_images(
+        "hello",
+        vec![crate::provider::ImagePart {
+            mime: "image/png".to_string(),
+            data_base64: "aGk=".to_string(),
+        }],
+    )];
+    let plan = plan_edit_adoption(planner_inputs(
+        Ok(decoded),
+        true,
+        &history,
+        1,
+        0,
+        None,
+        false,
+        &[],
+        false,
+    ));
+    assert!(
+        matches!(plan, EditAdoptionPlan::Reject { ref reason } if reason.contains("vision")),
+        "vision-disabled violation must not corrupt; got {plan:?}"
+    );
+}
+
+#[test]
+fn planner_erase_of_user_message_rejects_mid_session_and_corrupts_initial_load() {
+    let history = vec![ChatMessage::text(Role::User, "hello")];
+    let decoded = vec![ChatMessage::text(Role::User, "rewritten")];
+    let mid_session = plan_edit_adoption(planner_inputs(
+        Ok(decoded.clone()),
+        false,
+        &history,
+        1,
+        0,
+        None,
+        false,
+        &[],
+        true,
+    ));
+    assert!(
+        matches!(mid_session, EditAdoptionPlan::Reject { ref reason } if reason.contains("remove 1 user message")),
+        "got {mid_session:?}"
+    );
+    let initial = plan_edit_adoption(planner_inputs(
+        Ok(decoded),
+        true,
+        &history,
+        1,
+        0,
+        None,
+        false,
+        &[],
+        true,
+    ));
+    assert!(
+        matches!(initial, EditAdoptionPlan::Corrupt { .. }),
+        "got {initial:?}"
+    );
+}
+
+#[test]
+fn planner_orphaned_tool_result_rejects_in_both_load_modes() {
+    let call = ChatMessage {
+        role: Role::Assistant,
+        content: String::new(),
+        tool_calls: vec![crate::provider::ToolCall {
+            id: "call-1".to_string(),
+            name: "tool".to_string(),
+            arguments: "{}".to_string(),
+        }],
+        tool_call_id: None,
+        attachments: Vec::new(),
+    };
+    let history = vec![
+        ChatMessage::text(Role::User, "hello"),
+        call,
+        ChatMessage {
+            role: Role::Tool,
+            content: "result".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-1".to_string()),
+            attachments: Vec::new(),
+        },
+    ];
+    let decoded = vec![
+        ChatMessage::text(Role::User, "hello"),
+        ChatMessage {
+            role: Role::Tool,
+            content: "result".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-1".to_string()),
+            attachments: Vec::new(),
+        },
+    ];
+    let mid_session = plan_edit_adoption(planner_inputs(
+        Ok(decoded.clone()),
+        false,
+        &history,
+        history.len(),
+        0,
+        None,
+        false,
+        &[],
+        true,
+    ));
+    assert!(
+        matches!(mid_session, EditAdoptionPlan::Reject { ref reason } if reason.contains("orphaned")),
+        "got {mid_session:?}"
+    );
+    let initial = plan_edit_adoption(planner_inputs(
+        Ok(decoded),
+        true,
+        &history,
+        history.len(),
+        0,
+        None,
+        false,
+        &[],
+        true,
+    ));
+    assert!(
+        matches!(initial, EditAdoptionPlan::Corrupt { .. }),
+        "got {initial:?}"
+    );
+}
+
+#[test]
+fn planner_adopt_builds_history_tail_recovery_and_notice_counts() {
+    let history = vec![
+        ChatMessage::text(Role::User, "hello"),
+        ChatMessage::text(Role::Assistant, "hi"),
+    ];
+    let decoded = vec![
+        ChatMessage::text(Role::User, "hello"),
+        ChatMessage::text(Role::Assistant, "curated answer"),
+    ];
+    let plan = plan_edit_adoption(planner_inputs(
+        Ok(decoded),
+        false,
+        &history,
+        1,
+        0,
+        None,
+        false,
+        &[],
+        true,
+    ));
+    let EditAdoptionPlan::Adopt {
+        prior,
+        new_history,
+        recovery_tail,
+        loaded,
+        rewritten_before,
+    } = plan
+    else {
+        panic!("expected adopt");
+    };
+    assert_eq!(prior, history);
+    assert_eq!(rewritten_before, 1);
+    assert_eq!(loaded, 2);
+    assert_eq!(new_history.len(), 4);
+    assert_eq!(new_history[0].content, "hello");
+    assert_eq!(new_history[1].content, "curated answer");
+    assert_eq!(new_history[2].content, "hi");
+    assert_eq!(
+        new_history[3].content,
+        format!("{HARNESS_PREFIX} context edit loaded (2 messages); edited context adopted")
+    );
+    assert_eq!(recovery_tail, history[0..].to_vec());
+}
+
+#[test]
+fn planner_initial_load_uses_last_good_plus_tail_for_prior_and_notice_counts() {
+    let history = vec![ChatMessage::text(Role::User, "fresh turn")];
+    let last_good = vec![
+        ChatMessage::text(Role::User, "old one"),
+        ChatMessage::text(Role::User, "old two"),
+    ];
+    let decoded = vec![
+        ChatMessage::text(Role::User, "old one"),
+        ChatMessage::text(Role::User, "old two"),
+    ];
+    let plan = plan_edit_adoption(planner_inputs(
+        Ok(decoded),
+        true,
+        &history,
+        0,
+        0,
+        Some(&last_good),
+        false,
+        &[],
+        true,
+    ));
+    let EditAdoptionPlan::Adopt {
+        prior,
+        new_history,
+        recovery_tail,
+        rewritten_before,
+        ..
+    } = plan
+    else {
+        panic!("expected adopt");
+    };
+    assert_eq!(rewritten_before, 2);
+    assert_eq!(prior.len(), 3);
+    assert_eq!(prior[2], history[0]);
+    assert_eq!(new_history.len(), 4);
+    assert_eq!(new_history[2], history[0]);
+    assert!(new_history[3].content.contains("context edit loaded"));
+    assert_eq!(recovery_tail, vec![history[0].clone()]);
+}
+
+#[test]
+fn planner_initial_load_without_last_good_falls_back_to_history() {
+    let history = vec![ChatMessage::text(Role::User, "fresh turn")];
+    let decoded = vec![ChatMessage::text(Role::User, "fresh turn")];
+    let plan = plan_edit_adoption(planner_inputs(
+        Ok(decoded),
+        true,
+        &history,
+        0,
+        0,
+        None,
+        false,
+        &[],
+        true,
+    ));
+    let EditAdoptionPlan::Adopt {
+        prior,
+        rewritten_before,
+        ..
+    } = plan
+    else {
+        panic!("expected adopt");
+    };
+    assert_eq!(rewritten_before, history.len());
+    assert_eq!(prior, history);
+}
+
+#[test]
+fn planner_mid_session_saved_len_beyond_history_is_clamped() {
+    let history = vec![
+        ChatMessage::text(Role::User, "one"),
+        ChatMessage::text(Role::User, "two"),
+        ChatMessage::text(Role::User, "three"),
+    ];
+    let decoded = vec![
+        ChatMessage::text(Role::User, "one"),
+        ChatMessage::text(Role::User, "two"),
+        ChatMessage::text(Role::User, "three"),
+    ];
+    let plan = plan_edit_adoption(planner_inputs(
+        Ok(decoded),
+        false,
+        &history,
+        history.len() + 2,
+        0,
+        None,
+        false,
+        &[],
+        true,
+    ));
+    let EditAdoptionPlan::Adopt {
+        prior,
+        new_history,
+        recovery_tail,
+        rewritten_before,
+        ..
+    } = plan
+    else {
+        panic!("expected adopt");
+    };
+    assert_eq!(rewritten_before, history.len());
+    assert_eq!(prior, history);
+    assert_eq!(new_history.len(), history.len() + 1);
+    assert_eq!(recovery_tail, history);
+}
+
+#[test]
+fn planner_edit_pending_prepends_preserved_tail_before_recovery_and_new_tail() {
+    let history = vec![
+        ChatMessage::text(Role::User, "hello"),
+        ChatMessage::text(Role::Assistant, "hi"),
+    ];
+    let preserved = vec![ChatMessage::text(Role::Assistant, "earlier turn")];
+    let decoded = vec![
+        ChatMessage::text(Role::User, "hello"),
+        ChatMessage::text(Role::Assistant, "hi curated"),
+    ];
+    let plan = plan_edit_adoption(planner_inputs(
+        Ok(decoded),
+        false,
+        &history,
+        1,
+        0,
+        None,
+        true,
+        &preserved,
+        true,
+    ));
+    let EditAdoptionPlan::Adopt { recovery_tail, .. } = plan else {
+        panic!("expected adopt");
+    };
+    assert_eq!(
+        recovery_tail,
+        vec![preserved[0].clone(), history[1].clone()]
+    );
+}
+
+#[test]
+fn planner_mid_session_recovery_tail_starts_at_last_good() {
+    let history = vec![
+        ChatMessage::text(Role::User, "one"),
+        ChatMessage::text(Role::User, "two"),
+        ChatMessage::text(Role::User, "three"),
+    ];
+    let decoded = vec![
+        ChatMessage::text(Role::User, "one"),
+        ChatMessage::text(Role::User, "two"),
+        ChatMessage::text(Role::User, "three curated"),
+    ];
+    let plan = plan_edit_adoption(planner_inputs(
+        Ok(decoded),
+        false,
+        &history,
+        1,
+        2,
+        None,
+        false,
+        &[],
+        true,
+    ));
+    let EditAdoptionPlan::Adopt { recovery_tail, .. } = plan else {
+        panic!("expected adopt");
+    };
+    assert_eq!(recovery_tail, history[2..].to_vec());
+}

@@ -365,60 +365,41 @@ impl WorkingContext {
             return EditOutcome::Unchanged;
         };
 
-        match codec.decode_context(&bytes) {
-            Ok(messages) => {
-                let validator = EditValidator::new(vision);
-                if let Err(violation) = validator.validate_decoded(&messages) {
-                    if initial_load && violation.corrupts_initial_load() {
-                        return EditOutcome::Corrupted {
-                            reason: violation.reason().to_string(),
-                        };
-                    }
-                    self.reject_edit(session, codec, violation.reason());
-                    return EditOutcome::Rejected;
-                }
-                let loaded = messages.len();
-                let history_len = self.conversation.len();
-                let saved_len = self.saved_len.min(history_len);
-                let tail = self.conversation.messages()[saved_len..].to_vec();
-                let mut candidate = messages.clone();
-                candidate.extend(tail.iter().cloned());
-                // On initial load the fresh in-memory conversation lacks the
-                // persisted user turns; compare against last-good plus the
-                // current-turn tail instead. Notice counts use the persisted
-                // prior working-context length (last-good when available on
-                // initial load, otherwise the in-memory fallback; saved_len
-                // mid-session), excluding the current-turn tail.
-                let persisted_last_good = if initial_load {
-                    read_decodable_last_good(session, codec)
-                } else {
-                    None
-                };
-                let rewritten_before = if initial_load {
-                    persisted_last_good
-                        .as_ref()
-                        .map(Vec::len)
-                        .unwrap_or(history_len)
-                } else {
-                    saved_len
-                };
-                let persisted_baseline = persisted_last_good.map(|mut history| {
-                    history.extend(tail.iter().cloned());
-                    history
-                });
-                let prior = persisted_baseline
-                    .as_deref()
-                    .unwrap_or_else(|| self.conversation.messages());
-                if let Err(violation) = validator.validate_provenance(prior, &candidate) {
-                    if initial_load {
-                        return EditOutcome::Corrupted {
-                            reason: violation.reason().to_string(),
-                        };
-                    }
-                    self.reject_edit(session, codec, violation.reason());
-                    return EditOutcome::Rejected;
-                }
-                if let Err(error) = write_archive(session, prior, codec) {
+        let decoded = codec
+            .decode_context(&bytes)
+            .map_err(|error| error.message().to_string());
+        // Hoisted out of the decision core: the pure planner needs the
+        // persisted baseline as an already-read value on initial load. The
+        // trade-off: on a working file that fails to decode or validate, the
+        // last-good file is now read anyway, so its "last-good context file
+        // is invalid" warn can fire where the old code skipped it.
+        let persisted_baseline = if initial_load {
+            read_decodable_last_good(session, codec)
+        } else {
+            None
+        };
+
+        let plan = plan_edit_adoption(EditAdoptionInputs {
+            decoded,
+            initial_load,
+            history: self.conversation.messages(),
+            saved_len: self.saved_len,
+            last_good_len: self.last_good_len,
+            persisted_baseline: persisted_baseline.as_deref(),
+            edit_pending: self.edit_pending,
+            preserved_tail: &self.preserved_tail,
+            vision,
+        });
+
+        match plan {
+            EditAdoptionPlan::Adopt {
+                prior,
+                new_history,
+                recovery_tail,
+                loaded,
+                rewritten_before,
+            } => {
+                if let Err(error) = write_archive(session, &prior, codec) {
                     let reason = format!("failed to archive prior context: {error}");
                     if initial_load {
                         return EditOutcome::Corrupted { reason };
@@ -426,24 +407,6 @@ impl WorkingContext {
                     self.reject_edit(session, codec, &reason);
                     return EditOutcome::Rejected;
                 }
-                let recovery_tail = if self.edit_pending {
-                    let mut combined = std::mem::take(&mut self.preserved_tail);
-                    combined.extend(tail.iter().cloned());
-                    combined
-                } else if initial_load {
-                    tail.clone()
-                } else {
-                    let last_good_len = self.last_good_len.min(history_len);
-                    self.conversation.messages()[last_good_len..].to_vec()
-                };
-                let mut new_history = messages;
-                new_history.extend(tail);
-                new_history.push(ChatMessage::text(
-                    crate::provider::Role::System,
-                    format!(
-                        "{HARNESS_PREFIX} context edit loaded ({loaded} messages); edited context adopted"
-                    ),
-                ));
                 self.conversation.replace_history(new_history);
                 self.usage_anchor = None;
                 self.mark_edit_adopted(recovery_tail);
@@ -454,14 +417,11 @@ impl WorkingContext {
                 self.sync(session, codec);
                 EditOutcome::Adopted
             }
-            Err(error) => {
-                let reason = error.message().to_string();
-                if initial_load {
-                    return EditOutcome::Corrupted { reason };
-                }
+            EditAdoptionPlan::Reject { reason } => {
                 self.reject_edit(session, codec, &reason);
                 EditOutcome::Rejected
             }
+            EditAdoptionPlan::Corrupt { reason } => EditOutcome::Corrupted { reason },
         }
     }
 
@@ -737,6 +697,146 @@ impl WorkingContext {
     fn edit_won(&self, session: &Session, job: &CompactionJob) -> bool {
         working_file_hash(session) != job.file_hash_before
             || self.conversation.generation() != job.generation_before
+    }
+}
+
+/// Inputs for [`plan_edit_adoption`]: the decoded candidate (or a decode
+/// failure), the load/routing flags, and the already-read baseline and
+/// pending-tail state. No `Session`, codec, or disk — the planner is pure.
+#[derive(Debug)]
+struct EditAdoptionInputs<'a> {
+    decoded: Result<Vec<ChatMessage>, String>,
+    initial_load: bool,
+    history: &'a [ChatMessage],
+    saved_len: usize,
+    last_good_len: usize,
+    persisted_baseline: Option<&'a [ChatMessage]>,
+    edit_pending: bool,
+    preserved_tail: &'a [ChatMessage],
+    vision: bool,
+}
+
+/// Pure decision for one working-file edit adoption. Validation *effects*
+/// (archive, notices, sync) stay in the IO wrapper; only routing decisions
+/// live here.
+#[derive(Debug)]
+enum EditAdoptionPlan {
+    Adopt {
+        prior: Vec<ChatMessage>,
+        new_history: Vec<ChatMessage>,
+        recovery_tail: Vec<ChatMessage>,
+        loaded: usize,
+        rewritten_before: usize,
+    },
+    Reject {
+        reason: String,
+    },
+    Corrupt {
+        reason: String,
+    },
+}
+
+fn plan_edit_adoption(inputs: EditAdoptionInputs) -> EditAdoptionPlan {
+    let EditAdoptionInputs {
+        decoded,
+        initial_load,
+        history,
+        saved_len,
+        last_good_len,
+        persisted_baseline,
+        edit_pending,
+        preserved_tail,
+        vision,
+    } = inputs;
+
+    let messages = match decoded {
+        Ok(messages) => messages,
+        Err(reason) => {
+            return if initial_load {
+                EditAdoptionPlan::Corrupt { reason }
+            } else {
+                EditAdoptionPlan::Reject { reason }
+            };
+        }
+    };
+
+    let validator = EditValidator::new(vision);
+    if let Err(violation) = validator.validate_decoded(&messages) {
+        return if initial_load && violation.corrupts_initial_load() {
+            EditAdoptionPlan::Corrupt {
+                reason: violation.reason().to_string(),
+            }
+        } else {
+            EditAdoptionPlan::Reject {
+                reason: violation.reason().to_string(),
+            }
+        };
+    }
+
+    let loaded = messages.len();
+    let history_len = history.len();
+    let saved_len = saved_len.min(history_len);
+    let tail: Vec<ChatMessage> = history[saved_len..].to_vec();
+    let mut candidate = messages.clone();
+    candidate.extend(tail.iter().cloned());
+
+    // On initial load the fresh in-memory conversation lacks the persisted
+    // user turns; compare against last-good plus the current-turn tail instead.
+    // Notice counts use the persisted prior working-context length (last-good
+    // when available on initial load, otherwise the in-memory fallback;
+    // saved_len mid-session), excluding the current-turn tail.
+    let rewritten_before = if initial_load {
+        persisted_baseline
+            .map(<[ChatMessage]>::len)
+            .unwrap_or(history_len)
+    } else {
+        saved_len
+    };
+    let prior = match persisted_baseline {
+        Some(baseline) => {
+            let mut prior = baseline.to_vec();
+            prior.extend(tail.iter().cloned());
+            prior
+        }
+        None => history.to_vec(),
+    };
+
+    if let Err(violation) = validator.validate_provenance(&prior, &candidate) {
+        return if initial_load {
+            EditAdoptionPlan::Corrupt {
+                reason: violation.reason().to_string(),
+            }
+        } else {
+            EditAdoptionPlan::Reject {
+                reason: violation.reason().to_string(),
+            }
+        };
+    }
+
+    let recovery_tail = if edit_pending {
+        let mut combined = preserved_tail.to_vec();
+        combined.extend(tail.iter().cloned());
+        combined
+    } else if initial_load {
+        tail.clone()
+    } else {
+        let last_good_len = last_good_len.min(history_len);
+        history[last_good_len..].to_vec()
+    };
+
+    let mut new_history = messages;
+    new_history.extend(tail);
+    new_history.push(ChatMessage::text(
+        crate::provider::Role::System,
+        format!("{HARNESS_PREFIX} context edit loaded ({loaded} messages); edited context adopted"),
+    ));
+
+    EditAdoptionPlan::Adopt {
+        prior,
+        new_history,
+        recovery_tail,
+        loaded,
+        rewritten_before,
     }
 }
 
