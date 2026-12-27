@@ -1,8 +1,5 @@
-//! Transport seam for MCP JSON-RPC messages.
-//!
-//! Stdio ([`super::stdio`]) and streamable HTTP ([`super::http`]) both
-//! implement this seam. `send` is synchronous so a dropped in-flight request
-//! can still enqueue `notifications/cancelled` promptly.
+//! Transport seam for MCP JSON-RPC messages (stdio and streamable HTTP).
+//! Contract: `docs/architecture.md` — MCP bridge.
 
 use async_trait::async_trait;
 use serde_json::Value;

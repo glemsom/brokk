@@ -1,20 +1,5 @@
-//! Right-rail trust panel: live telemetry, sandbox posture, session/VCS
-//! provenance, project instructions, MCP servers, skills, and the face image.
-//! Telemetry, session provenance, and skills describe the active agent tab;
-//! posture, workspace/branch, writable paths, instructions, and MCP servers
-//! are session-wide.
-//!
-//! [`plan`] owns the rail's fit policy and content plan: every reserved
-//! rectangle (face, sections, pixel micro-cards), the telemetry layout class,
-//! and the wrapped provenance lines are computed from [`TrustInfo`]; [`render`]
-//! is a text adapter over that plan. Values that the provider has not reported
-//! yet render as `—`, never as fabricated zeroes. The `MCP SERVERS` card is
-//! present only when [`TrustInfo::mcp_servers`] is non-empty, so unconfigured
-//! MCP adds no empty card; each row carries provenance (`user` vs
-//! `workspace, untrusted`), last-probed availability, and any shadowed-workspace
-//! marker. The rail also returns [`CopyHitbox`]es for its full session GUID and
-//! temp path so the shell can wire mouse clicks (and a focused-key shortcut) to
-//! OSC 52.
+//! Right-rail trust panel: telemetry, posture, provenance, instructions, MCP servers, skills, face.
+//! Contract: `docs/architecture.md` — tui/trust panel and visual contract.
 
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -28,6 +13,7 @@ use super::graphics::{RailCard, Rgba};
 use super::tab_session::TabTelemetry;
 use super::theme;
 use crate::instructions::{InstructionSet, InstructionSource};
+use crate::mcp::catalog::{one_line, truncate_chars, MAX_REASON_CHARS};
 use crate::mcp::{McpAvailability, McpProvenance, McpTrustEntry};
 
 /// Stable chrome keys for the trust-rail sections, in reading order.
@@ -1350,8 +1336,6 @@ fn wrap_styled_words(
     lines
 }
 
-const MAX_MCP_REASON_CHARS: usize = 100;
-
 /// Builds the MCP card's styled rows at a given inner width. The planner and
 /// renderer share this so wrapping height and rendered content cannot drift.
 fn mcp_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
@@ -1387,18 +1371,9 @@ fn mcp_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
                     text: "unavailable".to_string(),
                     style: theme::warn(),
                 });
-                let normalized = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+                let normalized = one_line(reason);
                 if !normalized.is_empty() {
-                    let reason_text = if normalized.chars().count() > MAX_MCP_REASON_CHARS {
-                        let mut shortened = normalized
-                            .chars()
-                            .take(MAX_MCP_REASON_CHARS - 1)
-                            .collect::<String>();
-                        shortened.push('…');
-                        shortened
-                    } else {
-                        normalized
-                    };
+                    let reason_text = truncate_chars(&normalized, MAX_REASON_CHARS);
                     words.push(StyledWord {
                         text: "—".to_string(),
                         style: theme::warn(),

@@ -264,6 +264,20 @@ fn call_is_error_exits_1_with_stderr_and_no_stdout() {
 }
 
 #[test]
+fn is_error_text_mentioning_unknown_tool_stays_protocol_error_exit_1() {
+    let fixture = McpFixture::start();
+    fixture
+        .command()
+        .args(["mcp", "call", "fixture", "fail"])
+        .write_stdin(r#"{"message":"Unknown tool: ghost"}"#)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("Unknown tool: ghost"))
+        .stderr(predicate::str::contains("failed"));
+}
+
+#[test]
 fn bad_usage_exits_2_for_invalid_json_missing_args_and_no_command() {
     let fixture = McpFixture::start();
     for stdin in ["[]", "not json", "null", "\"text\""] {
@@ -491,6 +505,55 @@ fn per_call_timeout_is_enforced_and_sends_cancellation() {
         .assert()
         .success()
         .stdout(predicate::str::contains("after timeout"));
+}
+
+#[test]
+fn per_server_timeout_secs_overrides_manager_default_for_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel_log = dir.path().join("cancel-per-server.log");
+    let start_log = dir.path().join("start-per-server.log");
+    let mut server = stdio_server_with_args(
+        &fixture_script(),
+        vec![
+            "--cancel-log".to_string(),
+            cancel_log.to_string_lossy().into_owned(),
+            "--start-log".to_string(),
+            start_log.to_string_lossy().into_owned(),
+        ],
+        Vec::new(),
+    );
+    server.timeout_secs = Some(1);
+    let fixture = McpFixture::start_with(
+        BTreeMap::from([("fixture".to_string(), server)]),
+        Duration::from_secs(10),
+    );
+
+    let started = Instant::now();
+    fixture
+        .command()
+        .args(["mcp", "call", "fixture", "slow"])
+        .write_stdin("{}")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("timed out after 1000 ms"));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "per-server timeout did not override the 10s manager default: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        poll_file_contains(&cancel_log, "cancelled ", Duration::from_secs(5)),
+        "per-server timeout did not send notifications/cancelled"
+    );
+
+    fixture
+        .command()
+        .args(["mcp", "call", "fixture", "echo"])
+        .write_stdin(r#"{"message":"after server timeout"}"#)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("after server timeout"));
 }
 
 #[test]

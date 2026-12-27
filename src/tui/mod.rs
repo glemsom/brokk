@@ -1798,32 +1798,29 @@ impl App {
             None
         };
 
-        let mut refreshed_mcp_catalog = None;
-        if mcp_changed {
-            if let Some(manager) = &self.deps.mcp_manager {
-                if let Err(error) =
-                    manager.reconfigure_with_workspace(&config, &self.deps.workspace)
-                {
-                    let message = format!("cannot apply MCP settings: {error}");
-                    if let Some(settings) = self.input.settings.as_mut() {
-                        settings.set_error(message.clone());
-                    }
-                    self.set_status(message, Duration::from_secs(6));
-                    return;
-                }
-                match manager.rendered_catalog_blocking() {
-                    Ok(catalog) => refreshed_mcp_catalog = Some(catalog),
-                    Err(error) => {
-                        let message = format!("cannot refresh MCP catalog: {error}");
-                        if let Some(settings) = self.input.settings.as_mut() {
-                            settings.set_error(message.clone());
+        // Validate/resolve staged MCP settings before persisting so a failed
+        // save (or malformed `.mcp.json`) leaves the live manager untouched.
+        let prepared_mcp = if mcp_changed {
+            match &self.deps.mcp_manager {
+                Some(manager) => {
+                    match manager.prepare_reconfigure_with_workspace(&config, &self.deps.workspace)
+                    {
+                        Ok(prepared) => Some((manager.clone(), prepared)),
+                        Err(error) => {
+                            let message = format!("cannot apply MCP settings: {error}");
+                            if let Some(settings) = self.input.settings.as_mut() {
+                                settings.set_error(message.clone());
+                            }
+                            self.set_status(message, Duration::from_secs(6));
+                            return;
                         }
-                        self.set_status(message, Duration::from_secs(6));
-                        return;
                     }
                 }
+                None => None,
             }
-        }
+        } else {
+            None
+        };
 
         if let Err(error) = persist_config(&config, self.deps.config_path.as_ref()) {
             let message = format!("could not save config: {error:#}");
@@ -1839,9 +1836,18 @@ impl App {
             .config
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
-        if let Some(catalog) = refreshed_mcp_catalog {
-            self.deps.mcp_catalog = catalog.clone();
-            self.broadcast_mcp_catalog(catalog);
+        let mut mcp_refresh_error = None;
+        if let Some((manager, prepared)) = prepared_mcp {
+            manager.apply_prepared_reconfigure(prepared);
+            match manager.rendered_catalog_blocking() {
+                Ok(catalog) => {
+                    self.deps.mcp_catalog = catalog.clone();
+                    self.broadcast_mcp_catalog(catalog);
+                }
+                Err(error) => {
+                    mcp_refresh_error = Some(format!("cannot refresh MCP catalog: {error}"));
+                }
+            }
         }
         if config.subagent_auto_close == AutoCloseMode::Off {
             self.tabs.clear_auto_close_deferrals();
@@ -1872,11 +1878,18 @@ impl App {
                 config.session_turn_cap,
             );
         }
-        self.input.settings = None;
-        self.set_status(
-            "✔ settings saved — provider/model apply to the next turn",
-            Duration::from_secs(4),
-        );
+        if let Some(message) = mcp_refresh_error {
+            if let Some(settings) = self.input.settings.as_mut() {
+                settings.set_error(message.clone());
+            }
+            self.set_status(message, Duration::from_secs(6));
+        } else {
+            self.input.settings = None;
+            self.set_status(
+                "✔ settings saved — provider/model apply to the next turn",
+                Duration::from_secs(4),
+            );
+        }
     }
 
     /// Takes the prompts whose turns became due, for the event loop to start.

@@ -1,45 +1,5 @@
-//! Subagents: parallel agent jobs with their own session, socket, and
-//! transcript.
-//!
-//! The [`SubagentManager`] owns the jobs. Spawning creates a fresh [`Session`]
-//! (own temp dir + `BROKK_SOCK`), an [`AgentRuntime`] that shares the main
-//! agent's provider factory/config/workspace, and a depth-limited ctl server so
-//! the job's own `bash` calls can use the escape hatch but *cannot* spawn more
-//! subagents.
-//!
-//! ## Composition
-//!
-//! `main.rs` composes the handlers explicitly:
-//!
-//! ```text
-//! base     = McpCtl::new(SkillCtl::new(CompactCtl::new(HostCtl, ...), skills, session), mcp_manager, session)
-//! manager  = SubagentManager::new(... base_factory ...)
-//! main ctl = SubagentCtl::new(base, manager)   -> start on the main socket
-//! sub ctl  = DepthLimited::new(base_for(sub_session)) -> start on each subagent socket
-//! ```
-//!
-//! Each session's `McpCtl` supplies only its own session temp directory for
-//! binary normalization while sharing the host `McpManager` and its
-//! connections/resolution. Each spawn reads the current shared skills catalog
-//! and the manager's cached last-probed MCP catalog snapshot for its own
-//! initial context, falling back to `SubagentManagerParams.mcp_catalog` when
-//! no manager is present.
-//!
-//! If skills are unavailable, pass a plain `HostCtl` as `base`; the
-//! `DepthLimited` wrapper delegates `skill` unchanged and the base decides
-//! whether to answer or return its method error.
-//!
-//! Keeping the base handler separate from [`SubagentCtl`] is what prevents a
-//! cycle: subagent servers never see the spawn methods. Skills and other
-//! handlers wrap [`DepthLimited`]/[`SubagentCtl`] without touching the manager.
-//!
-//! ## Lifecycle
-//!
-//! `spawn` returns a job id immediately and runs the turn in the background.
-//! At most `Config::subagent_max_concurrent_jobs` jobs may be running; completed jobs stay in
-//! the manager so their status and final answer remain retrievable. When a job
-//! finishes, its ctl server is shut down and its socket removed; the session
-//! directory and transcript are kept.
+//! Subagent manager/jobs with per-job session, socket, transcript, and shared host services.
+//! Contract: `docs/architecture.md` — ctl and subagents, MCP bridge.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

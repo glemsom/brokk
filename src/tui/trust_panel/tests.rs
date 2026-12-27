@@ -1100,33 +1100,65 @@ fn rail_snapshot_mcp_unavailable_server_with_reason() {
     insta::assert_snapshot!("rail_mcp_unavailable_server", text);
 }
 
+fn shadowed_collision_servers() -> Vec<McpTrustEntry> {
+    vec![
+        mcp_entry(
+            "team",
+            McpProvenance::User,
+            McpAvailability::Available,
+            true,
+        ),
+        mcp_entry(
+            "team",
+            McpProvenance::Workspace,
+            McpAvailability::Unavailable("shadowed by user-configured server `team`".to_string()),
+            false,
+        ),
+    ]
+}
+
 #[test]
 fn rail_snapshot_mcp_shadowed_workspace_collision() {
-    let info = with_mcp(vec![mcp_entry(
-        "team",
-        McpProvenance::User,
-        McpAvailability::Available,
-        true,
-    )]);
+    let info = with_mcp(shadowed_collision_servers());
     let text = draw(&info, 80, 70);
+    let flat = text
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(text.contains("MCP SERVERS"), "{text}");
-    assert!(text.contains("team [user] available"), "{text}");
-    assert!(text.contains("shadows workspace,"), "{text}");
-    assert!(text.contains("untrusted entry"), "{text}");
+    assert!(flat.contains("team [user] available"), "{text}");
+    assert!(
+        flat.contains("shadows workspace, untrusted entry"),
+        "{text}"
+    );
+    assert!(flat.contains("[workspace, untrusted]"), "{text}");
+    assert!(
+        flat.contains("shadowed by user-configured server `team`"),
+        "{text}"
+    );
     insta::assert_snapshot!("rail_mcp_shadowed_collision", text);
 }
 
 #[test]
 fn rail_snapshot_mcp_shadowed_collision_wide() {
-    let info = with_mcp(vec![mcp_entry(
-        "team",
-        McpProvenance::User,
-        McpAvailability::Available,
-        true,
-    )]);
-    let text = draw(&info, 180, 60);
+    let info = with_mcp(shadowed_collision_servers());
+    let text = draw(&info, 180, 80);
+    let flat = text
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        text.contains("↳ shadows workspace, untrusted entry"),
+        flat.contains("↳ shadows workspace, untrusted entry"),
+        "{text}"
+    );
+    assert!(
+        flat.contains("team [workspace, untrusted] unavailable"),
+        "{text}"
+    );
+    assert!(
+        flat.contains("shadowed by user-configured server `team`"),
         "{text}"
     );
     insta::assert_snapshot!("rail_mcp_shadowed_collision_wide", text);

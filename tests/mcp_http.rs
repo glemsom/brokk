@@ -76,6 +76,7 @@ struct StubState {
     server_responses: Vec<Value>,
     expected_auth: Option<String>,
     emit_list_changed: bool,
+    fail_cancel: bool,
     stop: bool,
 }
 
@@ -179,6 +180,10 @@ impl StubServer {
 
     fn set_emit_list_changed(&self, emit: bool) {
         self.shared.state.lock().unwrap().emit_list_changed = emit;
+    }
+
+    fn set_fail_cancel(&self) {
+        self.shared.state.lock().unwrap().fail_cancel = true;
     }
 
     fn requests(&self) -> Vec<Record> {
@@ -345,6 +350,7 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<StubShared>) {
         body: body.clone(),
     };
     let method = record.method().map(str::to_string);
+    let fail_cancel;
 
     {
         let mut state = shared.state.lock().unwrap();
@@ -386,6 +392,7 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<StubShared>) {
                 shared.wake.notify_all();
             }
         }
+        fail_cancel = state.fail_cancel && method.as_deref() == Some("notifications/cancelled");
     }
 
     let Some(method) = method.as_deref() else {
@@ -414,8 +421,18 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<StubShared>) {
                 StubResponse::json(200, &response).with_header("Mcp-Session-Id", SESSION_ID),
             );
         }
-        "notifications/initialized" | "notifications/cancelled" => {
+        "notifications/initialized" => {
             write_response(stream, StubResponse::empty(202));
+        }
+        "notifications/cancelled" => {
+            if fail_cancel {
+                write_response(
+                    stream,
+                    StubResponse::json(500, &json!({"error": "cancel failed"})),
+                );
+            } else {
+                write_response(stream, StubResponse::empty(202));
+            }
         }
         "tools/list" => {
             let cursor = body
@@ -875,6 +892,64 @@ fn http_timeout_sends_cancellation_and_connection_remains_usable() {
         .find(|record| record.method() == Some("notifications/cancelled"))
         .expect("stub did not receive cancellation request");
     assert_eq!(cancel.header(SESSION_HEADER), Some(SESSION_ID));
+}
+
+#[test]
+fn failed_cancel_notification_post_does_not_kill_the_connection() {
+    let fixture = McpFixture::start(StubServer::start(), None, Duration::from_millis(250));
+    fixture.server().set_fail_cancel();
+    let output = fixture
+        .command()
+        .args(["mcp", "call", "fixture", "slow"])
+        .write_stdin("{}")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+
+    let slow_id = fixture
+        .server()
+        .wait_for_tool_call("slow", Duration::from_secs(2))
+        .expect("stub never saw slow call");
+    assert!(
+        fixture
+            .server()
+            .wait_for_cancel(slow_id, Duration::from_secs(5)),
+        "timeout did not POST notifications/cancelled"
+    );
+    let cancel_responded = fixture
+        .server()
+        .wait_until(Duration::from_secs(5), |state| {
+            state
+                .requests
+                .iter()
+                .filter(|record| record.method() == Some("notifications/cancelled"))
+                .count()
+                >= 1
+        });
+    assert!(cancel_responded, "stub never recorded cancellation");
+    // Give the client task time to observe the 500 cancellation response.
+    std::thread::sleep(Duration::from_millis(150));
+
+    let called = fixture
+        .command()
+        .args(["mcp", "call", "fixture", "echo"])
+        .write_stdin(r#"{"message":"after failed cancel"}"#)
+        .output()
+        .unwrap();
+    assert!(called.status.success(), "{called:?}");
+    let value = parse_stdout(&called);
+    assert_eq!(value["content"][0]["text"], "after failed cancel");
+
+    let requests = fixture.server().requests();
+    let initialize_count = requests
+        .iter()
+        .filter(|record| record.method() == Some("initialize"))
+        .count();
+    assert_eq!(
+        initialize_count, 1,
+        "failed cancellation POST must not tear down and respawn the connection: {requests:?}"
+    );
 }
 
 #[test]

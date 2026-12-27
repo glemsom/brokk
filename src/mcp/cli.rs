@@ -15,7 +15,7 @@ pub const EXIT_UNREACHABLE: u8 = 3;
 /// Unknown MCP server or tool.
 pub const EXIT_NOT_FOUND: u8 = 4;
 
-const EXIT_CODE_HELP: &str = "\
+const MCP_HELP_BODY: &str = "\
 Commands:
   brokk mcp list [--server <name>]
       List configured MCP servers and their tools as JSON.
@@ -33,6 +33,8 @@ Exit codes:
   4  unknown server or tool (message on stderr points at list/describe)
 
 Commands may also be discovered with: brokk mcp --list";
+
+const EXIT_CODE_HELP: &str = MCP_HELP_BODY;
 
 /// Arguments for `brokk mcp`.
 #[derive(Debug, Args)]
@@ -83,7 +85,6 @@ pub enum McpCommand {
 /// A CLI invocation resolved to its wire method and request envelope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedMcpRequest {
-    pub method: &'static str,
     pub request: Request,
 }
 
@@ -91,37 +92,28 @@ impl McpCommand {
     /// Resolves arguments into one wire request. `stdin` is only read for
     /// `call`; invalid or non-object JSON is a usage error (exit 2).
     pub fn prepare(&self, stdin: &str) -> Result<PreparedMcpRequest, String> {
-        let (method, request) = match self {
+        let request = match self {
             Self::Call { server, tool } => {
                 let arguments = parse_call_arguments(stdin)?;
-                (
-                    "mcp_call",
-                    Request::new(
-                        "mcp_call",
-                        json!({
-                            "server": server,
-                            "tool": tool,
-                            "arguments": arguments,
-                        }),
-                    ),
-                )
-            }
-            Self::List { server } => (
-                "mcp_list",
-                Request::new("mcp_list", json!({ "server": server })),
-            ),
-            Self::Describe { server, tool } => (
-                "mcp_describe",
                 Request::new(
-                    "mcp_describe",
+                    "mcp_call",
                     json!({
                         "server": server,
                         "tool": tool,
+                        "arguments": arguments,
                     }),
-                ),
+                )
+            }
+            Self::List { server } => Request::new("mcp_list", json!({ "server": server })),
+            Self::Describe { server, tool } => Request::new(
+                "mcp_describe",
+                json!({
+                    "server": server,
+                    "tool": tool,
+                }),
             ),
         };
-        Ok(PreparedMcpRequest { method, request })
+        Ok(PreparedMcpRequest { request })
     }
 }
 
@@ -140,21 +132,8 @@ pub fn parse_call_arguments(stdin: &str) -> Result<Value, String> {
 }
 
 pub fn list_text() -> String {
-    String::from(
-        "MCP bridge commands:\n  \
-         brokk mcp list [--server <name>]\n      \
-         List configured servers and tools as JSON.\n  \
-         brokk mcp describe <server> [tool]\n      \
-         Print full tool schemas for a server or one tool.\n  \
-         brokk mcp call <server> <tool>\n      \
-         Read one JSON object from stdin (empty means {}) and print normalized JSON.\n\n\
-         Transport: BROKK_SOCK, newline-delimited JSON (v=1).\n\
-         Exit codes:\n  \
-         0  ok\n  \
-         1  MCP protocol error or tool isError (message on stderr)\n  \
-         2  bad usage\n  \
-         3  harness unreachable (missing/nonexistent BROKK_SOCK, transport failure)\n  \
-         4  unknown server or tool (message on stderr points at list/describe)\n",
+    format!(
+        "MCP bridge commands:\n{MCP_HELP_BODY}\n\nTransport: BROKK_SOCK, newline-delimited JSON (v=1).\n"
     )
 }
 
@@ -188,7 +167,7 @@ mod tests {
             .unwrap()
             .prepare(r#"{"q":"rust"}"#)
             .unwrap();
-        assert_eq!(prepared.method, "mcp_call");
+        assert_eq!(prepared.request.method, "mcp_call");
         assert_eq!(
             prepared.request.params,
             json!({"server":"docs","tool":"search","arguments":{"q":"rust"}})
@@ -221,7 +200,7 @@ mod tests {
             .unwrap()
             .prepare("")
             .unwrap();
-        assert_eq!(list.method, "mcp_list");
+        assert_eq!(list.request.method, "mcp_list");
         assert_eq!(list.request.params, json!({"server":"docs"}));
 
         let describe = parse(&["mcp", "describe", "docs", "search"])
@@ -229,7 +208,7 @@ mod tests {
             .unwrap()
             .prepare("")
             .unwrap();
-        assert_eq!(describe.method, "mcp_describe");
+        assert_eq!(describe.request.method, "mcp_describe");
         assert_eq!(
             describe.request.params,
             json!({"server":"docs","tool":"search"})

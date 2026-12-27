@@ -145,10 +145,11 @@ def handle_call(request_id, params):
         )
         return
     if name == "fail":
+        message = str(arguments.get("message", "tool exploded"))
         send(
             result(
                 request_id,
-                {"content": text_content("tool exploded"), "isError": True},
+                {"content": text_content(message), "isError": True},
             )
         )
         return

@@ -268,9 +268,6 @@ impl std::fmt::Display for McpServerTransport {
     }
 }
 
-/// Short alias for the server transport enum.
-pub type McpTransport = McpServerTransport;
-
 /// One configured MCP server. Fields are transport-specific; unsupported
 /// fields fail config loading.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +289,10 @@ pub struct McpServerConfig {
     /// HTTP server. Only the variable name is stored in config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_token_env: Option<String>,
+    /// Optional per-server request/connection timeout in seconds; must be > 0.
+    /// Falls back to the manager default when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 impl McpServerConfig {
@@ -303,6 +304,7 @@ impl McpServerConfig {
             env_from,
             url: None,
             bearer_token_env: None,
+            timeout_secs: None,
         }
     }
 
@@ -314,10 +316,14 @@ impl McpServerConfig {
             env_from: Vec::new(),
             url: Some(url.into()),
             bearer_token_env,
+            timeout_secs: None,
         }
     }
 
     pub(crate) fn validate(&self) -> std::result::Result<(), String> {
+        if self.timeout_secs == Some(0) {
+            return Err("timeout_secs must be greater than 0".to_string());
+        }
         match self.transport {
             McpServerTransport::Stdio => {
                 if self.command.trim().is_empty() {
@@ -380,7 +386,10 @@ pub(crate) fn validate_env_name(name: &str) -> std::result::Result<(), ()> {
     }
 }
 
-fn validate_http_url(value: &str) -> std::result::Result<(), String> {
+/// Validates an MCP HTTP endpoint URL and returns its parsed form. Shared by
+/// config/workspace validation and `HttpTransport::new` so rules and messages
+/// cannot drift; secrets in userinfo never appear in the error message.
+pub(crate) fn validate_http_url(value: &str) -> std::result::Result<url::Url, String> {
     if value.trim().is_empty() {
         return Err("http server requires `url`".to_string());
     }
@@ -400,7 +409,7 @@ fn validate_http_url(value: &str) -> std::result::Result<(), String> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("url must not embed credentials; use `bearer_token_env`".to_string());
     }
-    Ok(())
+    Ok(url)
 }
 
 fn deserialize_mcp_servers<'de, D>(
@@ -1018,6 +1027,53 @@ url = "https://example.invalid/mcp"
         assert!(!text.contains("command ="));
         assert!(!text.contains("args ="));
         assert!(!text.contains("env_from ="));
+    }
+
+    #[test]
+    fn mcp_timeout_secs_is_optional_positive_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-timeout.toml");
+        std::fs::write(
+            &path,
+            r#"
+[mcp.servers.docs]
+transport = "stdio"
+command = "python3"
+timeout_secs = 7
+
+[mcp.servers.remote]
+transport = "http"
+url = "http://127.0.0.1:9000/mcp"
+timeout_secs = 3
+"#,
+        )
+        .unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.mcp.servers["docs"].timeout_secs, Some(7));
+        assert_eq!(loaded.mcp.servers["remote"].timeout_secs, Some(3));
+
+        loaded.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("timeout_secs = 7"), "{text}");
+        assert!(text.contains("timeout_secs = 3"), "{text}");
+        assert_eq!(Config::load_from(&path).unwrap(), loaded);
+
+        std::fs::write(
+            &path,
+            "[mcp.servers.broken]\ntransport = \"stdio\"\ncommand = \"x\"\ntimeout_secs = 0\n",
+        )
+        .unwrap();
+        let error = Config::load_from(&path).unwrap_err().to_string();
+        assert!(error.contains("broken"), "{error}");
+        assert!(error.contains("timeout_secs"), "{error}");
+
+        let mut unset = McpServerConfig::stdio("x", Vec::new(), Vec::new());
+        assert_eq!(unset.timeout_secs, None);
+        unset.timeout_secs = Some(1);
+        let round_trip = toml::to_string(&unset).unwrap();
+        assert!(round_trip.contains("timeout_secs = 1"), "{round_trip}");
+        let http = McpServerConfig::http("http://127.0.0.1/mcp", None);
+        assert_eq!(http.timeout_secs, None);
     }
 
     #[test]
