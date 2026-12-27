@@ -64,7 +64,9 @@ fn build_tool() -> ToolDefinition {
     and the maximum is {max_timeout} seconds; choose a timeout that fits the workload, \
     and a timeout kills the whole process group and reports exit code 124. Exit codes \
     are reported to you (0 success, non-zero failure); a process killed by a signal is \
-    reported as 'killed by signal <n>'. Every call must include `description`: one short \
+    reported as 'killed by signal <n>'. In a pipeline the exit code is only the last \
+    command's, so stderr can hold per-command errors under exit 0; read stderr before \
+    trusting 0. Every call must include `description`: one short \
     plain-language sentence, in the user's language and active voice, ~5-10 words, saying \
     what the command does for a person who cannot see it. Never echo flags, paths, or \
     command text — describe the intent and effect. Examples: `git status` -> \"Show \
@@ -594,6 +596,10 @@ mod tests {
         assert!(description.contains("124"), "{description}");
         assert!(
             description.contains("killed by signal <n>"),
+            "{description}"
+        );
+        assert!(
+            description.contains("read stderr before trusting 0"),
             "{description}"
         );
 
