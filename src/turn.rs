@@ -1058,53 +1058,107 @@ impl TurnEngine {
         Ok(())
     }
 
-    /// Ends a streamed assistant text segment.
-    ///
-    /// This is the only place an assistant text segment is committed, so every
-    /// way a segment can end — narration before tool calls, final answer,
-    /// interruption, and a failed provider — records exactly one history
-    /// message, one transcript event, and one
-    /// [`AgentEvent::AssistantComplete`]. A segment is announced to the UI at
-    /// most once, and the interruption marker never rides along with the text:
-    /// it is a separate notice on the interruption path only.
-    ///
-    /// `calls` carries the tool calls that follow this narration. When there
-    /// are any they ride on the same history message, which is what keeps the
-    /// message valid for the provider (`tool_calls` must be answered by `tool`
-    /// results).
+    /// Ends a streamed assistant text segment; see [`SegmentCommitter`].
     fn commit_assistant_segment(&self, text: &str, interrupted: bool, calls: &[ToolCall]) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() && !interrupted && calls.is_empty() {
-            return;
+        SegmentCommitter {
+            state: &self.state,
+            session: &self.params.session,
+            events: &self.events,
         }
+        .commit(text, interrupted, calls);
+    }
+}
 
-        let content = if trimmed.is_empty() && interrupted {
-            INTERRUPTED_MARKER.to_string()
-        } else if interrupted {
-            format!("{text}\n\n{INTERRUPTED_MARKER}")
-        } else {
-            text.to_string()
+/// The commit rules for one assistant text segment, as produced by
+/// [`plan_segment_commit`].
+///
+/// A segment is committed in exactly one place, so every way it can end —
+/// narration before tool calls, final answer, interruption, and a failed
+/// provider — records exactly one history message, one transcript event, and
+/// one [`AgentEvent::AssistantComplete`]. A segment is announced to the UI at
+/// most once, and the interruption marker never rides along with the text: it
+/// is a separate notice on the interruption path only.
+#[derive(Debug, PartialEq, Eq)]
+struct SegmentCommit {
+    /// History content: the text with the interruption marker composed in
+    /// (marker alone when nothing was said).
+    content: String,
+    /// The text as actually said, empty when there is no text to announce.
+    complete_text: String,
+    /// Tool calls that follow the narration, carried on the same history
+    /// message so the provider sees `tool_calls` answered by `tool` results.
+    calls: Vec<ToolCall>,
+    record_transcript: bool,
+    announce_complete: bool,
+    notice_interrupted: bool,
+}
+
+/// Plans the commit of one assistant text segment. Returns `None` when the
+/// segment carries nothing: no text, not interrupted, no calls.
+fn plan_segment_commit(text: &str, interrupted: bool, calls: &[ToolCall]) -> Option<SegmentCommit> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() && !interrupted && calls.is_empty() {
+        return None;
+    }
+    let content = if trimmed.is_empty() && interrupted {
+        INTERRUPTED_MARKER.to_string()
+    } else if interrupted {
+        format!("{text}\n\n{INTERRUPTED_MARKER}")
+    } else {
+        text.to_string()
+    };
+    let has_text = !trimmed.is_empty();
+    Some(SegmentCommit {
+        content,
+        complete_text: text.to_string(),
+        calls: calls.to_vec(),
+        record_transcript: has_text || interrupted,
+        announce_complete: has_text,
+        notice_interrupted: interrupted,
+    })
+}
+
+/// Applies a [`SegmentCommit`] plan in the fixed order: working-context
+/// commit, transcript record, [`AgentEvent::AssistantComplete`],
+/// interrupted notice.
+struct SegmentCommitter<'a> {
+    state: &'a Arc<Mutex<AgentState>>,
+    session: &'a Session,
+    events: &'a mpsc::UnboundedSender<AgentEvent>,
+}
+
+impl SegmentCommitter<'_> {
+    fn commit(&self, text: &str, interrupted: bool, calls: &[ToolCall]) {
+        let Some(plan) = plan_segment_commit(text, interrupted, calls) else {
+            return;
         };
+        let SegmentCommit {
+            content,
+            complete_text,
+            calls,
+            record_transcript,
+            announce_complete,
+            notice_interrupted,
+        } = plan;
         {
-            let mut state = self.lock_state();
+            let mut state = lock_agent_state(self.state);
             state
                 .working
-                .commit_assistant_segment(content.clone(), calls.to_vec());
+                .commit_assistant_segment(content.clone(), calls);
         }
         // The transcript records every committed segment, including an
         // interruption with no text (its marker is the whole record). The UI
         // is only told about text that was actually said.
-        if !trimmed.is_empty() || interrupted {
-            self.params
-                .session
+        if record_transcript {
+            self.session
                 .record_or_warn(&TranscriptEvent::assistant_message(&content));
         }
-        if !trimmed.is_empty() {
+        if announce_complete {
             let _ = self
                 .events
-                .send(AgentEvent::AssistantComplete(text.to_string()));
+                .send(AgentEvent::AssistantComplete(complete_text));
         }
-        if interrupted {
+        if notice_interrupted {
             let _ = self
                 .events
                 .send(AgentEvent::Notice(INTERRUPTED_NOTICE.to_string()));
@@ -1986,6 +2040,102 @@ mod tests {
             let _ = tx.send(Ok(StreamEvent::Done)).await;
             Ok(())
         }
+    }
+
+    /// Table over the segment commit rules: the skip decision, interruption
+    /// marker composition, and the transcript/complete/notice gates.
+    #[test]
+    fn plan_segment_commit_table() {
+        let call = || vec![ToolCall::new("c1", "bash", "{}")];
+        struct Case {
+            name: &'static str,
+            text: &'static str,
+            interrupted: bool,
+            calls: Vec<ToolCall>,
+            /// (content, record_transcript, announce_complete, notice_interrupted)
+            expected: Option<(&'static str, bool, bool, bool)>,
+        }
+        let cases = vec![
+            Case {
+                name: "skip: empty clean no calls",
+                text: "",
+                interrupted: false,
+                calls: vec![],
+                expected: None,
+            },
+            Case {
+                name: "skip: whitespace clean no calls",
+                text: "  \n ",
+                interrupted: false,
+                calls: vec![],
+                expected: None,
+            },
+            Case {
+                name: "plain text",
+                text: "hello",
+                interrupted: false,
+                calls: vec![],
+                expected: Some(("hello", true, true, false)),
+            },
+            Case {
+                name: "interrupted with text",
+                text: "hello",
+                interrupted: true,
+                calls: vec![],
+                expected: Some(("hello\n\n[interrupted]", true, true, true)),
+            },
+            Case {
+                name: "interrupted without text",
+                text: "",
+                interrupted: true,
+                calls: vec![],
+                expected: Some(("[interrupted]", true, false, true)),
+            },
+            Case {
+                name: "calls carried on the message",
+                text: "hello",
+                interrupted: false,
+                calls: call(),
+                expected: Some(("hello", true, true, false)),
+            },
+            Case {
+                name: "empty text with calls",
+                text: "",
+                interrupted: false,
+                calls: call(),
+                expected: Some(("", false, false, false)),
+            },
+        ];
+        for case in cases {
+            let plan = plan_segment_commit(case.text, case.interrupted, &case.calls);
+            let Some((content, record, announce, notice)) = case.expected else {
+                assert_eq!(plan, None, "{}", case.name);
+                continue;
+            };
+            let plan = plan.unwrap_or_else(|| panic!("{}: expected a plan", case.name));
+            assert_eq!(plan.content, content, "{}", case.name);
+            assert_eq!(plan.complete_text, case.text, "{}", case.name);
+            assert_eq!(plan.record_transcript, record, "{}", case.name);
+            assert_eq!(plan.announce_complete, announce, "{}", case.name);
+            assert_eq!(plan.notice_interrupted, notice, "{}", case.name);
+        }
+        let calls = call();
+        assert_eq!(plan_segment_commit("", false, &calls).unwrap().calls, calls);
+    }
+
+    /// The interrupted plan ignores `has_calls`: the marker and notice rules
+    /// are identical with and without calls (Round 3's deferred
+    /// interrupted×has-calls=false symmetry wart).
+    #[test]
+    fn plan_segment_commit_interrupted_ignores_calls() {
+        let without = plan_segment_commit("hello", true, &[]).unwrap();
+        let with =
+            plan_segment_commit("hello", true, &[ToolCall::new("c1", "bash", "{}")]).unwrap();
+        assert_eq!(without.content, with.content);
+        assert_eq!(without.record_transcript, with.record_transcript);
+        assert_eq!(without.announce_complete, with.announce_complete);
+        assert_eq!(without.notice_interrupted, with.notice_interrupted);
+        assert_eq!(without.calls, Vec::<ToolCall>::new());
     }
 
     /// A malformed call in history must not be able to wedge the session: the
