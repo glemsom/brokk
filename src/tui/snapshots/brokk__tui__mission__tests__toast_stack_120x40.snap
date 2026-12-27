@@ -16,7 +16,7 @@ expression: text
 │                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││
 │                 Enter send    @ files    / skills    ⇧Enter newline                  │  ││Writable  workspace + tmp ││
 │                                                                                      │  │╰──────────────────────────╯│
-│   workspace  /tmp/brokk-mission-tests/workspace    sandbox  bubblewrap · read-only   │  │                            │
+│               workspace  workspace    sandbox  bubblewrap · read-only                │  │                            │
 │                                                                                      │  │╭ TELEMETRY · main ────────╮│
 │                                                                                      │  ││Model  gpt-5              ││
 │                                                                                      │  ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││

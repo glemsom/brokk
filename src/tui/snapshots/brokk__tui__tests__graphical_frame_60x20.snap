@@ -1,5 +1,5 @@
 ---
-source: src/tui/mod.rs
+source: src/tui/tests.rs
 expression: text
 ---
   ▸ main                                 ⌂ workspace · main 
@@ -13,7 +13,7 @@ expression: text
                                                             
             Enter send  ·  @ files  ·  / skills             
                                                             
-         workspace  /tmp/brokk-tui-tests/workspace          
+                    workspace  workspace                    
               sandbox  bubblewrap · read-only               
                                                             
                                                             

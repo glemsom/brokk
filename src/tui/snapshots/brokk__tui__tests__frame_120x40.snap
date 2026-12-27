@@ -1,5 +1,5 @@
 ---
-source: src/tui/mod.rs
+source: src/tui/tests.rs
 expression: text
 ---
   ▸ main                                                                                                                
@@ -16,7 +16,7 @@ expression: text
 │                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││
 │                 Enter send    @ files    / skills    ⇧Enter newline                  │  ││Writable  workspace + tmp ││
 │                                                                                      │  │╰──────────────────────────╯│
-│     workspace  /tmp/brokk-tui-tests/workspace    sandbox  bubblewrap · read-only     │  │                            │
+│               workspace  workspace    sandbox  bubblewrap · read-only                │  │                            │
 │                                                                                      │  │╭ TELEMETRY · main ────────╮│
 │                                                                                      │  ││Model  gpt-5              ││
 │                                                                                      │  ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││

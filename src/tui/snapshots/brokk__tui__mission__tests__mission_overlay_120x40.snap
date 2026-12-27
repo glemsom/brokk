@@ -16,7 +16,7 @@ expression: text
 │                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││
 │                 Enter send    @ files    / skills    ⇧Enter newline                  │  ││Writable  workspace + tmp ││
 │                                                                                      │  │╰──────────────────────────╯│
-│   workspace  /tmp/br╭ ⚑ mission control · 3 agents ────────────────────────────────────────────╮                     │
+│               worksp╭ ⚑ mission control · 3 agents ────────────────────────────────────────────╮                     │
 │                     │▸ main (main orchestrator)                                            idle│ETRY · main ────────╮│
 │                     │  turns 2 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │ gpt-5              ││
 │                     │  last  Brokk is ready.                                                   │0% ▱▱▱▱▱▱▱▱▱▱       ││

@@ -281,7 +281,14 @@ pub(super) fn render_main(
     let welcome = snapshot.is_welcome();
     let artifact: &TranscriptArtifact = if welcome {
         // The empty state is a designed landing page, not a bare paragraph.
-        let workspace = app.deps.workspace.display().to_string();
+        // Mirror workspace_chip's derivation: snapshots must not embed the
+        // machine-specific absolute path, so render the final path component.
+        let workspace = app
+            .deps
+            .workspace
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| app.deps.workspace.display().to_string());
         let posture = rail_info.posture.clone();
         app.transcript_cache.artifact(key, now, || {
             transcript::welcome_rows(width, inner.height as usize, &workspace, &posture)
