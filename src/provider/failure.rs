@@ -5,6 +5,7 @@
 
 use super::retry::{backoff_delay, is_retryable_provider_error, RetryPolicy};
 use super::{is_provider_context_overflow, is_provider_context_rejection};
+use crate::stream_collector::RoundEnd;
 use std::time::Duration;
 
 use crate::turn::LoopRetry;
@@ -23,6 +24,28 @@ pub(crate) enum RecoveryAction {
     /// Retryable transient failure with attempts remaining: back off, then
     /// retry the same turn.
     Backoff(u32, Duration),
+}
+
+/// How the turn loop proceeds after a round is committed. The loop runs the
+/// committed tool calls when this is [`RoundDisposition::Continue`];
+/// everything else ends the turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoundDisposition {
+    Continue,
+    Done,
+}
+
+/// Disposition for a round that ended as `end` and emitted `has_calls` tool
+/// calls. Tool execution lives in the turn loop, so a completed round with
+/// calls plans [`RoundDisposition::Continue`] even though the loop may still
+/// fail it while running a call.
+pub(crate) fn plan_round_disposition(end: &RoundEnd, has_calls: bool) -> RoundDisposition {
+    match (end, has_calls) {
+        (RoundEnd::Failed { .. }, _) => RoundDisposition::Done,
+        (RoundEnd::Interrupted, _) => RoundDisposition::Done,
+        (RoundEnd::Completed, false) => RoundDisposition::Done,
+        (RoundEnd::Completed, true) => RoundDisposition::Continue,
+    }
 }
 
 /// Rules already attempted for this failure without effect. Each excluded
@@ -82,6 +105,50 @@ mod tests {
     use super::*;
 
     const OVERFLOW: &str = "provider returned HTTP 400: context_length_exceeded";
+
+    #[test]
+    fn failed_round_ends_turn_without_looking_at_calls() {
+        let failed = RoundEnd::Failed {
+            interrupted: false,
+            message: "provider returned HTTP 401: unauthorized".to_string(),
+        };
+        for has_calls in [false, true] {
+            assert_eq!(
+                plan_round_disposition(&failed, has_calls),
+                RoundDisposition::Done
+            );
+        }
+        let interrupted = RoundEnd::Failed {
+            interrupted: true,
+            message: "cancellation timed out".to_string(),
+        };
+        assert_eq!(
+            plan_round_disposition(&interrupted, true),
+            RoundDisposition::Done
+        );
+    }
+
+    #[test]
+    fn interrupted_round_ends_turn_without_looking_at_calls() {
+        for has_calls in [false, true] {
+            assert_eq!(
+                plan_round_disposition(&RoundEnd::Interrupted, has_calls),
+                RoundDisposition::Done
+            );
+        }
+    }
+
+    #[test]
+    fn completed_round_continues_only_with_tool_calls() {
+        assert_eq!(
+            plan_round_disposition(&RoundEnd::Completed, false),
+            RoundDisposition::Done
+        );
+        assert_eq!(
+            plan_round_disposition(&RoundEnd::Completed, true),
+            RoundDisposition::Continue
+        );
+    }
 
     #[test]
     fn overflow_error_plans_overflow_compaction_before_anything_else() {

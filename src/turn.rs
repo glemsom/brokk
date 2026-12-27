@@ -23,7 +23,7 @@ use crate::estimator::{
 };
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
 use crate::pricing;
-use crate::provider::failure;
+use crate::provider::failure::{self, RoundDisposition};
 use crate::provider::retry::{self, RetryPolicy};
 use crate::provider::{
     is_provider_context_overflow, sanitize_tool_arguments, ChatMessage, ImagePart, Provider,
@@ -439,11 +439,6 @@ fn return_next(tried: &mut failure::TriedRules, revert: bool, repair: bool) {
         revert,
         repair,
     };
-}
-
-enum RoundDisposition {
-    Continue,
-    Done,
 }
 
 /// What the next loop iteration is doing relative to the provider turn.
@@ -914,30 +909,32 @@ impl TurnEngine {
                 .accept_provider_result(&self.params.session, provider);
         }
 
-        let disposition = match end {
-            RoundEnd::Failed { message, .. } => Err(message),
-            RoundEnd::Interrupted => Ok(RoundDisposition::Done),
-            RoundEnd::Completed if calls.is_empty() => Ok(RoundDisposition::Done),
-            RoundEnd::Completed => {
-                let mut tool_error = None;
-                for call in calls {
-                    if self.cancel.is_cancelled() {
-                        break;
-                    }
-                    if let Err(error) = self.run_tool_call(call).await {
-                        tool_error = Some(error);
-                        break;
-                    }
+        let disposition = failure::plan_round_disposition(&end, has_calls);
+        // The planner cannot run tool calls; a call error fails the round even
+        // though the plan said to continue.
+        let disposition = if disposition == RoundDisposition::Continue {
+            let mut tool_error = None;
+            for call in calls {
+                if self.cancel.is_cancelled() {
+                    break;
                 }
-                if let Some(error) = tool_error {
-                    Err(error)
-                } else if self.cancel.is_cancelled() {
-                    self.commit_assistant_segment("", true, &[]);
-                    Ok(RoundDisposition::Done)
-                } else {
-                    Ok(RoundDisposition::Continue)
+                if let Err(error) = self.run_tool_call(call).await {
+                    tool_error = Some(error);
+                    break;
                 }
             }
+            if let Some(error) = tool_error {
+                Err(error)
+            } else if self.cancel.is_cancelled() {
+                self.commit_assistant_segment("", true, &[]);
+                Ok(RoundDisposition::Done)
+            } else {
+                Ok(disposition)
+            }
+        } else if let RoundEnd::Failed { message, .. } = end {
+            Err(message)
+        } else {
+            Ok(disposition)
         };
 
         // A tool call may have edited the working-context file. Detect it
