@@ -614,9 +614,9 @@ impl ChromePalette {
         let border =
             Rgba::from_color(theme::BORDER_TOP).unwrap_or(Rgba::new(0x34, 0x44, 0x5c, 255));
         Self {
-            fill: Rgba::from_color(theme::PANEL).unwrap_or(Rgba::new(0x0c, 0x10, 0x18, 255)),
-            fill_deep: Rgba::from_color(theme::BG).unwrap_or(Rgba::new(0x05, 0x07, 0x0b, 255)),
-            elevated: Rgba::from_color(theme::ELEVATED).unwrap_or(Rgba::new(0x12, 0x18, 0x23, 255)),
+            fill: Rgba::from_color(theme::PANEL).unwrap_or(Rgba::new(0x0a, 0x0e, 0x16, 255)),
+            fill_deep: Rgba::from_color(theme::BG).unwrap_or(Rgba::new(0x04, 0x06, 0x0a, 255)),
+            elevated: Rgba::from_color(theme::ELEVATED).unwrap_or(Rgba::new(0x0f, 0x15, 0x20, 255)),
             border,
             border_bottom: Rgba::from_color(theme::BORDER_BOTTOM)
                 .unwrap_or(Rgba::new(0x1f, 0x29, 0x37, 255)),
@@ -940,7 +940,7 @@ pub fn plan_shell_chrome_with(
         // text mode uses), not an accent tint. Keeping it on the ladder makes
         // "lifted" read consistently in both chrome languages.
         let hover_fill =
-            Rgba::from_color(theme::CURSOR_LINE).unwrap_or(Rgba::new(0x16, 0x1e, 0x2a, 255));
+            Rgba::from_color(theme::CURSOR_LINE).unwrap_or(Rgba::new(0x13, 0x1a, 0x27, 255));
         if let Some(rect) = hints.active_tab.and_then(pill_rect) {
             surfaces.push(rail_pill(
                 CHROME_ACTIVE_TAB_KEY,

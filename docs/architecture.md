@@ -2344,14 +2344,17 @@ The surface ladder is a fixed design contract in `tui/theme.rs`:
 
 | Role | Constant | RGB | Use |
 |---|---|---|---|
-| Desk | `BG` | `#05070b` | terminal background, backdrop base, card gradient floor |
-| Panel | `PANEL` | `#0c1018` | main window, trust rail, card fill top |
-| Elevated | `ELEVATED` | `#121823` | top rail, composer, selected chips |
-| Cursor line | `CURSOR_LINE` | `#161e2a` | focused text row, one step above elevated |
+| Desk | `BG` | `#04060a` | terminal background, backdrop base, card gradient floor |
+| Panel | `PANEL` | `#0a0e16` | main window, trust rail, card fill top |
+| Elevated | `ELEVATED` | `#0f1520` | top rail, composer, selected chips |
+| Cursor line | `CURSOR_LINE` | `#131a27` | focused text row, one step above elevated |
 
-Accent (`#2ee6f6`), semantic colors, and the ANSI palette are unchanged. The
-theme tests assert the exact ladder and a visible per-channel/per-sum step
-between roles, not merely a monotonic ordering.
+Accent (`#2ee6f6`), the semantic colors, and the ANSI palette are unchanged
+apart from index 0, which is `BG` itself. Every foreground keeps at least as
+much WCAG contrast against the ladder after darkening as before, the gains
+being largest on the surfaces that sit closest to the text (`TAB_ACTIVE`,
+`CURSOR_LINE`). The theme tests assert the exact ladder and a visible
+per-channel/per-sum step between roles, not merely a monotonic ordering.
 
 Spacing rules:
 

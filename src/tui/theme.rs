@@ -8,18 +8,18 @@
 use ratatui::style::{Color, Modifier, Style};
 
 /// Near-black desk the shell floats on.
-pub const BG: Color = Color::Rgb(0x05, 0x07, 0x0b);
+pub const BG: Color = Color::Rgb(0x04, 0x06, 0x0a);
 /// Lifted panel background (main window, trust rail cards).
-pub const PANEL: Color = Color::Rgb(0x0c, 0x10, 0x18);
+pub const PANEL: Color = Color::Rgb(0x0a, 0x0e, 0x16);
 /// Elevated surface: top rail, composer, selected chips.
-pub const ELEVATED: Color = Color::Rgb(0x12, 0x18, 0x23);
+pub const ELEVATED: Color = Color::Rgb(0x0f, 0x15, 0x20);
 /// Cursor-line tint: barely lifted from [`ELEVATED`], so the line being edited
 /// reads as focused without drawing a border or underline.
-pub const CURSOR_LINE: Color = Color::Rgb(0x16, 0x1e, 0x2a);
+pub const CURSOR_LINE: Color = Color::Rgb(0x13, 0x1a, 0x27);
 /// Text-mode active-tab pill: a deep cyan-tinted surface that keeps the accent
 /// foreground readable and reads as a rounded-ish selection on terminals
 /// without pixel chrome.
-pub const TAB_ACTIVE: Color = Color::Rgb(0x10, 0x24, 0x2c);
+pub const TAB_ACTIVE: Color = Color::Rgb(0x0d, 0x1f, 0x27);
 /// Default border color: a cool steel blue that reads as intentional chrome
 /// rather than a hairline.
 pub const BORDER: Color = Color::Rgb(0x3d, 0x4d, 0x66);
@@ -298,9 +298,9 @@ mod tests {
         // The elevation ladder is a design contract, not just an ordering: the
         // desk, panel, and elevated fills must be far enough apart to read as
         // separate surfaces on a real terminal.
-        assert_eq!(rgb(BG), (0x05, 0x07, 0x0b));
-        assert_eq!(rgb(PANEL), (0x0c, 0x10, 0x18));
-        assert_eq!(rgb(ELEVATED), (0x12, 0x18, 0x23));
+        assert_eq!(rgb(BG), (0x04, 0x06, 0x0a));
+        assert_eq!(rgb(PANEL), (0x0a, 0x0e, 0x16));
+        assert_eq!(rgb(ELEVATED), (0x0f, 0x15, 0x20));
 
         let sum = |color: Color| {
             let (r, g, b) = rgb(color);
