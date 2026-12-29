@@ -48,6 +48,7 @@ fn fixed_deps() -> TuiDeps {
         &config,
         &workspace,
         session.dir(),
+        &session.tmp_dir(),
         crate::sandbox::Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )
@@ -126,6 +127,7 @@ fn app_with_fixture_skill() -> App {
         &config,
         &workspace,
         session.dir(),
+        &session.tmp_dir(),
         crate::sandbox::Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )
@@ -176,6 +178,7 @@ fn app_with_override_skill() -> App {
         &config,
         &workspace,
         session.dir(),
+        &session.tmp_dir(),
         crate::sandbox::Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )
@@ -9705,6 +9708,7 @@ async fn closing_a_settled_subagent_tab_keeps_the_manager_result_retrievable() {
             provider_factory,
             config: Arc::new(RwLock::new(Config::default())),
             workspace,
+            parent_session_dir: root.path().join("parent-session"),
             posture: crate::sandbox::Posture::Unsafe,
             instructions: crate::instructions::InstructionSet::default(),
             skills,
@@ -10061,6 +10065,7 @@ async fn rescan_updates_existing_subagent_runtimes_and_new_spawns_use_current_ca
             provider_factory,
             config: app.deps.config.clone(),
             workspace: app.deps.workspace.clone(),
+            parent_session_dir: app.deps.session.dir().to_path_buf(),
             posture: crate::sandbox::Posture::Unsafe,
             instructions: app.deps.instructions.clone(),
             skills: app.deps.skills.clone(),
@@ -10645,6 +10650,7 @@ async fn settings_save_mcp_rebuild_queues_catalog_update_note_and_contains_refre
         &config,
         &workspace,
         session.dir(),
+        &session.tmp_dir(),
         crate::sandbox::Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )

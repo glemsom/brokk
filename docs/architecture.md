@@ -2943,10 +2943,11 @@ cannot cover it.
   branch, date, the session's absolute editable context-file path, escape-hatch
   docs, sandbox writable paths, posture, write scope, trust boundaries, and
   turn-termination wording. It states the sandbox's temp-path environment facts
-(paths outside the writable set, including `/tmp`, are read-only despite
-`TMPDIR`, and the long UUID-named session temp path breaks tools with Unix
-sockets or path-length limits) as declarative facts, not recipes. It is a
-single contract: identity and the
+  (`/tmp` is writable and short, `TMPDIR`/`TEMP`/`TMP` point at it, subagents
+  spawned from the session share it so it is the exchange point for files handed
+  to or from them, and its contents are not guaranteed to persist beyond the run
+  — durable artifacts belong in the workspace or the session temp dir) as
+  declarative facts, not recipes. It is a single contract: identity and the
   `bash`-composition directive, a turn-batching line (`bash` calls run
   sequentially, so collapse repeated iteration over inputs into one `bash` call
   and otherwise batch independent work), a web-fetch recipe, the editable

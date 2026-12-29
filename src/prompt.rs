@@ -465,8 +465,8 @@ mod tests {
         for beat in [
             "coding agent for GNU/Linux",
             "`bash` commands",
-            "including `/tmp`",
-            "path-length limits",
+            "`/tmp` is writable and short",
+            "share the same `/tmp`",
             "repeats over\ninputs",
             "batch independent work into one",
             "## Web",

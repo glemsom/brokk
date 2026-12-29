@@ -6,6 +6,7 @@
 //! rest of the app and mounted writable into the sandbox:
 //!
 //! - `output/<n>.log` — captured command output
+//! - `tmp/` — host side of the sandbox's `/tmp`
 //! - `brokk.sock` — escape-hatch socket
 //! - `transcript.jsonl` — append-only, one self-describing JSON line per event
 //! - `context.json` — editable model working-context file (not the audit log)
@@ -30,6 +31,9 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 
 pub const SKILL_ACTIVATIONS_FILE: &str = "skills.json";
+
+/// Basename of the directory bound at the sandbox's `/tmp`.
+pub const TMP_DIR_NAME: &str = "tmp";
 
 pub const CONTEXT_FILE: &str = "context.json";
 
@@ -163,11 +167,13 @@ impl Session {
         Self::create_in(&sessions_root())
     }
 
-    /// The session lives at `<root>/<uuid-v7>/`; `output/` is created eagerly.
+    /// The session lives at `<root>/<uuid-v7>/`; `output/` and `tmp/` are
+    /// created eagerly.
     pub fn create_in(root: &Path) -> Result<Self> {
         let id = Uuid::now_v7();
         let dir = root.join(id.to_string());
         std::fs::create_dir_all(dir.join("output"))?;
+        std::fs::create_dir_all(dir.join(TMP_DIR_NAME))?;
         let skill_activations = SkillActivations::load(dir.join(SKILL_ACTIVATIONS_FILE));
         Ok(Self {
             id,
@@ -189,6 +195,11 @@ impl Session {
 
     pub fn output_dir(&self) -> PathBuf {
         self.dir.join("output")
+    }
+
+    /// Host directory bound at the sandbox's `/tmp`.
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.dir.join(TMP_DIR_NAME)
     }
 
     /// Path of the append-only JSONL transcript.
@@ -663,14 +674,18 @@ mod tests {
         assert_eq!(a.id().get_version_num(), 7);
     }
 
+    /// `tmp/` exists before any sandbox is built: a sandbox that binds it needs
+    /// the source directory to exist, and a subagent's `/tmp` is the parent's.
     #[test]
-    fn creates_output_dir_eagerly_and_reserves_socket_path() {
+    fn creates_output_and_tmp_dirs_eagerly_and_reserves_socket_path() {
         let root = tempfile::tempdir().unwrap();
         let session = Session::create_in(root.path()).unwrap();
 
         assert!(session.dir().is_dir());
         assert!(session.output_dir().is_dir());
         assert_eq!(session.output_dir(), session.dir().join("output"));
+        assert!(session.tmp_dir().is_dir());
+        assert_eq!(session.tmp_dir(), session.dir().join("tmp"));
         assert_eq!(
             session.transcript_path(),
             session.dir().join("transcript.jsonl")

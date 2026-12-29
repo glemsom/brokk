@@ -17,6 +17,7 @@ fn deps() -> (TuiDeps, PathBuf) {
         &config,
         &workspace,
         session.dir(),
+        &session.tmp_dir(),
         crate::sandbox::Posture::Bubblewrap,
         &std::env::current_exe().unwrap(),
     )

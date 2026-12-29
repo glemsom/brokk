@@ -8,6 +8,7 @@ struct Fixture {
     _tmp: tempfile::TempDir,
     workspace: PathBuf,
     session_tmp: PathBuf,
+    scratch_tmp: PathBuf,
     extras: PathBuf,
     brokk_exe: PathBuf,
     bin: PathBuf,
@@ -22,10 +23,12 @@ impl Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         let session_tmp = tmp.path().join("session");
+        let scratch_tmp = tmp.path().join("scratch");
         let extras = tmp.path().join("extras");
         let bin = tmp.path().join("bin");
         fs::create_dir_all(&workspace).unwrap();
         fs::create_dir_all(&session_tmp).unwrap();
+        fs::create_dir_all(&scratch_tmp).unwrap();
         fs::create_dir_all(&bin).unwrap();
 
         for tool in ["bwrap", "bash"] {
@@ -60,6 +63,7 @@ impl Fixture {
             _tmp: tmp,
             workspace,
             session_tmp,
+            scratch_tmp,
             extras,
             brokk_exe,
             bin,
@@ -88,6 +92,7 @@ impl Fixture {
             &self.config,
             &self.workspace,
             &self.session_tmp,
+            &self.scratch_tmp,
             posture,
             &self.brokk_exe,
             &self.host(),
@@ -181,15 +186,18 @@ fn writable_paths_are_the_single_source_for_argv_and_description() {
     let description = sandbox.describe_paths();
     let argv = sandbox.argv("true");
 
-    for path in sandbox.writable().all() {
-        let path = path.to_string_lossy();
-        assert!(
-            description.contains(path.as_ref()),
-            "describe_paths missing {path}: {description}"
+    for mount in sandbox.writable().writable_mounts() {
+        let (source, target) = (
+            mount.source.to_string_lossy().into_owned(),
+            mount.target.to_string_lossy().into_owned(),
         );
         assert!(
-            window_contains(&argv, &["--bind", &path, &path]),
-            "argv missing writable mount {path}: {argv:?}"
+            description.contains(source.as_str()),
+            "describe_paths missing {source}: {description}"
+        );
+        assert!(
+            window_contains(&argv, &["--bind", &source, &target]),
+            "argv missing writable mount {mount:?}: {argv:?}"
         );
     }
     assert_eq!(description, sandbox.writable().describe());
@@ -234,6 +242,81 @@ fn writable_mounts_include_workspace_session_temp_and_extras() {
     }
 }
 
+/// `/tmp` is the one writable bind whose source is not its target: a blind
+/// hardcoded path gets a short one wherever the session dir lives, and the
+/// long session path is never what a sandboxed tool sees.
+#[test]
+fn the_sandbox_tmp_bind_carries_a_short_target() {
+    let fixture = Fixture::new();
+    let sandbox = fixture.sandbox(Posture::Bubblewrap);
+    let argv = sandbox.argv("true");
+
+    assert_eq!(
+        sandbox.writable().scratch,
+        fixture.scratch_tmp,
+        "the /tmp source must be the injected host directory"
+    );
+    assert!(
+        window_contains(&argv, &[SANDBOX_TMP]),
+        "argv never binds to {SANDBOX_TMP}: {argv:?}"
+    );
+    let tmp_binds: Vec<&String> = argv
+        .windows(3)
+        .filter(|window| window[0] == "--bind" && window[2] == SANDBOX_TMP)
+        .map(|window| &window[1])
+        .collect();
+    assert_eq!(
+        tmp_binds.len(),
+        1,
+        "expected exactly one {SANDBOX_TMP} bind: {argv:?}"
+    );
+    assert_eq!(
+        tmp_binds[0].as_str(),
+        fixture.scratch_tmp.to_string_lossy().as_ref(),
+        "the {SANDBOX_TMP} bind source is not the host scratch dir: {argv:?}"
+    );
+}
+
+/// The description is model-facing, so the `/tmp` line must name both the
+/// in-sandbox path and its host source: the model writes to `/tmp` and reads
+/// the result from the host tree.
+#[test]
+fn the_description_lists_tmp_as_writable_scratch() {
+    let fixture = Fixture::new();
+    let sandbox = fixture.sandbox(Posture::Bubblewrap);
+    let description = sandbox.describe_paths();
+
+    let line = description
+        .lines()
+        .find(|line| line.contains(SANDBOX_TMP))
+        .unwrap_or_else(|| panic!("description missing {SANDBOX_TMP}: {description}"));
+    assert!(
+        line.contains(&fixture.scratch_tmp.to_string_lossy().into_owned()),
+        "the {SANDBOX_TMP} line must name its host source: {line}"
+    );
+}
+
+/// A configured writable path that already is `/tmp` keeps its own bind: two
+/// `--bind` windows over one target would leave the first dead, and covering it
+/// with the scratch dir would hide the directory the user asked for.
+#[test]
+fn a_tmp_writable_path_is_not_bound_twice() {
+    let writable = WritablePaths {
+        workspace: PathBuf::from("/work"),
+        session_tmp: PathBuf::from("/session"),
+        extras: vec![PathBuf::from(SANDBOX_TMP)],
+        scratch: PathBuf::from("/scratch"),
+    };
+
+    let mounts = writable.writable_mounts();
+    let tmp_mounts: Vec<&Mount> = mounts
+        .iter()
+        .filter(|mount| mount.target == Path::new(SANDBOX_TMP))
+        .collect();
+    assert_eq!(tmp_mounts.len(), 1, "{mounts:?}");
+    assert_eq!(tmp_mounts[0].source, PathBuf::from(SANDBOX_TMP));
+}
+
 #[test]
 fn socket_override_replaces_brokk_sock_without_changing_the_writable_set() {
     let fixture = Fixture::new();
@@ -261,6 +344,7 @@ fn mount_view_marks_fixed_and_forwarded_binds_read_only() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -293,6 +377,7 @@ fn mount_view_lists_the_forwarded_agent_socket_as_read_only() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -377,6 +462,11 @@ fn mount_list_covers_the_fixed_and_writable_binds_in_order() {
                 target: fixture.extras.clone(),
                 read_only: false
             },
+            Mount {
+                source: fixture.scratch_tmp.clone(),
+                target: PathBuf::from(SANDBOX_TMP),
+                read_only: false,
+            },
         ]
     );
 }
@@ -419,6 +509,7 @@ fn sandbox_with_forwarding(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -513,6 +604,11 @@ async fn forwarding_combinations_emit_the_run_choreography_in_one_order() {
                     let path = path.to_string_lossy().into_owned();
                     expected.extend(["--bind".into(), path.clone(), path]);
                 }
+                expected.extend([
+                    "--bind".into(),
+                    fixture.scratch_tmp.to_string_lossy().into_owned(),
+                    SANDBOX_TMP.into(),
+                ]);
 
                 // argv[0] is bwrap itself; the whole prefix must match exactly.
                 let prefix: &[String] = &argv[1..1 + expected.len()];
@@ -542,6 +638,7 @@ fn a_nul_byte_in_the_host_environment_fails_the_build() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -581,6 +678,11 @@ fn the_run_group_and_the_writable_group_never_overlap() {
             target: "/run/brokk".into(),
             read_only: false,
         },
+        Mount {
+            source: "/host/scratch".into(),
+            target: SANDBOX_TMP.into(),
+            read_only: false,
+        },
     ];
 
     let on_run: Vec<_> = on_run_tmpfs(&mounts).collect();
@@ -594,7 +696,7 @@ fn the_run_group_and_the_writable_group_never_overlap() {
     for mount in &on_run {
         assert!(!writable.contains(mount), "emitted twice: {mount:?}");
     }
-    assert_eq!(writable.len(), 1);
+    assert_eq!(writable.len(), 2);
 }
 
 #[test]
@@ -659,20 +761,29 @@ fn env_is_cleared_and_only_the_allowlist_reaches_the_sandbox() {
     );
 }
 
+/// The temp variables must name the short in-sandbox path, never the
+/// UUID-named host session dir: tools with `sun_path` and path-length limits
+/// fail on the latter.
 #[test]
-fn temp_variables_are_redirected_to_the_session_temp_dir() {
+fn temp_variables_point_at_the_short_sandbox_tmp() {
     let fixture = Fixture::new();
     let sandbox = fixture.sandbox(Posture::Bubblewrap);
     let argv = sandbox.argv("true");
-    let session_tmp = fixture.session_tmp.to_string_lossy().into_owned();
 
     for name in TEMP_ENV {
         assert_eq!(
             env_value(&argv, name),
-            Some(session_tmp.as_str()),
-            "{name} must point at the session temp dir"
+            Some(SANDBOX_TMP),
+            "{name} must point at {SANDBOX_TMP}"
         );
     }
+    let session_tmp = fixture.session_tmp.to_string_lossy().into_owned();
+    assert!(
+        !argv.windows(3).any(|window| window[0] == "--setenv"
+            && TEMP_ENV.contains(&window[1].as_str())
+            && window[2] == session_tmp),
+        "the host session temp path leaked into a temp variable: {argv:?}"
+    );
 }
 
 #[test]
@@ -684,6 +795,7 @@ fn empty_allowlist_name_and_missing_host_vars_add_nothing() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -719,8 +831,8 @@ fn unsafe_posture_runs_plain_bash_in_the_workspace_and_redirects_temp() {
     for name in TEMP_ENV {
         assert_eq!(
             env.get(OsStr::new(name)).and_then(|value| *value),
-            Some(fixture.session_tmp.as_os_str()),
-            "{name} must point at the session temp dir in unsafe mode"
+            Some(OsStr::new(SANDBOX_TMP)),
+            "{name} must point at {SANDBOX_TMP} in unsafe mode"
         );
     }
 }
@@ -734,6 +846,7 @@ fn fail_closed_when_bwrap_is_missing() {
         &fixture.config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -752,6 +865,7 @@ fn unsafe_posture_does_not_require_bwrap() {
         &fixture.config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Unsafe,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -778,6 +892,7 @@ fn socket_override_retains_ssh_agent_forwarding() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -821,6 +936,7 @@ fn unsafe_posture_ignores_forwarding_and_inherits_the_host_agent() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Unsafe,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -853,6 +969,7 @@ fn non_absolute_extras_are_rejected() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -873,6 +990,7 @@ fn missing_extras_are_created_so_they_can_be_bound() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -946,6 +1064,7 @@ fn ssh_forwarding_without_a_host_agent_fails_actionably() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -972,6 +1091,7 @@ fn ssh_forwarding_rejects_a_relative_host_socket() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -997,6 +1117,7 @@ fn ssh_forwarding_rejects_a_missing_socket() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1024,6 +1145,7 @@ fn ssh_forwarding_rejects_a_non_socket_file() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1055,6 +1177,7 @@ fn ssh_forwarding_prevents_an_allowlisted_host_sock_from_leaking() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1113,6 +1236,7 @@ fn ssh_forwarding_opt_in_binds_the_host_socket_at_the_fixed_path() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1154,6 +1278,7 @@ fn ssh_agent_socket_selects_an_explicit_agent_socket() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -1188,6 +1313,7 @@ fn ssh_agent_socket_rejects_a_missing_path_naming_the_setting() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -1217,6 +1343,7 @@ fn ssh_agent_socket_rejects_a_non_socket_path_naming_the_setting() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -1244,6 +1371,7 @@ fn ssh_agent_socket_rejects_a_relative_path_naming_the_setting() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -1283,6 +1411,7 @@ fn ssh_agent_socket_takes_precedence_over_the_host_env() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1358,6 +1487,7 @@ async fn keyring_forwarding_opt_in_binds_the_proxy_at_the_fixed_path_and_forces_
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1421,6 +1551,7 @@ async fn explicit_keyring_bus_address_wins_and_never_falls_back_to_host_env() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1445,6 +1576,7 @@ async fn explicit_keyring_bus_address_wins_and_never_falls_back_to_host_env() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1470,6 +1602,7 @@ fn keyring_forwarding_without_a_usable_host_bus_fails_actionably() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -1502,6 +1635,7 @@ fn keyring_forwarding_without_a_usable_host_bus_fails_actionably() {
             &config,
             &fixture.workspace,
             &fixture.session_tmp,
+            &fixture.scratch_tmp,
             Posture::Bubblewrap,
             &fixture.brokk_exe,
             &host,
@@ -1531,6 +1665,7 @@ fn keyring_forwarding_toggle_off_ignores_explicit_bus_address() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -1554,6 +1689,7 @@ fn keyring_forwarding_toggle_off_ignores_explicit_bus_address() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -1584,6 +1720,7 @@ fn keyring_forwarding_rejects_a_stale_bus_socket_naming_the_config_key() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -1615,6 +1752,7 @@ fn keyring_forwarding_rejects_a_stale_bus_socket_naming_the_config_key() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1644,6 +1782,7 @@ fn keyring_bus_address_rejects_a_non_socket_naming_the_setting() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -1676,6 +1815,7 @@ async fn keyring_forwarding_prevents_an_allowlisted_host_bus_from_leaking() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1716,6 +1856,7 @@ fn keyring_forwarding_off_still_honors_allowlist_unchanged() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1748,6 +1889,7 @@ async fn socket_override_retains_keyring_proxy_and_mount() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Bubblewrap,
         &fixture.brokk_exe,
         &host,
@@ -1804,6 +1946,7 @@ fn unsafe_posture_ignores_keyring_forwarding() {
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
+        &fixture.scratch_tmp,
         Posture::Unsafe,
         &fixture.brokk_exe,
         &fixture.host(),
@@ -1827,6 +1970,7 @@ async fn real_bwrap_confines_writes_and_allows_stdout() {
     let tmp = tempfile::tempdir().unwrap();
     let workspace = tmp.path().join("workspace");
     let session_tmp = tmp.path().join("session");
+    let scratch = tmp.path().join("scratch");
     let extras = tmp.path().join("extras");
     let outside = tmp.path().join("outside.txt");
     fs::create_dir_all(&workspace).unwrap();
@@ -1845,6 +1989,7 @@ async fn real_bwrap_confines_writes_and_allows_stdout() {
         &config,
         &workspace,
         &session_tmp,
+        &scratch,
         Posture::Bubblewrap,
         &brokk_exe,
     )
@@ -1857,6 +2002,7 @@ async fn real_bwrap_confines_writes_and_allows_stdout() {
              test -x '{SANDBOX_BROKK_EXE}' && command -v brokk && echo brokk-reachable\n\
              echo inside > inside.txt\n\
              echo extra > '{extras_quoted}/extra.txt'\n\
+             echo short > {SANDBOX_TMP}/sandbox-tmp.txt && echo tmp-write-works\n\
              if echo nope > '{outside_quoted}' 2>/dev/null; then\n\
                echo outside-write-allowed; exit 7;\n\
              else\n\
@@ -1910,6 +2056,84 @@ async fn real_bwrap_confines_writes_and_allows_stdout() {
     assert!(workspace.join("inside.txt").is_file());
     assert!(extras.join("extra.txt").is_file());
     assert!(!outside.exists(), "outside path was writable: {outside:?}");
+    assert!(
+        fs::read_to_string(scratch.join("sandbox-tmp.txt"))
+            .unwrap()
+            .trim()
+            == "short",
+        "the sandbox's /tmp is not the host scratch dir: {stdout}"
+    );
+}
+
+/// End-to-end proof that a command hardcoding `/tmp` lands in the host scratch
+/// dir rather than the read-only host root, in both directions.
+#[tokio::test]
+async fn real_bwrap_writes_to_sandbox_tmp_land_in_the_host_scratch_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let session_tmp = tmp.path().join("session");
+    let scratch = tmp.path().join("scratch");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&session_tmp).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::write(scratch.join("pre-existing"), "host side\n").unwrap();
+
+    let sandbox = Sandbox::build(
+        &Config::default(),
+        &workspace,
+        &session_tmp,
+        &scratch,
+        Posture::Bubblewrap,
+        &std::env::current_exe().unwrap(),
+        &{
+            let mut host = HashMap::new();
+            host.insert(
+                OsString::from("PATH"),
+                std::env::var_os("PATH").unwrap_or_default(),
+            );
+            host
+        },
+    )
+    .unwrap();
+
+    let script = format!(
+        "cat {SANDBOX_TMP}/pre-existing; \
+         printf 'from-sandbox\\n' > {SANDBOX_TMP}/sandbox.txt; \
+         printf 'tmpdir=%s\\n' \"$TMPDIR\""
+    );
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        sandbox.command(&script).output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => panic!("failed to spawn bwrap: {error}"),
+        Err(_) => panic!("sandbox tmp smoke test timed out"),
+    };
+    let argv = sandbox.argv("true");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && userns_unavailable(&stderr) {
+        eprintln!("skipping sandbox tmp smoke test: user namespaces unavailable: {stderr}");
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "sandbox tmp smoke failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("host side") && stdout.contains("tmpdir=/tmp"),
+        "the sandbox did not see the host scratch dir or TMPDIR: {stdout}"
+    );
+    assert_eq!(env_value(&argv, "TMPDIR"), Some(SANDBOX_TMP));
+    assert_eq!(
+        fs::read_to_string(scratch.join("sandbox.txt")).unwrap(),
+        "from-sandbox\n",
+        "the sandbox wrote somewhere other than the host scratch dir"
+    );
 }
 
 #[tokio::test]
@@ -1917,6 +2141,7 @@ async fn real_bwrap_forwarded_ssh_agent_socket_accepts_a_connection() {
     let tmp = tempfile::tempdir().unwrap();
     let workspace = tmp.path().join("workspace");
     let session_tmp = tmp.path().join("session");
+    let scratch = tmp.path().join("scratch");
     fs::create_dir_all(&workspace).unwrap();
     fs::create_dir_all(&session_tmp).unwrap();
 
@@ -1953,6 +2178,7 @@ async fn real_bwrap_forwarded_ssh_agent_socket_accepts_a_connection() {
         &config,
         &workspace,
         &session_tmp,
+        &scratch,
         Posture::Bubblewrap,
         &brokk_exe,
         &host,

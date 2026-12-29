@@ -17,7 +17,7 @@ use crate::ctl::methods::delegate_ctl;
 use crate::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle};
 use crate::instructions::InstructionSet;
 use crate::sandbox::{Posture, Sandbox};
-use crate::session::Session;
+use crate::session::{Session, TMP_DIR_NAME};
 use crate::skills::SkillLoader;
 
 /// Builds the base ctl handler for a subagent's own session.
@@ -69,6 +69,9 @@ pub struct SpawnedSubagent {
     pub name: String,
     pub role: String,
     pub session_dir: PathBuf,
+    /// Host directory the job's sandbox binds at `/tmp`; the caller's session
+    /// scratch dir, shared by every subagent of that session.
+    pub tmp_dir: PathBuf,
 }
 
 /// A spawn notification handed to the TUI so it can create a tab and hook the
@@ -110,6 +113,10 @@ pub struct SubagentManagerParams {
     /// Shared configuration (provider/model, turn cap, sandbox extras).
     pub config: Arc<std::sync::RwLock<Config>>,
     pub workspace: PathBuf,
+    /// Main session's directory: the host source of every subagent's `/tmp`, so
+    /// concurrent agents share one scratch tree. The subagent's own session dir
+    /// still holds its transcript, socket, and context file.
+    pub parent_session_dir: PathBuf,
     /// Session-wide sandbox posture.
     pub posture: Posture,
     /// `AGENTS.md` instruction set used when rendering subagent prompts.
@@ -147,6 +154,9 @@ struct Job {
     role: String,
     prompt: String,
     session: Session,
+    /// Held for the job's lifetime: it owns the `/tmp` source and, when keyring
+    /// forwarding is on, the D-Bus proxy socket bound into the sandbox.
+    sandbox: Mutex<Sandbox>,
     started: Instant,
     state: Mutex<JobStateData>,
     finished: watch::Sender<bool>,
@@ -245,10 +255,15 @@ impl SubagentManager {
         }
         .map_err(|error| CtlError::method(format!("cannot create subagent session: {error}")))?;
 
+        // The `/tmp` source is the parent's scratch dir, not the subagent's own
+        // session: the main agent and its subagents hand files to each other
+        // through one tree, while the subagent keeps its own session dir for
+        // transcript, socket, and context file.
         let sandbox = Sandbox::with_posture(
             &config,
             &self.params.workspace,
             session.dir(),
+            &self.params.parent_session_dir.join(TMP_DIR_NAME),
             self.params.posture,
         )
         .and_then(|sandbox| sandbox.with_socket_override(&session.socket_path()))
@@ -287,7 +302,7 @@ impl SubagentManager {
         let runtime = AgentRuntime::new(
             AgentParams {
                 provider_factory: self.params.provider_factory.clone(),
-                sandbox: Arc::new(sandbox),
+                sandbox: Arc::new(sandbox.clone()),
                 session: session.clone(),
                 config: frozen_config,
                 initial_context,
@@ -314,6 +329,7 @@ impl SubagentManager {
             role: role.clone(),
             prompt,
             session: session.clone(),
+            sandbox: Mutex::new(sandbox),
             started: Instant::now(),
             state: Mutex::new(JobStateData {
                 state: JobState::Running,
@@ -349,12 +365,25 @@ impl SubagentManager {
             forward_job(job_id, job, events, join, ctl, event_tx).await;
         });
 
+        let tmp_dir = self.params.parent_session_dir.join(TMP_DIR_NAME);
         Ok(SpawnedSubagent {
             id,
             name,
             role,
             session_dir: session.dir().to_path_buf(),
+            tmp_dir,
         })
+    }
+
+    /// The running job's sandbox, for diagnostics and tests that must inspect
+    /// what a job was launched with.
+    pub fn sandbox(&self, id: &str) -> CtlResult<Sandbox> {
+        let job = self.job(id)?;
+        let sandbox = job
+            .sandbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(sandbox.clone())
     }
 
     /// Blocks until `id` finishes and returns its final answer.

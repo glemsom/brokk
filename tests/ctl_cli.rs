@@ -399,6 +399,7 @@ impl SkillFixture {
             &config,
             &self.workspace,
             self.session.dir(),
+            &self.session.tmp_dir(),
             Posture::Unsafe,
             &std::env::current_exe().unwrap(),
         )

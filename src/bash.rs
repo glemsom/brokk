@@ -486,8 +486,15 @@ mod tests {
             let session = Session::create_in(&sessions).unwrap();
             let config = Config::default();
             let exe = std::env::current_exe().unwrap();
-            let sandbox =
-                Sandbox::with_brokk_exe(&config, &workspace, session.dir(), posture, &exe).unwrap();
+            let sandbox = Sandbox::with_brokk_exe(
+                &config,
+                &workspace,
+                session.dir(),
+                &session.tmp_dir(),
+                posture,
+                &exe,
+            )
+            .unwrap();
             Self {
                 _tmp: tmp,
                 workspace,
@@ -885,8 +892,10 @@ mod tests {
         );
     }
 
+    /// The unsafe posture applies no bind, so `/tmp` is the host's real `/tmp`; the
+    /// variable still names the short path, because tools branch on its shape.
     #[tokio::test]
-    async fn working_directory_is_the_workspace_and_temp_env_is_the_session() {
+    async fn working_directory_is_the_workspace_and_temp_env_is_the_short_tmp() {
         let fixture = Fixture::new(Posture::Unsafe);
 
         let outcome = fixture
@@ -896,13 +905,7 @@ mod tests {
         assert!(outcome
             .output
             .contains(&fixture.workspace.to_string_lossy().into_owned()));
-        assert!(
-            outcome
-                .output
-                .contains(&format!("tmp={}", fixture.session.dir().display())),
-            "{:?}",
-            outcome.output
-        );
+        assert!(outcome.output.contains("tmp=/tmp"), "{:?}", outcome.output);
     }
 
     #[tokio::test]
@@ -1027,13 +1030,7 @@ mod tests {
             "{:?}",
             outcome.output
         );
-        assert!(
-            outcome
-                .output
-                .contains(&format!("tmp={}", fixture.session.dir().display())),
-            "{:?}",
-            outcome.output
-        );
+        assert!(outcome.output.contains("tmp=/tmp"), "{:?}", outcome.output);
         assert!(outcome.output.contains("ok"));
     }
 
