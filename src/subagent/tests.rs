@@ -28,6 +28,8 @@ fn empty_skill_loader(workspace: &std::path::Path) -> Arc<RwLock<SkillLoader>> {
 struct Harness {
     _tmp: tempfile::TempDir,
     workspace: PathBuf,
+    /// Main session's dir; the host source of every subagent's `/tmp`.
+    parent_session_dir: PathBuf,
     config: Arc<RwLock<Config>>,
     base: Arc<MockBase>,
     manager: Arc<SubagentManager>,
@@ -46,6 +48,15 @@ impl Harness {
             },
             ..Default::default()
         }));
+        let parent_session_dir = Session::create_in(&tmp.path().join("parent-sessions"))
+            .unwrap()
+            .dir()
+            .to_path_buf();
+        std::fs::write(
+            parent_session_dir.join(TMP_DIR_NAME).join("shared"),
+            "host\n",
+        )
+        .unwrap();
         let base = MockBase::new();
         let (event_tx, events) = mpsc::unbounded_channel();
         let factory: ProviderFactory = Arc::new(move |_config, _session| Ok(provider.clone()));
@@ -55,6 +66,7 @@ impl Harness {
             provider_factory: factory,
             config: config.clone(),
             workspace: workspace.clone(),
+            parent_session_dir: parent_session_dir.clone(),
             posture: Posture::Unsafe,
             instructions: InstructionSet::default(),
             skills: empty_skill_loader(&workspace),
@@ -67,6 +79,7 @@ impl Harness {
         Self {
             _tmp: tmp,
             workspace,
+            parent_session_dir,
             config,
             base,
             manager,
@@ -82,6 +95,35 @@ impl Harness {
             }
         }
     }
+}
+
+/// A subagent's `/tmp` is the main session's scratch dir: files handed over
+/// through `/tmp` land in one tree the main agent can read, while the subagent's
+/// own session dir stays its private transcript/socket/context home.
+#[tokio::test]
+async fn a_subagent_tmp_is_the_main_sessions_scratch_dir() {
+    let harness = Harness::new(Arc::new(DoneProvider));
+
+    let spawned = harness
+        .manager
+        .spawn("write a file".to_string(), None)
+        .unwrap();
+
+    let expected = harness.parent_session_dir.join(TMP_DIR_NAME);
+    assert_eq!(spawned.tmp_dir, expected);
+    assert_ne!(
+        spawned.session_dir.parent(),
+        Some(expected.as_path()),
+        "the subagent session must not be the scratch source"
+    );
+    assert!(
+        expected.join("shared").is_file(),
+        "the scratch dir lost the file the main session wrote: {expected:?}"
+    );
+
+    let sandbox = harness.manager.sandbox(&spawned.id).unwrap();
+    assert_eq!(sandbox.tmp_source(), expected);
+    assert_eq!(sandbox.writable().session_tmp, spawned.session_dir);
 }
 
 /// Sends one delta, waits for the gate, then sends the final answer.
@@ -348,6 +390,7 @@ async fn subagent_skill_call_records_in_the_subagent_transcript_not_the_main_one
         provider_factory,
         config,
         workspace: workspace.clone(),
+        parent_session_dir: tmp.path().join("parent-session"),
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: empty_skill_loader(&workspace),
@@ -472,6 +515,7 @@ async fn subagent_config_is_frozen_at_spawn_time() {
         provider_factory,
         config: config.clone(),
         workspace: workspace.clone(),
+        parent_session_dir: tmp.path().join("parent-session"),
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: empty_skill_loader(&workspace),
@@ -853,6 +897,7 @@ async fn subagents_render_the_full_system_prompt() {
         provider_factory,
         config,
         workspace: workspace.clone(),
+        parent_session_dir: tmp.path().join("parent-session"),
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: empty_skill_loader(&workspace),
@@ -917,6 +962,7 @@ async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_h
         provider_factory,
         config,
         workspace: workspace.clone(),
+        parent_session_dir: tmp.path().join("parent-session"),
         posture: Posture::Unsafe,
         instructions: instructions.clone(),
         skills: empty_skill_loader(&workspace),
@@ -945,6 +991,7 @@ async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_h
         &parent_config,
         &workspace,
         parent_session.dir(),
+        parent_session.tmp_dir().as_path(),
         Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )
@@ -1039,6 +1086,7 @@ async fn each_subagent_runtime_has_its_own_editable_context_file() {
         &parent_config,
         &harness.workspace,
         parent_session.dir(),
+        parent_session.tmp_dir().as_path(),
         Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )
@@ -1231,6 +1279,7 @@ async fn newly_spawned_subagents_use_the_current_shared_catalog() {
         provider_factory,
         config,
         workspace,
+        parent_session_dir: tmp.path().join("parent-session"),
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: skills.clone(),
@@ -1335,6 +1384,7 @@ async fn subagent_initial_context_uses_current_mcp_catalog_snapshot() {
         provider_factory,
         config: Arc::new(RwLock::new(Config::default())),
         workspace: workspace.clone(),
+        parent_session_dir: tmp.path().join("parent-session"),
         posture: Posture::Unsafe,
         instructions: instructions.clone(),
         skills: skills.clone(),
@@ -1434,6 +1484,7 @@ async fn next_subagent_spawn_uses_refreshed_workspace_toggle_resolution() {
         provider_factory,
         config: config.clone(),
         workspace: workspace.clone(),
+        parent_session_dir: tmp.path().join("parent-session"),
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
         skills: empty_skill_loader(&workspace),

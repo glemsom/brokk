@@ -39,6 +39,7 @@ fn job_info(name: &str) -> SubagentTabInfo {
             &config,
             &workspace,
             session.dir(),
+            &session.tmp_dir(),
             Posture::Unsafe,
             &std::env::current_exe().unwrap(),
         )

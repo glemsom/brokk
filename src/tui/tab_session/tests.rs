@@ -968,6 +968,7 @@ fn spawned_subagent_session() -> (TabSession, CancellationToken) {
             &config,
             &workspace,
             session.dir(),
+            &session.tmp_dir(),
             Posture::Unsafe,
             &std::env::current_exe().unwrap(),
         )

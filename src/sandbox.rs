@@ -6,6 +6,11 @@
 //! [`WritablePaths`] is the single source of truth: the same paths feed the
 //! bwrap argv and [`Sandbox::describe_paths`], so the model-facing
 //! description cannot drift from enforcement.
+//!
+//! Writable binds normally shadow a host path with itself; `/tmp` is the one
+//! whose source is elsewhere, the parent session's scratch dir, so short
+//! hardcoded paths and a shared scratch tree work regardless of where the
+//! session dir lives on the host.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -48,6 +53,13 @@ pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
 /// Bound read-only on the `/run` tmpfs before the read-only remount; when
 /// keyring forwarding is on, `DBUS_SESSION_BUS_ADDRESS` names this path.
 pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
+
+/// Short in-sandbox scratch directory, bound writable onto a host directory.
+///
+/// Tools that hardcode `/tmp` are the point: the long UUID-named session path
+/// breaks tools with `sun_path` and path-length limits, so `/tmp` is the path
+/// both the temp environment variables and those tools get.
+pub const SANDBOX_TMP: &str = "/tmp";
 
 /// In-sandbox directory holding the shadow copy of the host `/etc/ssh`.
 ///
@@ -111,8 +123,9 @@ impl std::fmt::Display for Posture {
     }
 }
 
-/// The one writable-path set: workspace, session temp dir, and configured
-/// extras. Both bwrap argv and the model-facing description derive from it.
+/// The one writable-path set: workspace, session temp dir, configured extras,
+/// and the host directory behind the sandbox's `/tmp`. Both bwrap argv and the
+/// model-facing description derive from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WritablePaths {
     /// Folder Brokk was launched from; every `bash` call uses it as cwd.
@@ -121,20 +134,53 @@ pub struct WritablePaths {
     pub session_tmp: PathBuf,
     /// Extra paths the user configured as writable.
     pub extras: Vec<PathBuf>,
+    /// Host directory bound writable at [`SANDBOX_TMP`].
+    pub scratch: PathBuf,
 }
 
 impl WritablePaths {
-    /// All writable paths, workspace and session temp first, then extras.
+    /// Every writable path, workspace and session temp first, then extras. The
+    /// workspace is first because the emitter picks it as the cwd.
     pub fn all(&self) -> Vec<&Path> {
         let mut paths = vec![self.workspace.as_path(), self.session_tmp.as_path()];
         paths.extend(self.extras.iter().map(PathBuf::as_path));
         paths
     }
 
+    /// The writable bind list: every path shadowed with itself, then the
+    /// [`SANDBOX_TMP`] bind -- the one mount whose source is not its target.
+    ///
+    /// A configured writable path that already *is* `/tmp` keeps its own bind,
+    /// so the scratch dir never shadows a directory the user asked for, and the
+    /// target is never bound twice.
+    pub fn writable_mounts(&self) -> Vec<Mount> {
+        let mut mounts: Vec<Mount> = self
+            .all()
+            .into_iter()
+            .map(|path| Mount {
+                source: path.to_path_buf(),
+                target: path.to_path_buf(),
+                read_only: false,
+            })
+            .collect();
+        if !mounts
+            .iter()
+            .any(|mount| mount.target == Path::new(SANDBOX_TMP))
+        {
+            mounts.push(Mount {
+                source: self.scratch.clone(),
+                target: PathBuf::from(SANDBOX_TMP),
+                read_only: false,
+            });
+        }
+        mounts
+    }
+
     /// Human- and model-readable description of the writable set.
     ///
     /// This is the *only* model-facing description; argv construction uses
-    /// [`WritablePaths::all`] so enforcement and prose share one source.
+    /// [`WritablePaths::writable_mounts`] so enforcement and prose share one
+    /// source.
     pub fn describe(&self) -> String {
         let mut lines = vec![
             "Writable paths:".to_string(),
@@ -144,6 +190,10 @@ impl WritablePaths {
         for extra in &self.extras {
             lines.push(format!("- extra: {}", extra.display()));
         }
+        lines.push(format!(
+            "- scratch: {SANDBOX_TMP} (host: {})",
+            self.scratch.display()
+        ));
         lines.join("\n")
     }
 }
@@ -197,10 +247,18 @@ impl Sandbox {
     /// Builds a bubblewrap sandbox, failing closed if bwrap or the argv is
     /// invalid.
     pub fn new(config: &Config, workspace: &Path, session_tmp: &Path) -> Result<Self> {
-        Self::with_posture(config, workspace, session_tmp, Posture::Bubblewrap)
+        Self::with_posture(
+            config,
+            workspace,
+            session_tmp,
+            session_tmp,
+            Posture::Bubblewrap,
+        )
     }
 
-    /// Builds a sandbox with an explicit posture.
+    /// Builds a sandbox with an explicit posture. `tmp_source` is the host
+    /// directory behind `/tmp`; it is normally the parent session's scratch dir,
+    /// so concurrent agents share one scratch tree.
     ///
     /// `Posture::Unsafe` is selected by `--yolo-unsafe`; it does not require
     /// bwrap, but the startup boot check still verifies the host tools.
@@ -208,12 +266,21 @@ impl Sandbox {
         config: &Config,
         workspace: &Path,
         session_tmp: &Path,
+        tmp_source: &Path,
         posture: Posture,
     ) -> Result<Self> {
         let brokk_exe = std::env::current_exe()
             .map_err(|source| Error::other(format!("cannot locate brokk executable: {source}")))?;
         let host = std::env::vars_os().collect();
-        Self::build(config, workspace, session_tmp, posture, &brokk_exe, &host)
+        Self::build(
+            config,
+            workspace,
+            session_tmp,
+            tmp_source,
+            posture,
+            &brokk_exe,
+            &host,
+        )
     }
 
     /// Builds a sandbox with an injected Brokk executable path.
@@ -224,17 +291,27 @@ impl Sandbox {
         config: &Config,
         workspace: &Path,
         session_tmp: &Path,
+        tmp_source: &Path,
         posture: Posture,
         brokk_exe: &Path,
     ) -> Result<Self> {
         let host = std::env::vars_os().collect();
-        Self::build(config, workspace, session_tmp, posture, brokk_exe, &host)
+        Self::build(
+            config,
+            workspace,
+            session_tmp,
+            tmp_source,
+            posture,
+            brokk_exe,
+            &host,
+        )
     }
 
     fn build(
         config: &Config,
         workspace: &Path,
         session_tmp: &Path,
+        tmp_source: &Path,
         posture: Posture,
         brokk_exe: &Path,
         host: &HashMap<OsString, OsString>,
@@ -243,6 +320,7 @@ impl Sandbox {
             config,
             workspace,
             session_tmp,
+            tmp_source,
             posture,
             brokk_exe,
             host,
@@ -257,6 +335,7 @@ impl Sandbox {
         config: &Config,
         workspace: &Path,
         session_tmp: &Path,
+        tmp_source: &Path,
         posture: Posture,
         brokk_exe: &Path,
         host: &HashMap<OsString, OsString>,
@@ -264,6 +343,7 @@ impl Sandbox {
     ) -> Result<Self> {
         validate_path(workspace, "workspace")?;
         validate_path(session_tmp, "session temp directory")?;
+        validate_path(tmp_source, "sandbox tmp source directory")?;
         if !workspace.is_dir() {
             return Err(Error::other(format!(
                 "workspace is not a directory: {}",
@@ -274,6 +354,12 @@ impl Sandbox {
             Error::other(format!(
                 "failed to create session temp directory {}: {source}",
                 session_tmp.display()
+            ))
+        })?;
+        std::fs::create_dir_all(tmp_source).map_err(|source| {
+            Error::other(format!(
+                "failed to create the sandbox tmp source directory {}: {source}",
+                tmp_source.display()
             ))
         })?;
 
@@ -315,6 +401,7 @@ impl Sandbox {
             workspace: workspace.to_path_buf(),
             session_tmp: session_tmp.to_path_buf(),
             extras,
+            scratch: tmp_source.to_path_buf(),
         };
         // The unsafe posture inherits the host environment naturally; agent
         // and keyring forwarding are sandbox features and never apply there.
@@ -336,7 +423,6 @@ impl Sandbox {
         };
         let env = sandbox_env(
             &config.sandbox.env_allowlist,
-            &writable,
             host,
             ssh_forward.as_ref(),
             keyring_forward.as_ref(),
@@ -381,7 +467,8 @@ impl Sandbox {
     /// This is how subagents get their own escape-hatch socket: the main
     /// process environment may still point at the main session's socket, so the
     /// override is applied per sandbox rather than by mutating the host env.
-    /// Confinement, writable paths, and posture are unchanged.
+    /// Confinement, writable set, `/tmp` source, and posture are unchanged; a
+    /// clone of a live sandbox keeps that sandbox's `/tmp` source.
     pub fn with_socket_override(&self, socket: &Path) -> Result<Self> {
         validate_path(socket, "BROKK_SOCK")?;
         let mut sandbox = self.clone();
@@ -419,6 +506,12 @@ impl Sandbox {
 
     pub fn writable(&self) -> &WritablePaths {
         &self.writable
+    }
+
+    /// Host directory behind [`SANDBOX_TMP`], for callers that need to read or
+    /// write the same tree sandboxed commands use.
+    pub fn tmp_source(&self) -> &Path {
+        &self.writable.scratch
     }
 
     /// Model-facing description of the writable set.
@@ -535,13 +628,7 @@ impl Sandbox {
                 read_only: true,
             });
         }
-        for path in self.writable.all() {
-            mounts.push(Mount {
-                source: path.to_path_buf(),
-                target: path.to_path_buf(),
-                read_only: false,
-            });
-        }
+        mounts.extend(self.writable.writable_mounts());
         mounts
     }
 
@@ -568,14 +655,11 @@ impl Sandbox {
 
     /// Variables the child gets regardless of the host environment.
     fn forced_env(&self) -> Vec<(OsString, OsString)> {
+        // The unsafe posture applies no bind, so `/tmp` is the host's real
+        // `/tmp`: writable, and the short path hardcoded tools expect.
         let mut forced: Vec<(OsString, OsString)> = TEMP_ENV
             .iter()
-            .map(|name| {
-                (
-                    OsString::from(*name),
-                    self.writable.session_tmp.as_os_str().to_os_string(),
-                )
-            })
+            .map(|name| (OsString::from(*name), OsString::from(SANDBOX_TMP)))
             .collect();
         if let Some(socket) = &self.socket_override {
             forced.push((
@@ -804,7 +888,6 @@ fn validate_explicit_agent_socket(path: &Path) -> Result<()> {
 
 fn sandbox_env(
     allowlist: &[String],
-    writable: &WritablePaths,
     host: &HashMap<OsString, OsString>,
     ssh_forward: Option<&SshForward>,
     keyring_forward: Option<&KeyringForward>,
@@ -830,10 +913,7 @@ fn sandbox_env(
     }
     for name in TEMP_ENV {
         let key = OsStr::new(name);
-        env.push((
-            key.to_os_string(),
-            writable.session_tmp.as_os_str().to_os_string(),
-        ));
+        env.push((key.to_os_string(), OsString::from(SANDBOX_TMP)));
         seen.push(key.to_os_string());
     }
     // Forwarding pins SSH_AUTH_SOCK to the fixed sandbox path, ahead of the
@@ -975,7 +1055,8 @@ fn strip_prefix(dir: &Path, root: &Path) -> PathBuf {
 pub struct Mount {
     /// Host-side path.
     pub source: PathBuf,
-    /// In-sandbox path. Writable binds shadow a path with itself.
+    /// In-sandbox path. Equal to [`Self::source`] for every writable bind but
+    /// [`SANDBOX_TMP`], which carries a short fixed path.
     pub target: PathBuf,
     /// Whether the bind is read-only.
     pub read_only: bool,
@@ -1062,6 +1143,9 @@ fn bubblewrap_prefix(
     push(&mut args, "--remount-ro");
     push(&mut args, "/run");
 
+    // The writable group comes after the `/run` remount: `/tmp` is a plain
+    // bind onto the read-only root, so binding it inside the now-closed tmpfs
+    // would land in the wrong filesystem.
     push_mounts(&mut args, writable_mounts(mounts));
 
     push(&mut args, "--unshare-all");
@@ -1118,7 +1202,8 @@ fn on_run_tmpfs(mounts: &[Mount]) -> impl Iterator<Item = &Mount> {
         .filter(|mount| mount.read_only && mount.target.starts_with(RUN_BROKK_DIR))
 }
 
-/// Writable binds shadow each writable path with itself.
+/// Writable binds, in emitted order: the path-identical ones first, then the
+/// `/tmp` bind, whose source is not its target.
 fn writable_mounts(mounts: &[Mount]) -> impl Iterator<Item = &Mount> {
     mounts.iter().filter(|mount| !mount.read_only)
 }

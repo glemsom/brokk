@@ -1333,9 +1333,15 @@ mod tests {
                 ..Default::default()
             };
             let exe = std::env::current_exe().unwrap();
-            let sandbox =
-                Sandbox::with_brokk_exe(&config, &workspace, session.dir(), Posture::Unsafe, &exe)
-                    .unwrap();
+            let sandbox = Sandbox::with_brokk_exe(
+                &config,
+                &workspace,
+                session.dir(),
+                &session.tmp_dir(),
+                Posture::Unsafe,
+                &exe,
+            )
+            .unwrap();
             Self {
                 _tmp: tmp,
                 session,

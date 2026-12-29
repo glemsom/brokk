@@ -1782,6 +1782,7 @@ impl App {
                 &config,
                 &self.deps.workspace,
                 self.deps.session.dir(),
+                &self.deps.session.tmp_dir(),
                 posture,
             ) {
                 Ok(sandbox) => Some(sandbox),
