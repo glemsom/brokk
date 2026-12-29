@@ -787,6 +787,143 @@ fn temp_variables_point_at_the_short_sandbox_tmp() {
 }
 
 #[test]
+fn xdg_state_variables_point_into_the_short_sandbox_tmp() {
+    let fixture = Fixture::new();
+    let sandbox = fixture.sandbox(Posture::Bubblewrap);
+    let argv = sandbox.argv("true");
+
+    for (name, subdir, _) in XDG_ENV {
+        let expected = format!("{SANDBOX_XDG_ROOT}/{subdir}");
+        assert_eq!(
+            env_value(&argv, name),
+            Some(expected.as_str()),
+            "{name} must point into the sandbox scratch"
+        );
+        assert!(
+            fixture
+                .scratch_tmp
+                .join(HOST_XDG_ROOT)
+                .join(subdir)
+                .is_dir(),
+            "the host scratch dir for {name} was not created"
+        );
+    }
+}
+
+#[test]
+fn allowlisted_host_xdg_values_cannot_override_scratch_redirects() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config
+        .sandbox
+        .env_allowlist
+        .push("XDG_CACHE_HOME".to_string());
+    let mut host = fixture.host();
+    host.insert(
+        OsString::from("XDG_CACHE_HOME"),
+        OsString::from("/home/tester/.cache"),
+    );
+    let sandbox = Sandbox::build_with_etc_ssh(
+        &config,
+        &fixture.workspace,
+        &fixture.session_tmp,
+        &fixture.scratch_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &host,
+        &fixture.host_etc_ssh,
+    )
+    .unwrap();
+    let argv = sandbox.argv("true");
+
+    assert_eq!(
+        env_value(&argv, "XDG_CACHE_HOME"),
+        Some(format!("{SANDBOX_XDG_ROOT}/cache").as_str())
+    );
+}
+
+#[test]
+fn writable_home_xdg_dir_is_honored_instead_of_redirected() {
+    let fixture = Fixture::new();
+    let home = fixture._tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let cache = home.join(".cache");
+    let mut config = fixture.config.clone();
+    config.sandbox.extra_writable_paths.push(cache.clone());
+    let mut host = fixture.host();
+    host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
+    let sandbox = Sandbox::build_with_etc_ssh(
+        &config,
+        &fixture.workspace,
+        &fixture.session_tmp,
+        &fixture.scratch_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &host,
+        &fixture.host_etc_ssh,
+    )
+    .unwrap();
+    let argv = sandbox.argv("true");
+
+    // Unset host XDG_CACHE_HOME stays unset so tools fall back to the now
+    // writable `~/.cache`; the other XDG dirs are still redirected.
+    assert_eq!(env_value(&argv, "XDG_CACHE_HOME"), None);
+    assert_eq!(
+        env_value(&argv, "XDG_DATA_HOME"),
+        Some(format!("{SANDBOX_XDG_ROOT}/data").as_str())
+    );
+    assert_eq!(
+        env_value(&argv, "XDG_STATE_HOME"),
+        Some(format!("{SANDBOX_XDG_ROOT}/state").as_str())
+    );
+}
+
+#[test]
+fn explicit_host_xdg_value_under_a_writable_path_is_forwarded() {
+    let fixture = Fixture::new();
+    let custom = fixture._tmp.path().join("custom-cache");
+    let mut config = fixture.config.clone();
+    config.sandbox.extra_writable_paths.push(custom.clone());
+    let mut host = fixture.host();
+    host.insert(
+        OsString::from("XDG_CACHE_HOME"),
+        custom.as_os_str().to_os_string(),
+    );
+    let sandbox = Sandbox::build_with_etc_ssh(
+        &config,
+        &fixture.workspace,
+        &fixture.session_tmp,
+        &fixture.scratch_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &host,
+        &fixture.host_etc_ssh,
+    )
+    .unwrap();
+    let argv = sandbox.argv("true");
+
+    assert_eq!(
+        env_value(&argv, "XDG_CACHE_HOME"),
+        Some(custom.to_str().unwrap())
+    );
+}
+
+#[test]
+fn unsafe_posture_does_not_redirect_xdg() {
+    let fixture = Fixture::new();
+    let sandbox = fixture.sandbox(Posture::Unsafe);
+
+    for (name, _, _) in XDG_ENV {
+        let key = OsStr::new(name);
+        assert!(
+            !sandbox.env.iter().any(|(name, _)| name == key),
+            "unsafe posture must not force {name}"
+        );
+    }
+    assert!(!fixture.scratch_tmp.join(HOST_XDG_ROOT).exists());
+}
+
+#[test]
 fn empty_allowlist_name_and_missing_host_vars_add_nothing() {
     let fixture = Fixture::new();
     let mut config = fixture.config.clone();

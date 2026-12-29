@@ -282,6 +282,15 @@ sandbox receives a fixed base environment plus explicitly allowlisted names;
 Brokk's provider API keys and arbitrary host environment variables are not
 inherited. Network access is shared/unfiltered (`--share-net`).
 
+Because `$HOME` is read-only, Bubblewrap sessions point `XDG_DATA_HOME`,
+`XDG_CACHE_HOME`, and `XDG_STATE_HOME` at session-scoped writable directories
+under `/tmp/.brokk/xdg` (shared with subagents like the rest of `/tmp`). This
+keeps tools such as devbox working without widening host write access. If you
+add a host path covering one of those XDG directories to
+`sandbox.extra_writable_paths` — for example `~/.cache` to keep Cargo builds —
+Brokk honors it instead and leaves that variable pointing at the host path. The
+unsafe posture inherits the host environment unchanged.
+
 ### SSH agent
 
 `bash` commands do not reach your SSH agent unless you opt in:

@@ -10,6 +10,8 @@ You are a coding agent for GNU/Linux; get everything done by composing
 Workspace (cwd): `/home/user/project` · Branch: `feature/skills` · Date: `2026-12-12`
 
 `/tmp` is writable and short. `TMPDIR` (and `TEMP`/`TMP`) point at `/tmp`.
+`XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME` point under
+`/tmp/.brokk/xdg` when their host paths are not explicitly writable.
 Subagents spawned from this session share the same `/tmp`, so it is where you
 hand files to a subagent or receive them from one. `/tmp` contents are not
 guaranteed to persist beyond the run: durable artifacts belong in the workspace

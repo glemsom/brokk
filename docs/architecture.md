@@ -766,6 +766,18 @@ callers that care about a mount rather than a string read it structurally.
 Posture is session-wide. `with_socket_override` gives each subagent its own
 `BROKK_SOCK` while preserving the same confinement and writable set.
 
+Because `$HOME` is read-only in Bubblewrap, `prepare_xdg_env` forces
+`XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME` to session-scoped
+directories under `/tmp/.brokk/xdg` (created under the scratch source at
+construction), so XDG-aware tools like devbox write inside the existing `/tmp`
+bind instead of failing on `$HOME`. The redirect is forced ahead of the allowlist
+so host values cannot override it. A host XDG target that is covered by a
+writable path (workspace, session temp, or `extra_writable_paths`) is honored
+instead: that variable is not redirected, and an explicit host value is
+forwarded to the sandbox so tools use the path the user made writable (for
+example `~/.cache` for persistent Cargo builds). The unsafe posture does not
+redirect XDG variables; it inherits the host environment naturally.
+
 Keyring forwarding starts a scoped D-Bus proxy at sandbox construction; see the
 Keyring forwarding section below for the runtime and lifetime contract.
 

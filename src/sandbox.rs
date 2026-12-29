@@ -98,6 +98,25 @@ const BASE_ENV: &[&str] = &["PATH", "HOME", "USER", "LANG", "BROKK_SOCK"];
 /// Session-temp variables redirected into the sandbox.
 const TEMP_ENV: &[&str] = &["TMPDIR", "TEMP", "TMP"];
 
+/// In-sandbox root for the XDG state directories redirected into `/tmp`.
+///
+/// Tools following the XDG base-directory spec write under `$HOME/.local/*`
+/// and `$HOME/.cache`; the read-only home makes those writes fail. Redirecting
+/// the variables into the session scratch keeps the writes inside the existing
+/// writable `/tmp` without widening the host write scope.
+pub const SANDBOX_XDG_ROOT: &str = "/tmp/.brokk/xdg";
+
+/// Host path under [`SANDBOX_XDG_ROOT`] for the same subdirectory.
+const HOST_XDG_ROOT: &str = ".brokk/xdg";
+
+/// XDG state variables redirected to scratch when their host target is not
+/// explicitly writable: `(variable, scratch subdir, default relative to $HOME)`.
+const XDG_ENV: &[(&str, &str, &str)] = &[
+    ("XDG_DATA_HOME", "data", ".local/share"),
+    ("XDG_CACHE_HOME", "cache", ".cache"),
+    ("XDG_STATE_HOME", "state", ".local/state"),
+];
+
 /// Which execution posture the whole session uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Posture {
@@ -421,11 +440,16 @@ impl Sandbox {
             }
             None => None,
         };
+        let xdg_env = match posture {
+            Posture::Bubblewrap => prepare_xdg_env(&writable, host)?,
+            Posture::Unsafe => Vec::new(),
+        };
         let env = sandbox_env(
             &config.sandbox.env_allowlist,
             host,
             ssh_forward.as_ref(),
             keyring_forward.as_ref(),
+            &xdg_env,
         );
         let share_net = true;
 
@@ -886,11 +910,69 @@ fn validate_explicit_agent_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Forces XDG state variables into session scratch unless the host target is
+/// explicitly writable.
+///
+/// A user-configured writable path covering the host XDG directory (for
+/// example `~/.cache` for persistent Cargo builds) wins: that variable is not
+/// redirected, and an explicit host value is forwarded so the tool uses the
+/// path the user made writable.
+fn prepare_xdg_env(
+    writable: &WritablePaths,
+    host: &HashMap<OsString, OsString>,
+) -> Result<Vec<(OsString, OsString)>> {
+    let mut env = Vec::with_capacity(XDG_ENV.len());
+    let home = host
+        .get(OsStr::new("HOME"))
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+
+    for (name, subdir, default_rel) in XDG_ENV {
+        let configured = host
+            .get(OsStr::new(name))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let target = configured
+            .clone()
+            .or_else(|| home.as_ref().map(|home| home.join(default_rel)));
+
+        if let Some(target) = target.as_deref() {
+            if writable
+                .all()
+                .iter()
+                .any(|path| target == *path || target.starts_with(path))
+            {
+                if configured.is_some() {
+                    env.push((
+                        OsString::from(name),
+                        host.get(OsStr::new(name)).unwrap().clone(),
+                    ));
+                }
+                continue;
+            }
+        }
+
+        let host_dir = writable.scratch.join(HOST_XDG_ROOT).join(subdir);
+        std::fs::create_dir_all(&host_dir).map_err(|source| {
+            Error::other(format!(
+                "failed to create the sandbox XDG directory {}: {source}",
+                host_dir.display()
+            ))
+        })?;
+        env.push((
+            OsString::from(name),
+            OsString::from(format!("{SANDBOX_XDG_ROOT}/{subdir}")),
+        ));
+    }
+    Ok(env)
+}
+
 fn sandbox_env(
     allowlist: &[String],
     host: &HashMap<OsString, OsString>,
     ssh_forward: Option<&SshForward>,
     keyring_forward: Option<&KeyringForward>,
+    xdg_env: &[(OsString, OsString)],
 ) -> Vec<(OsString, OsString)> {
     let mut env = Vec::new();
     let mut seen: Vec<OsString> = Vec::new();
@@ -915,6 +997,10 @@ fn sandbox_env(
         let key = OsStr::new(name);
         env.push((key.to_os_string(), OsString::from(SANDBOX_TMP)));
         seen.push(key.to_os_string());
+    }
+    for (key, value) in xdg_env {
+        env.push((key.clone(), value.clone()));
+        seen.push(key.clone());
     }
     // Forwarding pins SSH_AUTH_SOCK to the fixed sandbox path, ahead of the
     // allowlist so an allowlisted host value can never override it.
