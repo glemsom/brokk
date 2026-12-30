@@ -66,8 +66,6 @@ pub enum TelemetryLayout {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProvenanceLayout {
     pub compact: bool,
-    /// Whether branch and workspace fit on one row in this layout's inner width.
-    pub merged: bool,
     pub guid_lines: Vec<String>,
     pub temp_lines: Vec<String>,
 }
@@ -75,28 +73,9 @@ pub struct ProvenanceLayout {
 impl ProvenanceLayout {
     /// Card height including the two border rows.
     fn height(&self) -> u16 {
-        let head = if self.merged { 1 } else { 2 };
-        let content = head + 1 + self.guid_lines.len() + 1 + self.temp_lines.len();
+        let content = 1 + self.guid_lines.len() + 1 + self.temp_lines.len();
         (content as u16).saturating_add(2)
     }
-}
-
-/// Fixed display width of the merged branch/workspace row's chrome:
-/// both glyphs and the separator.
-const MERGED_HEAD_WIDTH: u16 = 2 + 3 + 2;
-
-/// Slack the merged row keeps beyond both full values; narrower rails keep
-/// the two-row layout instead of truncating.
-const MERGED_MIN_VALUE_WIDTH: u16 = 2;
-
-/// Whether the merged branch/workspace row fits an inner width of `width`
-/// columns with the given values.
-fn merged_head_fits(branch: &str, workspace: &str, width: u16) -> bool {
-    width as usize
-        >= MERGED_HEAD_WIDTH as usize
-            + branch.width()
-            + workspace.width()
-            + 2 * MERGED_MIN_VALUE_WIDTH as usize
 }
 
 /// The trust rail's layout for one frame: the face reservation and every
@@ -181,8 +160,8 @@ pub struct TrustInfo {
     pub ssh_forwarding: bool,
     /// Whether the live sandbox exposes the scoped host keyring proxy.
     pub keyring_forwarding: bool,
-    pub workspace: PathBuf,
-    /// Git branch, or `—` when unavailable.
+    /// Git branch, or `—` when unavailable. Only the top bar's workspace chip
+    /// shows it; the SESSION card carries session facts alone.
     pub git_branch: String,
     /// `AGENTS.md` files loaded for this session:
     /// `(file name, source, truncated)`.
@@ -203,15 +182,6 @@ impl TrustInfo {
             CopyField::SessionGuid => self.telemetry.session_id.clone(),
             CopyField::SessionTemp => self.telemetry.session_dir.display().to_string(),
         }
-    }
-
-    /// The workspace's display name: its final path component, or the full
-    /// path when there is none (for example the filesystem root).
-    fn workspace_name(&self) -> String {
-        self.workspace
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.workspace.display().to_string())
     }
 
     /// Records the session's `AGENTS.md` files in the rail.
@@ -474,20 +444,17 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
     // when it fits with a separating gap, otherwise a single-line-per-value
     // card so both values and copy targets stay visible. Dropping the whole
     // card is the last resort.
-    const COMPACT_PROVENANCE_HEIGHT: u16 = 8;
+    const COMPACT_PROVENANCE_HEIGHT: u16 = 6;
     let inner_width = remaining.width.saturating_sub(2).max(1);
     let session_id = info.telemetry.session_id.clone();
     let temp = info.telemetry.session_dir.display().to_string();
-    let merged = merged_head_fits(&info.git_branch, &info.workspace_name(), inner_width);
     let full_provenance = ProvenanceLayout {
         compact: false,
-        merged,
         guid_lines: wrap_text(&session_id, inner_width),
         temp_lines: wrap_text(&temp, inner_width),
     };
     let compact_provenance = ProvenanceLayout {
         compact: true,
-        merged,
         guid_lines: vec![ellipsize(&session_id, inner_width)],
         temp_lines: vec![ellipsize(&temp, inner_width)],
     };
@@ -1202,15 +1169,6 @@ fn copy_row(
     (line, template)
 }
 
-/// Branch row prefix in the provenance card: like the workspace row, the glyph
-/// replaces the "Branch" label to keep the merged row narrow.
-const BRANCH_ICON: &str = "⑂ ";
-
-/// Workspace row prefix in the provenance card: the glyph replaces the label
-/// so the merged row stays narrow; the width reserved for the name is derived
-/// from it.
-const WORKSPACE_ICON: &str = "⌂ ";
-
 fn render_provenance(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1228,49 +1186,6 @@ fn render_provenance(
     let width = inner.width;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut templates: Vec<Option<(CopyField, u16)>> = Vec::new();
-
-    let workspace_name = info.workspace_name();
-    if layout.merged {
-        let branch_room = width.saturating_sub(
-            MERGED_HEAD_WIDTH + WORKSPACE_ICON.width() as u16 + workspace_name.width() as u16,
-        );
-        lines.push(Line::from(vec![
-            Span::styled(BRANCH_ICON, theme::accent()),
-            Span::styled(ellipsize(&info.git_branch, branch_room), theme::accent()),
-            Span::styled(" · ", theme::muted()),
-            Span::styled(WORKSPACE_ICON, theme::accent()),
-            Span::styled(
-                ellipsize(
-                    &workspace_name,
-                    width.saturating_sub(
-                        MERGED_HEAD_WIDTH
-                            + WORKSPACE_ICON.width() as u16
-                            + info.git_branch.width() as u16,
-                    ),
-                ),
-                theme::text(),
-            ),
-        ]));
-        templates.push(None);
-    } else {
-        lines.push(Line::from(vec![
-            Span::styled(BRANCH_ICON, theme::accent()),
-            Span::styled(info.git_branch.clone(), theme::accent()),
-        ]));
-        templates.push(None);
-
-        lines.push(Line::from(vec![
-            Span::styled(WORKSPACE_ICON, theme::accent()),
-            Span::styled(
-                ellipsize(
-                    &workspace_name,
-                    width.saturating_sub(WORKSPACE_ICON.width() as u16),
-                ),
-                theme::text(),
-            ),
-        ]));
-        templates.push(None);
-    }
 
     let (guid_label, guid_template) =
         copy_row("Session GUID", CopyField::SessionGuid, width, focused);

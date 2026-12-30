@@ -35,8 +35,6 @@ expression: text
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ SESSION ─────────────────╮│
-                                                  ││⑂ feat/trust-panel        ││
-                                                  ││⌂ project                 ││
                                                   ││Session GUID        [copy]││
                                                   ││0192c1c4-407a-7d91-a3e8-7c││
                                                   ││10f29bd401                ││
@@ -59,6 +57,8 @@ expression: text
                                                   ││review [U]                ││
                                                   ││                          ││
                                                   │╰──────────────────────────╯│
+                                                  │                            │
+                                                  │                            │
                                                   │                            │
                                                   │                            │
                                                   │                            │

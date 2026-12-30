@@ -23,7 +23,6 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                           │╰──────────────────────────╯│
                                                                                           │                            │
                                                                                           │╭ SESSION ─────────────────╮│
-                                                                                          ││⑂ main · ⌂ work           ││
                                                                                           ││Session GUID        [copy]││
                                                                                           ││018f0a2c-1234-7abc-9def-01││
                                                                                           ││23456789ab                ││
@@ -34,5 +33,6 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                           │╭ INSTRUCTIONS ────────────╮│
                                                                                           ││— no AGENTS.md loaded     ││
                                                                                           │╰──────────────────────────╯│
+                                                                                          │                            │
                                                                                           │                            │
                                                                                           ╰────────────────────────────╯

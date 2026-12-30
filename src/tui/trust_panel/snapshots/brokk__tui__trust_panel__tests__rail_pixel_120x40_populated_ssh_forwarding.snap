@@ -23,12 +23,14 @@ expression: "draw_pixel(&ssh_forwarding_populated(), 120, 40)"
                                                                                                                         
                                                                                                                         
                                                                                             ● SESSION                   
-                                                                                            ⑂ feat/trust-panel          
-                                                                                            ⌂ project                   
                                                                                             Session GUID        [copy]  
                                                                                             0192c1c4-407a-7d91-a3e8-7c  
                                                                                             10f29bd401                  
                                                                                             Temp Path           [copy]  
                                                                                             /home/user/.local/state/br  
                                                                                             okk/sessions/0192c1c4-407a  
-                                                                                            -7d91-a3e8-7c10f29bd401
+                                                                                            -7d91-a3e8-7c10f29bd401     
+                                                                                                                        
+                                                                                                                        
+                                                                                            ● INSTRUCTIONS              
+                                                                                            AGENTS.md [workspace]

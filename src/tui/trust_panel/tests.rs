@@ -11,7 +11,6 @@ fn info(posture: &str) -> TrustInfo {
         posture: posture.to_string(),
         ssh_forwarding: false,
         keyring_forwarding: false,
-        workspace: PathBuf::from("/work"),
         git_branch: "main".to_string(),
         instructions: Vec::new(),
         mcp_servers: Vec::new(),
@@ -39,7 +38,6 @@ fn info(posture: &str) -> TrustInfo {
 
 fn populated() -> TrustInfo {
     let mut info = info("bubblewrap");
-    info.workspace = PathBuf::from("/home/user/project");
     info.git_branch = "feat/trust-panel".to_string();
     info.telemetry.session_id = "0192c1c4-407a-7d91-a3e8-7c10f29bd401".to_string();
     info.telemetry.session_dir = PathBuf::from(
@@ -319,73 +317,15 @@ fn short_session_id_is_bounded_but_copy_uses_the_full_value() {
 }
 
 #[test]
-fn provenance_shows_the_workspace_name_next_to_the_branch() {
+fn provenance_keeps_only_session_facts() {
     let info = populated();
-    assert_eq!(info.workspace_name(), "project");
     let text = draw(&info, 120, 40);
-    let lines: Vec<&str> = text.lines().collect();
-    let branch = lines
-        .iter()
-        .position(|line| line.contains("\u{2442}"))
-        .unwrap_or_else(|| panic!("git branch row: {text}"));
+    assert!(text.contains("Session GUID"), "{text}");
+    assert!(text.contains("Temp Path"), "{text}");
     assert!(
-        lines[branch].contains("feat/trust-p"),
-        "branch row: {}",
-        lines[branch]
+        !text.contains("feat/trust-panel") && !text.contains("project"),
+        "the workspace and branch belong to the top bar, not the SESSION card: {text}"
     );
-    let workspace = lines
-        .get(branch + 1)
-        .unwrap_or_else(|| panic!("workspace row: {text}"));
-    assert!(workspace.contains("project"), "workspace name: {workspace}");
-}
-
-#[test]
-fn wide_rail_merges_branch_and_workspace_into_one_row() {
-    let info = populated();
-    // The rail clamps at 48 columns, so the inner width tops out at 44:
-    // 7 chrome + 16 branch + 7 workspace still leaves 14 columns of slack.
-    let text = draw(&info, 200, 40);
-    let lines: Vec<&str> = text.lines().collect();
-    let head = lines
-        .iter()
-        .position(|line| line.contains("\u{2442}"))
-        .unwrap_or_else(|| panic!("merged head row: {text}"));
-    assert!(
-        lines[head].contains("feat/trust-panel") && lines[head].contains("project"),
-        "merged row holds both values: {}",
-        lines[head]
-    );
-    assert!(
-        !lines[head + 1].contains("project"),
-        "the workspace value does not repeat on the next row: {}",
-        lines[head + 1]
-    );
-}
-
-#[test]
-fn narrow_rail_keeps_branch_and_workspace_on_separate_rows() {
-    let info = populated();
-    // Inner width is 28; the merged row would truncate both values, so the
-    // two-row layout survives.
-    let text = draw(&info, 120, 40);
-    let lines: Vec<&str> = text.lines().collect();
-    let head = lines
-        .iter()
-        .position(|line| line.contains("\u{2442}"))
-        .unwrap_or_else(|| panic!("branch row: {text}"));
-    assert!(
-        !lines[head].contains("project"),
-        "narrow head row drops the workspace value: {}",
-        lines[head]
-    );
-    assert!(lines[head + 1].contains("project"), "workspace row: {text}");
-}
-
-#[test]
-fn workspace_name_falls_back_to_the_full_path_without_a_final_component() {
-    let mut info = info("bubblewrap");
-    info.workspace = PathBuf::from("/");
-    assert_eq!(info.workspace_name(), "/");
 }
 
 #[test]
@@ -498,10 +438,8 @@ fn plan_keeps_full_provenance_inside_a_compact_rail() {
         .iter()
         .find(|card| card.key == KEY_PROVENANCE)
         .expect("mid rail keeps provenance");
-    // The freed telemetry row lets the full wrapped layout fit here; this rail
-    // is wide enough to merge the branch and workspace rows, so the card is a
-    // row shorter than its widest layout.
-    assert_eq!(provenance.rect.height, 9);
+    // The freed telemetry row lets the full wrapped layout fit here.
+    assert_eq!(provenance.rect.height, 8);
     let layout = rail.provenance.as_ref().expect("planned provenance");
     assert!(!layout.compact);
 
@@ -560,13 +498,13 @@ fn plan_compact_provenance_ellipsizes_to_one_line_each() {
     assert!(layout.compact);
     assert_eq!(layout.guid_lines.len(), 1);
     assert_eq!(layout.temp_lines.len(), 1);
-    assert_eq!(layout.height(), 8);
+    assert_eq!(layout.height(), 6);
     let card = rail
         .cards
         .iter()
         .find(|card| card.key == KEY_PROVENANCE)
         .expect("provenance card");
-    assert_eq!(card.rect.height, 8);
+    assert_eq!(card.rect.height, 6);
     assert_eq!(card.rect.height, layout.height());
 }
 
@@ -867,7 +805,7 @@ fn pixel_mode_drops_borders_and_keeps_values_in_place() {
                 .map(|byte| (row, line[..byte].chars().count()))
         })
     };
-    for needle in ["gpt-5", "\u{2442}", "deploy"] {
+    for needle in ["gpt-5", "deploy"] {
         assert_eq!(
             position(&text, needle),
             position(&pixel, needle),
