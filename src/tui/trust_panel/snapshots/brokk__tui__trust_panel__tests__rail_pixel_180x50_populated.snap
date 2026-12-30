@@ -42,6 +42,4 @@ expression: "draw_pixel(&populated(), 180, 50)"
                                                                                                                                                                                     
                                                                                                                                                                                     
                                                                                                                                          ● INSTRUCTIONS                             
-                                                                                                                                         AGENTS.md [W]                              
-                                                                                                                                                                                    
-                                                                                                                                         [U] user  [W] workspace
+                                                                                                                                         AGENTS.md [W]

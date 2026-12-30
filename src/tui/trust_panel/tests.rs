@@ -75,17 +75,6 @@ fn buffer_text(buffer: &Buffer) -> String {
     out
 }
 
-/// The legend a drawn rail carries, when it has one.
-///
-/// The rail's tags are terse by design, so a tall rail with a spare row
-/// spells them out; a mid or compact rail carries no legend rather than
-/// spending a card's row on the words.
-fn legend_of(text: &str) -> Option<String> {
-    let legend = "[U] user  [W] workspace";
-    let drawn = text.lines().any(|line| line.contains(legend));
-    drawn.then(|| legend.to_string())
-}
-
 /// The foreground of the tag painted after `needle` on the first row naming
 /// `row_needle`.
 ///
@@ -1104,28 +1093,6 @@ fn rail_snapshot_180x50_empty() {
 #[test]
 fn rail_snapshot_180x50_populated() {
     insta::assert_snapshot!("rail_180x50_populated", draw(&populated(), 180, 50));
-}
-
-#[test]
-fn rail_legend_shows_only_when_a_tall_rail_has_the_room() {
-    // A tall rail has slack the cards do not claim, so the legend fits.
-    let tall = draw(&populated(), 180, 50);
-    assert_eq!(
-        legend_of(&tall),
-        Some("[U] user  [W] workspace".to_string()),
-        "a tall rail with room to spare explains its tags: {tall}"
-    );
-
-    // Rails below the tall threshold carry no legend at all, whatever room
-    // they have left over.
-    for (width, height) in [(60, 16), (80, 20), (100, 24), (120, 32), (120, 38)] {
-        let rail = draw(&populated(), width, height);
-        assert_eq!(
-            legend_of(&rail),
-            None,
-            "a rail with no spare row carries no legend at {width}x{height}: {rail}"
-        );
-    }
 }
 
 fn mcp_entry(

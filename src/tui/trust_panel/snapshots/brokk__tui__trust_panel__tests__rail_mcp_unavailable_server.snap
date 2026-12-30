@@ -59,7 +59,7 @@ expression: text
                                                   ││review [U]                ││
                                                   ││                          ││
                                                   │╰──────────────────────────╯│
-                                                  │ [U] user  [W] workspace    │
+                                                  │                            │
                                                   │                            │
                                                   │                            │
                                                   │                            │

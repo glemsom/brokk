@@ -1863,7 +1863,8 @@ The TUI owns:
   `[user]` / `[workspace, untrusted]` labels), availability status or short
   unavailable reason, a shadowed-workspace marker on the winning user server,
   and an explicit unavailable workspace row when a user server wins a name
-  collision; the skills card lists that tab's invocations with U/W.
+  collision; the skills card lists that tab's invocations with `[U]`/`[W]`
+  provenance tags in the same healthy/warning accents.
   Posture, writable paths, project instructions, and MCP servers stay
   session-wide. Wide rails place the two gauges side by side; short rails fall
   back to inline meters.
@@ -3191,14 +3192,10 @@ cannot cover it.
   `unknown` before probing); a shadowed workspace collision adds
   `↳ shadows workspace, untrusted entry` under the winning user server and an
   explicit unavailable `[W]` row naming the shadowing user
-  server. Tall rails carry one muted legend line,
-  `[U] user  [W] workspace`, under the last card, on a row no card could spend
-  alone (a card would have taken the gap with it) or on the rail's own slack;
-  a rail with none carries no legend rather than clipping the words. The legend
-  is not a card, so no graphics-layer chrome key covers it. Rows
-  wrap within the card width. On a rail too short for both, the skills card
-  gives way before the MCP card, and no MCP card exists when the server list is
-  empty.
+  server. Rows wrap within the card width. On a rail too short for both, the
+  skills card gives way before the MCP card, and no MCP card exists when the
+  server list is empty. The rail does not spell out the tags in a legend;
+  README documents their meaning.
 
 ### Degradation matrix
 
