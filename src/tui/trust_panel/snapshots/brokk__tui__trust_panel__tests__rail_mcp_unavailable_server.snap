@@ -45,12 +45,12 @@ expression: text
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ INSTRUCTIONS ────────────╮│
-                                                  ││AGENTS.md [workspace]     ││
+                                                  ││AGENTS.md [W]             ││
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ MCP SERVERS ─────────────╮│
-                                                  ││broken [user] unavailable ││
-                                                  ││  — spawn failed: python3 ││
+                                                  ││broken [U] unavailable —  ││
+                                                  ││  spawn failed: python3   ││
                                                   ││  missing                 ││
                                                   │╰──────────────────────────╯│
                                                   │                            │
@@ -59,7 +59,7 @@ expression: text
                                                   ││review [U]                ││
                                                   ││                          ││
                                                   │╰──────────────────────────╯│
-                                                  │                            │
+                                                  │ [U] user  [W] workspace    │
                                                   │                            │
                                                   │                            │
                                                   │                            │

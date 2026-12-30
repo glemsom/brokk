@@ -75,6 +75,48 @@ fn buffer_text(buffer: &Buffer) -> String {
     out
 }
 
+/// The legend a drawn rail carries, when it has one.
+///
+/// The rail's tags are terse by design, so a tall rail with a spare row
+/// spells them out; a mid or compact rail carries no legend rather than
+/// spending a card's row on the words.
+fn legend_of(text: &str) -> Option<String> {
+    let legend = "[U] user  [W] workspace";
+    let drawn = text.lines().any(|line| line.contains(legend));
+    drawn.then(|| legend.to_string())
+}
+
+/// The foreground of the tag painted after `needle` on the first row naming
+/// `row_needle`.
+///
+/// The rail conveys trust by color rather than by the tag's word, so a test
+/// reads the tag's hue instead of matching the tag's text. `needle` is a byte
+/// offset into the drawn line; `draw` pads every line to the rail's width, so
+/// that offset is also a buffer column and the line's index is also the
+/// buffer's row.
+fn tag_fg_at(text: &str, buffer: &Buffer, row_needle: &str, needle: &str) -> Color {
+    let row = row_of(text, row_needle).expect("row is drawn");
+    let column = text
+        .lines()
+        .nth(row as usize)
+        .expect("row is drawn")
+        .find(needle)
+        .expect("row names what the test looked up");
+    // Scan forward for the tag's bracket rather than indexing it directly: the
+    // rail's own border shares the row and the card's content does not start
+    // at a fixed column.
+    (column as u16..buffer.area.width)
+        .find(|x| buffer[(*x, row)].symbol() == "[")
+        .map(|x| buffer[(x + 1, row)].fg)
+        .unwrap_or(Color::Reset)
+}
+
+fn row_of(text: &str, needle: &str) -> Option<u16> {
+    text.lines()
+        .position(|line| line.contains(needle))
+        .map(|index| index as u16)
+}
+
 fn draw(info: &TrustInfo, width: u16, height: u16) -> String {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -86,6 +128,19 @@ fn draw(info: &TrustInfo, width: u16, height: u16) -> String {
         })
         .unwrap();
     buffer_text(terminal.backend().buffer())
+}
+
+fn draw_buffer(info: &TrustInfo, width: u16, height: u16) -> Buffer {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = super::super::layout(frame.area(), 2).trust;
+            let rail = plan(area, info);
+            render(frame, &rail, info, None, false);
+        })
+        .unwrap();
+    terminal.backend().buffer().clone()
 }
 
 #[test]
@@ -712,10 +767,23 @@ fn the_instructions_card_names_each_loaded_file_and_its_trust() {
     assert!(text.contains("AGENTS.md"), "{text}");
     assert!(text.contains("CLAUDE.md"), "{text}");
     assert!(
-        text.contains("[user]") && text.contains("[workspace]"),
-        "each file carries its source: {text}"
+        text.contains("[U]") && text.contains("[W]"),
+        "each file carries its single-letter rail tag: {text}"
     );
     assert!(text.contains("(capped)"), "a capped file says so: {text}");
+    // Trust is carried by color, not by the tag's word: each file's tag is
+    // painted in its own hue.
+    let buffer = draw_buffer(&info, 180, 70);
+    assert_eq!(
+        tag_fg_at(&text, &buffer, "AGENTS.md", "AGENTS.md"),
+        theme::HEALTHY,
+        "the user file's tag is healthy green: {text}"
+    );
+    assert_eq!(
+        tag_fg_at(&text, &buffer, "CLAUDE.md", "CLAUDE.md"),
+        theme::WARN,
+        "the workspace file's tag is warning amber: {text}"
+    );
     assert!(
         rail.cards.iter().any(|card| card.key == KEY_INSTRUCTIONS),
         "the section is exposed to the shell"
@@ -1038,6 +1106,28 @@ fn rail_snapshot_180x50_populated() {
     insta::assert_snapshot!("rail_180x50_populated", draw(&populated(), 180, 50));
 }
 
+#[test]
+fn rail_legend_shows_only_when_a_tall_rail_has_the_room() {
+    // A tall rail has slack the cards do not claim, so the legend fits.
+    let tall = draw(&populated(), 180, 50);
+    assert_eq!(
+        legend_of(&tall),
+        Some("[U] user  [W] workspace".to_string()),
+        "a tall rail with room to spare explains its tags: {tall}"
+    );
+
+    // Rails below the tall threshold carry no legend at all, whatever room
+    // they have left over.
+    for (width, height) in [(60, 16), (80, 20), (100, 24), (120, 32), (120, 38)] {
+        let rail = draw(&populated(), width, height);
+        assert_eq!(
+            legend_of(&rail),
+            None,
+            "a rail with no spare row carries no legend at {width}x{height}: {rail}"
+        );
+    }
+}
+
 fn mcp_entry(
     name: &str,
     provenance: McpProvenance,
@@ -1069,7 +1159,7 @@ fn rail_snapshot_mcp_user_server_available() {
     let text = draw(&info, 80, 70);
     assert!(text.contains("MCP SERVERS"), "{text}");
     assert!(text.contains("docs"), "{text}");
-    assert!(text.contains("[user]"), "{text}");
+    assert!(text.contains("[U]"), "{text}");
     assert!(text.contains("available"), "{text}");
     insta::assert_snapshot!("rail_mcp_user_server_available", text);
 }
@@ -1085,7 +1175,7 @@ fn rail_snapshot_mcp_workspace_server_available() {
     let text = draw(&info, 80, 70);
     assert!(text.contains("MCP SERVERS"), "{text}");
     assert!(text.contains("team"), "{text}");
-    assert!(text.contains("workspace, untrusted"), "{text}");
+    assert!(text.contains("[W]"), "{text}");
     assert!(text.contains("available"), "{text}");
     insta::assert_snapshot!("rail_mcp_workspace_server_available", text);
 }
@@ -1133,12 +1223,16 @@ fn rail_snapshot_mcp_shadowed_workspace_collision() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(text.contains("MCP SERVERS"), "{text}");
-    assert!(flat.contains("team [user] available"), "{text}");
+    assert!(flat.contains("team [U] available"), "{text}");
     assert!(
         flat.contains("shadows workspace, untrusted entry"),
         "{text}"
     );
-    assert!(flat.contains("[workspace, untrusted]"), "{text}");
+    assert!(flat.contains("[W]"), "{text}");
+    assert!(
+        !flat.contains("[user]") && !flat.contains("[workspace]"),
+        "the rail carries tags, not the CLI's full labels: {text}"
+    );
     assert!(
         flat.contains("shadowed by user-configured server `team`"),
         "{text}"
@@ -1159,10 +1253,7 @@ fn rail_snapshot_mcp_shadowed_collision_wide() {
         flat.contains("↳ shadows workspace, untrusted entry"),
         "{text}"
     );
-    assert!(
-        flat.contains("team [workspace, untrusted] unavailable"),
-        "{text}"
-    );
+    assert!(flat.contains("team [W] unavailable"), "{text}");
     assert!(
         flat.contains("shadowed by user-configured server `team`"),
         "{text}"

@@ -39,6 +39,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::prompt::empty_catalog;
+use crate::provenance::Provenance;
 use crate::session::{Session, SkillActivations, TranscriptEvent};
 
 /// The maximum skill name length in characters (Agent Skills rule).
@@ -100,6 +101,15 @@ impl SkillSource {
             Self::User => "user",
             Self::Workspace => "workspace",
             Self::Builtin => "builtin",
+        }
+    }
+
+    /// The shared rail vocabulary this source belongs to. Builtin content is
+    /// embedded in the binary, so it is not repository content.
+    pub fn provenance(self) -> Provenance {
+        match self {
+            Self::Workspace => Provenance::Workspace,
+            Self::User | Self::Builtin => Provenance::User,
         }
     }
 }

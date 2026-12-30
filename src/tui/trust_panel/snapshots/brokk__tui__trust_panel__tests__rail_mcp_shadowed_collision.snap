@@ -45,18 +45,17 @@ expression: text
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ INSTRUCTIONS ────────────╮│
-                                                  ││AGENTS.md [workspace]     ││
+                                                  ││AGENTS.md [W]             ││
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ MCP SERVERS ─────────────╮│
-                                                  ││team [user] available     ││
+                                                  ││team [U] available        ││
                                                   ││↳ shadows workspace,      ││
                                                   ││    untrusted entry       ││
-                                                  ││team                      ││
-                                                  ││  [workspace, untrusted]  ││
-                                                  ││  unavailable — shadowed  ││
-                                                  ││  by user-configured      ││
-                                                  ││  server `team`           ││
+                                                  ││team [W] unavailable —    ││
+                                                  ││  shadowed by             ││
+                                                  ││  user-configured server  ││
+                                                  ││  `team`                  ││
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ SKILLS INVOKED ──────────╮│
@@ -64,5 +63,6 @@ expression: text
                                                   ││review [U]                ││
                                                   ││                          ││
                                                   │╰──────────────────────────╯│
+                                                  │ [U] user  [W] workspace    │
                                                   │                            │
                                                   ╰────────────────────────────╯

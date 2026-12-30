@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod meter;
 pub mod pricing;
 pub mod prompt;
+pub mod provenance;
 pub mod provider;
 pub mod sandbox;
 pub mod session;

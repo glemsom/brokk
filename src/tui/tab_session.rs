@@ -18,6 +18,7 @@ use super::transcript::{tool_block_body, tool_call_failed, RetryCall, ToolCard};
 use crate::agent::{AgentEvent, AgentRuntime, INTERRUPTED_NOTICE};
 use crate::attachment::{self, Attachment};
 use crate::bash::BashOutcome;
+use crate::provenance::Provenance;
 use crate::provider::{Usage, UsagePurpose};
 use crate::subagent::{JobState, SubagentTabInfo};
 
@@ -258,15 +259,7 @@ pub fn record_skill(skills: &mut Vec<(String, char)>, name: impl Into<String>, s
 }
 
 pub fn source_marker(source: &str) -> char {
-    match source.trim().to_ascii_lowercase().as_str() {
-        "workspace" | "w" => 'W',
-        "user" | "u" => 'U',
-        other => other
-            .chars()
-            .next()
-            .map(|ch| ch.to_ascii_uppercase())
-            .unwrap_or('?'),
-    }
+    Provenance::from_source(source).marker()
 }
 
 /// Owned telemetry snapshot and formatting for one agent tab.

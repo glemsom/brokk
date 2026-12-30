@@ -6,6 +6,8 @@ use std::fmt;
 
 use serde_json::{json, Value};
 
+use crate::provenance::Provenance;
+
 /// Maximum bytes of the rendered `MCP servers` section in the initial context.
 pub const MAX_CATALOG_BYTES: usize = 4096;
 /// Fixed character cap for one-line tool descriptions in the catalog.
@@ -39,6 +41,15 @@ impl McpProvenance {
         match self {
             Self::User => "user",
             Self::Workspace => "workspace, untrusted",
+        }
+    }
+
+    /// The shared rail vocabulary; the rail conveys trust by color, so the
+    /// label's "untrusted" suffix stays off the rail tag.
+    pub fn provenance(self) -> Provenance {
+        match self {
+            Self::User => Provenance::User,
+            Self::Workspace => Provenance::Workspace,
         }
     }
 }

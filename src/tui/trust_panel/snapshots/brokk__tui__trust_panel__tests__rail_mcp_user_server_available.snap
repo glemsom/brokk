@@ -45,11 +45,11 @@ expression: text
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ INSTRUCTIONS ────────────╮│
-                                                  ││AGENTS.md [workspace]     ││
+                                                  ││AGENTS.md [W]             ││
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ MCP SERVERS ─────────────╮│
-                                                  ││docs [user] available     ││
+                                                  ││docs [U] available        ││
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ SKILLS INVOKED ──────────╮│
@@ -57,7 +57,7 @@ expression: text
                                                   ││review [U]                ││
                                                   ││                          ││
                                                   │╰──────────────────────────╯│
-                                                  │                            │
+                                                  │ [U] user  [W] workspace    │
                                                   │                            │
                                                   │                            │
                                                   │                            │

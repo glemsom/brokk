@@ -92,6 +92,9 @@ pub struct RailPlan {
     pub telemetry_layout: TelemetryLayout,
     /// Planned provenance content, when the provenance card is present.
     pub provenance: Option<ProvenanceLayout>,
+    /// Spare row for the provenance legend, when a tall rail has one left.
+    /// Not a card: it has no chrome and is not exposed to the graphics layer.
+    pub legend: Option<Rect>,
 }
 
 impl RailPlan {
@@ -548,6 +551,14 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
         });
     }
 
+    // The legend explains the rail tags, so it borrows whatever a tall rail
+    // has left over: a card row that no card could spend alone (a card would
+    // have taken the gap with it) or the rail's own slack. It is placed last,
+    // so dropping it costs no card a row.
+    if size == RailSize::Tall && remaining.height >= 1 {
+        plan.legend = Some(take(&mut remaining, 1));
+    }
+
     plan
 }
 
@@ -613,6 +624,16 @@ pub fn render(
     }
     if let Some(area) = plan.card(KEY_SKILLS) {
         render_skills(frame, area, info, pixel_chrome);
+    }
+    if let Some(area) = plan.legend {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw(" "),
+                Span::styled("[U] user  [W] workspace", theme::muted()),
+            ]))
+            .style(Style::default().bg(theme::PANEL)),
+            area,
+        );
     }
 
     copies
@@ -1256,7 +1277,7 @@ fn render_instructions(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixe
             };
             let mut spans = vec![
                 Span::styled(format!("{name} "), theme::text()),
-                Span::styled(format!("[{}]", source.as_str()), style),
+                Span::styled(format!("[{}]", source.provenance().marker()), style),
             ];
             if *truncated {
                 spans.push(Span::styled(" (capped)", theme::muted()));
@@ -1332,7 +1353,7 @@ fn mcp_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
                 style: theme::text(),
             },
             StyledWord {
-                text: format!("[{}]", server.provenance.label()),
+                text: format!("[{}]", server.provenance.provenance().marker()),
                 style: provenance_style,
             },
         ];

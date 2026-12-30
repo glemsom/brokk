@@ -1859,7 +1859,8 @@ The TUI owns:
   rendered); provenance shows the tab's own
   session GUID/temp with copy affordances alongside the shared workspace and git
   branch; the MCP servers card lists every configured/active server with its
-  `[user]` / `[workspace, untrusted]` provenance, availability status or short
+  `[U]`/`[W]` provenance tag (the CLI and JSON renderings keep the full
+  `[user]` / `[workspace, untrusted]` labels), availability status or short
   unavailable reason, a shadowed-workspace marker on the winning user server,
   and an explicit unavailable workspace row when a user server wins a name
   collision; the skills card lists that tab's invocations with U/W.
@@ -3174,16 +3175,21 @@ cannot cover it.
   explicit `No project instructions loaded.` line.
 - The trust rail exposes an `INSTRUCTIONS` card (`rail:instructions`, warning
   accent) above the MCP servers card and skills card, listing each loaded file
-  with its `[user]`/`[workspace]` source and a `(capped)` marker, or
+  with its `[U]`/`[W]` source tag — colored healthy green / warning amber —
+  and a `(capped)` marker, or
   `— no AGENTS.md loaded`.
 - The trust rail exposes an `MCP SERVERS` card (`rail:mcp`) above skills only
   when at least one MCP server is configured/active. Each row shows the server
-  name, provenance (`[user]` healthy/neutral, `[workspace, untrusted]` warning
+  name, provenance (`[U]` healthy/neutral, `[W]` warning
   accent), and availability (`available`, `unavailable — <reason>`, or
   `unknown` before probing); a shadowed workspace collision adds
   `↳ shadows workspace, untrusted entry` under the winning user server and an
-  explicit unavailable `[workspace, untrusted]` row naming the shadowing user
-  server. Rows
+  explicit unavailable `[W]` row naming the shadowing user
+  server. Tall rails carry one muted legend line,
+  `[U] user  [W] workspace`, under the last card, on a row no card could spend
+  alone (a card would have taken the gap with it) or on the rail's own slack;
+  a rail with none carries no legend rather than clipping the words. The legend
+  is not a card, so no graphics-layer chrome key covers it. Rows
   wrap within the card width. On a rail too short for both, the skills card
   gives way before the MCP card, and no MCP card exists when the server list is
   empty.

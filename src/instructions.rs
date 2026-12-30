@@ -22,6 +22,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::InstructionsConfig;
+use crate::provenance::Provenance;
 
 /// Per-file byte cap. Each file is capped independently so a large user file
 /// cannot crowd out the workspace file.
@@ -59,6 +60,14 @@ impl InstructionSource {
     /// Whether this source is repository content.
     pub fn is_untrusted(self) -> bool {
         matches!(self, Self::Workspace)
+    }
+
+    /// The shared rail vocabulary this source belongs to.
+    pub fn provenance(self) -> Provenance {
+        match self {
+            Self::User => Provenance::User,
+            Self::Workspace => Provenance::Workspace,
+        }
     }
 }
 
