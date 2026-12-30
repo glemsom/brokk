@@ -64,6 +64,7 @@ pub enum CtlMethod {
         body: String,
     },
 
+    /// Delegate a task to a background agent, or wait for/inspect one.
     Subagent {
         /// Spawn a subagent and print its job id.
         #[arg(long, conflicts_with_all = ["wait", "status"])]

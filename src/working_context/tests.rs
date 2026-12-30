@@ -537,6 +537,10 @@ fn harness_authored_system_notes_are_adopted_in_both_wire_formats() {
         let session = Session::create_in(tmp.path()).unwrap();
         let before = vec![
             ChatMessage::text(Role::User, "before"),
+            ChatMessage::text(
+                Role::System,
+                format!("{HARNESS_PREFIX} turn 2 | context 100/200 tokens (50%)"),
+            ),
             ChatMessage::text(Role::Assistant, "reply"),
         ];
         let mut context = working_context(before);
@@ -1286,7 +1290,6 @@ fn initial_load_adopted_without_last_good_reports_in_memory_before_and_loaded_af
     let codec = FakeCodec::chat();
     let edited = vec![
         ChatMessage::text(Role::User, "initial context"),
-        ChatMessage::text(Role::User, "curated question"),
         ChatMessage::text(Role::Assistant, "curated answer"),
     ];
     std::fs::write(
@@ -1302,10 +1305,10 @@ fn initial_load_adopted_without_last_good_reports_in_memory_before_and_loaded_af
     assert_eq!(outcome, EditOutcome::Adopted);
     assert_eq!(
         notice_messages(&session),
-        ["working context rewritten: 2 -> 3 messages"]
+        ["working context rewritten: 2 -> 2 messages"]
     );
     let history = resumed.conversation().snapshot();
-    assert_eq!(history.len(), 5, "tail and harness note are preserved");
+    assert_eq!(history.len(), 4, "tail and harness note are preserved");
 }
 
 #[test]
@@ -1664,7 +1667,6 @@ fn initial_load_adopted_edit_without_last_good_archives_in_memory_fallback() {
     let codec = FakeCodec::chat();
     let edited = vec![
         ChatMessage::text(Role::User, "initial context"),
-        ChatMessage::text(Role::User, "curated question"),
         ChatMessage::text(Role::Assistant, "curated answer"),
     ];
     std::fs::write(
@@ -2613,8 +2615,11 @@ fn successful_compaction_clears_pending_edit_state_and_promotes_last_good() {
     let tmp = tempfile::tempdir().unwrap();
     let session = Session::create_in(tmp.path()).unwrap();
     let codec = FakeCodec::chat();
-    let baseline = vec![compaction_history()[0].clone()];
-    let mut context = working_context(baseline);
+    let baseline = vec![
+        compaction_history()[0].clone(),
+        compaction_history()[2].clone(),
+    ];
+    let mut context = working_context(baseline.clone());
     context.sync(&session, &codec);
 
     let edited = compaction_history();
@@ -2631,7 +2636,7 @@ fn successful_compaction_clears_pending_edit_state_and_promotes_last_good() {
         codec
             .decode_context(&std::fs::read(session.context_last_good_path()).unwrap())
             .unwrap(),
-        vec![compaction_history()[0].clone()],
+        baseline,
         "adoption alone must not advance last-good"
     );
     let adoption_archives = archive_files(&session);
@@ -2640,7 +2645,7 @@ fn successful_compaction_clears_pending_edit_state_and_promotes_last_good() {
         codec
             .decode_context(&std::fs::read(&adoption_archives[0]).unwrap())
             .unwrap(),
-        vec![compaction_history()[0].clone()]
+        baseline
     );
     let adoption_archive = adoption_archives[0].clone();
     let before_compaction = context.conversation().snapshot();
@@ -3293,7 +3298,7 @@ fn planner_initial_load_without_last_good_falls_back_to_history() {
         Ok(decoded),
         true,
         &history,
-        0,
+        history.len(),
         0,
         None,
         false,
@@ -3389,16 +3394,12 @@ fn planner_mid_session_recovery_tail_starts_at_last_good() {
         ChatMessage::text(Role::User, "two"),
         ChatMessage::text(Role::User, "three"),
     ];
-    let decoded = vec![
-        ChatMessage::text(Role::User, "one"),
-        ChatMessage::text(Role::User, "two"),
-        ChatMessage::text(Role::User, "three curated"),
-    ];
+    let decoded = history.clone();
     let plan = plan_edit_adoption(planner_inputs(
         Ok(decoded),
         false,
         &history,
-        1,
+        history.len(),
         2,
         None,
         false,

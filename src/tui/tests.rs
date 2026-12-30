@@ -3296,7 +3296,13 @@ fn slash_opens_the_picker_and_enter_completes_the_skill_name() {
         AppAction::None
     );
     assert!(app.input.picker.open);
-    assert_eq!(app.input.picker.matches.len(), 1);
+    // The picker lists the builtin capability contracts alongside workspace
+    // skills; typing filters down to the one skill under test.
+    assert!(
+        app.input.picker.matches.len() > 1,
+        "builtins should be listed: {:?}",
+        app.input.picker.matches
+    );
 
     app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));

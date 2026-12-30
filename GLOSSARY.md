@@ -44,3 +44,20 @@ and its servers run without host environment inheritance or `${VAR}`
 expansion. A shadowed workspace entry stays visible as metadata on the winning
 user server and as an explicit unavailable `workspace, untrusted` entry in
 listings, the catalog, and the trust rail.
+
+## Builtin skill
+
+An embedded `SKILL.md` capability contract (`mcp`, `subagents`, `web-fetch`)
+shipped in the binary rather than scanned from a skills root. It is the
+`SkillSource::Builtin` provenance. Builtins document features the model cannot
+discover on its own, and three rules set them apart from scanned skills: neither
+root can shadow one, they lead the catalog and are exempt from its byte cap, and
+they stay listed and resolvable when `[skills] enabled` is off.
+
+## Capability contract
+
+A document describing how to use a host feature — subagents, MCP, web fetch, the
+`brokk ctl` escape hatches. Brokk reaches these two ways, deliberately: the
+system prompt carries the *intent* cue and the loading mechanism, while
+`brokk ctl --list` and builtin skill bodies carry the *detail*. Names,
+signatures, and arguments appear in exactly one of those places.

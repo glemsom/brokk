@@ -252,15 +252,19 @@ turn, applies terminal toggles live, and persists to `config.toml`.
 ## Working context and compaction
 
 Each session keeps an editable JSON working-context file at
-`<session>/context.json` in the active wire format. The model can rewrite it to
-keep the next turn focused, for example by dropping failed tool calls and dead
-ends. Brokk validates every edit before the next provider request:
+`<session>/context.json` in the active wire format (a `messages` array in chat
+format, `input` in responses). The model can edit it to keep the next turn
+focused, for example by dropping failed calls and dead ends; edits apply to the
+next request. Brokk validates every edit before the next provider request:
 
 - Valid edits replace earlier history while preserving items appended since the
-  last sync, and archive the replaced history before adopting.
+  last sync, keep user messages unchanged (none removed, rewritten, or added),
+  keep or drop existing `[harness]` system notes without adding new system
+  messages, prune assistant tool calls only together with their results, and
+  archive the replaced history before adopting.
 - Malformed, vision-disallowed, injected-system, or provenance-violating edits
-  are rejected: previous context is kept and the working file is rewritten so
-  the bad edit is not re-read.
+  — including unpaired tool calls or results — are rejected: previous context
+  is kept and the working file is rewritten so the bad edit is not re-read.
 - A provider rejection of an adopted edit restores the last-good snapshot and
   retries once.
 - If a corrupted working file is found on resume, Brokk restores last-good

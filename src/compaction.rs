@@ -30,7 +30,9 @@ concise Markdown summary with these headings:
 ## Artifacts and checkpoints
 ## Next steps
 
-Preserve concrete identifiers, paths, and decisions. Omit speculation and \
+Preserve concrete identifiers, paths, and decisions. Keep any activated skill \
+contract or harness capability contract intact, including exact command syntax; \
+it may be the only copy left. Omit speculation and \
 redundant detail.";
 
 /// Marker at the start of the single replacement summary message.

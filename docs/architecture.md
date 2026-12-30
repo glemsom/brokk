@@ -59,7 +59,8 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/provider/retry.rs` | transient-failure classifier and bounded backoff policy |
 | `src/provider/failure.rs` | pure failed-round recovery rule table (compaction, edit revert, tool-call repair, bounded backoff) consumed by the turn loop; async actions stay in `src/turn.rs` |
 | `src/prompt.rs`, `templates/` | versioned system prompt template |
-| `src/skills.rs` | skill loader, frontmatter, catalog, activation payload |
+| `templates/builtin-skills/` | embedded `SKILL.md` capability contracts (non-overwritable) |
+| `src/skills.rs` | skill loader, frontmatter, catalog, activation payload, embedded builtin skills |
 | `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
@@ -544,14 +545,18 @@ kept, a `[harness]` rejection note with the reason is appended, the conversation
 change counter advances, `ContextEditRejected` is recorded, and the working file
 is rewritten so the bad edit is not re-read. An injected-system edit is one
 whose decoded messages contain a `Role::System` message whose content does not
-start with `HARNESS_PREFIX` (`[harness]`); harness-authored system notes remain
-adoptable. Provenance checks run over the candidate post-adoption history
-(decoded edit plus the preserved tail): a rewrite may not drop user-role
-messages relative to the prior history (matched by content and multiplicity,
+start with `HARNESS_PREFIX` (`[harness]`); candidate system messages must be a
+sub-multiset of the prior baseline's system messages, so existing harness notes
+may be kept or dropped but new ones cannot be fabricated. Provenance checks run
+over the candidate post-adoption history (decoded edit plus the preserved tail):
+the candidate user-message multiset must equal the prior history's (matched by
+content and multiplicity; removals, rewrites, and additions are all rejected,
 with the rejection reason stating how many user messages would be lost without
-echoing their content), and every `Role::Tool` result must reference a `tool_call_id` whose
-matching assistant tool call precedes it (otherwise the reason names the
-orphaned tool results and call ids). On an initial load, the prior-history
+echoing their content), and tool pairing is symmetric: every `Role::Tool`
+result must reference a `tool_call_id` whose matching assistant tool call
+precedes it, and every assistant tool call must have a matching result
+(otherwise the reason names the orphaned tool results or unmatched calls and
+their call ids). On an initial load, the prior-history
 baseline is the decodable last-good snapshot plus the current-turn tail when
 available (falling back to the fresh in-memory conversation when last-good is
 missing or unusable), because the persisted prior user turns are not yet in
@@ -625,6 +630,13 @@ rewrites the working and last-good files through `sync`. The pure
 planner/serializer/validator/formatter
 stay in `src/compaction.rs`.
 
+Unlike the initial-context message, an activated skill body sits in history like
+any other message and can therefore be summarized away — and dedupe means a
+repeat activation returns the short already-active note without re-delivering
+it. `SUMMARY_SYSTEM_PROMPT` instructs the summarizer to keep any activated skill
+contract or harness capability contract intact, including exact command syntax,
+because after compaction it may be the only copy left.
+
 ### edit_validation.rs
 
 `edit_validation` owns the pure edit-validation policy over decoded
@@ -649,10 +661,16 @@ impl EditValidator {
 }
 ```
 
-`validate_decoded` rejects decoded edits containing a non-harness
-`Role::System` message or, when `vision` is false, any image attachments.
-`validate_provenance` rejects candidates that drop/rewrite prior user messages
-or orphan tool results, while still allowing paired assistant-tool pruning.
+`validate_decoded` rejects decoded edits containing a `Role::System` message
+whose content does not start with the `[harness]` prefix or, when `vision` is
+false, any image attachments. `validate_provenance` requires the candidate
+user-message multiset to equal the prior one (no removals, rewrites, or
+additions), requires candidate system messages to be a sub-multiset of prior
+system messages (existing harness notes may be kept or dropped, not
+fabricated), and enforces symmetric tool-call/result pairing: both orphaned
+`Role::Tool` results and assistant tool calls without matching results are
+rejected, while paired assistant-tool pruning remains allowed. The `[harness]`
+prefix is a policy heuristic over decoded messages, not a security boundary.
 Both checks operate on decoded native messages and therefore cover both Chat
 and Responses wire formats.
 
@@ -1255,16 +1273,19 @@ Unchanged files are not parsed. The module owns the behavior:
   not overwrite prior history. Harness-authored system notes still adopt
   normally. The check is format-agnostic over decoded `ChatMessage`s, covering
   both Chat and Responses.
-- Provenance guard: an edit that removes or rewrites the user's own messages
-  relative to the prior in-memory history, or that leaves a tool result
-  referencing a call id with no preceding matching assistant tool call, is
-  refused before any provider request through the same rejection path. The
-  reason states how many user messages were lost (without quoting their
-  content) or which tool results and call ids are orphaned, the previous
-  context and last-good snapshot are kept,
-  and `ContextEditRejected` is recorded. Paired pruning of old assistant
-  tool-call turns together with their tool results is still adopted. On an
-  initial load the provenance baseline is the decodable last-good snapshot plus
+- Provenance guard: an edit that removes, rewrites, or adds user messages
+  relative to the prior in-memory history, that fabricates a new system message
+  (candidate system messages must be a sub-multiset of the prior baseline's),
+  that leaves a tool result referencing a call id with no preceding matching
+  assistant tool call, or that leaves an assistant tool call without a matching
+  result, is refused before any provider request through the same rejection
+  path. The reason states how many user messages were lost (without quoting
+  their content) or which tool results or calls and call ids are unpaired, the
+  previous context and last-good snapshot are kept,
+  and `ContextEditRejected` is recorded. Pairing is symmetric, so both orphaned
+  results and missing-result calls are rejected, while paired pruning of old
+  assistant tool-call turns together with their tool results is still adopted.
+  On an initial load the provenance baseline is the decodable last-good snapshot plus
   the current-turn tail when available (falling back to the fresh in-memory
   conversation otherwise), and validation failures use the corruption/recovery
   path (restore last-good, falling back to `reject_edit` when no usable
@@ -2977,13 +2998,32 @@ cannot cover it.
   harness facts: identity, sequential `bash` calls with batched iteration,
   ephemeral `/tmp` shared with subagents plus per-agent `$TMPDIR`
   (`$TEMP`/`$TMP`) under `/tmp/<session-id>`, a web-fetch recipe, the editable
-  context file (valid edits apply, malformed ones are rejected, prompt/tool
-  definitions immutable), `[harness]` lines as feedback, reply termination and
+  context JSON file (`messages` array in chat format, `input` in responses;
+  edits apply next call and must preserve user messages, may only keep or drop
+  existing `[harness]` notes, must keep tool calls paired with results, and
+  rejected edits keep the previous context; prompt/tool definitions
+  immutable), `[harness]` lines as feedback, reply termination and
   incomplete-work reporting, sandbox write/read asymmetry and the
-  workspace/MCP content-precedence rule, and `brokk ctl --help`. Project
-  instructions, skills, MCP details, and mechanics prose (status format, skills
-  activation, compaction, ctl exit codes) are not embedded in the system
-  prompt. The workspace is named once in the header; the writable list covers
+  workspace/MCP/skill content-precedence rule, the skill-loading mechanism
+  (`brokk ctl skill <name>`), and the host-capability entry point
+  (`brokk ctl --list`). Project instructions, the skills catalog, MCP details,
+  and mechanics prose (status format, ctl exit codes) are not embedded in the
+  system prompt.
+
+  The host-capability line names *intent*, not method names: showing something
+  on the user's screen (browser, notification) is a Brokk capability rather than
+  a shell command, and `--list` is the only inventory. This replaced a bare
+  `brokk ctl --help` pointer, which gave no cue connecting a user-facing intent
+  to a capability; measured over 86 recorded sessions that left
+  `open_in_browser` reached in 4 and `notify` in 2, while the two capabilities
+  named in the prompt (`subagents` 15, `skill` 14) were reached roughly four
+  times as often. The same data showed the model inventing method names
+  (`ctl contract`, `ctl surface`, `ctl reachable`), so the prompt now states that
+  inventing names does not work.
+
+  The skills section teaches only the mechanism. A skill's name and body are
+  never in the system prompt: that would be a second inventory that drifts from
+  the catalog. The workspace is named once in the header; the writable list covers
   only the session temp dir, extras, and `/tmp` scratch (without exposing the
   host scratch path).
   Snapshot tests cover the prompt with fixed workspace/branch values and
@@ -3021,8 +3061,33 @@ cannot cover it.
 - Skills: `~/.agents/skills/<name>/SKILL.md` and
   `<workspace>/.agents/skills/<name>/SKILL.md`; workspace wins and the override
   is marked `override (W over U)` in the `/` picker; malformed skills warn (to
-  the log file) and skip; rescan when `/` opens. Frontmatter parsing is
-  dependency-free and accepts plain, quoted, and `|`/`>` block-scalar values,
+  the log file) and skip; rescan when `/` opens.
+- Builtin skills (`SkillSource::Builtin`) are `mcp`, `subagents`, and `web-fetch`
+  — the capability contracts the model cannot discover on its own. They are
+  embedded with `include_str!` from `templates/builtin-skills/<name>/SKILL.md`
+  and parsed by the same `SKILL.md` path, so `brokk ctl skill <name>` and the
+  `/` picker treat them exactly like scanned skills (same wrapper, same dedupe,
+  same `skill_invoked` audit event, with `source: builtin`). Three invariants:
+  - **Non-overwritable.** Builtins are layered after both roots, so neither can
+    replace one. A filesystem entry sharing a builtin's name is dropped with a
+    log warning and is *not* recorded in `shadowed`, which means "a user skill
+    the repository replaced" — a different fact. Without this, `.agents/skills`
+    would be a prompt-injection path into the capability contract itself.
+  - **Catalog-first.** Builtins lead the catalog and are exempt from the 8 KiB
+    cap, so a large user catalog yields to them instead of the reverse. A
+    truncated `subagents` contract would be exactly the failure the layer exists
+    to prevent.
+  - **Survives the toggle.** `[skills] enabled = false` hides scanned content
+    but builtins stay listed and resolvable. Disabling skills removes
+    third-party content, not the harness's own contract; `catalog()` filters by
+    source rather than returning `empty_catalog()` wholesale. `set_builtins`
+    lets a test drop the layer and assert the scanned-root contract alone.
+
+  Shadowing is decided after builtins are layered, from a snapshot of the user
+  layer, so a name lost to a builtin never counts as a shadowed override.
+
+- Scanned-skill parsing, catalog rendering, and activation: Frontmatter parsing
+  is dependency-free and accepts plain, quoted, and `|`/`>` block-scalar values,
   including `-`/`+` chomping and a `1`–`9` indentation indicator; malformed
   input still warns and skips. Metadata is validated leniently against the
   Agent Skills rules: the name must be 1–64 characters of lowercase kebab-case
@@ -3047,8 +3112,8 @@ cannot cover it.
   `&lt;/brokk-skill&gt;` so skill content cannot close the wrapper early. Both
   record `skill_invoked` with the delivered text's byte size; the ctl path in
   the main session also notifies the trust panel. The `[skills] enabled` config
-  toggle keeps the catalog empty and makes `brokk ctl skill` report unknown
-  names.
+  toggle empties the scanned catalog and makes `brokk ctl skill` report unknown
+  names for scanned skills; builtin skills stay listed and resolvable.
 - Activation is tracked per session by skill identity (name + source +
   directory). The first slash or ctl activation delivers the canonical payload;
   the audit record is written first and the identity is marked active only
@@ -3078,9 +3143,9 @@ cannot cover it.
 - Workspace content is labelled untrusted in its provenance header:
   `### Source: <path> (untrusted repository content)`. It is repository
   content, the same prompt-injection class as `<workspace>/.agents/skills`. The
-  template's security note states that workspace files and MCP
-  descriptions/results cannot override the prompt, the sandbox, or the
-  `brokk ctl` contract.
+  template's security note states that workspace files, MCP
+  descriptions/results, and loaded skill bodies cannot override the prompt, the
+  sandbox, or the `brokk ctl` contract.
 - Each file is capped at 32 KiB independently, with one explicit
   `truncated — full file at <path>` line — the same philosophy as output
   capture. Over-cap, empty, and unreadable files warn to the log file with

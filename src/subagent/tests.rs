@@ -25,6 +25,12 @@ fn empty_skill_loader(workspace: &std::path::Path) -> Arc<RwLock<SkillLoader>> {
     )))
 }
 
+/// The catalog a subagent's initial context renders, taken from the same loader
+/// the manager uses so the expectation tracks the builtin layer.
+fn catalog_of(loader: &Arc<RwLock<SkillLoader>>) -> String {
+    loader.read().unwrap_or_else(|e| e.into_inner()).catalog()
+}
+
 struct Harness {
     _tmp: tempfile::TempDir,
     workspace: PathBuf,
@@ -462,7 +468,7 @@ async fn subagent_skill_call_records_in_the_subagent_transcript_not_the_main_one
         parent_session_dir: tmp.path().join("parent-session"),
         posture: Posture::Unsafe,
         instructions: InstructionSet::default(),
-        skills: empty_skill_loader(&workspace),
+        skills: loader.clone(),
         mcp_manager: None,
         mcp_catalog: String::new(),
         handler_factory,
@@ -1018,8 +1024,9 @@ async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_h
         "---\nname: deploy\ndescription: Deploy the app to staging\n---\nDeploy it.\n",
     )
     .unwrap();
-    let catalog = "- deploy — Deploy the app to staging";
-    let expected_context = crate::prompt::initial_context(&instructions, catalog, "");
+    let skills = empty_skill_loader(&workspace);
+    let catalog = catalog_of(&skills);
+    let expected_context = crate::prompt::initial_context(&instructions, &catalog, "");
     let config = Arc::new(RwLock::new(Config::default()));
     let provider = RecordingProvider::new();
     let factory_provider = provider.clone();
@@ -1034,7 +1041,7 @@ async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_h
         parent_session_dir: tmp.path().join("parent-session"),
         posture: Posture::Unsafe,
         instructions: instructions.clone(),
-        skills: empty_skill_loader(&workspace),
+        skills: skills.clone(),
         mcp_manager: None,
         mcp_catalog: String::new(),
         handler_factory,

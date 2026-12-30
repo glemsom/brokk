@@ -164,6 +164,12 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    /// A loader over scanned roots with the builtin layer removed, so picker
+    /// tests assert the scanned-root contract alone.
+    fn without_builtins(loader: &mut SkillLoader) {
+        loader.set_builtins(Vec::new());
+    }
+
     fn loader_with(names: &[(&str, &str)]) -> SkillLoader {
         let tmp = tempfile::tempdir().unwrap();
         let user = tmp.path().join("user");
@@ -180,7 +186,9 @@ mod tests {
         // Leak the temp dir for the duration of the test; the loader keeps only
         // paths, and the catalog is read immediately.
         std::mem::forget(tmp);
-        SkillLoader::with_roots(&user, &workspace)
+        let mut loader = SkillLoader::with_roots(&user, &workspace);
+        without_builtins(&mut loader);
+        loader
     }
 
     #[test]
@@ -189,6 +197,7 @@ mod tests {
         let user = tmp.path().join("user");
         let workspace = tmp.path().join("workspace");
         let mut loader = SkillLoader::with_roots(&user, &workspace);
+        without_builtins(&mut loader);
         let mut picker = SkillPicker::new();
 
         let dir = user.join("deploy");
@@ -220,6 +229,7 @@ mod tests {
             .unwrap();
         }
         let mut loader = SkillLoader::with_roots(&user, &workspace);
+        without_builtins(&mut loader);
         let mut picker = SkillPicker::new();
         picker.open(&mut loader);
 

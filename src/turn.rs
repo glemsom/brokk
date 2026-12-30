@@ -2010,7 +2010,7 @@ mod tests {
         assert_eq!(state.working.context_estimate(""), 0);
         std::fs::write(
             fixture.session.context_path(),
-            r#"{"messages":[{"role":"user","content":"old"},{"role":"user","content":"edited"}]}"#,
+            r#"{"messages":[{"role":"user","content":"old"},{"role":"assistant","content":"edited"}]}"#,
         )
         .unwrap();
 
