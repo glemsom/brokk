@@ -34,8 +34,7 @@ expression: "draw(&populated(), 180, 50)"
                                                                                                                                        │╰─────────────────────────────────────────╯│
                                                                                                                                        │                                           │
                                                                                                                                        │╭ SESSION ────────────────────────────────╮│
-                                                                                                                                       ││Git Branch  ⑂ feat/trust-panel           ││
-                                                                                                                                       ││Workspace   ⌂ project                    ││
+                                                                                                                                       ││Branch ⑂ feat/trust-panel · ⌂ project    ││
                                                                                                                                        ││Session GUID                       [copy]││
                                                                                                                                        ││0192c1c4-407a-7d91-a3e8-7c10f29bd401     ││
                                                                                                                                        ││Temp Path                          [copy]││
@@ -43,6 +42,7 @@ expression: "draw(&populated(), 180, 50)"
                                                                                                                                        ││92c1c4-407a-7d91-a3e8-7c10f29bd401       ││
                                                                                                                                        │╰─────────────────────────────────────────╯│
                                                                                                                                        │                                           │
-                                                                                                                                       │                                           │
-                                                                                                                                       │                                           │
+                                                                                                                                       │╭ INSTRUCTIONS ───────────────────────────╮│
+                                                                                                                                       ││AGENTS.md [workspace]                    ││
+                                                                                                                                       │╰─────────────────────────────────────────╯│
                                                                                                                                        ╰───────────────────────────────────────────╯

@@ -35,8 +35,7 @@ expression: text
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ SESSION ─────────────────╮│
-                                                  ││Git Branch  ⑂ main        ││
-                                                  ││Workspace   ⌂ work        ││
+                                                  ││Branch ⑂ main · ⌂ work    ││
                                                   ││Session GUID        [copy]││
                                                   ││018f0a2c-1234-7abc-9def-01││
                                                   ││23456789ab                ││
@@ -53,6 +52,7 @@ expression: text
                                                   ││                          ││
                                                   ││                          ││
                                                   │╰──────────────────────────╯│
+                                                  │                            │
                                                   │                            │
                                                   │                            │
                                                   │                            │

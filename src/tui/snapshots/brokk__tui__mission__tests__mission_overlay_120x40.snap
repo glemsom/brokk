@@ -23,8 +23,8 @@ expression: text
 │                     │  worker1 (subagent)                                                done ×│────────────────────╯│
 │                     │  turns 0 / 250 · tokens in 2.0k out 90 · elapsed 2.5s                    │                     │
 │                     │  last  worker 1 result line                                              │ON ─────────────────╮│
-│                     │  worker2 (subagent)                                                done ×│anch  ⑂ main        ││
-│                     │  turns 0 / 250 · tokens in 4.0k out 180 · elapsed 3.5s                   │ace   ⌂ workspace   ││
+│                     │  worker2 (subagent)                                                done ×│ ⑂ main             ││
+│                     │  turns 0 / 250 · tokens in 4.0k out 180 · elapsed 3.5s                   │space               ││
 │                     │  last  worker 2 result line                                              │n GUID        [copy]││
 │                     ╰ ↑↓ select · Enter focus · x/Delete/× close · X close finished · Esc ─────╯2c-1234-7abc-9def-01││
 │                                                                                      │  ││23456789ab                ││

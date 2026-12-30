@@ -326,7 +326,7 @@ fn provenance_shows_the_workspace_name_next_to_the_branch() {
     let lines: Vec<&str> = text.lines().collect();
     let branch = lines
         .iter()
-        .position(|line| line.contains("Git Branch"))
+        .position(|line| line.contains("Branch"))
         .unwrap_or_else(|| panic!("git branch row: {text}"));
     assert!(
         lines[branch].contains("feat/trust-p"),
@@ -336,11 +336,49 @@ fn provenance_shows_the_workspace_name_next_to_the_branch() {
     let workspace = lines
         .get(branch + 1)
         .unwrap_or_else(|| panic!("workspace row: {text}"));
-    assert!(
-        workspace.contains("Workspace"),
-        "workspace row: {workspace}"
-    );
     assert!(workspace.contains("project"), "workspace name: {workspace}");
+}
+
+#[test]
+fn wide_rail_merges_branch_and_workspace_into_one_row() {
+    let info = populated();
+    // The rail clamps at 48 columns, so the inner width tops out at 44:
+    // 14 chrome + 16 branch + 7 workspace still leaves 7 columns of slack.
+    let text = draw(&info, 200, 40);
+    let lines: Vec<&str> = text.lines().collect();
+    let head = lines
+        .iter()
+        .position(|line| line.contains("Branch"))
+        .unwrap_or_else(|| panic!("merged head row: {text}"));
+    assert!(
+        lines[head].contains("feat/trust-panel") && lines[head].contains("project"),
+        "merged row holds both values: {}",
+        lines[head]
+    );
+    assert!(
+        !lines[head + 1].contains("project"),
+        "the workspace value does not repeat on the next row: {}",
+        lines[head + 1]
+    );
+}
+
+#[test]
+fn narrow_rail_keeps_branch_and_workspace_on_separate_rows() {
+    let info = populated();
+    // Inner width is 28; the merged row would truncate both values, so the
+    // two-row layout survives.
+    let text = draw(&info, 120, 40);
+    let lines: Vec<&str> = text.lines().collect();
+    let head = lines
+        .iter()
+        .position(|line| line.contains("Branch"))
+        .unwrap_or_else(|| panic!("branch row: {text}"));
+    assert!(
+        !lines[head].contains("project"),
+        "narrow head row drops the workspace value: {}",
+        lines[head]
+    );
+    assert!(lines[head + 1].contains("project"), "workspace row: {text}");
 }
 
 #[test]
@@ -827,7 +865,7 @@ fn pixel_mode_drops_borders_and_keeps_values_in_place() {
                 .map(|byte| (row, line[..byte].chars().count()))
         })
     };
-    for needle in ["gpt-5", "Git Branch", "deploy"] {
+    for needle in ["gpt-5", "Branch", "deploy"] {
         assert_eq!(
             position(&text, needle),
             position(&pixel, needle),
