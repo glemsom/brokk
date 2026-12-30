@@ -22,6 +22,7 @@ performing this checklist.
   manage_colors = true
   graphics = "auto"
   notifications = true
+  mouse_capture = true
 
   [provider]
   vision = true
@@ -107,6 +108,11 @@ performing this checklist.
 - [ ] Drag-select across prose, code, a link, and a tool card. The copied text is
       exactly the visible plain rows via OSC 52, with no hidden URLs or escapes.
       Drag-select wins over link/card hitboxes.
+- [ ] `Shift`+drag uses the terminal's native selection while Brokk owns the
+      mouse. Palette "Copy conversation" on the welcome page reports nothing to
+      copy, and after a turn copies logical text with soft wraps joined and
+      outer blank padding trimmed. Palette "Copy all rows" copies the raw
+      rendered rows with hard newlines.
 
 ## Tool cards, retry, and errors
 
@@ -189,6 +195,11 @@ Repeat the whole flow, or the listed subset, under each condition:
 - [ ] **Notifications off**: set `notifications = false`. Finish an unfocused
       turn and confirm no notification while the in-app status/toast is intact.
       Restart and confirm it persists.
+- [ ] **Mouse capture off**: set `mouse_capture = false` and restart. Drag
+      selection and wheel scrolling use the terminal's native behavior; Brokk
+      does not emit mouse-capture setup/disable escapes and in-app clicks/drag
+      copy/wheel do not fire. Keyboard and palette copy still work. Restore
+      `true` afterward.
 - [ ] **Vision off**: set `vision = false`. Attach an image and send. The turn is
       rejected with a clear composer status and the chip stays attached; no image
       is silently dropped. Restart and confirm it persists.

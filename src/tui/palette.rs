@@ -68,9 +68,15 @@ const ENTRIES: &[PaletteEntry] = &[
     },
     PaletteEntry {
         group: "Session",
-        label: "Copy transcript",
-        shortcut: "drag select",
-        action: PaletteAction::CopyTranscript,
+        label: "Copy conversation",
+        shortcut: "whole transcript",
+        action: PaletteAction::CopyConversation,
+    },
+    PaletteEntry {
+        group: "Session",
+        label: "Copy all rows",
+        shortcut: "raw rows",
+        action: PaletteAction::CopyAllRows,
     },
     PaletteEntry {
         group: "Session",
@@ -566,6 +572,31 @@ mod tests {
     }
 
     #[test]
+    fn copy_entries_resolve_to_conversation_and_all_rows() {
+        let mut palette = open_palette();
+        type_text(&mut palette, "copy conversation");
+        assert_eq!(
+            palette.selected_match().unwrap().entry.action,
+            PaletteAction::CopyConversation
+        );
+        assert_eq!(
+            palette.handle_key(key(KeyCode::Enter)),
+            PaletteOutcome::Run(PaletteAction::CopyConversation)
+        );
+
+        let mut palette = open_palette();
+        type_text(&mut palette, "copy all rows");
+        assert_eq!(
+            palette.selected_match().unwrap().entry.action,
+            PaletteAction::CopyAllRows
+        );
+        assert_eq!(
+            palette.handle_key(key(KeyCode::Enter)),
+            PaletteOutcome::Run(PaletteAction::CopyAllRows)
+        );
+    }
+
+    #[test]
     fn enter_with_no_match_does_nothing() {
         let mut palette = open_palette();
         type_text(&mut palette, "zzzz");
@@ -598,7 +629,8 @@ mod tests {
         assert!(text.contains("commands"), "{text}");
         assert!(text.contains("copy"), "{text}");
         assert!(text.contains("Session"), "{text}");
-        assert!(text.contains("Copy transcript"), "{text}");
+        assert!(text.contains("Copy conversation"), "{text}");
+        assert!(text.contains("Copy all rows"), "{text}");
         assert!(!text.contains("Next tab"), "filtered out: {text}");
     }
 }

@@ -4169,7 +4169,7 @@ fn ctrl_k_opens_the_palette_and_esc_dismisses_it() {
     let action = app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
     assert_eq!(action, AppAction::None);
     assert!(app.input.palette.open);
-    assert_eq!(app.input.palette.matches.len(), 14);
+    assert_eq!(app.input.palette.matches.len(), 15);
     assert!(app.composer.is_empty());
 
     let action = app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
@@ -4674,18 +4674,97 @@ fn palette_copy_session_id_runs_the_same_copy_as_the_shortcut() {
 }
 
 #[test]
-fn palette_copy_transcript_returns_the_visible_plain_rows() {
+fn palette_copy_all_rows_returns_the_raw_visible_rows() {
     let mut app = sample_app();
     let _ = draw(&mut app, 120, 40);
     let expected = app.frame.rendered_rows.join("\n");
     assert!(!expected.is_empty());
 
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
-    type_text(&mut app, "copy transcript");
+    type_text(&mut app, "copy all rows");
     let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
 
     assert_eq!(action, AppAction::Copy(expected));
     assert!(!app.input.palette.open);
+    app.finish_clipboard_write(Ok(()));
+    assert!(
+        app.status
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("transcript rows"),
+        "{:?}",
+        app.status
+    );
+}
+
+#[test]
+fn palette_copy_conversation_on_welcome_reports_nothing_to_copy() {
+    let mut app = sample_app();
+    let _ = draw(&mut app, 120, 40);
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    type_text(&mut app, "copy conversation");
+
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(action, AppAction::None);
+    assert_eq!(app.status.as_ref().unwrap().text, "nothing to copy yet");
+    assert!(!app.input.palette.open);
+}
+
+#[test]
+fn palette_copy_conversation_excludes_welcome_and_trims_outer_blanks() {
+    let mut app = sample_app();
+    app.tabs[0].session_mut().clear_welcome();
+    app.tabs[0]
+        .session_mut()
+        .push_block(BlockKind::User, "first prompt".to_string());
+    app.tabs[0]
+        .session_mut()
+        .push_block(BlockKind::Assistant, "second answer".to_string());
+    let _ = draw(&mut app, 120, 40);
+    assert!(
+        app.frame
+            .rendered_rows
+            .last()
+            .is_some_and(|row| row.trim().is_empty()),
+        "conversation has trailing blank padding: {:?}",
+        app.frame.rendered_rows
+    );
+
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    type_text(&mut app, "copy conversation");
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    let AppAction::Copy(text) = action else {
+        panic!("expected a copy action, got {action:?}");
+    };
+    assert_eq!(text, "first prompt\n\nsecond answer");
+    assert!(!text.contains("BROKK"));
+    app.finish_clipboard_write(Ok(()));
+    let status = &app.status.as_ref().unwrap().text;
+    assert!(status.contains("conversation rows"), "{status}");
+}
+
+#[test]
+fn palette_copy_conversation_preserves_soft_wraps() {
+    let mut app = sample_app();
+    app.tabs[0].session_mut().clear_welcome();
+    let body = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega";
+    app.tabs[0]
+        .session_mut()
+        .push_block(BlockKind::User, body.to_string());
+    let _ = draw(&mut app, 56, 30);
+    assert!(
+        app.frame.rendered_rows.len() > 2,
+        "the prompt should wrap across rendered rows"
+    );
+
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    type_text(&mut app, "copy conversation");
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(action, AppAction::Copy(body.to_string()));
 }
 
 #[test]
@@ -4882,7 +4961,8 @@ fn palette_overlay_renders_with_chrome_disabled() {
     let text = draw(&mut app, 80, 24);
 
     assert!(text.contains("commands"), "{text}");
-    assert!(text.contains("Copy transcript"), "{text}");
+    assert!(text.contains("Copy conversation"), "{text}");
+    assert!(text.contains("Copy all rows"), "{text}");
     assert!(text.contains("Session"), "{text}");
     assert!(!text.contains("Next tab"), "filtered: {text}");
 }
@@ -4964,14 +5044,14 @@ fn drag_select_copies_the_rendered_rows() {
     app.handle_mouse(start);
     let drag = MouseEvent {
         kind: MouseEventKind::Drag(MouseButton::Left),
-        column: inner.x + 8,
+        column: inner.x + 40,
         row: target_row,
         modifiers: KeyModifiers::NONE,
     };
     app.handle_mouse(drag);
     let up = MouseEvent {
         kind: MouseEventKind::Up(MouseButton::Left),
-        column: inner.x + 8,
+        column: inner.x + 40,
         row: target_row,
         modifiers: KeyModifiers::NONE,
     };
@@ -4981,9 +5061,291 @@ fn drag_select_copies_the_rendered_rows() {
     let AppAction::Copy(text) = action else {
         panic!("expected a copy action, got {action:?}");
     };
-    let expected: String = app.frame.rendered_rows[1].chars().take(8).collect();
+    let expected: String = app.frame.rendered_rows[1].chars().take(40).collect();
     assert_eq!(text, expected);
+    app.finish_clipboard_write(Ok(()));
     assert!(app.status.as_ref().unwrap().text.contains("copied"));
+}
+
+#[test]
+fn copy_status_is_reported_only_after_the_clipboard_write() {
+    let mut app = sample_app();
+    let action = app.apply_command(AppAction::Copy("hello".to_string()));
+    assert_eq!(action, AppAction::Copy("hello".to_string()));
+    assert!(
+        app.status.is_none(),
+        "copy success must wait for the terminal write"
+    );
+
+    app.finish_clipboard_write(Ok(()));
+    assert_eq!(
+        app.status.as_ref().unwrap().text,
+        "✔ copied 5 chars to clipboard"
+    );
+
+    let mut app = sample_app();
+    app.apply_command(AppAction::Copy("hello".to_string()));
+    app.finish_clipboard_write(Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")));
+    let status = &app.status.as_ref().unwrap().text;
+    assert!(status.contains("clipboard write failed"), "{status}");
+    assert!(!status.contains("copied"), "{status}");
+}
+
+#[test]
+fn trust_copy_failure_keeps_focus_and_reports_the_write_error() {
+    let mut app = sample_app();
+    let action = app.apply_command(AppAction::CopyTrust(
+        crate::tui::trust_panel::CopyField::SessionGuid,
+    ));
+    assert!(matches!(action, AppAction::Copy(_)));
+    assert_eq!(
+        app.trust_copy_focus,
+        Some(crate::tui::trust_panel::CopyField::SessionGuid)
+    );
+    assert!(app.status.is_none());
+
+    app.finish_clipboard_write(Err(io::Error::other("nope")));
+    assert_eq!(
+        app.trust_copy_focus,
+        Some(crate::tui::trust_panel::CopyField::SessionGuid)
+    );
+    let status = &app.status.as_ref().unwrap().text;
+    assert!(status.contains("clipboard write failed"), "{status}");
+    assert!(!status.contains("copied"), "{status}");
+}
+
+#[test]
+fn esc_cancels_an_active_drag_without_interrupting_or_activating() {
+    let mut app = sample_app();
+    app.tabs.push(AgentTab::new("researcher", "subagent"));
+    let _ = draw(&mut app, 120, 40);
+    let inner = app.frame.layout.main_inner;
+    let target_row = inner.y + 1;
+    let second = app.tabs[1].id;
+    app.frame.interaction.push(Hitbox {
+        rect: Rect::new(inner.x, target_row, 20, 1),
+        action: HitboxAction::ActivateTab(second),
+        priority: PRIORITY_TRANSCRIPT,
+        z: 0,
+    });
+    let cancel = CancellationToken::new();
+    app.tabs[0]
+        .session_mut()
+        .set_cancel_for_test(Some(cancel.clone()));
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: inner.x,
+        row: target_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: inner.x + 8,
+        row: target_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    let hint = app.status.as_ref().expect("drag status hint");
+    assert!(hint.text.contains("release to copy"), "{:?}", hint.text);
+    assert!(hint.text.contains("Esc cancel"), "{:?}", hint.text);
+
+    assert_eq!(
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(
+        !cancel.is_cancelled(),
+        "Esc cancelled the selection, not the turn"
+    );
+    assert_eq!(app.selection, Selection::default());
+    assert!(app.pending_hitbox.is_none());
+    assert!(app
+        .status
+        .as_ref()
+        .is_none_or(|status| !status.text.contains("release to copy")));
+
+    assert_eq!(
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: inner.x + 8,
+            row: target_row,
+            modifiers: KeyModifiers::NONE,
+        }),
+        AppAction::None
+    );
+    assert_eq!(app.active_tab(), 0, "the pending hitbox must not activate");
+}
+
+#[test]
+fn esc_clears_a_completed_selection_without_interrupting() {
+    let mut app = sample_app();
+    let _ = draw(&mut app, 120, 40);
+    let inner = app.frame.layout.main_inner;
+    let target_row = inner.y + 1;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: inner.x,
+        row: target_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: inner.x + 40,
+        row: target_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: inner.x + 40,
+            row: target_row,
+            modifiers: KeyModifiers::NONE,
+        }),
+        AppAction::Copy(_)
+    ));
+    assert!(!app.selection.is_empty());
+
+    let cancel = CancellationToken::new();
+    app.tabs[0]
+        .session_mut()
+        .set_cancel_for_test(Some(cancel.clone()));
+    assert_eq!(
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE)),
+        AppAction::None
+    );
+    assert!(!cancel.is_cancelled());
+    assert_eq!(app.selection, Selection::default());
+}
+
+#[test]
+fn resize_and_transcript_changes_clear_a_stale_selection() {
+    let mut app = sample_app();
+    let _ = draw(&mut app, 120, 40);
+    let inner = app.frame.layout.main_inner;
+    let target_row = inner.y + 1;
+    let drag = |app: &mut App, column: u16, row: u16| {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner.x,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+
+    drag(&mut app, inner.x + 8, target_row);
+    assert!(!app.selection.is_empty());
+    app.handle_resize();
+    assert_eq!(app.selection, Selection::default());
+
+    let _ = draw(&mut app, 120, 40);
+    drag(&mut app, inner.x + 8, target_row);
+    assert!(!app.selection.is_empty());
+    let _ = draw(&mut app, 100, 30);
+    assert_eq!(
+        app.selection,
+        Selection::default(),
+        "a width change invalidates the selection coordinates"
+    );
+
+    app.tabs[0].session_mut().clear_welcome();
+    app.tabs[0].session_mut().push_block(
+        BlockKind::Assistant,
+        "first line\nsecond line\nthird line".to_string(),
+    );
+    let _ = draw(&mut app, 120, 40);
+    drag(&mut app, inner.x + 8, target_row);
+    assert!(!app.selection.is_empty());
+    app.tabs[0]
+        .session_mut()
+        .push_block(BlockKind::Notice, "new transcript content".to_string());
+    let _ = draw(&mut app, 120, 40);
+    assert!(
+        !app.selection.is_empty(),
+        "content appended below the selection preserves its coordinates"
+    );
+    app.tabs[0].session_mut().remove_first_block();
+    let _ = draw(&mut app, 120, 40);
+    assert_eq!(
+        app.selection,
+        Selection::default(),
+        "rows removed above the selection invalidate its coordinates"
+    );
+}
+
+#[test]
+fn streaming_appends_below_the_selection_preserve_it() {
+    let mut app = sample_app();
+    app.tabs[0].session_mut().clear_welcome();
+    app.tabs[0].session_mut().push_block(
+        BlockKind::Assistant,
+        "first line\nsecond line\nthird line".to_string(),
+    );
+    let _ = draw(&mut app, 120, 40);
+    let inner = app.frame.layout.main_inner;
+    let target_row = inner.y + 1;
+    let drag = |app: &mut App| {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: inner.x,
+            row: target_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: inner.x + 8,
+            row: target_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: inner.x + 8,
+            row: target_row,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+
+    drag(&mut app);
+    assert!(!app.selection.is_empty());
+    let baseline_rows = app.frame.rendered_rows.len();
+
+    app.tabs[0]
+        .session_mut()
+        .append_delta("first streamed line");
+    let _ = draw(&mut app, 120, 40);
+    assert!(
+        !app.selection.is_empty(),
+        "streaming text below the selection must not clear it"
+    );
+    assert!(app.frame.rendered_rows.len() > baseline_rows);
+
+    app.tabs[0]
+        .session_mut()
+        .push_block(BlockKind::Notice, "another trailing block".to_string());
+    let _ = draw(&mut app, 120, 40);
+    assert!(
+        !app.selection.is_empty(),
+        "a block appended below the selection must not clear it"
+    );
+
+    app.tabs[0].session_mut().remove_first_block();
+    let _ = draw(&mut app, 120, 40);
+    assert_eq!(
+        app.selection,
+        Selection::default(),
+        "rewriting rows at or above the selection invalidates it"
+    );
 }
 
 /// The drag-selection highlight must survive pixel chrome.
@@ -5051,7 +5413,7 @@ fn drag_select_beats_transcript_hitbox_activation() {
     let target_row = inner.y + 1;
     let second = app.tabs[1].id;
     app.frame.interaction.push(Hitbox {
-        rect: Rect::new(inner.x, target_row, 20, 1),
+        rect: Rect::new(inner.x, target_row, 40, 1),
         action: HitboxAction::ActivateTab(second),
         priority: PRIORITY_TRANSCRIPT,
         z: 0,
@@ -5065,13 +5427,13 @@ fn drag_select_beats_transcript_hitbox_activation() {
     });
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Drag(MouseButton::Left),
-        column: inner.x + 8,
+        column: inner.x + 40,
         row: target_row,
         modifiers: KeyModifiers::NONE,
     });
     let action = app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Up(MouseButton::Left),
-        column: inner.x + 8,
+        column: inner.x + 40,
         row: target_row,
         modifiers: KeyModifiers::NONE,
     });
@@ -5079,7 +5441,7 @@ fn drag_select_beats_transcript_hitbox_activation() {
     let AppAction::Copy(text) = action else {
         panic!("a drag must copy, got {action:?}");
     };
-    let expected: String = app.frame.rendered_rows[1].chars().take(8).collect();
+    let expected: String = app.frame.rendered_rows[1].chars().take(40).collect();
     assert_eq!(text, expected);
     assert_eq!(
         app.active_tab(),
@@ -5444,7 +5806,16 @@ fn copying_every_visible_row_matches_the_rendered_plain_rows() {
     let AppAction::Copy(text) = action else {
         panic!("expected a copy action, got {action:?}");
     };
-    assert_eq!(text, app.frame.rendered_rows.join("\n"));
+    let rows = &app.frame.rendered_rows;
+    let first = rows
+        .iter()
+        .position(|row| !row.trim().is_empty())
+        .expect("a non-blank row");
+    let last = rows
+        .iter()
+        .rposition(|row| !row.trim().is_empty())
+        .expect("a non-blank row");
+    assert_eq!(text, rows[first..=last].join("\n"));
 }
 
 fn wheel(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
@@ -8279,6 +8650,7 @@ fn trust_copy_hitbox_click_copies_the_full_value() {
         app.trust_copy_focus,
         Some(crate::tui::trust_panel::CopyField::SessionGuid)
     );
+    app.finish_clipboard_write(Ok(()));
     assert!(app.status.as_ref().unwrap().text.contains("copied"));
 }
 

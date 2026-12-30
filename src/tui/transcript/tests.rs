@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::selection::{selected_text, Position};
 use ratatui::style::Color;
 
 fn tab_id() -> crate::tui::TabId {
@@ -1616,6 +1617,40 @@ fn retry_prompt_carries_the_command_and_compact_failure_summary() {
 }
 
 #[test]
+fn selection_highlight_never_splits_combining_marks_or_zwj_emoji() {
+    let family = "👨‍👩‍👧‍👦";
+    let row = plain_row(format!("a{family}b"), theme::text());
+    let selection = Selection {
+        anchor: Some(crate::tui::selection::Position::new(0, 1)),
+        head: Some(crate::tui::selection::Position::new(0, 3)),
+        dragging: false,
+    };
+    let line = styled_transcript_row_with_hover(&row, 0, &selection, None, false);
+    let selected: Vec<&str> = line
+        .spans
+        .iter()
+        .filter(|span| span.style == theme::selection(false))
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(selected, vec![family]);
+
+    let row = plain_row("ae\u{301}b", theme::text());
+    let selection = Selection {
+        anchor: Some(crate::tui::selection::Position::new(0, 1)),
+        head: Some(crate::tui::selection::Position::new(0, 2)),
+        dragging: false,
+    };
+    let line = styled_transcript_row_with_hover(&row, 0, &selection, None, false);
+    let selected: Vec<&str> = line
+        .spans
+        .iter()
+        .filter(|span| span.style == theme::selection(false))
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(selected, vec!["e\u{301}"]);
+}
+
+#[test]
 fn failure_summary_covers_signal_timeout_and_interrupt() {
     let mut outcome = outcome_with_lines(&[], 1);
     outcome.exit_code = None;
@@ -1632,4 +1667,176 @@ fn failure_summary_covers_signal_timeout_and_interrupt() {
     let mut outcome = outcome_with_lines(&[], 124);
     outcome.interrupted = true;
     assert_eq!(RetryCall::new("c", "x", outcome).summary(), "interrupted");
+}
+
+#[test]
+fn wrap_text_with_joins_reports_space_and_mid_word_splits() {
+    assert_eq!(
+        wrap_text_with_joins("hello world", 7),
+        vec![
+            ("hello".to_string(), WrapJoin::Hard),
+            ("world".to_string(), WrapJoin::Space),
+        ]
+    );
+    assert_eq!(
+        wrap_text_with_joins("abcdef", 3),
+        vec![
+            ("abc".to_string(), WrapJoin::Hard),
+            ("def".to_string(), WrapJoin::None),
+        ]
+    );
+    assert_eq!(
+        wrap_text_with_joins("ab abcdef", 4),
+        vec![
+            ("ab".to_string(), WrapJoin::Hard),
+            ("abcd".to_string(), WrapJoin::Space),
+            ("ef".to_string(), WrapJoin::None),
+        ]
+    );
+}
+
+#[test]
+fn wrapped_assistant_paragraph_copies_as_one_logical_line() {
+    let body = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
+    let tab = assistant_tab(body);
+    let artifact = build_transcript_rows(&tab, 24);
+    let rows = artifact.plain_rows();
+    let first = rows
+        .iter()
+        .position(|row| !row.trim().is_empty())
+        .expect("a paragraph row");
+    let last = rows
+        .iter()
+        .rposition(|row| !row.trim().is_empty())
+        .expect("a paragraph row");
+    assert!(last > first, "the paragraph did not wrap: {rows:#?}");
+
+    let selection = Selection {
+        anchor: Some(Position::new(first, 0)),
+        head: Some(Position::new(last, usize::MAX)),
+        dragging: false,
+    };
+    let copied = selected_text(&rows, &artifact.row_joins(), &selection);
+
+    let wide = build_transcript_rows(&tab, 200);
+    let expected = wide
+        .plain_rows()
+        .into_iter()
+        .find(|row| !row.trim().is_empty())
+        .expect("unwrapped paragraph");
+    assert_eq!(copied, expected);
+}
+
+#[test]
+fn wrapped_user_prompt_copies_reconstructing_spaces() {
+    let body = "please inspect the parser and explain why wrapping drops spaces";
+    let mut tab = AgentTab::new("main", "main");
+    tab.session_mut()
+        .push_block(BlockKind::User, body.to_string());
+    let artifact = build_transcript_rows(&tab, 24);
+    let rows = artifact.plain_rows();
+    let first = rows
+        .iter()
+        .position(|row| !row.trim().is_empty())
+        .expect("a prompt row");
+    let last = rows
+        .iter()
+        .rposition(|row| !row.trim().is_empty())
+        .expect("a prompt row");
+    assert!(last > first, "the prompt did not wrap: {rows:#?}");
+
+    let selection = Selection {
+        anchor: Some(Position::new(first, 0)),
+        head: Some(Position::new(last, usize::MAX)),
+        dragging: false,
+    };
+    let copied = selected_text(&rows, &artifact.row_joins(), &selection);
+    assert_eq!(copied, body);
+}
+
+#[test]
+fn code_block_rows_copy_with_real_newlines() {
+    let body = "```rust\nfn one() {}\nfn two() {}\nfn three() {}\n```";
+    let tab = assistant_tab(body);
+    let artifact = build_transcript_rows(&tab, 80);
+    let rows = artifact.plain_rows();
+    let joins = artifact.row_joins();
+    let code_rows: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            row.contains("fn one()") || row.contains("fn two()") || row.contains("fn three()")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(code_rows.len(), 3, "{rows:#?}");
+    for &index in &code_rows {
+        assert_eq!(
+            joins[index],
+            WrapJoin::Hard,
+            "row {index}: {:?}",
+            rows[index]
+        );
+    }
+
+    let first = code_rows[0];
+    let last = *code_rows.last().unwrap();
+    let selection = Selection {
+        anchor: Some(Position::new(first, 0)),
+        head: Some(Position::new(last, usize::MAX)),
+        dragging: false,
+    };
+    let copied = selected_text(&rows, &joins, &selection);
+    let lines: Vec<&str> = copied.lines().collect();
+    assert_eq!(lines.len(), 3, "{copied:?}");
+    assert!(lines[0].contains("fn one()"));
+    assert!(lines[1].contains("fn two()"));
+    assert!(lines[2].contains("fn three()"));
+}
+
+#[test]
+fn tool_output_lines_copy_with_real_newlines() {
+    let output = vec![
+        "first output line".to_string(),
+        "second output line".to_string(),
+        "third output line".to_string(),
+    ];
+    let mut card =
+        ToolCard::new("call-output", "cat file", 120).with_fixed_elapsed(Duration::from_secs(1));
+    card.finish(outcome_with_lines(&output, 0));
+    let mut tab = tool_tab(card);
+    tab.session_mut().expand_call("call-output".to_string());
+
+    let artifact = build_transcript_rows(&tab, 100);
+    let rows = artifact.plain_rows();
+    let joins = artifact.row_joins();
+    let output_rows: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| output.iter().any(|line| row.contains(line)))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(output_rows.len(), 3, "{rows:#?}");
+    for &index in &output_rows {
+        assert_eq!(
+            joins[index],
+            WrapJoin::Hard,
+            "row {index}: {:?}",
+            rows[index]
+        );
+    }
+
+    let first = output_rows[0];
+    let last = *output_rows.last().unwrap();
+    let selection = Selection {
+        anchor: Some(Position::new(first, 0)),
+        head: Some(Position::new(last, usize::MAX)),
+        dragging: false,
+    };
+    let copied = selected_text(&rows, &joins, &selection);
+    let lines: Vec<&str> = copied.lines().collect();
+    assert_eq!(lines.len(), 3, "{copied:?}");
+    assert!(lines[0].contains("first output line"));
+    assert!(lines[1].contains("second output line"));
+    assert!(lines[2].contains("third output line"));
 }

@@ -64,6 +64,8 @@ pub enum Target {
     ManageColors,
     Graphics,
     Notifications,
+    /// Whether Brokk captures mouse events (next launch).
+    MouseCapture,
     /// Auto-close finished subagent tabs (`off` / `successful` / `all`).
     AutoClose,
     /// Allow untrusted workspace root `.mcp.json` MCP servers.
@@ -165,6 +167,7 @@ impl SettingsPane {
             Target::ManageColors,
             Target::Graphics,
             Target::Notifications,
+            Target::MouseCapture,
             Target::AutoClose,
             Target::McpWorkspaceServers,
             Target::Vision,
@@ -311,6 +314,10 @@ impl SettingsPane {
                 self.config.terminal.notifications = !self.config.terminal.notifications;
                 self.error = None;
             }
+            Target::MouseCapture => {
+                self.config.terminal.mouse_capture = !self.config.terminal.mouse_capture;
+                self.error = None;
+            }
             Target::AutoClose => {
                 self.config.subagent_auto_close = self.config.subagent_auto_close.next();
                 self.error = None;
@@ -345,6 +352,7 @@ impl SettingsPane {
             | Target::ManageColors
             | Target::Graphics
             | Target::Notifications
+            | Target::MouseCapture
             | Target::AutoClose
             | Target::McpWorkspaceServers
             | Target::Vision => {
@@ -947,6 +955,16 @@ impl SettingsPane {
             false,
         ));
         rows.push(field(
+            Target::MouseCapture,
+            "mouse capture",
+            if self.config.terminal.mouse_capture {
+                "brokk owns mouse · app drag copy/click/wheel (next launch)".to_string()
+            } else {
+                "terminal owns mouse · native drag select & wheel (next launch)".to_string()
+            },
+            false,
+        ));
+        rows.push(field(
             Target::AutoClose,
             "auto-close tabs",
             format!(
@@ -1151,6 +1169,11 @@ mod tests {
         navigate_to(&mut pane, Target::Notifications);
         pane.handle_key(plain(KeyCode::Enter));
         assert!(!pane.config().terminal.notifications);
+
+        navigate_to(&mut pane, Target::MouseCapture);
+        assert!(pane.config().terminal.mouse_capture);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.config().terminal.mouse_capture);
 
         navigate_to(&mut pane, Target::ForwardSshAgent);
         pane.handle_key(plain(KeyCode::Right));

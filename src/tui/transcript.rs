@@ -19,11 +19,12 @@ use std::time::{Duration, Instant};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::inline_images::{self, InlineImage};
 use super::markdown;
-use super::selection::Selection;
+use super::selection::{Selection, WrapJoin};
 use super::tab_session::{TabSessionSnapshot, TranscriptBlock};
 use super::theme;
 use super::{AgentTab, BlockKind};
@@ -465,6 +466,8 @@ pub struct TranscriptRow {
     pub text: String,
     pub spans: Vec<Span<'static>>,
     pub links: Vec<LinkRange>,
+    /// How this row joins the previous row when copied across a soft wrap.
+    pub join: WrapJoin,
 }
 
 impl TranscriptRow {
@@ -478,6 +481,7 @@ impl TranscriptRow {
             text,
             spans,
             links: Vec::new(),
+            join: WrapJoin::Hard,
         }
     }
 }
@@ -538,6 +542,11 @@ impl TranscriptArtifact {
 
     pub fn plain_rows(&self) -> Vec<String> {
         self.rows.iter().map(|row| row.text.clone()).collect()
+    }
+
+    /// How each row joins the row before it when reconstructing copied text.
+    pub fn row_joins(&self) -> Vec<WrapJoin> {
+        self.rows.iter().map(|row| row.join).collect()
     }
 
     /// Converts transcript-relative hitboxes into screen space for `area`,
@@ -632,6 +641,7 @@ fn blank_row() -> TranscriptRow {
         text: String::new(),
         spans: Vec::new(),
         links: Vec::new(),
+        join: WrapJoin::Hard,
     }
 }
 
@@ -641,6 +651,7 @@ pub(crate) fn plain_row(text: impl Into<String>, style: Style) -> TranscriptRow 
         spans: vec![Span::styled(text.clone(), style)],
         text,
         links: Vec::new(),
+        join: WrapJoin::Hard,
     }
 }
 
@@ -983,7 +994,7 @@ fn append_block_rows(artifact: &mut TranscriptArtifact, kind: BlockKind, body: &
                 .rows
                 .push(speaker_row(speaker.marker, speaker.label, speaker.style));
             for line in body.split('\n') {
-                for wrapped in wrap_text(line, width.saturating_sub(2)) {
+                for (wrapped, join) in wrap_text_with_joins(line, width.saturating_sub(2)) {
                     // The rail is chrome beside the words, so the row's copy
                     // text carries the words alone: a drag across a block
                     // pastes the block, not a column of `│`.
@@ -992,6 +1003,7 @@ fn append_block_rows(artifact: &mut TranscriptArtifact, kind: BlockKind, body: &
                         Span::styled(wrapped.clone(), theme::body()),
                     ]);
                     row.text = wrapped;
+                    row.join = join;
                     artifact.rows.push(row);
                 }
             }
@@ -1011,7 +1023,7 @@ fn append_user_prompt_rows(artifact: &mut TranscriptArtifact, body: &str, width:
     let inner_width = width.saturating_sub(2);
     let mut first_row = true;
     for line in body.split('\n') {
-        for wrapped in wrap_text(line, inner_width) {
+        for (wrapped, join) in wrap_text_with_joins(line, inner_width) {
             let prefix = if first_row { "❯ " } else { "  " };
             let used = prefix.width() + wrapped.width();
             let mut spans = vec![
@@ -1023,6 +1035,7 @@ fn append_user_prompt_rows(artifact: &mut TranscriptArtifact, body: &str, width:
             }
             let mut row = spans_row(spans);
             row.text = wrapped;
+            row.join = join;
             artifact.rows.push(row);
             first_row = false;
         }
@@ -1041,9 +1054,17 @@ fn append_assistant_rows(artifact: &mut TranscriptArtifact, body: &str, width: u
     {
         if wrappable {
             let line = Line::from(spans);
-            for (wrapped, offset) in wrap_line_spans_with_offsets(&line, width) {
+            for (row_in_line, (wrapped, offset)) in wrap_line_spans_with_offsets(&line, width)
+                .into_iter()
+                .enumerate()
+            {
                 let row_index = artifact.rows.len();
                 let mut row = TranscriptRow::from_spans(wrapped);
+                row.join = if row_in_line == 0 {
+                    WrapJoin::Hard
+                } else {
+                    WrapJoin::None
+                };
                 let row_width = row.text.width();
                 for link in &links {
                     let start = link.start.max(offset);
@@ -1096,9 +1117,10 @@ fn append_assistant_rows(artifact: &mut TranscriptArtifact, body: &str, width: u
 /// Renders unmarked plain text at the transcript's content column.
 fn append_unmarked_plain_rows(artifact: &mut TranscriptArtifact, body: &str, width: usize) {
     for line in body.split('\n') {
-        for wrapped in wrap_text(line, width) {
+        for (wrapped, join) in wrap_text_with_joins(line, width) {
             let mut row = spans_row(vec![Span::styled(wrapped.clone(), theme::body())]);
             row.text = wrapped;
+            row.join = join;
             artifact.rows.push(row);
         }
     }
@@ -1121,12 +1143,13 @@ fn append_card_output_line(
     inner: usize,
     width: usize,
 ) {
-    for wrapped in wrap_text(line, inner) {
-        append_card_body(
+    for (wrapped, join) in wrap_text_with_joins(line, inner) {
+        let row = append_card_body(
             artifact,
             vec![markdown::CardPiece::new(wrapped, theme::faint())],
             width,
         );
+        artifact.rows[row].join = join;
     }
 }
 
@@ -1340,17 +1363,18 @@ fn append_tool_card_rows(
     for (index, line) in command_lines.iter().enumerate() {
         let prefix = if index == 0 { "$ " } else { "  " };
         let wrap_width = inner.saturating_sub(prefix.width());
-        let wrapped = wrap_text(line, wrap_width);
-        for (wrapped_index, segment) in wrapped.iter().enumerate() {
+        let wrapped = wrap_text_with_joins(line, wrap_width);
+        for (wrapped_index, (segment, join)) in wrapped.into_iter().enumerate() {
             let prefix = if wrapped_index == 0 { prefix } else { "  " };
             let row = append_card_body(
                 artifact,
                 vec![
                     markdown::CardPiece::new(prefix, theme::accent_dim()),
-                    markdown::CardPiece::new(segment.clone(), theme::text()),
+                    markdown::CardPiece::new(segment, theme::text()),
                 ],
                 width,
             );
+            artifact.rows[row].join = join;
             if inner > 0 {
                 artifact.hitboxes.push(Hitbox {
                     rect: card_rect(content_start, row, inner),
@@ -1664,21 +1688,19 @@ pub fn styled_transcript_row_with_hover(
     for span in &row.spans {
         let mut buffer = String::new();
         let mut run_state: Option<(bool, bool)> = None;
-        for ch in span.content.chars() {
-            let ch_width = ch.width().unwrap_or(0);
-            let selected = !selection.is_empty()
-                && (selection.contains(index, col)
-                    || (ch_width > 1 && selection.contains(index, col.saturating_add(1))));
+        for grapheme in span.content.graphemes(true) {
+            let width = grapheme.width();
+            let selected = !selection.is_empty() && selection.contains(index, col);
             let hovered = hover.is_some_and(|(start, end)| col >= start && col < end);
             if let Some(previous) = run_state {
                 if previous != (selected, hovered) {
-                    let style = row_char_style(selected, hovered, span.style, pixel_chrome);
+                    let style = row_char_style(previous.0, previous.1, span.style, pixel_chrome);
                     spans.push(Span::styled(std::mem::take(&mut buffer), style));
                 }
             }
             run_state = Some((selected, hovered));
-            buffer.push(ch);
-            col += ch_width;
+            buffer.push_str(grapheme);
+            col += width;
         }
         if !buffer.is_empty() {
             let (selected, hovered) = run_state.unwrap_or((false, false));
@@ -1752,20 +1774,33 @@ pub fn tool_block_body(command: &str, outcome: &crate::bash::BashOutcome) -> Str
 /// Wraps one logical line to `width` display columns, preserving words where
 /// possible and splitting overlong words.
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    wrap_text_with_joins(text, width)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
+}
+
+/// Wraps one logical line like [`wrap_text`], also reporting how each emitted
+/// row joins the row before it. The first row of the logical line is always
+/// [`WrapJoin::Hard`]; a wrap at a space is [`WrapJoin::Space`], and a split
+/// inside an overlong word is [`WrapJoin::None`].
+pub fn wrap_text_with_joins(text: &str, width: usize) -> Vec<(String, WrapJoin)> {
     let width = width.max(1);
     if text.is_empty() {
-        return vec![String::new()];
+        return vec![(String::new(), WrapJoin::Hard)];
     }
 
-    let mut out = Vec::new();
+    let mut out: Vec<(String, WrapJoin)> = Vec::new();
     let mut current = String::new();
     let mut current_width = 0usize;
+    let mut current_join = WrapJoin::Hard;
 
     for word in text.split(' ') {
         let word_width = word.width();
         if current_width > 0 && current_width + 1 + word_width > width {
-            out.push(std::mem::take(&mut current));
+            out.push((std::mem::take(&mut current), current_join));
             current_width = 0;
+            current_join = WrapJoin::Space;
         }
         if current_width > 0 {
             current.push(' ');
@@ -1778,8 +1813,9 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
             for ch in word.chars() {
                 let ch_width = ch.width().unwrap_or(0);
                 if current_width > 0 && current_width + ch_width > width {
-                    out.push(std::mem::take(&mut current));
+                    out.push((std::mem::take(&mut current), current_join));
                     current_width = 0;
+                    current_join = WrapJoin::None;
                 }
                 current.push(ch);
                 current_width += ch_width;
@@ -1787,7 +1823,7 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
         }
     }
     if !current.is_empty() || out.is_empty() {
-        out.push(current);
+        out.push((current, current_join));
     }
     out
 }

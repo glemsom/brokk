@@ -288,6 +288,27 @@ pub fn osc52_sequence(text: &str) -> String {
     format!("\x1b]52;c;{encoded}\x07")
 }
 
+/// Wraps an escape sequence in tmux DCS passthrough, doubling every inner ESC.
+fn tmux_passthrough(sequence: &str) -> String {
+    let escaped = sequence.replace('\x1b', "\x1b\x1b");
+    format!("\x1bPtmux;{escaped}\x1b\\")
+}
+
+/// Builds the clipboard sequence for an explicit tmux environment.
+pub fn clipboard_sequence_for(text: &str, tmux: bool) -> String {
+    let sequence = osc52_sequence(text);
+    if tmux {
+        tmux_passthrough(&sequence)
+    } else {
+        sequence
+    }
+}
+
+/// Builds the clipboard sequence for the current terminal environment.
+pub fn clipboard_sequence(text: &str) -> String {
+    clipboard_sequence_for(text, std::env::var_os("TMUX").is_some())
+}
+
 fn structural_teardown_sequences() -> String {
     let mut out = String::new();
     out.push_str("\x1b[?25h"); // show cursor
@@ -531,17 +552,42 @@ pub struct TerminalGuard {
     restored: bool,
     effects: Effects,
     graphics_policy: GraphicsMode,
+    /// Whether this guard emitted `EnableMouseCapture` and must undo it.
+    mouse_captured: bool,
+}
+
+/// Emits mouse capture setup only when configured.
+fn write_mouse_capture_setup(stdout: &mut impl Write, enabled: bool) -> io::Result<()> {
+    if enabled {
+        execute!(stdout, EnableMouseCapture)?;
+    }
+    Ok(())
+}
+
+/// Emits mouse capture teardown only when this guard enabled it, so a terminal
+/// whose own mouse mode was never captured keeps it after exit.
+fn write_mouse_capture_restore(stdout: &mut impl Write, enabled: bool) -> io::Result<()> {
+    if enabled {
+        execute!(stdout, DisableMouseCapture)?;
+    }
+    Ok(())
 }
 
 impl TerminalGuard {
     /// Takes ownership of the terminal.
     ///
     /// When `manage_colors` is false the OSC 10/11 takeover is skipped
-    /// entirely (including the query). Non-cell escapes flow through
+    /// entirely (including the query). When `mouse_capture` is false the
+    /// terminal keeps its native drag selection and wheel scrolling, so
+    /// in-app mouse interactions do not fire. Non-cell escapes flow through
     /// [`Effects`]; the emitter starts with the resolved pixel mode for the
     /// configured `graphics_policy` and text-only capabilities, and
     /// [`Self::set_capabilities`] re-resolves it when the probe finishes.
-    pub fn enter(manage_colors: bool, graphics_policy: GraphicsMode) -> io::Result<Self> {
+    pub fn enter(
+        manage_colors: bool,
+        graphics_policy: GraphicsMode,
+        mouse_capture: bool,
+    ) -> io::Result<Self> {
         install_panic_hook();
 
         let caps = Capabilities::text_only();
@@ -567,13 +613,9 @@ impl TerminalGuard {
         let setup = (|| -> io::Result<bool> {
             terminal::enable_raw_mode()?;
             let mut stdout = io::stdout();
-            execute!(
-                stdout,
-                EnterAlternateScreen,
-                EnableMouseCapture,
-                EnableBracketedPaste,
-                Hide
-            )?;
+            execute!(stdout, EnterAlternateScreen)?;
+            write_mouse_capture_setup(&mut stdout, mouse_capture)?;
+            execute!(stdout, EnableBracketedPaste, Hide)?;
             let enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
             if enhanced {
                 execute!(
@@ -594,6 +636,7 @@ impl TerminalGuard {
                 restored: false,
                 effects,
                 graphics_policy,
+                mouse_captured: mouse_capture,
             }),
             Err(error) => {
                 let mut stdout = io::stdout();
@@ -649,13 +692,9 @@ impl TerminalGuard {
         if self.keyboard_enhanced {
             let _ = execute!(stdout, PopKeyboardEnhancementFlags);
         }
-        let _ = execute!(
-            stdout,
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen,
-            Show
-        );
+        let _ = execute!(stdout, DisableBracketedPaste);
+        let _ = write_mouse_capture_restore(&mut stdout, self.mouse_captured);
+        let _ = execute!(stdout, LeaveAlternateScreen, Show);
         // Default colors and graphics are owned by the effects seam; cleanup is
         // idempotent and safe to run after a panic or a second call.
         self.effects.cleanup();
@@ -744,6 +783,18 @@ mod tests {
         assert_eq!(
             osc52_sequence("line 1\nline 2"),
             "\x1b]52;c;bGluZSAxCmxpbmUgMg==\x07"
+        );
+    }
+
+    #[test]
+    fn osc52_wraps_in_tmux_passthrough_when_requested() {
+        assert_eq!(
+            clipboard_sequence_for("hello", false),
+            "\x1b]52;c;aGVsbG8=\x07"
+        );
+        assert_eq!(
+            clipboard_sequence_for("hello", true),
+            "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\"
         );
     }
 
@@ -985,6 +1036,7 @@ mod tests {
                 false,
             ),
             graphics_policy: GraphicsMode::Off,
+            mouse_captured: false,
         };
         guard.set_capabilities(caps);
         assert_eq!(guard.effects().pixel_mode(), PixelMode::TextOnly);
@@ -1029,6 +1081,7 @@ mod tests {
                 false,
             ),
             graphics_policy: GraphicsMode::Auto,
+            mouse_captured: false,
         };
         guard.set_pixel_mode(off);
         let state = PANIC_STATE.lock().unwrap().clone();
@@ -1116,6 +1169,27 @@ mod tests {
         let clean_exit = emitter.recording_effects().unwrap()[before..].to_vec();
 
         assert_eq!(clean_exit, cleanup_effects(saved, &caps, active));
+    }
+
+    #[test]
+    fn mouse_capture_helpers_emit_setup_and_restore_only_when_enabled() {
+        let mut setup = Vec::new();
+        write_mouse_capture_setup(&mut setup, true).unwrap();
+        assert!(!setup.is_empty());
+        assert!(String::from_utf8_lossy(&setup).contains("\x1b[?1000h"));
+
+        let mut no_setup = Vec::new();
+        write_mouse_capture_setup(&mut no_setup, false).unwrap();
+        assert!(no_setup.is_empty());
+
+        let mut restore = Vec::new();
+        write_mouse_capture_restore(&mut restore, true).unwrap();
+        assert!(!restore.is_empty());
+        assert!(String::from_utf8_lossy(&restore).contains("\x1b[?1000l"));
+
+        let mut no_restore = Vec::new();
+        write_mouse_capture_restore(&mut no_restore, false).unwrap();
+        assert!(no_restore.is_empty());
     }
 
     #[test]

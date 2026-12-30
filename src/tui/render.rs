@@ -355,6 +355,7 @@ pub(super) fn render_main(
         }
     }
     out.rendered_rows = artifact.plain_rows();
+    out.rendered_row_joins = artifact.row_joins();
     out.inline_images = artifact.images.clone();
     out.transcript_hitboxes = artifact.screen_hitboxes(inner, app.scroll);
 

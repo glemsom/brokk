@@ -185,6 +185,10 @@ pub struct TerminalConfig {
     pub manage_colors: bool,
     pub graphics: GraphicsMode,
     pub notifications: bool,
+    /// Whether Brokk captures mouse events. When false the terminal keeps its
+    /// own drag selection and wheel scrolling, but in-app mouse interactions
+    /// (drag copy, clicks, wheel scrolling) do not fire.
+    pub mouse_capture: bool,
 }
 
 /// Pixel graphics policy.
@@ -526,6 +530,7 @@ impl Default for TerminalConfig {
             manage_colors: true,
             graphics: GraphicsMode::Auto,
             notifications: true,
+            mouse_capture: true,
         }
     }
 }
@@ -604,6 +609,7 @@ mod tests {
         assert!(config.terminal.manage_colors);
         assert_eq!(config.terminal.graphics, GraphicsMode::Auto);
         assert!(config.terminal.notifications);
+        assert!(config.terminal.mouse_capture);
         assert!(config.skills.enabled);
         assert!(config.instructions.enabled);
         assert_eq!(config.subagent_max_concurrent_jobs, 4);
@@ -752,6 +758,7 @@ model = "custom-model"
 [terminal]
 graphics = "off"
 notifications = false
+mouse_capture = false
 "#,
         )
         .unwrap();
@@ -759,10 +766,12 @@ notifications = false
         let loaded = Config::load_from(&path).unwrap();
         assert_eq!(loaded.terminal.graphics, GraphicsMode::Off);
         assert!(!loaded.terminal.notifications);
+        assert!(!loaded.terminal.mouse_capture);
         assert!(loaded.terminal.manage_colors);
 
         let text = toml::to_string_pretty(&loaded).unwrap();
         assert!(text.contains("graphics = \"off\""));
+        assert!(text.contains("mouse_capture = false"));
     }
 
     #[test]
@@ -788,6 +797,7 @@ notifications = false
                 manage_colors: false,
                 graphics: GraphicsMode::Off,
                 notifications: false,
+                mouse_capture: false,
             },
             skills: SkillsConfig { enabled: false },
             instructions: InstructionsConfig { enabled: false },

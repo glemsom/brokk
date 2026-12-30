@@ -17,7 +17,7 @@ use crate::tui::composer::ComposerAction;
 use crate::tui::inline_images::ZoomImage;
 use crate::tui::mission::{MissionControl, ToastId};
 use crate::tui::palette::{CommandPalette, PaletteOutcome};
-use crate::tui::selection::{selected_text, Position};
+use crate::tui::selection::{selected_text, trimmed_joined_text, Position};
 use crate::tui::settings::{SettingsAction, SettingsPane};
 use crate::tui::skill_picker::{PickerAction, SkillPicker};
 use crate::tui::tab_session::{BlockKind, SubmissionReceipt};
@@ -26,6 +26,8 @@ use crate::tui::trust_panel::CopyField;
 use crate::tui::TabId;
 
 use super::{is_compact_command, is_compact_picker_query, parse_skill_command, App};
+
+pub(crate) const SELECTION_DRAG_HINT: &str = "release to copy · Esc cancel";
 
 /// A modal or anchored surface that can take input from the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +131,8 @@ pub enum Command {
     SkillPickerSelect(String),
     SkillPickerUnknown(String),
     RemoveAttachment,
-    CopyTranscript,
+    CopyConversation,
+    CopyAllRows,
     CopySessionId,
     CopySessionTemp,
     ScrollTop,
@@ -556,19 +559,13 @@ impl App {
             }
             Copy(value) => {
                 let chars = value.chars().count();
-                self.set_status(
-                    format!("✔ copied {chars} chars to clipboard"),
-                    Duration::from_millis(1500),
-                );
+                self.pending_copy_status = Some(format!("✔ copied {chars} chars to clipboard"));
                 Copy(value)
             }
             CopyTrust(field) => {
                 self.trust_copy_focus = Some(field);
                 let value = self.active_trust().copy_value(field);
-                self.set_status(
-                    format!("✔ copied {}", field.label()),
-                    Duration::from_millis(1500),
-                );
+                self.pending_copy_status = Some(format!("✔ copied {}", field.label()));
                 Copy(value)
             }
             Submit { prompt, receipt } => Submit { prompt, receipt },
@@ -699,17 +696,39 @@ impl App {
                 self.remove_last_attachment();
                 None
             }
-            CopyTranscript => {
+            CopyConversation => {
+                let only_welcome = self
+                    .tabs
+                    .active()
+                    .transcript_snapshot()
+                    .blocks
+                    .iter()
+                    .all(|block| block.kind == BlockKind::Welcome);
+                if only_welcome {
+                    self.set_status("nothing to copy yet", Duration::from_secs(2));
+                    return None;
+                }
+                match trimmed_joined_text(&self.frame.rendered_rows, &self.frame.rendered_row_joins)
+                {
+                    Some((text, rows)) => {
+                        self.pending_copy_status =
+                            Some(format!("✔ copied {rows} conversation rows"));
+                        Copy(text)
+                    }
+                    Option::None => {
+                        self.set_status("nothing to copy yet", Duration::from_secs(2));
+                        None
+                    }
+                }
+            }
+            CopyAllRows => {
                 let text = self.frame.rendered_rows.join("\n");
                 if text.is_empty() {
                     self.set_status("nothing to copy yet", Duration::from_secs(2));
                     None
                 } else {
                     let rows = self.frame.rendered_rows.len();
-                    self.set_status(
-                        format!("✔ copied {rows} transcript rows"),
-                        Duration::from_millis(1500),
-                    );
+                    self.pending_copy_status = Some(format!("✔ copied {rows} transcript rows"));
                     Copy(text)
                 }
             }
@@ -868,23 +887,33 @@ impl App {
                 self.apply_command(command)
             }
             SelectionStart { position, pending } => {
-                self.pending_hitbox = pending.map(|hit| *hit);
                 match position {
-                    Some(position) => self.selection.start(position),
-                    Option::None => self.selection.clear(),
+                    Some(position) => {
+                        self.pending_hitbox = pending.map(|hit| *hit);
+                        self.selection.start(position);
+                        self.selection_view = Some(self.selection_view_signature());
+                        self.set_status(SELECTION_DRAG_HINT, Duration::from_secs(30));
+                    }
+                    Option::None => self.clear_selection_state(),
                 }
                 None
             }
             SelectionDrag { position } => {
                 if self.selection.dragging && self.frame.layout.main_inner.width > 0 {
                     self.selection.drag_to(position);
+                    self.selection_view = Some(self.selection_view_signature());
                     self.pending_hitbox = Option::None;
                 }
                 None
             }
             SelectionFinish => {
+                self.clear_selection_drag_status();
                 self.selection.finish();
-                let text = selected_text(&self.frame.rendered_rows, &self.selection);
+                let text = selected_text(
+                    &self.frame.rendered_rows,
+                    &self.frame.rendered_row_joins,
+                    &self.selection,
+                );
                 if !text.is_empty() {
                     self.pending_hitbox = Option::None;
                     return self.apply_command(Copy(text));
@@ -1073,6 +1102,11 @@ impl App {
                 return self.apply_command(command);
             }
         }
+        if key.code == KeyCode::Esc && (self.selection.dragging || !self.selection.is_empty()) {
+            self.clear_selection_state();
+            return C::None;
+        }
+
         if key.code == KeyCode::F(3) {
             return self.apply_command(C::MissionControl);
         }

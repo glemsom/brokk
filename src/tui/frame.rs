@@ -10,6 +10,7 @@ use ratatui::layout::Rect;
 use super::graphics;
 use super::inline_images::InlineImage;
 use super::mission;
+use super::selection::WrapJoin;
 use super::transcript::{Hitbox, HitboxAction, InteractionRegistry, PRIORITY_CONTROL};
 use super::trust_panel;
 use super::{LayoutAreas, TabId};
@@ -22,6 +23,8 @@ pub struct FrameOutput {
     pub max_scroll: usize,
     pub inline_images: Vec<InlineImage>,
     pub rendered_rows: Vec<String>,
+    /// Parallel to `rendered_rows`: how each row joins the previous one.
+    pub rendered_row_joins: Vec<WrapJoin>,
     pub transcript_hitboxes: Vec<Hitbox>,
     pub trust_copy_hitboxes: Vec<trust_panel::CopyHitbox>,
     pub rail_cards: Vec<graphics::RailCard>,

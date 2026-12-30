@@ -230,6 +230,17 @@ the full-word labels (`user`, `workspace, untrusted`).
 Mouse wheel scrolls the active transcript even while an overlay is open.
 Drag-select copies plain text through OSC 52; links, tool cards, tabs, and
 copy affordances are clickable, and clicking a local image block opens zoom.
+Brokk captures the mouse while running: use `Shift`+drag (or your terminal's
+native selection modifier) to select text with the terminal itself. If your
+terminal has no such bypass, set `terminal.mouse_capture = false` to hand the
+mouse to the terminal; native drag selection and wheel scrolling then work,
+but in-app drag copy, clicks, and wheel scrolling no longer fire.
+
+The command palette (`Ctrl+K`) offers two copy scopes: **Copy conversation**
+copies the active tab's conversation rows with soft wraps joined back into
+logical text and leading/trailing blank padding trimmed (it reports nothing to
+copy on the welcome screen), while **Copy all rows** dumps every rendered row
+verbatim with hard newlines, including landing-page and padding rows.
 
 ### Slash commands, skills, and instructions
 
@@ -556,6 +567,11 @@ workspace server row.
   colors untouched. Disabling live restores captured values first.
 - **`terminal.notifications = false`**: suppresses desktop completion/failure
   notifications while keeping in-app status and toasts.
+- **`terminal.mouse_capture = false`**: Brokk does not emit mouse capture on
+  startup or restore (default `true`). The terminal keeps its own drag
+  selection and wheel scrolling; in-app mouse interactions (drag copy, clicks,
+  wheel scrolling) are unavailable and keyboard/palette commands remain. Takes
+  effect on the next launch.
 
 Images can be attached by clipboard (`Ctrl+V`), drag-and-drop or pasted local
 image paths/`file://` URLs, or Markdown image references in assistant messages.

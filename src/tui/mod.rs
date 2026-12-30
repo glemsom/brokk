@@ -356,6 +356,18 @@ struct TranscriptCacheKey {
     busy: bool,
 }
 
+/// Transcript view facts that anchor a selection's row/column coordinates.
+/// Stores the rendered rows up to the selection's end row so content appended
+/// below (streaming tokens, new blocks) preserves the selection, while any
+/// change at or above the selected rows invalidates it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectionViewSignature {
+    tab: TabId,
+    width: u16,
+    end_row: usize,
+    rows: Vec<String>,
+}
+
 /// Cached rendered transcript artifact, invalidated by tab/width/revision and
 /// throttled to [`REPARSE_INTERVAL`] while the revision changes rapidly.
 #[derive(Debug, Default)]
@@ -492,6 +504,8 @@ pub struct App {
     /// copies).
     pub trust_copy_focus: Option<trust_panel::CopyField>,
     pub selection: Selection,
+    selection_view: Option<SelectionViewSignature>,
+    pending_copy_status: Option<String>,
     pub scroll: usize,
     /// Whether new streaming text should keep the view pinned to the bottom.
     /// Scrolling up clears this so reading history is never yanked away.
@@ -549,6 +563,8 @@ impl App {
             pending_hitbox: None,
             trust_copy_focus: None,
             selection: Selection::default(),
+            selection_view: None,
+            pending_copy_status: None,
             scroll: 0,
             follow_tail: true,
             transcript_cache: TranscriptCache::default(),
@@ -655,6 +671,7 @@ impl App {
     /// whole viewport) inside the next `terminal.draw`, so a resize is one
     /// full-screen clear and shares the re-placement scheduling below.
     pub fn handle_resize(&mut self) {
+        self.clear_selection_state();
         self.note_full_screen_clear();
     }
 
@@ -662,7 +679,77 @@ impl App {
     /// `terminal.clear()`, or ratatui's autoresize — scheduling the
     /// re-placement of the surviving graphics.
     pub fn note_full_screen_clear(&mut self) {
+        self.clear_selection_state();
         self.pixel.note_full_screen_clear();
+    }
+
+    fn selection_view_signature(&self) -> SelectionViewSignature {
+        let end_row = self.selection.bounds().map_or(0, |(_, end)| end.row);
+        let rows = self
+            .frame
+            .rendered_rows
+            .iter()
+            .take(end_row.saturating_add(1))
+            .cloned()
+            .collect();
+        SelectionViewSignature {
+            tab: self.active().id,
+            width: self.frame.layout.main_inner.width,
+            end_row,
+            rows,
+        }
+    }
+
+    fn clear_selection_drag_status(&mut self) {
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|status| status.text == input::SELECTION_DRAG_HINT)
+        {
+            self.status = None;
+        }
+    }
+
+    fn clear_selection_state(&mut self) {
+        self.selection.clear();
+        self.selection_view = None;
+        self.pending_hitbox = None;
+        self.clear_selection_drag_status();
+    }
+
+    fn reconcile_selection_view(&mut self) {
+        let Some(signature) = self.selection_view.take() else {
+            return;
+        };
+        if self.selection == Selection::default() {
+            return;
+        }
+        let stale = signature.tab != self.active().id
+            || signature.width != self.frame.layout.main_inner.width
+            || signature.end_row >= self.frame.rendered_rows.len()
+            || self.frame.rendered_rows[..=signature.end_row] != signature.rows[..];
+        if stale {
+            self.clear_selection_state();
+        } else {
+            self.selection_view = Some(signature);
+        }
+    }
+
+    pub(crate) fn finish_clipboard_write(&mut self, result: io::Result<()>) {
+        match result {
+            Ok(()) => {
+                if let Some(status) = self.pending_copy_status.take() {
+                    self.set_status(status, Duration::from_millis(1500));
+                }
+            }
+            Err(error) => {
+                self.pending_copy_status = None;
+                self.set_status(
+                    format!("clipboard write failed: {error}"),
+                    Duration::from_secs(5),
+                );
+            }
+        }
     }
 
     /// Drops every inline placement immediately (tab switch/overlay/explicit
@@ -847,7 +934,7 @@ impl App {
         }
         self.scroll = 0;
         self.follow_tail = true;
-        self.selection.clear();
+        self.clear_selection_state();
         self.transcript_focus = None;
         self.hover_hitbox = None;
         self.hover_tab_index = None;
@@ -2058,16 +2145,20 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let (manage_colors, graphics_policy) = {
+    let (manage_colors, graphics_policy, mouse_capture) = {
         let config = deps
             .config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (config.terminal.manage_colors, config.terminal.graphics)
+        (
+            config.terminal.manage_colors,
+            config.terminal.graphics,
+            config.terminal.mouse_capture,
+        )
     };
     let graphics_allowed = graphics_policy == GraphicsMode::Auto;
 
-    let mut guard = TerminalGuard::enter(manage_colors, graphics_policy)?;
+    let mut guard = TerminalGuard::enter(manage_colors, graphics_policy, mouse_capture)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -2296,7 +2387,10 @@ fn dispatch_terminal_command(
 ) -> anyhow::Result<()> {
     let outcome = app.finish_command(command, ui_tx);
     match outcome {
-        AppAction::Copy(text) => write_clipboard(&text)?,
+        AppAction::Copy(text) => {
+            let result = write_clipboard(&text);
+            app.finish_clipboard_write(result);
+        }
         AppAction::OpenLink(target) => open_link(app, &target),
         AppAction::ReadClipboard { mime_types } => {
             effects.emit(effects::Effect::ReadClipboard { mime_types });
@@ -2309,7 +2403,7 @@ fn dispatch_terminal_command(
 
 fn write_clipboard(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout();
-    stdout.write_all(terminal::osc52_sequence(text).as_bytes())?;
+    stdout.write_all(terminal::clipboard_sequence(text).as_bytes())?;
     stdout.flush()
 }
 
@@ -2445,6 +2539,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     out.compose_interaction(frame.area());
     app.frame = out;
     app.plan_pixel_chrome();
+    app.reconcile_selection_view();
 }
 
 /// Reserved main-tab slash command that runs manual context compaction.

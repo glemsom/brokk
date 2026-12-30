@@ -178,6 +178,7 @@ pub struct TerminalConfig {
     pub manage_colors: bool,          // default true
     pub graphics: GraphicsMode,       // Auto | Off, default Auto
     pub notifications: bool,          // default true
+    pub mouse_capture: bool,          // default true; false hands mouse to terminal
 }
 pub enum GraphicsMode { Auto, Off }   // serde snake_case
 pub struct SkillsConfig { pub enabled: bool }  // default true
@@ -1888,10 +1889,13 @@ The TUI owns:
 - settings overlay (`Ctrl+S` or `F2`), Esc interrupt, Ctrl+C quit, F6/Ctrl+Y
   copy focus, drag-select copy via OSC 52.
 - `Ctrl+K` command palette (`tui/palette.rs`): fuzzy grouped actions for tab
-  navigation, closing a tab, copy, scrolling, settings, and quit. It owns every
-  key while open (filter text never reaches the composer, picker, or transcript),
-  closes on Esc, and dispatches the same actions as the direct shortcuts. The
-  "Close tab" entry mirrors `Ctrl+W`.
+  navigation, closing a tab, copy, scrolling, settings, and quit. Copy is
+  split into **Copy conversation** (conversation rows only, outer blank rows
+  trimmed, soft wraps joined and refused as nothing-to-copy on the welcome
+  screen) and **Copy all rows** (raw rendered rows joined with hard newlines).
+  It owns every key while open (filter text never reaches the composer, picker,
+  or transcript), closes on Esc, and dispatches the same actions as the direct
+  shortcuts. The "Close tab" entry mirrors `Ctrl+W`.
 - `Ctrl+W` closes the active subagent tab. The composer footer hints this
   shortcut only while a subagent tab is active. The main orchestrator tab is
   never closable from any surface.
@@ -1902,7 +1906,8 @@ The TUI owns:
   affordance, `x`/`Delete` closes the selected subagent, and `X` closes every
   finished subagent tab at once while leaving main and running tabs alone. The
   palette's "Mission control" entry opens the same overlay.
-- terminal ownership: alt screen, brand colors with panic hook, mouse capture,
+- terminal ownership: alt screen, brand colors with panic hook, mouse capture
+  (skipped and not disabled on exit when `terminal.mouse_capture = false`),
   kitty keyboard enhancements where supported. At startup Brokk queries and
   saves the default fg/bg (OSC 10/11), all 16 ANSI palette entries (OSC 4),
   cursor color (OSC 12), and selection fg/bg (OSC 17/19), then sets the fixed
