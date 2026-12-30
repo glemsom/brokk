@@ -1,5 +1,7 @@
 # Brokk
 
+![Brokk running in a terminal](docs/images/screenshot.png)
+
 Brokk is a terminal-native AI coding assistant for GNU/Linux. It runs a
 tool-calling agent in a full-screen TUI, streams answers as Markdown, and lets
 the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
