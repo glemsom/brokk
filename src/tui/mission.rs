@@ -599,8 +599,8 @@ mod tests {
     ///
     /// The trust panel renders this path, and the rail reads the git branch by
     /// walking up from it, so snapshots only match when the fixture really lives
-    /// here. `/tmp` is writable under Brokk's own sandbox, backed by the session
-    /// dir, so the root stays put.
+    /// here. `/tmp` is writable under Brokk's own sandbox, backed by the main
+    /// session's `tmp/` scratch tree, so the root stays put.
     const FIXTURE_ROOT: &str = "/tmp/brokk-mission-tests";
 
     fn fixture_root() -> PathBuf {

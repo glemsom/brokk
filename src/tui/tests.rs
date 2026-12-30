@@ -18,9 +18,9 @@ use tokio_util::sync::CancellationToken;
 ///
 /// The rail truncates the rendered path to the frame width before any snapshot
 /// sees it, so a snapshot only matches when the fixture really lives at this
-/// path. `/tmp` is read-only under Brokk's own sandbox, where the root moves to
-/// the session temp dir instead; the pid keeps concurrent test binaries from
-/// sharing one tree.
+/// path. Under Brokk's own sandbox `/tmp` is the session scratch mount rather
+/// than the host `/tmp`, so fall back when the pinned tree cannot be created;
+/// the pid keeps concurrent test binaries from sharing one tree.
 const FIXTURE_ROOT: &str = "/tmp/brokk-tui-tests";
 
 fn fixture_root() -> std::path::PathBuf {

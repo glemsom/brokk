@@ -272,7 +272,7 @@ impl Session {
     pub fn create_in(root: &Path) -> Result<Self>;    // tests
     pub fn open(dir: &Path) -> Result<Self>;          // existing session dir
     pub fn id(&self) -> Uuid;
-    pub fn dir(&self) -> &Path;                       // $SESSION_TMP
+    pub fn dir(&self) -> &Path;                       // session directory
     pub fn output_dir(&self) -> PathBuf;              // <dir>/output
     pub fn transcript_path(&self) -> PathBuf;         // <dir>/transcript.jsonl
     pub fn socket_path(&self) -> PathBuf;             // <dir>/brokk.sock
@@ -711,6 +711,7 @@ pub struct WritablePaths {
     pub workspace: PathBuf,
     pub session_tmp: PathBuf,
     pub extras: Vec<PathBuf>,
+    pub scratch: PathBuf,                             // host source bound at /tmp
 }
 impl WritablePaths {
     pub fn all(&self) -> Vec<&Path>;
@@ -738,6 +739,8 @@ impl Sandbox {
     pub fn shadows_ssh_config(&self) -> bool;
     pub fn posture(&self) -> Posture;
     pub fn writable(&self) -> &WritablePaths;
+    pub fn tmp_source(&self) -> &Path;                  // host source bound at /tmp
+    pub fn tmp_env(&self) -> &Path;                     // /tmp/<session-dir-basename>
     pub fn describe_paths(&self) -> String;
     pub fn share_net(&self) -> bool;                 // currently always true
     pub fn brokk_exe(&self) -> &Path;
@@ -760,23 +763,37 @@ pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
 ```
 
 The writable-path set is constructed once and feeds both bwrap argv and the
-model-facing description. `Sandbox::mounts()` is the same seam for confinement:
-one mount list is the source, the argv bind flags are emitted from it, and
-callers that care about a mount rather than a string read it structurally.
-Posture is session-wide. `with_socket_override` gives each subagent its own
-`BROKK_SOCK` while preserving the same confinement and writable set.
+model-facing description. It includes the workspace, the session temp dir,
+configured extras, and the host directory behind the sandbox's `/tmp` scratch
+bind. `Sandbox::mounts()` is the same seam for confinement: one mount list is
+the source, the argv bind flags are emitted from it, and callers that care
+about a mount rather than a string read it structurally. Posture is session-wide.
+`with_socket_override` gives each subagent its own `BROKK_SOCK` while preserving
+the same confinement and writable set.
+
+Bubblewrap mounts one shared scratch tree at `/tmp` whose host source is the
+main session's `tmp/` directory. The main session and all subagents share it
+across turns and sandbox rebuilds, so `/tmp` is the explicit handoff area. Each
+agent (the main session and every subagent) eagerly creates its own
+`/tmp/<agent-session-id>` subdirectory — using the UUID basename of that
+agent's own session directory — and has `TMPDIR`, `TEMP`, and `TMP` set to it.
+This per-agent `TMPDIR` separation is a convention, not a security boundary:
+`/tmp` itself remains shared. The unsafe posture uses the host `/tmp` directly;
+its temp variables point at a host `/tmp/<agent-session-id>` directory and the
+rest of the host environment is inherited unchanged.
 
 Because `$HOME` is read-only in Bubblewrap, `prepare_xdg_env` forces
-`XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME` to session-scoped
-directories under `/tmp/.brokk/xdg` (created under the scratch source at
-construction), so XDG-aware tools like devbox write inside the existing `/tmp`
-bind instead of failing on `$HOME`. The redirect is forced ahead of the allowlist
-so host values cannot override it. A host XDG target that is covered by a
-writable path (workspace, session temp, or `extra_writable_paths`) is honored
+`XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME` to directories under
+`/tmp/.brokk/xdg` (created under the shared scratch source at construction), so
+XDG-aware tools like devbox write inside the existing `/tmp` bind instead of
+failing on `$HOME`. The XDG directories remain shared across the main session
+and subagents. The redirect is forced ahead of the allowlist so host values
+cannot override it. A host XDG target that is covered by a writable path
+(workspace, session temp, `/tmp` scratch, or `extra_writable_paths`) is honored
 instead: that variable is not redirected, and an explicit host value is
 forwarded to the sandbox so tools use the path the user made writable (for
 example `~/.cache` for persistent Cargo builds). The unsafe posture does not
-redirect XDG variables; it inherits the host environment naturally.
+redirect XDG variables; it inherits the host XDG environment naturally.
 
 Keyring forwarding starts a scoped D-Bus proxy at sandbox construction; see the
 Keyring forwarding section below for the runtime and lifetime contract.
@@ -2699,7 +2716,7 @@ cannot cover it.
 
 ### ctl and subagents
 
-- Socket `$SESSION_TMP/brokk.sock`, 0600, newline-delimited JSON, envelope
+- Socket `<session-dir>/brokk.sock`, 0600, newline-delimited JSON, envelope
   `{"v":1,"method":"...","params":{...}}`, reply
   `{"v":1,"ok":true,"result":...}` or `{"v":1,"ok":false,"error":"..."}`.
   The server accepts one request per connection and rejects connections from a
@@ -2955,10 +2972,11 @@ cannot cover it.
 ### prompt and skills
 
 - `templates/system_prompt.md` is versioned and rendered with workspace,
-  branch, the session's absolute editable context-file path, session-scoped
-  writable paths, and write scope. It is a compact contract of non-obvious
+  branch, the session's absolute editable context-file path, writable paths,
+  and write scope. It is a compact contract of non-obvious
   harness facts: identity, sequential `bash` calls with batched iteration,
-  ephemeral `/tmp` shared with subagents, a web-fetch recipe, the editable
+  ephemeral `/tmp` shared with subagents plus per-agent `$TMPDIR`
+  (`$TEMP`/`$TMP`) under `/tmp/<session-id>`, a web-fetch recipe, the editable
   context file (valid edits apply, malformed ones are rejected, prompt/tool
   definitions immutable), `[harness]` lines as feedback, reply termination and
   incomplete-work reporting, sandbox write/read asymmetry and the
@@ -2966,8 +2984,8 @@ cannot cover it.
   instructions, skills, MCP details, and mechanics prose (status format, skills
   activation, compaction, ctl exit codes) are not embedded in the system
   prompt. The workspace is named once in the header; the writable list covers
-  only the session temp dir, extras, and `/tmp` (without exposing the host
-  scratch path).
+  only the session temp dir, extras, and `/tmp` scratch (without exposing the
+  host scratch path).
   Snapshot tests cover the prompt with fixed workspace/branch values and
   both full and empty instructions/skills fixtures. Because the system prompt
   is deliberately byte-stable and free of instructions/catalog, those

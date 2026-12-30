@@ -277,19 +277,31 @@ even when the configured provider level is explicit.
 ## Sandbox and host capabilities
 
 By default Brokk runs `bash` through Bubblewrap. Only the workspace, the
-session temp directory, and configured extra writable paths are writable. The
-sandbox receives a fixed base environment plus explicitly allowlisted names;
-Brokk's provider API keys and arbitrary host environment variables are not
-inherited. Network access is shared/unfiltered (`--share-net`).
+session temp directory, the shared `/tmp` scratch tree, and configured extra
+writable paths are writable. The sandbox receives a fixed base environment plus
+explicitly allowlisted names; Brokk's provider API keys and arbitrary host
+environment variables are not inherited. Network access is shared/unfiltered
+(`--share-net`).
+
+Bubblewrap mounts one shared scratch tree at `/tmp` backed by the main session's
+`tmp/` directory. It persists across turns, rebuilds, and subagents, so `/tmp`
+is available for explicit handoff. Each agent — the main session and every
+subagent — gets its own eagerly created `/tmp/<agent-session-id>` subdirectory
+(the UUID basename of that agent's session directory), with `TMPDIR`, `TEMP`,
+and `TMP` pointing at it. That per-agent `TMPDIR` split is a convention, not a
+security boundary: `/tmp` itself remains shared. The unsafe posture uses the
+host `/tmp` directly; its temp variables point at a host `/tmp/<agent-session-id>`
+directory and the rest of the host environment is inherited unchanged.
 
 Because `$HOME` is read-only, Bubblewrap sessions point `XDG_DATA_HOME`,
-`XDG_CACHE_HOME`, and `XDG_STATE_HOME` at session-scoped writable directories
-under `/tmp/.brokk/xdg` (shared with subagents like the rest of `/tmp`). This
-keeps tools such as devbox working without widening host write access. If you
-add a host path covering one of those XDG directories to
-`sandbox.extra_writable_paths` — for example `~/.cache` to keep Cargo builds —
-Brokk honors it instead and leaves that variable pointing at the host path. The
-unsafe posture inherits the host environment unchanged.
+`XDG_CACHE_HOME`, and `XDG_STATE_HOME` at writable directories under
+`/tmp/.brokk/xdg`, created under the shared scratch root. This keeps tools such
+as devbox working without widening host write access. The XDG directories are
+shared across the main session and subagents. If you add a host path covering
+one of those XDG directories to `sandbox.extra_writable_paths` — for example
+`~/.cache` to keep Cargo builds — Brokk honors it instead and leaves that
+variable pointing at the host path. The unsafe posture does not redirect XDG
+variables; it inherits the host XDG environment unchanged.
 
 ### SSH agent
 
@@ -476,7 +488,10 @@ the winning user server and the explicit unavailable workspace server row.
 ## Files and logs
 
 - Session directory: `~/.local/state/brokk/sessions/<guid>` (respecting
-  `XDG_STATE_HOME`), also exported to tools as `$SESSION_TMP`.
+  `XDG_STATE_HOME`), also provided to the model as a writable path in the system
+  prompt; it is not exported as an environment variable.
+  - `tmp/` — host-side backing directory for the sandbox's shared `/tmp`
+    scratch tree (subagents share the main session's tree).
   - `transcript.jsonl` — append-only audit transcript; every event carries a
     `turn` index, so one user message and everything it triggered (tool calls,
     results, assistant text) group under the same index: `jq 'select(.turn==N)'`.

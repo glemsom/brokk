@@ -887,8 +887,8 @@ mod tests {
         );
     }
 
-    /// The unsafe posture applies no bind, so `/tmp` is the host's real `/tmp`; the
-    /// variable still names the short path, because tools branch on its shape.
+    /// The unsafe posture applies no bind, so `/tmp` is the host's real `/tmp`;
+    /// the variable names this agent's short per-agent temp directory.
     #[tokio::test]
     async fn working_directory_is_the_workspace_and_temp_env_is_the_short_tmp() {
         let fixture = Fixture::new(Posture::Unsafe);
@@ -900,7 +900,12 @@ mod tests {
         assert!(outcome
             .output
             .contains(&fixture.workspace.to_string_lossy().into_owned()));
-        assert!(outcome.output.contains("tmp=/tmp"), "{:?}", outcome.output);
+        let expected = format!("/tmp/{}", fixture.session.id());
+        assert!(
+            outcome.output.contains(&format!("tmp={expected}")),
+            "{:?}",
+            outcome.output
+        );
     }
 
     #[tokio::test]
@@ -1025,7 +1030,12 @@ mod tests {
             "{:?}",
             outcome.output
         );
-        assert!(outcome.output.contains("tmp=/tmp"), "{:?}", outcome.output);
+        let expected = format!("/tmp/{}", fixture.session.id());
+        assert!(
+            outcome.output.contains(&format!("tmp={expected}")),
+            "{:?}",
+            outcome.output
+        );
         assert!(outcome.output.contains("ok"));
     }
 

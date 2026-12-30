@@ -324,6 +324,57 @@ fn a_tmp_writable_path_is_not_bound_twice() {
 }
 
 #[test]
+fn bubblewrap_with_tmp_writable_creates_the_per_agent_temp_dir_under_host_tmp() {
+    let fixture = Fixture::new();
+    let name = format!("brokk-test-tmp-writable-{}", uuid::Uuid::now_v7());
+    let session_tmp = fixture._tmp.path().join(&name);
+    let mut config = fixture.config.clone();
+    config.sandbox.extra_writable_paths = vec![PathBuf::from(SANDBOX_TMP)];
+    let sandbox = Sandbox::build(
+        &config,
+        &fixture.workspace,
+        &session_tmp,
+        &fixture.scratch_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &fixture.host(),
+    )
+    .unwrap();
+
+    let expected_host = Path::new(SANDBOX_TMP).join(&name);
+    assert_eq!(
+        sandbox.tmp_env(),
+        Path::new(&format!("{SANDBOX_TMP}/{name}"))
+    );
+    assert!(
+        expected_host.is_dir(),
+        "a writable /tmp should make the per-agent host dir under /tmp: {}",
+        expected_host.display()
+    );
+    assert!(
+        !fixture.scratch_tmp.join(&name).exists(),
+        "the scratch dir should not receive the per-agent dir when /tmp is bound to itself"
+    );
+    fs::remove_dir_all(&expected_host).unwrap();
+}
+
+#[test]
+fn session_tmp_without_a_basename_fails_closed() {
+    let fixture = Fixture::new();
+    let error = Sandbox::build(
+        &fixture.config,
+        &fixture.workspace,
+        Path::new("/"),
+        &fixture.scratch_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &fixture.host(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("basename"), "{error}");
+}
+
+#[test]
 fn socket_override_replaces_brokk_sock_without_changing_the_writable_set() {
     let fixture = Fixture::new();
     let sandbox = fixture.sandbox(Posture::Bubblewrap);
@@ -337,6 +388,7 @@ fn socket_override_replaces_brokk_sock_without_changing_the_writable_set() {
     );
     assert_eq!(overridden.writable(), sandbox.writable());
     assert_eq!(overridden.posture(), sandbox.posture());
+    assert_eq!(overridden.tmp_env(), sandbox.tmp_env());
 }
 
 /// Nothing is forwarded by default, so the Brokk bind is the only mount on the
@@ -767,22 +819,34 @@ fn env_is_cleared_and_only_the_allowlist_reaches_the_sandbox() {
     );
 }
 
-/// The temp variables must name the short in-sandbox path, never the
+/// The temp variables must name the per-agent short in-sandbox path, never the
 /// UUID-named host session dir: tools with `sun_path` and path-length limits
 /// fail on the latter.
 #[test]
-fn temp_variables_point_at_the_short_sandbox_tmp() {
+fn temp_variables_point_at_the_per_agent_sandbox_tmp() {
     let fixture = Fixture::new();
     let sandbox = fixture.sandbox(Posture::Bubblewrap);
     let argv = sandbox.argv("true");
 
-    for name in TEMP_ENV {
+    let name = fixture
+        .session_tmp
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let expected = format!("{SANDBOX_TMP}/{name}");
+    for var in TEMP_ENV {
         assert_eq!(
-            env_value(&argv, name),
-            Some(SANDBOX_TMP),
-            "{name} must point at {SANDBOX_TMP}"
+            env_value(&argv, var),
+            Some(expected.as_str()),
+            "{var} must point at {expected}"
         );
     }
+    assert_eq!(sandbox.tmp_env(), Path::new(&expected));
+    assert!(
+        fixture.scratch_tmp.join(&name).is_dir(),
+        "the per-agent host temp directory was not created under scratch: {expected}"
+    );
     let session_tmp = fixture.session_tmp.to_string_lossy().into_owned();
     assert!(
         !argv.windows(3).any(|window| window[0] == "--setenv"
@@ -953,7 +1017,25 @@ fn empty_allowlist_name_and_missing_host_vars_add_nothing() {
 #[test]
 fn unsafe_posture_runs_plain_bash_in_the_workspace_and_redirects_temp() {
     let fixture = Fixture::new();
-    let sandbox = fixture.sandbox(Posture::Unsafe);
+    let name = format!("brokk-test-unsafe-{}", uuid::Uuid::now_v7());
+    let session_tmp = fixture._tmp.path().join(&name);
+    let sandbox = Sandbox::build(
+        &fixture.config,
+        &fixture.workspace,
+        &session_tmp,
+        &fixture.scratch_tmp,
+        Posture::Unsafe,
+        &fixture.brokk_exe,
+        &fixture.host(),
+    )
+    .unwrap();
+    let host_tmp = Path::new(SANDBOX_TMP).join(&name);
+    assert!(
+        host_tmp.is_dir(),
+        "unsafe per-agent host temp directory was not created: {}",
+        host_tmp.display()
+    );
+
     assert_eq!(sandbox.posture(), Posture::Unsafe);
     assert_eq!(
         sandbox.argv("echo hi"),
@@ -964,6 +1046,8 @@ fn unsafe_posture_runs_plain_bash_in_the_workspace_and_redirects_temp() {
         ]
     );
 
+    let expected = format!("{SANDBOX_TMP}/{name}");
+    assert_eq!(sandbox.tmp_env(), Path::new(&expected));
     let command = sandbox.command("echo hi");
     let std_command = command.as_std();
     assert_eq!(
@@ -971,13 +1055,14 @@ fn unsafe_posture_runs_plain_bash_in_the_workspace_and_redirects_temp() {
         Some(fixture.workspace.as_path())
     );
     let env: HashMap<_, _> = std_command.get_envs().collect();
-    for name in TEMP_ENV {
+    for var in TEMP_ENV {
         assert_eq!(
-            env.get(OsStr::new(name)).and_then(|value| *value),
-            Some(OsStr::new(SANDBOX_TMP)),
-            "{name} must point at {SANDBOX_TMP} in unsafe mode"
+            env.get(OsStr::new(var)).and_then(|value| *value),
+            Some(OsStr::new(&expected)),
+            "{var} must point at {expected} in unsafe mode"
         );
     }
+    fs::remove_dir_all(&host_tmp).unwrap();
 }
 
 #[test]
@@ -2242,6 +2327,7 @@ async fn real_bwrap_writes_to_sandbox_tmp_land_in_the_host_scratch_dir() {
     let script = format!(
         "cat {SANDBOX_TMP}/pre-existing; \
          printf 'from-sandbox\\n' > {SANDBOX_TMP}/sandbox.txt; \
+         printf 'via-tmpdir\\n' > \"$TMPDIR\"/via-tmpdir.txt; \
          printf 'tmpdir=%s\\n' \"$TMPDIR\""
     );
     let output = match tokio::time::timeout(
@@ -2267,15 +2353,26 @@ async fn real_bwrap_writes_to_sandbox_tmp_land_in_the_host_scratch_dir() {
         "sandbox tmp smoke failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
         output.status
     );
+    let name = session_tmp
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let expected_tmpdir = format!("{SANDBOX_TMP}/{name}");
     assert!(
-        stdout.contains("host side") && stdout.contains("tmpdir=/tmp"),
-        "the sandbox did not see the host scratch dir or TMPDIR: {stdout}"
+        stdout.contains("host side") && stdout.contains(&format!("tmpdir={expected_tmpdir}")),
+        "the sandbox did not see the host scratch dir or per-agent TMPDIR: {stdout}"
     );
-    assert_eq!(env_value(&argv, "TMPDIR"), Some(SANDBOX_TMP));
+    assert_eq!(env_value(&argv, "TMPDIR"), Some(expected_tmpdir.as_str()));
     assert_eq!(
         fs::read_to_string(scratch.join("sandbox.txt")).unwrap(),
         "from-sandbox\n",
         "the sandbox wrote somewhere other than the host scratch dir"
+    );
+    assert_eq!(
+        fs::read_to_string(scratch.join(&name).join("via-tmpdir.txt")).unwrap(),
+        "via-tmpdir\n",
+        "the sandbox's $TMPDIR did not land in the per-agent host scratch dir"
     );
 }
 

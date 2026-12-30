@@ -430,6 +430,8 @@ mod tests {
             "`bash` calls run sequentially",
             "for independent commands",
             "`/tmp` is ephemeral scratch shared with subagents",
+            "`$TMPDIR` (`$TEMP`, `$TMP`)",
+            "this agent's own `/tmp/<session-id>` subdirectory",
             "Web:",
             "## Context file",
             "edit it to keep",

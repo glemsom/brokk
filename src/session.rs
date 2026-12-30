@@ -6,7 +6,7 @@
 //! rest of the app and mounted writable into the sandbox:
 //!
 //! - `output/<n>.log` — captured command output
-//! - `tmp/` — host side of the sandbox's `/tmp`
+//! - `tmp/` — host side of the sandbox's shared `/tmp` scratch mount
 //! - `brokk.sock` — escape-hatch socket
 //! - `transcript.jsonl` — append-only, one self-describing JSON line per event
 //! - `context.json` — editable model working-context file (not the audit log)
@@ -188,7 +188,7 @@ impl Session {
         self.id
     }
 
-    /// Session directory, i.e. `$SESSION_TMP`.
+    /// Session directory.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -197,7 +197,7 @@ impl Session {
         self.dir.join("output")
     }
 
-    /// Host directory bound at the sandbox's `/tmp`.
+    /// Host directory bound at the sandbox's shared `/tmp`.
     pub fn tmp_dir(&self) -> PathBuf {
         self.dir.join(TMP_DIR_NAME)
     }
@@ -675,7 +675,8 @@ mod tests {
     }
 
     /// `tmp/` exists before any sandbox is built: a sandbox that binds it needs
-    /// the source directory to exist, and a subagent's `/tmp` is the parent's.
+    /// the source directory to exist, and a subagent's `/tmp` mount source is
+    /// the parent's.
     #[test]
     fn creates_output_and_tmp_dirs_eagerly_and_reserves_socket_path() {
         let root = tempfile::tempdir().unwrap();

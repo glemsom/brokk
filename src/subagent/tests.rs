@@ -38,6 +38,10 @@ struct Harness {
 
 impl Harness {
     fn new(provider: Arc<dyn Provider>) -> Self {
+        Self::with_posture(provider, Posture::Unsafe)
+    }
+
+    fn with_posture(provider: Arc<dyn Provider>, posture: Posture) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
@@ -67,7 +71,7 @@ impl Harness {
             config: config.clone(),
             workspace: workspace.clone(),
             parent_session_dir: parent_session_dir.clone(),
-            posture: Posture::Unsafe,
+            posture,
             instructions: InstructionSet::default(),
             skills: empty_skill_loader(&workspace),
             mcp_manager: None,
@@ -97,9 +101,9 @@ impl Harness {
     }
 }
 
-/// A subagent's `/tmp` is the main session's scratch dir: files handed over
-/// through `/tmp` land in one tree the main agent can read, while the subagent's
-/// own session dir stays its private transcript/socket/context home.
+/// A subagent's `/tmp` mount is the main session's scratch dir: files handed
+/// over through `/tmp` land in one tree the main agent can read, while the
+/// subagent's own session dir stays its private transcript/socket/context home.
 #[tokio::test]
 async fn a_subagent_tmp_is_the_main_sessions_scratch_dir() {
     let harness = Harness::new(Arc::new(DoneProvider));
@@ -124,6 +128,71 @@ async fn a_subagent_tmp_is_the_main_sessions_scratch_dir() {
     let sandbox = harness.manager.sandbox(&spawned.id).unwrap();
     assert_eq!(sandbox.tmp_source(), expected);
     assert_eq!(sandbox.writable().session_tmp, spawned.session_dir);
+}
+
+fn tmpdir_env(sandbox: &Sandbox) -> String {
+    let argv = sandbox.argv("true");
+    argv.windows(3)
+        .find(|window| window[0] == "--setenv" && window[1] == "TMPDIR")
+        .map(|window| window[2].clone())
+        .expect("TMPDIR --setenv")
+}
+
+/// Main and subagent share one `/tmp` mount for handoff, but each agent's
+/// `$TMPDIR` names its own `/tmp/<session-dir-basename>` subdirectory under
+/// that shared scratch root.
+#[tokio::test]
+async fn main_and_subagent_have_distinct_tmpdir_env_under_one_shared_tmp_source() {
+    let harness = Harness::with_posture(Arc::new(DoneProvider), Posture::Bubblewrap);
+    let spawned = harness
+        .manager
+        .spawn("write a file".to_string(), None)
+        .unwrap();
+    harness.manager.wait(&spawned.id).await.unwrap();
+
+    let shared = harness.parent_session_dir.join(TMP_DIR_NAME);
+    let main_config = harness.config.read().unwrap().clone();
+    let main_sandbox = Sandbox::with_brokk_exe(
+        &main_config,
+        &harness.workspace,
+        &harness.parent_session_dir,
+        &shared,
+        Posture::Bubblewrap,
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let subagent_sandbox = harness.manager.sandbox(&spawned.id).unwrap();
+
+    let main_name = harness
+        .parent_session_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let subagent_name = spawned
+        .session_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let main_expected = format!("/tmp/{main_name}");
+    let subagent_expected = format!("/tmp/{subagent_name}");
+
+    assert_ne!(main_expected, subagent_expected);
+    assert_eq!(tmpdir_env(&main_sandbox), main_expected);
+    assert_eq!(tmpdir_env(&subagent_sandbox), subagent_expected);
+    assert_eq!(main_sandbox.tmp_env(), std::path::Path::new(&main_expected));
+    assert_eq!(
+        subagent_sandbox.tmp_env(),
+        std::path::Path::new(&subagent_expected)
+    );
+    assert_eq!(main_sandbox.tmp_source(), shared);
+    assert_eq!(subagent_sandbox.tmp_source(), shared);
+    assert!(shared.join(&main_name).is_dir());
+    assert!(
+        shared.join(&subagent_name).is_dir(),
+        "the subagent's host TMPDIR dir was not created under parent scratch"
+    );
 }
 
 /// Sends one delta, waits for the gate, then sends the final answer.

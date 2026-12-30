@@ -1,4 +1,5 @@
-//! Subagent manager/jobs with per-job session, socket, transcript, and shared host services.
+//! Subagent manager/jobs with per-job session, socket, transcript, shared `/tmp`
+//! mount, and shared host services.
 //! Contract: `docs/architecture.md` — ctl and subagents, MCP bridge.
 
 use std::collections::HashMap;
@@ -70,7 +71,9 @@ pub struct SpawnedSubagent {
     pub role: String,
     pub session_dir: PathBuf,
     /// Host directory the job's sandbox binds at `/tmp`; the caller's session
-    /// scratch dir, shared by every subagent of that session.
+    /// scratch dir, shared by every subagent of that session. The job's own
+    /// temp variables point at `/tmp/<subagent-session-dir-basename>` inside
+    /// that shared mount; the separation is a convention, not isolation.
     pub tmp_dir: PathBuf,
 }
 
@@ -114,8 +117,10 @@ pub struct SubagentManagerParams {
     pub config: Arc<std::sync::RwLock<Config>>,
     pub workspace: PathBuf,
     /// Main session's directory: the host source of every subagent's `/tmp`, so
-    /// concurrent agents share one scratch tree. The subagent's own session dir
-    /// still holds its transcript, socket, and context file.
+    /// concurrent agents share one scratch tree for handoff while each agent's
+    /// `$TMPDIR` names its own `/tmp/<session-dir-basename>` subdirectory (a
+    /// convention, not isolation). The subagent's own session dir still holds
+    /// its transcript, socket, and context file.
     pub parent_session_dir: PathBuf,
     /// Session-wide sandbox posture.
     pub posture: Posture,
@@ -154,8 +159,9 @@ struct Job {
     role: String,
     prompt: String,
     session: Session,
-    /// Held for the job's lifetime: it owns the `/tmp` source and, when keyring
-    /// forwarding is on, the D-Bus proxy socket bound into the sandbox.
+    /// Held for the job's lifetime: it shares the `/tmp` source and owns the
+    /// per-agent temp directory plus, when keyring forwarding is on, the
+    /// D-Bus proxy socket bound into the sandbox.
     sandbox: Mutex<Sandbox>,
     started: Instant,
     state: Mutex<JobStateData>,
@@ -255,9 +261,11 @@ impl SubagentManager {
         }
         .map_err(|error| CtlError::method(format!("cannot create subagent session: {error}")))?;
 
-        // The `/tmp` source is the parent's scratch dir, not the subagent's own
-        // session: the main agent and its subagents hand files to each other
-        // through one tree, while the subagent keeps its own session dir for
+        // The `/tmp` mount source is the parent's scratch dir, not the subagent's
+        // own session: the main agent and its subagents hand files to each other
+        // through one tree. The subagent's `$TMPDIR` is its own
+        // `/tmp/<session-dir-basename>` subdirectory within that shared mount
+        // (a convention, not isolation), while its session dir still holds its
         // transcript, socket, and context file.
         let sandbox = Sandbox::with_posture(
             &config,

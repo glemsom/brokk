@@ -10,7 +10,10 @@
 //! Writable binds normally shadow a host path with itself; `/tmp` is the one
 //! whose source is elsewhere, the parent session's scratch dir, so short
 //! hardcoded paths and a shared scratch tree work regardless of where the
-//! session dir lives on the host.
+//! session dir lives on the host. The shared `/tmp` mount lets agents hand
+//! files to each other, while each agent's temp variables point at its own
+//! `/tmp/<session-dir-basename>` subdirectory; that separation is a convention,
+//! not isolation, because agents can still reach sibling paths under `/tmp`.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -57,8 +60,9 @@ pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
 /// Short in-sandbox scratch directory, bound writable onto a host directory.
 ///
 /// Tools that hardcode `/tmp` are the point: the long UUID-named session path
-/// breaks tools with `sun_path` and path-length limits, so `/tmp` is the path
-/// both the temp environment variables and those tools get.
+/// breaks tools with `sun_path` and path-length limits, so `/tmp` is the shared
+/// mount. The temp environment variables point at the per-agent
+/// `/tmp/<session-dir-basename>` subdirectory instead.
 pub const SANDBOX_TMP: &str = "/tmp";
 
 /// In-sandbox directory holding the shadow copy of the host `/etc/ssh`.
@@ -95,7 +99,7 @@ pub const REQUIRED_HOST_TOOLS: &[&str] = &[
 /// host. The set is fixed; `env_allowlist` only adds to it.
 const BASE_ENV: &[&str] = &["PATH", "HOME", "USER", "LANG", "BROKK_SOCK"];
 
-/// Session-temp variables redirected into the sandbox.
+/// Session-temp variables forced to the per-agent in-sandbox temp directory.
 const TEMP_ENV: &[&str] = &["TMPDIR", "TEMP", "TMP"];
 
 /// In-sandbox root for the XDG state directories redirected into `/tmp`.
@@ -149,11 +153,11 @@ impl std::fmt::Display for Posture {
 pub struct WritablePaths {
     /// Folder Brokk was launched from; every `bash` call uses it as cwd.
     pub workspace: PathBuf,
-    /// Session temp dir (`$SESSION_TMP`): output logs, socket, transcript.
+    /// Session temp dir: output logs, socket, transcript.
     pub session_tmp: PathBuf,
     /// Extra paths the user configured as writable.
     pub extras: Vec<PathBuf>,
-    /// Host directory bound writable at [`SANDBOX_TMP`].
+    /// Host directory bound writable at [`SANDBOX_TMP`], shared across agents.
     pub scratch: PathBuf,
 }
 
@@ -246,6 +250,8 @@ pub struct Sandbox {
     host_path: Option<OsString>,
     /// Environment passed into the bubblewrap child (`--setenv` entries).
     env: Vec<(OsString, OsString)>,
+    /// Per-agent in-sandbox temp directory exported as the temp variables.
+    tmp_env: PathBuf,
     /// Per-sandbox `BROKK_SOCK` override, if any.
     socket_override: Option<PathBuf>,
     /// Host SSH agent to expose inside the sandbox, when forwarding is enabled.
@@ -275,7 +281,8 @@ impl Sandbox {
 
     /// Builds a sandbox with an explicit posture. `tmp_source` is the host
     /// directory behind `/tmp`; it is normally the parent session's scratch dir,
-    /// so concurrent agents share one scratch tree.
+    /// so concurrent agents share one scratch tree while each agent's temp
+    /// variables point at its own `/tmp/<session-dir-basename>` subdirectory.
     ///
     /// `Posture::Unsafe` is selected by `--yolo-unsafe`; it does not require
     /// bwrap, but the startup boot check still verifies the host tools.
@@ -438,6 +445,7 @@ impl Sandbox {
             }
             None => None,
         };
+        let tmp_env = prepare_agent_tmp(session_tmp, tmp_source, posture, &writable)?;
         let xdg_env = match posture {
             Posture::Bubblewrap => prepare_xdg_env(&writable, host)?,
             Posture::Unsafe => Vec::new(),
@@ -447,6 +455,7 @@ impl Sandbox {
             host,
             ssh_forward.as_ref(),
             keyring_forward.as_ref(),
+            &tmp_env,
             &xdg_env,
         );
         let share_net = true;
@@ -475,6 +484,7 @@ impl Sandbox {
             bwrap,
             host_path,
             env,
+            tmp_env,
             socket_override: None,
             ssh_forward,
             keyring_forward,
@@ -531,9 +541,15 @@ impl Sandbox {
     }
 
     /// Host directory behind [`SANDBOX_TMP`], for callers that need to read or
-    /// write the same tree sandboxed commands use.
+    /// write the same shared tree sandboxed commands use.
     pub fn tmp_source(&self) -> &Path {
         &self.writable.scratch
+    }
+
+    /// Per-agent in-sandbox temp directory (`/tmp/<session-dir-basename>`)
+    /// exported as `TMPDIR`, `TEMP`, and `TMP`.
+    pub fn tmp_env(&self) -> &Path {
+        &self.tmp_env
     }
 
     /// Model-facing description of the writable set.
@@ -678,10 +694,15 @@ impl Sandbox {
     /// Variables the child gets regardless of the host environment.
     fn forced_env(&self) -> Vec<(OsString, OsString)> {
         // The unsafe posture applies no bind, so `/tmp` is the host's real
-        // `/tmp`: writable, and the short path hardcoded tools expect.
+        // `/tmp`; the per-agent temp directory was created there eagerly.
         let mut forced: Vec<(OsString, OsString)> = TEMP_ENV
             .iter()
-            .map(|name| (OsString::from(*name), OsString::from(SANDBOX_TMP)))
+            .map(|name| {
+                (
+                    OsString::from(*name),
+                    self.tmp_env.as_os_str().to_os_string(),
+                )
+            })
             .collect();
         if let Some(socket) = &self.socket_override {
             forced.push((
@@ -908,6 +929,51 @@ fn validate_explicit_agent_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Derives the per-agent in-sandbox temp directory from `session_tmp`'s
+/// basename and creates its host directory eagerly.
+///
+/// Bubblewrap's per-agent directory lives under `tmp_source` unless a writable
+/// path is exactly `/tmp`, in which case `writable_mounts()` binds host `/tmp`
+/// to itself. Unsafe always uses host `/tmp`.
+fn prepare_agent_tmp(
+    session_tmp: &Path,
+    tmp_source: &Path,
+    posture: Posture,
+    writable: &WritablePaths,
+) -> Result<PathBuf> {
+    let name = session_tmp
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            Error::other(format!(
+                "session temp directory has no basename for the per-agent temp directory: {}",
+                session_tmp.display()
+            ))
+        })?;
+    let in_sandbox = Path::new(SANDBOX_TMP).join(name);
+    let host = match posture {
+        Posture::Unsafe => Path::new(SANDBOX_TMP).join(name),
+        Posture::Bubblewrap => {
+            if writable
+                .all()
+                .iter()
+                .any(|path| *path == Path::new(SANDBOX_TMP))
+            {
+                Path::new(SANDBOX_TMP).join(name)
+            } else {
+                tmp_source.join(name)
+            }
+        }
+    };
+    std::fs::create_dir_all(&host).map_err(|source| {
+        Error::other(format!(
+            "failed to create per-agent temp directory {}: {source}",
+            host.display()
+        ))
+    })?;
+    Ok(in_sandbox)
+}
+
 /// Forces XDG state variables into session scratch unless the host target is
 /// explicitly writable.
 ///
@@ -970,6 +1036,7 @@ fn sandbox_env(
     host: &HashMap<OsString, OsString>,
     ssh_forward: Option<&SshForward>,
     keyring_forward: Option<&KeyringForward>,
+    tmp_env: &Path,
     xdg_env: &[(OsString, OsString)],
 ) -> Vec<(OsString, OsString)> {
     let mut env = Vec::new();
@@ -993,7 +1060,7 @@ fn sandbox_env(
     }
     for name in TEMP_ENV {
         let key = OsStr::new(name);
-        env.push((key.to_os_string(), OsString::from(SANDBOX_TMP)));
+        env.push((key.to_os_string(), tmp_env.as_os_str().to_os_string()));
         seen.push(key.to_os_string());
     }
     for (key, value) in xdg_env {

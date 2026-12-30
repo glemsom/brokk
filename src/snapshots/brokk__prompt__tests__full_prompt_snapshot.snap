@@ -11,7 +11,8 @@ Within one reply, `bash` calls run sequentially. Combine related commands in one
 call; use `;`/`&&` or a script for independent commands. Print only what the
 next decision needs.
 
-`/tmp` is ephemeral scratch shared with subagents. Keep durable files in the
+`/tmp` is ephemeral scratch shared with subagents; `$TMPDIR` (`$TEMP`, `$TMP`)
+is this agent's own `/tmp/<session-id>` subdirectory. Keep durable files in the
 workspace.
 
 Web: `curl -sS --fail -L --max-time 30 "$URL" | lynx -dump -nolist -stdin`

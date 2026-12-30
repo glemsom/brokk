@@ -1,6 +1,6 @@
 //! Newline-delimited JSON server over the session Unix socket.
 //!
-//! The socket lives in the session temp dir (`$SESSION_TMP/brokk.sock`), which
+//! The socket lives in the session temp dir (`<session-dir>/brokk.sock`), which
 //! bwrap already mounts writable, so sandboxed `bash` reaches it with no extra
 //! plumbing. Access control is layered:
 //!
