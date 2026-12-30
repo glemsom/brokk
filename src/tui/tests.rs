@@ -10146,7 +10146,7 @@ async fn rescan_updates_existing_subagent_runtimes_and_new_spawns_use_current_ca
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
-    assert!(requests[2].system.contains("## Security and trust"));
+    assert!(requests[2].system.contains("## Security"));
     assert!(!requests[2]
         .system
         .contains("deploy — Deploy the app to staging"));
@@ -10287,7 +10287,7 @@ async fn first_tui_request_has_one_initial_context_message_and_rescan_keeps_syst
     assert_eq!(requests.len(), 2);
     for request in &requests {
         assert_eq!(request.system, first_system);
-        assert!(request.system.contains("## Security and trust"));
+        assert!(request.system.contains("## Security"));
         assert!(!request.system.contains("Run tests with devbox."));
         assert!(!request
             .system

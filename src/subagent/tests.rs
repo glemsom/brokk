@@ -1039,11 +1039,7 @@ async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_h
             "each subagent gets exactly one own initial context message"
         );
         assert_eq!(request.messages[0].content, expected_context);
-        assert!(
-            request.system.contains("## Security and trust"),
-            "{}",
-            request.system
-        );
+        assert!(request.system.contains("## Security"), "{}", request.system);
         assert!(
             !request.system.contains("Run tests with devbox."),
             "{}",
@@ -1245,7 +1241,7 @@ async fn subagent_runtimes_track_catalog_changes_independently() {
         requests[3].messages
     );
     for request in &requests {
-        assert!(request.system.contains("## Security and trust"));
+        assert!(request.system.contains("## Security"));
         assert!(!request.system.contains("review — Review a change"));
         assert!(!request
             .system

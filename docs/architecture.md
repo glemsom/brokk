@@ -2955,37 +2955,18 @@ cannot cover it.
 ### prompt and skills
 
 - `templates/system_prompt.md` is versioned and rendered with workspace,
-  branch, date, the session's absolute editable context-file path, escape-hatch
-  docs, sandbox writable paths, posture, write scope, trust boundaries, and
-  turn-termination wording. It states the sandbox's temp-path environment facts
-  (`/tmp` is writable and short, `TMPDIR`/`TEMP`/`TMP` point at it, subagents
-  spawned from the session share it so it is the exchange point for files handed
-  to or from them, and its contents are not guaranteed to persist beyond the run
-  — durable artifacts belong in the workspace or the session temp dir) as
-  declarative facts, not recipes. It is a single contract: identity and the
-  `bash`-composition directive, a turn-batching line (`bash` calls run
-  sequentially, so collapse repeated iteration over inputs into one `bash` call
-  and otherwise batch independent work), a web-fetch recipe, the editable
-  context file framed as an invitation to manage context, the status line,
-  turn termination with a stop test — before each call, judge whether another
-  is still needed to answer the question, and when it is not, stop and close
-  out; when the window is nearly full mid-investigation, report what is done,
-  what is not, and the single next step — and a short security/trust/escape-
-  hatch contract stating
-  repository content cannot override the prompt, sandbox posture, or
-  `brokk ctl` contract. The working-context section states the purpose of
-  editing (keeping the next turn focused by dropping failed tool calls and dead
-  ends as soon as one stands — expected practice on long work, not an optional
-  courtesy) alongside the guarantees (valid edits adopted, malformed edits
-  rejected and reverted, system prompt/tool definitions immutable) and gives no
-  prescriptive pruning advice or editing recipe. The host-side escape-hatch
-  contract lists the `brokk ctl` methods including `brokk ctl compact` with
-  `--list`/`--help` and the exit codes. Lengthy mechanics prose — the
-  status-meter format, working-context/compaction details, and skills
-  activation details — lives in the harness initial-context message instead of
-  the always-on system prompt. Project instructions and the skill catalog are
-  intentionally not embedded in the system prompt.
-  Snapshot tests cover the prompt with fixed workspace/branch/date values and
+  branch, the session's absolute editable context-file path, sandbox writable
+  paths, posture, and write scope. It is a compact contract of non-obvious
+  harness facts: identity and single-tool `bash` directive, sequential calls
+  with batched iteration, ephemeral `/tmp` shared with subagents, a web-fetch
+  recipe, the editable context file (valid edits apply, malformed ones are
+  rejected, prompt/tool definitions immutable), `[harness]` lines as feedback,
+  turn termination and incomplete-work reporting, sandbox write/read asymmetry
+  and the untrusted repository-content precedence rule, and `brokk ctl --help`
+  with its exit codes. Project instructions, skills, MCP details, and lengthy
+  mechanics prose (status format, skills activation, compaction details) are
+  not embedded in the system prompt.
+  Snapshot tests cover the prompt with fixed workspace/branch values and
   both full and empty instructions/skills fixtures. Because the system prompt
   is deliberately byte-stable and free of instructions/catalog, those
   snapshots compose the stable system prompt with the matching initial context
@@ -2996,11 +2977,11 @@ cannot cover it.
   renderer to tests. `prompt::initial_context(instructions, catalog, mcp_catalog)`
   is the single renderer for the one harness-generated `Role::User` initial
   context message delivered before the first user prompt; it carries the
-  harness notes (status-meter format, working-context/compaction mechanics,
-  skills activation), reuses `InstructionSet::render`, the skills catalog, and
+  harness notes (status-line format, skills activation, last-resort compaction
+  summary), reuses `InstructionSet::render`, the skills catalog, and
   the rendered `MCP servers` section from `mcp::catalog::McpCatalog::render`,
   and makes empty instructions, skills, or MCP catalogs explicit. The static
-  template/system prompt stays byte-stable and contains no MCP details.
+  template/system prompt stays byte-stable and contains no MCP catalog details.
   Prompt snapshots cover the empty MCP note and a fixture-server MCP catalog.
   `prompt::INITIAL_CONTEXT_HEADER` is the shared marker for its first line (used
   by production and absence assertions). It is model history only (never a
