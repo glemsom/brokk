@@ -82,8 +82,8 @@ impl ProvenanceLayout {
 }
 
 /// Fixed display width of the merged branch/workspace row's chrome:
-/// the "Branch " label, both glyphs, and the separator.
-const MERGED_HEAD_WIDTH: u16 = 7 + 2 + 3 + 2;
+/// both glyphs and the separator.
+const MERGED_HEAD_WIDTH: u16 = 2 + 3 + 2;
 
 /// Slack the merged row keeps beyond both full values; narrower rails keep
 /// the two-row layout instead of truncating.
@@ -1202,6 +1202,10 @@ fn copy_row(
     (line, template)
 }
 
+/// Branch row prefix in the provenance card: like the workspace row, the glyph
+/// replaces the "Branch" label to keep the merged row narrow.
+const BRANCH_ICON: &str = "⑂ ";
+
 /// Workspace row prefix in the provenance card: the glyph replaces the label
 /// so the merged row stays narrow; the width reserved for the name is derived
 /// from it.
@@ -1231,8 +1235,7 @@ fn render_provenance(
             MERGED_HEAD_WIDTH + WORKSPACE_ICON.width() as u16 + workspace_name.width() as u16,
         );
         lines.push(Line::from(vec![
-            Span::styled("Branch ", theme::muted()),
-            Span::styled("⑂ ", theme::accent()),
+            Span::styled(BRANCH_ICON, theme::accent()),
             Span::styled(ellipsize(&info.git_branch, branch_room), theme::accent()),
             Span::styled(" · ", theme::muted()),
             Span::styled(WORKSPACE_ICON, theme::accent()),
@@ -1251,8 +1254,7 @@ fn render_provenance(
         templates.push(None);
     } else {
         lines.push(Line::from(vec![
-            Span::styled("Branch ", theme::muted()),
-            Span::styled("⑂ ", theme::accent()),
+            Span::styled(BRANCH_ICON, theme::accent()),
             Span::styled(info.git_branch.clone(), theme::accent()),
         ]));
         templates.push(None);

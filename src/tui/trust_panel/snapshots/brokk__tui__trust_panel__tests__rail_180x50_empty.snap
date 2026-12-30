@@ -34,7 +34,7 @@ expression: "draw(&info(\"bubblewrap\"), 180, 50)"
                                                                                                                                        │╰─────────────────────────────────────────╯│
                                                                                                                                        │                                           │
                                                                                                                                        │╭ SESSION ────────────────────────────────╮│
-                                                                                                                                       ││Branch ⑂ main · ⌂ work                   ││
+                                                                                                                                       ││⑂ main · ⌂ work                          ││
                                                                                                                                        ││Session GUID                       [copy]││
                                                                                                                                        ││018f0a2c-1234-7abc-9def-0123456789ab     ││
                                                                                                                                        ││Temp Path                          [copy]││

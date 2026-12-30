@@ -2195,7 +2195,9 @@ fn switching_tabs_keeps_shell_chrome_and_reuses_its_images() {
 #[test]
 fn composer_newlines_only_replan_the_cards_whose_geometry_changes() {
     let mut app = graphical_app();
-    settle_chrome(&mut app, 120, 40);
+    // Tall enough that every rail card still fits after the composer grows by
+    // a row, so a card leaving the rail is always a real failure here.
+    settle_chrome(&mut app, 120, 46);
     let before = chrome_surfaces(&app);
     let fixed: std::collections::BTreeMap<String, u32> = before
         .iter()
@@ -2221,7 +2223,7 @@ fn composer_newlines_only_replan_the_cards_whose_geometry_changes() {
 
     let mut effects = Vec::new();
     for _ in 0..2 {
-        draw(&mut app, 120, 40);
+        draw(&mut app, 120, 46);
         effects.extend(flush_graphics(&mut app));
     }
     assert_eq!(app.frame.layout.composer_rows, 3);

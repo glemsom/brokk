@@ -326,7 +326,7 @@ fn provenance_shows_the_workspace_name_next_to_the_branch() {
     let lines: Vec<&str> = text.lines().collect();
     let branch = lines
         .iter()
-        .position(|line| line.contains("Branch"))
+        .position(|line| line.contains("\u{2442}"))
         .unwrap_or_else(|| panic!("git branch row: {text}"));
     assert!(
         lines[branch].contains("feat/trust-p"),
@@ -343,12 +343,12 @@ fn provenance_shows_the_workspace_name_next_to_the_branch() {
 fn wide_rail_merges_branch_and_workspace_into_one_row() {
     let info = populated();
     // The rail clamps at 48 columns, so the inner width tops out at 44:
-    // 14 chrome + 16 branch + 7 workspace still leaves 7 columns of slack.
+    // 7 chrome + 16 branch + 7 workspace still leaves 14 columns of slack.
     let text = draw(&info, 200, 40);
     let lines: Vec<&str> = text.lines().collect();
     let head = lines
         .iter()
-        .position(|line| line.contains("Branch"))
+        .position(|line| line.contains("\u{2442}"))
         .unwrap_or_else(|| panic!("merged head row: {text}"));
     assert!(
         lines[head].contains("feat/trust-panel") && lines[head].contains("project"),
@@ -371,7 +371,7 @@ fn narrow_rail_keeps_branch_and_workspace_on_separate_rows() {
     let lines: Vec<&str> = text.lines().collect();
     let head = lines
         .iter()
-        .position(|line| line.contains("Branch"))
+        .position(|line| line.contains("\u{2442}"))
         .unwrap_or_else(|| panic!("branch row: {text}"));
     assert!(
         !lines[head].contains("project"),
@@ -498,8 +498,10 @@ fn plan_keeps_full_provenance_inside_a_compact_rail() {
         .iter()
         .find(|card| card.key == KEY_PROVENANCE)
         .expect("mid rail keeps provenance");
-    // The freed telemetry row lets the full wrapped layout fit here.
-    assert_eq!(provenance.rect.height, 10);
+    // The freed telemetry row lets the full wrapped layout fit here; this rail
+    // is wide enough to merge the branch and workspace rows, so the card is a
+    // row shorter than its widest layout.
+    assert_eq!(provenance.rect.height, 9);
     let layout = rail.provenance.as_ref().expect("planned provenance");
     assert!(!layout.compact);
 
@@ -865,7 +867,7 @@ fn pixel_mode_drops_borders_and_keeps_values_in_place() {
                 .map(|byte| (row, line[..byte].chars().count()))
         })
     };
-    for needle in ["gpt-5", "Branch", "deploy"] {
+    for needle in ["gpt-5", "\u{2442}", "deploy"] {
         assert_eq!(
             position(&text, needle),
             position(&pixel, needle),
