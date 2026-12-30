@@ -19,7 +19,6 @@ expression: text
                                                                                                                                                                                     
                                        workspace  workspace    sandbox  bubblewrap · read-only                                                                                      
                                                                                                                                                                                     
-                                                                                                                                                                                    
                                                                                                                                          ● SANDBOX POSTURE                          
                                                                                                                                          🛡 BUBBLEWRAP (isolated)                    
                                                                                                                                          Writable  workspace + tmp                  
@@ -42,6 +41,7 @@ expression: text
                                                                                                                                          018f0a2c-1234-7abc-9def-0123456789ab       
                                                                                                                                          Temp Path                         [copy]   
                                                                                                                                          /run/brokk/018f0a2c                        
+                                                                                                                                                                                    
                                                                                                                                                                                     
                                                                                                                                                                                     
                                                                                                                                                                                     

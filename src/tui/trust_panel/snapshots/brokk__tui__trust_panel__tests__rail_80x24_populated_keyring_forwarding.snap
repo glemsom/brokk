@@ -1,5 +1,5 @@
 ---
-source: src/tui/trust_panel.rs
+source: src/tui/trust_panel/tests.rs
 expression: "draw(&keyring_forwarding_populated(), 80, 24)"
 ---
                                                                                 
@@ -7,7 +7,6 @@ expression: "draw(&keyring_forwarding_populated(), 80, 24)"
                                                   │                            │
                                                   │                            │
                                                   │          ◈ BROKK ◈         │
-                                                  │                            │
                                                   │                            │
                                                   │                            │
                                                   │╭ SANDBOX POSTURE ─────────╮│
@@ -18,5 +17,6 @@ expression: "draw(&keyring_forwarding_populated(), 80, 24)"
                                                   ││Ctx 27.6% ▰▰▰▱▱▱▱▱▱▱      ││
                                                   ││Turns 14/50 · 36 left ▰▱▱▱││
                                                   │╰──────────────────────────╯│
+                                                  │                            │
                                                   │                            │
                                                   ╰────────────────────────────╯

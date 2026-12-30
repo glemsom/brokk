@@ -11,30 +11,30 @@ expression: text
 │                       ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                        │  │                            │
 │                       ██████  ██   ██  ██████  ██   ██ ██   ██                       │  │                            │
 │                           terminal-native coding assistant                           │  │                            │
+│                                                                                      │  │╭ SANDBOX POSTURE ─────────╮│
+│                                 Ready when you are.                                  │  ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                      │  ││Writable  workspace + tmp ││
+│                 Enter send    @ files    / skills    ⇧Enter newline                  │  │╰──────────────────────────╯│
 │                                                                                      │  │                            │
-│                                 Ready when you are.                                  │  │╭ SANDBOX POSTURE ─────────╮│
-│                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││
-│                 Enter send    @ files    / skills    ⇧Enter newline                  │  ││Writable  workspace + tmp ││
-│                                                                                      │  │╰──────────────────────────╯│
-│               worksp╭ ⚑ mission control · 3 agents ────────────────────────────────────────────╮                     │
-│                     │▸ main (main orchestrator)                                            idle│ETRY · main ────────╮│
-│                     │  turns 2 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │ gpt-5              ││
-│                     │  last  Brokk is ready.                                                   │0% ▱▱▱▱▱▱▱▱▱▱       ││
-│                     │  worker1 (subagent)                                                done ×│2/250 · 248 left ▱▱▱││
-│                     │  turns 0 / 250 · tokens in 2.0k out 90 · elapsed 2.5s                    │────────────────────╯│
-│                     │  last  worker 1 result line                                              │                     │
-│                     │  worker2 (subagent)                                                done ×│ON ─────────────────╮│
-│                     │  turns 0 / 250 · tokens in 4.0k out 180 · elapsed 3.5s                   │anch  ⑂ main        ││
-│                     │  last  worker 2 result line                                              │ace   ⌂ workspace   ││
-│                     ╰ ↑↓ select · Enter focus · x/Delete/× close · X close finished · Esc ─────╯n GUID        [copy]││
-│                                                                                      │  ││018f0a2c-1234-7abc-9def-01││
+│               worksp╭ ⚑ mission control · 3 agents ────────────────────────────────────────────╮ETRY · main ────────╮│
+│                     │▸ main (main orchestrator)                                            idle│ gpt-5              ││
+│                     │  turns 2 / 250 · tokens in 22.0k out 1.4k · elapsed 3.4s                 │0% ▱▱▱▱▱▱▱▱▱▱       ││
+│                     │  last  Brokk is ready.                                                   │2/250 · 248 left ▱▱▱││
+│                     │  worker1 (subagent)                                                done ×│────────────────────╯│
+│                     │  turns 0 / 250 · tokens in 2.0k out 90 · elapsed 2.5s                    │                     │
+│                     │  last  worker 1 result line                                              │ON ─────────────────╮│
+│                     │  worker2 (subagent)                                                done ×│anch  ⑂ main        ││
+│                     │  turns 0 / 250 · tokens in 4.0k out 180 · elapsed 3.5s                   │ace   ⌂ workspace   ││
+│                     │  last  worker 2 result line                                              │n GUID        [copy]││
+│                     ╰ ↑↓ select · Enter focus · x/Delete/× close · X close finished · Esc ─────╯2c-1234-7abc-9def-01││
 │                                                                                      │  ││23456789ab                ││
 │                                                                                      │  ││Temp Path           [copy]││
 │                                                                                      │  ││/run/brokk/018f0a2c       ││
 │                                                                                      │  │╰──────────────────────────╯│
 │                                                                                      │  │                            │
-│                                                                                      │  │                            │
-│                                                                                      │  │                            │
+│                                                                                      │  │╭ INSTRUCTIONS ────────────╮│
+│                                                                                      │  ││— no AGENTS.md loaded     ││
+│                                                                                      │  │╰──────────────────────────╯│
 ╰ drag to copy · wheel/PgDn scroll ────────────────────────────────────────────────────╯  ╰────────────────────────────╯
                                                                                                                         
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮

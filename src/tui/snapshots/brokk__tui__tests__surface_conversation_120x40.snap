@@ -1,5 +1,5 @@
 ---
-source: src/tui/mod.rs
+source: src/tui/tests.rs
 expression: text
 ---
   ▸ main                                                                                                                
@@ -11,30 +11,30 @@ expression: text
 │                                                                                      │  │                            │
 │Brokk streams answers and renders inline code.                                        │  │                            │
 │                                                                                      │  │                            │
-│- fast sandboxed bash                                                                 │  │                            │
-│- docs (https://example.com)                                                          │  │╭ SANDBOX POSTURE ─────────╮│
-│                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││
-│┌──────────┬──────────┐                                                               │  ││Writable  workspace + tmp ││
-││ Surface  │ State    │                                                               │  │╰──────────────────────────╯│
-│├──────────┼──────────┤                                                               │  │                            │
-││ trust    │ ✅  live  │                                                               │  │╭ TELEMETRY · main ────────╮│
-│├──────────┼──────────┤                                                               │  ││Model  gpt-5     cache 87%││
-││ composer │ ✅  ready │                                                               │  ││Ctx 27.6% ▰▰▰▱▱▱▱▱▱▱      ││
-│└──────────┴──────────┘                                                               │  ││Turns 14/50 · 36 left ▰▱▱▱││
+│- fast sandboxed bash                                                                 │  │╭ SANDBOX POSTURE ─────────╮│
+│- docs (https://example.com)                                                          │  ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                                      │  ││Writable  workspace + tmp ││
+│┌──────────┬──────────┐                                                               │  │╰──────────────────────────╯│
+││ Surface  │ State    │                                                               │  │                            │
+│├──────────┼──────────┤                                                               │  │╭ TELEMETRY · main ────────╮│
+││ trust    │ ✅  live  │                                                               │  ││Model  gpt-5     cache 87%││
+│├──────────┼──────────┤                                                               │  ││Ctx 27.6% ▰▰▰▱▱▱▱▱▱▱      ││
+││ composer │ ✅  ready │                                                               │  ││Turns 14/50 · 36 left ▰▱▱▱││
+│└──────────┴──────────┘                                                               │  │╰──────────────────────────╯│
+│                                                                                      │  │                            │
+│  ╭─ rust · 3 lines ────────────────────────────────────────────────────── [copy] ─╮  │  │╭ SESSION ─────────────────╮│
+│  │ fn main() {                                                                    │  │  ││Git Branch  ⑂ main        ││
+│  │     println!("hello");                                                         │  │  ││Workspace   ⌂ workspace   ││
+│  │ }                                                                              │  │  ││Session GUID        [copy]││
+│  ╰────────────────────────────────────────────────────────────────────────────────╯  │  ││018f0a2c-1234-7abc-9def-01││
+│                                                                                      │  ││23456789ab                ││
+│> Everything stays calm under pressure.                                               │  ││Temp Path           [copy]││
+│                                                                                      │  ││/run/brokk/018f0a2c       ││
+│⌘ rg --files · ✓ exit 0 · 812 bytes · 24 lines                                        │  │╰──────────────────────────╯│
+│                                                                                      │  │                            │
+│                                                                                      │  │╭ INSTRUCTIONS ────────────╮│
+│                                                                                      │  ││— no AGENTS.md loaded     ││
 │                                                                                      │  │╰──────────────────────────╯│
-│  ╭─ rust · 3 lines ────────────────────────────────────────────────────── [copy] ─╮  │  │                            │
-│  │ fn main() {                                                                    │  │  │╭ SESSION ─────────────────╮│
-│  │     println!("hello");                                                         │  │  ││Git Branch  ⑂ main        ││
-│  │ }                                                                              │  │  ││Workspace   ⌂ workspace   ││
-│  ╰────────────────────────────────────────────────────────────────────────────────╯  │  ││Session GUID        [copy]││
-│                                                                                      │  ││018f0a2c-1234-7abc-9def-01││
-│> Everything stays calm under pressure.                                               │  ││23456789ab                ││
-│                                                                                      │  ││Temp Path           [copy]││
-│⌘ rg --files · ✓ exit 0 · 812 bytes · 24 lines                                        │  ││/run/brokk/018f0a2c       ││
-│                                                                                      │  │╰──────────────────────────╯│
-│                                                                                      │  │                            │
-│                                                                                      │  │                            │
-│                                                                                      │  │                            │
 ╰ drag to copy · wheel/PgDn scroll ────────────────────────────────────────────────────╯  ╰────────────────────────────╯
                                                                                                                         
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮

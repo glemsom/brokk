@@ -1,5 +1,5 @@
 ---
-source: src/tui/mod.rs
+source: src/tui/tests.rs
 expression: "draw(&mut wide, 120, 30)"
 ---
   ▸ main                                                                                                                
@@ -11,9 +11,8 @@ expression: "draw(&mut wide, 120, 30)"
 │├────────────┼───────┼────────────────────────────────────────────┤                   │  │                            │
 ││ diffs      │ ready │ added and removed rows keep a quiet gutter │                   │  │                            │
 │├────────────┼───────┼────────────────────────────────────────────┤                   │  │                            │
-││ tables     │ ready │ alignment and row separation stay readable │                   │  │                            │
-│└────────────┴───────┴────────────────────────────────────────────┘                   │  │╭ SANDBOX POSTURE ─────────╮│
-│                                                                                      │  ││🛡 BUBBLEWRAP (isolated)   ││
+││ tables     │ ready │ alignment and row separation stay readable │                   │  │╭ SANDBOX POSTURE ─────────╮│
+│└────────────┴───────┴────────────────────────────────────────────┘                   │  ││🛡 BUBBLEWRAP (isolated)   ││
 │                                                                                      │  ││Writable  workspace + tmp ││
 │                                                                                      │  │╰──────────────────────────╯│
 │                                                                                      │  │                            │
@@ -23,8 +22,9 @@ expression: "draw(&mut wide, 120, 30)"
 │                                                                                      │  ││Turns 0/250 · 250 left ▱▱▱││
 │                                                                                      │  │╰──────────────────────────╯│
 │                                                                                      │  │                            │
-│                                                                                      │  │                            │
-│                                                                                      │  │                            │
+│                                                                                      │  │╭ INSTRUCTIONS ────────────╮│
+│                                                                                      │  ││— no AGENTS.md loaded     ││
+│                                                                                      │  │╰──────────────────────────╯│
 ╰ drag to copy · wheel/PgDn scroll ────────────────────────────────────────────────────╯  ╰────────────────────────────╯
                                                                                                                         
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮

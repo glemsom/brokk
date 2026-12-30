@@ -1284,10 +1284,13 @@ fn simulated_hover_then_resize_keeps_the_terminal_in_sync() {
 /// every image the terminal's autoresize clear removed.
 #[test]
 fn simulated_resize_with_unchanged_geometry_restores_every_image() {
-    // 120x40 settles; resizing to 120x41 keeps every card's rectangle in
-    // the same size class, so nothing is re-planned except the viewport.
+    // 120x41 settles; resizing to 120x43 keeps the rail in the same size
+    // class and the same card set, so nothing is re-planned except the
+    // viewport. The step has to clear the rail's card-set boundaries: a step
+    // that adds or drops a section re-plans the plan, which is not what this
+    // test is about.
     let mut app = graphical_app();
-    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(120, 41)).unwrap();
     let mut sim = SimulatedTerminal::new();
     for _ in 0..2 {
         sim.draw(&mut terminal, &mut app).unwrap();
@@ -1296,7 +1299,7 @@ fn simulated_resize_with_unchanged_geometry_restores_every_image() {
     let shell = chrome_surfaces(&app);
     assert!(!shell.is_empty());
 
-    terminal.backend_mut().resize(120, 41);
+    terminal.backend_mut().resize(120, 43);
     sim.draw_after_clear(&mut terminal, &mut app).unwrap();
     app.handle_resize();
     for _ in 0..2 {

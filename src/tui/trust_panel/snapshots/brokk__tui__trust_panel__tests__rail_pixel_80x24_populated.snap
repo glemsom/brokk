@@ -1,8 +1,7 @@
 ---
-source: src/tui/trust_panel.rs
+source: src/tui/trust_panel/tests.rs
 expression: "draw_pixel(&populated(), 80, 24)"
 ---
-                                                                                
                                                                                 
                                                                                 
                                                                                 

@@ -18,7 +18,6 @@ expression: text
                                                   │                            │
                                                   │                            │
                                                   │                            │
-                                                  │                            │
                                                   │╭ SANDBOX POSTURE ─────────╮│
                                                   ││🛡 BUBBLEWRAP (isolated)   ││
                                                   ││Writable  workspace + tmp ││
@@ -47,8 +46,6 @@ expression: text
                                                   │                            │
                                                   │╭ INSTRUCTIONS ────────────╮│
                                                   ││— no AGENTS.md loaded     ││
-                                                  ││                          ││
-                                                  ││                          ││
                                                   │╰──────────────────────────╯│
                                                   │                            │
                                                   │╭ SKILLS INVOKED ──────────╮│
@@ -56,6 +53,9 @@ expression: text
                                                   ││                          ││
                                                   ││                          ││
                                                   │╰──────────────────────────╯│
+                                                  │                            │
+                                                  │                            │
+                                                  │                            │
                                                   │                            │
                                                   │                            │
                                                   │                            │

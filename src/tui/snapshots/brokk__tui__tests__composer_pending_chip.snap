@@ -11,17 +11,17 @@ expression: text
 │             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██              │  │                            │
 │             ██████  ██   ██  ██████  ██   ██ ██   ██             │  │                            │
 │                 terminal-native coding assistant                 │  │                            │
+│                                                                  │  │╭ SANDBOX POSTURE ─────────╮│
+│                       Ready when you are.                        │  ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                  │  ││Writable  workspace + tmp ││
+│       Enter send    @ files    / skills    ⇧Enter newline        │  │╰──────────────────────────╯│
 │                                                                  │  │                            │
-│                       Ready when you are.                        │  │╭ SANDBOX POSTURE ─────────╮│
-│                                                                  │  ││🛡 BUBBLEWRAP (isolated)   ││
-│       Enter send    @ files    / skills    ⇧Enter newline        │  ││Writable  workspace + tmp ││
-│                                                                  │  │╰──────────────────────────╯│
-│                       workspace  workspace                       │  │                            │
-│                 sandbox  bubblewrap · read-only                  │  │╭ TELEMETRY · main ────────╮│
-│                                                                  │  ││Model  gpt-5              ││
+│                       workspace  workspace                       │  │╭ TELEMETRY · main ────────╮│
+│                 sandbox  bubblewrap · read-only                  │  ││Model  gpt-5              ││
 │                                                                  │  ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
 │                                                                  │  ││Turns 0/250 · 250 left ▱▱▱││
 │                                                                  │  │╰──────────────────────────╯│
+│                                                                  │  │                            │
 │                                                                  │  │                            │
 │                                                                  │  │                            │
 ╰ drag to copy · wheel/PgDn scroll ────────────────────────────────╯  ╰────────────────────────────╯

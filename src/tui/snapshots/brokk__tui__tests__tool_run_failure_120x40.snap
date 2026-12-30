@@ -1,5 +1,5 @@
 ---
-source: src/tui/mod.rs
+source: src/tui/tests.rs
 expression: "draw(&mut failure, 120, 40)"
 ---
   ▸ main                                                                                                                
@@ -8,7 +8,6 @@ expression: "draw(&mut failure, 120, 40)"
 │⌘ cargo test · ✖ exit 101 · 2.5s                                                      │  │                            │
 │⌘ command 2 --flag · ✓ 2.5s · 2 lines                                                 │  │                            │
 │                                                                                      │  │          ◈ BROKK ◈         │
-│                                                                                      │  │                            │
 │                                                                                      │  │                            │
 │                                                                                      │  │                            │
 │                                                                                      │  │                            │
@@ -33,8 +32,9 @@ expression: "draw(&mut failure, 120, 40)"
 │                                                                                      │  ││/run/brokk/018f0a2c       ││
 │                                                                                      │  │╰──────────────────────────╯│
 │                                                                                      │  │                            │
-│                                                                                      │  │                            │
-│                                                                                      │  │                            │
+│                                                                                      │  │╭ INSTRUCTIONS ────────────╮│
+│                                                                                      │  ││— no AGENTS.md loaded     ││
+│                                                                                      │  │╰──────────────────────────╯│
 ╰ drag to copy · wheel/PgDn scroll ────────────────────────────────────────────────────╯  ╰────────────────────────────╯
                                                                                                                         
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮

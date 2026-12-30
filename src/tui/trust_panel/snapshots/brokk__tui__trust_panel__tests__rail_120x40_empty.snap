@@ -1,5 +1,5 @@
 ---
-source: src/tui/trust_panel.rs
+source: src/tui/trust_panel/tests.rs
 expression: "draw(&info(\"bubblewrap\"), 120, 40)"
 ---
                                                                                                                         
@@ -8,7 +8,6 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                           │                            │
                                                                                           │                            │
                                                                                           │          ◈ BROKK ◈         │
-                                                                                          │                            │
                                                                                           │                            │
                                                                                           │                            │
                                                                                           │                            │
@@ -33,6 +32,7 @@ expression: "draw(&info(\"bubblewrap\"), 120, 40)"
                                                                                           ││/tmp/brokk/018f0a2c       ││
                                                                                           │╰──────────────────────────╯│
                                                                                           │                            │
-                                                                                          │                            │
-                                                                                          │                            │
+                                                                                          │╭ INSTRUCTIONS ────────────╮│
+                                                                                          ││— no AGENTS.md loaded     ││
+                                                                                          │╰──────────────────────────╯│
                                                                                           ╰────────────────────────────╯

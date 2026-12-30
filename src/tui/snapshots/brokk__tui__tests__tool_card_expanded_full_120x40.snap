@@ -1,5 +1,5 @@
 ---
-source: src/tui/mod.rs
+source: src/tui/tests.rs
 expression: "draw(&mut full, 120, 40)"
 ---
   ▸ main                                                                                                                
@@ -11,30 +11,30 @@ expression: "draw(&mut full, 120, 40)"
 │  │ output line 5                                                                  │  │  │                            │
 │  │ output line 6                                                                  │  │  │                            │
 │  │ output line 7                                                                  │  │  │                            │
-│  │ output line 8                                                                  │  │  │                            │
-│  │ output line 9                                                                  │  │  │╭ SANDBOX POSTURE ─────────╮│
-│  │ output line 10                                                                 │  │  ││🛡 BUBBLEWRAP (isolated)   ││
-│  │ output line 11                                                                 │  │  ││Writable  workspace + tmp ││
-│  │ output line 12                                                                 │  │  │╰──────────────────────────╯│
-│  │ output line 13                                                                 │  │  │                            │
-│  │ output line 14                                                                 │  │  │╭ TELEMETRY · main ────────╮│
-│  │ output line 15                                                                 │  │  ││Model  gpt-5              ││
-│  │ output line 16                                                                 │  │  ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
-│  │ output line 17                                                                 │  │  ││Turns 0/250 · 250 left ▱▱▱││
-│  │ output line 18                                                                 │  │  │╰──────────────────────────╯│
-│  │ output line 19                                                                 │  │  │                            │
-│  │ output line 20                                                                 │  │  │╭ SESSION ─────────────────╮│
-│  │ output line 21                                                                 │  │  ││Git Branch  ⑂ main        ││
-│  │ output line 22                                                                 │  │  ││Workspace   ⌂ workspace   ││
-│  │ output line 23                                                                 │  │  ││Session GUID        [copy]││
-│  │ output line 24                                                                 │  │  ││018f0a2c-1234-7abc-9def-01││
-│  │ output line 25                                                                 │  │  ││23456789ab                ││
-│  │ output line 26                                                                 │  │  ││Temp Path           [copy]││
-│  │ output line 27                                                                 │  │  ││/run/brokk/018f0a2c       ││
-│  │ output line 28                                                                 │  │  │╰──────────────────────────╯│
-│  │ output line 29                                                                 │  │  │                            │
-│  ╰─ … 30 lines · collapse ────────────────────────────────────────────────────────╯  │  │                            │
-│                                                                                      │  │                            │
+│  │ output line 8                                                                  │  │  │╭ SANDBOX POSTURE ─────────╮│
+│  │ output line 9                                                                  │  │  ││🛡 BUBBLEWRAP (isolated)   ││
+│  │ output line 10                                                                 │  │  ││Writable  workspace + tmp ││
+│  │ output line 11                                                                 │  │  │╰──────────────────────────╯│
+│  │ output line 12                                                                 │  │  │                            │
+│  │ output line 13                                                                 │  │  │╭ TELEMETRY · main ────────╮│
+│  │ output line 14                                                                 │  │  ││Model  gpt-5              ││
+│  │ output line 15                                                                 │  │  ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
+│  │ output line 16                                                                 │  │  ││Turns 0/250 · 250 left ▱▱▱││
+│  │ output line 17                                                                 │  │  │╰──────────────────────────╯│
+│  │ output line 18                                                                 │  │  │                            │
+│  │ output line 19                                                                 │  │  │╭ SESSION ─────────────────╮│
+│  │ output line 20                                                                 │  │  ││Git Branch  ⑂ main        ││
+│  │ output line 21                                                                 │  │  ││Workspace   ⌂ workspace   ││
+│  │ output line 22                                                                 │  │  ││Session GUID        [copy]││
+│  │ output line 23                                                                 │  │  ││018f0a2c-1234-7abc-9def-01││
+│  │ output line 24                                                                 │  │  ││23456789ab                ││
+│  │ output line 25                                                                 │  │  ││Temp Path           [copy]││
+│  │ output line 26                                                                 │  │  ││/run/brokk/018f0a2c       ││
+│  │ output line 27                                                                 │  │  │╰──────────────────────────╯│
+│  │ output line 28                                                                 │  │  │                            │
+│  │ output line 29                                                                 │  │  │╭ INSTRUCTIONS ────────────╮│
+│  ╰─ … 30 lines · collapse ────────────────────────────────────────────────────────╯  │  ││— no AGENTS.md loaded     ││
+│                                                                                      │  │╰──────────────────────────╯│
 ╰ drag to copy · wheel/PgDn scroll ────────────────────────────────────────────────────╯  ╰────────────────────────────╯
                                                                                                                         
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮

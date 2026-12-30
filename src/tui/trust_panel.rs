@@ -346,9 +346,9 @@ fn rail_size(height: u16) -> RailSize {
 /// policy is testable.
 fn desired_face_height(height: u16) -> u16 {
     match rail_size(height) {
-        RailSize::Compact => 6,
-        RailSize::Mid => 8,
-        RailSize::Tall => 14,
+        RailSize::Compact => 5,
+        RailSize::Mid => 7,
+        RailSize::Tall => 13,
     }
 }
 
@@ -494,8 +494,22 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
     // Project instructions: what repo content is steering the agent, so the
     // user always knows which files were read. Rendered above skills, so on a
     // rail too short for both it is the skills card that gives way.
-    let instructions_height = if size == RailSize::Tall { 5 } else { 3 };
-    let needed = instructions_height + u16::from(remaining.height > 0);
+    // Sized to the rows it renders — one per loaded file, capped at three —
+    // plus the card's own chrome, so a rail holding a single AGENTS.md keeps
+    // one content row instead of two empty ones. A rail too short for that
+    // still shows the three-row minimum, dropping the card only as a last
+    // resort.
+    const MIN_INSTRUCTIONS_HEIGHT: u16 = 3;
+    const MAX_INSTRUCTION_ROWS: u16 = 3;
+    let gap_rows = u16::from(remaining.height > 0);
+    let rows = (info.instructions.len().max(1) as u16).min(MAX_INSTRUCTION_ROWS);
+    let wanted = rows + 2;
+    let instructions_height = if remaining.height >= wanted + gap_rows {
+        wanted
+    } else {
+        MIN_INSTRUCTIONS_HEIGHT
+    };
+    let needed = instructions_height + gap_rows;
     if remaining.height >= needed {
         gap(&mut remaining);
         let area = take(&mut remaining, instructions_height);

@@ -408,18 +408,18 @@ fn face_renders_without_a_card_and_the_fallback_is_a_quiet_mark() {
 }
 
 #[test]
-fn face_height_doubles_at_every_rail_size_class() {
-    assert_eq!(desired_face_height(15), 3 * 2);
-    assert_eq!(desired_face_height(31), 4 * 2);
-    assert_eq!(desired_face_height(41), 7 * 2);
+fn face_height_grows_by_size_class_and_stays_tight() {
+    assert_eq!(desired_face_height(15), 5);
+    assert_eq!(desired_face_height(31), 7);
+    assert_eq!(desired_face_height(41), 13);
 }
 
 #[test]
 fn short_rails_shrink_the_face_before_starving_core_sections() {
     assert_eq!(face_height_for(11), 3);
     assert_eq!(face_height_for(13), 5);
-    assert_eq!(face_height_for(15), 6);
-    assert_eq!(face_height_for(41), 14);
+    assert_eq!(face_height_for(15), 5);
+    assert_eq!(face_height_for(41), 13);
 }
 
 #[test]
@@ -742,6 +742,34 @@ fn the_instructions_card_names_each_loaded_file_and_its_trust() {
         rail.cards.iter().any(|card| card.key == KEY_INSTRUCTIONS),
         "the section is exposed to the shell"
     );
+}
+
+#[test]
+fn the_instructions_card_sizes_to_the_files_it_names() {
+    let area = Rect::new(0, 0, 40, 90);
+
+    // One loaded file is one row, so the card asks for one content row plus
+    // its chrome instead of the old fixed body.
+    let one = plan(area, &populated());
+    let card = one
+        .cards
+        .iter()
+        .find(|card| card.key == KEY_INSTRUCTIONS)
+        .expect("instructions card");
+    assert_eq!(card.rect.height, 3, "a single AGENTS.md gets a tight card");
+
+    // A second file earns the extra row; the card is still short of the tall
+    // rail's old fixed height.
+    let mut info = populated();
+    info.instructions
+        .push(("CLAUDE.md".to_string(), InstructionSource::Workspace, false));
+    let two = plan(area, &info);
+    let card = two
+        .cards
+        .iter()
+        .find(|card| card.key == KEY_INSTRUCTIONS)
+        .expect("instructions card");
+    assert_eq!(card.rect.height, 4, "each loaded file adds one row");
 }
 
 #[test]

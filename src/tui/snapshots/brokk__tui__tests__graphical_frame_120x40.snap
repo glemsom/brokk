@@ -12,13 +12,12 @@ expression: text
                         ██   ██ ██   ██ ██    ██ ██  ██  ██  ██                                                         
                         ██████  ██   ██  ██████  ██   ██ ██   ██                                                        
                             terminal-native coding assistant                                                            
+                                                                                           ● SANDBOX POSTURE            
+                                  Ready when you are.                                      🛡 BUBBLEWRAP (isolated)      
+                                                                                           Writable  workspace + tmp    
+                  Enter send    @ files    / skills    ⇧Enter newline                                                   
                                                                                                                         
-                                  Ready when you are.                                      ● SANDBOX POSTURE            
-                                                                                           🛡 BUBBLEWRAP (isolated)      
-                  Enter send    @ files    / skills    ⇧Enter newline                      Writable  workspace + tmp    
-                                                                                                                        
-                workspace  workspace    sandbox  bubblewrap · read-only                                                 
-                                                                                           ● TELEMETRY · main           
+                workspace  workspace    sandbox  bubblewrap · read-only                    ● TELEMETRY · main           
                                                                                            Model  gpt-5                 
                                                                                            Ctx — ▱▱▱▱▱▱▱▱▱▱             
                                                                                            Turns 0/250 · 250 left ▱▱▱   
@@ -32,6 +31,7 @@ expression: text
                                                                                            23456789ab                   
                                                                                            Temp Path           [copy]   
                                                                                            /run/brokk/018f0a2c          
+                                                                                                                        
                                                                                                                         
                                                                                                                         
                                                                                                                         

@@ -11,20 +11,20 @@ expression: text
 │             ██   ██ ██   ██ ██    ██ ██  ██  ██  ██              │  │                            │
 │             ██████  ██   ██  ██████  ██   ██ ██   ██             │  │                            │
 │                 terminal-native coding assistant                 │  │                            │
+│                                                                  │  │╭ SANDBOX POSTURE ─────────╮│
+│                       Ready when you are.                        │  ││🛡 BUBBLEWRAP (isolated)   ││
+│                                                                  │  ││Writable  workspace + tmp ││
+│       Enter send    @ files    / skills    ⇧Enter newline        │  │╰──────────────────────────╯│
 │                                                                  │  │                            │
-│                       Ready when you are.                        │  │╭ SANDBOX POSTURE ─────────╮│
-│                                                                  │  ││🛡 BUBBLEWRAP (isolated)   ││
-│       Enter send    @ files    / skills    ⇧Enter newline        │  ││Writable  workspace + tmp ││
-│                                                                  │  │╰──────────────────────────╯│
-│                       workspace  workspace                       │  │                            │
-│                 sandbox  bubblewrap · read-only                  │  │╭ TELEMETRY · main ────────╮│
-│                                                                  │  ││Model  gpt-5              ││
+│                       workspace  workspace                       │  │╭ TELEMETRY · main ────────╮│
+│                 sandbox  bubblewrap · read-only                  │  ││Model  gpt-5              ││
 │                                                                  │  ││Ctx — ▱▱▱▱▱▱▱▱▱▱          ││
-│╭ @ files src/ · 3 matches ──────────────────────────────────────╮│  ││Turns 0/250 · 250 left ▱▱▱││
-││▸   📁  src/tui/                                                 ││  │╰──────────────────────────╯│
-││    📄  src/main.rs                                              ││  │                            │
-││    📄  src/tui/mod.rs                                           ││  │                            │
-│╰────────────────────────────────────────────────────────────────╯│  │                            │
+│                                                                  │  ││Turns 0/250 · 250 left ▱▱▱││
+│╭ @ files src/ · 3 matches ──────────────────────────────────────╮│  │╰──────────────────────────╯│
+││▸   📁  src/tui/                                                 ││  │                            │
+││    📄  src/main.rs                                              ││  │╭ INSTRUCTIONS ────────────╮│
+││    📄  src/tui/mod.rs                                           ││  ││— no AGENTS.md loaded     ││
+│╰────────────────────────────────────────────────────────────────╯│  │╰──────────────────────────╯│
 ╰ drag to copy · wheel/PgDn scroll ────────────────────────────────╯  ╰────────────────────────────╯
                                                                                                     
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮
