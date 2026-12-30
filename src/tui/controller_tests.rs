@@ -353,7 +353,7 @@ fn settings_save_reconfigures_mcp_workspace_resolution_and_refreshes_catalog() {
         "turning the toggle back off removes the MCP rows without a restart"
     );
     assert!(
-        app.deps.mcp_catalog.contains("No MCP servers are enabled."),
+        app.deps.mcp_catalog.contains("No MCP servers enabled."),
         "{}",
         app.deps.mcp_catalog
     );

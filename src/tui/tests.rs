@@ -4055,7 +4055,9 @@ async fn invocation_records_the_event_injects_the_body_and_starts_a_turn() {
         .unwrap()
         .history();
     assert_eq!(history[0].role, crate::provider::Role::User);
-    assert!(history[0].content.contains("initial context message"));
+    assert!(history[0]
+        .content
+        .contains("Harness-generated initial context"));
     assert!(history[0]
         .content
         .contains("deploy — Deploy the app to staging"));
@@ -9933,7 +9935,7 @@ fn saving_settings_keeps_the_stable_system_prompt_free_of_instructions_and_catal
         "the instruction body is not embedded in the system prompt"
     );
     assert!(
-        !app.deps.system_prompt.contains("No skills are loaded"),
+        !app.deps.system_prompt.contains("No skills loaded"),
         "the skills catalog is not embedded in the system prompt: {}",
         app.deps.system_prompt
     );
@@ -10561,7 +10563,7 @@ async fn mcp_catalog_update_note_is_delivered_independently_at_turn_boundaries()
             .iter()
             .filter(|message| {
                 message.content.starts_with(crate::meter::HARNESS_PREFIX)
-                    && message.content.contains("Current MCP catalog:")
+                    && message.content.contains("MCP catalog updated")
             })
             .map(|message| message.content.clone())
             .collect()
@@ -10726,7 +10728,7 @@ async fn settings_save_mcp_rebuild_queues_catalog_update_note_and_contains_refre
             .iter()
             .filter(|message| {
                 message.content.starts_with(crate::meter::HARNESS_PREFIX)
-                    && message.content.contains("Current MCP catalog:")
+                    && message.content.contains("MCP catalog updated")
             })
             .map(|message| message.content.clone())
             .collect()
@@ -10757,7 +10759,7 @@ async fn settings_save_mcp_rebuild_queues_catalog_update_note_and_contains_refre
     let updated = mcp_notes(&requests[2]);
     assert_eq!(updated.len(), 2, "{:?}", requests[2].messages);
     assert!(
-        updated[1].contains("No MCP servers are enabled."),
+        updated[1].contains("No MCP servers enabled."),
         "{}",
         updated[1]
     );

@@ -195,7 +195,9 @@ impl WritablePaths {
         mounts
     }
 
-    /// Human- and model-readable description of the writable set.
+    /// Human- and model-readable description of the non-workspace writable
+    /// paths (the prompt header names the workspace, and `/tmp` is listed by
+    /// its in-sandbox path only).
     ///
     /// This is the *only* model-facing description; argv construction uses
     /// [`WritablePaths::writable_mounts`] so enforcement and prose share one
@@ -203,16 +205,12 @@ impl WritablePaths {
     pub fn describe(&self) -> String {
         let mut lines = vec![
             "Writable paths:".to_string(),
-            format!("- workspace: {}", self.workspace.display()),
             format!("- session temp: {}", self.session_tmp.display()),
         ];
         for extra in &self.extras {
             lines.push(format!("- extra: {}", extra.display()));
         }
-        lines.push(format!(
-            "- scratch: {SANDBOX_TMP} (host: {})",
-            self.scratch.display()
-        ));
+        lines.push(format!("- scratch: {SANDBOX_TMP}"));
         lines.join("\n")
     }
 }

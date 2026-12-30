@@ -2860,7 +2860,8 @@ cannot cover it.
   candidates are still tried. Omitted tools add a factual truncation line
   naming the omitted count and pointing at `brokk mcp list <server>`. Full
   JSON Schema is never rendered. No enabled servers renders the explicit
-  `No MCP servers are enabled.` note. The rendered snapshot is passed to
+  `No MCP servers enabled.` note (with no command guidance in the empty
+  case). The rendered snapshot is passed to
   `TuiDeps.mcp_catalog` for `App::ensure_runtime` and to
   `SubagentManagerParams.mcp_catalog` as the fallback; `McpManager` also caches
   the last-probed `McpCatalog` and exposes `catalog_snapshot_text()` so each
@@ -2874,9 +2875,8 @@ cannot cover it.
   (`mpsc::UnboundedReceiver<String>`). The TUI event loop drains that receiver
   and applies each snapshot to `deps.mcp_catalog` plus every live runtime (main
   and subagent tabs) via `set_mcp_catalog`, so each emits one independent
-  `[harness] MCP catalog updated — ... Current MCP catalog:` note at its next
-  turn boundary if changed; the initial context message and system prompt are
-  never rewritten. The task stops when the receiver drops and `main` aborts it
+  `[harness] MCP catalog updated:` note at its next turn boundary if changed;
+  the initial context message and system prompt are never rewritten. The task stops when the receiver drops and `main` aborts it
   at session shutdown. Settings saves that change `config.mcp` validate/resolve
   a staged manager resolution first without swapping live connections, persist
   the config, then apply the resolution (closing stale connections), refresh
@@ -2955,17 +2955,19 @@ cannot cover it.
 ### prompt and skills
 
 - `templates/system_prompt.md` is versioned and rendered with workspace,
-  branch, the session's absolute editable context-file path, sandbox writable
-  paths, posture, and write scope. It is a compact contract of non-obvious
-  harness facts: identity and single-tool `bash` directive, sequential calls
-  with batched iteration, ephemeral `/tmp` shared with subagents, a web-fetch
-  recipe, the editable context file (valid edits apply, malformed ones are
-  rejected, prompt/tool definitions immutable), `[harness]` lines as feedback,
-  turn termination and incomplete-work reporting, sandbox write/read asymmetry
-  and the untrusted repository-content precedence rule, and `brokk ctl --help`
-  with its exit codes. Project instructions, skills, MCP details, and lengthy
-  mechanics prose (status format, skills activation, compaction details) are
-  not embedded in the system prompt.
+  branch, the session's absolute editable context-file path, session-scoped
+  writable paths, and write scope. It is a compact contract of non-obvious
+  harness facts: identity, sequential `bash` calls with batched iteration,
+  ephemeral `/tmp` shared with subagents, a web-fetch recipe, the editable
+  context file (valid edits apply, malformed ones are rejected, prompt/tool
+  definitions immutable), `[harness]` lines as feedback, reply termination and
+  incomplete-work reporting, sandbox write/read asymmetry and the
+  workspace/MCP content-precedence rule, and `brokk ctl --help`. Project
+  instructions, skills, MCP details, and mechanics prose (status format, skills
+  activation, compaction, ctl exit codes) are not embedded in the system
+  prompt. The workspace is named once in the header; the writable list covers
+  only the session temp dir, extras, and `/tmp` (without exposing the host
+  scratch path).
   Snapshot tests cover the prompt with fixed workspace/branch values and
   both full and empty instructions/skills fixtures. Because the system prompt
   is deliberately byte-stable and free of instructions/catalog, those
@@ -2977,20 +2979,22 @@ cannot cover it.
   renderer to tests. `prompt::initial_context(instructions, catalog, mcp_catalog)`
   is the single renderer for the one harness-generated `Role::User` initial
   context message delivered before the first user prompt; it carries the
-  harness notes (status-line format, skills activation, last-resort compaction
-  summary), reuses `InstructionSet::render`, the skills catalog, and
+  the compact skills-activation harness note, reuses `InstructionSet::render`, the skills catalog, and
   the rendered `MCP servers` section from `mcp::catalog::McpCatalog::render`,
   and makes empty instructions, skills, or MCP catalogs explicit. The static
   template/system prompt stays byte-stable and contains no MCP catalog details.
-  Prompt snapshots cover the empty MCP note and a fixture-server MCP catalog.
+  Empty instruction, skills, and MCP catalogs render one short explicit line;
+  compaction guidance is not pre-injected and only the compaction summary
+  message announces itself when compaction actually runs. Prompt snapshots
+  cover the empty MCP note and a fixture-server MCP catalog.
   `prompt::INITIAL_CONTEXT_HEADER` is the shared marker for its first line (used
   by production and absence assertions). It is model history only (never a
   visible transcript block or audit transcript line).
-  `prompt::catalog_update_note(catalog)` renders the compact `[harness]` skills
-  catalog change note appended at turn boundaries without rewriting the system
-  prompt, and `prompt::mcp_catalog_update_note(mcp_catalog)` renders the
-  parallel compact `[harness] MCP catalog updated — ... Current MCP catalog:`
-  note with the same normalization/empty-state rules. A catalog rescan updates
+  `prompt::catalog_update_note(catalog)` renders the compact `[harness] skills
+  catalog updated:` note appended at turn boundaries without rewriting the
+  system prompt, and `prompt::mcp_catalog_update_note(mcp_catalog)` renders the
+  parallel `[harness] MCP catalog updated:` note with the same
+  normalization/empty-state rules. A catalog rescan updates
   every live runtime's (main and subagent) pending skills catalog via
   `set_skill_catalog`; host MCP refreshes update every live runtime via
   `set_mcp_catalog`. Neither rewrites or pushes the system prompt; new turns
@@ -3013,9 +3017,10 @@ cannot cover it.
   directories may be symlinks; the name/directory check uses the scanned entry
   name rather than the canonical target. The initial-context catalog (and any
   mid-session catalog-update note) lists each resolved skill as
-  `- <name> — <description>` with no path or provenance; the prompt tells the
-  model that the activation payload supplies the skill directory for supporting
-  files. Slash invocation
+  `- <name> — <description>` with no path or provenance; descriptions are
+  whitespace-collapsed, capped at 200 chars, and the whole catalog is capped at
+  8 KiB with an explicit omitted-count line. The prompt tells the model that
+  the activation payload supplies the skill directory for supporting files. Slash invocation
   and model-initiated
   `brokk ctl skill` share one canonical activation payload from
   `Skill::activation_payload`: a stable `<brokk-skill>` wrapper carrying name,
@@ -3052,11 +3057,12 @@ cannot cover it.
   process-global environment variables. Both are concatenated with a
   `### Source: <path>` provenance header rather than one shadowing the other,
   so the model always knows which instructions came from where.
-- Workspace content is labelled untrusted, in the section itself and in the
-  template's security note: it is repository content, the same
-  prompt-injection class as `<workspace>/.agents/skills`, and it may not
-  override the prompt's rules, the sandbox posture, or the `brokk ctl`
-  contract.
+- Workspace content is labelled untrusted in its provenance header:
+  `### Source: <path> (untrusted repository content)`. It is repository
+  content, the same prompt-injection class as `<workspace>/.agents/skills`. The
+  template's security note states that workspace files and MCP
+  descriptions/results cannot override the prompt, the sandbox, or the
+  `brokk ctl` contract.
 - Each file is capped at 32 KiB independently, with one explicit
   `truncated — full file at <path>` line — the same philosophy as output
   capture. Over-cap, empty, and unreadable files warn to the log file with
@@ -3065,7 +3071,7 @@ cannot cover it.
 - Files are read once at startup (`instructions::load`) and never rescanned, so
   the rendered prompt and the trust rail describe the same set and editing a
   file applies to the next session. `[instructions] enabled = false` renders the
-  explicit `No project instructions are loaded for this workspace.` line.
+  explicit `No project instructions loaded.` line.
 - The trust rail exposes an `INSTRUCTIONS` card (`rail:instructions`, warning
   accent) above the MCP servers card and skills card, listing each loaded file
   with its `[user]`/`[workspace]` source and a `(capped)` marker, or

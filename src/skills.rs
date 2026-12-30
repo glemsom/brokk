@@ -39,6 +39,10 @@ const MAX_NAME_CHARS: usize = 64;
 
 /// The maximum skill description length in characters (Agent Skills rule).
 const MAX_DESCRIPTION_CHARS: usize = 1024;
+/// Maximum description characters rendered into the always-on skills catalog.
+pub const MAX_CATALOG_DESCRIPTION_CHARS: usize = 200;
+/// Maximum bytes of the rendered skills catalog in the initial context.
+pub const MAX_CATALOG_BYTES: usize = 8 * 1024;
 
 /// The file every skill directory must contain.
 pub const SKILL_FILE: &str = "SKILL.md";
@@ -322,17 +326,54 @@ impl SkillLoader {
         if invocable.is_empty() {
             return empty_catalog();
         }
-        invocable
-            .iter()
-            .map(|skill| format!("- {} — {}", skill.name, skill.description))
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut out = String::new();
+        let mut omitted = 0;
+        for (index, skill) in invocable.iter().enumerate() {
+            let line = catalog_line(skill);
+            let added = if out.is_empty() {
+                line.len()
+            } else {
+                line.len() + 1
+            };
+            if out.len() + added > MAX_CATALOG_BYTES {
+                omitted = invocable.len() - index;
+                break;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&line);
+        }
+        if omitted > 0 {
+            out.push_str(&format!("\n... {omitted} more skills omitted"));
+        }
+        out
     }
 
     /// The default roots, exposed for diagnostics and tests.
     pub fn roots(&self) -> (&Path, &Path) {
         (&self.user_root, &self.workspace_root)
     }
+}
+
+/// One catalog line with whitespace collapsed and the description bounded.
+fn catalog_line(skill: &Skill) -> String {
+    let description = skill
+        .description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let description = truncate_chars(&description, MAX_CATALOG_DESCRIPTION_CHARS);
+    format!("- {} — {description}", skill.name)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// Scans one skills root, warning and skipping malformed entries.
@@ -1452,6 +1493,40 @@ mod tests {
         assert!(!catalog.contains("SKILL.md"), "{catalog}");
         assert!(!catalog.contains(&user.display().to_string()), "{catalog}");
         assert!(!catalog.contains('('), "{catalog}");
+    }
+
+    #[test]
+    fn catalog_caps_descriptions_and_total_bytes() {
+        let (_tmp, user, workspace) = fixture();
+        let long = format!("line one\n  line two {}", "x".repeat(500));
+        let escaped = long.replace('\n', "\\n");
+        write_skill(
+            &user,
+            "aaa-verbose",
+            &format!("---\nname: aaa-verbose\ndescription: \"{escaped}\"\n---\nbody\n"),
+        );
+        for index in 0..100 {
+            write_skill(
+                &user,
+                &format!("skill-{index:03}"),
+                &format!(
+                    "---\nname: skill-{index:03}\ndescription: {}\n---\nbody\n",
+                    "d".repeat(300)
+                ),
+            );
+        }
+        let loader = SkillLoader::with_roots(&user, &workspace);
+        let catalog = loader.catalog();
+
+        let verbose = catalog
+            .lines()
+            .find(|line| line.starts_with("- aaa-verbose "))
+            .expect("verbose skill line");
+        let description = verbose.split_once(" — ").unwrap().1;
+        assert_eq!(description.chars().count(), MAX_CATALOG_DESCRIPTION_CHARS);
+        assert!(description.ends_with('…'), "{verbose}");
+        assert!(catalog.len() <= MAX_CATALOG_BYTES, "{}", catalog.len());
+        assert!(catalog.contains("more skills omitted"), "{catalog}");
     }
 
     #[test]

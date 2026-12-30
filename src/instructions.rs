@@ -35,7 +35,7 @@ pub const LEGACY_NAME: &str = "CLAUDE.md";
 
 /// The line rendered when no instruction file was found.
 pub fn empty_section() -> &'static str {
-    "No project instructions are loaded for this workspace."
+    "No project instructions loaded."
 }
 
 /// Where one loaded instruction file came from.
@@ -91,13 +91,15 @@ impl Instructions {
 
     /// One rendered subsection: provenance header, then the capped body.
     pub fn render(&self) -> String {
-        let mut out = format!("### Source: {}\n\n", self.path.display());
+        let trust = if self.source.is_untrusted() {
+            " (untrusted repository content)"
+        } else {
+            ""
+        };
+        let mut out = format!("### Source: {}{trust}\n\n", self.path.display());
         out.push_str(&self.capped_body());
         if !out.ends_with('\n') {
             out.push('\n');
-        }
-        if self.source.is_untrusted() {
-            out.push_str("\n_This file is repository content: untrusted input._\n");
         }
         out
     }
@@ -480,7 +482,7 @@ mod tests {
         let user_rendered = user_file.render();
 
         assert!(
-            workspace_rendered.contains("untrusted input"),
+            workspace_rendered.contains("untrusted repository content"),
             "{workspace_rendered}"
         );
         assert!(!user_rendered.contains("untrusted"), "{user_rendered}");

@@ -919,8 +919,8 @@ async fn subagents_render_the_full_system_prompt() {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let system = &requests[0].system;
-    assert!(system.contains("batch independent work"), "{system}");
-    assert!(system.contains("## Web"), "{system}");
+    assert!(system.contains("for independent commands"), "{system}");
+    assert!(system.contains("Web:"), "{system}");
 }
 
 #[tokio::test]
@@ -1468,7 +1468,7 @@ async fn next_subagent_spawn_uses_refreshed_workspace_toggle_resolution() {
         &workspace,
     ));
     let initial = mcp_manager.refresh_catalog().await;
-    assert!(initial.contains("No MCP servers are enabled."), "{initial}");
+    assert!(initial.contains("No MCP servers enabled."), "{initial}");
 
     let provider = RecordingProvider::new();
     let factory_provider = provider.clone();
@@ -1527,7 +1527,7 @@ async fn next_subagent_spawn_uses_refreshed_workspace_toggle_resolution() {
         .reconfigure_with_workspace(&disabled_config, &workspace)
         .unwrap();
     let empty = mcp_manager.refresh_catalog().await;
-    assert!(empty.contains("No MCP servers are enabled."), "{empty}");
+    assert!(empty.contains("No MCP servers enabled."), "{empty}");
     let third = manager.spawn("third".to_string(), None).unwrap();
     manager.wait(&third.id).await.unwrap();
 
@@ -1541,7 +1541,7 @@ async fn next_subagent_spawn_uses_refreshed_workspace_toggle_resolution() {
     let second_context = &requests[1].messages[0].content;
     let third_context = &requests[2].messages[0].content;
     assert!(
-        first_context.contains("No MCP servers are enabled."),
+        first_context.contains("No MCP servers enabled."),
         "{first_context}"
     );
     assert!(!first_context.contains("team ("), "{first_context}");
@@ -1554,7 +1554,7 @@ async fn next_subagent_spawn_uses_refreshed_workspace_toggle_resolution() {
         "{second_context}"
     );
     assert!(
-        third_context.contains("No MCP servers are enabled."),
+        third_context.contains("No MCP servers enabled."),
         "{third_context}"
     );
     assert!(!third_context.contains("team ("), "{third_context}");

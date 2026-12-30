@@ -381,14 +381,14 @@ round-robin across servers (skipping an oversized line without stopping other
 servers), and points at `brokk mcp list <server>` when entries are omitted. A
 shadowed workspace collision lists the marked user server and an explicit
 unavailable `workspace, untrusted` line. When no servers are
-enabled it says so explicitly, and the static system prompt stays byte-stable.
+enabled it says so explicitly without emitting MCP command guidance, and the
+static system prompt stays byte-stable.
 
 Mid-session MCP catalog changes are delivered as harness notes at the next turn
 boundary rather than rewriting the initial context or system prompt. A server
 sending `notifications/tools/list_changed` refreshes that server's live tool
 list; the host re-renders the bounded catalog and delivers it to the TUI, which
-queues an independent compact note of the form `[harness] MCP catalog updated —
-the system prompt and project instructions are unchanged. Current MCP catalog:`
+queues an independent compact note of the form `[harness] MCP catalog updated:`
 followed by the same rendered section (empty servers still say so explicitly).
 Saving settings that change MCP resolution (for example flipping the workspace
 `.mcp.json` toggle or adding/removing servers) rebuilds server resolution,

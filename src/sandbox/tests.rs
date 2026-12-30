@@ -191,10 +191,19 @@ fn writable_paths_are_the_single_source_for_argv_and_description() {
             mount.source.to_string_lossy().into_owned(),
             mount.target.to_string_lossy().into_owned(),
         );
-        assert!(
-            description.contains(source.as_str()),
-            "describe_paths missing {source}: {description}"
-        );
+        if target == fixture.workspace.to_string_lossy() {
+            // The prompt header names the workspace; the writable list omits it.
+        } else if target == SANDBOX_TMP {
+            assert!(
+                description.contains(&format!("- scratch: {SANDBOX_TMP}")),
+                "describe_paths missing scratch target: {description}"
+            );
+        } else {
+            assert!(
+                description.contains(source.as_str()),
+                "describe_paths missing {source}: {description}"
+            );
+        }
         assert!(
             window_contains(&argv, &["--bind", &source, &target]),
             "argv missing writable mount {mount:?}: {argv:?}"
@@ -277,9 +286,8 @@ fn the_sandbox_tmp_bind_carries_a_short_target() {
     );
 }
 
-/// The description is model-facing, so the `/tmp` line must name both the
-/// in-sandbox path and its host source: the model writes to `/tmp` and reads
-/// the result from the host tree.
+/// The description is model-facing, so `/tmp` is listed by its in-sandbox
+/// path only; the host source is an implementation detail.
 #[test]
 fn the_description_lists_tmp_as_writable_scratch() {
     let fixture = Fixture::new();
@@ -288,12 +296,10 @@ fn the_description_lists_tmp_as_writable_scratch() {
 
     let line = description
         .lines()
-        .find(|line| line.contains(SANDBOX_TMP))
-        .unwrap_or_else(|| panic!("description missing {SANDBOX_TMP}: {description}"));
-    assert!(
-        line.contains(&fixture.scratch_tmp.to_string_lossy().into_owned()),
-        "the {SANDBOX_TMP} line must name its host source: {line}"
-    );
+        .find(|line| line.starts_with("- scratch:"))
+        .unwrap_or_else(|| panic!("description missing scratch line: {description}"));
+    assert_eq!(line.trim(), format!("- scratch: {SANDBOX_TMP}"));
+    assert!(!description.contains(&fixture.scratch_tmp.to_string_lossy().into_owned()));
 }
 
 /// A configured writable path that already is `/tmp` keeps its own bind: two

@@ -513,7 +513,7 @@ async fn final_text_answer_completes_the_turn_and_records_the_transcript() {
     assert_eq!(runtime.history()[0].role, Role::User);
     assert!(runtime.history()[0]
         .content
-        .contains("initial context message"));
+        .contains("Harness-generated initial context"));
     assert_eq!(runtime.history()[2].role, Role::Assistant);
     assert_eq!(runtime.history()[2].content, "Hello, world");
     assert_eq!(runtime.history()[3].role, Role::System);
@@ -550,7 +550,7 @@ async fn multimodal_turn_keeps_images_in_history_and_the_request() {
     assert_eq!(user.attachments, images);
     assert!(runtime.history()[0]
         .content
-        .contains("initial context message"));
+        .contains("Harness-generated initial context"));
 
     let request = &provider.requests()[0];
     assert_eq!(request.messages[1].attachments, images);
@@ -575,7 +575,7 @@ async fn injected_messages_and_a_live_system_prompt_reach_the_next_request() {
     assert_eq!(request.system, "system with catalog");
     assert!(request.messages[0]
         .content
-        .contains("initial context message"));
+        .contains("Harness-generated initial context"));
     assert_eq!(request.messages[1].role, Role::User);
     assert_eq!(request.messages[1].content, "skill body");
     assert_eq!(request.messages[2].content, "user prompt");
@@ -661,7 +661,7 @@ async fn first_request_has_one_initial_context_message_and_later_turns_keep_the_
     assert_eq!(runtime.history()[0].content, initial_context);
     assert!(initial_context.contains("### Source: /work/AGENTS.md"));
     assert!(initial_context.contains("Run tests with devbox."));
-    assert!(initial_context.contains("untrusted input"));
+    assert!(initial_context.contains("untrusted repository content"));
     assert!(initial_context.contains("deploy — Deploy the app to staging"));
     assert_eq!(
         harness.transcript_types(),

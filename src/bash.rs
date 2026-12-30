@@ -56,17 +56,12 @@ pub fn tool_definition() -> serde_json::Value {
 fn build_tool() -> ToolDefinition {
     let max_timeout = format_number_with_commas(MAX_TIMEOUT_SECS);
     let description = format!(
-        "Run a bash command. The working directory is the workspace. \
-    stdout and stderr are captured together; output under 32 KiB is returned inline, \
-    larger output is saved to a file and returned as a path plus metadata (inspect it \
-    with head/grep/sed/wc). Output capture is hard-capped at 64 MiB; beyond that the \
-    output is cut off and a warning is returned. The default timeout is {DEFAULT_TIMEOUT_SECS} seconds \
-    and the maximum is {max_timeout} seconds; choose a timeout that fits the workload, \
-    and a timeout kills the whole process group and reports exit code 124. Exit codes \
-    are reported to you (0 success, non-zero failure); a process killed by a signal is \
-    reported as 'killed by signal <n>'. In a pipeline the exit code is only the last \
-    command's, so stderr can hold per-command errors under exit 0; read stderr before \
-    trusting 0. Every call must include `description`: one short \
+        "Run a bash command in the workspace. stdout and stderr are captured together; \
+    output under 32 KiB is returned inline, larger output is saved to a file with its \
+    path and metadata. Capture is hard-capped at 64 MiB. The default timeout is \
+    {DEFAULT_TIMEOUT_SECS} seconds and the maximum is {max_timeout} seconds; a timeout \
+    kills the process group and reports exit code 124. A process killed by a signal is \
+    reported as 'killed by signal <n>'. Every call must include `description`: one short \
     plain-language sentence, in the user's language and active voice, ~5-10 words, saying \
     what the command does for a person who cannot see it. Never echo flags, paths, or \
     command text — describe the intent and effect. Examples: `git status` -> \"Show \
@@ -75,11 +70,11 @@ fn build_tool() -> ToolDefinition {
     );
     let timeout_description = format!(
         "Per-call timeout in seconds, from 1 to {max_timeout} seconds. \
-    Defaults to {DEFAULT_TIMEOUT_SECS} seconds. Choose only what the workload needs."
+    Defaults to {DEFAULT_TIMEOUT_SECS} seconds."
     );
     let description_description =
-        "Required. Short plain-language sentence describing what the command does; see the \
-    tool description for the writing guidance.";
+        "Short plain-language sentence describing what the command does; see the tool \
+    description for the writing guidance.";
     ToolDefinition {
         name: "bash".to_string(),
         description,
@@ -88,7 +83,7 @@ fn build_tool() -> ToolDefinition {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "The bash command to execute."
+                    "description": "Bash command to execute."
                 },
                 "description": {
                     "type": "string",
@@ -606,8 +601,8 @@ mod tests {
             "{description}"
         );
         assert!(
-            description.contains("read stderr before trusting 0"),
-            "{description}"
+            !description.contains("read stderr before trusting 0"),
+            "standard shell pipeline semantics are not repeated: {description}"
         );
 
         let timeout_description = parameters["properties"]["timeout"]["description"]
@@ -616,7 +611,7 @@ mod tests {
         assert_eq!(
             timeout_description,
             "Per-call timeout in seconds, from 1 to 86,400 seconds. \
-             Defaults to 120 seconds. Choose only what the workload needs."
+             Defaults to 120 seconds."
         );
     }
 
