@@ -604,7 +604,6 @@ impl<H: CtlHandler + ?Sized> DepthLimited<H> {
 impl<H: CtlHandler + ?Sized> CtlHandler for DepthLimited<H> {
     delegate_ctl!(inner;
         open_in_browser(target: String),
-        notify(title: String, body: String),
         skill(name: String, force: bool),
         compact(),
         mcp_call(server: String, tool: String, arguments: Value),
@@ -646,7 +645,6 @@ impl<H: CtlHandler + ?Sized> SubagentCtl<H> {
 impl<H: CtlHandler + ?Sized> CtlHandler for SubagentCtl<H> {
     delegate_ctl!(inner;
         open_in_browser(target: String),
-        notify(title: String, body: String),
         skill(name: String, force: bool),
         compact(),
         mcp_call(server: String, tool: String, arguments: Value),

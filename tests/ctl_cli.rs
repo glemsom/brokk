@@ -24,10 +24,6 @@ impl CtlHandler for MockCtl {
     async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
         Ok(json!({ "opened": target }))
     }
-
-    async fn notify(&self, _title: String, _body: String) -> CtlResult<Value> {
-        Err(CtlError::method("notifications are disabled"))
-    }
 }
 
 struct CompactMockCtl {
@@ -38,10 +34,6 @@ struct CompactMockCtl {
 impl CtlHandler for CompactMockCtl {
     async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
         Ok(json!({ "opened": target }))
-    }
-
-    async fn notify(&self, _title: String, _body: String) -> CtlResult<Value> {
-        Ok(json!({ "notified": true }))
     }
 
     async fn compact(&self) -> CtlResult<Value> {
@@ -64,10 +56,6 @@ struct SubagentMockCtl;
 impl CtlHandler for SubagentMockCtl {
     async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
         Ok(json!({ "opened": target }))
-    }
-
-    async fn notify(&self, _title: String, _body: String) -> CtlResult<Value> {
-        Ok(json!({ "notified": true }))
     }
 
     async fn subagent_spawn(&self, _prompt: String, name: Option<String>) -> CtlResult<Value> {
@@ -154,11 +142,29 @@ fn list_documents_methods_and_exit_codes() {
         .assert()
         .success()
         .stdout(predicate::str::contains("open_in_browser"))
-        .stdout(predicate::str::contains("notify"))
         .stdout(predicate::str::contains("subagent"))
         .stdout(predicate::str::contains("skill"))
         .stdout(predicate::str::contains("compact"))
         .stdout(predicate::str::contains("Exit codes"));
+}
+
+#[test]
+fn the_inventory_never_advertises_notifications() {
+    // Notifications are a harness effect (OSC 9), not an LLM method; see
+    // docs/adr/0002-no-notify-method.md.
+    for args in [vec!["ctl", "--list"], vec!["ctl", "--help"]] {
+        let output = bare_command().args(&args).output().unwrap();
+        assert!(output.status.success());
+        let text = format!(
+            "{}{}",
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap()
+        );
+        assert!(
+            !text.contains("notify"),
+            "{args:?} still advertises notify: {text}"
+        );
+    }
 }
 
 #[test]
@@ -176,7 +182,7 @@ fn help_documents_methods_and_exit_codes() {
 #[test]
 fn missing_brokk_sock_exits_3() {
     bare_command()
-        .args(["ctl", "notify", "--title", "t", "--body", "b"])
+        .args(["ctl", "compact"])
         .assert()
         .code(3)
         .stderr(predicate::str::contains("BROKK_SOCK"));
@@ -196,8 +202,12 @@ fn nonexistent_socket_exits_3() {
 }
 
 #[test]
-fn notify_missing_required_flags_is_bad_usage() {
-    bare_command().args(["ctl", "notify"]).assert().code(2);
+fn the_removed_notify_method_is_bad_usage() {
+    bare_command()
+        .args(["ctl", "notify", "--title", "t", "--body", "b"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("notify"));
 }
 
 #[test]
@@ -234,10 +244,12 @@ fn method_error_exits_1_and_prints_to_stderr() {
     let fixture = ServerFixture::start();
     fixture
         .command()
-        .args(["ctl", "notify", "--title", "t", "--body", "b"])
+        .args(["ctl", "subagent", "--prompt", "do the thing"])
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("notifications are disabled"))
+        .stderr(predicate::str::contains(
+            "subagent spawning is not available in this context",
+        ))
         .stdout(predicate::str::is_empty());
 }
 

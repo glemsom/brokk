@@ -244,10 +244,6 @@ pub async fn dispatch(method: Method, params: &Value, handler: &dyn CtlHandler) 
             Ok(target) => handler.open_in_browser(target).await,
             Err(error) => Err(error),
         },
-        Method::Notify => match (string_param(params, "title"), string_param(params, "body")) {
-            (Ok(title), Ok(body)) => handler.notify(title, body).await,
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        },
         Method::SubagentSpawn => match (
             string_param(params, "prompt"),
             optional_string_param(params, "name"),
@@ -346,11 +342,10 @@ mod tests {
             Ok(json!({ "opened": target }))
         }
 
-        async fn notify(&self, title: String, body: String) -> CtlResult<Value> {
-            if title == "forbidden" {
-                return Err(CtlError::method("notifications are disabled"));
-            }
-            Ok(json!({ "notified": true, "title": title, "body": body }))
+        async fn compact(&self) -> CtlResult<Value> {
+            Err(CtlError::method(
+                "compaction is not available in this context",
+            ))
         }
     }
 
@@ -409,18 +404,13 @@ mod tests {
     #[tokio::test]
     async fn method_error_becomes_an_error_envelope() {
         let fixture = Fixture::start();
-        let response = call(
-            &fixture.path,
-            "notify",
-            json!({ "title": "forbidden", "body": "nope" }),
-        )
-        .await;
+        let response = call(&fixture.path, "compact", json!({})).await;
 
         assert!(!response.ok);
         assert_eq!(response.result, None);
         assert_eq!(
             response.error.as_deref(),
-            Some("notifications are disabled")
+            Some("compaction is not available in this context")
         );
     }
 
@@ -445,11 +435,8 @@ mod tests {
     #[tokio::test]
     async fn wrong_version_is_rejected() {
         let fixture = Fixture::start();
-        let response = round_trip(
-            &fixture.path,
-            r#"{"v":99,"method":"notify","params":{"title":"t","body":"b"}}"#,
-        )
-        .await;
+        let response =
+            round_trip(&fixture.path, r#"{"v":99,"method":"compact","params":{}}"#).await;
 
         assert!(!response.ok);
         assert!(response
@@ -481,8 +468,8 @@ mod tests {
         let fixture = Fixture::start();
         let response = call(
             &fixture.path,
-            "notify",
-            json!({ "title": "t", "body": "b" }),
+            "open_in_browser",
+            json!({ "target": "https://a" }),
         )
         .await;
         assert!(response.ok);

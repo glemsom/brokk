@@ -67,10 +67,6 @@ pub fn render_result(method: &str, result: &Value) -> String {
             .and_then(Value::as_str)
             .map(|target| format!("opened {target}"))
             .unwrap_or_else(|| render_json(result)),
-        "notify" => match result.get("notified").and_then(Value::as_bool) {
-            Some(true) => "notified".to_string(),
-            _ => render_json(result),
-        },
         "subagent_spawn" => result
             .get("id")
             .and_then(Value::as_str)
@@ -121,14 +117,6 @@ mod tests {
                 &json!({ "opened": "https://example.com" })
             ),
             "opened https://example.com"
-        );
-    }
-
-    #[test]
-    fn renders_notify_as_notified() {
-        assert_eq!(
-            render_result("notify", &json!({ "notified": true })),
-            "notified"
         );
     }
 

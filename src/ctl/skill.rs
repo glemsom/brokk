@@ -2,7 +2,7 @@
 //!
 //! [`SkillCtl`] wraps another [`CtlHandler`] (normally [`HostCtl`]) and
 //! overrides only `skill`. Every other method delegates unchanged, so the
-//! `open_in_browser`/`notify` pair keeps working under subagent wrappers too.
+//! `open_in_browser` keeps working under subagent wrappers too.
 //!
 //! `skill` resolves the loader's catalog and returns the canonical activation
 //! payload (see [`crate::skills::Skill::activation_payload`]) on first use.
@@ -62,7 +62,6 @@ impl<H: CtlHandler> SkillCtl<H> {
 impl<H: CtlHandler> CtlHandler for SkillCtl<H> {
     delegate_ctl!(inner;
         open_in_browser(target: String),
-        notify(title: String, body: String),
         subagent_spawn(prompt: String, name: Option<String>),
         subagent_wait(id: String),
         subagent_status(id: String),
@@ -110,10 +109,6 @@ mod tests {
     impl CtlHandler for Inner {
         async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
             Ok(json!({ "opened": target }))
-        }
-
-        async fn notify(&self, _title: String, _body: String) -> CtlResult<Value> {
-            Ok(json!({ "notified": true }))
         }
     }
 
@@ -389,10 +384,6 @@ mod tests {
                 .await
                 .unwrap(),
             json!({ "opened": "https://example.com" })
-        );
-        assert_eq!(
-            ctl.notify("t".to_string(), "b".to_string()).await.unwrap(),
-            json!({ "notified": true })
         );
     }
 

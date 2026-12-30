@@ -1,8 +1,8 @@
-//! Escape-hatch methods: open_in_browser, notify, subagent, skill.
+//! Escape-hatch methods: open_in_browser, subagent, skill.
 //!
 //! [`CtlHandler`] is the seam between the transport ([`super::server`]) and the
-//! product. [`HostCtl`] serves the host-side methods (`open_in_browser`,
-//! `notify`); the skill and subagent wrappers implement the rest:
+//! product. [`HostCtl`] serves the host-side methods (`open_in_browser`); the
+//! skill and subagent wrappers implement the rest:
 //!
 //! - [`crate::ctl::CompactCtl`] forwards [`CtlHandler::compact`] to the TUI;
 //! - [`crate::ctl::SkillCtl`] resolves [`CtlHandler::skill`] to the skill body;
@@ -20,7 +20,6 @@
 //!     async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
 //!         self.host.open_in_browser(target).await
 //!     }
-//!     // notify likewise delegates; skill/subagent_* are implemented here.
 //! }
 //! ```
 //!
@@ -119,10 +118,6 @@ pub trait CtlHandler: Send + Sync {
     /// browser. Returns `{"opened": <target>}`.
     async fn open_in_browser(&self, target: String) -> CtlResult<Value>;
 
-    /// Shows a desktop notification through the user's session bus. Returns
-    /// `{"notified": true}`.
-    async fn notify(&self, title: String, body: String) -> CtlResult<Value>;
-
     /// Spawns a background subagent. `name` is an optional short user-facing
     /// title; when absent or blank the manager derives one from the prompt.
     async fn subagent_spawn(&self, _prompt: String, _name: Option<String>) -> CtlResult<Value> {
@@ -194,13 +189,6 @@ pub trait Opener: Send + Sync {
     fn open(&self, target: &str) -> io::Result<()>;
 }
 
-/// Shows a desktop notification. Injectable so tests never touch D-Bus.
-#[async_trait]
-pub trait Notifier: Send + Sync {
-    /// Shows one notification, waiting only until the bus accepts it.
-    async fn notify(&self, title: &str, body: &str) -> CtlResult<()>;
-}
-
 /// Default opener: `xdg-open` spawned directly (no shell interpolation),
 /// detached from Brokk's stdio.
 #[derive(Debug, Default, Clone, Copy)]
@@ -218,44 +206,24 @@ impl Opener for XdgOpen {
     }
 }
 
-/// Default notifier: `notify-rust` over the session D-Bus.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DesktopNotifier;
-
-#[async_trait]
-impl Notifier for DesktopNotifier {
-    async fn notify(&self, title: &str, body: &str) -> CtlResult<()> {
-        notify_rust::Notification::new()
-            .appname("brokk")
-            .summary(title)
-            .body(body)
-            .show_async()
-            .await
-            .map(|_handle| ())
-            .map_err(|source| CtlError::method(format!("notification failed: {source}")))
-    }
-}
-
-/// The default handler: host-side browser and notification methods.
+/// The default handler: host-side browser method.
 ///
 /// Subagent and skill methods keep the trait defaults; wrappers compose them
 /// around this handler.
 pub struct HostCtl {
     opener: Arc<dyn Opener>,
-    notifier: Arc<dyn Notifier>,
 }
 
 impl HostCtl {
-    /// Builds the production handler (`xdg-open` + session D-Bus).
+    /// Builds the production handler (`xdg-open`).
     pub fn new() -> Self {
         Self {
             opener: Arc::new(XdgOpen),
-            notifier: Arc::new(DesktopNotifier),
         }
     }
 
-    pub fn with_parts(opener: Arc<dyn Opener>, notifier: Arc<dyn Notifier>) -> Self {
-        Self { opener, notifier }
+    pub fn with_opener(opener: Arc<dyn Opener>) -> Self {
+        Self { opener }
     }
 }
 
@@ -273,15 +241,6 @@ impl CtlHandler for HostCtl {
             .open(&target)
             .map_err(|source| CtlError::method(format!("failed to open {target}: {source}")))?;
         Ok(json!({ "opened": target }))
-    }
-
-    async fn notify(&self, title: String, body: String) -> CtlResult<Value> {
-        let title = title.trim();
-        if title.is_empty() {
-            return Err(CtlError::method("notification title must not be empty"));
-        }
-        self.notifier.notify(title, &body).await?;
-        Ok(json!({ "notified": true }))
     }
 }
 
@@ -330,10 +289,6 @@ pub fn method_documentation() -> Vec<(String, String)> {
         (
             "open_in_browser <path|url>".to_string(),
             "Open a file (must exist) or an http/https/file URL in the user's browser.".to_string(),
-        ),
-        (
-            "notify --title <t> --body <b>".to_string(),
-            "Show a desktop notification via the user's session bus.".to_string(),
         ),
         (
             "subagent --prompt <p> [--name <title>] | --wait <id> | --status <id>".to_string(),
@@ -393,42 +348,14 @@ mod tests {
         }
     }
 
-    struct FakeNotifier {
-        calls: Mutex<Vec<(String, String)>>,
-    }
-
-    impl FakeNotifier {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                calls: Mutex::new(Vec::new()),
-            })
-        }
-
-        fn calls(&self) -> Vec<(String, String)> {
-            self.calls.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait]
-    impl Notifier for FakeNotifier {
-        async fn notify(&self, title: &str, body: &str) -> CtlResult<()> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((title.to_string(), body.to_string()));
-            Ok(())
-        }
-    }
-
-    fn host(opener: Arc<FakeOpener>, notifier: Arc<FakeNotifier>) -> HostCtl {
-        HostCtl::with_parts(opener, notifier)
+    fn host(opener: Arc<FakeOpener>) -> HostCtl {
+        HostCtl::with_opener(opener)
     }
 
     #[tokio::test]
     async fn open_in_browser_opens_an_existing_path() {
         let opener = FakeOpener::new();
-        let notifier = FakeNotifier::new();
-        let ctl = host(opener.clone(), notifier);
+        let ctl = host(opener.clone());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("image.png");
         std::fs::write(&file, b"png").unwrap();
@@ -443,7 +370,7 @@ mod tests {
     #[tokio::test]
     async fn open_in_browser_accepts_browser_urls_without_touching_disk() {
         let opener = FakeOpener::new();
-        let ctl = host(opener.clone(), FakeNotifier::new());
+        let ctl = host(opener.clone());
 
         for url in [
             "https://example.com",
@@ -466,7 +393,7 @@ mod tests {
     #[tokio::test]
     async fn open_in_browser_rejects_bad_targets_without_calling_the_opener() {
         let opener = FakeOpener::new();
-        let ctl = host(opener.clone(), FakeNotifier::new());
+        let ctl = host(opener.clone());
 
         for target in [
             "",
@@ -506,7 +433,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_in_browser_reports_opener_failures_as_method_errors() {
-        let ctl = host(FakeOpener::failing(), FakeNotifier::new());
+        let ctl = host(FakeOpener::failing());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
         std::fs::write(&file, b"a").unwrap();
@@ -520,45 +447,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notify_uses_the_injected_notifier() {
-        let notifier = FakeNotifier::new();
-        let ctl = host(FakeOpener::new(), notifier.clone());
-
-        let result = ctl
-            .notify("Build".to_string(), "all green".to_string())
-            .await
-            .unwrap();
-
-        assert_eq!(result, json!({ "notified": true }));
-        assert_eq!(
-            notifier.calls(),
-            vec![("Build".to_string(), "all green".to_string())]
-        );
-    }
-
-    #[tokio::test]
-    async fn notify_rejects_an_empty_title() {
-        let notifier = FakeNotifier::new();
-        let ctl = host(FakeOpener::new(), notifier.clone());
-
-        let error = ctl
-            .notify("  ".to_string(), "body".to_string())
-            .await
-            .unwrap_err();
-
-        assert!(error.to_string().contains("title"));
-        assert!(notifier.calls().is_empty());
-    }
-
-    #[tokio::test]
     async fn unwired_methods_return_method_errors() {
         struct Bare;
         #[async_trait]
         impl CtlHandler for Bare {
             async fn open_in_browser(&self, _target: String) -> CtlResult<Value> {
-                Err(CtlError::method("nope"))
-            }
-            async fn notify(&self, _title: String, _body: String) -> CtlResult<Value> {
                 Err(CtlError::method("nope"))
             }
         }

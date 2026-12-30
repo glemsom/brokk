@@ -44,7 +44,6 @@ fn ctl_error(error: McpError) -> CtlError {
 impl<H: CtlHandler> CtlHandler for McpCtl<H> {
     delegate_ctl!(inner;
         open_in_browser(target: String),
-        notify(title: String, body: String),
         subagent_spawn(prompt: String, name: Option<String>),
         subagent_wait(id: String),
         subagent_status(id: String),

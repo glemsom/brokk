@@ -9,7 +9,7 @@ use std::time::Duration;
 use assert_cmd::Command;
 use async_trait::async_trait;
 use brokk::config::{Config, McpConfig, McpServerConfig};
-use brokk::ctl::{CtlError, CtlHandler, CtlResult, CtlServer, CtlServerHandle};
+use brokk::ctl::{CtlHandler, CtlResult, CtlServer, CtlServerHandle};
 use brokk::mcp::{McpAvailability, McpCtl, McpManager, McpProvenance};
 use brokk::session::Session;
 use serde_json::{json, Value};
@@ -531,10 +531,6 @@ struct MockCtl;
 impl CtlHandler for MockCtl {
     async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
         Ok(json!({ "opened": target }))
-    }
-
-    async fn notify(&self, _title: String, _body: String) -> CtlResult<Value> {
-        Err(CtlError::method("notifications are disabled"))
     }
 }
 

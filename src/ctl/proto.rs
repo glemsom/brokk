@@ -100,7 +100,6 @@ impl Response {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     OpenInBrowser,
-    Notify,
     SubagentSpawn,
     SubagentWait,
     SubagentStatus,
@@ -118,9 +117,8 @@ pub enum Method {
 
 impl Method {
     /// Every method, in documentation order.
-    pub const ALL: [Method; 10] = [
+    pub const ALL: [Method; 9] = [
         Method::OpenInBrowser,
-        Method::Notify,
         Method::SubagentSpawn,
         Method::SubagentWait,
         Method::SubagentStatus,
@@ -135,7 +133,6 @@ impl Method {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "open_in_browser" => Some(Self::OpenInBrowser),
-            "notify" => Some(Self::Notify),
             "subagent_spawn" => Some(Self::SubagentSpawn),
             "subagent_wait" => Some(Self::SubagentWait),
             "subagent_status" => Some(Self::SubagentStatus),
@@ -152,7 +149,6 @@ impl Method {
     pub fn name(self) -> &'static str {
         match self {
             Self::OpenInBrowser => "open_in_browser",
-            Self::Notify => "notify",
             Self::SubagentSpawn => "subagent_spawn",
             Self::SubagentWait => "subagent_wait",
             Self::SubagentStatus => "subagent_status",
@@ -185,7 +181,7 @@ mod tests {
 
     #[test]
     fn request_params_default_to_null() {
-        let parsed: Request = serde_json::from_str(r#"{"v":1,"method":"notify"}"#).unwrap();
+        let parsed: Request = serde_json::from_str(r#"{"v":1,"method":"compact"}"#).unwrap();
         assert_eq!(parsed.params, Value::Null);
     }
 

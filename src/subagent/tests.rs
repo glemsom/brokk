@@ -342,7 +342,6 @@ impl Provider for ScriptedProvider {
 
 struct MockBase {
     opens: AtomicUsize,
-    notifies: AtomicUsize,
     skills: AtomicUsize,
 }
 
@@ -350,7 +349,6 @@ impl MockBase {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             opens: AtomicUsize::new(0),
-            notifies: AtomicUsize::new(0),
             skills: AtomicUsize::new(0),
         })
     }
@@ -361,11 +359,6 @@ impl CtlHandler for MockBase {
     async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
         self.opens.fetch_add(1, Ordering::SeqCst);
         Ok(json!({ "opened": target }))
-    }
-
-    async fn notify(&self, title: String, body: String) -> CtlResult<Value> {
-        self.notifies.fetch_add(1, Ordering::SeqCst);
-        Ok(json!({ "notified": true, "title": title, "body": body }))
     }
 
     async fn skill(&self, name: String, _force: bool) -> CtlResult<Value> {
@@ -701,16 +694,11 @@ async fn depth_limited_handler_allows_host_and_skill_methods_but_not_subagent_me
         .open_in_browser("https://example.com".to_string())
         .await
         .is_ok());
-    assert!(limited
-        .notify("T".to_string(), "B".to_string())
-        .await
-        .is_ok());
     assert_eq!(
         limited.skill("deploy".to_string(), false).await.unwrap(),
         json!("skill deploy")
     );
     assert_eq!(base.opens.load(Ordering::SeqCst), 1);
-    assert_eq!(base.notifies.load(Ordering::SeqCst), 1);
     assert_eq!(base.skills.load(Ordering::SeqCst), 1);
 
     for result in [

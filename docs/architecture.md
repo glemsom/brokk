@@ -2748,9 +2748,12 @@ cannot cover it.
   carry the additive response field `"error_kind":"not_found"`; ordinary
   method errors keep the original envelope unchanged.
 - `brokk ctl --list` and `--help` self-document.
-- Methods: `open_in_browser`, `notify`, `subagent` (spawn/wait/status),
-  `skill`, `compact`, plus the MCP bridge methods `mcp_call`, `mcp_list`,
-  `mcp_describe`.
+- Methods: `open_in_browser`, `subagent` (spawn/wait/status), `skill`,
+  `compact`, plus the MCP bridge methods `mcp_call`, `mcp_list`, `mcp_describe`.
+- Desktop notifications are deliberately *not* a method. They are harness
+  effects (the `TerminalChrome` OSC 9 path above), so a turn or subagent
+  completion reaching a user who has looked away needs no model cooperation and
+  no host-side D-Bus client. See `docs/adr/0002-no-notify-method.md`.
 - The server cancels an in-flight handler future when the client disconnects
   (drops the future without replying), so killing `brokk mcp call` sends MCP
   `notifications/cancelled` for the in-flight request id and leaves the
@@ -3027,16 +3030,19 @@ cannot cover it.
   new untrusted channel.
 
   The host-capability line names *intent*, not method names: showing something
-  on the user's screen (browser, notification) is a Brokk capability rather than
-  a shell command, `brokk ctl --list` lists every capability, and invented
-  method names fail. This replaced a bare `brokk ctl --help` pointer, which gave
-  no cue connecting a user-facing intent to a capability; measured over 86
-  recorded sessions that left `open_in_browser` reached in 4 and `notify` in 2,
-  while the two capabilities named in the prompt (`subagents` 15, `skill` 14)
-  were reached roughly four times as often. The same data showed the model
-  inventing method names (`ctl contract`, `ctl surface`, `ctl reachable`), so
-  the anti-invention clause stays even though it costs a line: an inventory the
-  prompt only points at is not enough to stop names being invented for it.
+  on the user's screen (a file or URL in their browser) is a Brokk capability
+  rather than a shell command, `brokk ctl --list` lists every capability, and
+  invented method names fail. This replaced a bare `brokk ctl --help` pointer,
+  which gave no cue connecting a user-facing intent to a capability; measured
+  over 86 recorded sessions that left `open_in_browser` reached in 4 and
+  `notify` in 2, while the two capabilities named in the prompt (`subagents` 15,
+  `skill` 14) were reached roughly four times as often. The same data showed the
+  model inventing method names (`ctl contract`, `ctl surface`, `ctl reachable`),
+  so the anti-invention clause stays even though it costs a line: an inventory
+  the prompt only points at is not enough to stop names being invented for it.
+  The intent cue covers what is actually reachable: `notify` was later dropped
+  (ADR-0002), so the line names only the browser hand-off and lets the harness's
+  own completion notifications stay invisible to the model.
 
   The skills section teaches only the mechanism. A skill's name and body are
   never in the system prompt: that would be a second inventory that drifts from

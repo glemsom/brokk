@@ -11,7 +11,7 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
 - **Editable working context** so the model can prune failed tool calls and dead
   ends, with validation and last-good recovery.
 - **Escape hatch** (`brokk ctl`) for host-side actions such as opening a file,
-  desktop notifications, subagents, skill activation, and manual compaction.
+  subagents, skill activation, and manual compaction.
 - **MCP bridge** (`brokk mcp`) for calling configured stdio and streamable-HTTP MCP servers from the
   sandbox through the same session socket, with JSON in/out and binary content
   saved to session temp files. Enabled servers and compact tool signatures are
@@ -354,7 +354,6 @@ Methods:
 
 ```text
 brokk ctl open_in_browser <path|url>
-brokk ctl notify --title <t> --body <b>
 brokk ctl subagent --prompt <p> [--name <title>] | --wait <id> | --status <id>
 brokk ctl skill [--force] <name>
 brokk ctl compact
@@ -371,6 +370,10 @@ prompt's opening words, and a supplied title is fixed at spawn. `--wait` blocks
 up to the bash call timeout; Esc cancels the wait, not the job. A failed job's
 wait exits 1 with its failure message. `brokk ctl skill` and `brokk ctl compact`
 operate on the calling session (main or subagent) and its own tab.
+
+Desktop notifications are not a `brokk ctl` method: they are emitted by the
+harness itself (turn/subagent completion and failure, gated by
+`terminal.notifications`) and are never model-invoked.
 
 ## MCP bridge: `brokk mcp`
 

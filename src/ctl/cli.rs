@@ -54,16 +54,6 @@ pub enum CtlMethod {
         target: String,
     },
 
-    /// Show a desktop notification through the session bus.
-    Notify {
-        /// Notification title.
-        #[arg(long)]
-        title: String,
-        /// Notification body.
-        #[arg(long)]
-        body: String,
-    },
-
     /// Delegate a task to a background agent, or wait for/inspect one.
     Subagent {
         /// Spawn a subagent and print its job id.
@@ -96,7 +86,7 @@ pub enum CtlMethod {
 /// A CLI invocation resolved to its wire method and request envelope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedRequest {
-    /// Wire method name (`open_in_browser`, `notify`, ...).
+    /// Wire method name (`open_in_browser`, `skill`, ...).
     pub method: &'static str,
     /// Envelope sent to the harness.
     pub request: Request,
@@ -113,10 +103,6 @@ impl CtlMethod {
             Self::OpenInBrowser { target } => (
                 "open_in_browser",
                 Request::new("open_in_browser", json!({ "target": target })),
-            ),
-            Self::Notify { title, body } => (
-                "notify",
-                Request::new("notify", json!({ "title": title, "body": body })),
             ),
             Self::Subagent {
                 prompt,
@@ -205,17 +191,6 @@ mod tests {
         let prepared = ctl.method.unwrap().prepare().unwrap();
         assert_eq!(prepared.method, "open_in_browser");
         assert_eq!(prepared.request.params, json!({ "target": "/tmp/a.png" }));
-    }
-
-    #[test]
-    fn parses_notify() {
-        let ctl = parse(&["ctl", "notify", "--title", "T", "--body", "B"]);
-        let prepared = ctl.method.unwrap().prepare().unwrap();
-        assert_eq!(prepared.method, "notify");
-        assert_eq!(
-            prepared.request.params,
-            json!({ "title": "T", "body": "B" })
-        );
     }
 
     #[test]
@@ -339,7 +314,6 @@ mod tests {
         }
         for needle in [
             "open_in_browser",
-            "notify",
             "subagent",
             "skill",
             "compact",
