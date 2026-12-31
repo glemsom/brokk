@@ -972,9 +972,10 @@ Keyring forwarding section below for the runtime and lifetime contract.
   `SSH_AUTH_SOCK`, is inherited naturally.
 - Settings saves rebuild the sandbox when `env_allowlist`, `forward_ssh_agent`,
   `ssh_agent_socket`, `forward_keyring`, `keyring_bus_address`,
-  `shadow_ssh_config`, or the writable-path set changes — each is baked in at
-  construction — so a live config reload can never leave an obsolete sandbox
-  behind. Existing subagent tabs keep their spawn-frozen sandbox; only the
+  `shadow_ssh_config`, `hide_ssh_keys`, or the writable-path set changes —
+  each is baked in at construction — so a live config reload can never leave an
+  obsolete sandbox behind. Existing subagent tabs keep their spawn-frozen
+  sandbox; only the
   main runtime picks up the rebuilt one. The settings pane edits allowlist
   names only, never values; absent host variables are skipped.
 
@@ -987,9 +988,10 @@ with "Bad owner or permissions". The fix is a shadow copy, not an env var:
 
 - At sandbox construction, `create_shadow_etc_ssh` copies `/etc/ssh` into
   `shadow-etc-ssh` under the session temp dir as the user, then the copy is
-  bound read-only over `/etc/ssh` inside bwrap. The user's `~/.ssh` is bound
-  as themselves, so `~/.ssh/config`, keys, and `known_hosts` apply unchanged:
-  ssh works as if the user were running it.
+  bound read-only over `/etc/ssh` inside bwrap. The user's `~/.ssh` is not
+  bound as-is: it is covered by a tmpfs with `config`, `known_hosts`, and
+  `*.pub` shadowed read-only over it (SSH key hiding below), so ssh works as if
+  the user were running it.
 - Only client-side config is copied; `ssh_host_*key` files are skipped
   (unreadable and unused by a client). Symlinks are materialized as regular
   files — ssh `lstat`s config files and rejects ones it does not own, and the
@@ -1003,6 +1005,35 @@ with "Bad owner or permissions". The fix is a shadow copy, not an env var:
 - A missing or unreadable `/etc/ssh` aborts the sandbox build fail-closed; a
   missing host `/etc/ssh` directory is a no-op (ssh falls back to built-in
   defaults plus `~/.ssh`).
+
+### SSH key hiding (on by default)
+
+A private key is a credential: possession is identity. Because the bubblewrap
+posture binds the host root read-only, sandboxed commands could otherwise read
+`~/.ssh/id_*` and exfiltrate it — the top threat for an agent reading untrusted
+content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
+
+- Inside the bubblewrap sandbox, a `--tmpfs` is mounted over `$HOME/.ssh`:
+  private keys do not exist there at all.
+- The non-secret files ssh needs are shadowed read-only over the tmpfs, using
+  the same session-temp shadow area and construction-time copy as
+  `shadow-etc-ssh`: `~/.ssh/config`, `~/.ssh/known_hosts`, and `*.pub` public
+  keys. Public keys are kept deliberately: they are public by definition and
+  needed for commit signing.
+- The rationale is the division of labor with SSH-agent forwarding: the agent
+  provides authentication as a signing oracle that never exposes key bytes.
+  With hiding on, an injected or prompt-compromised agent can still USE the
+  forwarded agent to authenticate, but cannot exfiltrate key material.
+- Creating keys (`ssh-keygen`) must happen outside the sandbox.
+- `sandbox.hide_ssh_keys = false` restores the old behavior — `~/.ssh` bound
+  as before, private keys readable — as an escape hatch. Hiding also steps
+  aside when a configured writable path covers `~/.ssh` (a writable bind there
+  would hand the keys back) or when the host `HOME` is unset or relative, so
+  there is no path a tmpfs could cover.
+- The covered path is the child's own `$HOME/.ssh`, and `HOME` is pinned to the
+  host value it was resolved from, so the tmpfs and the re-binds name one
+  directory.
+- The unsafe posture is unaffected: no binds, host environment inherited.
 
 ### Keyring forwarding (opt-in)
 

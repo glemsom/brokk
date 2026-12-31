@@ -89,6 +89,7 @@ forward_ssh_agent = false
 forward_keyring = false
 # keyring_bus_address = "unix:path=/run/user/1000/bus"
 shadow_ssh_config = true
+hide_ssh_keys = true      # shadow ~/.ssh so private keys are unreadable in the sandbox
 
 [terminal]
 notifications = true

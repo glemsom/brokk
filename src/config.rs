@@ -161,6 +161,11 @@ pub struct SandboxConfig {
     /// posture ignores it (the host `/etc/ssh` is already usable there).
     /// See the SSH client config section of `docs/architecture.md`.
     pub shadow_ssh_config: bool,
+    /// Whether `$HOME/.ssh` is covered by a tmpfs inside the sandbox, with
+    /// only `config`, `known_hosts`, and `*.pub` re-bound read-only over it, so
+    /// private keys are unreachable. On by default; the unsafe posture ignores
+    /// it. See the SSH key hiding section of `docs/architecture.md`.
+    pub hide_ssh_keys: bool,
 }
 
 impl Default for SandboxConfig {
@@ -173,6 +178,7 @@ impl Default for SandboxConfig {
             forward_keyring: false,
             keyring_bus_address: None,
             shadow_ssh_config: true,
+            hide_ssh_keys: true,
         }
     }
 }
@@ -599,6 +605,8 @@ mod tests {
         assert!(config.sandbox.ssh_agent_socket.is_none());
         assert!(!config.sandbox.forward_keyring);
         assert!(config.sandbox.keyring_bus_address.is_none());
+        assert!(config.sandbox.shadow_ssh_config);
+        assert!(config.sandbox.hide_ssh_keys);
         assert!(!config.provider.api_key_env.is_empty());
     }
 
@@ -778,6 +786,7 @@ mouse_capture = false
                 env_allowlist: vec!["CARGO_HOME".to_string()],
                 forward_keyring: true,
                 keyring_bus_address: Some("unix:path=/run/user/1000/bus".to_string()),
+                hide_ssh_keys: false,
                 ..Default::default()
             },
             terminal: TerminalConfig {

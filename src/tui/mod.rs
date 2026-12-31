@@ -1860,7 +1860,8 @@ impl App {
                 || current.sandbox.ssh_agent_socket != config.sandbox.ssh_agent_socket
                 || current.sandbox.forward_keyring != config.sandbox.forward_keyring
                 || current.sandbox.keyring_bus_address != config.sandbox.keyring_bus_address
-                || current.sandbox.shadow_ssh_config != config.sandbox.shadow_ssh_config;
+                || current.sandbox.shadow_ssh_config != config.sandbox.shadow_ssh_config
+                || current.sandbox.hide_ssh_keys != config.sandbox.hide_ssh_keys;
             (sandbox_changed, current.mcp != config.mcp)
         };
 

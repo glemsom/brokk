@@ -61,3 +61,12 @@ A document describing how to use a host feature — subagents, MCP, web fetch, t
 system prompt carries the *intent* cue and the loading mechanism, while
 `brokk ctl --list` and builtin skill bodies carry the *detail*. Names,
 signatures, and arguments appear in exactly one of those places.
+
+## SSH key hiding
+
+The sandbox treatment of `~/.ssh`: a tmpfs is mounted over it so private keys
+do not exist inside the bubblewrap sandbox, while `config`, `known_hosts`, and
+`*.pub` public keys are shadowed read-only so ssh still works. It exists
+because a private key is a credential — possession is identity — and agent
+forwarding is the only path to key material, as a signing oracle that never
+exposes key bytes. `sandbox.hide_ssh_keys` (default `true`) disables it.

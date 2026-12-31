@@ -7,6 +7,10 @@
 //! bwrap argv and [`Sandbox::describe_paths`], so the model-facing
 //! description cannot drift from enforcement.
 //!
+//! Private SSH key material is hidden from the sandbox by a tmpfs over
+//! `$HOME/.ssh` with the non-secret files re-bound over it, because a
+//! readable key is exfiltratable while an agent is only a signing oracle.
+//!
 //! Writable binds normally shadow a host path with itself; `/tmp` is the one
 //! whose source is elsewhere, the parent session's scratch dir, so short
 //! hardcoded paths and a shared scratch tree work regardless of where the
@@ -72,8 +76,8 @@ pub const SANDBOX_TMP: &str = "/tmp";
 /// fails. A user-owned copy of the host configs, materialized under the
 /// session temp dir at sandbox construction and bound read-only here, is the
 /// accepted trade: the copy is a construction-time snapshot (drift during a
-/// session is ignored), and the user's `~/.ssh` remains bound as-is, so
-/// `~/.ssh/config`, keys, and `known_hosts` still apply.
+/// session is ignored), and the non-secret files under `~/.ssh` are shadowed
+/// the same way, so `config`, `known_hosts`, and public keys still apply.
 pub const SANDBOX_SSH_CONFIG_DIR: &str = "/etc/ssh";
 
 /// Host directory the SSH config shadow is copied from.
@@ -82,12 +86,38 @@ pub const HOST_ETC_SSH_DIR: &str = "/etc/ssh";
 /// The read-only host root every sandbox bind shadows.
 const ROOT: &str = "/";
 
+/// Host home directory, the path whose `.ssh` the sandbox covers.
+fn host_home(host: &HashMap<OsString, OsString>) -> Option<PathBuf> {
+    let value = host.get(OsStr::new("HOME"))?;
+    // A NUL byte has no argv encoding and would reach `--tmpfs` truncated.
+    if value.as_encoded_bytes().contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
 /// In-sandbox directory holding every forwarded endpoint; created before the
 /// read-only remount so the sockets land on Brokk's own tmpfs.
 const RUN_BROKK_DIR: &str = "/run/brokk";
 
 /// Basename of the shadow copy under the session temp dir.
 pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
+
+/// Basename of the shadow copy of the user's non-secret `~/.ssh` files.
+pub const SHADOW_SSH_DIR: &str = "shadow-ssh";
+
+/// Host-relative name of the directory the sandbox covers with a tmpfs.
+pub const HOST_SSH_DIR: &str = ".ssh";
+
+/// In-sandbox path of the covered SSH directory: `$HOME` from the host
+/// environment, which the sandbox receives unchanged. `{home}` is replaced
+/// with that home path.
+const SANDBOX_SSH_DIR_TEMPLATE: &str = "{home}/.ssh";
+
+/// Model-facing note carried while SSH key hiding is active: the prompt must
+/// not promise key material it cannot see.
+const SANDBOX_SSH_KEYS_NOTE: &str = "- SSH: private keys are not visible in this sandbox; \
+authentication uses the forwarded SSH agent (SSH_AUTH_SOCK) when forwarding is enabled";
 
 /// Host tools the sandbox provides and `boot_check` verifies; these are
 /// what the system prompt is allowed to promise.
@@ -262,6 +292,10 @@ pub struct Sandbox {
     /// shadowing is enabled. The directory on disk outlives any single bash
     /// call: it is the bind source for the sandbox's whole lifetime.
     ssh_config_shadow: Option<PathBuf>,
+    /// In-sandbox `$HOME/.ssh` covered by a tmpfs, when key hiding is on.
+    ssh_dir: Option<PathBuf>,
+    /// Host files re-bound read-only over the tmpfs, in emitted order.
+    ssh_shadow_files: Vec<PathBuf>,
     /// Running D-Bus proxy shared by clones for the sandbox's lifetime.
     keyring_proxy: Option<Arc<DbusProxyHandle>>,
 }
@@ -349,11 +383,12 @@ impl Sandbox {
             brokk_exe,
             host,
             Path::new(HOST_ETC_SSH_DIR),
+            host_home(host).as_deref(),
         )
     }
 
-    /// [`Self::build`] with an injectable host `/etc/ssh` source, so tests
-    /// never read the machine's real SSH configs.
+    /// [`Self::build`] with an injectable host `/etc/ssh` and `~/.ssh` source,
+    /// so tests never read the machine's real SSH configs or key material.
     #[allow(clippy::too_many_arguments)]
     fn build_with_etc_ssh(
         config: &Config,
@@ -364,6 +399,7 @@ impl Sandbox {
         brokk_exe: &Path,
         host: &HashMap<OsString, OsString>,
         host_etc_ssh: &Path,
+        host_ssh_dir: Option<&Path>,
     ) -> Result<Self> {
         validate_path(workspace, "workspace")?;
         validate_path(session_tmp, "session temp directory")?;
@@ -450,6 +486,17 @@ impl Sandbox {
             Posture::Bubblewrap => prepare_xdg_env(&writable, host)?,
             Posture::Unsafe => Vec::new(),
         };
+        let (ssh_dir, ssh_shadow_files) = match ssh_hidden_target(posture, config, host, &writable)
+        {
+            Some(target) => match host_ssh_dir {
+                Some(host_ssh_dir) => {
+                    let shadow = create_shadow_ssh(session_tmp, host_ssh_dir)?;
+                    (Some(target), shadow_files_in(&shadow))
+                }
+                None => (Some(target), Vec::new()),
+            },
+            None => (None, Vec::new()),
+        };
         let env = sandbox_env(
             &config.sandbox.env_allowlist,
             host,
@@ -457,6 +504,7 @@ impl Sandbox {
             keyring_forward.as_ref(),
             &tmp_env,
             &xdg_env,
+            ssh_dir.as_deref(),
         );
         let share_net = true;
 
@@ -490,6 +538,8 @@ impl Sandbox {
             keyring_forward,
             keyring_proxy,
             ssh_config_shadow,
+            ssh_dir,
+            ssh_shadow_files,
         })
     }
 
@@ -554,7 +604,17 @@ impl Sandbox {
 
     /// Model-facing description of the writable set.
     pub fn describe_paths(&self) -> String {
-        self.writable.describe()
+        let description = self.writable.describe();
+        match self.ssh_dir {
+            Some(_) => format!("{description}\n{SANDBOX_SSH_KEYS_NOTE}"),
+            None => description,
+        }
+    }
+
+    /// Whether the sandbox covers `$HOME/.ssh` with a tmpfs so private keys
+    /// are not reachable, re-binding only the non-secret files over it.
+    pub fn hides_ssh_keys(&self) -> bool {
+        self.ssh_dir.is_some()
     }
 
     /// Whether the sandbox shares the host network.
@@ -627,7 +687,13 @@ impl Sandbox {
         match self.posture {
             Posture::Bubblewrap => {
                 let mounts = self.bind_mounts();
-                bubblewrap_prefix(&self.bash, self.share_net, &self.env, &mounts)
+                bubblewrap_prefix(
+                    &self.bash,
+                    self.share_net,
+                    &self.env,
+                    &mounts,
+                    self.ssh_dir.as_deref(),
+                )
             }
             Posture::Unsafe => vec!["-lc".into()],
         }
@@ -644,6 +710,13 @@ impl Sandbox {
             mounts.push(Mount {
                 source: shadow.clone(),
                 target: PathBuf::from(SANDBOX_SSH_CONFIG_DIR),
+                read_only: true,
+            });
+        }
+        for file in &self.ssh_shadow_files {
+            mounts.push(Mount {
+                source: file.clone(),
+                target: sandbox_ssh_path(&self.env).join(file_name(file)),
                 read_only: true,
             });
         }
@@ -1038,6 +1111,7 @@ fn sandbox_env(
     keyring_forward: Option<&KeyringForward>,
     tmp_env: &Path,
     xdg_env: &[(OsString, OsString)],
+    ssh_dir: Option<&Path>,
 ) -> Vec<(OsString, OsString)> {
     let mut env = Vec::new();
     let mut seen: Vec<OsString> = Vec::new();
@@ -1053,6 +1127,13 @@ fn sandbox_env(
                 path
             } else {
                 value.clone()
+            };
+            // The tmpfs over `$HOME/.ssh` is mounted at the host home path, so
+            // the child's `HOME` must name that path too; a host home that
+            // resolves elsewhere would hide nothing.
+            let value = match (ssh_dir, *name == "HOME") {
+                (Some(dir), true) => dir.parent().unwrap_or(dir).as_os_str().to_os_string(),
+                (_, _) => value,
             };
             env.push((key.to_os_string(), value));
             seen.push(key.to_os_string());
@@ -1107,6 +1188,138 @@ fn sandbox_env(
         }
     }
     env
+}
+
+/// In-sandbox path of the `~/.ssh` directory the sandbox covers, or `None`
+/// when key hiding does not apply.
+///
+/// Hiding applies to the bubblewrap posture only, needs an absolute host `HOME`
+/// (a relative one names no directory a tmpfs can cover), and yields to a
+/// configured writable path over `~/.ssh`: binding that directory writable
+/// would hand the keys back.
+fn ssh_hidden_target(
+    posture: Posture,
+    config: &Config,
+    host: &HashMap<OsString, OsString>,
+    writable: &WritablePaths,
+) -> Option<PathBuf> {
+    if !matches!(posture, Posture::Bubblewrap) || !config.sandbox.hide_ssh_keys {
+        return None;
+    }
+    let home = host_home(host).filter(|home| home.is_absolute())?;
+    let target = ssh_dir_under(&home);
+    if writable.all().iter().any(|path| target.starts_with(path)) {
+        return None;
+    }
+    Some(target)
+}
+
+/// In-sandbox path of the covered `~/.ssh` directory: `$HOME` from the host
+/// environment, which the sandbox receives unchanged.
+fn ssh_dir_under(home: &Path) -> PathBuf {
+    let mut path = PathBuf::from(&SANDBOX_SSH_DIR_TEMPLATE);
+    path.set_file_name(HOST_SSH_DIR);
+    Path::new(
+        &path
+            .to_string_lossy()
+            .replace("{home}", &home.to_string_lossy()),
+    )
+    .to_path_buf()
+}
+
+/// `path`'s final component, so a shadow file's in-sandbox name follows it.
+fn file_name(path: &Path) -> OsString {
+    path.file_name()
+        .map_or_else(|| path.as_os_str().to_os_string(), OsString::from)
+}
+
+/// Creates (or refreshes) the user-owned shadow copy of the non-secret files
+/// under the user's `~/.ssh` and returns its path.
+///
+/// Only the public half of SSH is copied: `config`, `known_hosts`, and
+/// `*.pub`. Private keys stay on the host because anything a sandboxed command
+/// can read it can send out; the forwarded agent is the signing oracle. A
+/// missing `~/.ssh` yields an empty copy, since the tmpfs covers the target
+/// either way.
+fn create_shadow_ssh(session_tmp: &Path, host: &Path) -> Result<PathBuf> {
+    let dest = session_tmp.join(SHADOW_SSH_DIR);
+    // A stale copy is fully replaced: the tmpfs hides whatever the copy does
+    // not carry, so leftover private keys from an earlier build would be
+    // re-bound over it and read again.
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).map_err(|source| {
+            Error::other(format!(
+                "cannot refresh the SSH key-hiding shadow at {}: {source}",
+                dest.display()
+            ))
+        })?;
+    }
+    std::fs::create_dir_all(&dest).map_err(|source| {
+        Error::other(format!(
+            "cannot create the SSH key-hiding shadow at {}: {source}",
+            dest.display()
+        ))
+    })?;
+    if !host.is_dir() {
+        return Ok(dest);
+    }
+
+    let entries = std::fs::read_dir(host).map_err(|source| {
+        Error::other(format!(
+            "cannot read {} for the SSH key-hiding shadow: {source}; disable \
+             sandbox.hide_ssh_keys or fix the host directory",
+            host.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| {
+            Error::other(format!(
+                "cannot list {} for the SSH key-hiding shadow: {source}",
+                host.display()
+            ))
+        })?;
+        let path = entry.path();
+        if !is_non_secret_ssh_file(&entry.file_name(), &path) {
+            continue;
+        }
+        // Metadata follows symlinks and the copy is a regular file either way:
+        // ssh rejects config files it did not stat as its own.
+        std::fs::copy(&path, dest.join(file_name(&path))).map_err(|source| {
+            Error::other(format!(
+                "cannot copy {} into the SSH key-hiding shadow: {source}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(dest)
+}
+
+/// Whether an `~/.ssh` entry is safe and useful to re-bind inside the
+/// sandbox: a regular file named `config`, `known_hosts`, or ending in `.pub`.
+/// Symlinked directories are excluded by the regular-file check.
+fn is_non_secret_ssh_file(name: &OsStr, path: &Path) -> bool {
+    let name = name.to_string_lossy();
+    let known = name == "config" || name == "known_hosts";
+    if !(known || name.ends_with(".pub")) {
+        return false;
+    }
+    std::fs::metadata(path)
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+}
+
+/// Flat list of the shadow's regular files, in directory order.
+fn shadow_files_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    files.sort();
+    files
 }
 
 /// Creates (or refreshes) the user-owned shadow copy of `/etc/ssh` under the
@@ -1260,6 +1473,7 @@ fn bubblewrap_prefix(
     share_net: bool,
     env: &[(OsString, OsString)],
     mounts: &[Mount],
+    hidden_ssh_dir: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
 
@@ -1274,6 +1488,16 @@ fn bubblewrap_prefix(
     // Binds nest over the read-only root; no tmpfs is involved.
     if let Some(shadow) = ssh_config_shadow_mount(mounts) {
         push_mount(&mut args, shadow);
+    }
+
+    // Private key material must not be readable: a tmpfs over `$HOME/.ssh`
+    // covers it, and the non-secret files bound above land on that tmpfs. An
+    // empty tmpfs is a working state (ssh falls back to the agent), so the
+    // covered path is chosen by mount shape, not by whether anything copied.
+    if let Some(dir) = hidden_ssh_dir {
+        push(&mut args, "--tmpfs");
+        push(&mut args, dir);
+        push_mounts(&mut args, ssh_shadow_mounts(mounts, dir));
     }
 
     // The `/run` tmpfs is Brokk's own scratch space inside the sandbox: `--dir`
@@ -1346,6 +1570,26 @@ fn ssh_config_shadow_mount(mounts: &[Mount]) -> Option<&Mount> {
     mounts
         .iter()
         .find(|mount| mount.target == Path::new(SANDBOX_SSH_CONFIG_DIR))
+}
+
+/// The non-secret files re-bound over the covered `~/.ssh`, in emitted order.
+/// Read-only binds only, so this group is disjoint from [`writable_mounts`].
+fn ssh_shadow_mounts<'a>(mounts: &'a [Mount], dir: &Path) -> Vec<&'a Mount> {
+    mounts
+        .iter()
+        .filter(|mount| mount.read_only && mount.target.starts_with(dir))
+        .collect()
+}
+
+/// In-sandbox `$HOME` from the child environment: the tmpfs and the
+/// re-bound files must name the same directory the child's `HOME` names.
+fn sandbox_ssh_path(env: &[(OsString, OsString)]) -> PathBuf {
+    let home = env
+        .iter()
+        .find(|(name, _)| name == OsStr::new("HOME"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    ssh_dir_under(Path::new(&home))
 }
 
 /// Mounts living on the `/run` tmpfs, in emitted order: the Brokk executable,

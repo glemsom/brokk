@@ -16,6 +16,9 @@ struct Fixture {
     /// Fake host `/etc/ssh` source for the shadow copy; never the real
     /// machine's configs.
     host_etc_ssh: PathBuf,
+    /// Fake host `~/.ssh` source for the key-hiding shadow; never the real
+    /// machine's key material.
+    host_ssh_dir: PathBuf,
 }
 
 impl Fixture {
@@ -50,6 +53,24 @@ impl Fixture {
         .unwrap();
         fs::write(host_etc_ssh.join("ssh_host_ed25519_key"), "SECRET\n").unwrap();
 
+        // Fake host ~/.ssh: the non-secret files plus a private key and a
+        // subdirectory that must never reach the sandbox.
+        let host_ssh_dir = tmp.path().join("home-ssh");
+        fs::create_dir_all(host_ssh_dir.join("sockets")).unwrap();
+        fs::write(host_ssh_dir.join("config"), "Host *.test\n").unwrap();
+        fs::write(
+            host_ssh_dir.join("known_hosts"),
+            "example.test ssh-ed25519 AAAA\n",
+        )
+        .unwrap();
+        fs::write(
+            host_ssh_dir.join("id_ed25519.pub"),
+            "ssh-ed25519 AAAA tester\n",
+        )
+        .unwrap();
+        fs::write(host_ssh_dir.join("id_ed25519"), "SECRET KEY\n").unwrap();
+        fs::write(host_ssh_dir.join("sockets/agent"), "not a file\n").unwrap();
+
         let config = Config {
             sandbox: SandboxConfig {
                 extra_writable_paths: vec![extras.clone()],
@@ -69,6 +90,7 @@ impl Fixture {
             bin,
             config,
             host_etc_ssh,
+            host_ssh_dir,
         }
     }
 
@@ -97,6 +119,7 @@ impl Fixture {
             &self.brokk_exe,
             &self.host(),
             &self.host_etc_ssh,
+            Some(self.host_ssh_dir.as_path()),
         )
         .unwrap()
     }
@@ -209,7 +232,11 @@ fn writable_paths_are_the_single_source_for_argv_and_description() {
             "argv missing writable mount {mount:?}: {argv:?}"
         );
     }
-    assert_eq!(description, sandbox.writable().describe());
+    assert_eq!(
+        description.strip_suffix(&format!("\n{SANDBOX_SSH_KEYS_NOTE}")),
+        Some(sandbox.writable().describe().as_str()),
+        "the writable description must be intact under the SSH note"
+    );
 }
 
 #[test]
@@ -526,6 +553,24 @@ fn mount_list_covers_the_fixed_and_writable_binds_in_order() {
                 read_only: true,
             },
             Mount {
+                source: fixture.session_tmp.join(SHADOW_SSH_DIR).join("config"),
+                target: "/home/tester/.ssh/config".into(),
+                read_only: true,
+            },
+            Mount {
+                source: fixture
+                    .session_tmp
+                    .join(SHADOW_SSH_DIR)
+                    .join("id_ed25519.pub"),
+                target: "/home/tester/.ssh/id_ed25519.pub".into(),
+                read_only: true,
+            },
+            Mount {
+                source: fixture.session_tmp.join(SHADOW_SSH_DIR).join("known_hosts"),
+                target: "/home/tester/.ssh/known_hosts".into(),
+                read_only: true,
+            },
+            Mount {
                 source: fixture.brokk_exe.clone(),
                 target: SANDBOX_BROKK_EXE.into(),
                 read_only: true
@@ -624,14 +669,18 @@ async fn mount_view_marks_the_keyring_proxy_read_only() {
 }
 
 /// The `/run` choreography is emitted from mount identity, so every combination
-/// of forwarding and shadow settings must still emit exactly: root, shadow, the
-/// tmpfs choreography around the `/run` mounts, then writables -- in that order.
+/// of forwarding and shadow settings must still emit exactly: root, the
+/// `/etc/ssh` shadow, the tmpfs choreography around the `/run` mounts, then
+/// writables -- in that order.
 #[tokio::test]
 async fn forwarding_combinations_emit_the_run_choreography_in_one_order() {
     for shadow in [true, false] {
         for agent in [true, false] {
             for keyring in [true, false] {
-                let fixture = Fixture::new();
+                // Key hiding has its own prefix test; this one pins the
+                // forwarding choreography alone.
+                let mut fixture = Fixture::new();
+                fixture.config.sandbox.hide_ssh_keys = false;
                 let (sandbox, _listeners) =
                     sandbox_with_forwarding(&fixture, shadow, agent, keyring);
                 let argv = sandbox.argv("true");
@@ -692,8 +741,6 @@ async fn forwarding_combinations_emit_the_run_choreography_in_one_order() {
                     fixture.scratch_tmp.to_string_lossy().into_owned(),
                     SANDBOX_TMP.into(),
                 ]);
-
-                // argv[0] is bwrap itself; the whole prefix must match exactly.
                 let prefix: &[String] = &argv[1..1 + expected.len()];
                 assert_eq!(
                     prefix,
@@ -703,6 +750,235 @@ async fn forwarding_combinations_emit_the_run_choreography_in_one_order() {
             }
         }
     }
+}
+
+/// Key hiding adds its own tmpfs and re-binds to the prefix, right after the
+/// `/etc/ssh` shadow: the covered directory must exist before anything is bound
+/// onto it, and the `/run` choreography must still follow.
+#[tokio::test]
+async fn key_hiding_emits_its_tmpfs_and_rebinds_right_after_the_etc_shadow() {
+    for hide in [true, false] {
+        let mut fixture = Fixture::new();
+        fixture.config.sandbox.hide_ssh_keys = hide;
+        let sandbox = fixture.sandbox(Posture::Bubblewrap);
+        let argv = sandbox.argv("true");
+
+        let mut expected: Vec<String> = vec!["--ro-bind".into(), "/".into(), "/".into()];
+        expected.extend([
+            "--ro-bind".into(),
+            fixture
+                .session_tmp
+                .join(SHADOW_ETC_SSH_DIR)
+                .to_string_lossy()
+                .into_owned(),
+            SANDBOX_SSH_CONFIG_DIR.into(),
+        ]);
+        if hide {
+            expected.extend(["--tmpfs".into(), "/home/tester/.ssh".into()]);
+            for file in ["config", "id_ed25519.pub", "known_hosts"] {
+                expected.extend([
+                    "--ro-bind".into(),
+                    fixture
+                        .session_tmp
+                        .join(SHADOW_SSH_DIR)
+                        .join(file)
+                        .to_string_lossy()
+                        .into_owned(),
+                    format!("/home/tester/.ssh/{file}"),
+                ]);
+            }
+        }
+        expected.extend(["--tmpfs".into(), "/run".into()]);
+
+        let prefix: &[String] = &argv[1..1 + expected.len()];
+        assert_eq!(prefix, expected.as_slice(), "hide={hide}: {argv:?}");
+    }
+}
+
+/// The whole point of the tmpfs: a private key on the host must not be bound
+/// into the sandbox by any window, while the files ssh needs are.
+#[test]
+fn bubblewrap_binds_only_non_secret_ssh_files_over_the_tmpfs() {
+    let fixture = Fixture::new();
+    let sandbox = fixture.sandbox(Posture::Bubblewrap);
+    let argv = sandbox.argv("true");
+    let shadow = fixture.session_tmp.join(SHADOW_SSH_DIR);
+
+    assert!(sandbox.hides_ssh_keys());
+    assert!(
+        window_contains(&argv, &["--tmpfs", "/home/tester/.ssh"]),
+        "{argv:?}"
+    );
+    for name in ["config", "known_hosts", "id_ed25519.pub"] {
+        assert!(
+            window_contains(
+                &argv,
+                &[
+                    "--ro-bind",
+                    shadow.join(name).to_str().unwrap(),
+                    &format!("/home/tester/.ssh/{name}")
+                ]
+            ),
+            "{name} was not re-bound over the tmpfs: {argv:?}"
+        );
+    }
+    // The private key is reachable only on the host: neither its host path nor
+    // any copy of it may appear in the argv.
+    let joined = argv.join("\0");
+    assert!(
+        !joined.contains(
+            &fixture
+                .host_ssh_dir
+                .join("id_ed25519")
+                .to_string_lossy()
+                .into_owned()
+        ),
+        "the host private key path leaked into argv: {argv:?}"
+    );
+    assert!(
+        !shadow.join("id_ed25519").exists(),
+        "the private key was copied into the shadow"
+    );
+}
+
+#[test]
+fn hiding_ssh_keys_can_be_disabled() {
+    let mut fixture = Fixture::new();
+    fixture.config.sandbox.hide_ssh_keys = false;
+    let sandbox = fixture.sandbox(Posture::Bubblewrap);
+    let argv = sandbox.argv("true");
+
+    assert!(!sandbox.hides_ssh_keys());
+    assert!(
+        !argv.iter().any(|arg| arg.ends_with("/.ssh")),
+        "a disabled escape hatch still covers ~/.ssh: {argv:?}"
+    );
+    assert!(!fixture.session_tmp.join(SHADOW_SSH_DIR).exists());
+}
+
+#[test]
+fn the_ssh_shadow_carries_the_non_secret_files_only() {
+    let fixture = Fixture::new();
+    fixture.sandbox(Posture::Bubblewrap);
+    let shadow = fixture.session_tmp.join(SHADOW_SSH_DIR);
+
+    for name in ["config", "known_hosts", "id_ed25519.pub"] {
+        assert!(
+            shadow.join(name).is_file(),
+            "{name} is missing from the shadow: {shadow:?}"
+        );
+    }
+    // Only the flat, named set is copied: the private key and the rest of the
+    // directory stay out.
+    let copied: Vec<String> = fs::read_dir(&shadow)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let mut copied = copied;
+    copied.sort();
+    assert_eq!(copied, vec!["config", "id_ed25519.pub", "known_hosts"]);
+}
+
+#[test]
+fn a_missing_ssh_directory_still_gets_an_empty_tmpfs() {
+    let fixture = Fixture::new();
+    let sandbox = Sandbox::build_with_etc_ssh(
+        &fixture.config,
+        &fixture.workspace,
+        &fixture.session_tmp,
+        &fixture.scratch_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &fixture.host(),
+        &fixture.host_etc_ssh,
+        None,
+    )
+    .unwrap();
+    let argv = sandbox.argv("true");
+
+    // Nothing to copy, but the directory is still covered: ssh falls back to
+    // built-in defaults and the agent.
+    assert!(
+        window_contains(&argv, &["--tmpfs", "/home/tester/.ssh"]),
+        "{argv:?}"
+    );
+    assert!(
+        !argv.iter().any(|arg| arg.contains(SHADOW_SSH_DIR)),
+        "an empty shadow was still bound: {argv:?}"
+    );
+}
+
+#[test]
+fn a_writable_ssh_directory_wins_over_hiding() {
+    let fixture = Fixture::new();
+    let home = fixture._tmp.path().join("home");
+    let ssh = home.join(".ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    let mut config = fixture.config.clone();
+    config.sandbox.extra_writable_paths.push(ssh.clone());
+    let mut host = fixture.host();
+    host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
+
+    let sandbox = Sandbox::build_with_etc_ssh(
+        &config,
+        &fixture.workspace,
+        &fixture.session_tmp,
+        &fixture.scratch_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &host,
+        &fixture.host_etc_ssh,
+        Some(&ssh),
+    )
+    .unwrap();
+
+    // A writable bind there would hand the keys back, so hiding steps aside.
+    assert!(!sandbox.hides_ssh_keys());
+    assert!(
+        window_contains(
+            &sandbox.argv("true"),
+            &["--bind", ssh.to_str().unwrap(), ssh.to_str().unwrap()]
+        ),
+        "the user's writable ~/.ssh was not bound"
+    );
+}
+
+#[test]
+fn a_relative_host_home_disables_ssh_hiding() {
+    let fixture = Fixture::new();
+    let mut host = fixture.host();
+    host.insert(OsString::from("HOME"), OsString::from("relative/home"));
+
+    let sandbox = Sandbox::build_with_etc_ssh(
+        &fixture.config,
+        &fixture.workspace,
+        &fixture.session_tmp,
+        &fixture.scratch_tmp,
+        Posture::Bubblewrap,
+        &fixture.brokk_exe,
+        &host,
+        &fixture.host_etc_ssh,
+        Some(&fixture.host_ssh_dir),
+    )
+    .unwrap();
+
+    // A relative HOME names no directory a tmpfs can cover.
+    assert!(!sandbox.hides_ssh_keys());
+    assert!(!sandbox
+        .argv("true")
+        .iter()
+        .any(|arg| arg.ends_with("/.ssh")));
+}
+
+#[test]
+fn unsafe_posture_never_covers_the_ssh_directory() {
+    let fixture = Fixture::new();
+    let sandbox = fixture.sandbox(Posture::Unsafe);
+    let argv = sandbox.argv("true");
+
+    assert!(!sandbox.hides_ssh_keys());
+    assert!(!argv.iter().any(|arg| arg.ends_with("/.ssh")));
+    assert!(!fixture.session_tmp.join(SHADOW_SSH_DIR).exists());
 }
 
 /// A NUL byte in a host environment value has no argv encoding, so a sandbox
@@ -927,6 +1203,7 @@ fn allowlisted_host_xdg_values_cannot_override_scratch_redirects() {
         &fixture.brokk_exe,
         &host,
         &fixture.host_etc_ssh,
+        Some(fixture.host_ssh_dir.as_path()),
     )
     .unwrap();
     let argv = sandbox.argv("true");
@@ -956,6 +1233,7 @@ fn writable_home_xdg_dir_is_honored_instead_of_redirected() {
         &fixture.brokk_exe,
         &host,
         &fixture.host_etc_ssh,
+        Some(fixture.host_ssh_dir.as_path()),
     )
     .unwrap();
     let argv = sandbox.argv("true");
@@ -993,6 +1271,7 @@ fn explicit_host_xdg_value_under_a_writable_path_is_forwarded() {
         &fixture.brokk_exe,
         &host,
         &fixture.host_etc_ssh,
+        Some(fixture.host_ssh_dir.as_path()),
     )
     .unwrap();
     let argv = sandbox.argv("true");
@@ -1715,10 +1994,12 @@ async fn keyring_forwarding_off_by_default_adds_no_mount_env_or_proxy() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    // The SSH config shadow is the one intentional default-on session
-    // artifact; no forwarding feature may leave anything else behind.
+    // The SSH shadows are the intentional default-on session artifacts; no
+    // forwarding feature may leave anything else behind.
     assert!(
-        entries.iter().all(|name| name == SHADOW_ETC_SSH_DIR),
+        entries
+            .iter()
+            .all(|name| name == SHADOW_ETC_SSH_DIR || name == SHADOW_SSH_DIR),
         "default-off created session files: {entries:?}"
     );
 }
@@ -1929,11 +2210,11 @@ fn keyring_forwarding_toggle_off_ignores_explicit_bus_address() {
     assert!(!sandbox.forwards_keyring());
     assert_eq!(env_value(&argv, "DBUS_SESSION_BUS_ADDRESS"), None);
     assert!(!argv.iter().any(|arg| arg == SANDBOX_KEYRING));
-    // The SSH config shadow is the one default-on session artifact.
+    // The SSH shadows are the default-on session artifacts.
     assert!(fs::read_dir(&fixture.session_tmp)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
-        .all(|name| name == SHADOW_ETC_SSH_DIR));
+        .all(|name| name == SHADOW_ETC_SSH_DIR || name == SHADOW_SSH_DIR));
 
     // Even an invalid explicit address is inert while the toggle is off.
     let mut config = fixture.config.clone();
@@ -2399,6 +2680,82 @@ async fn real_bwrap_writes_to_sandbox_tmp_land_in_the_host_scratch_dir() {
         "via-tmpdir\n",
         "the sandbox's $TMPDIR did not land in the per-agent host scratch dir"
     );
+}
+
+/// End-to-end proof that the tmpfs really hides the host's private keys: the
+/// sandbox sees the non-secret files and nothing else under `~/.ssh`.
+#[tokio::test]
+async fn real_bwrap_hides_ssh_private_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let session_tmp = tmp.path().join("session");
+    let scratch = tmp.path().join("scratch");
+    let home = tmp.path().join("home");
+    let ssh = home.join(".ssh");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&session_tmp).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&ssh).unwrap();
+    fs::write(ssh.join("config"), "Host *.test\n").unwrap();
+    fs::write(ssh.join("known_hosts"), "example.test ssh-ed25519 AAAA\n").unwrap();
+    fs::write(ssh.join("id_ed25519.pub"), "ssh-ed25519 AAAA tester\n").unwrap();
+    fs::write(ssh.join("id_ed25519"), "SECRET KEY\n").unwrap();
+
+    let mut host = HashMap::new();
+    host.insert(
+        OsString::from("PATH"),
+        std::env::var_os("PATH").unwrap_or_default(),
+    );
+    host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
+
+    let sandbox = Sandbox::build(
+        &Config::default(),
+        &workspace,
+        &session_tmp,
+        &scratch,
+        Posture::Bubblewrap,
+        &std::env::current_exe().unwrap(),
+        &host,
+    )
+    .unwrap();
+    assert!(sandbox.hides_ssh_keys());
+
+    let script = "ls -A '$HOME/.ssh' | sort | tr '\\n' ' '; echo; \
+         test -r '$HOME/.ssh/config' && echo config-readable; \
+         test -r '$HOME/.ssh/id_ed25519' && echo private-key-readable || echo private-key-hidden";
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        sandbox.command(script).output(),
+    )
+    .await
+    {
+        Ok(output) => output.unwrap_or_else(|error| panic!("failed to spawn bwrap: {error}")),
+        Err(_) => panic!("ssh key hiding smoke test timed out"),
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && userns_unavailable(&stderr) {
+        eprintln!("skipping ssh key hiding smoke test: user namespaces unavailable: {stderr}");
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "ssh key hiding smoke failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert_eq!(
+        stdout.lines().next().unwrap_or("").trim(),
+        "config id_ed25519.pub known_hosts",
+        "the sandbox's ~/.ssh is not the shadowed set: {stdout}"
+    );
+    assert!(stdout.contains("config-readable"), "{stdout}");
+    assert!(
+        stdout.contains("private-key-hidden"),
+        "the host private key was readable inside the sandbox: {stdout}"
+    );
+    // The host's own directory is untouched: hiding covers the sandbox view.
+    assert!(ssh.join("id_ed25519").is_file());
 }
 
 #[tokio::test]
