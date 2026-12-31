@@ -2523,11 +2523,15 @@ fills.
 Assistant markdown rows carry `LinkRange` metadata for inline markdown links and
 safe bare URLs. Only `http`, `https`, `file`, and existing local paths survive;
 control characters, malformed targets, and unsafe schemes are dropped before a
-hitbox is created. A link target is re-validated through the same
-`ctl::methods::safe_target` helper used by the escape-hatch opener, so clicking a
-link never hands an arbitrary scheme or shell fragment to the host. Links inside
-fenced code/diff cards stay plain text. Copy text remains exactly the visible
-plain rows: no escape sequences and no hidden URL metadata.
+hitbox is created. A link target is re-validated through
+`ctl::methods::safe_target`, so clicking a link never hands an arbitrary scheme
+or shell fragment to the host. The model-initiated escape hatch
+(`open_in_browser`) uses a stricter policy: only `http`/`https` URLs or canonical
+regular `.html`/`.htm` documents whose content starts like HTML and that lie
+under the workspace, session, or temp directory roots; paths outside those roots,
+symlinks resolved out of them, non-HTML files, and arbitrary `file://` URLs are
+rejected. Links inside fenced code/diff cards stay plain text. Copy text remains
+exactly the visible plain rows: no escape sequences and no hidden URL metadata.
 
 Activation returns `Command::OpenLink(LinkTarget)`; the event loop opens it
 through `xdg-open` spawned directly (no shell) and turns failures into a
@@ -2757,6 +2761,14 @@ cannot cover it.
 - `brokk ctl --list` and `--help` self-document.
 - Methods: `open_in_browser`, `subagent` (spawn/wait/status), `skill`,
   `compact`, plus the MCP bridge methods `mcp_call`, `mcp_list`, `mcp_describe`.
+  `open_in_browser` accepts only an `http`/`https` URL or a canonical regular
+  `.html`/`.htm` document with HTML-looking content under the workspace,
+  session, or temp directory roots; it rejects other paths, symlink escapes,
+  non-HTML files, and arbitrary `file://` URLs. `HostCtl` is constructed with
+  those roots (main and each subagent get their own), so a sandboxed model
+  cannot use the host opener to launch arbitrary desktop apps on arbitrary host
+  files (for example `file:///etc/passwd` in a text editor) while HTML report
+  display still works.
 - Desktop notifications are deliberately *not* a method. They are harness
   effects (the `TerminalChrome` OSC 9 path above), so a turn or subagent
   completion reaching a user who has looked away needs no model cooperation and

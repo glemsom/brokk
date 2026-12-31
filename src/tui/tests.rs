@@ -9978,8 +9978,16 @@ async fn closing_a_settled_subagent_tab_keeps_the_manager_result_retrievable() {
         let provider = provider.clone();
         Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
     };
-    let handler_factory: crate::subagent::CtlHandlerFactory =
-        Arc::new(|_| Arc::new(crate::ctl::HostCtl::new()));
+    let handler_factory: crate::subagent::CtlHandlerFactory = {
+        let workspace = workspace.clone();
+        Arc::new(move |session| {
+            Arc::new(crate::ctl::HostCtl::new(
+                workspace.clone(),
+                session.dir().to_path_buf(),
+                session.tmp_dir(),
+            ))
+        })
+    };
     let (event_tx, mut events) = mpsc::unbounded_channel();
     let skills = Arc::new(RwLock::new(SkillLoader::with_roots(
         root.path().join("user-skills"),
@@ -10362,8 +10370,16 @@ async fn rescan_updates_existing_subagent_runtimes_and_new_spawns_use_current_ca
         Arc::new(move |_, _| Ok(factory_provider.clone() as Arc<dyn Provider>));
     app.deps.provider_factory = provider_factory.clone();
     let (event_tx, mut events) = mpsc::unbounded_channel();
-    let handler_factory: crate::subagent::CtlHandlerFactory =
-        Arc::new(|_| Arc::new(crate::ctl::HostCtl::new()));
+    let handler_factory: crate::subagent::CtlHandlerFactory = {
+        let workspace = app.deps.workspace.clone();
+        Arc::new(move |session| {
+            Arc::new(crate::ctl::HostCtl::new(
+                workspace.clone(),
+                session.dir().to_path_buf(),
+                session.tmp_dir(),
+            ))
+        })
+    };
     let session_root = app
         .deps
         .workspace

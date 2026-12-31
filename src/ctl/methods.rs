@@ -27,8 +27,8 @@
 //! silent success, so a model that calls a method the running build has not
 //! wired up gets actionable feedback.
 
-use std::io;
-use std::path::Path;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -114,7 +114,8 @@ pub(crate) use delegate_ctl;
 /// than a fake success, so an unwired method is always visible to the model.
 #[async_trait]
 pub trait CtlHandler: Send + Sync {
-    /// Opens a local file or an `http`/`https`/`file` URL in the user's
+    /// Opens an `http`/`https` URL or a local HTML document under the
+    /// workspace, session directory, or session temp directory in the user's
     /// browser. Returns `{"opened": <target>}`.
     async fn open_in_browser(&self, target: String) -> CtlResult<Value>;
 
@@ -212,31 +213,37 @@ impl Opener for XdgOpen {
 /// around this handler.
 pub struct HostCtl {
     opener: Arc<dyn Opener>,
+    roots: Vec<PathBuf>,
 }
 
 impl HostCtl {
-    /// Builds the production handler (`xdg-open`).
-    pub fn new() -> Self {
-        Self {
-            opener: Arc::new(XdgOpen),
-        }
+    /// Builds the production handler (`xdg-open`) for the given allowed roots.
+    pub fn new(
+        workspace: impl Into<PathBuf>,
+        session_dir: impl Into<PathBuf>,
+        temp_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self::with_opener(Arc::new(XdgOpen), workspace, session_dir, temp_dir)
     }
 
-    pub fn with_opener(opener: Arc<dyn Opener>) -> Self {
-        Self { opener }
-    }
-}
-
-impl Default for HostCtl {
-    fn default() -> Self {
-        Self::new()
+    pub fn with_opener(
+        opener: Arc<dyn Opener>,
+        workspace: impl Into<PathBuf>,
+        session_dir: impl Into<PathBuf>,
+        temp_dir: impl Into<PathBuf>,
+    ) -> Self {
+        let roots = [workspace.into(), session_dir.into(), temp_dir.into()]
+            .into_iter()
+            .filter_map(|root| std::fs::canonicalize(root).ok())
+            .collect();
+        Self { opener, roots }
     }
 }
 
 #[async_trait]
 impl CtlHandler for HostCtl {
     async fn open_in_browser(&self, target: String) -> CtlResult<Value> {
-        let target = validate_target(&target)?;
+        let target = validate_open_target(&target, &self.roots)?;
         self.opener
             .open(&target)
             .map_err(|source| CtlError::method(format!("failed to open {target}: {source}")))?;
@@ -244,11 +251,12 @@ impl CtlHandler for HostCtl {
     }
 }
 
-/// Returns the validated target when it is safe to hand to the host opener.
+/// Returns the validated target when it is safe to hand to the host opener for
+/// TUI transcript links.
 ///
-/// Shared by the escape-hatch handler and the TUI transcript links so both
-/// accept exactly the same targets: `http`, `https`, or `file` URLs, or an
-/// existing local path. Unsafe schemes and control characters are rejected.
+/// TUI links accept `http`, `https`, or `file` URLs, or an existing local path.
+/// The model-initiated `open_in_browser` method uses a stricter policy; see
+/// [`validate_open_target`].
 pub fn safe_target(target: &str) -> Option<String> {
     validate_target(target).ok()
 }
@@ -283,12 +291,94 @@ fn validate_target(target: &str) -> CtlResult<String> {
     }
 }
 
+/// Validates a model-initiated `open_in_browser` target.
+///
+/// Accepts `http`/`https` URLs unchanged, or a local HTML document (`.html` /
+/// `.htm`, content starting with `<` after an optional BOM and whitespace)
+/// whose canonical path resolves to a regular file under one of `roots`.
+/// Returns the canonical path for local files so the opener sees a normalized
+/// target.
+fn validate_open_target(target: &str, roots: &[PathBuf]) -> CtlResult<String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(CtlError::method("target must not be empty"));
+    }
+    if target.chars().any(char::is_control) {
+        return Err(CtlError::method(
+            "target must not contain control characters",
+        ));
+    }
+
+    let local = if let Ok(url) = url::Url::parse(target) {
+        match url.scheme() {
+            "http" | "https" => return Ok(target.to_string()),
+            "file" => url.to_file_path().map_err(|_| {
+                CtlError::method(format!("file URL must refer to a local path: {target}"))
+            })?,
+            other => {
+                return Err(CtlError::method(format!(
+                    "unsupported URL scheme: {other} (use http, https, or file)"
+                )))
+            }
+        }
+    } else {
+        PathBuf::from(target)
+    };
+
+    let canonical = std::fs::canonicalize(&local).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            CtlError::method(format!("no such file: {target}"))
+        } else {
+            CtlError::method(format!("cannot access {target}: {error}"))
+        }
+    })?;
+
+    let policy_error = || {
+        CtlError::method(format!(
+            "file must be an HTML document under the workspace or session directory or temp directory: {target}"
+        ))
+    };
+
+    if !canonical.is_file()
+        || !roots.iter().any(|root| canonical.starts_with(root))
+        || !has_html_extension(&canonical)
+        || !looks_like_html(&canonical)
+    {
+        return Err(policy_error());
+    }
+
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
+fn has_html_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+        })
+}
+
+fn looks_like_html(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buffer = Vec::with_capacity(512);
+    if file.take(512).read_to_end(&mut buffer).is_err() {
+        return false;
+    }
+    let bytes = buffer.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buffer);
+    bytes
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| *byte == b'<')
+}
+
 /// Human-readable label used by `brokk ctl --list`.
 pub fn method_documentation() -> Vec<(String, String)> {
     vec![
         (
             "open_in_browser <path|url>".to_string(),
-            "Open a file (must exist) or an http/https/file URL in the user's browser.".to_string(),
+            "Open an http/https URL or an HTML file under the workspace, session, or temp directory in the user's browser.".to_string(),
         ),
         (
             "subagent --prompt <p> [--name <title>] | --wait <id> | --status <id>".to_string(),
@@ -348,34 +438,78 @@ mod tests {
         }
     }
 
-    fn host(opener: Arc<FakeOpener>) -> HostCtl {
-        HostCtl::with_opener(opener)
+    struct Roots {
+        _dir: tempfile::TempDir,
+        workspace: PathBuf,
+        session: PathBuf,
+        temp: PathBuf,
+    }
+
+    fn roots() -> Roots {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let session = dir.path().join("session");
+        let temp = dir.path().join("temp");
+        for path in [&workspace, &session, &temp] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        Roots {
+            _dir: dir,
+            workspace,
+            session,
+            temp,
+        }
+    }
+
+    impl Roots {
+        fn host(&self, opener: Arc<FakeOpener>) -> HostCtl {
+            HostCtl::with_opener(
+                opener,
+                self.workspace.clone(),
+                self.session.clone(),
+                self.temp.clone(),
+            )
+        }
+    }
+
+    fn write_html(path: &Path) {
+        std::fs::write(path, b"<!doctype html><title>x</title>").unwrap();
     }
 
     #[tokio::test]
-    async fn open_in_browser_opens_an_existing_path() {
+    async fn open_in_browser_opens_html_files_under_each_allowed_root() {
+        let roots = roots();
         let opener = FakeOpener::new();
-        let ctl = host(opener.clone());
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("image.png");
-        std::fs::write(&file, b"png").unwrap();
-        let target = file.to_string_lossy().into_owned();
+        let ctl = roots.host(opener.clone());
 
-        let result = ctl.open_in_browser(target.clone()).await.unwrap();
+        for (dir, name) in [
+            (&roots.workspace, "workspace.html"),
+            (&roots.session, "session.htm"),
+            (&roots.temp, "temp.HTML"),
+        ] {
+            let file = dir.join(name);
+            write_html(&file);
+            let canonical = std::fs::canonicalize(&file).unwrap();
+            let expected = canonical.to_string_lossy().into_owned();
+            let raw = file.to_string_lossy().into_owned();
 
-        assert_eq!(result, json!({ "opened": target }));
-        assert_eq!(opener.targets(), vec![target]);
+            let result = ctl.open_in_browser(raw).await.unwrap();
+            assert_eq!(result, json!({ "opened": expected }));
+        }
+
+        assert_eq!(opener.targets().len(), 3);
     }
 
     #[tokio::test]
     async fn open_in_browser_accepts_browser_urls_without_touching_disk() {
+        let roots = roots();
         let opener = FakeOpener::new();
-        let ctl = host(opener.clone());
+        let ctl = roots.host(opener.clone());
 
         for url in [
             "https://example.com",
             "http://localhost:8080/a?b=c",
-            "file:///tmp/x",
+            "  https://example.com/trimmed  ",
         ] {
             ctl.open_in_browser(url.to_string()).await.unwrap();
         }
@@ -385,25 +519,164 @@ mod tests {
             vec![
                 "https://example.com",
                 "http://localhost:8080/a?b=c",
-                "file:///tmp/x"
+                "https://example.com/trimmed"
             ]
         );
     }
 
     #[tokio::test]
-    async fn open_in_browser_rejects_bad_targets_without_calling_the_opener() {
+    async fn open_in_browser_accepts_file_url_for_allowed_html() {
+        let roots = roots();
         let opener = FakeOpener::new();
-        let ctl = host(opener.clone());
+        let ctl = roots.host(opener.clone());
+        let file = roots.workspace.join("with space.html");
+        write_html(&file);
+        let canonical = std::fs::canonicalize(&file).unwrap();
+        let expected = canonical.to_string_lossy().into_owned();
+        let file_url = url::Url::from_file_path(&canonical).unwrap().to_string();
+        assert!(file_url.contains("%20"), "{file_url}");
+
+        let result = ctl.open_in_browser(file_url).await.unwrap();
+        assert_eq!(result, json!({ "opened": expected }));
+        assert_eq!(opener.targets(), vec![expected]);
+    }
+
+    #[tokio::test]
+    async fn open_in_browser_rejects_local_files_outside_policy_without_calling_opener() {
+        let roots = roots();
+        let opener = FakeOpener::new();
+        let ctl = roots.host(opener.clone());
+
+        let png = roots.workspace.join("image.png");
+        std::fs::write(&png, b"<html>").unwrap();
+        let markdown = roots.workspace.join("notes.md");
+        std::fs::write(&markdown, b"<html>").unwrap();
+        let text = roots.workspace.join("notes.txt");
+        std::fs::write(&text, b"<html>").unwrap();
+        let html_dir = roots.workspace.join("dir.html");
+        std::fs::create_dir_all(&html_dir).unwrap();
+        let script_html = roots.workspace.join("script.html");
+        std::fs::write(&script_html, b"#!/bin/sh\necho hi\n").unwrap();
+        let plain_text_html = roots.workspace.join("plain.html");
+        std::fs::write(&plain_text_html, b"just text").unwrap();
+        let outside = roots._dir.path().join("outside.html");
+        write_html(&outside);
+        let link = roots.workspace.join("escape.html");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let cases = vec![
+            png.to_string_lossy().into_owned(),
+            markdown.to_string_lossy().into_owned(),
+            text.to_string_lossy().into_owned(),
+            html_dir.to_string_lossy().into_owned(),
+            script_html.to_string_lossy().into_owned(),
+            plain_text_html.to_string_lossy().into_owned(),
+            outside.to_string_lossy().into_owned(),
+            link.to_string_lossy().into_owned(),
+            roots
+                .workspace
+                .join("missing.html")
+                .to_string_lossy()
+                .into_owned(),
+            "/etc/passwd".to_string(),
+            "file:///etc/passwd".to_string(),
+            format!("file://{}", outside.to_string_lossy()),
+            format!(
+                "file://{}",
+                roots.workspace.join("missing.html").to_string_lossy()
+            ),
+        ];
+
+        for target in cases {
+            let error = ctl.open_in_browser(target.clone()).await.unwrap_err();
+            let message = error.to_string();
+            assert!(!message.is_empty(), "target {target:?}");
+            if target == "file:///etc/passwd"
+                || target == "/etc/passwd"
+                || target.contains("missing.html")
+            {
+                assert!(
+                    message.contains("no such file")
+                        || message.contains("file must be an HTML document"),
+                    "target {target:?}: {message}"
+                );
+            }
+        }
+        assert!(opener.targets().is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_in_browser_policy_failures_use_clear_message() {
+        let roots = roots();
+        let opener = FakeOpener::new();
+        let ctl = roots.host(opener.clone());
+        let outside = roots._dir.path().join("outside.html");
+        write_html(&outside);
+        let link = roots.workspace.join("escape.html");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let script = roots.workspace.join("script.html");
+        std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+        let dir = roots.workspace.join("dir.html");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for target in [
+            outside.to_string_lossy().into_owned(),
+            link.to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+        ] {
+            let error = ctl.open_in_browser(target.clone()).await.unwrap_err();
+            assert!(
+                error.to_string().contains(
+                    "file must be an HTML document under the workspace or session directory or temp directory"
+                ),
+                "target {target:?}: {error}"
+            );
+            assert!(error.to_string().contains(&target), "{error}");
+        }
+        assert!(opener.targets().is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_in_browser_accepts_bom_and_whitespace_before_html_tag() {
+        let roots = roots();
+        let opener = FakeOpener::new();
+        let ctl = roots.host(opener.clone());
+        let file = roots.workspace.join("bom.html");
+        std::fs::write(&file, b"\xEF\xBB\xBF  \n\t<html>").unwrap();
+
+        let canonical = std::fs::canonicalize(&file).unwrap();
+        let expected = canonical.to_string_lossy().into_owned();
+        let result = ctl
+            .open_in_browser(file.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        assert_eq!(result, json!({ "opened": expected }));
+    }
+
+    #[tokio::test]
+    async fn open_in_browser_rejects_bad_targets_without_calling_the_opener() {
+        let roots = roots();
+        let opener = FakeOpener::new();
+        let ctl = roots.host(opener.clone());
 
         for target in [
             "",
             "   ",
             "/definitely/not/here",
             "javascript:alert(1)",
+            "ftp://example.com/file.html",
+            "data:text/html,<html></html>",
             "https://example.com\nnext",
+            "file://remote-host/share/a.html",
         ] {
             let error = ctl.open_in_browser(target.to_string()).await.unwrap_err();
-            assert!(!error.to_string().is_empty(), "target {target:?}");
+            let message = error.to_string();
+            assert!(!message.is_empty(), "target {target:?}");
+            assert_eq!(error.kind(), CtlErrorKind::Method, "target {target:?}");
+            if target.starts_with("file://remote") {
+                assert!(message.contains("local path"), "{message}");
+            }
         }
         assert!(opener.targets().is_empty());
     }
@@ -433,10 +706,10 @@ mod tests {
 
     #[tokio::test]
     async fn open_in_browser_reports_opener_failures_as_method_errors() {
-        let ctl = host(FakeOpener::failing());
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("a.txt");
-        std::fs::write(&file, b"a").unwrap();
+        let roots = roots();
+        let ctl = roots.host(FakeOpener::failing());
+        let file = roots.workspace.join("a.html");
+        write_html(&file);
 
         let error = ctl
             .open_in_browser(file.to_string_lossy().into_owned())

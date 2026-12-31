@@ -443,11 +443,16 @@ async fn subagent_skill_call_records_in_the_subagent_transcript_not_the_main_one
     let session_root = tmp.path().join("subagent-sessions");
     let config = Arc::new(RwLock::new(Config::default()));
     let handler_loader = loader.clone();
+    let handler_workspace = workspace.clone();
     let handler_factory: CtlHandlerFactory = Arc::new(move |session| {
         // The factory receives the subagent session; the handler must
         // record there, not in any main-session capture.
         Arc::new(SkillCtl::new(
-            HostCtl::new(),
+            HostCtl::new(
+                handler_workspace.clone(),
+                session.dir().to_path_buf(),
+                session.tmp_dir(),
+            ),
             handler_loader.clone(),
             session.clone(),
         ))

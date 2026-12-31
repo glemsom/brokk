@@ -344,7 +344,15 @@ fn run(cli: Cli) -> ExitCode {
     });
     let base: Arc<dyn CtlHandler> = Arc::new(McpCtl::new(
         SkillCtl::new(
-            CompactCtl::new(HostCtl::new(), compact_tx.clone(), main_ctl_session_id),
+            CompactCtl::new(
+                HostCtl::new(
+                    workspace.clone(),
+                    session.dir().to_path_buf(),
+                    session.tmp_dir(),
+                ),
+                compact_tx.clone(),
+                main_ctl_session_id,
+            ),
             skills.clone(),
             session.clone(),
         )
@@ -355,6 +363,7 @@ fn run(cli: Cli) -> ExitCode {
     let sub_skills = skills.clone();
     let sub_skill_tx = skill_tx.clone();
     let sub_mcp_manager = mcp_manager.clone();
+    let sub_workspace = workspace.clone();
     let handler_factory: CtlHandlerFactory = Arc::new(move |session| {
         let session_id = session.id().to_string();
         let compact_session_id = session_id.clone();
@@ -370,7 +379,15 @@ fn run(cli: Cli) -> ExitCode {
             });
         Arc::new(McpCtl::new(
             SkillCtl::new(
-                CompactCtl::new(HostCtl::new(), compact_requests, compact_session_id),
+                CompactCtl::new(
+                    HostCtl::new(
+                        sub_workspace.clone(),
+                        session.dir().to_path_buf(),
+                        session.tmp_dir(),
+                    ),
+                    compact_requests,
+                    compact_session_id,
+                ),
                 sub_skills.clone(),
                 session.clone(),
             )

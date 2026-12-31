@@ -47,10 +47,10 @@ pub struct CtlArgs {
 /// One escape-hatch method, in its user-facing CLI shape.
 #[derive(Debug, Subcommand)]
 pub enum CtlMethod {
-    /// Open a file (must exist) or an http/https/file URL in the browser.
+    /// Open an http/https URL or an HTML file under the workspace, session, or temp directory.
     #[command(name = "open_in_browser")]
     OpenInBrowser {
-        /// Local path or URL to open.
+        /// URL or local HTML file to open.
         target: String,
     },
 

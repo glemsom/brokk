@@ -391,6 +391,10 @@ brokk ctl skill [--force] <name>
 brokk ctl compact
 ```
 
+`brokk ctl open_in_browser` only opens an `http`/`https` URL or a local HTML
+document (a `.html`/`.htm` file under the workspace, session, or temp
+directory); other paths and `file://` URLs are rejected.
+
 Exit codes: `0` ok, `1` method error (message on stderr), `2` bad usage, `3`
 harness unreachable (missing/nonexistent `BROKK_SOCK` or transport failure).
 
