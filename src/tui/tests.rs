@@ -6059,6 +6059,81 @@ fn clicking_quiet_tool_row_expands_it_and_collapse_returns_to_the_row() {
 }
 
 #[test]
+fn hovering_expandable_tool_rows_and_collapse_controls_is_visible_in_both_modes() {
+    use ratatui::style::Modifier;
+
+    for pixel in [false, true] {
+        let mut card = ToolCard::new("call-hover", "rg --files src", 120)
+            .with_fixed_elapsed(Duration::from_millis(300));
+        card.finish(tool_outcome_with_lines(3, 0));
+        let mut app = tool_card_app(card);
+        if pixel {
+            app.set_capabilities(effects::Capabilities {
+                kitty_graphics: true,
+                ..effects::Capabilities::default()
+            });
+        }
+        let _ = draw(&mut app, 120, 30);
+
+        let expand = app
+            .frame
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| {
+                hitbox.action
+                    == HitboxAction::Expand {
+                        key: "call-hover".into(),
+                    }
+            })
+            .cloned()
+            .expect("compact row expand hitbox");
+        move_to(&mut app, &expand);
+        let buffer = draw_buffer(&mut app, 120, 30);
+        let cell = &buffer[(expand.rect.x + 1, expand.rect.y)];
+        if pixel {
+            assert_eq!(
+                cell.style().fg,
+                Some(theme::ACCENT),
+                "pixel hover foreground"
+            );
+            assert!(cell.style().add_modifier.contains(Modifier::BOLD));
+            assert!(cell.style().add_modifier.contains(Modifier::UNDERLINED));
+        } else {
+            assert_eq!(cell.style().bg, Some(theme::ACCENT_DIM), "text hover fill");
+        }
+
+        let _ = click(&mut app, &expand);
+        let _ = draw(&mut app, 120, 30);
+        let collapse = app
+            .frame
+            .transcript_hitboxes
+            .iter()
+            .find(|hitbox| {
+                hitbox.action
+                    == HitboxAction::Collapse {
+                        key: "call-hover".into(),
+                    }
+            })
+            .cloned()
+            .expect("collapse hitbox");
+        move_to(&mut app, &collapse);
+        let buffer = draw_buffer(&mut app, 120, 30);
+        let cell = &buffer[(collapse.rect.x, collapse.rect.y)];
+        if pixel {
+            assert_eq!(cell.style().fg, Some(theme::ACCENT), "pixel collapse hover");
+            assert!(cell.style().add_modifier.contains(Modifier::BOLD));
+            assert!(cell.style().add_modifier.contains(Modifier::UNDERLINED));
+        } else {
+            assert_eq!(
+                cell.style().bg,
+                Some(theme::ACCENT_DIM),
+                "text collapse hover fill"
+            );
+        }
+    }
+}
+
+#[test]
 fn dragging_across_a_quiet_tool_row_copies_instead_of_expanding() {
     let mut card = ToolCard::new("call-quiet-drag", "rg --files src", 120)
         .with_fixed_elapsed(Duration::from_millis(300));

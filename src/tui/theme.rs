@@ -252,12 +252,14 @@ pub fn selection(pixel_chrome: bool) -> Style {
 
 /// Hover highlight for clickable transcript controls. Reads as interactive
 /// without competing with the bright selection colour. Pixel chrome hides cell
-/// backgrounds, so graphical hover retains the text style and uses an accent
-/// underline instead.
+/// backgrounds and can hide underlines beneath the negative-z chrome image, so
+/// graphical hover moves the accent into the glyph foreground and keeps the
+/// underline as secondary emphasis.
 pub fn hover(base: Style, pixel_chrome: bool) -> Style {
     if pixel_chrome {
-        base.underline_color(ACCENT)
-            .add_modifier(Modifier::UNDERLINED)
+        base.fg(ACCENT)
+            .underline_color(ACCENT)
+            .add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
     } else {
         Style::default()
             .fg(BG)
@@ -411,14 +413,15 @@ mod tests {
     }
 
     #[test]
-    fn hover_retains_text_foreground_under_pixel_chrome() {
+    fn hover_emphasizes_the_foreground_under_pixel_chrome() {
         let base = Style::default().fg(MUTED);
         let style = hover(base, true);
 
-        assert_eq!(style.fg, Some(MUTED));
+        assert_eq!(style.fg, Some(ACCENT));
         assert_eq!(style.bg, None);
         assert_eq!(style.underline_color, Some(ACCENT));
         assert!(style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
