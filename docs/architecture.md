@@ -794,6 +794,14 @@ across turns and sandbox rebuilds, so `/tmp` is the explicit handoff area. Each
 agent (the main session and every subagent) eagerly creates its own
 `/tmp/<agent-session-id>` subdirectory — using the UUID basename of that
 agent's own session directory — and has `TMPDIR`, `TEMP`, and `TMP` set to it.
+The device tree is bwrap's own minimal tmpfs (`--dev /dev`), not a bind of the
+host's: the host set is a kernel-log side channel via `/dev/kmsg`, and its
+`/dev/shm` is a host tmpfs a sandboxed process can write to and the host can read
+back, which is a path out of the documented write scope. `--dev` is emitted after
+every bind, and the position is load-bearing: mounted earlier, the read-only root
+bind covers the new tree again, so `/dev/null` comes back owned by an unmapped id
+and every write to it fails, while `/dev/kmsg` reappears.
+
 This per-agent `TMPDIR` separation is a convention, not a security boundary:
 `/tmp` itself remains shared. The unsafe posture uses the host `/tmp` directly;
 its temp variables point at a host `/tmp/<agent-session-id>` directory and the
@@ -1012,6 +1020,12 @@ words, saying what the command does without echoing flags, paths, or command
 text, with worked examples. Missing model descriptions are tolerated as `""`;
 `TranscriptEvent::ToolCall.description` also defaults to `""` so pre-description
 transcripts deserialize.
+
+The child is spawned with `setpgid(0, 0)` and `PR_SET_NO_NEW_PRIVS`; a failure
+of either aborts the spawn rather than running an unhardened child. Both postures
+set no-new-privs, since it refuses only privilege *elevation* and cannot reduce
+privileges the user already holds, and it survives every later `execve`, so one
+call covers the whole spawned tree.
 
 Multiple calls in one model response (one agent turn) are executed
 sequentially by the turn engine (`src/turn.rs`). The transcript records the exact `BashOutcome`

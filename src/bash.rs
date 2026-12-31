@@ -230,9 +230,25 @@ pub async fn execute(
     command.stdout(Stdio::from(stdout_end));
     command.stderr(Stdio::from(stderr_end));
     command.kill_on_drop(true);
+    // Both postures run the same child hardening. The bubblewrap posture gets it
+    // as defence in depth against a setuid/setgid binary inside the sandbox; the
+    // unsafe posture runs bash as the user, and NNP only refuses privilege
+    // *elevation*, which the user already holds, so it costs nothing there.
+    //
+    // NNP survives every later execve and cannot be unset, so one call here
+    // covers the whole process tree this call spawns.
+    //
+    // SAFETY: runs in the forked child between fork and exec, so it touches only
+    // this process: `PR_SET_NO_NEW_PRIVS` takes no arguments to dereference and
+    // the flags after the option are zero. Failing to set it degrades the
+    // posture, so the error is returned and the spawn fails instead of
+    // continuing unhardened.
     unsafe {
         command.pre_exec(|| {
             if libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -995,6 +1011,15 @@ mod tests {
         false
     }
 
+    /// Whether a failed real-bwrap launch means the host cannot host the
+    /// sandbox at all, as opposed to the sandbox running and the command
+    /// failing: no user namespaces, or a read-only `/tmp` that leaves bwrap
+    /// unable to reach the test's own workspace.
+    fn sandbox_unusable(stderr: &str) -> bool {
+        let stderr = stderr.to_ascii_lowercase();
+        userns_unavailable(&stderr) || stderr.contains("can't chdir")
+    }
+
     fn userns_unavailable(stderr: &str) -> bool {
         let stderr = stderr.to_ascii_lowercase();
         stderr.contains("namespace")
@@ -1070,6 +1095,46 @@ mod tests {
         assert_eq!(
             after_kill, later,
             "a backgrounded process survived the sandboxed group kill"
+        );
+    }
+
+    /// Reads the child's own `NoNewPrivs` field out of `/proc/self/status`.
+    const NO_NEW_PRIVS_PROBE: &str = "grep -m1 ^NoNewPrivs /proc/self/status";
+
+    #[tokio::test]
+    async fn real_bwrap_child_cannot_gain_privileges_through_execve() {
+        let fixture = Fixture::new(Posture::Bubblewrap);
+
+        let outcome = fixture.run(NO_NEW_PRIVS_PROBE, None, 0).await;
+
+        if outcome.exit_code != Some(0) && sandbox_unusable(&outcome.output) {
+            eprintln!("skipping real bwrap NoNewPrivs test: {}", outcome.output);
+            tracing::warn!(
+                reason = %outcome.output,
+                "skipping real bwrap NoNewPrivs test: sandbox cannot launch"
+            );
+            return;
+        }
+
+        assert_eq!(outcome.exit_code, Some(0), "{:?}", outcome.output);
+        assert!(
+            outcome.output.contains("NoNewPrivs:\t1"),
+            "{:?}",
+            outcome.output
+        );
+    }
+
+    #[tokio::test]
+    async fn unsafe_posture_child_cannot_gain_privileges_through_execve() {
+        let fixture = Fixture::new(Posture::Unsafe);
+
+        let outcome = fixture.run(NO_NEW_PRIVS_PROBE, None, 0).await;
+
+        assert_eq!(outcome.exit_code, Some(0), "{:?}", outcome.output);
+        assert!(
+            outcome.output.contains("NoNewPrivs:\t1"),
+            "{:?}",
+            outcome.output
         );
     }
 

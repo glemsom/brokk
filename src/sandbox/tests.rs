@@ -223,7 +223,8 @@ fn bubblewrap_argv_has_read_only_root_and_required_isolation_flags() {
     assert!(window_contains(&argv, &["--unshare-all"]));
     assert!(window_contains(&argv, &["--share-net"]));
     assert!(window_contains(&argv, &["--die-with-parent"]));
-    assert!(window_contains(&argv, &["--dev-bind", "/dev", "/dev"]));
+    assert!(window_contains(&argv, &["--dev", "/dev"]));
+    assert!(!window_contains(&argv, &["--dev-bind", "/dev", "/dev"]));
     assert!(window_contains(&argv, &["--proc", "/proc"]));
     assert!(window_contains(
         &argv,
@@ -234,6 +235,30 @@ fn bubblewrap_argv_has_read_only_root_and_required_isolation_flags() {
         "-lc".to_string(),
         "echo hi".to_string(),
     ]));
+}
+
+/// `--dev /dev` builds its own tmpfs, so its position is the whole contract:
+/// emitted before the read-only root bind, the root bind covers it again and
+/// the sandbox sees the host's device nodes and the host's shared `/dev/shm`
+/// instead of the private set.
+#[test]
+fn the_private_device_tree_is_mounted_after_every_bind() {
+    let fixture = Fixture::new();
+    let sandbox = fixture.sandbox(Posture::Bubblewrap);
+    let argv = sandbox.argv("true");
+
+    let device_index = argv
+        .windows(2)
+        .position(|window| window == ["--dev", "/dev"])
+        .expect("--dev /dev");
+    let binds_after_device = argv[device_index..]
+        .windows(2)
+        .filter(|window| matches!(window[0].as_str(), "--ro-bind" | "--bind"))
+        .count();
+    assert_eq!(
+        binds_after_device, 0,
+        "a bind after --dev /dev can shadow the private device tree: {argv:?}"
+    );
 }
 
 #[test]

@@ -1304,8 +1304,13 @@ fn bubblewrap_prefix(
         push(&mut args, "--share-net");
     }
     push(&mut args, "--die-with-parent");
-    push(&mut args, "--dev-bind");
-    push(&mut args, "/dev");
+    // A minimal private device tree, ordered after every bind above so nothing
+    // shadows it. Mounting it earlier lets the read-only root bind cover it
+    // again: `/dev/null` then comes back owned by an unmapped id, so every write
+    // to it fails, and the host's own `/dev/kmsg` reappears. The host set is a
+    // kernel-log side channel, and its `/dev/shm` is a host tmpfs a sandboxed
+    // process can write to and the host can read back.
+    push(&mut args, "--dev");
     push(&mut args, "/dev");
     push(&mut args, "--proc");
     push(&mut args, "/proc");
