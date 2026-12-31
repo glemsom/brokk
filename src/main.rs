@@ -1,14 +1,15 @@
 //! Brokk command-line entry point.
 
+use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, RwLock};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 
-use brokk::config::Config;
+use brokk::config::{Config, WireFormat};
 use brokk::ctl::{
     cli, client, CompactCtl, CompactRequest, CtlArgs, CtlErrorKind, CtlHandler, CtlServer, HostCtl,
     SkillCtl,
@@ -16,7 +17,8 @@ use brokk::ctl::{
 use brokk::instructions;
 use brokk::mcp::{McpArgs, McpCtl, McpManager};
 use brokk::sandbox::{Posture, Sandbox};
-use brokk::session::Session;
+use brokk::session::{Session, SessionMeta, TranscriptEvent};
+use brokk::sessions::{self, SessionInspection, VerifyIssue};
 use brokk::skills::SkillLoader;
 use brokk::subagent::{CtlHandlerFactory, SubagentCtl, SubagentManager, SubagentManagerParams};
 use brokk::tui::{self, SkillInvocation, TuiDeps};
@@ -50,6 +52,36 @@ enum Command {
     Ctl(CtlArgs),
     /// Call MCP tools through the running session.
     Mcp(McpArgs),
+    /// Inspect recorded sessions (list, show, verify).
+    Sessions(SessionsArgs),
+}
+
+#[derive(Debug, Args)]
+struct SessionsArgs {
+    /// Sessions directory (default: $XDG_STATE_HOME/brokk/sessions).
+    #[arg(long, value_name = "DIR", global = true)]
+    root: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: SessionsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionsCommand {
+    /// List sessions, newest first.
+    List,
+    /// Show session metadata, transcript events, and verification findings.
+    Show {
+        /// Session directory, full UUID, or unique UUID prefix.
+        #[arg(value_name = "SESSION")]
+        selector: String,
+    },
+    /// Verify metadata and tool-call pairing for one session.
+    Verify {
+        /// Session directory, full UUID, or unique UUID prefix.
+        #[arg(value_name = "SESSION")]
+        selector: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -63,8 +95,392 @@ fn main() -> ExitCode {
     match cli.command {
         Some(Command::Ctl(args)) => run_ctl(args),
         Some(Command::Mcp(args)) => run_mcp(args),
+        Some(Command::Sessions(args)) => run_sessions(args),
         None => run(cli),
     }
+}
+
+fn run_sessions(args: SessionsArgs) -> ExitCode {
+    let root = args.root.unwrap_or_else(sessions::default_root);
+    match args.command {
+        SessionsCommand::List => run_sessions_list(&root),
+        SessionsCommand::Show { selector } => run_sessions_show(&root, &selector),
+        SessionsCommand::Verify { selector } => run_sessions_verify(&root, &selector),
+    }
+}
+
+fn run_sessions_list(root: &Path) -> ExitCode {
+    let summaries = match sessions::list_sessions(root) {
+        Ok(summaries) => summaries,
+        Err(error) => {
+            eprintln!("brokk sessions: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if summaries.is_empty() {
+        println!("no sessions found");
+        return ExitCode::SUCCESS;
+    }
+
+    println!(
+        "{:<36}  {:<24}  {:>6}  {:<30}  PARENT",
+        "ID", "CREATED", "EVENTS", "WORKSPACE"
+    );
+    for summary in summaries {
+        let meta = summary.meta.as_ref();
+        let created = meta
+            .map(|meta| meta.created_at.as_str())
+            .filter(|created| !created.is_empty())
+            .unwrap_or("-");
+        let workspace = meta
+            .and_then(|meta| meta.workspace.as_deref())
+            .unwrap_or("-");
+        let parent = meta
+            .and_then(|meta| meta.parent_session_id.as_deref())
+            .unwrap_or("-");
+        println!(
+            "{:<36}  {:<24}  {:>6}  {:<30}  {}",
+            summary.id, created, summary.event_count, workspace, parent
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_sessions_show(root: &Path, selector: &str) -> ExitCode {
+    let dir = match sessions::resolve_session(root, selector) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("brokk sessions: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let inspection = match sessions::inspect_session(&dir) {
+        Ok(inspection) => inspection,
+        Err(error) => {
+            eprintln!("brokk sessions: {error}");
+            return ExitCode::from(1);
+        }
+    };
+
+    print_session_metadata(&inspection.dir, inspection.meta.as_ref());
+    for event in &inspection.events {
+        print!("{}", render_event(event));
+    }
+    if !inspection.malformed.is_empty() {
+        println!("Malformed lines: {}", inspection.malformed.len());
+        for line in &inspection.malformed {
+            println!("  line {}: {}", line.line, line.error);
+        }
+    }
+    if inspection.issues.is_empty() {
+        println!(
+            "Verify: OK ({} events, {} tool calls)",
+            inspection.event_count,
+            tool_call_count(&inspection)
+        );
+    } else {
+        println!("Verify issues: {}", inspection.issues.len());
+        for issue in &inspection.issues {
+            println!("  {}", format_issue(issue));
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_sessions_verify(root: &Path, selector: &str) -> ExitCode {
+    let dir = match sessions::resolve_session(root, selector) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("brokk sessions: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let inspection = match sessions::inspect_session(&dir) {
+        Ok(inspection) => inspection,
+        Err(error) => {
+            eprintln!("brokk sessions: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if inspection.is_clean() {
+        println!(
+            "OK {}: {} events, {} tool calls",
+            session_id(&inspection.dir, inspection.meta.as_ref()),
+            inspection.event_count,
+            tool_call_count(&inspection)
+        );
+        ExitCode::SUCCESS
+    } else {
+        for issue in &inspection.issues {
+            println!("{}", format_issue(issue));
+        }
+        ExitCode::from(1)
+    }
+}
+
+fn session_id(dir: &Path, meta: Option<&SessionMeta>) -> String {
+    meta.map(|meta| meta.session_id.clone())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("session")
+                .to_string()
+        })
+}
+
+fn print_session_metadata(dir: &Path, meta: Option<&SessionMeta>) {
+    println!("Session: {}", session_id(dir, meta));
+    println!("Dir: {}", dir.display());
+    let Some(meta) = meta else {
+        println!("Metadata: unavailable");
+        return;
+    };
+    println!("Schema version: {}", meta.schema_version);
+    println!("Brokk version: {}", meta.brokk_version);
+    println!("Created: {}", meta.created_at);
+    println!("Workspace: {}", meta.workspace.as_deref().unwrap_or("-"));
+    println!(
+        "Parent session id: {}",
+        meta.parent_session_id.as_deref().unwrap_or("-")
+    );
+    println!(
+        "Parent session dir: {}",
+        meta.parent_session_dir.as_deref().unwrap_or("-")
+    );
+    if let Some(config) = &meta.config {
+        println!(
+            "Provider: {} model={} wire_format={}",
+            config.provider.name,
+            config.provider.model,
+            wire_format_name(config.provider.wire_format)
+        );
+    } else {
+        println!("Provider: -");
+    }
+}
+
+fn wire_format_name(wire_format: WireFormat) -> &'static str {
+    match wire_format {
+        WireFormat::Chat => "chat",
+        WireFormat::Responses => "responses",
+    }
+}
+
+fn tool_call_count(inspection: &SessionInspection) -> usize {
+    inspection
+        .events
+        .iter()
+        .filter(|event| matches!(event, TranscriptEvent::ToolCall { .. }))
+        .count()
+}
+
+fn format_issue(issue: &VerifyIssue) -> String {
+    match &issue.call_id {
+        Some(call_id) => format!("{} (call_id={call_id}): {}", issue.code, issue.message),
+        None => format!("{}: {}", issue.code, issue.message),
+    }
+}
+
+fn event_header(turn: u64, ts: &str, kind: &str) -> String {
+    format!("[turn {turn}] {ts} {kind}\n")
+}
+
+fn push_indented(out: &mut String, prefix: &str, text: &str) {
+    if text.is_empty() {
+        let _ = writeln!(out, "{prefix}<empty>");
+        return;
+    }
+    for line in text.lines() {
+        let _ = writeln!(out, "{prefix}{line}");
+    }
+}
+
+fn render_event(event: &TranscriptEvent) -> String {
+    let mut out = String::new();
+    match event {
+        TranscriptEvent::UserMessage { ts, turn, content } => {
+            out.push_str(&event_header(*turn, ts, "user_message"));
+            push_indented(&mut out, "  ", content);
+        }
+        TranscriptEvent::AssistantMessage {
+            ts,
+            turn,
+            content,
+            tool_calls,
+        } => {
+            out.push_str(&event_header(*turn, ts, "assistant_message"));
+            if !content.is_empty() || tool_calls.is_empty() {
+                push_indented(&mut out, "  ", content);
+            }
+            for call in tool_calls {
+                let _ = writeln!(
+                    out,
+                    "  requested_tool_call: call_id={} name={}",
+                    call.call_id, call.name
+                );
+                let _ = writeln!(out, "    arguments:");
+                push_indented(&mut out, "      ", &call.arguments);
+            }
+        }
+        TranscriptEvent::Round {
+            ts,
+            turn,
+            model,
+            provider,
+            wire_format,
+            message_count,
+            tool_count,
+            context_estimate,
+            usage,
+            retry_attempt,
+            outcome,
+            duration_ms,
+        } => {
+            out.push_str(&event_header(*turn, ts, "round"));
+            let _ = writeln!(
+                out,
+                "  model={} provider={} wire_format={} messages={} tools={} context_estimate={} retry_attempt={} outcome={} duration_ms={}",
+                model,
+                provider,
+                wire_format_name(*wire_format),
+                message_count,
+                tool_count,
+                context_estimate,
+                retry_attempt,
+                outcome,
+                duration_ms
+            );
+            match usage {
+                Some(usage) => {
+                    let cached = usage
+                        .cached_tokens
+                        .map_or_else(|| "-".to_string(), |tokens| tokens.to_string());
+                    let _ = writeln!(
+                        out,
+                        "  usage: input_tokens={} output_tokens={} cached_tokens={}",
+                        usage.input_tokens, usage.output_tokens, cached
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "  usage: -");
+                }
+            }
+        }
+        TranscriptEvent::ToolCall {
+            ts,
+            turn,
+            call_id,
+            command,
+            description,
+            timeout_secs,
+        } => {
+            out.push_str(&event_header(*turn, ts, "tool_call"));
+            let _ = writeln!(out, "  call_id={call_id} timeout_secs={timeout_secs}");
+            let _ = writeln!(out, "  description={description}");
+            let _ = writeln!(out, "  command:");
+            push_indented(&mut out, "    ", command);
+        }
+        TranscriptEvent::ToolResult {
+            ts,
+            turn,
+            call_id,
+            exit_code,
+            output,
+            inline,
+            path,
+            bytes,
+            lines,
+            truncated,
+            elapsed_secs,
+        } => {
+            out.push_str(&event_header(*turn, ts, "tool_result"));
+            let exit_code = exit_code.map_or_else(|| "-".to_string(), |code| code.to_string());
+            let _ = writeln!(
+                out,
+                "  call_id={call_id} exit_code={exit_code} inline={inline} bytes={bytes} lines={lines} truncated={truncated} elapsed_secs={elapsed_secs}"
+            );
+            let _ = writeln!(out, "  path={}", path.as_deref().unwrap_or("-"));
+            if *inline || path.is_none() {
+                let _ = writeln!(out, "  output:");
+                push_indented(&mut out, "    ", output);
+            }
+        }
+        TranscriptEvent::SkillInvoked {
+            ts,
+            turn,
+            name,
+            path,
+            source,
+            bytes,
+        } => {
+            out.push_str(&event_header(*turn, ts, "skill_invoked"));
+            let _ = writeln!(out, "  name={name} source={source} bytes={bytes}");
+            let _ = writeln!(out, "  path={path}");
+        }
+        TranscriptEvent::Attachment {
+            ts,
+            turn,
+            id,
+            mime,
+            bytes,
+            width,
+            height,
+            path,
+            origin,
+        } => {
+            out.push_str(&event_header(*turn, ts, "attachment"));
+            let _ = writeln!(
+                out,
+                "  id={id} mime={mime} bytes={bytes} width={width} height={height} origin={origin}"
+            );
+            let _ = writeln!(out, "  path={path}");
+        }
+        TranscriptEvent::Error { ts, turn, message } => {
+            out.push_str(&event_header(*turn, ts, "error"));
+            push_indented(&mut out, "  ", message);
+        }
+        TranscriptEvent::Notice { ts, turn, message } => {
+            out.push_str(&event_header(*turn, ts, "notice"));
+            push_indented(&mut out, "  ", message);
+        }
+        TranscriptEvent::ContextEditLoaded { ts, turn, messages } => {
+            out.push_str(&event_header(*turn, ts, "context_edit_loaded"));
+            let _ = writeln!(out, "  messages={messages}");
+        }
+        TranscriptEvent::ContextEditRejected { ts, turn, reason } => {
+            out.push_str(&event_header(*turn, ts, "context_edit_rejected"));
+            let _ = writeln!(out, "  reason:");
+            push_indented(&mut out, "    ", reason);
+        }
+        TranscriptEvent::ContextEditReverted { ts, turn, reason } => {
+            out.push_str(&event_header(*turn, ts, "context_edit_reverted"));
+            let _ = writeln!(out, "  reason:");
+            push_indented(&mut out, "    ", reason);
+        }
+        TranscriptEvent::ContextRestored { ts, turn, reason } => {
+            out.push_str(&event_header(*turn, ts, "context_restored"));
+            let _ = writeln!(out, "  reason:");
+            push_indented(&mut out, "    ", reason);
+        }
+        TranscriptEvent::ContextCompacted {
+            ts,
+            turn,
+            archive,
+            summary_input_tokens,
+            summary_output_tokens,
+            summary_cached_tokens,
+        } => {
+            out.push_str(&event_header(*turn, ts, "context_compacted"));
+            let cached =
+                summary_cached_tokens.map_or_else(|| "-".to_string(), |tokens| tokens.to_string());
+            let _ = writeln!(
+                out,
+                "  archive={archive} summary_input_tokens={summary_input_tokens} summary_output_tokens={summary_output_tokens} summary_cached_tokens={cached}"
+            );
+        }
+    }
+    out
 }
 
 /// `brokk ctl`: a stateless client. It deliberately loads no config and
@@ -258,6 +674,14 @@ fn run(cli: Cli) -> ExitCode {
     let mut config = config;
     if cli.ssh_agent {
         config.sandbox.forward_ssh_agent = true;
+    }
+    // Metadata is observability, not the source of truth: a write failure must
+    // never abort startup.
+    if let Err(error) = session.update_meta(|meta| {
+        meta.workspace = Some(workspace.display().to_string());
+        meta.config = Some(config.clone());
+    }) {
+        tracing::warn!(%error, "failed to record main session metadata");
     }
     let posture = if cli.yolo_unsafe {
         Posture::Unsafe

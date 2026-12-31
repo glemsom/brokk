@@ -28,7 +28,7 @@ use crate::provider::{
     ProviderRequest, Role, ToolCall, Usage, UsagePurpose,
 };
 use crate::sandbox::Sandbox;
-use crate::session::{Session, TranscriptEvent};
+use crate::session::{Session, TranscriptEvent, TranscriptToolCall, TranscriptUsage};
 use crate::stream_collector::{
     collect_stream, CollectedStream, CollectorMode, RoundEnd, StreamSink,
 };
@@ -214,6 +214,10 @@ impl RuntimeCore {
     pub(crate) fn update_session(&mut self, sandbox: Arc<Sandbox>, system_prompt: String) {
         self.set_system_prompt(system_prompt);
         self.params.sandbox = sandbox;
+    }
+
+    pub(crate) fn session(&self) -> Session {
+        self.params.session.clone()
     }
 
     pub(crate) fn history(&self) -> Vec<ChatMessage> {
@@ -458,6 +462,9 @@ struct TurnLoopState {
     /// Consecutive transient-failure retries for the current provider round;
     /// resets as soon as one round completes successfully.
     transient_attempts: u32,
+    /// Retry index of the current round shape, recorded on each `Round` event
+    /// as `retry_attempt`; reset when the loop advances to a new round.
+    round_attempt: u32,
 }
 
 impl TurnLoopState {
@@ -466,6 +473,7 @@ impl TurnLoopState {
             retry: LoopRetry::None,
             threshold_compaction_tried: false,
             transient_attempts: 0,
+            round_attempt: 0,
         }
     }
 
@@ -730,7 +738,11 @@ impl TurnEngine {
                 tools: vec![bash::tool().clone()],
                 reasoning_effort: provider_config.reasoning_effort,
             };
+            let message_count = request.messages.len() as u64;
+            let tool_count = request.tools.len() as u64;
+            let retry_attempt = loop_state.round_attempt;
 
+            let round_started = Instant::now();
             let CollectedStream {
                 text,
                 calls,
@@ -749,6 +761,29 @@ impl TurnEngine {
                 )
                 .await
             };
+            let duration_ms = round_started.elapsed().as_millis() as u64;
+            let outcome = match &end {
+                RoundEnd::Completed => "completed",
+                RoundEnd::Interrupted => "interrupted",
+                RoundEnd::Failed { .. } => "failed",
+            };
+            let transcript_usage = usage.map(|usage| TranscriptUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cached_tokens: usage.cached_tokens,
+            });
+            self.params.session.record_or_warn(&TranscriptEvent::round(
+                &model,
+                provider.name(),
+                provider.wire_format(),
+                message_count,
+                tool_count,
+                estimate as u64,
+                transcript_usage,
+                retry_attempt,
+                outcome,
+                duration_ms,
+            ));
 
             if let RoundEnd::Failed { message, .. } = &end {
                 let mut tried = failure::TriedRules::default();
@@ -825,6 +860,7 @@ impl TurnEngine {
                     }
                 }
                 if loop_state.same_turn() {
+                    loop_state.round_attempt += 1;
                     continue;
                 }
             }
@@ -847,6 +883,7 @@ impl TurnEngine {
                 Ok(RoundDisposition::Continue) => {
                     loop_state.threshold_compaction_tried = false;
                     loop_state.transient_attempts = 0;
+                    loop_state.round_attempt = 0;
                 }
                 Ok(RoundDisposition::Done) => return Ok(()),
                 Err(message) => return Err(message),
@@ -1109,7 +1146,7 @@ fn plan_segment_commit(text: &str, interrupted: bool, calls: &[ToolCall]) -> Opt
         content,
         complete_text: text.to_string(),
         calls: calls.to_vec(),
-        record_transcript: has_text || interrupted,
+        record_transcript: has_text || interrupted || !calls.is_empty(),
         announce_complete: has_text,
         notice_interrupted: interrupted,
     })
@@ -1137,6 +1174,14 @@ impl SegmentCommitter<'_> {
             announce_complete,
             notice_interrupted,
         } = plan;
+        let transcript_calls: Vec<TranscriptToolCall> = calls
+            .iter()
+            .map(|call| TranscriptToolCall {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            })
+            .collect();
         {
             let mut state = lock_agent_state(self.state);
             state
@@ -1144,11 +1189,16 @@ impl SegmentCommitter<'_> {
                 .commit_assistant_segment(content.clone(), calls);
         }
         // The transcript records every committed segment, including an
-        // interruption with no text (its marker is the whole record). The UI
-        // is only told about text that was actually said.
+        // interruption with no text (its marker is the whole record) and a
+        // tool-call-only segment (requested calls are negative evidence if no
+        // tool_call row follows). The UI is only told about text that was
+        // actually said.
         if record_transcript {
             self.session
-                .record_or_warn(&TranscriptEvent::assistant_message(&content));
+                .record_or_warn(&TranscriptEvent::assistant_message_with_calls(
+                    &content,
+                    transcript_calls,
+                ));
         }
         if announce_complete {
             let _ = self
@@ -2180,7 +2230,7 @@ mod tests {
                 text: "",
                 interrupted: false,
                 calls: call(),
-                expected: Some(("", false, false, false)),
+                expected: Some(("", true, false, false)),
             },
         ];
         for case in cases {

@@ -9529,6 +9529,50 @@ fn rejected_follow_up_keeps_the_deferral_and_cancelled_marker() {
     assert!(!app.tabs[1].transcript_snapshot().is_running());
 }
 
+#[tokio::test]
+async fn subagent_attachment_is_recorded_in_the_subagent_transcript() {
+    let provider = ScriptedProvider::new();
+    let mut deps = fixed_deps();
+    deps.provider_factory = {
+        let provider = provider.clone();
+        Arc::new(move |_, _| Ok(provider.clone() as Arc<dyn Provider>))
+    };
+    let mut app = App::new(deps);
+    let info = subagent_info(&app, "job-attach", "attachment worker");
+    let session_dir = info.session_dir.clone();
+    app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+    let id = app.tabs[1].id;
+    let attachment = test_attachment(&app, "subagent-follow-up", 6, 4);
+    provider.release.notify_one();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(TabId, AgentEvent)>();
+
+    app.start_turn_in_with_attachments(id, "look".to_string(), vec![attachment], &tx)
+        .unwrap();
+
+    while let Some((event_id, event)) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("subagent turn timed out")
+    {
+        let done = matches!(event, AgentEvent::Done);
+        app.apply_agent_event(event_id, event);
+        if done {
+            break;
+        }
+    }
+
+    let child_transcript = std::fs::read_to_string(session_dir.join("transcript.jsonl")).unwrap();
+    assert!(
+        child_transcript.contains("\"type\":\"attachment\""),
+        "{child_transcript}"
+    );
+    let main_transcript =
+        std::fs::read_to_string(app.deps.session.transcript_path()).unwrap_or_default();
+    assert!(
+        !main_transcript.contains("\"type\":\"attachment\""),
+        "main transcript must not receive a subagent attachment: {main_transcript}"
+    );
+}
+
 #[test]
 fn auto_close_stays_silent_for_successful_subagents() {
     let mut app = sample_app();

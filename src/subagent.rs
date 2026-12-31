@@ -261,6 +261,29 @@ impl SubagentManager {
         }
         .map_err(|error| CtlError::method(format!("cannot create subagent session: {error}")))?;
 
+        // Link the child to its parent session when the parent directory
+        // basename is a session UUID. The config snapshot is frozen at spawn,
+        // matching the rest of the job's settings. Metadata is observability:
+        // failures warn and never fail the spawn.
+        let parent_session_id = self
+            .params
+            .parent_session_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| uuid::Uuid::parse_str(name).ok())
+            .map(|id| id.to_string());
+        let parent_session_dir = self.params.parent_session_dir.display().to_string();
+        let workspace = self.params.workspace.display().to_string();
+        let metadata_config = config.clone();
+        if let Err(error) = session.update_meta(|meta| {
+            meta.workspace = Some(workspace);
+            meta.parent_session_id = parent_session_id;
+            meta.parent_session_dir = Some(parent_session_dir);
+            meta.config = Some(metadata_config);
+        }) {
+            tracing::warn!(%error, "failed to record subagent session metadata");
+        }
+
         // The `/tmp` mount source is the parent's scratch dir, not the subagent's
         // own session: the main agent and its subagents hand files to each other
         // through one tree. The subagent's `$TMPDIR` is its own

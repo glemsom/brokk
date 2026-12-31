@@ -205,6 +205,11 @@ impl AgentRuntime {
         self.core.history()
     }
 
+    /// The session this runtime records into (its own for a subagent tab).
+    pub fn session(&self) -> Session {
+        self.core.session()
+    }
+
     pub fn turns_used(&self) -> u32 {
         self.core.turns_used()
     }

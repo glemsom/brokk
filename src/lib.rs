@@ -22,6 +22,7 @@ pub mod provenance;
 pub mod provider;
 pub mod sandbox;
 pub mod session;
+pub mod sessions;
 pub mod skills;
 mod stream_collector;
 pub mod subagent;

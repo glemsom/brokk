@@ -14,6 +14,8 @@
 //! - `context.codec.json` — sidecar metadata naming the codec that wrote it
 //! - `context.archive-<id>.json` — archived context snapshots (adopted rewrites and last-resort compaction)
 //! - `skills.json` — skill identities already activated in this session
+//! - `session.json` — schema-versioned session metadata (workspace, config
+//!   snapshot, parent/child linkage); observability, never the source of truth
 //!
 //! Every transcript line carries the `turn` it belongs to, so "what happened on
 //! turn N" is a filter rather than an inference over interleaved events.
@@ -31,6 +33,12 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 
 pub const SKILL_ACTIVATIONS_FILE: &str = "skills.json";
+
+/// Sidecar metadata file written beside the transcript.
+pub const SESSION_META_FILE: &str = "session.json";
+
+/// Current [`SessionMeta`] schema version.
+pub const SESSION_SCHEMA_VERSION: u32 = 1;
 
 /// Basename of the directory bound at the sandbox's `/tmp`.
 pub const TMP_DIR_NAME: &str = "tmp";
@@ -126,6 +134,45 @@ impl SkillActivations {
     }
 }
 
+/// Schema-versioned metadata describing one session, stored in
+/// `<session>/session.json`.
+///
+/// The snapshot is observability, not the source of truth: a missing or
+/// malformed file never prevents a session from opening or running. The
+/// embedded [`Config`] holds no secrets (provider keys are referenced only by
+/// environment-variable name via `api_key_env`), so the snapshot is safe to
+/// keep beside the transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub schema_version: u32,
+    pub brokk_version: String,
+    pub session_id: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub parent_session_dir: Option<String>,
+    #[serde(default)]
+    pub config: Option<crate::config::Config>,
+}
+
+impl SessionMeta {
+    fn initial(id: Uuid, created_at: &str) -> Self {
+        Self {
+            schema_version: SESSION_SCHEMA_VERSION,
+            brokk_version: env!("CARGO_PKG_VERSION").to_string(),
+            session_id: id.to_string(),
+            created_at: created_at.to_string(),
+            workspace: None,
+            parent_session_id: None,
+            parent_session_dir: None,
+            config: None,
+        }
+    }
+}
+
 /// A single Brokk run: a time-ordered id plus its state directory.
 ///
 /// Cheap to clone; transcripts are appended with `O_APPEND` per record, so
@@ -135,6 +182,9 @@ impl SkillActivations {
 pub struct Session {
     id: Uuid,
     dir: PathBuf,
+    /// Creation timestamp carried into metadata defaults. Legacy session
+    /// directories without `session.json` have an empty value.
+    created_at: String,
     skill_activations: SkillActivations,
     turns: Arc<TurnTracker>,
 }
@@ -168,19 +218,23 @@ impl Session {
     }
 
     /// The session lives at `<root>/<uuid-v7>/`; `output/` and `tmp/` are
-    /// created eagerly.
+    /// created eagerly along with the initial metadata sidecar.
     pub fn create_in(root: &Path) -> Result<Self> {
         let id = Uuid::now_v7();
         let dir = root.join(id.to_string());
         std::fs::create_dir_all(dir.join("output"))?;
         std::fs::create_dir_all(dir.join(TMP_DIR_NAME))?;
+        let created_at = now();
         let skill_activations = SkillActivations::load(dir.join(SKILL_ACTIVATIONS_FILE));
-        Ok(Self {
+        let session = Self {
             id,
             dir,
+            created_at: created_at.clone(),
             skill_activations,
             turns: Arc::new(TurnTracker::default()),
-        })
+        };
+        session.write_meta(&SessionMeta::initial(id, &created_at))?;
+        Ok(session)
     }
 
     /// Session id (UUID v7, time ordered).
@@ -233,6 +287,59 @@ impl Session {
         self.dir.join(format!("context.archive-{id}.json"))
     }
 
+    /// Path of the session metadata sidecar (`<dir>/session.json`).
+    pub fn meta_path(&self) -> PathBuf {
+        self.dir.join(SESSION_META_FILE)
+    }
+
+    /// Reads this session's metadata. Returns `Ok(None)` when the sidecar is
+    /// missing (e.g. a legacy session directory) and an error when it exists
+    /// but cannot be read or parsed.
+    pub fn read_meta(&self) -> Result<Option<SessionMeta>> {
+        Self::read_meta_in(&self.dir)
+    }
+
+    /// Reads metadata from an arbitrary session directory. Returns `Ok(None)`
+    /// when `session.json` is missing and an error when it is malformed; callers
+    /// that only need best-effort observability can warn and treat an error as
+    /// absent.
+    pub fn read_meta_in(dir: &Path) -> Result<Option<SessionMeta>> {
+        let path = dir.join(SESSION_META_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let meta = serde_json::from_slice(&bytes).map_err(|source| {
+            Error::other(format!(
+                "invalid session metadata at {}: {source}",
+                path.display()
+            ))
+        })?;
+        Ok(Some(meta))
+    }
+
+    /// Atomically writes `meta` to `<dir>/session.json`.
+    pub fn write_meta(&self, meta: &SessionMeta) -> Result<()> {
+        let mut bytes = serde_json::to_vec_pretty(meta).map_err(|source| {
+            Error::other(format!("failed to serialize session metadata: {source}"))
+        })?;
+        bytes.push(b'\n');
+        atomic_write(&self.meta_path(), &bytes)?;
+        Ok(())
+    }
+
+    /// Reads the existing sidecar (or builds initial metadata for a legacy
+    /// directory), applies `f`, and writes it back atomically.
+    pub fn update_meta(&self, f: impl FnOnce(&mut SessionMeta)) -> Result<()> {
+        let mut meta = match self.read_meta()? {
+            Some(meta) => meta,
+            None => SessionMeta::initial(self.id, &self.created_at),
+        };
+        f(&mut meta);
+        self.write_meta(&meta)
+    }
+
     /// The session's activation set, shared with every clone.
     pub fn skill_activations(&self) -> &SkillActivations {
         &self.skill_activations
@@ -270,11 +377,27 @@ impl Session {
             ))
         })?;
         let skill_activations = SkillActivations::load(dir.join(SKILL_ACTIVATIONS_FILE));
+        let meta = match Self::read_meta_in(dir) {
+            Ok(meta) => meta,
+            Err(error) => {
+                tracing::warn!(
+                    path = %dir.join(SESSION_META_FILE).display(),
+                    %error,
+                    "ignoring malformed session metadata on open"
+                );
+                None
+            }
+        };
+        let created_at = meta.map(|meta| meta.created_at).unwrap_or_default();
+        let next_turn = resume_next_turn(&dir.join("transcript.jsonl"));
         Ok(Self {
             id,
             dir: dir.to_path_buf(),
+            created_at,
             skill_activations,
-            turns: Arc::new(TurnTracker::default()),
+            turns: Arc::new(TurnTracker {
+                next: AtomicU64::new(next_turn),
+            }),
         })
     }
 
@@ -315,6 +438,23 @@ impl Session {
     }
 }
 
+/// One tool call requested by the model on an assistant message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Provider-reported token usage for one round trip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+}
+
 /// One self-describing transcript line, tagged with `"type"`.
 ///
 /// Every variant carries `turn`, the index of the turn it belongs to, stamped
@@ -335,6 +475,26 @@ pub enum TranscriptEvent {
         #[serde(default)]
         turn: u64,
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_calls: Vec<TranscriptToolCall>,
+    },
+    /// One actual provider request and its outcome.
+    Round {
+        ts: String,
+        #[serde(default)]
+        turn: u64,
+        model: String,
+        provider: String,
+        wire_format: crate::config::WireFormat,
+        message_count: u64,
+        tool_count: u64,
+        context_estimate: u64,
+        #[serde(default)]
+        usage: Option<TranscriptUsage>,
+        retry_attempt: u32,
+        /// `"completed"`, `"interrupted"`, or `"failed"`.
+        outcome: String,
+        duration_ms: u64,
     },
     /// A `bash` tool call issued by the model.
     ToolCall {
@@ -465,6 +625,7 @@ impl TranscriptEvent {
         let slot = match self {
             Self::UserMessage { turn, .. }
             | Self::AssistantMessage { turn, .. }
+            | Self::Round { turn, .. }
             | Self::ToolCall { turn, .. }
             | Self::ToolResult { turn, .. }
             | Self::SkillInvoked { turn, .. }
@@ -493,6 +654,48 @@ impl TranscriptEvent {
             ts: now(),
             turn: 0,
             content: content.into(),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    pub fn assistant_message_with_calls(
+        content: impl Into<String>,
+        tool_calls: Vec<TranscriptToolCall>,
+    ) -> Self {
+        Self::AssistantMessage {
+            ts: now(),
+            turn: 0,
+            content: content.into(),
+            tool_calls,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn round(
+        model: impl Into<String>,
+        provider: impl Into<String>,
+        wire_format: crate::config::WireFormat,
+        message_count: u64,
+        tool_count: u64,
+        context_estimate: u64,
+        usage: Option<TranscriptUsage>,
+        retry_attempt: u32,
+        outcome: impl Into<String>,
+        duration_ms: u64,
+    ) -> Self {
+        Self::Round {
+            ts: now(),
+            turn: 0,
+            model: model.into(),
+            provider: provider.into(),
+            wire_format,
+            message_count,
+            tool_count,
+            context_estimate,
+            usage,
+            retry_attempt,
+            outcome: outcome.into(),
+            duration_ms,
         }
     }
 
@@ -648,9 +851,50 @@ fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// Writes `bytes` to `path` via a sibling temp file and rename.
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("session");
+    let temp = parent.join(format!(".{name}.tmp-{}", Uuid::now_v7()));
+    let result = (|| {
+        std::fs::write(&temp, bytes)?;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// The next turn index after the highest `turn` present in an existing
+/// transcript. Missing files, malformed lines, and lines without a `turn`
+/// field do not contribute a new index; absent any lines the result is `0`.
+fn resume_next_turn(transcript: &Path) -> u64 {
+    let Ok(contents) = std::fs::read_to_string(transcript) else {
+        return 0;
+    };
+    let mut max_turn: Option<u64> = None;
+    for line in contents.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let turn = value
+            .get("turn")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        max_turn = Some(max_turn.map_or(turn, |max| max.max(turn)));
+    }
+    max_turn.map_or(0, |max| max + 1)
+}
+
 /// Returns the sessions root: `$XDG_STATE_HOME/brokk/sessions` (or
 /// `~/.local/state/brokk/sessions`).
-fn sessions_root() -> PathBuf {
+pub fn sessions_root() -> PathBuf {
     let state = dirs::state_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join(".local/state")))
         .unwrap_or_else(|| PathBuf::from(".local/state"));
@@ -878,6 +1122,36 @@ mod tests {
                 TranscriptEvent::assistant_message("assistant text"),
             ),
             (
+                "assistant_message",
+                TranscriptEvent::assistant_message_with_calls(
+                    "calling bash",
+                    vec![TranscriptToolCall {
+                        call_id: "call-1".to_string(),
+                        name: "bash".to_string(),
+                        arguments: r#"{"command":"echo hi"}"#.to_string(),
+                    }],
+                ),
+            ),
+            (
+                "round",
+                TranscriptEvent::round(
+                    "model-1",
+                    "provider-1",
+                    crate::config::WireFormat::Chat,
+                    4,
+                    1,
+                    120,
+                    Some(TranscriptUsage {
+                        input_tokens: 100,
+                        output_tokens: 20,
+                        cached_tokens: Some(30),
+                    }),
+                    0,
+                    "completed",
+                    42,
+                ),
+            ),
+            (
                 "tool_call",
                 TranscriptEvent::tool_call("call-1", "echo hi", "Print greeting", 120),
             ),
@@ -960,6 +1234,26 @@ mod tests {
         let events = [
             TranscriptEvent::user_message("u"),
             TranscriptEvent::assistant_message("a"),
+            TranscriptEvent::assistant_message_with_calls(
+                "",
+                vec![TranscriptToolCall {
+                    call_id: "id".to_string(),
+                    name: "bash".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+            ),
+            TranscriptEvent::round(
+                "m",
+                "p",
+                crate::config::WireFormat::Responses,
+                1,
+                1,
+                10,
+                None,
+                0,
+                "completed",
+                5,
+            ),
             TranscriptEvent::tool_call("id", "true", "", 1),
             TranscriptEvent::tool_result("id", None, "", false, None, 0, 0, false, 0.0),
             TranscriptEvent::skill_invoked("s", "/p", "workspace", 0),
@@ -1147,6 +1441,98 @@ mod tests {
     }
 
     #[test]
+    fn old_assistant_message_without_tool_calls_deserializes_with_empty_default() {
+        let line = r#"{"type":"assistant_message","ts":"2026-12-12T10:00:00.000Z","content":"hi"}"#;
+
+        let event: TranscriptEvent = serde_json::from_str(line).unwrap();
+
+        assert_eq!(
+            event,
+            TranscriptEvent::AssistantMessage {
+                ts: "2026-12-12T10:00:00.000Z".to_string(),
+                turn: 0,
+                content: "hi".to_string(),
+                tool_calls: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn assistant_message_tool_calls_round_trip_with_omitted_empty_field() {
+        let event = TranscriptEvent::assistant_message("plain");
+        let value = serde_json::to_value(&event).unwrap();
+        assert!(
+            value.get("tool_calls").is_none(),
+            "empty tool_calls stays omitted for old-line shape: {value}"
+        );
+
+        let calls = vec![TranscriptToolCall {
+            call_id: "call-1".to_string(),
+            name: "bash".to_string(),
+            arguments: r#"{"command":"pwd"}"#.to_string(),
+        }];
+        let event = TranscriptEvent::assistant_message_with_calls("", calls.clone());
+        let parsed: TranscriptEvent =
+            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        assert_eq!(parsed, event);
+        match parsed {
+            TranscriptEvent::AssistantMessage { tool_calls, .. } => {
+                assert_eq!(tool_calls, calls);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round_round_trips_and_missing_optional_fields_default() {
+        let event = TranscriptEvent::round(
+            "model-1",
+            "provider-1",
+            crate::config::WireFormat::Responses,
+            3,
+            1,
+            99,
+            Some(TranscriptUsage {
+                input_tokens: 10,
+                output_tokens: 4,
+                cached_tokens: None,
+            }),
+            2,
+            "failed",
+            17,
+        );
+        let json = serde_json::to_string(&event).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["type"], "round");
+        assert_eq!(value["wire_format"], "responses");
+        assert_eq!(value["retry_attempt"], 2);
+        assert_eq!(value["outcome"], "failed");
+        assert_eq!(value["duration_ms"], 17);
+        let parsed: TranscriptEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, event);
+
+        let old_line = r#"{"type":"round","ts":"2026-12-12T10:00:00.000Z","model":"m","provider":"p","wire_format":"chat","message_count":1,"tool_count":0,"context_estimate":5,"retry_attempt":0,"outcome":"completed","duration_ms":1}"#;
+        let parsed: TranscriptEvent = serde_json::from_str(old_line).unwrap();
+        assert_eq!(
+            parsed,
+            TranscriptEvent::Round {
+                ts: "2026-12-12T10:00:00.000Z".to_string(),
+                turn: 0,
+                model: "m".to_string(),
+                provider: "p".to_string(),
+                wire_format: crate::config::WireFormat::Chat,
+                message_count: 1,
+                tool_count: 0,
+                context_estimate: 5,
+                usage: None,
+                retry_attempt: 0,
+                outcome: "completed".to_string(),
+                duration_ms: 1,
+            }
+        );
+    }
+
+    #[test]
     fn attachment_metadata_is_recorded_without_image_bytes() {
         let root = tempfile::tempdir().unwrap();
         let session = Session::create_in(root.path()).unwrap();
@@ -1250,5 +1636,155 @@ mod tests {
         let second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
         assert_eq!(first["content"], "before reopen");
         assert_eq!(second["message"], "after reopen");
+    }
+
+    #[test]
+    fn create_writes_initial_metadata_sidecar() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+
+        assert_eq!(session.meta_path(), session.dir().join(SESSION_META_FILE));
+        let meta = session.read_meta().unwrap().expect("session.json exists");
+        assert_eq!(meta.schema_version, SESSION_SCHEMA_VERSION);
+        assert_eq!(meta.brokk_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(meta.session_id, session.id().to_string());
+        assert!(!meta.created_at.is_empty());
+        chrono::DateTime::parse_from_rfc3339(&meta.created_at).expect("created_at is RFC3339");
+        assert_eq!(meta.workspace, None);
+        assert_eq!(meta.parent_session_id, None);
+        assert_eq!(meta.parent_session_dir, None);
+        assert_eq!(meta.config, None);
+    }
+
+    #[test]
+    fn update_meta_enriches_metadata_and_survives_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let dir = session.dir().to_path_buf();
+        let created_at = session.read_meta().unwrap().unwrap().created_at;
+        let config = crate::config::Config::default();
+
+        session
+            .update_meta(|meta| {
+                meta.workspace = Some("/workspace".to_string());
+                meta.parent_session_id = Some("018f0a2c-1234-7abc-9def-0123456789ab".to_string());
+                meta.parent_session_dir = Some("/sessions/parent".to_string());
+                meta.config = Some(config.clone());
+            })
+            .unwrap();
+        drop(session);
+
+        let reopened = Session::open(&dir).unwrap();
+        let meta = reopened.read_meta().unwrap().unwrap();
+        assert_eq!(meta.schema_version, SESSION_SCHEMA_VERSION);
+        assert_eq!(meta.session_id, reopened.id().to_string());
+        assert_eq!(meta.created_at, created_at);
+        assert_eq!(meta.workspace.as_deref(), Some("/workspace"));
+        assert_eq!(
+            meta.parent_session_id.as_deref(),
+            Some("018f0a2c-1234-7abc-9def-0123456789ab")
+        );
+        assert_eq!(meta.parent_session_dir.as_deref(), Some("/sessions/parent"));
+        assert_eq!(meta.config, Some(config));
+
+        reopened
+            .update_meta(|meta| meta.workspace = Some("/other".to_string()))
+            .unwrap();
+        let meta = Session::open(&dir).unwrap().read_meta().unwrap().unwrap();
+        assert_eq!(meta.created_at, created_at, "update preserves prior fields");
+        assert_eq!(meta.workspace.as_deref(), Some("/other"));
+        assert_eq!(meta.parent_session_dir.as_deref(), Some("/sessions/parent"));
+    }
+
+    #[test]
+    fn missing_metadata_reads_none_and_legacy_session_opens() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let dir = session.dir().to_path_buf();
+        drop(session);
+        std::fs::remove_file(dir.join(SESSION_META_FILE)).unwrap();
+
+        assert_eq!(Session::read_meta_in(&dir).unwrap(), None);
+        let reopened = Session::open(&dir).unwrap();
+        assert_eq!(reopened.read_meta().unwrap(), None);
+        assert!(!reopened.skill_activations().is_active("none"));
+
+        reopened
+            .update_meta(|meta| meta.workspace = Some("/legacy".to_string()))
+            .unwrap();
+        let meta = reopened.read_meta().unwrap().unwrap();
+        assert_eq!(meta.session_id, reopened.id().to_string());
+        assert_eq!(meta.created_at, "");
+        assert_eq!(meta.workspace.as_deref(), Some("/legacy"));
+    }
+
+    #[test]
+    fn malformed_metadata_is_reported_by_reader_but_open_survives() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let dir = session.dir().to_path_buf();
+        drop(session);
+        std::fs::write(dir.join(SESSION_META_FILE), b"{not json").unwrap();
+
+        assert!(Session::read_meta_in(&dir).is_err());
+        let reopened = Session::open(&dir).unwrap();
+        assert!(reopened.read_meta().is_err());
+    }
+
+    #[test]
+    fn reopening_a_session_resumes_turn_numbering_from_the_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let dir = session.dir().to_path_buf();
+        assert_eq!(session.begin_turn(), 0);
+        session
+            .record(&TranscriptEvent::user_message("turn zero"))
+            .unwrap();
+        assert_eq!(session.begin_turn(), 1);
+        session
+            .record(&TranscriptEvent::user_message("turn one"))
+            .unwrap();
+        drop(session);
+
+        let reopened = Session::open(&dir).unwrap();
+        assert_eq!(reopened.begin_turn(), 2);
+        reopened
+            .record(&TranscriptEvent::user_message("turn two"))
+            .unwrap();
+        assert_eq!(recorded_turns(&reopened), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn resume_turn_skips_malformed_lines_and_handles_legacy_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let dir = session.dir().to_path_buf();
+        let legacy = r#"{"type":"user_message","ts":"2026-12-12T10:00:00.000Z","content":"old"}"#;
+        let malformed = "{not json";
+        let turn_five =
+            r#"{"type":"notice","ts":"2026-12-12T10:01:00.000Z","turn":5,"message":"five"}"#;
+        std::fs::write(
+            session.transcript_path(),
+            format!("{legacy}\n{malformed}\n{turn_five}\n"),
+        )
+        .unwrap();
+        drop(session);
+
+        let reopened = Session::open(&dir).unwrap();
+        assert_eq!(reopened.begin_turn(), 6);
+    }
+
+    #[test]
+    fn resume_turn_starts_at_zero_without_a_transcript_or_with_only_legacy_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let dir = session.dir().to_path_buf();
+        drop(session);
+
+        assert_eq!(Session::open(&dir).unwrap().begin_turn(), 0);
+
+        let legacy = r#"{"type":"user_message","ts":"2026-12-12T10:00:00.000Z","content":"old"}"#;
+        std::fs::write(dir.join("transcript.jsonl"), format!("{legacy}\n")).unwrap();
+        assert_eq!(Session::open(&dir).unwrap().begin_turn(), 1);
     }
 }

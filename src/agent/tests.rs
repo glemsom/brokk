@@ -12,6 +12,7 @@ use crate::estimator::{estimate_messages_tokens, estimate_text_tokens};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ProviderRequest, Role, StreamEvent, ToolCall};
 use crate::sandbox::Posture;
+use crate::session::{TranscriptEvent, TranscriptToolCall, TranscriptUsage};
 
 fn transcript_count(harness: &Harness, kind: &str) -> usize {
     harness
@@ -168,6 +169,13 @@ impl Harness {
                     .as_u64()
                     .expect("turn index")
             })
+            .collect()
+    }
+
+    fn transcript_events(&self) -> Vec<TranscriptEvent> {
+        let text = std::fs::read_to_string(self.session.transcript_path()).unwrap_or_default();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
 
@@ -520,9 +528,205 @@ async fn final_text_answer_completes_the_turn_and_records_the_transcript() {
     assert!(note_starts_with_turn(&runtime.history()[3].content, 1, ""));
     assert_eq!(
         harness.transcript_types(),
-        ["user_message", "assistant_message"]
+        ["user_message", "round", "assistant_message"]
     );
     assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn tool_call_only_assistant_segment_records_requested_tool_calls_in_transcript() {
+    let harness = Harness::new(Posture::Unsafe);
+    let arguments = serde_json::json!({ "command": "printf tool-only" }).to_string();
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![
+            StreamEvent::ToolCall(ToolCall {
+                id: "call-1".to_string(),
+                name: "bash".to_string(),
+                arguments: arguments.clone(),
+            }),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("finished"), StreamEvent::Done]),
+    ]);
+    let runtime = harness.runtime(provider);
+
+    let mut handle = runtime.spawn_turn("go".to_string()).unwrap();
+    drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    let events = harness.transcript_events();
+    let requested: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            TranscriptEvent::AssistantMessage {
+                content,
+                tool_calls,
+                ..
+            } if !tool_calls.is_empty() => Some((content, tool_calls)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requested.len(), 1, "{events:?}");
+    assert_eq!(requested[0].0, "");
+    assert_eq!(
+        requested[0].1,
+        &vec![TranscriptToolCall {
+            call_id: "call-1".to_string(),
+            name: "bash".to_string(),
+            arguments,
+        }]
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        TranscriptEvent::ToolCall { call_id, .. } if call_id == "call-1"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        TranscriptEvent::ToolResult { call_id, .. } if call_id == "call-1"
+    )));
+}
+
+#[tokio::test]
+async fn round_events_record_each_provider_request_with_retry_and_outcome() {
+    let harness = Harness::new(Posture::Unsafe);
+    let provider = MockProvider::new(vec![
+        Script::Error("provider request failed: connection reset by peer".to_string()),
+        Script::Events(vec![
+            text_delta("recovered"),
+            usage(12, 7),
+            StreamEvent::Done,
+        ]),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+
+    let mut handle = runtime.spawn_turn("go".to_string()).unwrap();
+    drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let events = harness.transcript_events();
+    let rounds: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            TranscriptEvent::Round {
+                turn,
+                model,
+                provider,
+                wire_format,
+                message_count,
+                tool_count,
+                context_estimate,
+                usage,
+                retry_attempt,
+                outcome,
+                duration_ms,
+                ..
+            } => Some((
+                *turn,
+                model,
+                provider,
+                *wire_format,
+                *message_count,
+                *tool_count,
+                *context_estimate,
+                usage,
+                *retry_attempt,
+                outcome,
+                *duration_ms,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rounds.len(), 2, "{events:?}");
+    let first = &rounds[0];
+    assert_eq!(first.0, 0, "first attempt belongs to the opened turn");
+    assert_eq!(first.1, "gpt-5");
+    assert_eq!(first.2, "mock");
+    assert_eq!(first.3, WireFormat::Chat);
+    assert_eq!(first.4, requests[0].messages.len() as u64);
+    assert_eq!(first.5, requests[0].tools.len() as u64);
+    assert!(first.6 > 0, "context estimate is recorded");
+    assert_eq!(first.7, &None);
+    assert_eq!(first.8, 0, "first attempt has retry_attempt 0");
+    assert_eq!(first.9, "failed");
+    assert!(first.10 <= 60_000);
+
+    let second = &rounds[1];
+    assert_eq!(second.0, 0, "retry stays on the same turn");
+    assert_eq!(second.1, "gpt-5");
+    assert_eq!(second.2, "mock");
+    assert_eq!(second.3, WireFormat::Chat);
+    assert_eq!(second.4, requests[1].messages.len() as u64);
+    assert_eq!(second.5, requests[1].tools.len() as u64);
+    assert!(second.6 > 0);
+    assert_eq!(
+        second.7,
+        &Some(TranscriptUsage {
+            input_tokens: 12,
+            output_tokens: 7,
+            cached_tokens: None,
+        })
+    );
+    assert_eq!(second.8, 1, "immediate retry has retry_attempt 1");
+    assert_eq!(second.9, "completed");
+    assert!(second.10 <= 60_000);
+}
+
+#[tokio::test]
+async fn requested_but_undispatched_tool_call_remains_visible_in_transcript() {
+    let harness = Harness::new(Posture::Unsafe);
+    let provider = MockProvider::new(vec![Script::Events(vec![
+        tool_call("call-first", "echo first; sleep 30"),
+        tool_call("call-second", "printf never"),
+        StreamEvent::Done,
+    ])]);
+    let runtime = harness.runtime(provider);
+
+    let mut handle = runtime.spawn_turn("go".to_string()).unwrap();
+    let mut cancelled = false;
+    while let Some(event) = handle.events.recv().await {
+        if matches!(
+            &event,
+            AgentEvent::ToolCallStarted { call_id, .. } if call_id == "call-first"
+        ) {
+            handle.cancel.cancel();
+            cancelled = true;
+        }
+        if matches!(event, AgentEvent::Done) {
+            break;
+        }
+    }
+    handle.join.await.unwrap();
+    assert!(cancelled);
+
+    let events = harness.transcript_events();
+    let requested_ids: Vec<_> = events
+        .iter()
+        .find_map(|event| match event {
+            TranscriptEvent::AssistantMessage { tool_calls, .. } if !tool_calls.is_empty() => Some(
+                tool_calls
+                    .iter()
+                    .map(|call| call.call_id.as_str())
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .expect("assistant message with requested calls");
+    assert_eq!(requested_ids, ["call-first", "call-second"]);
+
+    let dispatched: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            TranscriptEvent::ToolCall { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dispatched, ["call-first"]);
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        TranscriptEvent::ToolResult { call_id, .. } if call_id == "call-second"
+    )));
 }
 
 #[tokio::test]
@@ -667,8 +871,10 @@ async fn first_request_has_one_initial_context_message_and_later_turns_keep_the_
         harness.transcript_types(),
         [
             "user_message",
+            "round",
             "assistant_message",
             "user_message",
+            "round",
             "assistant_message",
         ],
         "initial context must not be recorded in the audit transcript"
@@ -788,10 +994,13 @@ async fn mid_session_catalog_change_adds_one_harness_note_at_the_next_turn_bound
         harness.transcript_types(),
         [
             "user_message",
+            "round",
             "assistant_message",
             "user_message",
+            "round",
             "assistant_message",
             "user_message",
+            "round",
             "assistant_message",
         ],
         "catalog update notes must not be recorded as user/assistant transcript lines"
@@ -1004,9 +1213,12 @@ async fn one_tool_call_feeds_the_result_back_into_the_next_request() {
         harness.transcript_types(),
         [
             "user_message",
+            "round",
+            "assistant_message",
             "tool_call",
             "tool_result",
-            "assistant_message"
+            "round",
+            "assistant_message",
         ]
     );
 }
@@ -1036,27 +1248,30 @@ async fn one_user_message_groups_its_tool_round_separately_from_its_answer() {
         harness.transcript_types(),
         [
             "user_message",
+            "round",
+            "assistant_message",
             "tool_call",
             "tool_result",
+            "round",
             "assistant_message",
             "user_message",
+            "round",
             "assistant_message",
         ]
     );
     // The index is per session, so the grouping is what is asserted rather
     // than its absolute value.
     let turns = harness.transcript_turns();
-    let (first, second) = (turns[0], turns[4]);
+    let (first, second) = (turns[0], turns[7]);
     assert!(
-        turns[..3].iter().all(|turn| *turn == first),
+        turns[..5].iter().all(|turn| *turn == first),
         "the prompt and the round that answered it share one turn: {turns:?}"
     );
-    assert_eq!(
-        turns[3],
-        first + 1,
+    assert!(
+        turns[5..7].iter().all(|turn| *turn == first + 1),
         "the round after its tool calls opens the next: {turns:?}"
     );
-    assert!(turns[4..].iter().all(|turn| *turn == second), "{turns:?}");
+    assert!(turns[7..].iter().all(|turn| *turn == second), "{turns:?}");
 }
 
 #[tokio::test]
@@ -1114,11 +1329,14 @@ async fn two_tool_calls_in_one_response_run_sequentially() {
         harness.transcript_types(),
         [
             "user_message",
+            "round",
+            "assistant_message",
             "tool_call",
             "tool_result",
             "tool_call",
             "tool_result",
-            "assistant_message"
+            "round",
+            "assistant_message",
         ]
     );
 }
@@ -1741,10 +1959,13 @@ async fn meter_note_after_final_reply_carries_usage_and_persists_to_the_next_pro
         harness.transcript_types(),
         [
             "user_message",
+            "round",
             "assistant_message",
             "user_message",
+            "round",
             "assistant_message",
             "user_message",
+            "round",
             "assistant_message",
         ],
         "harness notes must not be written as user/assistant transcript lines"
@@ -1832,10 +2053,14 @@ async fn meter_note_follows_tool_rounds_and_final_replies() {
         harness.transcript_types(),
         [
             "user_message",
+            "round",
+            "assistant_message",
             "tool_call",
             "tool_result",
+            "round",
             "assistant_message",
             "user_message",
+            "round",
             "assistant_message",
         ]
     );
@@ -2359,7 +2584,7 @@ async fn working_context_file_is_written_after_each_turn_without_system_or_tools
         .starts_with(HARNESS_PREFIX));
     assert_eq!(
         harness.transcript_types(),
-        ["user_message", "assistant_message"]
+        ["user_message", "round", "assistant_message"]
     );
 }
 
@@ -2409,10 +2634,12 @@ async fn valid_context_edit_is_adopted_on_the_next_provider_request() {
         harness.transcript_types(),
         [
             "user_message",
+            "round",
             "assistant_message",
             "user_message",
             "context_edit_loaded",
             "notice",
+            "round",
             "assistant_message",
         ]
     );
@@ -3362,9 +3589,11 @@ async fn unedited_turns_leave_the_working_file_matching_the_sent_context_without
         harness.transcript_types(),
         [
             "user_message",
+            "round",
             "assistant_message",
             "user_message",
-            "assistant_message"
+            "round",
+            "assistant_message",
         ]
     );
     for message in &runtime.history() {
@@ -3510,13 +3739,16 @@ async fn provider_rejected_context_edit_is_reverted_to_last_good_and_retried_onc
         types,
         [
             "user_message",
+            "round",
             "assistant_message",
             "user_message",
             "context_edit_loaded",
             "notice",
+            "round",
             "context_edit_reverted",
             "context_restored",
             "notice",
+            "round",
             "assistant_message",
         ]
     );
@@ -3829,7 +4061,7 @@ async fn responses_working_context_is_written_in_native_input_shape() {
     );
     assert_eq!(
         harness.transcript_types(),
-        ["user_message", "assistant_message"]
+        ["user_message", "round", "assistant_message"]
     );
 }
 
@@ -3871,10 +4103,12 @@ async fn responses_valid_context_edit_is_adopted_on_next_request() {
         harness.transcript_types(),
         [
             "user_message",
+            "round",
             "assistant_message",
             "user_message",
             "context_edit_loaded",
             "notice",
+            "round",
             "assistant_message",
         ]
     );
@@ -4484,8 +4718,10 @@ async fn switching_wire_format_reserializes_context_and_ignores_stale_edit() {
             harness.transcript_types(),
             [
                 "user_message",
+                "round",
                 "assistant_message",
                 "user_message",
+                "round",
                 "assistant_message",
             ],
             "{label}: stale edit must not record edit audit events"
@@ -4545,8 +4781,10 @@ async fn switching_provider_reserializes_context_and_ignores_stale_edit() {
         harness.transcript_types(),
         [
             "user_message",
+            "round",
             "assistant_message",
             "user_message",
+            "round",
             "assistant_message",
         ]
     );
@@ -4634,7 +4872,7 @@ async fn short_context_below_compaction_threshold_never_compacts() {
         .any(|event| matches!(event, AgentEvent::UsageWithPurpose { .. })));
     assert_eq!(
         harness.transcript_types(),
-        ["user_message", "assistant_message"]
+        ["user_message", "round", "assistant_message"]
     );
     assert!(!runtime.history().iter().any(|message| message
         .content
@@ -4762,7 +5000,8 @@ async fn threshold_compaction_archives_replaces_and_keeps_recent_tail() {
             "user_message",
             "context_compacted",
             "notice",
-            "assistant_message"
+            "round",
+            "assistant_message",
         ]
     );
     let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
@@ -5408,9 +5647,11 @@ async fn provider_overflow_triggers_compaction_and_retries_once() {
         harness.transcript_types(),
         [
             "user_message",
+            "round",
             "context_compacted",
             "notice",
-            "assistant_message"
+            "round",
+            "assistant_message",
         ]
     );
     assert_eq!(archive_files(&harness).len(), 1);

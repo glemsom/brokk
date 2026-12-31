@@ -39,6 +39,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
+| `src/sessions.rs` | session discovery/index and transcript/metadata/tool-pairing verifier backing the `brokk sessions` CLI |
 | `src/working_context.rs` | editable working-context files, owned conversation history, last-good and archive snapshots, sync bookkeeping, provider/wire-format identity sidecar (`context.codec.json`) and crash-safe reserialization ordering, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
 | `src/sandbox.rs` | confinement contract: writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding; argv and the child `Command` are projections of it |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
@@ -265,12 +266,13 @@ back with secrets never included.
 ### session.rs
 
 ```rust
-pub struct Session { /* id: Uuid v7, dir: PathBuf, skill_activations */ }
+pub struct Session { /* id: Uuid v7, dir: PathBuf, created_at, skill_activations */ }
 
 impl Session {
     pub fn create() -> Result<Self>;                  // ~/.local/state/brokk/sessions/<guid>
-    pub fn create_in(root: &Path) -> Result<Self>;    // tests
-    pub fn open(dir: &Path) -> Result<Self>;          // existing session dir
+    pub fn create_in(root: &Path) -> Result<Self>;    // tests; writes initial session.json
+    pub fn open(dir: &Path) -> Result<Self>;          // existing session dir; loads session.json, resumes turns
+    pub fn sessions_root() -> PathBuf;                // $XDG_STATE_HOME/brokk/sessions (or ~/.local/state/...)
     pub fn id(&self) -> Uuid;
     pub fn dir(&self) -> &Path;                       // session directory
     pub fn output_dir(&self) -> PathBuf;              // <dir>/output
@@ -280,10 +282,29 @@ impl Session {
     pub fn context_last_good_path(&self) -> PathBuf;  // <dir>/context.last-good.json
     pub fn context_codec_path(&self) -> PathBuf;      // <dir>/context.codec.json (codec sidecar)
     pub fn context_archive_path(&self, id: &str) -> PathBuf; // <dir>/context.archive-<id>.json
+    pub fn meta_path(&self) -> PathBuf;               // <dir>/session.json
+    pub fn read_meta(&self) -> Result<Option<SessionMeta>>;    // missing => Ok(None), malformed => Err
+    pub fn read_meta_in(dir: &Path) -> Result<Option<SessionMeta>>; // same for any session dir
+    pub fn write_meta(&self, meta: &SessionMeta) -> Result<()>;    // atomic sidecar write
+    pub fn update_meta(&self, f: impl FnOnce(&mut SessionMeta)) -> Result<()>; // read/default, mutate, write
     pub fn skill_activations(&self) -> &SkillActivations;
     pub fn record(&self, event: &TranscriptEvent) -> Result<()>; // one JSONL line, stamped with the active turn
     pub fn begin_turn(&self) -> u64;                            // opens the next turn; returns its index
     pub fn current_turn(&self) -> u64;                          // index an untagged event lands in
+}
+
+pub const SESSION_META_FILE: &str = "session.json";
+pub const SESSION_SCHEMA_VERSION: u32 = 1;
+
+pub struct SessionMeta {
+    pub schema_version: u32,
+    pub brokk_version: String,
+    pub session_id: String,
+    pub created_at: String,
+    pub workspace: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub parent_session_dir: Option<String>,
+    pub config: Option<Config>, // no secrets: provider keys are only api_key_env names
 }
 
 pub struct SkillActivations { /* Arc<Mutex<BTreeSet<String>>>, path: Option<PathBuf> */ }
@@ -292,10 +313,21 @@ impl SkillActivations {
     pub fn is_active(&self, identity: &str) -> bool;
 }
 
+pub struct TranscriptToolCall { pub call_id: String, pub name: String, pub arguments: String }
+pub struct TranscriptUsage { pub input_tokens: u64, pub output_tokens: u64,
+                             pub cached_tokens: Option<u64> /* serde default None */ }
+
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TranscriptEvent {
     UserMessage { ts: String, turn: u64, content: String },
-    AssistantMessage { ts: String, turn: u64, content: String },
+    AssistantMessage { ts: String, turn: u64, content: String,
+                       tool_calls: Vec<TranscriptToolCall> /* serde default empty; omitted when empty */ },
+    // One actual provider request and its outcome.
+    Round { ts: String, turn: u64, model: String, provider: String,
+            wire_format: WireFormat, message_count: u64, tool_count: u64,
+            context_estimate: u64, usage: Option<TranscriptUsage> /* serde default None */,
+            retry_attempt: u32, outcome: String /* completed|interrupted|failed */,
+            duration_ms: u64 },
     ToolCall { ts: String, turn: u64, call_id: String, command: String,
                description: String, timeout_secs: u64 },
     ToolResult { ts: String, turn: u64, call_id: String, exit_code: Option<i32>, output: String,
@@ -326,7 +358,23 @@ event recorded outside a driven turn (a TUI notice, a skill activation) lands in
 the most recent one. The index is per session, starts at `0`, and increases
 monotonically; it is unrelated to the turn cap counter, which counts
 *consumed* turns. Lines written before grouping existed omit the field and read
-back as turn `0`.
+back as turn `0`. `Session::open` scans `transcript.jsonl` (skipping malformed
+lines) and resumes the turn counter after the highest recorded `turn`, so a
+reopened session never reuses a turn index; a missing/empty transcript starts
+at `0` and legacy lines without `turn` resume at `1`.
+
+`Session::create_in` writes an initial `<session>/session.json` metadata sidecar
+(`SESSION_SCHEMA_VERSION = 1`, `brokk_version` from the crate version,
+`session_id`, and RFC3339 `created_at`). Callers enrich it via `update_meta`
+with `workspace`, a spawn-time `config` snapshot, and parent/child linkage.
+The embedded config contains no secrets (provider credentials are named by
+`api_key_env` only). A subagent's session records `parent_session_dir` (the
+main session directory) and `parent_session_id` when that directory's basename
+is a valid session UUID. Metadata is observability: read/write failures warn
+and never fail a turn, startup, or spawn. `Session::open` tolerates legacy
+directories without `session.json` (metadata reads as `None`; `created_at`
+defaults to empty) and malformed sidecars (warn and continue); `read_meta`
+itself returns `Err` for a malformed existing file and `Ok(None)` when missing.
 
 The editable working-context file is separate from the append-only audit
 transcript: the transcript records what actually happened, while
@@ -346,6 +394,25 @@ the loaded message count.
 `Attachment` records metadata and the stored path only; image bytes are never
 embedded in the transcript.
 
+`AssistantMessage.tool_calls` records the tool calls the model requested on
+that segment, including tool-call-only segments with empty `content`, so the
+audit trail distinguishes requested calls from dispatched calls (`ToolCall`)
+and returned results (`ToolResult`): a requested call with no matching
+`ToolCall` row was never dispatched. Empty `tool_calls` is omitted on the wire,
+so old assistant lines read back unchanged.
+
+`Round` records exactly one event per actual ordinary-turn provider request
+right after the stream returns, including failed and retried attempts, and is
+omitted for early returns before any provider call and for the isolated
+compaction summary (which `ContextCompacted` covers). It carries the request
+shape (`model`, `provider`, `wire_format`, `message_count`, `tool_count`,
+`context_estimate`), the provider-reported `usage` when available, the
+per-round `retry_attempt` (0 for the first attempt, incrementing on same-turn
+retries and resetting when the loop advances to a new round), the round
+`outcome` (`completed`, `interrupted`, or `failed`), and `duration_ms`.
+`usage`, `turn`, and the old-line-compatible defaults keep prior transcript
+lines readable.
+
 `SkillActivations` lives with the session and every clone shares the same set,
 so the TUI slash path and the session's ctl handler agree. Identities are
 name + source + canonical directory, so a workspace skill that shadows a
@@ -353,6 +420,54 @@ same-named user skill is a different activation. The set is persisted as
 `<session>/skills.json` and reloaded by `Session::open`, so reopening a session
 keeps its activations; a genuinely new session and every subagent's own session
 start empty. No activation state is global.
+
+### sessions.rs
+
+`src/sessions.rs` is the read-only session reader/index/verifier behind
+`brokk sessions`. It shares `session::sessions_root()` (XDG state resolution)
+with session creation and never loads config or creates a session.
+
+```rust
+pub struct SessionSummary { pub id: String, pub dir: PathBuf, pub meta: Option<SessionMeta>,
+                            pub event_count: usize, pub malformed_lines: usize,
+                            pub last_timestamp: Option<String> }
+pub struct MalformedLine { pub line: usize, pub error: String }
+pub struct VerifyIssue { pub code: String, pub call_id: Option<String>, pub message: String }
+pub struct SessionInspection { pub dir: PathBuf, pub meta: Option<SessionMeta>,
+                               pub events: Vec<TranscriptEvent>, pub malformed: Vec<MalformedLine>,
+                               pub issues: Vec<VerifyIssue>, pub event_count: usize }
+
+pub fn default_root() -> PathBuf;
+pub fn list_sessions(root: &Path) -> Result<Vec<SessionSummary>>;
+pub fn resolve_session(root: &Path, selector: &str) -> Result<PathBuf>;
+pub fn inspect_session(dir: &Path) -> Result<SessionInspection>;
+pub fn verify_session(dir: &Path) -> Result<SessionInspection>;
+```
+
+`list_sessions` scans direct UUID-named child directories under the root
+(missing root or non-directory entries are ignored), newest first by UUID v7,
+reads `session.json` best-effort (malformed metadata yields `meta: None`), and
+counts parseable/malformed lines in `transcript.jsonl`. `resolve_session`
+accepts an existing session directory path, a full UUID under the root, or a
+unique UUID prefix. `inspect_session`/`verify_session` read the metadata
+sidecar and every non-blank transcript line without aborting on malformed
+lines; malformed metadata and each malformed line become `malformed_metadata`
+and `malformed_line` issues. Tool-call pairing derives three sets: requested
+ids from `AssistantMessage.tool_calls`, dispatched ids from `ToolCall`, and
+resulted ids from `ToolResult`. It reports `requested_not_dispatched`,
+`dispatched_not_resulted`, `orphan_result`, `result_not_requested`, and
+duplicate `ToolCall`/`ToolResult` ids, one issue per code/id in deterministic
+order. `result_not_requested` is only checked when the transcript contains at
+least one requested call anywhere; legacy transcripts whose assistant lines
+predate `AssistantMessage.tool_calls` skip that check and verify clean.
+
+`brokk sessions list [--root DIR]` prints one row per session (id, created,
+events, workspace, parent); `show <SESSION>` prints metadata and readable,
+turn/timestamp-labeled events plus a verify summary (exit 0 even with issues);
+`verify <SESSION>` prints `OK ...` and exits 0 when clean, or prints each issue
+and exits 1. Missing/ambiguous selectors are stderr errors with non-zero exit.
+`--root` is global on the `sessions` command and defaults to
+`session::sessions_root()`.
 
 ### working_context.rs
 
@@ -1421,6 +1536,17 @@ provider stream and every `bash::execute`. On cancel the partial assistant text
 is kept (marked interrupted) on screen and in the transcript, a
 `Notice("interrupted")` is emitted, and `Done` ends the turn. `Esc` maps to
 `AgentHandle::cancel.cancel()` in the TUI.
+
+Audit transcript evidence for a round is layered: the `Round` event records the
+provider request shape, attempt number (0 first, incrementing for transient
+backoff, overflow compaction, edit revert, and tool-call repair retries of the
+same turn, resetting when a completed round advances the loop), provider
+outcome, duration, and usage; the committed `AssistantMessage` records both its
+text and every requested `tool_calls` entry (tool-call-only segments included,
+while `AgentEvent::AssistantComplete` is still emitted only for actual text);
+and per-call `tool_call`/`tool_result` rows record dispatch and completion. A
+call present in `AssistantMessage.tool_calls` without a `tool_call` row was
+requested but never dispatched.
 
 Token estimation lives in `src/estimator.rs`, beside the meter:
 `estimate_text_tokens`, `estimate_messages_tokens`, `context_estimate`,

@@ -1741,9 +1741,8 @@ impl App {
         // cancelled marker intact.
         self.tabs.clear_auto_close_deferral(id);
         for attachment in &attachments {
-            let _ = self
-                .deps
-                .session
+            let _ = runtime
+                .session()
                 .record(&crate::session::TranscriptEvent::attachment(
                     &attachment.id,
                     &attachment.mime,

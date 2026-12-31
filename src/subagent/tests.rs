@@ -136,6 +136,46 @@ async fn a_subagent_tmp_is_the_main_sessions_scratch_dir() {
     assert_eq!(sandbox.writable().session_tmp, spawned.session_dir);
 }
 
+#[tokio::test]
+async fn subagent_session_metadata_links_to_the_parent_session() {
+    let harness = Harness::new(Arc::new(DoneProvider));
+
+    let spawned = harness
+        .manager
+        .spawn("record metadata".to_string(), None)
+        .unwrap();
+    harness.manager.wait(&spawned.id).await.unwrap();
+
+    let meta = Session::read_meta_in(&spawned.session_dir)
+        .unwrap()
+        .expect("subagent session.json");
+    let parent_id = uuid::Uuid::parse_str(
+        harness
+            .parent_session_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap()
+    .to_string();
+    assert_eq!(
+        meta.session_id,
+        spawned.session_dir.file_name().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        meta.parent_session_dir.as_deref(),
+        Some(harness.parent_session_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(meta.parent_session_id.as_deref(), Some(parent_id.as_str()));
+    assert_eq!(
+        meta.workspace.as_deref(),
+        Some(harness.workspace.to_string_lossy().as_ref())
+    );
+    let expected_config = harness.config.read().unwrap().clone();
+    assert_eq!(meta.config, Some(expected_config));
+}
+
 fn tmpdir_env(sandbox: &Sandbox) -> String {
     let argv = sandbox.argv("true");
     argv.windows(3)
