@@ -503,15 +503,14 @@ fn face_placement_fits_the_portrait_without_stretching_it() {
 #[test]
 fn chrome_controller_consumes_resolved_pixel_mode() {
     let caps = graphical_caps();
-    let active = crate::tui::effects::PixelMode::resolve(crate::config::GraphicsMode::Auto, &caps);
-    let policy_off =
-        crate::tui::effects::PixelMode::resolve(crate::config::GraphicsMode::Off, &caps);
+    let active = crate::tui::effects::PixelMode::resolve(&caps);
+    let text_only = crate::tui::effects::PixelMode::TextOnly;
     let rect = Rect::new(80, 2, 20, 8);
 
     let mut controller = ChromeController::default();
-    controller.update(Some(spec(40, 20)), policy_off);
-    controller.update(Some(spec(40, 20)), policy_off);
-    controller.update_face(Some(rect), policy_off);
+    controller.update(Some(spec(40, 20)), text_only);
+    controller.update(Some(spec(40, 20)), text_only);
+    controller.update_face(Some(rect), text_only);
     assert_eq!(
         controller.layer().placement_count(),
         0,
@@ -1628,12 +1627,8 @@ fn card_borders_render_a_static_vertical_gradient() {
 #[test]
 fn chrome_effects_flow_through_recording_sink() {
     let caps = graphical_caps();
-    let mut effects = crate::tui::effects::Effects::new(
-        Box::new(RecordingSink::default()),
-        caps,
-        active_mode(),
-        false,
-    );
+    let mut effects =
+        crate::tui::effects::Effects::new(Box::new(RecordingSink::default()), caps, active_mode());
     let mut controller = ChromeController::default();
     controller.update(Some(spec(20, 10)), active_mode());
     controller.update(Some(spec(20, 10)), active_mode());

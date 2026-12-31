@@ -178,28 +178,13 @@ impl Default for SandboxConfig {
 }
 
 /// Terminal behavior settings.
+///
+/// Color ownership, mouse capture, and pixel graphics are always managed by
+/// Brokk and gated by the probed terminal capabilities rather than config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
-    /// Whether Brokk manages the terminal's default foreground/background.
-    pub manage_colors: bool,
-    pub graphics: GraphicsMode,
     pub notifications: bool,
-    /// Whether Brokk captures mouse events. When false the terminal keeps its
-    /// own drag selection and wheel scrolling, but in-app mouse interactions
-    /// (drag copy, clicks, wheel scrolling) do not fire.
-    pub mouse_capture: bool,
-}
-
-/// Pixel graphics policy.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GraphicsMode {
-    /// Use the probed capability profile.
-    #[default]
-    Auto,
-    /// Never emit graphics sequences.
-    Off,
 }
 
 /// Skills behavior settings.
@@ -527,10 +512,7 @@ impl Default for ProviderConfig {
 impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
-            manage_colors: true,
-            graphics: GraphicsMode::Auto,
             notifications: true,
-            mouse_capture: true,
         }
     }
 }
@@ -606,10 +588,7 @@ mod tests {
         assert_eq!(config.session_turn_cap, 250);
         assert_eq!(config.provider.context_window, 200_000);
         assert_eq!(config.provider.wire_format, WireFormat::Chat);
-        assert!(config.terminal.manage_colors);
-        assert_eq!(config.terminal.graphics, GraphicsMode::Auto);
         assert!(config.terminal.notifications);
-        assert!(config.terminal.mouse_capture);
         assert!(config.skills.enabled);
         assert!(config.instructions.enabled);
         assert_eq!(config.subagent_max_concurrent_jobs, 4);
@@ -749,13 +728,14 @@ model = "custom-model"
     }
 
     #[test]
-    fn terminal_modes_use_snake_case_and_default_when_missing() {
+    fn legacy_terminal_ownership_fields_are_ignored_and_not_reserialized() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("terminal.toml");
         std::fs::write(
             &path,
             r#"
 [terminal]
+manage_colors = false
 graphics = "off"
 notifications = false
 mouse_capture = false
@@ -764,14 +744,21 @@ mouse_capture = false
         .unwrap();
 
         let loaded = Config::load_from(&path).unwrap();
-        assert_eq!(loaded.terminal.graphics, GraphicsMode::Off);
         assert!(!loaded.terminal.notifications);
-        assert!(!loaded.terminal.mouse_capture);
-        assert!(loaded.terminal.manage_colors);
 
         let text = toml::to_string_pretty(&loaded).unwrap();
-        assert!(text.contains("graphics = \"off\""));
-        assert!(text.contains("mouse_capture = false"));
+        assert!(text.contains("notifications = false"));
+        assert!(!text.contains("manage_colors"));
+        assert!(!text.contains("graphics"));
+        assert!(!text.contains("mouse_capture"));
+    }
+
+    #[test]
+    fn terminal_notifications_default_true_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal-missing.toml");
+        std::fs::write(&path, "[provider]\nmodel = \"m\"\n").unwrap();
+        assert!(Config::load_from(&path).unwrap().terminal.notifications);
     }
 
     #[test]
@@ -794,10 +781,7 @@ mouse_capture = false
                 ..Default::default()
             },
             terminal: TerminalConfig {
-                manage_colors: false,
-                graphics: GraphicsMode::Off,
                 notifications: false,
-                mouse_capture: false,
             },
             skills: SkillsConfig { enabled: false },
             instructions: InstructionsConfig { enabled: false },

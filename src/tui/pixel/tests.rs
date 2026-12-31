@@ -1,6 +1,5 @@
 use super::*;
 use crate::attachment::{Attachment, AttachmentOrigin};
-use crate::config::GraphicsMode;
 use crate::tui::effects;
 use ratatui::layout::Rect;
 
@@ -79,14 +78,12 @@ fn recorder(caps: effects::Capabilities) -> effects::Effects {
         Box::new(effects::RecordingSink::default()),
         caps,
         effects::active_test_pixel_mode(),
-        false,
     )
 }
 
 #[test]
 fn a_full_screen_clear_is_revalidated_and_flushed_in_the_same_frame() {
     let mut pixel = PixelChrome::new(graphical_caps());
-    pixel.resolve(GraphicsMode::Auto);
     let frame_facts = facts();
     pixel.plan(frame_facts.clone());
     // The controller needs its debounce frames to place anything at all.
@@ -128,7 +125,6 @@ fn a_full_screen_clear_is_revalidated_and_flushed_in_the_same_frame() {
 #[test]
 fn a_plan_for_a_different_viewport_schedules_the_same_revalidation() {
     let mut pixel = PixelChrome::new(graphical_caps());
-    pixel.resolve(GraphicsMode::Auto);
     let facts = facts();
     pixel.plan(facts.clone());
     for _ in 0..2 {
@@ -153,16 +149,15 @@ fn a_plan_for_a_different_viewport_schedules_the_same_revalidation() {
 }
 
 #[test]
-fn graphics_off_emits_no_chrome_or_inline_effects() {
+fn text_only_capabilities_emit_no_chrome_or_inline_effects() {
     let dir = tempfile::tempdir().unwrap();
-    let mut pixel = PixelChrome::new(graphical_caps());
-    // `graphics = "off"` is a policy, not a capability fallback: nothing is
-    // planned even on a capable terminal.
-    pixel.resolve(GraphicsMode::Off);
+    let caps = effects::Capabilities::text_only();
+    let mut pixel = PixelChrome::new(caps.clone());
+    assert_eq!(pixel.pixel_mode(), effects::PixelMode::TextOnly);
     let mut facts = facts();
-    facts.inline_images = vec![inline_image("off", dir.path())];
+    facts.inline_images = vec![inline_image("text-only", dir.path())];
     pixel.plan(facts);
-    let mut effects = recorder(graphical_caps());
+    let mut effects = recorder(caps);
     pixel.finish_frame(&mut effects);
     let recorded = effects.recording_effects().unwrap().to_vec();
     assert!(
@@ -176,10 +171,24 @@ fn graphics_off_emits_no_chrome_or_inline_effects() {
 }
 
 #[test]
+fn new_resolves_pixel_mode_from_capabilities() {
+    assert_eq!(
+        PixelChrome::new(graphical_caps()).pixel_mode(),
+        effects::PixelMode::Active
+    );
+    let text_only = PixelChrome::new(effects::Capabilities::text_only());
+    assert_eq!(text_only.pixel_mode(), effects::PixelMode::TextOnly);
+    let mut pixel = PixelChrome::new(effects::Capabilities::text_only());
+    pixel.set_capabilities(graphical_caps());
+    assert_eq!(pixel.pixel_mode(), effects::PixelMode::Active);
+    pixel.set_capabilities(effects::Capabilities::text_only());
+    assert_eq!(pixel.pixel_mode(), effects::PixelMode::TextOnly);
+}
+
+#[test]
 fn finish_frame_flushes_chrome_before_inline_effects() {
     let dir = tempfile::tempdir().unwrap();
     let mut pixel = PixelChrome::new(graphical_caps());
-    pixel.resolve(GraphicsMode::Auto);
     // Settle the chrome so both controllers hold pending effects.
     let settled = facts();
     for _ in 0..3 {
@@ -221,7 +230,6 @@ fn missing_cell_size_falls_back_once_for_both_controllers() {
         cell_size: None,
         ..effects::Capabilities::default()
     });
-    pixel.resolve(GraphicsMode::Auto);
     pixel.plan(facts());
     assert_eq!(pixel.chrome().cell_size(), graphics::DEFAULT_CELL_SIZE);
     assert_eq!(
@@ -237,7 +245,6 @@ fn missing_cell_size_falls_back_once_for_both_controllers() {
         }),
         ..effects::Capabilities::default()
     });
-    pixel.resolve(GraphicsMode::Auto);
     pixel.plan(facts());
     assert_eq!(pixel.chrome().cell_size().width, 9);
     assert_eq!(pixel.inline_controller().cell_size().height, 18);

@@ -22,7 +22,6 @@
 
 use ratatui::layout::Rect;
 
-use crate::config::GraphicsMode;
 use crate::tui::effects;
 use crate::tui::graphics;
 use crate::tui::inline_images::{InlineImage, InlineImageController, ZoomImage};
@@ -74,9 +73,8 @@ pub struct PixelChrome {
     /// Probed terminal capabilities; pixel chrome stays off until this says
     /// graphics are usable.
     capabilities: effects::Capabilities,
-    /// The mode [`Self::resolve`] stored for the frame in flight; `plan`
-    /// and `finish_frame` read it so a policy change never lands half a
-    /// frame late.
+    /// The mode resolved from the capabilities; `plan` and `finish_frame`
+    /// read it once instead of re-deriving it every frame.
     pixel_mode: effects::PixelMode,
     chrome: graphics::ChromeController,
     /// Set when the terminal cleared the screen (resize or an explicit
@@ -98,9 +96,10 @@ impl PixelChrome {
     /// image-id namespace so their placements can never collide.
     pub fn new(capabilities: effects::Capabilities) -> Self {
         let image_ids = graphics::ImageIdAllocator::new();
+        let pixel_mode = effects::PixelMode::resolve(&capabilities);
         Self {
             capabilities,
-            pixel_mode: effects::PixelMode::TextOnly,
+            pixel_mode,
             chrome: graphics::ChromeController::with_allocator(
                 graphics::DEFAULT_BUDGET_BYTES,
                 image_ids.clone(),
@@ -115,18 +114,11 @@ impl PixelChrome {
     }
 
     pub fn set_capabilities(&mut self, capabilities: effects::Capabilities) {
+        self.pixel_mode = effects::PixelMode::resolve(&capabilities);
         self.capabilities = capabilities;
     }
 
-    /// Resolves the configured graphics policy against the owned
-    /// capabilities, stores it as the mode for the frame in flight, and
-    /// returns it.
-    pub fn resolve(&mut self, policy: GraphicsMode) -> effects::PixelMode {
-        self.pixel_mode = effects::PixelMode::resolve(policy, &self.capabilities);
-        self.pixel_mode
-    }
-
-    /// The mode [`Self::resolve`] last stored for the frame in flight.
+    /// The mode resolved from the owned capabilities.
     pub fn pixel_mode(&self) -> effects::PixelMode {
         self.pixel_mode
     }
@@ -185,8 +177,8 @@ impl PixelChrome {
         }
         let palette = graphics::ChromePalette::brand();
         let spec = if !self.pixel_mode.is_active() {
-            // `graphics = "off"` is a policy, not just a capability fallback:
-            // no new pixel chrome is planned even on a capable terminal.
+            // Unusable capabilities keep the text-only path; no pixel chrome is
+            // planned on a multiplexed or unsupported terminal.
             None
         } else if facts.overlay_open {
             Some(graphics::plan_overlay_chrome(

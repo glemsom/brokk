@@ -175,12 +175,8 @@ pub struct SandboxConfig {
 }
 
 pub struct TerminalConfig {
-    pub manage_colors: bool,          // default true
-    pub graphics: GraphicsMode,       // Auto | Off, default Auto
     pub notifications: bool,          // default true
-    pub mouse_capture: bool,          // default true; false hands mouse to terminal
 }
-pub enum GraphicsMode { Auto, Off }   // serde snake_case
 pub struct SkillsConfig { pub enabled: bool }  // default true
 pub struct InstructionsConfig { pub enabled: bool }  // default true
 
@@ -200,10 +196,12 @@ pub struct McpServerConfig {
 }
 ```
 
-`manage_colors = false` keeps the terminal's own default foreground/background
-and suppresses *all* ownership sequences: palette, cursor, selection, default
-fg/bg. The other terminal fields are additive serde defaults, so old config
-files keep loading.
+Terminal color ownership, mouse capture, and pixel graphics are always managed
+by Brokk and gated by the probed terminal capabilities, not configuration.
+`manage_colors`, `graphics`, and `mouse_capture` were removed from
+`TerminalConfig`; unknown serde fields are ignored, so old config files keep
+loading cleanly and the keys disappear on the next save. `notifications` is the
+only remaining terminal field.
 
 `provider.reasoning_effort` accepts `auto`, `none`, `low`, `medium`, and `high`;
 a missing field means `auto` and any other value fails config parsing. Config
@@ -849,11 +847,13 @@ Keyring forwarding section below for the runtime and lifetime contract.
   may carry it as it carries any other allowlisted name.
 - The unsafe posture ignores the setting: host environment, including any host
   `SSH_AUTH_SOCK`, is inherited naturally.
-- Settings saves rebuild the sandbox when `forward_ssh_agent`,
+- Settings saves rebuild the sandbox when `env_allowlist`, `forward_ssh_agent`,
   `ssh_agent_socket`, `forward_keyring`, `keyring_bus_address`,
   `shadow_ssh_config`, or the writable-path set changes — each is baked in at
   construction — so a live config reload can never leave an obsolete sandbox
-  behind.
+  behind. Existing subagent tabs keep their spawn-frozen sandbox; only the
+  main runtime picks up the rebuilt one. The settings pane edits allowlist
+  names only, never values; absent host variables are skipped.
 
 ### SSH client config shadow (on by default)
 
@@ -1800,20 +1800,26 @@ and session provenance in `TabSession::from_subagent`.
 
 Saving settings updates the main runtime's sandbox/system prompt; subagent
 tabs are spawn-frozen and keep their original system prompt and sandbox.
-The settings pane edits provider name, base URL, model, wire format, context
-window, session turn cap, the vision toggle, extra writable paths, SSH agent
-forwarding, keyring forwarding, the skills toggle, the `AGENTS.md`
-toggle, terminal color takeover, graphics (`auto`/`off`), notifications,
-and subagent tab auto-close
-(`off`/`successful`/`all`). `api_key_env` is shown read-only because it is the
-*name* of a secret variable, never the secret itself. `Ctrl+S` is the only save
+The settings pane edits provider name, base URL, model, wire format, reasoning
+effort, context window, session turn cap, the vision toggle, extra writable
+paths, sandbox env allowlist names (names only, never values; absent host
+variables are skipped, and the trust rail keeps showing writable paths only),
+SSH agent forwarding, keyring forwarding, the skills toggle, the `AGENTS.md`
+toggle, notifications, the MCP master toggle, `.mcp.json` workspace servers
+(inert while the MCP master toggle is off; the row says so), and subagent tab
+auto-close (`off`/`successful`/`all`). `api_key_env` is shown read-only because
+it is the *name* of a secret variable, never the secret itself. Env allowlist
+entries are validated with the same name rules as MCP env names (no empty,
+whitespace, `=`, or NUL, and no duplicates), both inline and again on save so a
+hand-edited bad config cannot save through the pane. `Ctrl+S` is the only save
 path (committing any in-progress edit first); the pane has no Save/Cancel
-action rows. Disabling vision rejects
-an attachment-bearing turn before it starts, with a composer/status message; it
-never silently drops images. Saving applies the terminal toggles live through
-the effects seam (see the degradation matrix below), makes the auto-close policy
-apply to the next completion without a restart, and persists everything in
-`config.toml`, so the next launch starts with the same policy.
+action rows. Disabling vision rejects an attachment-bearing turn before it
+starts, with a composer/status message; it never silently drops images. Saving
+applies notifications live through the chrome snapshot, makes the auto-close
+policy apply to the next completion without a restart, reconfigures MCP
+catalog/resolution immediately for master or workspace toggle changes, and
+persists everything in `config.toml`, so the next launch starts with the same
+policy.
 
 The TUI owns:
 
@@ -1907,8 +1913,8 @@ The TUI owns:
   finished subagent tab at once while leaving main and running tabs alone. The
   palette's "Mission control" entry opens the same overlay.
 - terminal ownership: alt screen, brand colors with panic hook, mouse capture
-  (skipped and not disabled on exit when `terminal.mouse_capture = false`),
-  kitty keyboard enhancements where supported. At startup Brokk queries and
+  (always enabled and disabled on exit/panic), and kitty keyboard enhancements
+  where supported. At startup Brokk queries and
   saves the default fg/bg (OSC 10/11), all 16 ANSI palette entries (OSC 4),
   cursor color (OSC 12), and selection fg/bg (OSC 17/19), then sets the fixed
   brand values; child processes and syntax highlighting inherit the palette.
@@ -1919,8 +1925,7 @@ The TUI owns:
   guard and panic hook share one cleanup effect list
   (`terminal::cleanup_effects`), so both restore the same colors, clear
   progress, disable focus reporting, reset an open hyperlink, and delete
-  graphics; cleanup twice is safe. `manage_colors = false` skips the query and
-  every ownership sequence.
+  graphics; cleanup twice is safe.
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill or compaction; follow-up text
   messages still work. `/compact` is a reserved built-in main-tab slash command
@@ -2010,16 +2015,16 @@ impl InputOwner {
 `tui/effects.rs` is the only place that turns intent into non-cell escape
 sequences. Render code and modules emit `Effect` values; they never write raw
 escapes. `Effects::new` takes an explicit resolved `PixelMode`; `Effects` gates
-each effect on the probed `Capabilities`, that `PixelMode`, and `manage_colors`,
-then hands it to an `EffectSink`. Production uses `TerminalSink` (stdout); tests
-use `RecordingSink` and assert exact sequences through the pure
+each effect on the probed `Capabilities` and that `PixelMode`, then hands it to
+an `EffectSink`. Production uses `TerminalSink` (stdout); tests use
+`RecordingSink` and assert exact sequences through the pure
 `sequence_for(&Effect, &Capabilities, PixelMode)` builder. One shared support
-predicate feeds both `sequence_for` and `Effects::emit`. `Effects` keeps no
-independent graphics-enabled flag: `TerminalGuard::enter` receives the
-configured `GraphicsMode` policy and resolves it at construction and when
-probed capabilities arrive, and every frame's flush hands the seam the frame's
-resolved `PixelMode`, so policy and capability cannot drift between planning and
-emission.
+predicate feeds both `sequence_for` and `Effects::emit`. Color ownership is
+unconditional: the emitter always records and restores default, palette,
+cursor, and selection colors. `TerminalGuard::enter` resolves the pixel mode
+when probed capabilities arrive, and every frame's flush hands the seam the
+resolved `PixelMode`, so capability and emission cannot drift between planning
+and emission.
 
 Graphics intent is structured (`Effect::Graphics(GraphicsEffect::{Transmit,
 Place, Delete, DeletePlacement})` with `GraphicsPlacement::{Absolute, Sliced,
@@ -2083,15 +2088,16 @@ replies, so no secrets leak. `is_graphics_usable()` is `kitty_graphics && multip
 ```rust
 pub enum PixelMode { Active, TextOnly }
 impl PixelMode {
-    pub fn resolve(policy: GraphicsMode, caps: &Capabilities) -> Self;
+    pub fn resolve(caps: &Capabilities) -> Self;
     pub fn is_active(self) -> bool;
 }
 ```
 
-`PixelMode` is the one resolved pixel gate: policy (`terminal.graphics ==
-Auto`) AND usable capability. `App::render` resolves it once per frame through
-`PixelChrome::resolve` (`tui/pixel.rs` owns the resolved mode between frames)
-and passes the decision to every render helper (shell, top rail, main
+`PixelMode` is the one resolved pixel gate: usable `kitty_graphics` capability
+without a multiplexer. `PixelChrome::new` and `PixelChrome::set_capabilities`
+resolve it once when capabilities are known (`tui/pixel.rs` owns the resolved
+mode between frames); `App::render` reads that stored mode instead of resolving
+per frame and passes it to every render helper (shell, top rail, main
 transcript, zoom, composer, chrome planning, and inline images), so no render
 site re-derives the conjunction. `ChromeController::update`/`update_face` and
 `InlineImageController::update_inline`/`update_zoom` take that `PixelMode`
@@ -2102,12 +2108,11 @@ The frame loop wraps each `terminal.draw` in `BeginSynchronizedOutput` /
 `EndSynchronizedOutput` when the profile supports it. The clean-exit guard and
 panic hook both run the same idempotent cleanup: default fg/bg restore, ANSI
 palette / cursor / selection restore to the exact captured originals (or a
-terminal reset sequence when the query did not answer), and `CleanupGraphics`,
-all gated by the same resolved `PixelMode` so graphics-off policy or unusable
-capabilities emit no graphics cleanup escape. `TerminalGuard` resolves that mode
-from the configured policy and probed capabilities, and each frame syncs it
-into the guard's panic state, so a live graphics-off toggle also suppresses
-panic teardown graphics. Running cleanup twice is safe.
+terminal reset sequence when the query did not answer), and `CleanupGraphics`;
+graphics cleanup is gated by the resolved `PixelMode`, so unusable capabilities
+emit no graphics cleanup escape. `TerminalGuard::set_capabilities` resolves that
+mode from the probed capabilities and updates the panic state alongside it.
+Running cleanup twice is safe.
 
 Terminal chrome is a small state machine in `tui/effects.rs` rather than render
 code. `App::chrome_state()` derives one of `Idle`, `Thinking`, `BashRunning`,
@@ -2136,21 +2141,18 @@ Unsupported terminals degrade silently: `Effects` gates progress and focus
 effects on `Capabilities`, while title/notification sequences are best-effort
 informational escapes that text-only terminals ignore.
 
-The configuration policy is a separate gate from the probed capability profile.
-`terminal.graphics = "off"` omits the Kitty graphics query at startup, supplies
-`PixelMode::TextOnly` so `Effect::Graphics`/`Effect::CleanupGraphics` are
-suppressed even on a capable terminal, and makes `App` plan no shell chrome,
-inline image, zoom, or face placement. Saving the toggle takes effect live on
-the next frame's resolved `PixelMode`: turning it off lets that frame's flush
-emit its teardown deletes before pinning the effects seam to `TextOnly`, and
-turning it on reuses the already-probed profile after the normal chrome
-debounce, so no restart is needed. A terminal in tmux/zellij uses the same text
-path because the multiplexer keeps `is_graphics_usable()` false. `terminal.notifications` is
-read from the shared config on each chrome snapshot, so disabling it stops
-completion/failure notifications immediately. `terminal.manage_colors` is synced
-into the effects seam before every frame: disabling it restores the captured
-default/palette/cursor/selection values immediately and then suppresses all
-ownership sequences; re-enabling it re-applies the brand values.
+There is no graphics policy in configuration: the startup probe always includes
+the Kitty graphics query, and the probed capability profile alone decides
+whether pixels are usable. A terminal in tmux/zellij or an unsupported terminal
+keeps `is_graphics_usable()` false, so `PixelMode::TextOnly` suppresses
+`Effect::Graphics`/`Effect::CleanupGraphics` and `App` plans no shell chrome,
+inline image, zoom, or face placement. After the startup probe, Brokk surfaces
+a user-visible in-app toast warning that Kitty graphics were not detected
+(tmux/zellij or an unsupported terminal disables pixel graphics) and that it
+will run in text-only fallback with degraded visuals; it also logs the warning
+through `tracing` and never aborts startup or writes it on non-TTY paths.
+`terminal.notifications` is read from the shared config on each chrome
+snapshot, so disabling it stops completion/failure notifications immediately.
 
 Brand ownership covers more than the default fg/bg. `src/tui/theme.rs` defines
 `ANSI_PALETTE` (16 fixed RGB entries: near-black, red, green, amber, blue,
@@ -2160,8 +2162,8 @@ on conventional ANSI slot order, so its literal RGB entries stay unnamed.
 Startup captures the originals with a short-timeout query and applies these
 values through `SetPaletteColor`, `SetCursorColor`, and `SetSelectionColors`. Because ANSI
 0–15 are terminal-owned, child-process output and syntax highlighting read as
-part of the same interface. `manage_colors = false` suppresses the query and
-all of these sequences.
+part of the same interface. Color ownership is always enabled; there is no
+setting to suppress the query or these sequences.
 
 ### Graphics layer and layered chrome
 
@@ -2340,21 +2342,20 @@ Identifier and cache rules:
 
 Integration rules:
 
-- `App` holds the controllers, the probed `Capabilities`, and the frame's
-  resolved `PixelMode`. `render` resolves the mode once, re-plans chrome after
-  layout, and passes the same decision to both controllers; the event loop
-  drains `take_effects()` and emits each as `Effect::Graphics` *after*
+- `App` holds the controllers, the probed `Capabilities`, and the resolved
+  `PixelMode`. `render` reads that mode, re-plans chrome after layout, and
+  passes the same decision to both controllers; the event loop drains
+  `take_effects()` and emits each as `Effect::Graphics` *after*
   `terminal.draw` and before ending synchronized output. Render code never
   writes escapes.
-- With `PixelMode::TextOnly` (graphics policy off or unusable
-  capability/multiplexer) the controller holds no placements and emits nothing;
-  every surface keeps its existing text layout and border. Policy and
-  capability resolve together once per frame, so a capable terminal can be
-  configured off and re-enabled without a restart.
+- With `PixelMode::TextOnly` (unusable capability/multiplexer) the controller
+  holds no placements and emits nothing; every surface keeps its existing text
+  layout and border. Capabilities resolve the mode once when they are set, so
+  no render site re-checks them.
 - The trust-rail face is placed through this same layer
   (`ChromeController::update_face`, key `chrome:face`, z=-3) using the embedded
   `assets/face.png` bytes. `tui/trust_panel.rs`'s `plan` exposes the reserved
-  `face` rectangle and `render` draws only the text placeholder when graphics are off,
+  `face` rectangle and `render` draws only the text placeholder when pixel graphics are unavailable,
   unusable, or an overlay hides the shell; there is no second
   `ratatui-image` placement path.
 - Shell chrome belongs to the shell, not one tab, so switching tabs reuses the
@@ -2989,10 +2990,13 @@ cannot cover it.
   shadowed workspace collision is reported as an explicit unavailable
   workspace entry in listings, catalog, and trust metadata while the user
   server stays callable. The
-  settings overlay's `.mcp.json` toggle persists to `[mcp] workspace_servers`;
-  saving MCP config re-resolves the shared manager immediately, closes stale
-  connections, refreshes the stored catalog snapshot, and broadcasts it to all
-  live runtimes so the next turn emits a catalog-update note. The trust rail
+  settings overlay's MCP master toggle persists to `[mcp] enabled` (turning it
+  off disables all configured and workspace servers and marks the `.mcp.json`
+  row inactive), and its `.mcp.json` toggle persists to `[mcp] workspace_servers`
+  (inert while MCP is off); saving MCP config re-resolves the shared manager
+  immediately, closes stale connections, refreshes the stored catalog snapshot,
+  and broadcasts it to all live runtimes so the next turn emits a
+  catalog-update note. The trust rail
   reads `McpManager::trust_servers()` every frame: live resolved names,
   provenance, and shadowed-workspace markers plus the last-probed availability
   cache that `catalog()` updates (startup, settings-save refresh, and
@@ -3204,22 +3208,20 @@ cannot cover it.
 
 ### Degradation matrix
 
-Every feature is usable without the optional terminal capabilities. The same
-settings/config fields drive the policy at runtime.
+Every feature is usable without the optional terminal capabilities. Probed
+capabilities decide the pixel path; colors and mouse capture are always owned.
 
 | Condition | Behavior |
 |---|---|
-| Kitty or Ghostty with graphics on | Pixel chrome behind text, inline transcript images with sliced scroll/zoom, face image; text, selection, and copy remain ordinary cells. |
-| `terminal.graphics = "off"` | No graphics query or pixel escapes; text-only chrome borders, image placeholders, and face fallback. The toggle applies live and persists. |
-| tmux or zellij | `multiplexer` is recorded, `is_graphics_usable()` is false; full text UI, links, palette, mission control, toasts, and image metadata all still work. |
-| No Kitty graphics / unknown terminal | Probe degrades to `Capabilities::text_only()`; no pixel escapes, same text surfaces. |
+| Kitty or Ghostty with graphics detected | Pixel chrome behind text, inline transcript images with sliced scroll/zoom, face image; text, selection, and copy remain ordinary cells. |
+| tmux or zellij | `multiplexer` is recorded, `is_graphics_usable()` is false; a startup warning toast announces text-only fallback/degraded visuals, and full text UI, links, palette, mission control, toasts, and image metadata all still work. |
+| No Kitty graphics / unknown terminal | Probe degrades to `Capabilities::text_only()`; the same startup warning toast appears, no pixel escapes are emitted, and the same text surfaces remain. |
 | `terminal.notifications = false` | Completion/failure OSC notifications are suppressed; in-app status and toasts are unchanged. |
 | Terminal unfocused unknown | Notifications stay silent until focus reporting explicitly reports `FocusLost`. |
-| `terminal.manage_colors = false` | Startup query and every palette/cursor/selection/default-color sequence are skipped; disabling live restores captured values first. |
 | Clipboard paste unsupported | Kitty `OSC 5522` images are not available; ordinary bracketed-text paste and drag/drop path detection still work. |
 | `provider.vision = false` | An attachment-bearing turn is rejected before it starts with a composer/status message; attached chips are never silently dropped. |
 | No background HTML/image compositing | Inline/zoom image blocks keep readable placeholder rows (filename, MIME, size, dimensions, actions); copy text never includes image metadata. |
-| Panic or clean exit | Idempotent effects cleanup restores colors, clears progress/focus reporting, and deletes graphics only when the profile/policy allowed them. |
+| Panic or clean exit | Idempotent effects cleanup restores colors and mouse capture, clears progress/focus reporting, and deletes graphics only when the probed capabilities allowed them. |
 
 ## Visual contract
 
@@ -3365,12 +3367,11 @@ busy glow.
   follow-up cancellation, queued turns, failed/cancelled turns, and toast
   fallback to main.
 - Degradation regressions: resolved `PixelMode` gate across controller, inline
-  image, and effects surfaces, graphics off/on live toggles (including
-  turn-off teardown, pre-first-frame cleanup, live panic-state sync, and
-  post-off suppression), live color-management toggles,
-  notification gating/rate limiting, image culling/cache reuse, overlay chrome
-  replacement/restore, and cleanup idempotence (including no graphics escape on
-  a text-only profile).
+  image, and effects surfaces, capability-driven pixel resolution and panic-state
+  sync, always-on color/mouse setup and restore, startup graphics-fallback
+  warning, notification gating/rate limiting, image culling/cache reuse, overlay
+  chrome replacement/restore, and cleanup idempotence (including no graphics
+  escape on a text-only profile).
 - devbox configuration and toolchain pinning.
 
 Manual real-terminal acceptance lives in `docs/kitty-smoke.md`; CI cannot verify

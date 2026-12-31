@@ -886,10 +886,8 @@ mod tests {
             display_width: 10,
         };
         let caps = graphical();
-        let off =
-            super::super::effects::PixelMode::resolve(crate::config::GraphicsMode::Off, &caps);
-        let active =
-            super::super::effects::PixelMode::resolve(crate::config::GraphicsMode::Auto, &caps);
+        let off = super::super::effects::PixelMode::TextOnly;
+        let active = super::super::effects::PixelMode::resolve(&caps);
         let area = Rect::new(0, 0, 40, 10);
 
         let mut controller = InlineImageController::default();

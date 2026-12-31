@@ -2,9 +2,8 @@
 //! intent into non-cell escape sequences.
 //!
 //! Render code never writes escapes. It emits [`Effect`] values through
-//! [`Effects`], which gates each effect on the probed [`Capabilities`], the
-//! frame's resolved [`PixelMode`], and `manage_colors`, then hands it to an
-//! [`EffectSink`]. Production uses
+//! [`Effects`], which gates each effect on the probed [`Capabilities`] and the
+//! resolved [`PixelMode`], then hands it to an [`EffectSink`]. Production uses
 //! [`TerminalSink`]; tests use [`RecordingSink`] and assert behavior without a
 //! real terminal.
 //!
@@ -19,7 +18,6 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::time::{Duration, Instant};
 
 use super::terminal::{restore_color_sequence, set_color_sequence, ColorSlot, Rgb};
-use crate::config::GraphicsMode;
 
 /// Pixel size of one terminal cell.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -132,8 +130,8 @@ impl Capabilities {
     }
 }
 
-/// Resolved pixel-mode decision for one frame: the `terminal.graphics` policy
-/// combined with whether the probed terminal can show pixel graphics.
+/// Resolved pixel-mode decision: whether the probed terminal can show pixel
+/// graphics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelMode {
     /// Pixel graphics may be planned and emitted.
@@ -143,8 +141,8 @@ pub enum PixelMode {
 }
 
 impl PixelMode {
-    pub fn resolve(policy: GraphicsMode, caps: &Capabilities) -> Self {
-        if policy == GraphicsMode::Auto && caps.is_graphics_usable() {
+    pub fn resolve(caps: &Capabilities) -> Self {
+        if caps.is_graphics_usable() {
             Self::Active
         } else {
             Self::TextOnly
@@ -303,19 +301,15 @@ fn parse_cell_size(replies: &str) -> Option<CellSize> {
 /// How long the one-shot capability probe may wait for replies.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Queries emitted by [`probe_with_graphics`]. Text terminals ignore the
-/// unknown ones. The Kitty graphics query is omitted entirely when pixel
-/// graphics are disabled, so `graphics = "off"` never writes a graphics escape.
-fn probe_query_sequence(graphics: bool) -> String {
+/// Queries emitted by [`probe`]. Text terminals ignore the unknown ones.
+fn probe_query_sequence() -> String {
     let mut out = String::new();
     // DECRQM for synchronized output and focus reporting.
     out.push_str("\x1b[?2026$p\x1b[?1004$p");
     // Text area in pixels (CSI 14t) and in cells (CSI 18t), plus the direct
     // cell-size report (CSI 16t) and primary device attributes.
     out.push_str("\x1b[14t\x1b[18t\x1b[16t\x1b[c");
-    if graphics {
-        out.push_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
-    }
+    out.push_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     out
 }
 
@@ -324,18 +318,6 @@ fn probe_query_sequence(graphics: bool) -> String {
 /// Call this after entering the alternate screen. It never blocks longer than
 /// the timeout, and any failure yields [`Capabilities::text_only`].
 pub fn probe() -> Capabilities {
-    probe_with_graphics(true)
-}
-
-/// Runs the capability probe with pixel graphics optionally disabled.
-///
-/// When `graphics` is `false`, the graphics query is not written. The profile
-/// still records the environment's family so a later settings change can enable
-/// pixel graphics without restarting; [`Effects::set_pixel_mode`] and the
-/// per-frame resolved mode keep every graphics sequence suppressed until then.
-/// This is how `terminal.graphics = "off"` keeps even the startup probe
-/// text-only.
-pub fn probe_with_graphics(graphics: bool) -> Capabilities {
     let env = ProbeEnv::from_process();
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Capabilities::from_probe_replies("", env);
@@ -344,7 +326,7 @@ pub fn probe_with_graphics(graphics: bool) -> Capabilities {
     let wrote = {
         let mut stdout = io::stdout();
         stdout
-            .write_all(probe_query_sequence(graphics).as_bytes())
+            .write_all(probe_query_sequence().as_bytes())
             .and_then(|_| stdout.flush())
             .is_ok()
     };
@@ -894,8 +876,7 @@ fn effect_supported_by(effect: &Effect, caps: &Capabilities, pixel_mode: PixelMo
 /// Builds the escape sequence for `effect` when `caps` and `pixel_mode` allow
 /// it.
 ///
-/// Pure: tests assert exact bytes without a terminal. `manage_colors` is an
-/// [`Effects`] concern, so color builders always return a sequence here.
+/// Pure: tests assert exact bytes without a terminal.
 pub fn sequence_for(effect: &Effect, caps: &Capabilities, pixel_mode: PixelMode) -> Option<String> {
     if effect_supported_by(effect, caps, pixel_mode) {
         sequence_unchecked(effect)
@@ -1113,7 +1094,6 @@ pub struct Effects {
     sink: Box<dyn EffectSink>,
     caps: Capabilities,
     pixel_mode: PixelMode,
-    manage_colors: bool,
     cleaned: bool,
     saved_defaults: [Option<Rgb>; 2],
     dirty_defaults: [bool; 2],
@@ -1124,29 +1104,18 @@ pub struct Effects {
     saved_selection_fg: Option<Rgb>,
     saved_selection_bg: Option<Rgb>,
     selection_dirty: bool,
-    desired_defaults: [Option<Rgb>; 2],
-    desired_palette: BTreeMap<u8, Rgb>,
-    desired_cursor: Option<Rgb>,
-    desired_selection: Option<(Rgb, Rgb)>,
     focus_reporting: bool,
     progress_active: bool,
 }
 
 impl Effects {
     /// Creates an emitter with an explicit resolved pixel mode. Callers derive
-    /// the mode from the configured graphics policy and probed capabilities
-    /// (`PixelMode::resolve`) and update it per frame/flush.
-    pub fn new(
-        sink: Box<dyn EffectSink>,
-        caps: Capabilities,
-        pixel_mode: PixelMode,
-        manage_colors: bool,
-    ) -> Self {
+    /// the mode from the probed capabilities (`PixelMode::resolve`).
+    pub fn new(sink: Box<dyn EffectSink>, caps: Capabilities, pixel_mode: PixelMode) -> Self {
         Self {
             sink,
             caps,
             pixel_mode,
-            manage_colors,
             cleaned: false,
             saved_defaults: [None, None],
             dirty_defaults: [false, false],
@@ -1157,10 +1126,6 @@ impl Effects {
             saved_selection_fg: None,
             saved_selection_bg: None,
             selection_dirty: false,
-            desired_defaults: [None; 2],
-            desired_palette: BTreeMap::new(),
-            desired_cursor: None,
-            desired_selection: None,
             focus_reporting: false,
             progress_active: false,
         }
@@ -1176,11 +1141,8 @@ impl Effects {
     }
 
     /// Applies the frame's resolved pixel-mode decision.
-    ///
-    /// Capability support and policy are resolved together by
-    /// [`PixelMode::resolve`]; this seam consumes that decision without keeping
-    /// an independent graphics flag. Callers let the frame that turns pixels
-    /// off delete existing placements before this suppresses future ones.
+    /// Callers let the frame that turns pixels off delete existing placements
+    /// before this suppresses future ones.
     pub fn set_pixel_mode(&mut self, pixel_mode: PixelMode) {
         self.pixel_mode = pixel_mode;
     }
@@ -1189,49 +1151,18 @@ impl Effects {
         self.pixel_mode
     }
 
-    /// Applies a live `terminal.manage_colors` change.
-    ///
-    /// Turning ownership off restores every color this emitter changed before
-    /// suppressing future sequences, so saving the settings toggle takes effect
-    /// without waiting for exit. Turning it back on simply permits new
-    /// ownership sequences; the caller re-applies the brand palette.
-    pub fn set_manage_colors(&mut self, enabled: bool) {
-        if self.manage_colors == enabled {
-            return;
-        }
-        if enabled {
-            self.manage_colors = true;
-            self.reapply_colors();
-        } else {
-            self.restore_colors();
-            self.manage_colors = false;
-        }
-    }
-
     pub fn set_default_color(&mut self, slot: ColorSlot, color: Rgb, saved: Option<Rgb>) {
-        self.desired_defaults[slot_index(slot)] = Some(color);
-        if !self.manage_colors {
-            return;
-        }
         self.saved_defaults[slot_index(slot)] = saved;
         self.emit(Effect::SetDefaultColor { slot, color });
     }
 
     /// Sets one ANSI palette entry and remembers the original for cleanup.
     pub fn set_palette_color(&mut self, index: u8, color: Rgb, saved: Option<Rgb>) {
-        self.desired_palette.insert(index, color);
-        if !self.manage_colors {
-            return;
-        }
         self.saved_palette.insert(index, saved);
         self.emit(Effect::SetPaletteColor { index, color });
     }
 
     pub fn set_cursor_color(&mut self, color: Rgb, saved: Option<Rgb>) {
-        self.desired_cursor = Some(color);
-        if !self.manage_colors {
-            return;
-        }
         self.saved_cursor = saved;
         self.emit(Effect::SetCursorColor(color));
     }
@@ -1243,10 +1174,6 @@ impl Effects {
         saved_fg: Option<Rgb>,
         saved_bg: Option<Rgb>,
     ) {
-        self.desired_selection = Some((fg, bg));
-        if !self.manage_colors {
-            return;
-        }
         self.saved_selection_fg = saved_fg;
         self.saved_selection_bg = saved_bg;
         self.emit(Effect::SetSelectionColors { fg, bg });
@@ -1283,39 +1210,17 @@ impl Effects {
         self.cleaned = true;
         self.restore_colors();
 
-        // Terminal chrome is always cleaned up, even when color management is
-        // off: clearing progress and switching focus reporting back off is
-        // harmless when neither was active, and it keeps the clean-exit and
-        // panic paths emitting exactly the same cleanup set.
+        // Clearing progress and switching focus reporting back off is harmless
+        // when neither was active, and it keeps the clean-exit and panic paths
+        // emitting exactly the same cleanup set.
         self.emit(Effect::SetProgress(ProgressState::Clear));
         self.emit(Effect::SetFocusReporting(false));
         self.emit(Effect::ResetHyperlink);
         self.emit(Effect::CleanupGraphics);
     }
 
-    /// Re-applies the last requested brand colors after ownership is enabled.
-    fn reapply_colors(&mut self) {
-        for slot in [ColorSlot::Foreground, ColorSlot::Background] {
-            if let Some(color) = self.desired_defaults[slot_index(slot)] {
-                self.emit(Effect::SetDefaultColor { slot, color });
-            }
-        }
-        for (index, color) in self.desired_palette.clone() {
-            self.emit(Effect::SetPaletteColor { index, color });
-        }
-        if let Some(color) = self.desired_cursor {
-            self.emit(Effect::SetCursorColor(color));
-        }
-        if let Some((fg, bg)) = self.desired_selection {
-            self.emit(Effect::SetSelectionColors { fg, bg });
-        }
-    }
-
     /// Restores every owned color once. Safe to call when nothing is dirty.
     fn restore_colors(&mut self) {
-        if !self.manage_colors {
-            return;
-        }
         for slot in [ColorSlot::Foreground, ColorSlot::Background] {
             let index = slot_index(slot);
             if self.dirty_defaults[index] {
@@ -1344,17 +1249,7 @@ impl Effects {
     }
 
     fn supports(&self, effect: &Effect) -> bool {
-        match effect {
-            Effect::SetDefaultColor { .. }
-            | Effect::RestoreDefaultColor { .. }
-            | Effect::SetPaletteColor { .. }
-            | Effect::RestorePaletteColor { .. }
-            | Effect::SetCursorColor(_)
-            | Effect::RestoreCursorColor(_)
-            | Effect::SetSelectionColors { .. }
-            | Effect::RestoreSelectionColors { .. } => self.manage_colors,
-            _ => effect_supported_by(effect, &self.caps, self.pixel_mode),
-        }
+        effect_supported_by(effect, &self.caps, self.pixel_mode)
     }
 
     fn track(&mut self, effect: &Effect) {

@@ -661,13 +661,9 @@ fn graphical_app() -> App {
 
 fn flush_graphics(app: &mut App) -> Vec<effects::Effect> {
     let caps = app.capabilities();
-    let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
-    let mut emitter = effects::Effects::new(
-        Box::new(effects::RecordingSink::default()),
-        caps,
-        mode,
-        false,
-    );
+    let mode = effects::PixelMode::resolve(&caps);
+    let mut emitter =
+        effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, mode);
     app.flush_graphics(&mut emitter);
     emitter.recording_effects().unwrap().to_vec()
 }
@@ -677,7 +673,7 @@ fn graphics_text(effect: &effects::Effect) -> String {
         kitty_graphics: true,
         ..effects::Capabilities::default()
     };
-    let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
+    let mode = effects::PixelMode::resolve(&caps);
     effects::sequence_for(effect, &caps, mode).unwrap_or_default()
 }
 
@@ -748,13 +744,8 @@ fn draw_frame_recorded(
 
 fn make_recorder(app: &App) -> effects::Effects {
     let caps = app.capabilities();
-    let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
-    effects::Effects::new(
-        Box::new(effects::RecordingSink::default()),
-        caps,
-        mode,
-        false,
-    )
+    let mode = effects::PixelMode::resolve(&caps);
+    effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, mode)
 }
 
 fn has_transmit(effects: &[effects::Effect]) -> bool {
@@ -2440,145 +2431,59 @@ fn text_only_terminals_never_plan_pixel_chrome() {
 }
 
 #[test]
-fn app_resolves_one_pixel_mode_per_frame_from_policy_and_capabilities() {
+fn app_resolves_pixel_mode_when_capabilities_are_set() {
     let mut app = graphical_app();
+    assert_eq!(app.pixel_mode(), effects::PixelMode::Active);
     draw(&mut app, 120, 40);
     assert_eq!(app.pixel_mode(), effects::PixelMode::Active);
 
-    app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
-    draw(&mut app, 120, 40);
-    assert_eq!(
-        app.pixel_mode(),
-        effects::PixelMode::TextOnly,
-        "policy off resolves text-only even on a capable terminal"
-    );
-
-    app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Auto;
-    draw(&mut app, 120, 40);
-    assert_eq!(
-        app.pixel_mode(),
-        effects::PixelMode::Active,
-        "policy auto re-enables pixels without a restart"
-    );
-
     let mut text_only = sample_app();
+    assert_eq!(text_only.pixel_mode(), effects::PixelMode::TextOnly);
     draw(&mut text_only, 120, 40);
-    assert_eq!(
-        text_only.pixel_mode(),
-        effects::PixelMode::TextOnly,
-        "unusable capabilities resolve text-only even with policy auto"
-    );
+    assert_eq!(text_only.pixel_mode(), effects::PixelMode::TextOnly);
+
+    text_only.set_capabilities(effects::Capabilities {
+        kitty_graphics: true,
+        ..effects::Capabilities::default()
+    });
+    assert_eq!(text_only.pixel_mode(), effects::PixelMode::Active);
+    text_only.set_capabilities(effects::Capabilities::text_only());
+    assert_eq!(text_only.pixel_mode(), effects::PixelMode::TextOnly);
 }
 
 #[test]
-fn pixel_mode_toggle_off_deletes_placements_then_suppresses_escapes() {
-    let mut app = graphical_app();
-    let attachment = test_attachment(&app, "toggle-off", 80, 40);
-    push_user_image(&mut app, "look", attachment);
-    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    let caps = app.capabilities();
-    let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
-    let mut emitter = effects::Effects::new(
-        Box::new(effects::RecordingSink::default()),
-        caps,
-        mode,
-        false,
-    );
-    draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
-    draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
-    assert!(
-        app.chrome().layer().placement_count() > 0,
-        "chrome is placed before toggling off"
-    );
-
-    app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
-    let before = emitter.recording_effects().unwrap().len();
-    draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
-    let toggled = &emitter.recording_effects().unwrap()[before..];
-    assert!(
-        toggled.iter().any(|effect| matches!(
-            effect,
-            effects::Effect::Graphics(
-                effects::GraphicsEffect::Delete { .. }
-                    | effects::GraphicsEffect::DeletePlacement { .. }
-            )
-        )),
-        "the turn-off frame deletes existing placements: {toggled:?}"
-    );
-    assert_eq!(emitter.pixel_mode(), effects::PixelMode::TextOnly);
-
-    let before = emitter.recording_effects().unwrap().len();
-    draw_frame(&mut terminal, &mut app, &mut emitter).unwrap();
-    let steady = &emitter.recording_effects().unwrap()[before..];
-    assert!(
-        steady.iter().all(|effect| !matches!(
-            effect,
-            effects::Effect::Graphics(_) | effects::Effect::CleanupGraphics
-        )),
-        "subsequent frames stay free of graphics escapes: {steady:?}"
-    );
-    emitter.cleanup();
-    let after_cleanup = &emitter.recording_effects().unwrap()[before..];
-    assert!(
-        after_cleanup.iter().all(|effect| !matches!(
-            effect,
-            effects::Effect::Graphics(_) | effects::Effect::CleanupGraphics
-        )),
-        "cleanup suppresses graphics once the resolved mode is text-only: {after_cleanup:?}"
-    );
-}
-
-#[test]
-fn graphics_off_suppresses_chrome_and_inline_pixels_on_a_capable_terminal() {
-    let mut app = graphical_app();
-    app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Off;
+fn text_only_capabilities_keep_chrome_and_inline_images_as_text() {
+    let mut app = sample_app();
     let attachment = test_attachment(&app, "off-image", 80, 40);
     push_user_image(&mut app, "look", attachment);
 
     let text = draw(&mut app, 120, 40);
     draw(&mut app, 120, 40);
+    assert_eq!(app.pixel_mode(), effects::PixelMode::TextOnly);
     assert_eq!(app.chrome().layer().placement_count(), 0);
     assert_eq!(app.inline_controller().placement_count(), 0);
     assert!(flush_graphics(&mut app).is_empty());
     assert!(text.contains("off-image.png"), "{text}");
     assert!(text.contains("80×40"), "{text}");
-
-    // Turning graphics back on reuses the already-probed capabilities and
-    // restores pixel chrome after the normal debounce, without a restart.
-    app.deps.config.write().unwrap().terminal.graphics = GraphicsMode::Auto;
-    draw(&mut app, 120, 40);
-    draw(&mut app, 120, 40);
-    assert!(
-        app.chrome().layer().placement_count() > 0,
-        "graphics can be re-enabled at runtime"
-    );
 }
 
 #[test]
-fn saving_graphics_off_from_settings_takes_effect_immediately_and_persists() {
-    let mut app = graphical_app();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.toml");
-    app.deps.config_path = Some(path.clone());
-
-    app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
-    settings_navigate_to(&mut app, crate::tui::settings::Target::Graphics);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
-
-    assert!(app.input.settings.is_none(), "{:?}", app.input.settings);
-    assert_eq!(
-        app.deps.config.read().unwrap().terminal.graphics,
-        GraphicsMode::Off
+fn startup_warning_surfaces_only_when_graphics_are_unusable() {
+    let mut text_only = sample_app();
+    text_only.report_graphics_capabilities(&effects::Capabilities::text_only());
+    assert_eq!(text_only.toasts.len(), 1);
+    let toast = text_only.toasts.iter().next().unwrap();
+    assert!(
+        toast.title.contains("Kitty graphics not detected"),
+        "{toast:?}"
     );
-    assert_eq!(
-        Config::load_from(&path).unwrap().terminal.graphics,
-        GraphicsMode::Off
-    );
-    draw(&mut app, 120, 40);
-    draw(&mut app, 120, 40);
-    assert_eq!(app.chrome().layer().placement_count(), 0);
-    assert!(flush_graphics(&mut app).is_empty());
+    assert!(toast.body.contains("tmux/zellij"), "{toast:?}");
+    assert!(toast.body.contains("text-only fallback"), "{toast:?}");
+    assert!(toast.body.contains("degraded"), "{toast:?}");
+
+    let mut graphical = graphical_app();
+    graphical.report_graphics_capabilities(&graphical.capabilities());
+    assert!(graphical.toasts.is_empty());
 }
 
 #[test]
@@ -2815,13 +2720,9 @@ fn effects_cleanup_removes_every_inline_placement_on_exit_or_panic() {
     assert_eq!(app.inline_controller().placement_count(), 1);
 
     let caps = app.capabilities();
-    let mode = effects::PixelMode::resolve(GraphicsMode::Auto, &caps);
-    let mut emitter = effects::Effects::new(
-        Box::new(effects::RecordingSink::default()),
-        caps,
-        mode,
-        false,
-    );
+    let mode = effects::PixelMode::resolve(&caps);
+    let mut emitter =
+        effects::Effects::new(Box::new(effects::RecordingSink::default()), caps, mode);
     app.flush_graphics(&mut emitter);
     emitter.cleanup();
     let recorded = emitter.recording_effects().unwrap();
@@ -5579,7 +5480,6 @@ fn hovering_a_link_tracks_it_without_selection_and_shapes_the_pointer_when_suppo
         Box::new(effects::RecordingSink::default()),
         caps,
         effects::PixelMode::TextOnly,
-        true,
     );
     app.sync_pointer(&mut supported);
     let recorded = supported.recording_effects().unwrap().to_vec();
@@ -5614,7 +5514,6 @@ fn pointer_shapes_are_never_emitted_when_the_terminal_lacks_support() {
         Box::new(effects::RecordingSink::default()),
         effects::Capabilities::text_only(),
         effects::PixelMode::TextOnly,
-        true,
     );
     app.sync_pointer(&mut unsupported);
     assert!(
@@ -7143,7 +7042,6 @@ fn chrome_sync_emits_only_on_state_changes_and_respects_focus() {
             ..effects::Capabilities::default()
         },
         effects::PixelMode::TextOnly,
-        true,
     );
     let mut app = sample_app();
     let t0 = Instant::now();
@@ -9659,7 +9557,6 @@ fn auto_close_stays_silent_for_successful_subagents() {
             ..effects::Capabilities::default()
         },
         effects::PixelMode::TextOnly,
-        true,
     );
     assert!(
         !app.notify_subagent_finished(&finished, &mut emitter, Instant::now()),
@@ -10381,6 +10278,34 @@ fn saved_extras_rebuild_the_sandbox_and_system_prompt() {
             .extra_writable_paths
             .len(),
         1
+    );
+}
+
+#[test]
+fn saved_env_names_rebuild_the_sandbox_and_persist() {
+    let name = "BROKK_TUI_ENV_ALLOWLIST_TEST";
+    std::env::set_var(name, "tui-visible");
+    let mut app = sample_app();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    app.deps.config_path = Some(path.clone());
+
+    app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE));
+    settings_navigate_to(&mut app, crate::tui::settings::Target::AddEnv);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    type_into_settings(&mut app, name);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+    let argv = app.deps.sandbox.argv("true");
+    let saved = Config::load_from(&path).unwrap();
+    std::env::remove_var(name);
+    assert!(app.input.settings.is_none(), "{:?}", app.input.settings);
+    assert_eq!(saved.sandbox.env_allowlist, vec![name.to_string()]);
+    assert!(
+        argv.windows(3)
+            .any(|w| w[0] == "--setenv" && w[1] == name && w[2] == "tui-visible"),
+        "saved env name must rebuild the sandbox environment: {argv:?}"
     );
 }
 

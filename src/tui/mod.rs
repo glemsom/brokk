@@ -69,7 +69,7 @@ use render::{
 
 use crate::agent::{AgentEvent, AgentParams, AgentRuntime, CompactionHandle, ProviderFactory};
 use crate::attachment::{self, Attachment, AttachmentOrigin, KittyClipboardAssembler};
-use crate::config::{AutoCloseMode, Config, GraphicsMode};
+use crate::config::{AutoCloseMode, Config};
 use crate::sandbox::{Posture, Sandbox};
 use crate::skills::{Skill, SkillLoader, MAX_BODY_BYTES};
 use crate::subagent::{SubagentTabInfo, SubagentUiEvent};
@@ -587,15 +587,20 @@ impl App {
         self.pixel.capabilities()
     }
 
-    fn resolve_pixel_mode(&mut self) -> effects::PixelMode {
-        let policy = self
-            .deps
-            .config
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .terminal
-            .graphics;
-        self.pixel.resolve(policy)
+    /// Surfaces the startup fallback warning when the probe did not find usable
+    /// pixel graphics. Called on the real TUI startup path only.
+    fn report_graphics_capabilities(&mut self, capabilities: &effects::Capabilities) {
+        if capabilities.is_graphics_usable() {
+            return;
+        }
+        let title = "Kitty graphics not detected";
+        let body = "tmux/zellij or an unsupported terminal disables pixel graphics — running in text-only fallback; visuals will look degraded";
+        tracing::warn!(
+            kitty_graphics = capabilities.kitty_graphics,
+            multiplexer = ?capabilities.multiplexer,
+            "{title}: {body}"
+        );
+        self.toasts.push(title, body, self.tabs[0].id);
     }
 
     pub fn pixel_mode(&self) -> effects::PixelMode {
@@ -1832,15 +1837,16 @@ impl App {
     /// Persists and applies a settings config without resetting the session.
     ///
     /// The sandbox is rebuilt only when a field baked into it at
-    /// construction changed (writable paths, forwarding, agent socket), and
-    /// the main runtime's stable system prompt and sandbox are pointed at the
-    /// new environment for its next turn. Subagent tabs are spawn-frozen: they
-    /// keep the sandbox and system prompt they were created with. Provider,
+    /// construction changed (writable paths, env allowlist names, forwarding,
+    /// agent socket), and the main runtime's stable system prompt and sandbox
+    /// are pointed at the new environment for its next turn. Subagent tabs are
+    /// spawn-frozen: they keep the sandbox and system prompt they were created
+    /// with. Provider,
     /// model, and context settings are read from the shared config at each
     /// turn start, so only the shared `Arc<RwLock<Config>>` needs updating for
     /// them to take effect.
     pub(crate) fn save_settings(&mut self, config: Config) {
-        let (extras_changed, mcp_changed) = {
+        let (sandbox_changed, mcp_changed) = {
             let current = self
                 .deps
                 .config
@@ -1848,17 +1854,18 @@ impl App {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // Every field is baked into the sandbox at construction, so a
             // change to any of them requires a rebuild.
-            let extras_changed = current.sandbox.extra_writable_paths
+            let sandbox_changed = current.sandbox.extra_writable_paths
                 != config.sandbox.extra_writable_paths
+                || current.sandbox.env_allowlist != config.sandbox.env_allowlist
                 || current.sandbox.forward_ssh_agent != config.sandbox.forward_ssh_agent
                 || current.sandbox.ssh_agent_socket != config.sandbox.ssh_agent_socket
                 || current.sandbox.forward_keyring != config.sandbox.forward_keyring
                 || current.sandbox.keyring_bus_address != config.sandbox.keyring_bus_address
                 || current.sandbox.shadow_ssh_config != config.sandbox.shadow_ssh_config;
-            (extras_changed, current.mcp != config.mcp)
+            (sandbox_changed, current.mcp != config.mcp)
         };
 
-        let new_sandbox = if extras_changed {
+        let new_sandbox = if sandbox_changed {
             let posture = if self.deps.sandbox_posture == Posture::Unsafe.label() {
                 Posture::Unsafe
             } else {
@@ -2145,32 +2152,19 @@ pub async fn run(deps: TuiDeps) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let (manage_colors, graphics_policy, mouse_capture) = {
-        let config = deps
-            .config
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            config.terminal.manage_colors,
-            config.terminal.graphics,
-            config.terminal.mouse_capture,
-        )
-    };
-    let graphics_allowed = graphics_policy == GraphicsMode::Auto;
-
-    let mut guard = TerminalGuard::enter(manage_colors, graphics_policy, mouse_capture)?;
+    let mut guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
     // Probe once after entering the alternate screen. Results are advisory:
-    // slow/malformed/missing replies leave the terminal text-only. With
-    // graphics off the probe omits the Kitty graphics query entirely.
-    let capabilities = effects::probe_with_graphics(graphics_allowed);
+    // slow/malformed/missing replies leave the terminal text-only.
+    let capabilities = effects::probe();
     guard.set_capabilities(capabilities.clone());
 
     let mut app = App::new(deps);
-    app.set_capabilities(capabilities);
+    app.set_capabilities(capabilities.clone());
+    app.report_graphics_capabilities(&capabilities);
     // `Terminal::new`/`clear` above cleared the whole screen, which the
     // graphics protocol treats as removing every image. Nothing is applied
     // yet, but recording the clear here keeps the startup path on the same
@@ -2289,22 +2283,10 @@ async fn event_loop(
     app.start_chrome(guard.effects_mut(), Instant::now());
 
     loop {
-        // Settings can toggle color ownership mid-session; apply the latest
-        // policy before drawing so the next frame never writes a stale escape.
-        let manage_colors = app
-            .deps
-            .config
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .terminal
-            .manage_colors;
-        guard.effects_mut().set_manage_colors(manage_colors);
-
-        // `draw_frame` owns synchronized framing and resolves/flushes graphics;
-        // see docs/architecture.md ("terminal profile + effects seam").
+        // `draw_frame` owns synchronized framing and flushes graphics; see
+        // docs/architecture.md ("terminal profile + effects seam").
         let draw_result = draw_frame(terminal, app, guard.effects_mut());
         draw_result?;
-        guard.set_pixel_mode(app.pixel_mode());
         if app.quit {
             break;
         }
@@ -2445,7 +2427,7 @@ fn open_link_target_with(
 
 /// Renders one frame and atomically replaces `app.frame` with its output.
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
-    let pixel_mode = app.resolve_pixel_mode();
+    let pixel_mode = app.pixel_mode();
     let attachment_rows = u16::from(!app.attachments.is_empty());
     let queue_rows = u16::from(app.active().transcript_snapshot().has_queued_messages());
     let chip_rows = attachment_rows + queue_rows;
@@ -2484,9 +2466,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     render_top_rail(frame, &mut out, app, pixel_mode, &rail_info);
     render_main(frame, &mut out, app, pixel_mode, &rail_info);
     let trust_highlight = app.trust_copy_focus.or_else(|| app.hovered_copy_field());
-    // The face is a pixel surface too, but it now goes through the shared
-    // graphics layer. With graphics off (or unusable) the rail keeps its text
-    // fallback instead of drawing through a second image protocol.
+    // The face is a pixel surface too, but it goes through the shared graphics
+    // layer. When pixel graphics are unusable the rail keeps its text fallback
+    // instead of drawing through a second image protocol.
     // One overlay selection style: filled accent bar with chrome off, foreground
     // emphasis with it on (see `theme::selection`).
     let overlay_selection = theme::selection(pixel_chrome);

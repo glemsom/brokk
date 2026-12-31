@@ -22,7 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::config::{Config, GraphicsMode, ReasoningEffort, WireFormat};
+use crate::config::{validate_env_name, Config, ReasoningEffort, WireFormat};
 use crate::tui::theme;
 
 /// What the pane asks the TUI to do after a key or mouse event.
@@ -53,6 +53,9 @@ pub enum Target {
     /// One extra writable sandbox path, by index.
     Extra(usize),
     AddExtra,
+    /// One allowlisted sandbox environment variable name, by index.
+    Env(usize),
+    AddEnv,
     /// Forward the host SSH agent into the sandbox.
     ForwardSshAgent,
     /// Forward the host session bus keyring through the scoped proxy.
@@ -60,14 +63,11 @@ pub enum Target {
     SkillsEnabled,
     /// `AGENTS.md` project-instruction toggle.
     InstructionsEnabled,
-    /// Terminal color takeover toggle.
-    ManageColors,
-    Graphics,
     Notifications,
-    /// Whether Brokk captures mouse events (next launch).
-    MouseCapture,
     /// Auto-close finished subagent tabs (`off` / `successful` / `all`).
     AutoClose,
+    /// Master switch for all MCP servers.
+    McpEnabled,
     /// Allow untrusted workspace root `.mcp.json` MCP servers.
     McpWorkspaceServers,
     Vision,
@@ -82,6 +82,7 @@ enum TextTarget {
     SessionTurnCap,
     SubagentMaxJobs,
     ExtraPath,
+    EnvName,
 }
 
 /// Cap for one paste. Values render on a single row, so an oversized
@@ -158,17 +159,17 @@ impl SettingsPane {
             Target::SubagentMaxJobs,
         ];
         targets.extend((0..self.config.sandbox.extra_writable_paths.len()).map(Target::Extra));
+        targets.push(Target::AddExtra);
+        targets.extend((0..self.config.sandbox.env_allowlist.len()).map(Target::Env));
         targets.extend([
-            Target::AddExtra,
+            Target::AddEnv,
             Target::ForwardSshAgent,
             Target::ForwardKeyring,
             Target::SkillsEnabled,
             Target::InstructionsEnabled,
-            Target::ManageColors,
-            Target::Graphics,
             Target::Notifications,
-            Target::MouseCapture,
             Target::AutoClose,
+            Target::McpEnabled,
             Target::McpWorkspaceServers,
             Target::Vision,
         ]);
@@ -211,8 +212,10 @@ impl SettingsPane {
             }
             KeyCode::Enter | KeyCode::Char(' ') => self.activate(),
             KeyCode::Delete | KeyCode::Backspace => {
-                if let Target::Extra(index) = self.selected_target() {
-                    self.remove_extra(index);
+                match self.selected_target() {
+                    Target::Extra(index) => self.remove_extra(index),
+                    Target::Env(index) => self.remove_env(index),
+                    _ => {}
                 }
                 SettingsAction::None
             }
@@ -299,27 +302,16 @@ impl SettingsPane {
                 self.config.instructions.enabled = !self.config.instructions.enabled;
                 self.error = None;
             }
-            Target::ManageColors => {
-                self.config.terminal.manage_colors = !self.config.terminal.manage_colors;
-                self.error = None;
-            }
-            Target::Graphics => {
-                self.config.terminal.graphics = match self.config.terminal.graphics {
-                    GraphicsMode::Auto => GraphicsMode::Off,
-                    GraphicsMode::Off => GraphicsMode::Auto,
-                };
-                self.error = None;
-            }
             Target::Notifications => {
                 self.config.terminal.notifications = !self.config.terminal.notifications;
                 self.error = None;
             }
-            Target::MouseCapture => {
-                self.config.terminal.mouse_capture = !self.config.terminal.mouse_capture;
-                self.error = None;
-            }
             Target::AutoClose => {
                 self.config.subagent_auto_close = self.config.subagent_auto_close.next();
+                self.error = None;
+            }
+            Target::McpEnabled => {
+                self.config.mcp.enabled = !self.config.mcp.enabled;
                 self.error = None;
             }
             Target::McpWorkspaceServers => {
@@ -343,24 +335,23 @@ impl SettingsPane {
             Target::SessionTurnCap => self.begin_edit(TextTarget::SessionTurnCap),
             Target::SubagentMaxJobs => self.begin_edit(TextTarget::SubagentMaxJobs),
             Target::AddExtra => self.begin_edit(TextTarget::ExtraPath),
+            Target::AddEnv => self.begin_edit(TextTarget::EnvName),
             Target::WireFormat
             | Target::ReasoningEffort
             | Target::ForwardSshAgent
             | Target::ForwardKeyring
             | Target::SkillsEnabled
             | Target::InstructionsEnabled
-            | Target::ManageColors
-            | Target::Graphics
             | Target::Notifications
-            | Target::MouseCapture
             | Target::AutoClose
+            | Target::McpEnabled
             | Target::McpWorkspaceServers
             | Target::Vision => {
                 self.toggle_if_toggle();
             }
-            // The env var name is deliberately read-only, and an existing extra
-            // path is removed with Delete/Backspace.
-            Target::ApiKeyEnv | Target::Extra(_) => {}
+            // The API key env var name is deliberately read-only, and existing
+            // extra paths/env names are removed with Delete/Backspace.
+            Target::ApiKeyEnv | Target::Extra(_) | Target::Env(_) => {}
         }
         SettingsAction::None
     }
@@ -374,6 +365,7 @@ impl SettingsPane {
             TextTarget::SessionTurnCap => self.config.session_turn_cap.to_string(),
             TextTarget::SubagentMaxJobs => self.config.subagent_max_concurrent_jobs.to_string(),
             TextTarget::ExtraPath => String::new(),
+            TextTarget::EnvName => String::new(),
         };
         let cursor = buffer.chars().count();
         self.edit = Some(Edit {
@@ -533,6 +525,29 @@ impl SettingsPane {
                 }
                 self.config.sandbox.extra_writable_paths.push(path);
             }
+            TextTarget::EnvName => {
+                let name = edit.buffer.as_str();
+                if name.is_empty() {
+                    return Err("env var name cannot be empty".to_string());
+                }
+                if validate_env_name(name).is_err() {
+                    return Err(format!(
+                        "invalid env var name {name:?}: names cannot contain whitespace, '=' or NUL"
+                    ));
+                }
+                if self
+                    .config
+                    .sandbox
+                    .env_allowlist
+                    .iter()
+                    .any(|existing| existing == name)
+                {
+                    return Err(format!(
+                        "env var name is a duplicate (already listed): {name}"
+                    ));
+                }
+                self.config.sandbox.env_allowlist.push(name.to_string());
+            }
         }
         Ok(())
     }
@@ -546,6 +561,19 @@ impl SettingsPane {
         self.selected = targets
             .iter()
             .position(|target| *target == Target::AddExtra)
+            .unwrap_or(0);
+        self.error = None;
+    }
+
+    fn remove_env(&mut self, index: usize) {
+        if index >= self.config.sandbox.env_allowlist.len() {
+            return;
+        }
+        self.config.sandbox.env_allowlist.remove(index);
+        let targets = self.targets();
+        self.selected = targets
+            .iter()
+            .position(|target| *target == Target::AddEnv)
             .unwrap_or(0);
         self.error = None;
     }
@@ -590,6 +618,20 @@ impl SettingsPane {
                 return Err(format!("extra path is listed twice: {}", path.display()));
             }
             seen.push(path.clone());
+        }
+        let mut seen_envs: Vec<&String> = Vec::new();
+        for name in &self.config.sandbox.env_allowlist {
+            if validate_env_name(name).is_err() {
+                return Err(format!(
+                    "invalid env var name {name:?}: names cannot contain whitespace, '=' or NUL"
+                ));
+            }
+            if seen_envs.contains(&name) {
+                return Err(format!(
+                    "env var name is a duplicate (already listed): {name}"
+                ));
+            }
+            seen_envs.push(name);
         }
         Ok(self.config.clone())
     }
@@ -753,7 +795,7 @@ impl SettingsPane {
                 Span::styled("Enter", theme::accent()),
                 Span::styled(" edit/toggle   ", theme::muted()),
                 Span::styled("Del", theme::accent()),
-                Span::styled(" remove path   ", theme::muted()),
+                Span::styled(" remove row   ", theme::muted()),
                 Span::styled("Ctrl+S", theme::accent()),
                 Span::styled(" save   ", theme::muted()),
                 Span::styled("Esc", theme::accent()),
@@ -884,6 +926,24 @@ impl SettingsPane {
             "Enter an absolute path · Del removes".to_string(),
             false,
         ));
+        if self.config.sandbox.env_allowlist.is_empty() {
+            rows.push(note("no env names configured".to_string()));
+        } else {
+            for (env_index, name) in self.config.sandbox.env_allowlist.iter().enumerate() {
+                rows.push(field(
+                    Target::Env(env_index),
+                    &format!("env {}", env_index + 1),
+                    name.clone(),
+                    false,
+                ));
+            }
+        }
+        rows.push(field(
+            Target::AddEnv,
+            "add env",
+            "Enter an env var name (never its value) · Del removes".to_string(),
+            false,
+        ));
         rows.push(field(
             Target::ForwardSshAgent,
             "SSH agent",
@@ -926,41 +986,12 @@ impl SettingsPane {
             false,
         ));
         rows.push(field(
-            Target::ManageColors,
-            "terminal colors",
-            if self.config.terminal.manage_colors {
-                "brokk owns OSC 10/11 (next launch)".to_string()
-            } else {
-                "terminal default (next launch)".to_string()
-            },
-            false,
-        ));
-        rows.push(field(
-            Target::Graphics,
-            "graphics",
-            match self.config.terminal.graphics {
-                GraphicsMode::Auto => "auto · use probed capabilities".to_string(),
-                GraphicsMode::Off => "off · text only".to_string(),
-            },
-            false,
-        ));
-        rows.push(field(
             Target::Notifications,
             "notifications",
             if self.config.terminal.notifications {
                 "enabled".to_string()
             } else {
                 "disabled".to_string()
-            },
-            false,
-        ));
-        rows.push(field(
-            Target::MouseCapture,
-            "mouse capture",
-            if self.config.terminal.mouse_capture {
-                "brokk owns mouse · app drag copy/click/wheel (next launch)".to_string()
-            } else {
-                "terminal owns mouse · native drag select & wheel (next launch)".to_string()
             },
             false,
         ));
@@ -975,9 +1006,21 @@ impl SettingsPane {
             false,
         ));
         rows.push(field(
+            Target::McpEnabled,
+            "MCP enabled",
+            if self.config.mcp.enabled {
+                "enabled · user-configured and allowed workspace servers".to_string()
+            } else {
+                "disabled · all MCP servers off".to_string()
+            },
+            false,
+        ));
+        rows.push(field(
             Target::McpWorkspaceServers,
             ".mcp.json",
-            if self.config.mcp.workspace_servers {
+            if !self.config.mcp.enabled {
+                "inactive · MCP is disabled".to_string()
+            } else if self.config.mcp.workspace_servers {
                 "on · run workspace servers (untrusted)".to_string()
             } else {
                 "off · ignore workspace servers (untrusted)".to_string()
@@ -1005,6 +1048,7 @@ impl SettingsPane {
                 TextTarget::SessionTurnCap => Target::SessionTurnCap,
                 TextTarget::SubagentMaxJobs => Target::SubagentMaxJobs,
                 TextTarget::ExtraPath => Target::AddExtra,
+                TextTarget::EnvName => Target::AddEnv,
             };
             for row in &mut rows {
                 if row.target == index(target.clone()) {
@@ -1137,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn toggles_flip_wire_format_skills_instructions_and_terminal_colors() {
+    fn toggles_flip_wire_format_skills_instructions_and_terminal_notifications() {
         let mut pane = SettingsPane::new(&Config::default());
 
         navigate_to(&mut pane, Target::WireFormat);
@@ -1156,24 +1200,11 @@ mod tests {
         pane.handle_key(plain(KeyCode::Enter));
         assert!(pane.config().instructions.enabled);
 
-        navigate_to(&mut pane, Target::ManageColors);
-        pane.handle_key(plain(KeyCode::Right));
-        assert!(!pane.config().terminal.manage_colors);
-
-        navigate_to(&mut pane, Target::Graphics);
-        pane.handle_key(plain(KeyCode::Enter));
-        assert_eq!(pane.config().terminal.graphics, GraphicsMode::Off);
-        pane.handle_key(plain(KeyCode::Char(' ')));
-        assert_eq!(pane.config().terminal.graphics, GraphicsMode::Auto);
-
         navigate_to(&mut pane, Target::Notifications);
         pane.handle_key(plain(KeyCode::Enter));
         assert!(!pane.config().terminal.notifications);
-
-        navigate_to(&mut pane, Target::MouseCapture);
-        assert!(pane.config().terminal.mouse_capture);
-        pane.handle_key(plain(KeyCode::Enter));
-        assert!(!pane.config().terminal.mouse_capture);
+        pane.handle_key(plain(KeyCode::Right));
+        assert!(pane.config().terminal.notifications);
 
         navigate_to(&mut pane, Target::ForwardSshAgent);
         pane.handle_key(plain(KeyCode::Right));
@@ -1372,6 +1403,150 @@ mod tests {
     }
 
     #[test]
+    fn env_allowlist_names_add_validate_deduplicate_and_remove() {
+        let mut pane = SettingsPane::new(&Config::default());
+        let text = draw(&mut pane, 120, 40);
+        assert!(text.contains("no env names configured"), "{text}");
+        assert!(text.contains("add env"), "{text}");
+
+        navigate_to(&mut pane, Target::AddEnv);
+        pane.handle_key(plain(KeyCode::Enter));
+        type_text(&mut pane, "BAD NAME");
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(pane.is_editing());
+        assert!(pane.error().unwrap().contains("env var name"));
+        assert!(pane.config().sandbox.env_allowlist.is_empty());
+
+        clear_edit(&mut pane);
+        type_text(&mut pane, "BAD=NAME");
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(pane.is_editing());
+        assert!(pane.config().sandbox.env_allowlist.is_empty());
+
+        clear_edit(&mut pane);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(pane.is_editing());
+        assert!(pane.error().unwrap().contains("cannot be empty"));
+        assert!(pane.config().sandbox.env_allowlist.is_empty());
+
+        clear_edit(&mut pane);
+        type_text(&mut pane, "CARGO_HOME");
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.is_editing());
+        assert_eq!(
+            pane.config().sandbox.env_allowlist,
+            vec!["CARGO_HOME".to_string()]
+        );
+
+        navigate_to(&mut pane, Target::AddEnv);
+        pane.handle_key(plain(KeyCode::Enter));
+        type_text(&mut pane, "CARGO_HOME");
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(pane.is_editing());
+        assert!(pane.error().unwrap().contains("already listed"));
+        pane.handle_key(plain(KeyCode::Esc));
+
+        let text = draw(&mut pane, 120, 40);
+        assert!(text.contains("env 1"), "{text}");
+        assert!(text.contains("CARGO_HOME"), "{text}");
+
+        // Saving returns the new allowlist.
+        let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let SettingsAction::Save(config) = action else {
+            panic!("expected save, got {action:?}");
+        };
+        assert_eq!(config.sandbox.env_allowlist, vec!["CARGO_HOME".to_string()]);
+
+        navigate_to(&mut pane, Target::Env(0));
+        pane.handle_key(plain(KeyCode::Backspace));
+        assert!(pane.config().sandbox.env_allowlist.is_empty());
+        assert_eq!(pane.selected_target(), Target::AddEnv);
+    }
+
+    #[test]
+    fn validated_rejects_hand_edited_bad_env_allowlists() {
+        for (names, expected) in [
+            (vec!["".to_string()], "env var name"),
+            (vec!["A B".to_string()], "env var name"),
+            (vec!["A=B".to_string()], "env var name"),
+            (vec!["A\0B".to_string()], "env var name"),
+            (vec!["DUP".to_string(), "DUP".to_string()], "already listed"),
+        ] {
+            let config = Config {
+                sandbox: crate::config::SandboxConfig {
+                    env_allowlist: names,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut pane = SettingsPane::new(&config);
+            let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+            assert_eq!(action, SettingsAction::None);
+            let error = pane.error().unwrap_or("");
+            assert!(error.contains(expected), "{error:?} missing {expected:?}");
+        }
+    }
+
+    #[test]
+    fn env_allowlist_row_never_renders_host_values() {
+        std::env::set_var("BROKK_SETTINGS_ENV_VALUE", "super-secret-value");
+        let config = Config {
+            sandbox: crate::config::SandboxConfig {
+                env_allowlist: vec!["BROKK_SETTINGS_ENV_VALUE".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pane = SettingsPane::new(&config);
+        let text = draw(&mut pane, 120, 40);
+        std::env::remove_var("BROKK_SETTINGS_ENV_VALUE");
+        assert!(text.contains("BROKK_SETTINGS_ENV_VALUE"), "{text}");
+        assert!(!text.contains("super-secret-value"), "{text}");
+    }
+
+    #[test]
+    fn mcp_master_toggle_disables_mcp_and_marks_workspace_row_inactive() {
+        let mut pane = SettingsPane::new(&Config::default());
+        assert!(pane.config().mcp.enabled);
+        let enabled = draw(&mut pane, 120, 40);
+        assert!(
+            enabled.contains("enabled · user-configured and allowed workspace servers"),
+            "{enabled}"
+        );
+
+        navigate_to(&mut pane, Target::McpEnabled);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.config().mcp.enabled);
+        pane.handle_key(plain(KeyCode::Char(' ')));
+        assert!(pane.config().mcp.enabled);
+        pane.handle_key(plain(KeyCode::Right));
+        assert!(!pane.config().mcp.enabled);
+        let disabled = draw(&mut pane, 120, 40);
+        assert!(
+            disabled.contains("disabled · all MCP servers off"),
+            "{disabled}"
+        );
+        assert!(
+            disabled.contains("inactive · MCP is disabled"),
+            "{disabled}"
+        );
+
+        let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let SettingsAction::Save(config) = action else {
+            panic!("expected save, got {action:?}");
+        };
+        assert!(!config.mcp.enabled);
+
+        pane.handle_key(plain(KeyCode::Left));
+        assert!(pane.config().mcp.enabled);
+        let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let SettingsAction::Save(config) = action else {
+            panic!("expected save, got {action:?}");
+        };
+        assert!(config.mcp.enabled);
+    }
+
+    #[test]
     fn max_concurrent_subagent_jobs_edits_and_validates() {
         let mut pane = SettingsPane::new(&Config::default());
         navigate_to(&mut pane, Target::SubagentMaxJobs);
@@ -1519,6 +1694,16 @@ mod tests {
         pane.handle_key(plain(KeyCode::Enter));
 
         assert_eq!(pane.config().provider.model.len(), PASTE_LIMIT);
+    }
+
+    #[test]
+    fn removed_terminal_ownership_rows_are_not_shown() {
+        let mut pane = SettingsPane::new(&Config::default());
+        let text = draw(&mut pane, 120, 40);
+        assert!(!text.contains("terminal colors"), "{text}");
+        assert!(!text.contains("mouse capture"), "{text}");
+        assert!(!text.contains("graphics"), "{text}");
+        assert!(text.contains("notifications"), "{text}");
     }
 
     #[test]

@@ -19,14 +19,14 @@ performing this checklist.
 
   ```toml
   [terminal]
-  manage_colors = true
-  graphics = "auto"
   notifications = true
-  mouse_capture = true
 
   [provider]
   vision = true
   ```
+
+  Terminal colors, mouse capture, and pixel graphics are always managed by
+  Brokk; legacy `manage_colors`, `graphics`, and `mouse_capture` keys are ignored.
 
 - Save a copy of the config before the run so settings persistence can be
   checked. Delete session state only after collecting evidence.
@@ -173,39 +173,32 @@ performing this checklist.
       cropped while visible, culled off-screen, and re-placed without
       retransmission. Open zoom; the image appears above text, inline placements
       disappear, Esc/click closes and restores them.
-- [ ] With graphics off (or in tmux/zellij), the same image shows a readable
-      placeholder with `click to zoom · open · copy`, sized stably while text
-      streams. Zoom shows the text placeholder; no pixel escape leaks.
+- [ ] In tmux/zellij or an unsupported terminal, the same image shows a
+      readable placeholder with `click to zoom · open · copy`, sized stably
+      while text streams. Zoom shows the text placeholder; no pixel escape
+      leaks. Startup surfaces the Kitty-graphics-not-detected warning toast
+      explaining the text-only fallback and degraded visuals.
 
 ## Settings and degradation passes
 
 Repeat the whole flow, or the listed subset, under each condition:
 
-- [ ] **Graphics off**: set `graphics = "off"` from Settings and save. Pixel
-      chrome, face, inline images, and zoom turn off immediately without a
-      restart; text layout and all interactions remain. Re-enable it and confirm
-      chrome returns after the debounce. Restart and confirm the persisted value.
-- [ ] **Multiplexer**: run inside tmux and inside zellij. Confirm the same
-      text-only path, correct resize handling, palette ownership of tmux/zellij
-      panes where allowed, and no graphics query or placement escapes.
-- [ ] **Color management off**: set `manage_colors = false` and save. Existing
-      brand colors are restored immediately, no new palette/cursor/selection/
-      default-color sequences are written, and the terminal keeps its own colors.
-      Re-enable and confirm brand colors return. Restart and confirm persistence.
+- [ ] **Multiplexer**: run inside tmux and inside zellij. Confirm the startup
+      Kitty-graphics-not-detected warning toast, the same text-only path,
+      correct resize handling, palette ownership of tmux/zellij panes where
+      allowed, and no graphics query or placement escapes.
 - [ ] **Notifications off**: set `notifications = false`. Finish an unfocused
       turn and confirm no notification while the in-app status/toast is intact.
       Restart and confirm it persists.
-- [ ] **Mouse capture off**: set `mouse_capture = false` and restart. Drag
-      selection and wheel scrolling use the terminal's native behavior; Brokk
-      does not emit mouse-capture setup/disable escapes and in-app clicks/drag
-      copy/wheel do not fire. Keyboard and palette copy still work. Restore
-      `true` afterward.
 - [ ] **Vision off**: set `vision = false`. Attach an image and send. The turn is
       rejected with a clear composer status and the chip stays attached; no image
       is silently dropped. Restart and confirm it persists.
 - [ ] **Unknown/text-only terminal**: run in a basic terminal or with a probe
-      that does not answer. There are no pixel escapes, placeholders are
-      readable, and the session stays fully usable.
+      that does not answer. Confirm the startup warning toast, no pixel escapes,
+      readable placeholders, and that the session stays fully usable.
+- [ ] **Legacy config**: start with `manage_colors`, `graphics`, and
+      `mouse_capture` present in `config.toml`. Startup ignores them cleanly;
+      saving drops them while preserving `notifications`.
 
 ## Overlays, tabs, and focus precedence
 
@@ -241,7 +234,7 @@ Repeat the whole flow, or the listed subset, under each condition:
 - [ ] Capture Kitty and Ghostty screenshots for: idle shell, streaming answer
       with code/diff/table, tool cards collapsed/expanded, command palette,
       mission control with toasts, image chip/composer, inline images, and zoom.
-- [ ] Capture one screenshot each for graphics off, tmux/zellij, and
-      manage-colors off.
+- [ ] Capture one screenshot each for tmux/zellij and an unsupported text-only
+      terminal.
 - [ ] Write a short note comparing the captured frames to the visual contract:
       what matches, intentional deviations, and any follow-up polish items.

@@ -20,18 +20,18 @@ expression: text
                 │── Sandbox ──                                                                         │                
                 │  none configured                                                                     │                
                 │  add path                Enter an absolute path · Del removes                        │                
+                │  no env names configured                                                             │                
+                │  add env                 Enter an env var name (never its value) · Del removes       │                
                 │  SSH agent               off · sandbox cannot reach agent keys                       │                
                 │  keyring                 off · sandbox cannot reach keyring                          │                
                 │── Features ──                                                                        │                
                 │  skills                  enabled                                                     │                
                 │  AGENTS.md               enabled · read at startup                                   │                
-                │  terminal colors         brokk owns OSC 10/11 (next launch)                          │                
-                │  graphics                auto · use probed capabilities                              │                
                 │  notifications           enabled                                                     │                
-                │  mouse capture           brokk owns mouse · app drag copy/click/wheel (next launch)  │                
                 │  auto-close tabs         off · keep finished subagent tabs                           │                
+                │  MCP enabled             enabled · user-configured and allowed workspace servers     │                
                 │  .mcp.json               off · ignore workspace servers (untrusted)                  │                
                 │  vision                  images enabled · paste attaches a thumbnail chip            │                
-                │↑/↓ move   Enter edit/toggle   Del remove path   Ctrl+S save   Esc cancel             │                
+                │↑/↓ move   Enter edit/toggle   Del remove row   Ctrl+S save   Esc cancel              │                
                 │  🔒  keys stay in env vars — never stored in config.toml                              │                
                 ╰──────────────────────────────────────────────────────────────────────────────────────╯

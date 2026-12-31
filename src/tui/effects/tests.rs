@@ -16,18 +16,13 @@ fn ghostty_env() -> ProbeEnv {
     }
 }
 
-fn recording(caps: Capabilities, manage_colors: bool) -> Effects {
-    let pixel_mode = PixelMode::resolve(GraphicsMode::Auto, &caps);
-    Effects::new(
-        Box::new(RecordingSink::default()),
-        caps,
-        pixel_mode,
-        manage_colors,
-    )
+fn recording(caps: Capabilities) -> Effects {
+    let pixel_mode = PixelMode::resolve(&caps);
+    Effects::new(Box::new(RecordingSink::default()), caps, pixel_mode)
 }
 
 fn build_sequence(effect: &Effect, caps: &Capabilities) -> Option<String> {
-    sequence_for(effect, caps, PixelMode::resolve(GraphicsMode::Auto, caps))
+    sequence_for(effect, caps, PixelMode::resolve(caps))
 }
 
 fn effects(emitter: &mut Effects) -> &[Effect] {
@@ -140,19 +135,15 @@ fn sequence_for_frames_synchronized_output_only_when_supported() {
 }
 
 #[test]
-fn pixel_mode_resolves_graphics_policy_and_terminal_capability() {
+fn pixel_mode_resolves_from_terminal_capability() {
     let capable = Capabilities {
         kitty_graphics: true,
         ..Capabilities::default()
     };
-    assert!(PixelMode::resolve(GraphicsMode::Auto, &capable).is_active());
+    assert!(PixelMode::resolve(&capable).is_active());
     assert!(
-        !PixelMode::resolve(GraphicsMode::Off, &capable).is_active(),
-        "graphics policy off wins even on a capable terminal"
-    );
-    assert!(
-        !PixelMode::resolve(GraphicsMode::Auto, &Capabilities::text_only()).is_active(),
-        "unusable capabilities stay text-only even when policy allows pixels"
+        !PixelMode::resolve(&Capabilities::text_only()).is_active(),
+        "unusable capabilities stay text-only"
     );
     let multiplexed = Capabilities {
         kitty_graphics: true,
@@ -160,7 +151,7 @@ fn pixel_mode_resolves_graphics_policy_and_terminal_capability() {
         ..Capabilities::default()
     };
     assert!(
-        !PixelMode::resolve(GraphicsMode::Auto, &multiplexed).is_active(),
+        !PixelMode::resolve(&multiplexed).is_active(),
         "a multiplexer makes the resolved mode text-only"
     );
 }
@@ -195,7 +186,7 @@ fn sequence_for_default_colors_sets_and_restores() {
 #[test]
 fn sequence_for_graphics_cleanup_requires_active_pixel_mode() {
     let text = Capabilities::text_only();
-    let text_mode = PixelMode::resolve(GraphicsMode::Auto, &text);
+    let text_mode = PixelMode::resolve(&text);
     assert_eq!(
         sequence_for(&Effect::CleanupGraphics, &text, text_mode),
         None
@@ -204,12 +195,7 @@ fn sequence_for_graphics_cleanup_requires_active_pixel_mode() {
         kitty_graphics: true,
         ..Capabilities::default()
     };
-    let policy_off = PixelMode::resolve(GraphicsMode::Off, &graphical);
-    assert_eq!(
-        sequence_for(&Effect::CleanupGraphics, &graphical, policy_off),
-        None
-    );
-    let active = PixelMode::resolve(GraphicsMode::Auto, &graphical);
+    let active = PixelMode::resolve(&graphical);
     assert_eq!(
         sequence_for(&Effect::CleanupGraphics, &graphical, active).as_deref(),
         Some("\x1b_Ga=d,d=A\x1b\\")
@@ -217,24 +203,10 @@ fn sequence_for_graphics_cleanup_requires_active_pixel_mode() {
 }
 
 #[test]
-fn resolved_pixel_mode_gates_graphics_escapes_even_on_a_capable_terminal() {
-    let caps = Capabilities {
-        kitty_graphics: true,
-        ..Capabilities::default()
-    };
-    let mut policy_off = recording(caps.clone(), false);
-    policy_off.set_pixel_mode(PixelMode::resolve(GraphicsMode::Off, &caps));
-    policy_off.emit(Effect::Graphics(GraphicsEffect::Delete { id: 1 }));
-    policy_off.cleanup();
-    assert!(
-        effects(&mut policy_off).is_empty(),
-        "graphics-off policy writes no pixel escapes: {:?}",
-        effects(&mut policy_off)
-    );
-
+fn resolved_pixel_mode_gates_graphics_escapes() {
     let text = Capabilities::text_only();
-    let mut unusable = recording(text.clone(), false);
-    unusable.set_pixel_mode(PixelMode::resolve(GraphicsMode::Auto, &text));
+    let mut unusable = recording(text.clone());
+    unusable.set_pixel_mode(PixelMode::resolve(&text));
     unusable.emit(Effect::Graphics(GraphicsEffect::Delete { id: 2 }));
     unusable.cleanup();
     assert!(
@@ -243,13 +215,23 @@ fn resolved_pixel_mode_gates_graphics_escapes_even_on_a_capable_terminal() {
         effects(&mut unusable)
     );
 
-    let mut active = recording(caps.clone(), false);
-    active.set_pixel_mode(PixelMode::resolve(GraphicsMode::Auto, &caps));
+    let caps = Capabilities {
+        kitty_graphics: true,
+        ..Capabilities::default()
+    };
+    let mut active = recording(caps.clone());
+    active.set_pixel_mode(PixelMode::resolve(&caps));
     active.emit(Effect::Graphics(GraphicsEffect::Delete { id: 3 }));
     assert!(matches!(
         effects(&mut active).last(),
         Some(Effect::Graphics(GraphicsEffect::Delete { id: 3 }))
     ));
+    active.cleanup();
+    assert!(
+        effects(&mut active).contains(&Effect::CleanupGraphics),
+        "capable cleanup deletes graphics: {:?}",
+        effects(&mut active)
+    );
 }
 
 #[test]
@@ -258,7 +240,7 @@ fn recording_sink_asserts_synchronized_framing() {
         synchronized_output: true,
         ..Capabilities::default()
     };
-    let mut emitter = recording(caps, true);
+    let mut emitter = recording(caps);
     emitter.begin_frame();
     emitter.end_frame();
     assert_eq!(
@@ -272,7 +254,7 @@ fn recording_sink_asserts_synchronized_framing() {
 
 #[test]
 fn synchronized_framing_is_skipped_when_unsupported() {
-    let mut emitter = recording(Capabilities::text_only(), true);
+    let mut emitter = recording(Capabilities::text_only());
     emitter.begin_frame();
     emitter.end_frame();
     assert!(effects(&mut emitter).is_empty());
@@ -280,7 +262,7 @@ fn synchronized_framing_is_skipped_when_unsupported() {
 
 #[test]
 fn default_color_set_and_restore_are_recorded() {
-    let mut emitter = recording(Capabilities::text_only(), true);
+    let mut emitter = recording(Capabilities::text_only());
     emitter.set_default_color(
         ColorSlot::Foreground,
         Rgb::new(1, 2, 3),
@@ -307,7 +289,7 @@ fn default_color_set_and_restore_are_recorded() {
 
 #[test]
 fn cleanup_twice_is_safe_and_records_once() {
-    let mut emitter = recording(Capabilities::text_only(), true);
+    let mut emitter = recording(Capabilities::text_only());
     emitter.set_default_color(ColorSlot::Background, Rgb::new(4, 5, 6), None);
     emitter.cleanup();
     let after_first = effects(&mut emitter).len();
@@ -316,36 +298,38 @@ fn cleanup_twice_is_safe_and_records_once() {
 }
 
 #[test]
-fn color_ownership_is_suppressed_when_manage_colors_is_false() {
-    let mut emitter = recording(Capabilities::text_only(), false);
+fn color_ownership_is_always_emitted_and_restored() {
+    let mut emitter = recording(Capabilities::text_only());
     emitter.set_default_color(ColorSlot::Foreground, Rgb::new(1, 2, 3), None);
-    emitter.emit(Effect::SetCursorColor(Rgb::new(7, 7, 7)));
-    emitter.emit(Effect::SetSelectionColors {
-        fg: Rgb::new(1, 1, 1),
-        bg: Rgb::new(2, 2, 2),
-    });
+    emitter.set_cursor_color(Rgb::new(7, 7, 7), Some(Rgb::new(9, 9, 9)));
+    emitter.set_selection_colors(
+        Rgb::new(1, 1, 1),
+        Rgb::new(2, 2, 2),
+        Some(Rgb::new(3, 3, 3)),
+        Some(Rgb::new(4, 4, 4)),
+    );
     emitter.cleanup();
 
-    assert!(
-        effects(&mut emitter).iter().all(|effect| !matches!(
-            effect,
-            Effect::SetDefaultColor { .. }
-                | Effect::RestoreDefaultColor { .. }
-                | Effect::SetPaletteColor { .. }
-                | Effect::RestorePaletteColor { .. }
-                | Effect::SetCursorColor(_)
-                | Effect::RestoreCursorColor(_)
-                | Effect::SetSelectionColors { .. }
-                | Effect::RestoreSelectionColors { .. }
-        )),
-        "{:?}",
-        effects(&mut emitter)
-    );
+    let recorded = effects(&mut emitter);
+    assert!(recorded.contains(&Effect::SetDefaultColor {
+        slot: ColorSlot::Foreground,
+        color: Rgb::new(1, 2, 3),
+    }));
+    assert!(recorded.contains(&Effect::SetCursorColor(Rgb::new(7, 7, 7))));
+    assert!(recorded.contains(&Effect::RestoreDefaultColor {
+        slot: ColorSlot::Foreground,
+        saved: None,
+    }));
+    assert!(recorded.contains(&Effect::RestoreCursorColor(Some(Rgb::new(9, 9, 9)))));
+    assert!(recorded.contains(&Effect::RestoreSelectionColors {
+        fg: Some(Rgb::new(3, 3, 3)),
+        bg: Some(Rgb::new(4, 4, 4)),
+    }));
 }
 
 #[test]
 fn palette_set_and_restore_use_the_captured_original() {
-    let mut emitter = recording(Capabilities::text_only(), true);
+    let mut emitter = recording(Capabilities::text_only());
     emitter.set_palette_color(0, Rgb::new(1, 2, 3), Some(Rgb::new(9, 9, 9)));
     emitter.set_palette_color(15, Rgb::new(4, 5, 6), None);
     emitter.cleanup();
@@ -376,7 +360,7 @@ fn palette_set_and_restore_use_the_captured_original() {
 
 #[test]
 fn cursor_and_selection_set_and_restore_exactly() {
-    let mut emitter = recording(Capabilities::text_only(), true);
+    let mut emitter = recording(Capabilities::text_only());
     emitter.set_cursor_color(Rgb::new(0x2e, 0xe6, 0xf6), Some(Rgb::new(1, 2, 3)));
     emitter.set_selection_colors(
         Rgb::new(0x0a, 0x0d, 0x14),
@@ -404,60 +388,34 @@ fn cursor_and_selection_set_and_restore_exactly() {
 }
 
 #[test]
-fn palette_cursor_and_selection_are_suppressed_when_manage_colors_is_false() {
-    let mut emitter = recording(Capabilities::text_only(), false);
+fn palette_cursor_and_selection_are_always_emitted() {
+    let mut emitter = recording(Capabilities::text_only());
     emitter.set_palette_color(4, Rgb::new(1, 2, 3), None);
     emitter.set_cursor_color(Rgb::new(7, 7, 7), None);
     emitter.set_selection_colors(Rgb::new(1, 1, 1), Rgb::new(2, 2, 2), None, None);
-    emitter.cleanup();
-    assert!(
-        effects(&mut emitter).is_empty(),
-        "text-only cleanup writes no escapes: {:?}",
-        effects(&mut emitter)
-    );
+    let recorded = effects(&mut emitter);
+    assert!(recorded.contains(&Effect::SetPaletteColor {
+        index: 4,
+        color: Rgb::new(1, 2, 3),
+    }));
+    assert!(recorded.contains(&Effect::SetCursorColor(Rgb::new(7, 7, 7))));
+    assert!(recorded.contains(&Effect::SetSelectionColors {
+        fg: Rgb::new(1, 1, 1),
+        bg: Rgb::new(2, 2, 2),
+    }));
 }
 
 #[test]
-fn probe_query_omits_graphics_when_the_policy_is_off() {
-    let on = probe_query_sequence(true);
-    assert!(on.contains("\x1b_Gi=31"), "{on:?}");
-    let off = probe_query_sequence(false);
-    assert!(!off.contains("\x1b_G"), "{off:?}");
-    assert!(off.contains("\x1b[?2026$p"), "non-pixel probes still run");
-    assert!(off.contains("\x1b[16t"), "cell size still probes");
-}
-
-#[test]
-fn disabling_color_management_restores_owned_colors_immediately() {
-    let mut emitter = recording(Capabilities::text_only(), true);
-    emitter.set_default_color(
-        ColorSlot::Foreground,
-        Rgb::new(1, 2, 3),
-        Some(Rgb::new(9, 8, 7)),
-    );
-    emitter.set_cursor_color(Rgb::new(7, 7, 7), None);
-    emitter.set_manage_colors(false);
-    let after_disable = effects(&mut emitter).to_vec();
-    assert!(after_disable.iter().any(|effect| matches!(
-        effect,
-        Effect::RestoreDefaultColor {
-            slot: ColorSlot::Foreground,
-            saved: Some(_),
-        }
-    )));
-    assert!(after_disable
-        .iter()
-        .any(|effect| matches!(effect, Effect::RestoreCursorColor(None))));
-
-    // Future ownership is suppressed; cleanup does not restore twice.
-    emitter.set_palette_color(1, Rgb::new(1, 1, 1), None);
-    emitter.cleanup();
-    assert_eq!(effects(&mut emitter), after_disable.as_slice());
+fn probe_query_always_includes_graphics() {
+    let query = probe_query_sequence();
+    assert!(query.contains("\x1b_Gi=31"), "{query:?}");
+    assert!(query.contains("\x1b[?2026$p"), "{query:?}");
+    assert!(query.contains("\x1b[16t"), "{query:?}");
 }
 
 #[test]
 fn unsupported_effects_are_not_emitted() {
-    let mut emitter = recording(Capabilities::text_only(), true);
+    let mut emitter = recording(Capabilities::text_only());
     emitter.emit(Effect::SetProgress(ProgressState::Indeterminate));
     emitter.emit(Effect::SetPointerShape(PointerShape::Pointer));
     emitter.emit(Effect::SetFocusReporting(true));
@@ -581,7 +539,7 @@ fn subagent_notifications_respect_focus_settings_and_rate_limit() {
     };
     let now = Instant::now();
 
-    let mut emitter = recording(caps.clone(), true);
+    let mut emitter = recording(caps.clone());
     let mut chrome = TerminalChrome::new(true);
     assert!(
         !chrome.notify_subagent_finished("worker", false, &mut emitter, now),
@@ -693,7 +651,7 @@ fn sequence_for_title_progress_notify_and_focus() {
 
 #[test]
 fn chrome_state_transitions_emit_distinct_titles_and_progress() {
-    let mut emitter = recording(chrome_caps(), true);
+    let mut emitter = recording(chrome_caps());
     let mut chrome = TerminalChrome::new(true);
     let t0 = Instant::now();
     let at = |secs: u64| t0 + Duration::from_secs(secs);
@@ -754,7 +712,7 @@ fn chrome_state_transitions_emit_distinct_titles_and_progress() {
 
 #[test]
 fn interruption_clears_progress_and_changes_the_title() {
-    let mut emitter = recording(chrome_caps(), true);
+    let mut emitter = recording(chrome_caps());
     let mut chrome = TerminalChrome::new(true);
     let t0 = Instant::now();
 
@@ -777,7 +735,7 @@ fn interruption_clears_progress_and_changes_the_title() {
 
 #[test]
 fn title_and_progress_are_not_re_emitted_for_streamed_tokens() {
-    let mut emitter = recording(chrome_caps(), true);
+    let mut emitter = recording(chrome_caps());
     let mut chrome = TerminalChrome::new(true);
     let t0 = Instant::now();
 
@@ -806,7 +764,7 @@ fn title_and_progress_are_not_re_emitted_for_streamed_tokens() {
 
 #[test]
 fn tab_changes_update_the_title_without_re_notifying() {
-    let mut emitter = recording(chrome_caps(), true);
+    let mut emitter = recording(chrome_caps());
     let mut chrome = TerminalChrome::new(true);
     chrome.note_focus(false);
     let t0 = Instant::now();
@@ -831,7 +789,7 @@ fn tab_changes_update_the_title_without_re_notifying() {
 fn notifications_require_unfocused_terminal_and_enabled_config() {
     let t0 = Instant::now();
     let scenario = |focus: Option<bool>, enabled: bool| {
-        let mut emitter = recording(chrome_caps(), true);
+        let mut emitter = recording(chrome_caps());
         let mut chrome = TerminalChrome::new(enabled);
         if let Some(focus) = focus {
             chrome.note_focus(focus);
@@ -869,7 +827,7 @@ fn notifications_require_unfocused_terminal_and_enabled_config() {
 
 #[test]
 fn failures_notify_when_unfocused_and_stay_rate_limited() {
-    let mut emitter = recording(chrome_caps(), true);
+    let mut emitter = recording(chrome_caps());
     let mut chrome = TerminalChrome::new(true);
     chrome.note_focus(false);
     let t0 = Instant::now();
@@ -910,7 +868,7 @@ fn failures_notify_when_unfocused_and_stay_rate_limited() {
 
 #[test]
 fn duplicate_completion_notifications_are_suppressed() {
-    let mut emitter = recording(chrome_caps(), true);
+    let mut emitter = recording(chrome_caps());
     let mut chrome = TerminalChrome::new(true);
     chrome.note_focus(false);
     let t0 = Instant::now();
@@ -934,7 +892,7 @@ fn duplicate_completion_notifications_are_suppressed() {
 
 #[test]
 fn progress_updates_are_rate_limited_and_flushed_on_tick() {
-    let mut emitter = recording(chrome_caps(), true);
+    let mut emitter = recording(chrome_caps());
     let mut chrome = TerminalChrome::new(true);
     let t0 = Instant::now();
 
@@ -973,7 +931,7 @@ fn progress_updates_are_rate_limited_and_flushed_on_tick() {
 
 #[test]
 fn cleanup_clears_progress_and_disables_focus_reporting_once() {
-    let mut emitter = recording(chrome_caps(), true);
+    let mut emitter = recording(chrome_caps());
     let mut chrome = TerminalChrome::new(true);
     chrome.enable_focus_reporting(&mut emitter);
     chrome.apply(
@@ -993,7 +951,7 @@ fn cleanup_clears_progress_and_disables_focus_reporting_once() {
 
 #[test]
 fn unsupported_chrome_degrades_silently() {
-    let mut emitter = recording(Capabilities::text_only(), true);
+    let mut emitter = recording(Capabilities::text_only());
     let mut chrome = TerminalChrome::new(true);
     chrome.enable_focus_reporting(&mut emitter);
     chrome.apply(

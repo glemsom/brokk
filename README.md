@@ -91,8 +91,6 @@ forward_keyring = false
 shadow_ssh_config = true
 
 [terminal]
-manage_colors = true
-graphics = "auto"           # "auto" | "off"
 notifications = true
 
 [skills]
@@ -150,13 +148,16 @@ Key points:
   resolved only on the host and never stored or passed to sandboxed commands).
   Both transports accept optional `timeout_secs` (a positive integer
   overriding the 30 s default per-server connection and call timeout; the
-  startup probe is capped by it). `[mcp] enabled = false` disables all configured servers. Invalid entries fail
-  config loading with an error naming the server; existing configs without
-  `[mcp]` use defaults (including `workspace_servers = false`). URLs with
-  embedded credentials are rejected, and errors do not echo URL secrets.
+  startup probe is capped by it). `[mcp] enabled = false` disables all
+  configured servers; the settings overlay's MCP master toggle writes the same
+  field. Invalid entries fail config loading with an error naming the server;
+  existing configs without `[mcp]` use defaults (including
+  `workspace_servers = false`). URLs with embedded credentials are rejected,
+  and errors do not echo URL secrets.
 - **Workspace `.mcp.json`** is ignored unless both `mcp.enabled` and
-  `mcp.workspace_servers` are on (the settings overlay has a `.mcp.json`
-  toggle, off by default). When enabled, the workspace root's standard
+  `mcp.workspace_servers` are on (the settings overlay has an MCP master
+  toggle on by default and a `.mcp.json` toggle off by default; the `.mcp.json`
+  row is inert while MCP is off). When enabled, the workspace root's standard
   `mcpServers` map loads with literal values and untrusted semantics. See
   [Workspace `.mcp.json` trust boundary](#workspace-mcpjson-trust-boundary)
   for accepted entries, collision handling, and security rules.
@@ -232,11 +233,9 @@ the full-word labels (`user`, `workspace, untrusted`).
 Mouse wheel scrolls the active transcript even while an overlay is open.
 Drag-select copies plain text through OSC 52; links, tool cards, tabs, and
 copy affordances are clickable, and clicking a local image block opens zoom.
-Brokk captures the mouse while running: use `Shift`+drag (or your terminal's
-native selection modifier) to select text with the terminal itself. If your
-terminal has no such bypass, set `terminal.mouse_capture = false` to hand the
-mouse to the terminal; native drag selection and wheel scrolling then work,
-but in-app drag copy, clicks, and wheel scrolling no longer fire.
+Brokk always captures the mouse while running and restores it on exit: use
+`Shift`+drag (or your terminal's native selection modifier) to select text with
+the terminal itself.
 
 The command palette (`Ctrl+K`) offers two copy scopes: **Copy conversation**
 copies the active tab's conversation rows with soft wraps joined back into
@@ -265,12 +264,20 @@ verbatim with hard newlines, including landing-page and padding rows.
 ### Settings overlay
 
 `Ctrl+S` / `F2` opens the settings pane for non-secret configuration: provider
-name, base URL, model, wire format, context window, turn cap, vision, extra
-writable paths, SSH-agent forwarding, keyring forwarding, skills, `AGENTS.md`,
-terminal color ownership, graphics, notifications, and subagent auto-close.
-`api_key_env` is shown read-only because it is the name of an environment
-variable, not a secret. Saving applies provider/model settings to the next
-turn, applies terminal toggles live, and persists to `config.toml`.
+name, base URL, model, wire format, reasoning effort, context window, turn cap,
+vision, extra writable paths, sandbox env var names (`sandbox.env_allowlist`:
+names only, never values), SSH-agent forwarding, keyring forwarding, skills,
+`AGENTS.md`, notifications, the MCP master toggle, `.mcp.json` workspace
+servers (inert while MCP is off), and subagent auto-close. `api_key_env` is
+shown read-only because it is the name of an environment variable, not a
+secret. Saving applies provider/model settings to the next turn, applies
+notifications live, reconfigures MCP catalog/resolution immediately, and
+persists to `config.toml`. Saving rebuilds the main sandbox when writable
+paths, env allowlist names, forwarding, or SSH-config shadowing change;
+absent host variables named in the allowlist are simply skipped. Existing
+subagent tabs keep their spawn-frozen sandbox and system prompt. Terminal
+colors, mouse capture, and pixel graphics are always managed by Brokk and gated
+by probed terminal capabilities rather than settings.
 
 ## Working context and compaction
 
@@ -306,8 +313,10 @@ even when the configured provider level is explicit.
 By default Brokk runs `bash` through Bubblewrap. Only the workspace, the
 session temp directory, the shared `/tmp` scratch tree, and configured extra
 writable paths are writable. The sandbox receives a fixed base environment plus
-explicitly allowlisted names; Brokk's provider API keys and arbitrary host
-environment variables are not inherited. Network access is shared/unfiltered
+explicitly allowlisted names (`sandbox.env_allowlist`, editable as names only
+in the settings overlay; values stay on the host and absent host variables are
+skipped); Brokk's provider API keys and arbitrary host environment variables
+are not inherited. Network access is shared/unfiltered
 (`--share-net`).
 
 Bubblewrap mounts one shared scratch tree at `/tmp` backed by the main session's
@@ -468,10 +477,10 @@ boundary rather than rewriting the initial context or system prompt:
   the TUI, which queues an independent compact note of the form
   `[harness] MCP catalog updated:` followed by the same rendered section (empty
   servers still say so explicitly).
-- Saving settings that change MCP resolution (for example flipping the
-  workspace `.mcp.json` toggle or adding/removing servers) rebuilds server
-  resolution, tears down stale connections safely, refreshes the catalog, and
-  queues the same note for the next turn.
+- Saving settings that change MCP resolution (for example flipping the MCP
+  master toggle or the workspace `.mcp.json` toggle, or adding/removing
+  servers) rebuilds server resolution, tears down stale connections safely,
+  refreshes the catalog, and queues the same note for the next turn.
 
 Each subagent's initial context contains the current main-session MCP catalog
 snapshot (provenance, availability, compact tool signatures, caps, and explicit
@@ -496,9 +505,10 @@ is contained so it never kills the connection or unrelated pending calls.
 
 Workspace-provided `.mcp.json` servers are untrusted repository content and are
 off by default. Enable the `.mcp.json` row in the settings overlay (or set
-`[mcp] workspace_servers = true`) to load them; while off, the file is not read
-for the catalog or resolution, not spawned, and not callable. When enabled, the
-workspace root's standard `mcpServers` map loads:
+`[mcp] workspace_servers = true`) to load them; while off—or while the MCP
+master toggle is off—the file is not read for the catalog or resolution, not
+spawned, and not callable. When enabled, the workspace root's standard
+`mcpServers` map loads:
 
 - stdio entries: `command`, optional string `args`, optional literal `env` map,
   optional `type = "stdio"`;
@@ -557,23 +567,20 @@ workspace server row.
 
 ## Terminal support and degradation
 
-- **Kitty / Ghostty with graphics enabled**: pixel chrome behind the text,
+- **Kitty / Ghostty with graphics detected**: pixel chrome behind the text,
   inline transcript images with sliced scrolling and zoom, and the trust-rail
   face image. Text, selection, and copy remain ordinary cells.
-- **`terminal.graphics = "off"`**: no graphics query or pixel escapes;
-  text-only chrome, placeholders, and face fallback. The toggle applies live.
-- **tmux / zellij, unknown terminals, or no Kitty graphics**: full text UI,
-  links, palette, mission control, toasts, and image placeholders still work.
-- **`terminal.manage_colors = false`**: Brokk skips color queries and all
-  default/palette/cursor/selection ownership sequences, leaving your terminal's
-  colors untouched. Disabling live restores captured values first.
+- **tmux / zellij, unknown terminals, or no Kitty graphics**: Brokk shows a
+  startup warning (tmux/zellij and unsupported terminals disable pixel
+  graphics), logs it, and runs in text-only fallback with degraded visuals.
+  Full text UI, links, palette, mission control, toasts, and readable image
+  placeholders still work.
 - **`terminal.notifications = false`**: suppresses desktop completion/failure
   notifications while keeping in-app status and toasts.
-- **`terminal.mouse_capture = false`**: Brokk does not emit mouse capture on
-  startup or restore (default `true`). The terminal keeps its own drag
-  selection and wheel scrolling; in-app mouse interactions (drag copy, clicks,
-  wheel scrolling) are unavailable and keyboard/palette commands remain. Takes
-  effect on the next launch.
+- **Colors and mouse are always owned**: Brokk queries and restores default,
+  palette, cursor, and selection colors and captures/restores the mouse on
+  every run. Old `manage_colors`, `graphics`, and `mouse_capture` keys in an
+  existing `config.toml` are ignored on load and dropped on the next save.
 
 Images can be attached by clipboard (`Ctrl+V`), drag-and-drop or pasted local
 image paths/`file://` URLs, or Markdown image references in assistant messages.

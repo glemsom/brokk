@@ -95,6 +95,137 @@ fn settings_save_rebuilds_the_sandbox_when_forwarding_changes() {
     );
 }
 
+#[test]
+fn settings_save_rebuilds_the_sandbox_when_env_allowlist_changes() {
+    let name = "BROKK_CONTROLLER_ENV_ALLOWLIST_TEST";
+    std::env::set_var(name, "from-host");
+    let (deps, config_path) = deps();
+    let mut app = App::new(deps);
+    let before = app.deps.sandbox.argv("true");
+    assert!(
+        !before
+            .windows(2)
+            .any(|w| w[0] == "--setenv" && w[1] == name),
+        "default sandbox must not expose {name}: {before:?}"
+    );
+
+    let mut config = Config::default();
+    config.sandbox.env_allowlist = vec![name.to_string()];
+    app.save_settings(config);
+    let status = app
+        .status
+        .as_ref()
+        .map(|line| line.text.clone())
+        .unwrap_or_default();
+    assert!(
+        status.contains("settings saved"),
+        "settings save failed: {status:?}"
+    );
+    let saved = Config::load_from(&config_path).unwrap();
+    assert_eq!(saved.sandbox.env_allowlist, vec![name.to_string()]);
+    let argv = app.deps.sandbox.argv("true");
+    assert!(
+        argv.windows(3)
+            .any(|w| w[0] == "--setenv" && w[1] == name && w[2] == "from-host"),
+        "rebuilt sandbox argv must carry allowlisted env value: {argv:?}"
+    );
+
+    // Removing the name rebuilds again so the variable disappears.
+    app.save_settings(Config::default());
+    let status = app
+        .status
+        .as_ref()
+        .map(|line| line.text.clone())
+        .unwrap_or_default();
+    assert!(
+        status.contains("settings saved"),
+        "settings save failed: {status:?}"
+    );
+    let argv = app.deps.sandbox.argv("true");
+    assert!(
+        !argv.windows(2).any(|w| w[0] == "--setenv" && w[1] == name),
+        "rebuilt sandbox must drop removed env names: {argv:?}"
+    );
+    std::env::remove_var(name);
+}
+
+#[test]
+fn settings_save_mcp_master_toggle_disables_and_reenables_servers() {
+    let (mut deps, config_path) = deps();
+    let workspace = deps.workspace.clone();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_server.py");
+    let script_json = serde_json::to_string(&script.to_string_lossy().into_owned()).unwrap();
+    std::fs::write(
+        workspace.join(".mcp.json"),
+        format!(r#"{{"mcpServers":{{"team":{{"command":"python3","args":[{script_json}]}}}}}}"#),
+    )
+    .unwrap();
+    let mut initial = Config::default();
+    initial.mcp.workspace_servers = true;
+    let manager = Arc::new(crate::mcp::McpManager::from_config_with_workspace(
+        &initial, &workspace,
+    ));
+    deps.mcp_manager = Some(manager.clone());
+    let mut app = App::new(deps);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    assert_eq!(manager.resolved_servers().len(), 1);
+
+    let mut disabled = initial.clone();
+    disabled.mcp.enabled = false;
+    app.save_settings(disabled);
+    let status = app
+        .status
+        .as_ref()
+        .map(|line| line.text.clone())
+        .unwrap_or_default();
+    assert!(
+        status.contains("settings saved"),
+        "master-off save failed: {status:?}"
+    );
+    let saved = Config::load_from(&config_path).unwrap();
+    assert!(!saved.mcp.enabled);
+    assert!(saved.mcp.workspace_servers, "workspace toggle is preserved");
+    assert!(
+        manager.resolved_servers().is_empty(),
+        "master off resolves no MCP servers"
+    );
+    assert!(app.active_trust().mcp_servers.is_empty());
+    assert!(
+        app.deps.mcp_catalog.contains("No MCP servers enabled."),
+        "{}",
+        app.deps.mcp_catalog
+    );
+
+    let mut reenabled = initial.clone();
+    reenabled.mcp.enabled = true;
+    app.save_settings(reenabled);
+    let status = app
+        .status
+        .as_ref()
+        .map(|line| line.text.clone())
+        .unwrap_or_default();
+    assert!(
+        status.contains("settings saved"),
+        "master-on save failed: {status:?}"
+    );
+    assert!(Config::load_from(&config_path).unwrap().mcp.enabled);
+    let resolved = manager.resolved_servers();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].name, "team");
+    assert!(
+        app.deps
+            .mcp_catalog
+            .contains("- team (workspace, untrusted): available"),
+        "{}",
+        app.deps.mcp_catalog
+    );
+    assert_eq!(app.active_trust().mcp_servers.len(), 1);
+    runtime.block_on(manager.shutdown());
+}
+
 fn keyring_proxy_sockets(session_dir: &std::path::Path) -> Vec<PathBuf> {
     std::fs::read_dir(session_dir)
         .unwrap()

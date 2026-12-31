@@ -28,7 +28,6 @@ use ratatui::style::Color;
 
 use super::effects::{self, Capabilities, Effect, Effects, PixelMode, ProgressState, TerminalSink};
 use super::theme;
-use crate::config::GraphicsMode;
 
 /// Which of the terminal's default colors a sequence refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,18 +90,13 @@ pub struct SavedColors {
     pub cursor: Option<Rgb>,
     pub selection_fg: Option<Rgb>,
     pub selection_bg: Option<Rgb>,
-    /// Whether color management was enabled at all.
-    pub managed: bool,
 }
 
 impl SavedColors {
-    /// A managed capture with no reported values; every restore then falls back
-    /// to the terminal's own reset sequence.
-    pub fn managed_empty() -> Self {
-        Self {
-            managed: true,
-            ..Self::default()
-        }
+    /// A capture with no reported values; every restore then falls back to the
+    /// terminal's own reset sequence.
+    pub fn empty() -> Self {
+        Self::default()
     }
 }
 
@@ -208,7 +202,7 @@ pub fn parse_color_responses(input: &str) -> Vec<(ColorSlot, Rgb)> {
 /// unknown or malformed replies are ignored so a chatty terminal cannot break
 /// startup.
 pub fn parse_saved_colors(input: &str) -> SavedColors {
-    let mut saved = SavedColors::managed_empty();
+    let mut saved = SavedColors::empty();
     let mut rest = input;
     while let Some(start) = rest.find("\x1b]") {
         let after = &rest[start + 2..];
@@ -320,9 +314,6 @@ fn structural_teardown_sequences() -> String {
 }
 
 fn color_restore_sequences(colors: SavedColors, caps: &Capabilities) -> String {
-    if !colors.managed {
-        return String::new();
-    }
     let mut out = String::new();
     for (slot, saved) in [
         (ColorSlot::Foreground, colors.foreground),
@@ -413,35 +404,33 @@ static PANIC_STATE: Mutex<Option<PanicState>> = Mutex::new(None);
 
 /// The one cleanup effect set shared by clean exit and the panic hook.
 ///
-/// Colors restore only when they were managed; progress, focus reporting, an
-/// open hyperlink, and graphics cleanup are requested and filtered through the
-/// resolved `PixelMode`, so graphics-off policy and unusable capabilities emit
-/// no graphics cleanup escapes. Clean exit and panic use the same set.
+/// Colors are always restored; progress, focus reporting, an open hyperlink,
+/// and graphics cleanup are requested and filtered through the resolved
+/// `PixelMode`, so unusable capabilities emit no graphics cleanup escapes.
+/// Clean exit and panic use the same set.
 pub(crate) fn cleanup_effects(
     colors: SavedColors,
     caps: &Capabilities,
     pixel_mode: PixelMode,
 ) -> Vec<Effect> {
     let mut cleanup = Vec::new();
-    if colors.managed {
-        for (slot, saved) in [
-            (ColorSlot::Foreground, colors.foreground),
-            (ColorSlot::Background, colors.background),
-        ] {
-            cleanup.push(Effect::RestoreDefaultColor { slot, saved });
-        }
-        for (index, saved) in colors.palette.iter().copied().enumerate() {
-            cleanup.push(Effect::RestorePaletteColor {
-                index: index as u8,
-                color: saved,
-            });
-        }
-        cleanup.push(Effect::RestoreCursorColor(colors.cursor));
-        cleanup.push(Effect::RestoreSelectionColors {
-            fg: colors.selection_fg,
-            bg: colors.selection_bg,
+    for (slot, saved) in [
+        (ColorSlot::Foreground, colors.foreground),
+        (ColorSlot::Background, colors.background),
+    ] {
+        cleanup.push(Effect::RestoreDefaultColor { slot, saved });
+    }
+    for (index, saved) in colors.palette.iter().copied().enumerate() {
+        cleanup.push(Effect::RestorePaletteColor {
+            index: index as u8,
+            color: saved,
         });
     }
+    cleanup.push(Effect::RestoreCursorColor(colors.cursor));
+    cleanup.push(Effect::RestoreSelectionColors {
+        fg: colors.selection_fg,
+        bg: colors.selection_bg,
+    });
     cleanup.push(Effect::SetProgress(ProgressState::Clear));
     cleanup.push(Effect::SetFocusReporting(false));
     cleanup.push(Effect::ResetHyperlink);
@@ -488,7 +477,7 @@ fn install_panic_hook() {
 /// blocks longer than [`COLOR_QUERY_TIMEOUT`].
 pub fn query_default_colors() -> SavedColors {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return SavedColors::managed_empty();
+        return SavedColors::empty();
     }
 
     let wrote = {
@@ -499,7 +488,7 @@ pub fn query_default_colors() -> SavedColors {
             .is_ok()
     };
     if !wrote {
-        return SavedColors::managed_empty();
+        return SavedColors::empty();
     }
 
     let _ = terminal::enable_raw_mode();
@@ -551,56 +540,35 @@ pub struct TerminalGuard {
     keyboard_enhanced: bool,
     restored: bool,
     effects: Effects,
-    graphics_policy: GraphicsMode,
-    /// Whether this guard emitted `EnableMouseCapture` and must undo it.
-    mouse_captured: bool,
 }
 
-/// Emits mouse capture setup only when configured.
-fn write_mouse_capture_setup(stdout: &mut impl Write, enabled: bool) -> io::Result<()> {
-    if enabled {
-        execute!(stdout, EnableMouseCapture)?;
-    }
-    Ok(())
+/// Always emits mouse capture setup; Brokk owns the mouse while running.
+fn write_mouse_capture_setup(stdout: &mut impl Write) -> io::Result<()> {
+    execute!(stdout, EnableMouseCapture)
 }
 
-/// Emits mouse capture teardown only when this guard enabled it, so a terminal
-/// whose own mouse mode was never captured keeps it after exit.
-fn write_mouse_capture_restore(stdout: &mut impl Write, enabled: bool) -> io::Result<()> {
-    if enabled {
-        execute!(stdout, DisableMouseCapture)?;
-    }
-    Ok(())
+/// Always emits mouse capture teardown so exit/panic restores the terminal.
+fn write_mouse_capture_restore(stdout: &mut impl Write) -> io::Result<()> {
+    execute!(stdout, DisableMouseCapture)
 }
 
 impl TerminalGuard {
     /// Takes ownership of the terminal.
     ///
-    /// When `manage_colors` is false the OSC 10/11 takeover is skipped
-    /// entirely (including the query). When `mouse_capture` is false the
-    /// terminal keeps its native drag selection and wheel scrolling, so
-    /// in-app mouse interactions do not fire. Non-cell escapes flow through
-    /// [`Effects`]; the emitter starts with the resolved pixel mode for the
-    /// configured `graphics_policy` and text-only capabilities, and
-    /// [`Self::set_capabilities`] re-resolves it when the probe finishes.
-    pub fn enter(
-        manage_colors: bool,
-        graphics_policy: GraphicsMode,
-        mouse_capture: bool,
-    ) -> io::Result<Self> {
+    /// Always queries and owns the terminal's default/palette/cursor/selection
+    /// colors and captures the mouse. Non-cell escapes flow through
+    /// [`Effects`]; the emitter starts text-only and
+    /// [`Self::set_capabilities`] resolves the pixel mode when the probe
+    /// finishes.
+    pub fn enter() -> io::Result<Self> {
         install_panic_hook();
 
         let caps = Capabilities::text_only();
-        let pixel_mode = PixelMode::resolve(graphics_policy, &caps);
-        let mut effects = Effects::new(Box::new(TerminalSink), caps, pixel_mode, manage_colors);
+        let pixel_mode = PixelMode::resolve(&caps);
+        let mut effects = Effects::new(Box::new(TerminalSink), caps, pixel_mode);
 
-        let saved = if manage_colors {
-            let captured = query_default_colors();
-            apply_brand_colors(&mut effects, &captured);
-            captured
-        } else {
-            SavedColors::default()
-        };
+        let saved = query_default_colors();
+        apply_brand_colors(&mut effects, &saved);
 
         if let Ok(mut shared) = PANIC_STATE.lock() {
             *shared = Some(PanicState {
@@ -614,7 +582,7 @@ impl TerminalGuard {
             terminal::enable_raw_mode()?;
             let mut stdout = io::stdout();
             execute!(stdout, EnterAlternateScreen)?;
-            write_mouse_capture_setup(&mut stdout, mouse_capture)?;
+            write_mouse_capture_setup(&mut stdout)?;
             execute!(stdout, EnableBracketedPaste, Hide)?;
             let enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
             if enhanced {
@@ -635,8 +603,6 @@ impl TerminalGuard {
                 keyboard_enhanced,
                 restored: false,
                 effects,
-                graphics_policy,
-                mouse_captured: mouse_capture,
             }),
             Err(error) => {
                 let mut stdout = io::stdout();
@@ -652,23 +618,12 @@ impl TerminalGuard {
     }
 
     pub fn set_capabilities(&mut self, caps: Capabilities) {
-        let pixel_mode = PixelMode::resolve(self.graphics_policy, &caps);
+        let pixel_mode = PixelMode::resolve(&caps);
         self.effects.set_capabilities(caps.clone());
         self.effects.set_pixel_mode(pixel_mode);
         if let Ok(mut shared) = PANIC_STATE.lock() {
             if let Some(state) = shared.as_mut() {
                 state.caps = caps;
-                state.pixel_mode = pixel_mode;
-            }
-        }
-    }
-
-    /// Applies the frame's resolved pixel-mode decision to both the emitter
-    /// and the panic teardown state.
-    pub fn set_pixel_mode(&mut self, pixel_mode: PixelMode) {
-        self.effects.set_pixel_mode(pixel_mode);
-        if let Ok(mut shared) = PANIC_STATE.lock() {
-            if let Some(state) = shared.as_mut() {
                 state.pixel_mode = pixel_mode;
             }
         }
@@ -693,7 +648,7 @@ impl TerminalGuard {
             let _ = execute!(stdout, PopKeyboardEnhancementFlags);
         }
         let _ = execute!(stdout, DisableBracketedPaste);
-        let _ = write_mouse_capture_restore(&mut stdout, self.mouse_captured);
+        let _ = write_mouse_capture_restore(&mut stdout);
         let _ = execute!(stdout, LeaveAlternateScreen, Show);
         // Default colors and graphics are owned by the effects seam; cleanup is
         // idempotent and safe to run after a panic or a second call.
@@ -834,13 +789,12 @@ mod tests {
         assert_eq!(saved.cursor, Some(Rgb::new(0xaa, 0xbb, 0xcc)));
         assert_eq!(saved.selection_fg, Some(Rgb::new(1, 2, 3)));
         assert_eq!(saved.selection_bg, Some(Rgb::new(4, 5, 6)));
-        assert!(saved.managed);
     }
 
     #[test]
     fn malformed_ownership_responses_are_ignored() {
         let saved = parse_saved_colors("\x1b]4;99;rgb:ffff/0000/0000\x07\x1b]4;1;nope\x07");
-        assert_eq!(saved, SavedColors::managed_empty());
+        assert_eq!(saved, SavedColors::empty());
     }
 
     #[test]
@@ -849,7 +803,6 @@ mod tests {
             Box::new(effects::RecordingSink::default()),
             Capabilities::text_only(),
             PixelMode::TextOnly,
-            true,
         );
         let saved = SavedColors {
             foreground: Some(Rgb::new(1, 2, 3)),
@@ -860,7 +813,6 @@ mod tests {
             cursor: Some(Rgb::new(7, 8, 9)),
             selection_fg: Some(Rgb::new(10, 11, 12)),
             selection_bg: Some(Rgb::new(13, 14, 15)),
-            managed: true,
         };
 
         apply_brand_colors(&mut emitter, &saved);
@@ -910,7 +862,7 @@ mod tests {
 
     #[test]
     fn teardown_restores_palette_cursor_and_selection() {
-        let mut saved = SavedColors::managed_empty();
+        let mut saved = SavedColors::empty();
         saved.foreground = Some(Rgb::new(0x12, 0x34, 0x56));
         saved.palette[1] = Some(Rgb::new(1, 2, 3));
         saved.cursor = Some(Rgb::new(4, 5, 6));
@@ -928,7 +880,7 @@ mod tests {
 
     #[test]
     fn panic_teardown_restores_ownership_after_structural_teardown() {
-        let mut colors = SavedColors::managed_empty();
+        let mut colors = SavedColors::empty();
         colors.palette[2] = Some(Rgb::new(0xaa, 0xbb, 0xcc));
         colors.cursor = Some(Rgb::new(0x11, 0x22, 0x33));
         let state = PanicState {
@@ -959,46 +911,59 @@ mod tests {
     }
 
     #[test]
-    fn graphics_policy_off_suppresses_cleanup_and_panic_graphics_on_capable_caps() {
-        let caps = Capabilities {
-            kitty_graphics: true,
-            progress_osc: true,
-            ..Capabilities::default()
-        };
-        let policy_off = PixelMode::resolve(GraphicsMode::Off, &caps);
-        let cleanup = cleanup_effects(SavedColors::default(), &caps, policy_off);
+    fn text_only_caps_suppress_cleanup_and_panic_graphics() {
+        let caps = Capabilities::text_only();
+        let pixel_mode = PixelMode::resolve(&caps);
+        assert_eq!(pixel_mode, PixelMode::TextOnly);
+        let cleanup = cleanup_effects(SavedColors::default(), &caps, pixel_mode);
         assert!(
             cleanup
                 .iter()
                 .all(|effect| !matches!(effect, Effect::Graphics(_) | Effect::CleanupGraphics)),
-            "graphics-off cleanup emits no graphics escapes: {cleanup:?}"
+            "text-only cleanup emits no graphics escapes: {cleanup:?}"
         );
 
         let state = PanicState {
             colors: SavedColors::default(),
             caps,
-            pixel_mode: policy_off,
+            pixel_mode,
         };
         let seq = panic_teardown_sequences(Some(state));
         assert!(
             !seq.contains("\x1b_G"),
-            "graphics-off panic teardown emits no graphics escape: {seq:?}"
+            "text-only panic teardown emits no graphics escape: {seq:?}"
         );
     }
 
     #[test]
-    fn effects_constructed_with_off_policy_suppress_cleanup_before_first_draw() {
+    fn capable_caps_always_emit_graphics_cleanup_and_panic_graphics() {
         let caps = Capabilities {
             kitty_graphics: true,
             progress_osc: true,
             ..Capabilities::default()
         };
-        let pixel_mode = PixelMode::resolve(GraphicsMode::Off, &caps);
+        let pixel_mode = PixelMode::resolve(&caps);
+        assert_eq!(pixel_mode, PixelMode::Active);
+        let cleanup = cleanup_effects(SavedColors::default(), &caps, pixel_mode);
+        assert!(cleanup.contains(&Effect::CleanupGraphics), "{cleanup:?}");
+
+        let state = PanicState {
+            colors: SavedColors::default(),
+            caps,
+            pixel_mode,
+        };
+        let seq = panic_teardown_sequences(Some(state));
+        assert!(seq.contains("\x1b_G"), "{seq:?}");
+    }
+
+    #[test]
+    fn effects_on_text_only_caps_skip_graphics_cleanup_before_first_draw() {
+        let caps = Capabilities::text_only();
+        let pixel_mode = PixelMode::resolve(&caps);
         let mut emitter = Effects::new(
             Box::new(effects::RecordingSink::default()),
             caps,
             pixel_mode,
-            false,
         );
         emitter.cleanup();
         let recorded = emitter.recording_effects().unwrap();
@@ -1006,12 +971,12 @@ mod tests {
             recorded
                 .iter()
                 .all(|effect| !matches!(effect, Effect::Graphics(_) | Effect::CleanupGraphics)),
-            "cleanup before any draw follows the configured policy: {recorded:?}"
+            "text-only cleanup before any draw emits no graphics: {recorded:?}"
         );
     }
 
     #[test]
-    fn guard_resolves_probed_caps_with_configured_policy_before_first_draw() {
+    fn guard_resolves_probed_caps_and_updates_panic_teardown() {
         let _panic_guard = PANIC_STATE_TEST_LOCK.lock().unwrap();
         let caps = Capabilities {
             kitty_graphics: true,
@@ -1033,42 +998,30 @@ mod tests {
                 Box::new(effects::RecordingSink::default()),
                 Capabilities::text_only(),
                 PixelMode::TextOnly,
-                false,
             ),
-            graphics_policy: GraphicsMode::Off,
-            mouse_captured: false,
         };
         guard.set_capabilities(caps);
-        assert_eq!(guard.effects().pixel_mode(), PixelMode::TextOnly);
+        assert_eq!(guard.effects().pixel_mode(), PixelMode::Active);
         guard.effects_mut().cleanup();
         let recorded = guard.effects_mut().recording_effects().unwrap().to_vec();
-        let panic_mode = PANIC_STATE.lock().unwrap().as_ref().unwrap().pixel_mode;
+        let state = PANIC_STATE.lock().unwrap().clone();
         *PANIC_STATE.lock().unwrap() = None;
-        assert!(
-            recorded
-                .iter()
-                .all(|effect| !matches!(effect, Effect::Graphics(_) | Effect::CleanupGraphics)),
-            "cleanup before the first draw follows graphics=off on capable caps: {recorded:?}"
-        );
-        assert_eq!(panic_mode, PixelMode::TextOnly);
+        let panic_mode = state.as_ref().unwrap().pixel_mode;
+        let seq = panic_teardown_sequences(state);
+        assert_eq!(panic_mode, PixelMode::Active);
+        assert!(recorded.contains(&Effect::CleanupGraphics), "{recorded:?}");
+        assert!(seq.contains("\x1b_G"), "{seq:?}");
     }
 
     #[test]
-    fn live_pixel_mode_toggle_updates_panic_teardown() {
+    fn guard_keeps_text_only_panic_teardown_for_unusable_caps() {
         let _panic_guard = PANIC_STATE_TEST_LOCK.lock().unwrap();
-        let caps = Capabilities {
-            kitty_graphics: true,
-            progress_osc: true,
-            ..Capabilities::default()
-        };
-        let active = PixelMode::resolve(GraphicsMode::Auto, &caps);
-        let off = PixelMode::resolve(GraphicsMode::Off, &caps);
         {
             let mut shared = PANIC_STATE.lock().unwrap();
             *shared = Some(PanicState {
                 colors: SavedColors::default(),
-                caps: caps.clone(),
-                pixel_mode: active,
+                caps: Capabilities::text_only(),
+                pixel_mode: PixelMode::TextOnly,
             });
         }
         let mut guard = TerminalGuard {
@@ -1076,21 +1029,16 @@ mod tests {
             restored: true,
             effects: Effects::new(
                 Box::new(effects::RecordingSink::default()),
-                caps,
-                active,
-                false,
+                Capabilities::text_only(),
+                PixelMode::TextOnly,
             ),
-            graphics_policy: GraphicsMode::Auto,
-            mouse_captured: false,
         };
-        guard.set_pixel_mode(off);
+        guard.set_capabilities(Capabilities::text_only());
         let state = PANIC_STATE.lock().unwrap().clone();
         *PANIC_STATE.lock().unwrap() = None;
+        assert_eq!(guard.effects().pixel_mode(), PixelMode::TextOnly);
         let seq = panic_teardown_sequences(state);
-        assert!(
-            !seq.contains("\x1b_G"),
-            "panic teardown after live toggle-off emits no graphics escape: {seq:?}"
-        );
+        assert!(!seq.contains("\x1b_G"), "{seq:?}");
     }
 
     #[test]
@@ -1110,7 +1058,7 @@ mod tests {
     fn teardown_leaves_alternate_screen_and_restores_colors() {
         let saved = SavedColors {
             foreground: Some(Rgb::new(0x12, 0x34, 0x56)),
-            ..SavedColors::managed_empty()
+            ..SavedColors::empty()
         };
         let seq = teardown_sequences(saved);
         assert!(seq.contains("\x1b[?1049l"));
@@ -1135,14 +1083,12 @@ mod tests {
             cursor: Some(Rgb::new(7, 8, 9)),
             selection_fg: Some(Rgb::new(10, 11, 12)),
             selection_bg: Some(Rgb::new(13, 14, 15)),
-            managed: true,
         };
-        let active = PixelMode::resolve(GraphicsMode::Auto, &caps);
+        let active = PixelMode::resolve(&caps);
         let mut emitter = Effects::new(
             Box::new(effects::RecordingSink::default()),
             caps.clone(),
             active,
-            true,
         );
         emitter.set_default_color(
             ColorSlot::Foreground,
@@ -1172,31 +1118,24 @@ mod tests {
     }
 
     #[test]
-    fn mouse_capture_helpers_emit_setup_and_restore_only_when_enabled() {
+    fn mouse_capture_helpers_always_emit_setup_and_restore() {
         let mut setup = Vec::new();
-        write_mouse_capture_setup(&mut setup, true).unwrap();
-        assert!(!setup.is_empty());
+        write_mouse_capture_setup(&mut setup).unwrap();
         assert!(String::from_utf8_lossy(&setup).contains("\x1b[?1000h"));
 
-        let mut no_setup = Vec::new();
-        write_mouse_capture_setup(&mut no_setup, false).unwrap();
-        assert!(no_setup.is_empty());
-
         let mut restore = Vec::new();
-        write_mouse_capture_restore(&mut restore, true).unwrap();
-        assert!(!restore.is_empty());
+        write_mouse_capture_restore(&mut restore).unwrap();
         assert!(String::from_utf8_lossy(&restore).contains("\x1b[?1000l"));
-
-        let mut no_restore = Vec::new();
-        write_mouse_capture_restore(&mut no_restore, false).unwrap();
-        assert!(no_restore.is_empty());
     }
 
     #[test]
-    fn unmanaged_teardown_does_not_touch_colors() {
+    fn teardown_without_captured_colors_uses_terminal_resets() {
         let seq = teardown_sequences(SavedColors::default());
-        assert!(!seq.contains("\x1b]10;"));
-        assert!(!seq.contains("\x1b]11"));
-        assert!(!seq.contains("\x1b]110"));
+        assert!(seq.contains("\x1b]110\x07"));
+        assert!(seq.contains("\x1b]111\x07"));
+        assert!(seq.contains("\x1b]104;0\x07"));
+        assert!(seq.contains("\x1b]112\x07"));
+        assert!(seq.contains("\x1b]117\x07"));
+        assert!(seq.contains("\x1b]119\x07"));
     }
 }
