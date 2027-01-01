@@ -665,7 +665,10 @@ fn response_failed_error(value: &Value) -> anyhow::Error {
         .or_else(|| value.get("message").and_then(Value::as_str))
         .map(str::to_string)
         .unwrap_or_else(|| value.to_string());
-    anyhow!("provider response failed: {message}")
+    anyhow!(
+        "provider response failed: {}",
+        crate::provider::redact_credentials(&message)
+    )
 }
 
 fn top_level_error(value: &Value) -> anyhow::Error {
@@ -676,7 +679,10 @@ fn top_level_error(value: &Value) -> anyhow::Error {
         .or_else(|| value.get("message").and_then(Value::as_str))
         .map(str::to_string)
         .unwrap_or_else(|| value.to_string());
-    anyhow!("provider error: {message}")
+    anyhow!(
+        "provider error: {}",
+        crate::provider::redact_credentials(&message)
+    )
 }
 
 #[cfg(test)]
@@ -1285,6 +1291,31 @@ mod tests {
             .to_string();
 
         assert!(error.contains("Rate limit exceeded"), "{error}");
+    }
+
+    #[test]
+    fn failed_response_and_top_level_errors_redact_credentials() {
+        let mut accumulator = ResponsesAccumulator::default();
+        let failed = accumulator
+            .push_event(
+                "response.failed",
+                r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"upstream rejected Bearer sk-live-SECRET123456"}}}"#,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(failed.contains("upstream rejected"), "{failed}");
+        assert!(!failed.contains("SECRET123456"), "{failed}");
+
+        let top = accumulator
+            .push_event(
+                "error",
+                r#"{"type":"error","message":"rate limit exceeded for https://user:pass@example.com/?api_key=topsecret"}"#,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(top.contains("rate limit exceeded"), "{top}");
+        assert!(!top.contains("pass@"), "{top}");
+        assert!(!top.contains("topsecret"), "{top}");
     }
 
     #[test]

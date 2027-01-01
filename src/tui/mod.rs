@@ -1375,6 +1375,11 @@ impl App {
         if images.is_empty() {
             return;
         }
+        let allowed_roots = vec![
+            self.deps.workspace.clone(),
+            self.deps.session.dir().to_path_buf(),
+            attachment::attachments_dir(&self.deps.session),
+        ];
         let mut stored = Vec::new();
         for image in images {
             if stored.len() >= attachment::MAX_ATTACHMENTS {
@@ -1388,9 +1393,11 @@ impl App {
                 );
                 break;
             }
-            let Some(path) =
-                attachment::resolve_local_image_path(&image.target, &self.deps.workspace)
-            else {
+            let Some(path) = attachment::resolve_local_image_path(
+                &image.target,
+                &self.deps.workspace,
+                &allowed_roots,
+            ) else {
                 continue;
             };
             match attachment::store_path(&self.deps.session, &path, AttachmentOrigin::Markdown) {
