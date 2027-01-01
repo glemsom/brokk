@@ -163,6 +163,13 @@ impl AgentRuntime {
         self.core.inject_user_message(content.into());
     }
 
+    /// Like [`Self::inject_user_message`], but records the message in
+    /// harness-owned working-context bookkeeping as an active skill or
+    /// capability contract so compaction preserves it verbatim.
+    pub fn inject_contract_message(&self, content: impl Into<String>) {
+        self.core.inject_contract_message(content.into());
+    }
+
     /// Starts one user turn.
     ///
     /// Returns an error if a turn is already running; the UI must not start a

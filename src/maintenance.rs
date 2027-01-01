@@ -92,22 +92,30 @@ pub(crate) async fn run_pass(host: &impl MaintenanceHost, request: PassRequest<'
             (estimate_before, decision)
         });
         if let MaintenanceDecision::Skip(skip) = decision {
-            if let MaintenanceSkip::BackingOff {
-                last_post_pass_estimate,
-                growth_delta_tokens,
-                required_tokens,
-            } = skip
-            {
-                let reason = format!(
-                    "diminishing returns: projected {estimate_before} tokens is below retry threshold {required_tokens} (last post-pass {last_post_pass_estimate} + growth delta {growth_delta_tokens}; smart-zone trigger {})",
-                    policy.trigger_tokens()
-                );
-                session.record_or_warn(&TranscriptEvent::context_maintenance_skipped(
-                    reason,
-                    estimate_before as u64,
-                    last_post_pass_estimate as u64,
-                    0,
-                ));
+            match skip {
+                MaintenanceSkip::BackingOff {
+                    last_post_pass_estimate,
+                    growth_delta_tokens,
+                    required_tokens,
+                } => {
+                    let should_record =
+                        host.with_working(|working| working.note_backoff_skip_transition());
+                    if should_record {
+                        let reason = format!(
+                            "diminishing returns: projected {estimate_before} tokens is below retry threshold {required_tokens} (last post-pass {last_post_pass_estimate} + growth delta {growth_delta_tokens}; smart-zone trigger {})",
+                            policy.trigger_tokens()
+                        );
+                        session.record_or_warn(&TranscriptEvent::context_maintenance_skipped(
+                            reason,
+                            estimate_before as u64,
+                            last_post_pass_estimate as u64,
+                            0,
+                        ));
+                    }
+                }
+                MaintenanceSkip::IneligibleWindow | MaintenanceSkip::BelowTrigger => {
+                    host.with_working(|working| working.clear_backoff_skip_transition());
+                }
             }
             return PassReport {
                 skipped: Some(skip),
@@ -307,6 +315,7 @@ fn record_pass_result(
     let after = measure_unanchored(host, system);
     let delta = TokenDelta::new(before.tokens(), after.tokens());
     let recorded = host.with_working(|working| {
+        working.clear_backoff_skip_transition();
         working.record_maintenance_pass(policy, attempt, delta, delta.after)
     });
     if let Some(reason) = failure {
@@ -804,6 +813,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn small_window_manual_and_last_resort_compaction_report_actionable_errors() {
+        for trigger in [PassTrigger::Manual, PassTrigger::LastResort] {
+            let tmp = tempfile::tempdir().unwrap();
+            let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+            let provider = Arc::new(SummaryProvider::new(Vec::new()));
+            let provider_requests = provider.clone();
+            let provider: Arc<dyn Provider> = provider;
+            let config = ProviderConfig::default();
+            let conversation = Conversation::from_messages(vec![
+                ChatMessage::text(Role::User, format!("old {}", text_with_tokens(300))),
+                ChatMessage::text(Role::User, format!("recent {}", text_with_tokens(100))),
+            ]);
+            let host = bound_host(&session, conversation, &provider, &config);
+            let policy = MaintenancePolicy::new(500, 50);
+
+            let report = run_pass(
+                &host,
+                PassRequest {
+                    session: &session,
+                    provider: &provider,
+                    provider_config: &config,
+                    policy: &policy,
+                    system: "",
+                    current_turn_start: 2,
+                    trigger,
+                    cancel: &CancellationToken::new(),
+                    events: None,
+                },
+            )
+            .await;
+
+            assert_eq!(
+                report.outcome,
+                Some(MaintenanceOutcome::Failed),
+                "{trigger:?}"
+            );
+            let failure = report.failure.as_deref().unwrap_or_default();
+            assert!(failure.contains("too small for compaction"), "{failure}");
+            assert!(failure.contains("larger context window"), "{failure}");
+            assert!(!failure.contains("exceeded context budget"), "{failure}");
+            assert!(provider_requests
+                .requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty());
+            let failed = failed_audit_events(&session);
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert!(failed[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("too small for compaction"));
+        }
+
+        // The automatic path stays coherent: it still skips an ineligible
+        // window instead of failing or recording a compaction failure.
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let provider = Arc::new(SummaryProvider::new(Vec::new()));
+        let provider: Arc<dyn Provider> = provider;
+        let config = ProviderConfig::default();
+        let conversation = Conversation::from_messages(vec![
+            ChatMessage::text(Role::User, format!("old {}", text_with_tokens(300))),
+            ChatMessage::text(Role::User, format!("recent {}", text_with_tokens(100))),
+        ]);
+        let host = bound_host(&session, conversation, &provider, &config);
+        let report = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &config,
+                policy: &MaintenancePolicy::new(500, 50),
+                system: "",
+                current_turn_start: 2,
+                trigger: PassTrigger::Automatic,
+                cancel: &CancellationToken::new(),
+                events: None,
+            },
+        )
+        .await;
+        assert_eq!(report.skipped, Some(MaintenanceSkip::IneligibleWindow));
+        assert_eq!(report.outcome, None);
+        assert_eq!(report.failure, None);
+        assert!(failed_audit_events(&session).is_empty());
+    }
+
+    #[tokio::test]
     async fn automatic_backoff_skip_records_audit_and_does_not_mutate_state() {
         use crate::context_maintenance::MaintenanceState;
 
@@ -875,6 +971,127 @@ mod tests {
         assert_eq!(
             host.with_working(|working| working.maintenance_state().clone()),
             state
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_backoff_skips_coalesce_and_record_again_on_transition() {
+        use crate::context_maintenance::MaintenanceState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let state = MaintenanceState {
+            last_post_pass_estimate: Some(10_000),
+            last_savings_tokens: 1_000,
+            diminishing: true,
+            last_outcome: Some(MaintenanceOutcome::Diminishing),
+        };
+        std::fs::write(
+            session.context_maintenance_path(),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let conversation = Conversation::from_messages(vec![ChatMessage::text(
+            Role::User,
+            text_with_tokens(10_500),
+        )]);
+        let mut working = WorkingContext::new(session.clone(), conversation);
+        working.bind_codec(
+            Arc::new(SummaryProvider::new(Vec::new())),
+            "test-model",
+            "http://localhost",
+        );
+        let host = TestHost::new(working);
+        let provider = Arc::new(SummaryProvider::new(vec![StreamEvent::TextDelta(
+            "## Current task\npartial".to_string(),
+        )]));
+        let provider: Arc<dyn Provider> = provider;
+        let config = ProviderConfig::default();
+        let policy = MaintenancePolicy::new(20_000, 50);
+        let cancel = CancellationToken::new();
+        let skip_events = |session: &Session| -> usize {
+            std::fs::read_to_string(session.transcript_path())
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|value| value["type"] == "context_maintenance_skipped")
+                .count()
+        };
+
+        for round in 0..2 {
+            let report = run_pass(
+                &host,
+                PassRequest {
+                    session: &session,
+                    provider: &provider,
+                    provider_config: &config,
+                    policy: &policy,
+                    system: "",
+                    current_turn_start: 1,
+                    trigger: PassTrigger::Automatic,
+                    cancel: &cancel,
+                    events: None,
+                },
+            )
+            .await;
+            assert!(
+                matches!(report.skipped, Some(MaintenanceSkip::BackingOff { .. })),
+                "round {round}: {:?}",
+                report.skipped
+            );
+            assert_eq!(skip_events(&session), 1, "round {round}");
+        }
+
+        // Grow above the retry threshold so a pass runs and fails, leaving the
+        // runtime backed off again after a state transition.
+        host.with_working(|working| {
+            working.append_user_message(format!("growth {}", text_with_tokens(7_900)))
+        });
+        let pass = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &config,
+                policy: &policy,
+                system: "",
+                current_turn_start: 2,
+                trigger: PassTrigger::Automatic,
+                cancel: &cancel,
+                events: None,
+            },
+        )
+        .await;
+        assert_eq!(pass.outcome, Some(MaintenanceOutcome::Failed));
+        assert_eq!(skip_events(&session), 1, "a running pass is a transition");
+        let failed_state = host.with_working(|working| working.maintenance_state().clone());
+        assert!(failed_state.diminishing);
+
+        for _ in 0..2 {
+            let report = run_pass(
+                &host,
+                PassRequest {
+                    session: &session,
+                    provider: &provider,
+                    provider_config: &config,
+                    policy: &policy,
+                    system: "",
+                    current_turn_start: 2,
+                    trigger: PassTrigger::Automatic,
+                    cancel: &cancel,
+                    events: None,
+                },
+            )
+            .await;
+            assert!(matches!(
+                report.skipped,
+                Some(MaintenanceSkip::BackingOff { .. })
+            ));
+        }
+        assert_eq!(
+            skip_events(&session),
+            2,
+            "re-entering backoff after a pass must record one new transition event"
         );
     }
 

@@ -28,6 +28,18 @@ pub const MIN_MEANINGFUL_SAVINGS_TOKENS: usize = 4_000;
 /// budgeting the compaction summary input.
 pub const SUMMARY_OUTPUT_RESERVE_PERCENT: usize = 25;
 
+/// Explicit safe minimum budget for manual/last-resort compaction in small
+/// windows that automatic maintenance treats as ineligible.
+pub const MIN_SUMMARY_INPUT_BUDGET_TOKENS: usize = 512;
+pub const MIN_SUMMARY_RESULT_BUDGET_TOKENS: usize = 1_000;
+
+/// Budgets for one compaction attempt derived from the maintenance policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionBudget {
+    pub summary_input_tokens: usize,
+    pub max_result_tokens: usize,
+}
+
 /// A successful old tool result above this estimated size is excerpted.
 pub const OVERSIZED_TOOL_RESULT_TOKENS: usize = 1_000;
 pub const TOOL_RESULT_EXCERPT_HEAD_CHARS: usize = 400;
@@ -85,6 +97,38 @@ impl MaintenancePolicy {
         self.context_window
             .saturating_sub(prompt_tokens)
             .saturating_sub(output_reserve)
+    }
+
+    /// Safe compaction budgets for any trigger, or a clear actionable error
+    /// when the context window is too small to hold even the minimal summary
+    /// request and result.
+    pub fn compaction_budget(&self) -> Result<CompactionBudget, String> {
+        let prompt_tokens = estimate_text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
+        let minimum_window =
+            prompt_tokens + MIN_SUMMARY_INPUT_BUDGET_TOKENS + MIN_SUMMARY_RESULT_BUDGET_TOKENS;
+        if self.context_window < minimum_window {
+            return Err(format!(
+                "context window of {} tokens is too small for compaction (requires at least {} tokens for the summary prompt, input, and output); start a new session or use a model with a larger context window",
+                self.context_window, minimum_window
+            ));
+        }
+        let summary_input_tokens = if self.maintenance_eligible() {
+            self.summary_input_budget_tokens()
+        } else {
+            self.summary_input_budget_tokens()
+                .max(MIN_SUMMARY_INPUT_BUDGET_TOKENS)
+        };
+        let max_result_tokens = if self.maintenance_eligible() {
+            self.trigger_tokens()
+        } else {
+            self.trigger_tokens()
+                .max(MIN_SUMMARY_RESULT_BUDGET_TOKENS)
+                .min(self.context_window.saturating_sub(prompt_tokens))
+        };
+        Ok(CompactionBudget {
+            summary_input_tokens,
+            max_result_tokens,
+        })
     }
 }
 
@@ -753,6 +797,40 @@ mod tests {
         assert_eq!(
             MaintenancePolicy::new(0, 75).summary_input_budget_tokens(),
             0
+        );
+    }
+
+    #[test]
+    fn compaction_budget_uses_safe_minimum_or_actionable_small_window_error() {
+        let prompt_tokens = estimate_text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
+        let minimum_window =
+            prompt_tokens + MIN_SUMMARY_INPUT_BUDGET_TOKENS + MIN_SUMMARY_RESULT_BUDGET_TOKENS;
+
+        let tiny = MaintenancePolicy::new(minimum_window - 1, 50);
+        let error = tiny.compaction_budget().unwrap_err();
+        assert!(error.contains("too small for compaction"), "{error}");
+        assert!(error.contains("larger context window"), "{error}");
+
+        let small = MaintenancePolicy::new(minimum_window + 200, 50);
+        let budget = small.compaction_budget().unwrap();
+        assert!(budget.summary_input_tokens >= MIN_SUMMARY_INPUT_BUDGET_TOKENS);
+        assert!(budget.max_result_tokens >= MIN_SUMMARY_RESULT_BUDGET_TOKENS);
+        assert!(
+            budget.max_result_tokens <= small.context_window - prompt_tokens,
+            "{budget:?}"
+        );
+        assert!(
+            small.trigger_tokens() < MIN_SUMMARY_RESULT_BUDGET_TOKENS,
+            "the small window must exercise the explicit minimum result budget"
+        );
+
+        let eligible = MaintenancePolicy::new(40_000, 75);
+        assert_eq!(
+            eligible.compaction_budget().unwrap(),
+            CompactionBudget {
+                summary_input_tokens: eligible.summary_input_budget_tokens(),
+                max_result_tokens: eligible.trigger_tokens(),
+            }
         );
     }
 

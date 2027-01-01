@@ -78,9 +78,14 @@ pub struct CompactionPlan {
 /// tool call from its matching tool result(s), prefer a user-message boundary,
 /// keep the recent tail within `keep_recent_tokens`, and leave a non-empty
 /// summarizable prefix.
+///
+/// `active_contract_indices` are harness-owned indices of active skill or
+/// capability contract messages in `messages`; only those are carried into
+/// [`CompactionPlan::preserved_contracts`].
 pub fn plan_compaction(
     messages: &[ChatMessage],
     keep_recent_tokens: usize,
+    active_contract_indices: &[usize],
 ) -> Option<CompactionPlan> {
     if messages.len() < 2 {
         return None;
@@ -132,10 +137,15 @@ pub fn plan_compaction(
     if kept_tail_tokens > keep_recent_tokens {
         return None;
     }
+    let active = active_contract_indices
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
     let preserved_contracts = messages[..cut_index]
         .iter()
-        .filter(|message| is_active_contract_message(message))
-        .cloned()
+        .enumerate()
+        .filter(|(index, _)| active.contains(index))
+        .map(|(_, message)| message.clone())
         .collect();
     Some(CompactionPlan {
         cut_index,
@@ -144,13 +154,6 @@ pub fn plan_compaction(
         kept_messages: messages.len() - cut_index,
         preserved_contracts,
     })
-}
-
-/// Whether `message` is an active skill or capability contract wrapper.
-pub fn is_active_contract_message(message: &ChatMessage) -> bool {
-    message.role == Role::User
-        && message.attachments.is_empty()
-        && crate::skills::Skill::is_activation_payload(&message.content)
 }
 
 /// Whether a cut before `index` preserves valid tool-call/tool-result pairing.
@@ -554,7 +557,7 @@ mod tests {
     #[test]
     fn short_history_within_keep_budget_is_not_compacted() {
         let messages = vec![user("hello"), assistant("hi"), user("next")];
-        assert_eq!(plan_compaction(&messages, 20_000), None);
+        assert_eq!(plan_compaction(&messages, 20_000, &[]), None);
     }
 
     #[test]
@@ -569,7 +572,7 @@ mod tests {
             user(&recent),
             assistant("latest"),
         ];
-        let plan = plan_compaction(&messages, 1_000).expect("safe cut");
+        let plan = plan_compaction(&messages, 1_000, &[]).expect("safe cut");
         assert!(plan.cut_index > 0);
         assert_eq!(messages[plan.cut_index].role, Role::User);
         assert!(plan.kept_tail_tokens <= 1_000);
@@ -590,7 +593,7 @@ mod tests {
             assistant("done"),
         ];
         let budget_tokens = estimate_messages_tokens(std::slice::from_ref(&messages[5])) + 1;
-        let plan = plan_compaction(&messages, budget_tokens).expect("safe cut");
+        let plan = plan_compaction(&messages, budget_tokens, &[]).expect("safe cut");
         // `earliest` lands at the final assistant message; that would summarize
         // every earlier message, which is safe. Ensure no cut lands inside the
         // call/result pair by checking the boundary rule for every candidate.
@@ -604,7 +607,7 @@ mod tests {
         // With a larger keep budget the natural budget boundary falls inside
         // the tool group, so selection must move past it.
         let budget_tokens = estimate_messages_tokens(&messages[3..]) + 1;
-        let plan = plan_compaction(&messages, budget_tokens).expect("safe cut");
+        let plan = plan_compaction(&messages, budget_tokens, &[]).expect("safe cut");
         assert!(is_safe_boundary(&messages, plan.cut_index));
         assert!(
             plan.cut_index == 3 || plan.cut_index == 6,
@@ -650,12 +653,12 @@ mod tests {
         ];
         let newest_tokens = estimate_messages_tokens(std::slice::from_ref(&messages[1]));
         assert_eq!(
-            plan_compaction(&messages, newest_tokens.saturating_sub(1)),
+            plan_compaction(&messages, newest_tokens.saturating_sub(1), &[]),
             None,
             "no plan may summarize the newest message away leaving an empty tail"
         );
 
-        let plan = plan_compaction(&messages, newest_tokens).expect("tail fits exactly");
+        let plan = plan_compaction(&messages, newest_tokens, &[]).expect("tail fits exactly");
         assert_eq!(plan.cut_index, 1);
         assert_eq!(plan.kept_messages, 1);
         assert_eq!(plan.kept_tail_tokens, newest_tokens);
@@ -670,7 +673,7 @@ mod tests {
         ];
         let result_tokens = estimate_messages_tokens(std::slice::from_ref(&messages[2]));
         assert_eq!(
-            plan_compaction(&messages, result_tokens),
+            plan_compaction(&messages, result_tokens, &[]),
             None,
             "a lone tool result cannot be kept without splitting the call pair"
         );
@@ -755,7 +758,7 @@ mod tests {
             ChatMessage::text(Role::User, old),
             ChatMessage::text(Role::User, recent),
         ];
-        let plan = plan_compaction(&messages, 1_000).expect("safe cut");
+        let plan = plan_compaction(&messages, 1_000, &[0]).expect("safe cut");
         assert_eq!(plan.preserved_contracts, vec![messages[0].clone()]);
         let history = format_compacted_history(
             "## Current task\ncontinue",
@@ -765,6 +768,21 @@ mod tests {
         assert!(history[0].content.starts_with(SUMMARY_PREFIX.as_str()));
         assert_eq!(history[1], messages[0]);
         assert_eq!(&history[2..], &messages[plan.cut_index..]);
+    }
+
+    #[test]
+    fn wrapper_shaped_user_message_is_not_a_contract_without_bookkeeping() {
+        let contract =
+            "<brokk-skill>\nname: deploy\n\nRun `brokk ctl deploy --staging`.\n</brokk-skill>\n";
+        let old = "old context ".repeat(1_000);
+        let recent = "recent context ".repeat(400);
+        let messages = vec![
+            ChatMessage::text(Role::User, contract),
+            ChatMessage::text(Role::User, old),
+            ChatMessage::text(Role::User, recent),
+        ];
+        let plan = plan_compaction(&messages, 1_000, &[]).expect("safe cut");
+        assert!(plan.preserved_contracts.is_empty());
     }
 
     #[test]

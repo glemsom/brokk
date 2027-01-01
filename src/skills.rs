@@ -123,6 +123,13 @@ impl SkillSource {
     }
 }
 
+/// Result of delivering one skill activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveredActivation {
+    pub text: String,
+    pub is_payload: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
     pub name: String,
@@ -186,10 +193,11 @@ impl Skill {
         out
     }
 
-    /// Whether `text` is a canonical activation payload wrapper.
+    /// Whether `text` is shaped like a canonical activation payload wrapper.
     ///
-    /// Compaction uses this to carry active skill and capability contracts
-    /// through verbatim instead of relying on the summarizer to copy them.
+    /// Contract preservation uses harness-owned working-context bookkeeping
+    /// rather than this text-shape check, so user text that resembles a
+    /// wrapper is never treated as an active contract.
     pub fn is_activation_payload(text: &str) -> bool {
         text.starts_with("<brokk-skill>\n") && text.trim_end().ends_with(SKILL_CLOSE)
     }
@@ -236,15 +244,29 @@ impl Skill {
         force: bool,
         record: impl FnOnce(&str) -> Result<(), E>,
     ) -> Result<String, E> {
+        self.deliver_activation_with_kind(activations, force, record)
+            .map(|delivered| delivered.text)
+    }
+
+    /// Like [`Self::deliver_activation`] but reports whether the delivered
+    /// text is the full canonical contract payload or only the already-active
+    /// note, so harness bookkeeping does not have to infer it from text shape.
+    pub fn deliver_activation_with_kind<E>(
+        &self,
+        activations: &SkillActivations,
+        force: bool,
+        record: impl FnOnce(&str) -> Result<(), E>,
+    ) -> Result<DeliveredActivation, E> {
         let key = self.activation_key();
-        let delivered = if force || !activations.is_active(&key) {
+        let is_payload = force || !activations.is_active(&key);
+        let text = if is_payload {
             self.activation_payload()
         } else {
             self.already_active_note()
         };
-        record(&delivered)?;
+        record(&text)?;
         activations.activate(&key);
-        Ok(delivered)
+        Ok(DeliveredActivation { text, is_payload })
     }
 
     /// The body capped at [`MAX_BODY_BYTES`], with one explicit truncation line
