@@ -14,7 +14,9 @@ use crate::context_maintenance::{
     MaintenanceSkip, PostTrimDecision,
 };
 use crate::estimator::{ContextSize, TokenDelta};
-use crate::provider::{ChatMessage, Provider, ProviderRequest, Role, Usage, UsagePurpose};
+use crate::provider::{
+    redact_credentials, ChatMessage, Provider, ProviderRequest, Role, Usage, UsagePurpose,
+};
 use crate::session::{Session, TranscriptEvent};
 use crate::stream_collector::{collect_stream, CollectorMode, RoundEnd};
 use crate::working_context::{
@@ -125,6 +127,7 @@ pub(crate) async fn run_pass(host: &impl MaintenanceHost, request: PassRequest<'
     let trim_changed = matches!(trim_outcome, TrimOutcome::Trimmed { .. });
     let trim_failure = match &trim_outcome {
         TrimOutcome::Failed { reason } => {
+            let reason = redact_credentials(reason);
             tracing::warn!(%reason, "context trim failed; keeping original context");
             Some(format!("context trim failed: {reason}"))
         }
@@ -190,6 +193,7 @@ pub(crate) async fn run_pass(host: &impl MaintenanceHost, request: PassRequest<'
 
     if trigger == PassTrigger::Automatic {
         if let Some(CompactionOutcome::Failed { reason, .. }) = &compaction {
+            let reason = redact_credentials(reason);
             tracing::warn!(
                 %reason,
                 "context maintenance compaction failed; rolling back pass"
@@ -233,7 +237,7 @@ pub(crate) fn revert_rejected_maintenance(
     if !host.with_working(|working| working.revert_rejected_maintenance()) {
         return false;
     }
-    let reason = format!("provider rejected maintained context: {message}");
+    let reason = redact_credentials(&format!("provider rejected maintained context: {message}"));
     record_pass_result(
         host,
         session,

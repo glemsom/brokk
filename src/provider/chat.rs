@@ -508,7 +508,10 @@ fn provider_error(value: &Value) -> anyhow::Error {
         .or_else(|| value.get("message").and_then(Value::as_str))
         .map(str::to_string)
         .unwrap_or_else(|| value.to_string());
-    anyhow!("provider error: {message}")
+    anyhow!(
+        "provider error: {}",
+        crate::provider::redact_credentials(&message)
+    )
 }
 
 #[cfg(test)]
@@ -992,6 +995,23 @@ mod tests {
 
         assert!(error.contains("Incorrect API key provided"), "{error}");
         assert!(error.starts_with("provider error:"), "{error}");
+    }
+
+    #[test]
+    fn provider_error_payload_redacts_credentials_but_keeps_message() {
+        let mut accumulator = ChatAccumulator::default();
+
+        let error = accumulator
+            .push_data(
+                r#"{"error":{"message":"Incorrect API key provided: sk-live-SECRET123456 Authorization: Bearer sk-live-OTHER123456","type":"invalid_request_error"}}"#,
+            )
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("Incorrect API key provided"), "{error}");
+        assert!(error.starts_with("provider error:"), "{error}");
+        assert!(!error.contains("SECRET123456"), "{error}");
+        assert!(!error.contains("OTHER123456"), "{error}");
     }
 
     #[test]

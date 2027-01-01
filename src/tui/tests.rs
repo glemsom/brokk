@@ -530,24 +530,31 @@ fn animated_images_attach_with_a_first_frame_note() {
 #[test]
 fn markdown_images_render_inline_only_for_safe_local_files() {
     let mut app = sample_app();
-    let dir = tempfile::tempdir().unwrap();
-    let local = dir.path().join("diagram.png");
+    let local = app.deps.workspace.join("diagram.png");
     std::fs::write(&local, png_bytes(20, 10)).unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().join("secret.png");
+    std::fs::write(&outside, png_bytes(20, 10)).unwrap();
     let body = format!(
-            "Here is a diagram:\n\n![diagram]({})\n\nAnd a remote one: ![remote](https://example.com/x.png)",
-            local.display()
+            "Here is a diagram:\n\n![diagram](diagram.png)\n\nOutside root: ![outside]({})\n\nAnd a remote one: ![remote](https://example.com/x.png)",
+            outside.display()
         );
 
     app.apply_agent_event(app.tabs[0].id, AgentEvent::AssistantComplete(body));
 
     let artifact = build_transcript_rows(&app.tabs[0], 80);
-    assert_eq!(artifact.images.len(), 1, "only the local image renders");
+    assert_eq!(
+        artifact.images.len(),
+        1,
+        "only the allowed local image renders"
+    );
     assert_eq!(
         artifact.images[0].attachment.origin,
         AttachmentOrigin::Markdown
     );
     let visible = artifact.plain_rows().join("\n");
     assert!(visible.contains("diagram"), "{visible}");
+    assert!(visible.contains("outside"), "alt fallback: {visible}");
     assert!(visible.contains("remote"), "alt fallback: {visible}");
     assert!(
         !visible.contains("!["),
@@ -556,6 +563,10 @@ fn markdown_images_render_inline_only_for_safe_local_files() {
     assert!(
         !visible.contains("example.com/x.png"),
         "remote target is never shown as a link/image: {visible}"
+    );
+    assert!(
+        !visible.contains("secret.png"),
+        "outside-root target is never shown as a link/image: {visible}"
     );
 }
 
