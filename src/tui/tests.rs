@@ -3474,8 +3474,10 @@ async fn slash_compact_command_renders_notice_and_trust_usage() {
     }
 
     let blocks = &app.tabs[0].transcript_snapshot().blocks;
-    assert!(blocks.iter().any(|block| block.kind == BlockKind::Notice
-        && block.body.starts_with("last-resort compaction: ")));
+    assert!(blocks
+        .iter()
+        .any(|block| block.kind == BlockKind::Notice
+            && block.body.starts_with("context compacted: ")));
     assert!(blocks.iter().all(|block| block.kind != BlockKind::User));
     let telemetry = app.active_trust().telemetry;
     assert_eq!(telemetry.tokens_in, 12);
@@ -3532,7 +3534,7 @@ async fn ctl_compact_request_runs_guarded_path_and_replies_after_done() {
         .expect("ctl reply timed out")
         .unwrap()
         .unwrap();
-    assert!(notice.starts_with("last-resort compaction: "), "{notice}");
+    assert!(notice.starts_with("context compacted: "), "{notice}");
     let history = runtime.history();
     assert!(history[0]
         .content
@@ -3546,8 +3548,10 @@ async fn ctl_compact_request_runs_guarded_path_and_replies_after_done() {
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
     assert!(provider.requests.lock().unwrap()[0].tools.is_empty());
     let blocks = &app.tabs[0].transcript_snapshot().blocks;
-    assert!(blocks.iter().any(|block| block.kind == BlockKind::Notice
-        && block.body.starts_with("last-resort compaction: ")));
+    assert!(blocks
+        .iter()
+        .any(|block| block.kind == BlockKind::Notice
+            && block.body.starts_with("context compacted: ")));
     let telemetry = app.tabs[0].transcript_snapshot().telemetry();
     assert_eq!(telemetry.tokens_in, 12);
     assert_eq!(telemetry.tokens_out, 3);

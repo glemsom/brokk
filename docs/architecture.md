@@ -591,6 +591,10 @@ impl WorkingContext {
         &mut self, session: &Session, policy: &MaintenancePolicy,
         outcome: MaintenanceOutcome, before_tokens: usize, after_tokens: usize,
     ) -> MaintenanceOutcome;
+    pub fn accept_provider_result(&mut self);
+    pub fn revert_rejected_maintenance<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, codec: &C,
+    ) -> bool; // restore pre-maintenance context, keeping appended messages
     pub fn begin_compaction(
         &self, policy: &MaintenancePolicy, origin: CompactionOrigin,
     ) -> CompactionBegin;
@@ -652,8 +656,10 @@ while preserving items appended during the current turn, appends a `[harness]`
 corrupted note, records `ContextRestored` and a user-facing notice, and syncs.
 Without a usable last-good snapshot it resets to the current in-memory context,
 records the same corruption events, and rewrites the files. A provider
-validation rejection surfaces through the normal failed-round path and never
-reverts or retries an edit.
+validation rejection of an ordinary context surfaces through the normal
+failed-round path and never reverts or retries an edit; a rejection of an
+adopted maintenance result restores the pre-maintenance context as described
+under context maintenance.
 
 The `EditValidator` checks run on decoded `ChatMessage`s in this
 format-agnostic path, so both Chat and Responses wire formats are covered
@@ -676,9 +682,10 @@ which uses `AgentEvent::CompactionNotice`. Corruption notices state the factual
 reason without quoting message content and are labelled `working context
 corrupted: ...`; trim is labelled `context trimmed: ...`; successful compaction
 reports before/after token estimates, saved tokens, and old/new message counts,
-labelled `last-resort compaction: ...` for the guarded last-resort/manual path
-and `context compacted: ...` for the smart-zone maintenance pass. No model-edit
-loaded/refused/reverted notice or audit event is emitted. `WorkingContext` also
+labelled `last-resort compaction: ...` for the guarded last-resort path and
+`context compacted: ...` for the smart-zone maintenance pass and manual
+maintenance. No model-edit loaded/refused/reverted notice or audit event is
+emitted. `WorkingContext` also
 owns the context-estimator anchor, which only a reported usage round
 re-establishes.
 
@@ -729,6 +736,16 @@ post-pass estimate. Every recorded pass atomically writes the sidecar with the
 latest post-pass estimate, saved tokens, outcome, and backoff flag; thresholds,
 trigger, and growth delta are never persisted, so resume and provider changes
 apply the current configuration.
+
+Adopted trim and compaction results are tentatively pending provider
+acceptance: the first adoption in a pass retains the pre-pass history as its
+baseline (later adoptions in the same pass only update the current length), and
+`accept_provider_result` clears the pending state when a provider round
+completes. A non-overflow provider context-validation rejection calls
+`revert_rejected_maintenance`, restoring that baseline plus any messages
+appended since adoption, syncing the working and last-good files, and returning
+true so the turn engine records a failed maintenance pass and backoff without a
+retry loop. Overflow errors never revert and still reach last-resort compaction.
 
 ### edit_validation.rs
 
@@ -908,8 +925,11 @@ to edit its transcript.
 
 The harness keeps a last accepted context snapshot at
 `Session::context_last_good_path()`, written atomically from the same encoding
-as the working file after each sync. A provider validation rejection does not
-revert or retry an edit; it surfaces through the normal failed-round path.
+as the working file after each sync. A provider validation rejection of an
+ordinary context surfaces through the normal failed-round path; one rejecting
+an adopted maintenance result restores the pre-maintenance context and records
+the failure without a retry loop, while overflow still takes precedence and
+reaches last-resort compaction.
 If the working file is corrupted when loading/resuming a runtime (and the
 codec sidecar still matches), `WorkingContext::recover_corrupted_working_file`
 falls back to last-good as described above and records `ContextRestored`.
@@ -1015,13 +1035,17 @@ gauge).
 checks, archive and file effects, state reset, and the `ContextCompacted` audit
 event; the turn engine only supplies the isolated summary result and handles its
 retry/disposition. Automatic compaction stays a threshold/context-overflow
-fallback; manual compaction via the reserved main-tab `/compact` command or
-`brokk ctl compact` reuses this same guarded path even below the threshold, is
-idle-only (blocked while a turn or another compaction is running), and keeps
-the same failure/race semantics: failed, refused, interrupted, incomplete,
-non-shrinking, or over-budget summaries leave context and files intact, while a
-concurrent in-memory history mutation wins before or after the archive and
-external working-file edits are ignored. Manual compaction is not
+fallback and still attempts once after maintenance backoff. Manual maintenance
+via the reserved main-tab `/compact` command or `brokk ctl compact` runs the
+same trim-then-compact maintenance pass below the smart-zone trigger, ignoring
+backoff, is idle-only (blocked while a turn or another compaction is running),
+and keeps the same failure/race semantics: failed, refused, interrupted,
+incomplete, non-shrinking, or over-budget summaries leave the pre-attempt
+context and files intact, while a concurrent in-memory history mutation wins
+before or after the archive and external working-file edits are ignored. Its
+successful compaction uses the maintenance notice label and `ContextCompacted`
+event, and its summary result uses the same smart-zone trigger result budget as
+automatic maintenance and last-resort compaction. Manual compaction is not
 an agent turn: it never consumes a turn slot or increments `turns_used`, never
 anchors elapsed time, never drains queued follow-ups, and never triggers
 subagent auto-close; its reported summary usage still adds spend with

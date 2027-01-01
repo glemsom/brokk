@@ -3749,7 +3749,7 @@ async fn manual_compaction_reuses_guarded_path_below_threshold() {
         .collect();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(
-        notices[0].starts_with("last-resort compaction: ") && notices[0].contains(" -> "),
+        notices[0].starts_with("context compacted: ") && notices[0].contains(" -> "),
         "{notices:?}"
     );
     assert_eq!(events.last(), Some(&AgentEvent::Done));
@@ -5486,4 +5486,804 @@ async fn failed_maintenance_backoff_survives_resume_and_retries_after_growth() {
         .transcript_types()
         .iter()
         .any(|kind| kind == "context_compacted"));
+}
+
+fn write_maintenance_state(
+    harness: &Harness,
+    state: &crate::context_maintenance::MaintenanceState,
+) {
+    std::fs::write(
+        harness.session.context_maintenance_path(),
+        serde_json::to_vec_pretty(state).unwrap(),
+    )
+    .unwrap();
+}
+
+async fn run_manual_compaction(
+    runtime: &AgentRuntime,
+) -> (Vec<AgentEvent>, crate::working_context::CompactionOutcome) {
+    let mut handle = runtime
+        .spawn_compaction()
+        .expect("manual compaction starts");
+    let mut events = Vec::new();
+    while let Some(event) = handle.events.recv().await {
+        let done = matches!(event, AgentEvent::Done);
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    let outcome = handle.join.await.unwrap();
+    (events, outcome)
+}
+
+#[tokio::test]
+async fn manual_compaction_trims_before_compacting_below_the_trigger() {
+    for wire in [WireFormat::Chat, WireFormat::Responses] {
+        let harness = Harness::new(Posture::Unsafe);
+        configure_maintenance_fixture(&harness, wire);
+        // 80K window at 50% => trigger 40K. The history stays well below the
+        // trigger, yet manual compaction still runs trim then compaction.
+        let scripts = vec![
+            Script::Events(vec![
+                tool_call("fail-long", "printf 'error line %.0s' {1..300}; exit 3"),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("old attempt done"), StreamEvent::Done]),
+            Script::Events(vec![
+                text_delta(&summary_text()),
+                usage(600, 40),
+                StreamEvent::Done,
+            ]),
+        ];
+        let provider = match wire {
+            WireFormat::Chat => MockProvider::new(scripts),
+            WireFormat::Responses => MockProvider::responses(scripts),
+        };
+        let runtime = harness.runtime(provider.clone());
+        let mut first = runtime.spawn_turn("run failing check".to_string()).unwrap();
+        drain(&mut first).await;
+        first.join.await.unwrap();
+        assert_eq!(provider.requests().len(), 2);
+
+        let old_filler = format!("old filler {}", text_with_tokens(20_000));
+        let recent_filler = format!("recent filler {}", text_with_tokens(6_000));
+        runtime.inject_user_message(old_filler);
+        runtime.inject_user_message(recent_filler);
+        let before = projected_context_estimate(&runtime);
+        assert!(
+            before < 40_000,
+            "{wire:?}: calibration before={before} must be below the trigger"
+        );
+
+        let (events, outcome) = run_manual_compaction(&runtime).await;
+        assert!(
+            matches!(
+                outcome,
+                crate::working_context::CompactionOutcome::Compacted {
+                    usage: Some(Usage {
+                        input_tokens: 600,
+                        output_tokens: 40,
+                        ..
+                    })
+                }
+            ),
+            "{wire:?}: {outcome:?}"
+        );
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "{wire:?}: two task rounds plus one summary call"
+        );
+        let summary_request = &requests[2];
+        assert!(summary_request.tools.is_empty(), "{wire:?}");
+        assert_eq!(
+            summary_request.system,
+            compaction::SUMMARY_SYSTEM_PROMPT,
+            "{wire:?}"
+        );
+        let summary_input = &summary_request.messages[0].content;
+        assert!(
+            summary_input.contains("trimmed failed tool call"),
+            "{wire:?}: summary must run on the trimmed snapshot"
+        );
+        assert!(
+            !summary_input.contains("exit code: 3 · elapsed"),
+            "{wire:?}: raw failed tool result must have been trimmed out"
+        );
+
+        let archives = archive_files(&harness);
+        assert_eq!(archives.len(), 2, "{wire:?}: trim and compaction archives");
+        let trim_archive = decode_context_for(wire, &std::fs::read(&archives[0]).unwrap());
+        assert!(
+            trim_archive
+                .iter()
+                .any(|message| message.tool_call_id.as_deref() == Some("fail-long")),
+            "{wire:?}"
+        );
+        let compaction_archive = decode_context_for(wire, &std::fs::read(&archives[1]).unwrap());
+        assert!(
+            compaction_archive
+                .iter()
+                .any(|message| message.content.contains("trimmed failed tool call")),
+            "{wire:?}"
+        );
+
+        let history = runtime.history();
+        assert!(
+            history[0]
+                .content
+                .starts_with(compaction::SUMMARY_PREFIX.as_str()),
+            "{wire:?}"
+        );
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content.starts_with("recent filler")),
+            "{wire:?}"
+        );
+        assert!(
+            !history
+                .iter()
+                .any(|message| message.content.starts_with("old filler")),
+            "{wire:?}"
+        );
+        assert_eq!(
+            decode_context_for(wire, &harness.context_bytes()),
+            history,
+            "{wire:?}"
+        );
+        assert_eq!(
+            decode_context_for(
+                wire,
+                &std::fs::read(harness.session.context_last_good_path()).unwrap()
+            ),
+            history,
+            "{wire:?}"
+        );
+        assert_eq!(runtime.turns_used(), 2, "{wire:?}");
+
+        let types = harness.transcript_types();
+        let trimmed = types
+            .iter()
+            .position(|kind| kind == "context_trimmed")
+            .unwrap_or_else(|| panic!("{wire:?}: missing context_trimmed: {types:?}"));
+        let compacted = types
+            .iter()
+            .position(|kind| kind == "context_compacted")
+            .unwrap_or_else(|| panic!("{wire:?}: missing context_compacted: {types:?}"));
+        assert!(trimmed < compacted, "{wire:?}: {types:?}");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Notice(message) if message.starts_with("context trimmed:")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::CompactionNotice(message) if message.starts_with("context compacted:")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::UsageWithPurpose {
+                purpose: UsagePurpose::Compaction,
+                ..
+            }
+        )));
+    }
+}
+
+#[tokio::test]
+async fn manual_compaction_bypasses_backoff_state() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState};
+
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    // 80K at 50% => trigger 40K, growth delta 8K. Recording a post-pass
+    // estimate of 40K puts automatic retry at 48K; a 42K context stays backed
+    // off, but manual compaction still runs.
+    write_maintenance_state(
+        &harness,
+        &MaintenanceState {
+            last_post_pass_estimate: Some(40_000),
+            last_savings_tokens: 1_000,
+            diminishing: true,
+            last_outcome: Some(MaintenanceOutcome::Diminishing),
+        },
+    );
+    let provider = MockProvider::new(vec![Script::Events(vec![
+        text_delta(&summary_text()),
+        usage(300, 20),
+        StreamEvent::Done,
+    ])]);
+    let runtime = harness.runtime(provider.clone());
+    runtime.inject_user_message(format!("old filler {}", text_with_tokens(35_000)));
+    runtime.inject_user_message(format!("recent filler {}", text_with_tokens(6_000)));
+    assert!(projected_context_estimate(&runtime) > 40_000);
+
+    let (events, outcome) = run_manual_compaction(&runtime).await;
+    assert!(
+        matches!(
+            outcome,
+            crate::working_context::CompactionOutcome::Compacted { .. }
+        ),
+        "{outcome:?}"
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].tools.is_empty());
+    assert_eq!(requests[0].system, compaction::SUMMARY_SYSTEM_PROMPT);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionNotice(message) if message.starts_with("context compacted:")
+    )));
+    let types = harness.transcript_types();
+    assert!(types.iter().any(|kind| kind == "context_compacted"));
+    assert!(
+        !types
+            .iter()
+            .any(|kind| kind == "context_maintenance_skipped"),
+        "{types:?}"
+    );
+    let state = read_maintenance_state(&harness);
+    assert!(!state.diminishing);
+    assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Compacted));
+}
+
+#[tokio::test]
+async fn manual_compaction_cancellation_leaves_context_and_files_intact() {
+    let harness = Harness::new(Posture::Unsafe);
+    set_context_window(&harness, 200_000);
+    let provider = MockProvider::new(vec![Script::Hang(vec![text_delta("## partial")])]);
+    let runtime = harness.runtime(provider.clone());
+    runtime.inject_user_message(format!("old {}", text_with_tokens(36_000)));
+    runtime.inject_user_message(format!("recent {}", text_with_tokens(12_000)));
+    let before = runtime.history();
+    let context_before = std::fs::read(harness.session.context_path()).ok();
+    let last_good_before = std::fs::read(harness.session.context_last_good_path()).ok();
+
+    let mut handle = runtime.spawn_compaction().unwrap();
+    for _ in 0..100 {
+        if !provider.requests().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let busy = runtime.spawn_compaction().err().expect("busy rejection");
+    assert!(busy.to_string().contains("already running"), "{busy}");
+    handle.cancel.cancel();
+    let mut events = Vec::new();
+    while let Some(event) = handle.events.recv().await {
+        let done = matches!(event, AgentEvent::Done);
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    let outcome = handle.join.await.unwrap();
+
+    assert!(
+        matches!(
+            outcome,
+            crate::working_context::CompactionOutcome::Failed { ref reason, .. }
+                if reason.contains("compaction interrupted")
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(runtime.history(), before);
+    assert_eq!(
+        std::fs::read(harness.session.context_path()).ok(),
+        context_before
+    );
+    assert_eq!(
+        std::fs::read(harness.session.context_last_good_path()).ok(),
+        last_good_before
+    );
+    assert!(archive_files(&harness).is_empty());
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Error(message) if message.contains("compaction interrupted")
+    )));
+    assert!(!harness
+        .transcript_types()
+        .iter()
+        .any(|kind| kind == "context_compacted"));
+    assert_eq!(runtime.turns_used(), 0);
+}
+
+struct GatedSummaryProvider {
+    requests: Mutex<Vec<ProviderRequest>>,
+    started: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl Provider for GatedSummaryProvider {
+    fn name(&self) -> &str {
+        "gated-summary"
+    }
+
+    fn context_window(&self) -> usize {
+        200_000
+    }
+
+    async fn stream(
+        &self,
+        request: ProviderRequest,
+        tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+        _cancel: CancellationToken,
+    ) -> anyhow::Result<()> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(request);
+        let _ = tx.send(Ok(StreamEvent::TextDelta(summary_text()))).await;
+        self.started.notify_one();
+        self.release.notified().await;
+        let _ = tx.send(Ok(StreamEvent::Done)).await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn manual_compaction_concurrent_in_memory_mutation_wins() {
+    let harness = Harness::new(Posture::Unsafe);
+    set_context_window(&harness, 200_000);
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let provider = std::sync::Arc::new(GatedSummaryProvider {
+        requests: Mutex::new(Vec::new()),
+        started: started.clone(),
+        release: release.clone(),
+    });
+    let runtime = harness.runtime(provider.clone());
+    let old = format!("old section {}", text_with_tokens(36_000));
+    let recent = format!("recent section {}", text_with_tokens(12_000));
+    runtime.inject_user_message(old.clone());
+    runtime.inject_user_message(recent.clone());
+
+    let mut handle = runtime.spawn_compaction().unwrap();
+    started.notified().await;
+    runtime.inject_user_message("concurrent note".to_string());
+    release.notify_one();
+    let mut events = Vec::new();
+    while let Some(event) = handle.events.recv().await {
+        let done = matches!(event, AgentEvent::Done);
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    let outcome = handle.join.await.unwrap();
+
+    assert!(
+        matches!(
+            outcome,
+            crate::working_context::CompactionOutcome::EditWon { usage: None }
+        ),
+        "{outcome:?}"
+    );
+    let history = runtime.history();
+    assert!(history.iter().any(|message| message.content == old));
+    assert!(history.iter().any(|message| message.content == recent));
+    assert!(history
+        .iter()
+        .any(|message| message.content == "concurrent note"));
+    assert!(!history.iter().any(|message| message
+        .content
+        .starts_with(compaction::SUMMARY_PREFIX.as_str())));
+    assert!(archive_files(&harness).is_empty());
+    assert!(!harness
+        .transcript_types()
+        .iter()
+        .any(|kind| kind == "context_compacted"));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Error(message) if message.contains("context changed during compaction")
+    )));
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_eq!(runtime.turns_used(), 0);
+}
+
+#[tokio::test]
+async fn last_resort_threshold_compaction_still_runs_after_maintenance_backoff() {
+    use crate::context_maintenance::MaintenanceState;
+
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    // 80K at 50% => trigger 40K, last-resort threshold min(72K, 64K) = 64K,
+    // stop 72K, growth delta 8K. A 60K post-pass estimate makes automatic
+    // retry require 68K, so a ~66K context is backed off yet above the
+    // last-resort threshold.
+    write_maintenance_state(
+        &harness,
+        &MaintenanceState {
+            last_post_pass_estimate: Some(60_000),
+            last_savings_tokens: 1_000,
+            diminishing: true,
+            last_outcome: Some(crate::context_maintenance::MaintenanceOutcome::Diminishing),
+        },
+    );
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(500, 30),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("after last resort"), StreamEvent::Done]),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+    inject_filler_to_target(&runtime, 66_000);
+    assert!(projected_context_estimate(&runtime) >= 64_000);
+
+    let mut handle = runtime
+        .spawn_turn("still over the last-resort threshold".to_string())
+        .unwrap();
+    let events = drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2, "summary call plus task request");
+    assert!(requests[0].tools.is_empty(), "last-resort summary request");
+    assert_eq!(requests[0].system, compaction::SUMMARY_SYSTEM_PROMPT);
+    assert!(!requests[1].tools.is_empty());
+    let types = harness.transcript_types();
+    assert!(
+        types
+            .iter()
+            .any(|kind| kind == "context_maintenance_skipped"),
+        "{types:?}"
+    );
+    assert!(
+        types.iter().any(|kind| kind == "context_compacted"),
+        "{types:?}"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionNotice(message) if message.starts_with("last-resort compaction:")
+    )));
+    let state = read_maintenance_state(&harness);
+    assert!(!state.diminishing);
+    assert_eq!(
+        state.last_outcome,
+        Some(crate::context_maintenance::MaintenanceOutcome::Compacted)
+    );
+}
+
+#[tokio::test]
+async fn last_resort_overflow_compaction_still_runs_after_maintenance_backoff() {
+    use crate::context_maintenance::MaintenanceState;
+
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    // Backoff requires max(trigger 40K, 40K + delta 8K) = 48K; a ~45K context
+    // is backed off and below the last-resort threshold, then overflows.
+    write_maintenance_state(
+        &harness,
+        &MaintenanceState {
+            last_post_pass_estimate: Some(40_000),
+            last_savings_tokens: 1_000,
+            diminishing: true,
+            last_outcome: Some(crate::context_maintenance::MaintenanceOutcome::Diminishing),
+        },
+    );
+    let provider = MockProvider::new(vec![
+        Script::Error(
+            "provider returned HTTP 400: context_length_exceeded: maximum context length exceeded"
+                .to_string(),
+        ),
+        Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(500, 40),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![
+            text_delta("recovered after overflow"),
+            StreamEvent::Done,
+        ]),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+    inject_filler_to_target(&runtime, 45_000);
+
+    let mut handle = runtime
+        .spawn_turn("overflow while backed off".to_string())
+        .unwrap();
+    let events = drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "failed call, last-resort summary call, retried call"
+    );
+    assert!(!requests[0].tools.is_empty());
+    assert!(requests[1].tools.is_empty());
+    assert_eq!(requests[1].system, compaction::SUMMARY_SYSTEM_PROMPT);
+    assert!(!requests[2].tools.is_empty());
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::TurnStarted(_)))
+            .count(),
+        1
+    );
+    assert_eq!(runtime.turns_used(), 1);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionNotice(message) if message.starts_with("last-resort compaction:")
+    )));
+    let types = harness.transcript_types();
+    assert!(
+        types
+            .iter()
+            .any(|kind| kind == "context_maintenance_skipped"),
+        "{types:?}"
+    );
+    assert!(
+        types.iter().any(|kind| kind == "context_compacted"),
+        "{types:?}"
+    );
+}
+
+#[tokio::test]
+async fn provider_rejection_of_adopted_trim_restores_last_good_and_records_failure() {
+    use crate::context_maintenance::MaintenanceOutcome;
+
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![
+            tool_call(
+                "fail-long",
+                "printf 'error line %.0s' {1..1000}; exit 3",
+            ),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("old attempt done"), StreamEvent::Done]),
+        Script::Error(
+            "provider returned HTTP 400: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid role sequence\"}}"
+                .to_string(),
+        ),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+    let mut first = runtime.spawn_turn("run failing check".to_string()).unwrap();
+    drain(&mut first).await;
+    first.join.await.unwrap();
+    let failed_result = runtime
+        .history()
+        .into_iter()
+        .find(|message| message.tool_call_id.as_deref() == Some("fail-long"))
+        .expect("failed tool result");
+    inject_filler_to_target(&runtime, 40_120);
+
+    let mut second = runtime
+        .spawn_turn("trigger trim then rejection".to_string())
+        .unwrap();
+    let events = drain(&mut second).await;
+    second.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "trim-only maintenance then one rejected provider call; no retry"
+    );
+    assert!(
+        requests[2]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("trimmed failed tool call")),
+        "the provider did receive the trimmed context"
+    );
+    let history = runtime.history();
+    assert!(
+        history
+            .iter()
+            .any(|message| message.content == failed_result.content),
+        "original failed tool result must be restored"
+    );
+    assert!(!history
+        .iter()
+        .any(|message| message.content.contains("trimmed failed tool call")));
+    assert_eq!(harness.decoded_context(), history);
+    assert_eq!(harness.decoded_last_good_context(), history);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::Error(_))));
+    let types = harness.transcript_types();
+    assert!(
+        types.iter().any(|kind| kind == "context_trimmed"),
+        "{types:?}"
+    );
+    assert!(
+        types
+            .iter()
+            .any(|kind| kind == "context_maintenance_failed"),
+        "{types:?}"
+    );
+    let state = read_maintenance_state(&harness);
+    assert!(state.diminishing);
+    assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Failed));
+}
+
+#[tokio::test]
+async fn provider_rejection_of_manual_compaction_restores_last_good_keeping_new_prompt() {
+    use crate::context_maintenance::MaintenanceOutcome;
+
+    let harness = Harness::new(Posture::Unsafe);
+    set_context_window(&harness, 200_000);
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(300, 20),
+            StreamEvent::Done,
+        ]),
+        Script::Error(
+            "provider returned HTTP 400: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid role sequence\"}}"
+                .to_string(),
+        ),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+    let old = format!("old section {}", text_with_tokens(36_000));
+    let recent = format!("recent section {}", text_with_tokens(12_000));
+    runtime.inject_user_message(old.clone());
+    runtime.inject_user_message(recent.clone());
+    let (_, outcome) = run_manual_compaction(&runtime).await;
+    assert!(matches!(
+        outcome,
+        crate::working_context::CompactionOutcome::Compacted { .. }
+    ));
+    assert!(runtime.history().iter().any(|message| message
+        .content
+        .starts_with(compaction::SUMMARY_PREFIX.as_str())));
+
+    let mut turn = runtime.spawn_turn("new prompt".to_string()).unwrap();
+    drain(&mut turn).await;
+    turn.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "manual summary plus one rejected provider request; no retry"
+    );
+    let history = runtime.history();
+    assert!(history.iter().any(|message| message.content == old));
+    assert!(history.iter().any(|message| message.content == recent));
+    assert!(history
+        .iter()
+        .any(|message| message.content == "new prompt"));
+    assert!(!history.iter().any(|message| message
+        .content
+        .starts_with(compaction::SUMMARY_PREFIX.as_str())));
+    assert_eq!(harness.decoded_context(), history);
+    assert_eq!(harness.decoded_last_good_context(), history);
+    let types = harness.transcript_types();
+    assert!(
+        types
+            .iter()
+            .any(|kind| kind == "context_maintenance_failed"),
+        "{types:?}"
+    );
+    let state = read_maintenance_state(&harness);
+    assert!(state.diminishing);
+    assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Failed));
+}
+
+#[tokio::test]
+async fn tiny_window_keeps_the_stop_warning_without_automatic_maintenance() {
+    let harness = Harness::new(Posture::Unsafe);
+    set_context_window(&harness, 16_000);
+    let provider = MockProvider::new(Vec::new());
+    let runtime = harness.runtime(provider.clone());
+    inject_filler_to_target(&runtime, 14_500);
+    let before = runtime.history();
+
+    let mut handle = runtime.spawn_turn("tiny".to_string()).unwrap();
+    let events = drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    assert!(provider.requests().is_empty());
+    assert_eq!(runtime.turns_used(), 0);
+    let history = runtime.history();
+    assert_eq!(history.len(), before.len() + 1);
+    assert_eq!(history.last().unwrap().content, "tiny");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Notice(message)
+            if message.contains("context window nearly full")
+                && message.contains("start a new session")
+    )));
+    assert!(archive_files(&harness).is_empty());
+}
+
+#[tokio::test]
+async fn overflow_after_manual_compaction_reaches_last_resort_instead_of_reverting() {
+    let harness = Harness::new(Posture::Unsafe);
+    set_context_window(&harness, 200_000);
+    // A sizeable first summary leaves the manually compacted history above
+    // the recent-tail budget so a last-resort compaction still has a cut.
+    let large_summary = format!("## Task state\n{}", text_with_tokens(25_000));
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![
+            text_delta(&large_summary),
+            usage(300, 20),
+            StreamEvent::Done,
+        ]),
+        Script::Error(
+            "provider returned HTTP 400: context_length_exceeded: maximum context length exceeded"
+                .to_string(),
+        ),
+        Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(500, 30),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![
+            text_delta("recovered after overflow"),
+            StreamEvent::Done,
+        ]),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+    let old = format!("old section {}", text_with_tokens(36_000));
+    let recent = format!("recent section {}", text_with_tokens(12_000));
+    runtime.inject_user_message(old.clone());
+    runtime.inject_user_message(recent.clone());
+    let (_, outcome) = run_manual_compaction(&runtime).await;
+    assert!(matches!(
+        outcome,
+        crate::working_context::CompactionOutcome::Compacted { .. }
+    ));
+
+    let mut handle = runtime.spawn_turn("overflow task".to_string()).unwrap();
+    let events = drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "manual summary, failed task call, last-resort summary, retried task call"
+    );
+    assert!(!requests[1].tools.is_empty());
+    assert!(requests[2].tools.is_empty());
+    assert_eq!(requests[2].system, compaction::SUMMARY_SYSTEM_PROMPT);
+    assert!(requests[2].messages[0]
+        .content
+        .contains("compacted context summary"));
+    assert!(!requests[3].tools.is_empty());
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantComplete(text) if text == "recovered after overflow"
+        )),
+        "{events:?}"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionNotice(message) if message.starts_with("last-resort compaction:")
+    )));
+    let history = runtime.history();
+    assert!(history[0]
+        .content
+        .starts_with(compaction::SUMMARY_PREFIX.as_str()));
+    assert!(!history.iter().any(|message| message.content == old));
+    assert_eq!(runtime.turns_used(), 1);
+    let types = harness.transcript_types();
+    assert!(
+        types
+            .iter()
+            .filter(|kind| kind.as_str() == "context_compacted")
+            .count()
+            == 2,
+        "{types:?}"
+    );
+    assert!(
+        !types
+            .iter()
+            .any(|kind| kind == "context_maintenance_failed"),
+        "{types:?}"
+    );
+    assert_eq!(harness.decoded_context(), history);
+    assert_eq!(harness.decoded_last_good_context(), history);
 }

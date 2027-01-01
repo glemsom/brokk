@@ -85,8 +85,8 @@ pub enum AgentEvent {
     Error(String),
     /// A non-fatal notice (turn cap, context stop, interrupt).
     Notice(String),
-    /// The notice emitted after a successful last-resort compaction. Typed so
-    /// consumers gate on the event kind instead of the notice text.
+    /// The notice emitted after a successful compaction. Typed so consumers
+    /// gate on the event kind instead of the notice text.
     CompactionNotice(String),
     /// The turn is over. Emitted exactly once per turn.
     Done,
@@ -184,10 +184,11 @@ impl AgentRuntime {
         self.core.spawn_turn(prompt, attachments)
     }
 
-    /// Starts a manual last-resort compaction of the working context.
+    /// Starts a manual context-maintenance pass (trim then compaction).
     ///
-    /// Uses the same guarded working-context path as automatic compaction and
-    /// returns an error while a turn or another compaction is already running.
+    /// Runs below the smart-zone trigger and bypasses backoff, uses the same
+    /// guarded working-context path as automatic maintenance, and returns an
+    /// error while a turn or another compaction is already running.
     pub fn spawn_compaction(&self) -> anyhow::Result<CompactionHandle> {
         self.core.spawn_compaction()
     }
