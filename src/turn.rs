@@ -23,8 +23,8 @@ pub(crate) use crate::provider::failure::LoopRetry;
 use crate::provider::failure::{self, RoundDisposition};
 use crate::provider::retry::{self, RetryPolicy};
 use crate::provider::{
-    is_provider_context_overflow, is_provider_context_rejection, sanitize_tool_arguments,
-    ChatMessage, ImagePart, ProviderRequest, Role, ToolCall, Usage,
+    is_provider_context_overflow, is_provider_context_rejection, redact_credentials,
+    sanitize_tool_arguments, ChatMessage, ImagePart, ProviderRequest, Role, ToolCall, Usage,
 };
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent, TranscriptToolCall, TranscriptUsage};
@@ -774,6 +774,7 @@ impl TurnEngine {
                             continue;
                         }
                         Some(CompactionOutcome::Failed { reason, .. }) => {
+                            let reason = redact_credentials(&reason);
                             tracing::warn!(%reason, "context compaction failed; keeping original context");
                             // A failed attempt must not defer the stop check
                             // past this iteration: re-plan with the attempt
@@ -920,6 +921,7 @@ impl TurnEngine {
                                     break;
                                 }
                                 Some(CompactionOutcome::Failed { reason, .. }) => {
+                                    let reason = redact_credentials(&reason);
                                     tracing::warn!(%reason, "overflow-triggered compaction failed; keeping original context");
                                     tried.mark_tried(false);
                                 }

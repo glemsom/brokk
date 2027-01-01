@@ -112,6 +112,15 @@ impl SkillSource {
             Self::User | Self::Builtin => Provenance::User,
         }
     }
+
+    /// Trust label carried by the activation payload for this skill source.
+    pub fn trust_label(self) -> &'static str {
+        match self {
+            Self::User => "advisory project configuration",
+            Self::Workspace => "advisory project configuration; untrusted repository content",
+            Self::Builtin => "advisory project configuration; builtin capability contract",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,10 +158,11 @@ impl Skill {
     /// The canonical activation payload shared by slash invocation and
     /// `brokk ctl skill`.
     ///
-    /// A stable `<brokk-skill>` wrapper identifies the skill, its provenance,
-    /// and its directory, so the model and the harness can separate skill
-    /// instructions from surrounding conversation. Every path returns these
-    /// exact bytes; only [`MAX_BODY_BYTES`] of the body is included.
+    /// A stable `<brokk-skill>` wrapper identifies the skill, its source and
+    /// trust tier, and its directory, so the model and the harness can separate
+    /// skill contracts (advisory project configuration) from surrounding
+    /// conversation. Every path returns these exact bytes; only
+    /// [`MAX_BODY_BYTES`] of the body is included.
     ///
     /// The wrapper closes with a literal `</brokk-skill>` line. Any occurrence
     /// of that sentinel inside the name, description, directory, or body is
@@ -160,9 +170,10 @@ impl Skill {
     /// early boundary.
     pub fn activation_payload(&self) -> String {
         let mut out = format!(
-            "<brokk-skill>\nname: {}\nsource: {}\ndirectory: {}\ndescription: {}\n\n",
+            "<brokk-skill>\nname: {}\nsource: {}\ntrust: {}\ndirectory: {}\ndescription: {}\n\n",
             escape_skill_close(&self.name),
             self.source.as_str(),
+            self.source.trust_label(),
             escape_skill_close(&self.dir.display().to_string()),
             escape_skill_close(&self.description)
         );
@@ -1971,12 +1982,52 @@ mod tests {
         <brokk-skill>
         name: deploy
         source: user
+        trust: advisory project configuration
         directory: /abs/skills/deploy
         description: Deploy the app to staging
 
         Run `scripts/deploy.sh`.
         </brokk-skill>
         "###);
+    }
+
+    #[test]
+    fn workspace_skill_activation_payload_marks_it_advisory_and_untrusted() {
+        let (_tmp, _user, workspace) = fixture();
+        write_skill(
+            &workspace,
+            "deploy",
+            "---\nname: deploy\ndescription: Workspace deploy\n---\nworkspace body\n",
+        );
+        let loader = scanned_loader(&_user, &workspace);
+
+        let payload = loader.get("deploy").unwrap().activation_payload();
+
+        assert!(payload.contains("source: workspace\n"), "{payload}");
+        assert!(
+            payload
+                .contains("trust: advisory project configuration; untrusted repository content\n"),
+            "{payload}"
+        );
+    }
+
+    #[test]
+    fn user_skill_activation_payload_is_advisory_but_not_untrusted() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(&user, "deploy", deploy());
+        let loader = scanned_loader(&user, &workspace);
+
+        let payload = loader.get("deploy").unwrap().activation_payload();
+
+        assert!(payload.contains("source: user\n"), "{payload}");
+        assert!(
+            payload.contains("trust: advisory project configuration\n"),
+            "{payload}"
+        );
+        assert!(
+            !payload.contains("untrusted repository content"),
+            "{payload}"
+        );
     }
 
     #[test]

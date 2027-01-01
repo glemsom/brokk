@@ -455,6 +455,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_error_body_redacts_credentials_but_keeps_status() {
+        let body =
+            r#"{"error":{"message":"bad key sk-live-SECRET123456","api_key":"another-secret"}}"#
+                .to_string();
+        let (base_url, _server) =
+            spawn_sse_fixture("401 Unauthorized", "application/json", body, false).await;
+        let config = provider_config(
+            &base_url,
+            WireFormat::Responses,
+            "openai",
+            "BROKK_TEST_SSE_HTTP_REDACT_KEY",
+        );
+        let provider: Arc<dyn Provider> = Arc::new(ResponsesProvider::new(&config).unwrap());
+
+        let (_events, errors) = collect_stream(provider, CancellationToken::new()).await;
+
+        std::env::remove_var("BROKK_TEST_SSE_HTTP_REDACT_KEY");
+        assert_eq!(errors.len(), 1, "expected one error event: {errors:?}");
+        assert!(errors[0].contains("HTTP 401"), "{errors:?}");
+        assert!(errors[0].contains("bad key"), "{errors:?}");
+        assert!(!errors[0].contains("SECRET123456"), "{errors:?}");
+        assert!(!errors[0].contains("another-secret"), "{errors:?}");
+    }
+
+    #[tokio::test]
     async fn http_error_response_becomes_stream_error_event() {
         let body = "invalid key".to_string();
         let (base_url, _server) =
