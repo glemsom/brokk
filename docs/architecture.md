@@ -40,8 +40,8 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
 | `src/sessions.rs` | session discovery/index and transcript/metadata/tool-pairing verifier backing the `brokk sessions` CLI |
-| `src/working_context.rs` | harness-owned working-context files, owned conversation history, initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, provider/wire-format identity sidecar (`context.codec.json`) and crash-safe reserialization ordering, and trim/compaction state transitions/file effects |
-| `src/context_maintenance.rs` | pure smart-zone maintenance policy: trigger/eligibility, post-trim compaction decision, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts), and growth/savings policy arithmetic |
+| `src/working_context.rs` | harness-owned working-context files, owned conversation history, initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`) and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, and trim/compaction state transitions/file effects |
+| `src/context_maintenance.rs` | pure smart-zone maintenance policy: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts), and growth/savings/outcome arithmetic plus persisted maintenance state |
 | `src/sandbox.rs` | confinement contract: writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding; argv and the child `Command` are projections of it |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
@@ -293,6 +293,7 @@ impl Session {
     pub fn context_path(&self) -> PathBuf;            // <dir>/context.json (harness-owned working context)
     pub fn context_last_good_path(&self) -> PathBuf;  // <dir>/context.last-good.json
     pub fn context_codec_path(&self) -> PathBuf;      // <dir>/context.codec.json (codec sidecar)
+    pub fn context_maintenance_path(&self) -> PathBuf; // <dir>/context.maintenance.json (backoff state)
     pub fn context_archive_path(&self, id: &str) -> PathBuf; // <dir>/context.archive-<id>.json
     pub fn meta_path(&self) -> PathBuf;               // <dir>/session.json
     pub fn read_meta(&self) -> Result<Option<SessionMeta>>;    // missing => Ok(None), malformed => Err
@@ -397,10 +398,13 @@ itself returns `Err` for a malformed existing file and `Ok(None)` when missing.
 The harness-owned working-context file is separate from the append-only audit
 transcript: the transcript records what actually happened, while `context.json`
 is the model's derived working context that Brokk maintains. `ContextRestored`,
-`ContextCompacted`, and `ContextTrimmed` are additive events emitted when
-corrupted persisted context resets to last-good, compaction succeeds, or the
-smart-zone trim adopts a deterministic trim plan (carrying the pre-trim archive
-and before/after/saved token estimates). The
+`ContextCompacted`, `ContextTrimmed`, `ContextMaintenanceSkipped`, and
+`ContextMaintenanceFailed` are additive events emitted when corrupted persisted
+context resets to last-good, compaction succeeds, the smart-zone trim adopts a
+deterministic trim plan (carrying the pre-trim archive and before/after/saved
+token estimates), maintenance backs off after diminishing returns, or a
+maintenance pass fails or is not adopted (carrying the factual reason and
+before/after/saved token estimates). The
 `ContextEditLoaded`, `ContextEditRejected`, and `ContextEditReverted` variants
 are retained in the audit enum so older transcripts still parse, but the
 harness no longer emits them. `ContextCompacted` records the original-context
@@ -491,8 +495,9 @@ and exits 1. Missing/ambiguous selectors are stderr errors with non-zero exit.
 
 `working_context` is the single owner of the harness-owned working-context
 files named by `Session` (`context.json`, `context.last-good.json`,
-`context.codec.json`, and `context.archive-<id>.json`): atomic writes, byte
-hashing, sync bookkeeping, snapshot ordering, archive writes, codec identity
+`context.codec.json`, `context.maintenance.json`, and
+`context.archive-<id>.json`): atomic writes, byte hashing, sync bookkeeping,
+snapshot ordering, archive writes, codec identity and maintenance-state
 sidecars, one-time initial load validation, last-good recovery, and compaction
 orchestration. The model never receives a path or edits these files; after the
 one-time initial load every on-disk change is ignored and overwritten by the
@@ -580,6 +585,12 @@ impl WorkingContext {
         &mut self, session: &Session, codec: &C, policy: &MaintenancePolicy,
         current_turn_start: usize, vision: bool,
     ) -> TrimOutcome;
+    pub fn maintenance_state(&self) -> &MaintenanceState;
+    pub fn load_maintenance_state_if_needed(&mut self, session: &Session);
+    pub fn record_maintenance_pass(
+        &mut self, session: &Session, policy: &MaintenancePolicy,
+        outcome: MaintenanceOutcome, before_tokens: usize, after_tokens: usize,
+    ) -> MaintenanceOutcome;
     pub fn begin_compaction(
         &self, policy: &MaintenancePolicy, origin: CompactionOrigin,
     ) -> CompactionBegin;
@@ -704,6 +715,20 @@ the conversation change counter, clears the estimator anchor, records
 `ContextCompacted` with before/after/saved token estimates, and rewrites the
 working and last-good files through `sync`. The pure planner/serializer/
 validator/formatter stay in `src/compaction.rs`.
+
+`WorkingContext` owns the persisted post-pass maintenance state in
+`context.maintenance.json`, a raw estimate/outcome sidecar independent of the
+wire-format codec and untouched by codec-switch reserialization. The loader
+reads it once per runtime; missing or malformed state starts fresh with a
+warning. `record_maintenance_pass` classifies an adopted pass through the pure
+planner: total savings below the meaningful-savings floor record
+`MaintenanceOutcome::Diminishing` and set backoff, while meaningful savings
+record `Trimmed`/`Compacted` and reset diminishing. Failed or non-adopted
+passes record `MaintenanceOutcome::Failed` and backoff using the current
+post-pass estimate. Every recorded pass atomically writes the sidecar with the
+latest post-pass estimate, saved tokens, outcome, and backoff flag; thresholds,
+trigger, and growth delta are never persisted, so resume and provider changes
+apply the current configuration.
 
 ### edit_validation.rs
 
@@ -923,8 +948,7 @@ and `ContextTrimmed` plus an ordinary `AgentEvent::Notice` report before/after
 token estimates and saved tokens; unchanged or non-shrinking plans write
 nothing. The pure planner and policy constants live in
 `src/context_maintenance.rs` (including the post-trim compaction decision and
-growth-delta/meaningful-savings arithmetic reserved for backoff/override
-tickets).
+growth-delta/meaningful-savings eligibility/classification arithmetic).
 
 If trimming alone does not bring the projected request estimate below the
 smart-zone trigger, the same maintenance pass runs task-focused compaction over
@@ -948,6 +972,24 @@ the estimate below the trigger, no summarizer call is made. Cancellation during
 the summary keeps the trimmed context/files and ends the turn without a
 compaction notice; concurrent external working-file edits are ignored and
 overwritten.
+
+After every pass the runtime records the projected post-pass estimate and
+outcome through `WorkingContext::record_maintenance_pass`, persisted in
+`context.maintenance.json` across crash/resume and provider/codec switches.
+A pass whose combined trim-plus-compaction savings fall below the
+meaningful-savings floor is classified as diminishing, and any failed or
+non-adopted pass records backoff; both mark the runtime as backing off from
+that post-pass estimate. Successful maintenance resets eligibility to the
+normal smart-zone trigger while still recording the post-pass estimate.
+Automatic eligibility after backoff requires both reaching the smart-zone
+trigger and growing by the configured growth delta from the recorded estimate;
+until then each round skips maintenance without a provider call or user notice
+and records a `ContextMaintenanceSkipped` audit event with the reason and
+before/after/saved token sizes. Failed or non-adopted passes record
+`ContextMaintenanceFailed` with the factual reason and sizes; the previous
+context and files stay intact. Last-resort threshold/overflow compaction still
+attempts once regardless of maintenance backoff and records its own pass
+outcome when it runs.
 
 Last-resort compaction is a fallback, not a default threshold policy. It is
 attempted only when the next request estimate reaches the compaction threshold

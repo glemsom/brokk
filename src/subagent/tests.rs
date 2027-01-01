@@ -1279,6 +1279,61 @@ async fn each_subagent_runtime_has_its_own_working_context_file() {
 }
 
 #[tokio::test]
+async fn subagent_runtimes_maintain_independent_backoff_state() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState};
+
+    let provider = RecordingProvider::new();
+    let harness = Harness::new(provider.clone());
+    {
+        let mut config = harness.config.write().unwrap();
+        config.provider.context_window = 80_000;
+        config.context_maintenance.smart_zone_percent = 50;
+    }
+    let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
+    let per_line = crate::estimator::estimate_text_tokens(line).max(1);
+    let huge_prompt = |tokens: usize| line.repeat(tokens.div_ceil(per_line));
+
+    let first = harness.manager.spawn(huge_prompt(50_000), None).unwrap();
+    harness.manager.wait(&first.id).await.unwrap();
+    let second = harness.manager.spawn(huge_prompt(60_000), None).unwrap();
+    harness.manager.wait(&second.id).await.unwrap();
+
+    let first_state: MaintenanceState = serde_json::from_slice(
+        &std::fs::read(first.session_dir.join("context.maintenance.json"))
+            .expect("first subagent maintenance state"),
+    )
+    .unwrap();
+    let second_state: MaintenanceState = serde_json::from_slice(
+        &std::fs::read(second.session_dir.join("context.maintenance.json"))
+            .expect("second subagent maintenance state"),
+    )
+    .unwrap();
+    assert!(first_state.diminishing);
+    assert!(second_state.diminishing);
+    assert_eq!(first_state.last_outcome, Some(MaintenanceOutcome::Failed));
+    assert_eq!(second_state.last_outcome, Some(MaintenanceOutcome::Failed));
+    let first_post = first_state.last_post_pass_estimate.unwrap();
+    let second_post = second_state.last_post_pass_estimate.unwrap();
+    assert!(
+        second_post > first_post + 5_000,
+        "first={first_post} second={second_post}"
+    );
+    assert!(
+        !harness
+            .parent_session_dir
+            .join("context.maintenance.json")
+            .exists(),
+        "subagent backoff state must not touch the parent session"
+    );
+    let requests = provider
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(requests.len(), 2, "no repeated summary calls");
+}
+
+#[tokio::test]
 async fn subagent_runtimes_track_catalog_changes_independently() {
     let provider = RecordingProvider::new();
     let mut harness = Harness::new(provider.clone());

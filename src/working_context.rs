@@ -3,7 +3,7 @@
 use crate::agent::AgentEvent;
 use crate::compaction;
 use crate::config::{ProviderConfig, WireFormat};
-use crate::context_maintenance::{self, MaintenancePolicy};
+use crate::context_maintenance::{self, MaintenanceOutcome, MaintenancePolicy, MaintenanceState};
 use crate::conversation::Conversation;
 use crate::edit_validation::EditValidator;
 use crate::estimator::{context_estimate, estimate_messages_tokens};
@@ -175,6 +175,8 @@ pub struct WorkingContext {
     /// history length it covered. The anchor is stale once history is rewritten;
     /// only a reported usage round re-anchors it.
     usage_anchor: Option<(u64, usize)>,
+    maintenance_state: MaintenanceState,
+    maintenance_loaded: bool,
 }
 
 impl WorkingContext {
@@ -188,6 +190,82 @@ impl WorkingContext {
             conversation,
             pending_notices: Vec::new(),
             usage_anchor: None,
+            maintenance_state: MaintenanceState::default(),
+            maintenance_loaded: false,
+        }
+    }
+
+    /// The persisted post-pass maintenance state used for backoff decisions.
+    pub fn maintenance_state(&self) -> &MaintenanceState {
+        &self.maintenance_state
+    }
+
+    /// Loads the maintenance sidecar once per runtime, like the codec sidecar.
+    /// Missing or malformed state starts from the default (no backoff).
+    pub fn load_maintenance_state_if_needed(&mut self, session: &Session) {
+        if self.maintenance_loaded {
+            return;
+        }
+        self.maintenance_loaded = true;
+        match std::fs::read(session.context_maintenance_path()) {
+            Ok(bytes) => match serde_json::from_slice::<MaintenanceState>(&bytes) {
+                Ok(state) => self.maintenance_state = state,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "malformed maintenance state; treating as fresh"
+                    );
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(%error, "failed to read maintenance state");
+            }
+        }
+    }
+
+    /// Records a maintenance pass outcome and persists the post-pass estimate.
+    /// A pass saving less than the meaningful-savings floor becomes
+    /// `Diminishing`; failures and non-adopted passes record `Failed`.
+    pub fn record_maintenance_pass(
+        &mut self,
+        session: &Session,
+        policy: &MaintenancePolicy,
+        outcome: MaintenanceOutcome,
+        before_tokens: usize,
+        after_tokens: usize,
+    ) -> MaintenanceOutcome {
+        self.load_maintenance_state_if_needed(session);
+        let recorded = if outcome == MaintenanceOutcome::Failed {
+            context_maintenance::record_failed_pass(
+                &mut self.maintenance_state,
+                before_tokens,
+                after_tokens,
+            )
+        } else {
+            context_maintenance::record_successful_pass(
+                &mut self.maintenance_state,
+                policy,
+                outcome,
+                before_tokens,
+                after_tokens,
+            )
+        };
+        self.persist_maintenance_state(session);
+        recorded
+    }
+
+    fn persist_maintenance_state(&self, session: &Session) {
+        let mut bytes = match serde_json::to_vec_pretty(&self.maintenance_state) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(%error, "failed to serialize maintenance state");
+                return;
+            }
+        };
+        bytes.push(b'\n');
+        if let Err(error) = atomic_write(&session.context_maintenance_path(), &bytes) {
+            tracing::warn!(%error, "failed to write maintenance state");
         }
     }
 

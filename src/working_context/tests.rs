@@ -1945,6 +1945,128 @@ fn trim_archives_before_adopting_stubs_and_records_notice_event_and_files() {
     assert_eq!(context.take_notices(), Vec::new());
 }
 
+#[test]
+fn maintenance_state_persists_and_restores_across_working_context_instances() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenancePolicy, MaintenanceState};
+
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create_in(root.path()).unwrap();
+    let policy = MaintenancePolicy::new(100_000, 75);
+    let seed = || working_context(vec![ChatMessage::text(Role::User, "history")]);
+
+    let mut context = seed();
+    context.load_maintenance_state_if_needed(&session);
+    assert_eq!(context.maintenance_state(), &MaintenanceState::default());
+
+    // Saving 4_900 of the 5_000 floor is diminishing and persists backward
+    // state with the post-pass estimate.
+    let recorded = context.record_maintenance_pass(
+        &session,
+        &policy,
+        MaintenanceOutcome::Trimmed,
+        80_000,
+        75_100,
+    );
+    assert_eq!(recorded, MaintenanceOutcome::Diminishing);
+    let persisted: MaintenanceState =
+        serde_json::from_slice(&std::fs::read(session.context_maintenance_path()).unwrap())
+            .unwrap();
+    assert!(persisted.diminishing);
+    assert_eq!(persisted.last_post_pass_estimate, Some(75_100));
+    assert_eq!(persisted.last_savings_tokens, 4_900);
+    assert_eq!(
+        persisted.last_outcome,
+        Some(MaintenanceOutcome::Diminishing)
+    );
+
+    // A fresh context instance (crash/resume) restores the same state.
+    let mut resumed = seed();
+    resumed.load_maintenance_state_if_needed(&session);
+    assert_eq!(resumed.maintenance_state(), &persisted);
+
+    // A successful pass resets diminishing while recording its post-pass size.
+    let recorded = resumed.record_maintenance_pass(
+        &session,
+        &policy,
+        MaintenanceOutcome::Compacted,
+        90_000,
+        70_000,
+    );
+    assert_eq!(recorded, MaintenanceOutcome::Compacted);
+    assert!(!resumed.maintenance_state().diminishing);
+    assert_eq!(
+        resumed.maintenance_state().last_post_pass_estimate,
+        Some(70_000)
+    );
+    let mut reloaded = seed();
+    reloaded.load_maintenance_state_if_needed(&session);
+    assert_eq!(reloaded.maintenance_state(), resumed.maintenance_state());
+
+    // A failed pass records backoff without touching the context files.
+    let context_before = std::fs::read(session.context_path()).ok();
+    let recorded = reloaded.record_maintenance_pass(
+        &session,
+        &policy,
+        MaintenanceOutcome::Failed,
+        71_000,
+        71_000,
+    );
+    assert_eq!(recorded, MaintenanceOutcome::Failed);
+    assert!(reloaded.maintenance_state().diminishing);
+    assert_eq!(
+        reloaded.maintenance_state().last_outcome,
+        Some(MaintenanceOutcome::Failed)
+    );
+    assert_eq!(std::fs::read(session.context_path()).ok(), context_before);
+
+    // Malformed sidecar state is treated as fresh state.
+    std::fs::write(session.context_maintenance_path(), b"{not json").unwrap();
+    let mut corrupted = seed();
+    corrupted.load_maintenance_state_if_needed(&session);
+    assert_eq!(corrupted.maintenance_state(), &MaintenanceState::default());
+}
+
+#[test]
+fn codec_switch_reserialization_leaves_persisted_maintenance_state_intact() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenancePolicy};
+
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create_in(root.path()).unwrap();
+    let policy = MaintenancePolicy::new(100_000, 75);
+    let history = vec![
+        ChatMessage::text(Role::User, "old"),
+        ChatMessage::text(Role::Assistant, "reply"),
+    ];
+    let mut original = working_context(history.clone());
+    original.sync(&session, &FakeCodec::chat());
+    original.record_maintenance_pass(
+        &session,
+        &policy,
+        MaintenanceOutcome::Failed,
+        80_000,
+        79_000,
+    );
+    let state_bytes = std::fs::read(session.context_maintenance_path()).unwrap();
+
+    let config = ProviderConfig {
+        wire_format: WireFormat::Responses,
+        ..Default::default()
+    };
+    let mut switched = working_context(history);
+    assert!(switched.reserialize_if_codec_changed(&session, &FakeCodec::responses(), &config));
+    assert_eq!(
+        std::fs::read(session.context_maintenance_path()).unwrap(),
+        state_bytes,
+        "codec reserialization must not rewrite backoff state"
+    );
+    switched.load_maintenance_state_if_needed(&session);
+    assert!(switched.maintenance_state().diminishing);
+    assert_eq!(
+        switched.maintenance_state().last_post_pass_estimate,
+        Some(79_000)
+    );
+}
+
 fn decode_context_file(path: &std::path::Path, codec: &FakeCodec) -> Vec<ChatMessage> {
     codec.decode_context(&std::fs::read(path).unwrap()).unwrap()
 }

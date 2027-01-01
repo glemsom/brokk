@@ -5,6 +5,8 @@
 //! trim planning, and savings/tail policy arithmetic. It depends only on the
 //! estimator and provider message types, never on the turn engine or IO.
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{DEFAULT_SMART_ZONE_PERCENT, SMART_ZONE_MAX_PERCENT, SMART_ZONE_MIN_PERCENT};
 use crate::estimator::{compaction_eligible, estimate_messages_tokens, estimate_text_tokens};
 use crate::meter::HARNESS_PREFIX;
@@ -111,11 +113,79 @@ pub fn meaningful_savings_floor(context_window: usize) -> usize {
         .max(MIN_MEANINGFUL_SAVINGS_TOKENS)
 }
 
+/// How the most recent maintenance attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceOutcome {
+    Trimmed,
+    Compacted,
+    Diminishing,
+    Failed,
+}
+
+/// Persisted post-pass maintenance state for one runtime/session.
+///
+/// Only estimates and outcomes live here; thresholds and growth deltas are
+/// recomputed from the current configuration so configuration changes apply on
+/// resume and provider/codec switches.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MaintenanceState {
+    #[serde(default)]
+    pub last_post_pass_estimate: Option<usize>,
+    #[serde(default)]
+    pub last_savings_tokens: usize,
+    #[serde(default)]
+    pub diminishing: bool,
+    #[serde(default)]
+    pub last_outcome: Option<MaintenanceOutcome>,
+}
+
+/// Records an adopted maintenance pass and classifies it as diminishing when
+/// its total savings fall below the configured meaningful-savings floor.
+pub fn record_successful_pass(
+    state: &mut MaintenanceState,
+    policy: &MaintenancePolicy,
+    kind: MaintenanceOutcome,
+    before_tokens: usize,
+    after_tokens: usize,
+) -> MaintenanceOutcome {
+    let saved = before_tokens.saturating_sub(after_tokens);
+    let outcome = if saved < policy.meaningful_savings_tokens() {
+        MaintenanceOutcome::Diminishing
+    } else {
+        kind
+    };
+    state.last_post_pass_estimate = Some(after_tokens);
+    state.last_savings_tokens = saved;
+    state.last_outcome = Some(outcome);
+    state.diminishing = outcome == MaintenanceOutcome::Diminishing;
+    outcome
+}
+
+/// Records a failed or non-adopted pass: history is unchanged but maintenance
+/// backs off from the recorded post-pass estimate.
+pub fn record_failed_pass(
+    state: &mut MaintenanceState,
+    before_tokens: usize,
+    after_tokens: usize,
+) -> MaintenanceOutcome {
+    state.last_post_pass_estimate = Some(after_tokens);
+    state.last_savings_tokens = before_tokens.saturating_sub(after_tokens);
+    state.last_outcome = Some(MaintenanceOutcome::Failed);
+    state.diminishing = true;
+    MaintenanceOutcome::Failed
+}
+
 /// Why automatic maintenance is not attempted for this request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenanceSkip {
     IneligibleWindow,
     BelowTrigger,
+    BackingOff {
+        last_post_pass_estimate: usize,
+        growth_delta_tokens: usize,
+        required_tokens: usize,
+    },
 }
 
 /// The automatic maintenance decision at a provider-round boundary.
@@ -126,18 +196,38 @@ pub enum MaintenanceDecision {
 }
 
 /// Decides whether one automatic maintenance pass should run.
+///
+/// After a diminishing or failed pass, automatic eligibility requires both the
+/// smart-zone trigger and growth by the configured delta from the recorded
+/// post-pass estimate. A successful pass resets eligibility to the normal
+/// trigger.
 pub fn plan_maintenance(
     policy: &MaintenancePolicy,
     projected_estimate: usize,
+    state: &MaintenanceState,
 ) -> MaintenanceDecision {
     if !policy.maintenance_eligible() {
         return MaintenanceDecision::Skip(MaintenanceSkip::IneligibleWindow);
     }
-    if projected_estimate >= policy.trigger_tokens() {
-        MaintenanceDecision::Trim
-    } else {
-        MaintenanceDecision::Skip(MaintenanceSkip::BelowTrigger)
+    let trigger = policy.trigger_tokens();
+    if projected_estimate < trigger {
+        return MaintenanceDecision::Skip(MaintenanceSkip::BelowTrigger);
     }
+    if state.diminishing {
+        if let Some(last_post_pass_estimate) = state.last_post_pass_estimate {
+            let growth_delta_tokens = policy.growth_delta_tokens();
+            let required_tokens =
+                trigger.max(last_post_pass_estimate.saturating_add(growth_delta_tokens));
+            if projected_estimate < required_tokens {
+                return MaintenanceDecision::Skip(MaintenanceSkip::BackingOff {
+                    last_post_pass_estimate,
+                    growth_delta_tokens,
+                    required_tokens,
+                });
+            }
+        }
+    }
+    MaintenanceDecision::Trim
 }
 
 /// Whether a maintenance pass still needs task-focused compaction after trim.
@@ -551,21 +641,28 @@ mod tests {
 
         let window = MaintenancePolicy::new(100_000, 75);
         assert!(window.maintenance_eligible());
+        let fresh = MaintenanceState::default();
         assert_eq!(
-            plan_maintenance(&window, 74_999),
+            plan_maintenance(&window, 74_999, &fresh),
             MaintenanceDecision::Skip(MaintenanceSkip::BelowTrigger)
         );
-        assert_eq!(plan_maintenance(&window, 75_000), MaintenanceDecision::Trim);
-        assert_eq!(plan_maintenance(&window, 90_000), MaintenanceDecision::Trim);
+        assert_eq!(
+            plan_maintenance(&window, 75_000, &fresh),
+            MaintenanceDecision::Trim
+        );
+        assert_eq!(
+            plan_maintenance(&window, 90_000, &fresh),
+            MaintenanceDecision::Trim
+        );
 
         let tiny = MaintenancePolicy::new(16_000, 75);
         assert!(!tiny.maintenance_eligible());
         assert_eq!(
-            plan_maintenance(&tiny, 16_000),
+            plan_maintenance(&tiny, 16_000, &fresh),
             MaintenanceDecision::Skip(MaintenanceSkip::IneligibleWindow)
         );
         assert_eq!(
-            plan_maintenance(&MaintenancePolicy::new(0, 75), 0),
+            plan_maintenance(&MaintenancePolicy::new(0, 75), 0, &fresh),
             MaintenanceDecision::Skip(MaintenanceSkip::IneligibleWindow)
         );
     }
@@ -990,6 +1087,143 @@ mod tests {
         assert!(plan.messages[2]
             .content
             .contains("trimmed failed tool call"));
+    }
+
+    #[test]
+    fn savings_floor_classifies_passes_and_updates_backoff_state() {
+        let policy = MaintenancePolicy::new(100_000, 75); // floor 5_000
+        let mut state = MaintenanceState::default();
+
+        let outcome = record_successful_pass(
+            &mut state,
+            &policy,
+            MaintenanceOutcome::Trimmed,
+            80_000,
+            75_000,
+        );
+        assert_eq!(outcome, MaintenanceOutcome::Trimmed);
+        assert_eq!(state.last_post_pass_estimate, Some(75_000));
+        assert_eq!(state.last_savings_tokens, 5_000);
+        assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Trimmed));
+        assert!(!state.diminishing);
+
+        let outcome = record_successful_pass(
+            &mut state,
+            &policy,
+            MaintenanceOutcome::Compacted,
+            80_000,
+            75_001,
+        );
+        assert_eq!(outcome, MaintenanceOutcome::Diminishing);
+        assert_eq!(state.last_post_pass_estimate, Some(75_001));
+        assert_eq!(state.last_savings_tokens, 4_999);
+        assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Diminishing));
+        assert!(state.diminishing);
+
+        let mut failed = MaintenanceState::default();
+        let outcome = record_failed_pass(&mut failed, 80_000, 79_000);
+        assert_eq!(outcome, MaintenanceOutcome::Failed);
+        assert_eq!(failed.last_post_pass_estimate, Some(79_000));
+        assert_eq!(failed.last_savings_tokens, 1_000);
+        assert_eq!(failed.last_outcome, Some(MaintenanceOutcome::Failed));
+        assert!(failed.diminishing);
+
+        // A pass that saved nothing or grew the context is diminishing.
+        let mut noise = MaintenanceState::default();
+        let outcome = record_successful_pass(
+            &mut noise,
+            &policy,
+            MaintenanceOutcome::Compacted,
+            70_000,
+            70_010,
+        );
+        assert_eq!(outcome, MaintenanceOutcome::Diminishing);
+        assert_eq!(noise.last_savings_tokens, 0);
+        assert!(noise.diminishing);
+    }
+
+    #[test]
+    fn automatic_eligibility_requires_trigger_and_growth_after_diminishing() {
+        let policy = MaintenancePolicy::new(100_000, 75); // trigger 75_000, delta 10_000
+        let mut state = MaintenanceState {
+            last_post_pass_estimate: Some(70_000),
+            last_savings_tokens: 2_000,
+            diminishing: true,
+            last_outcome: Some(MaintenanceOutcome::Diminishing),
+        };
+        assert_eq!(
+            plan_maintenance(&policy, 74_999, &state),
+            MaintenanceDecision::Skip(MaintenanceSkip::BelowTrigger)
+        );
+        let backing_off = MaintenanceSkip::BackingOff {
+            last_post_pass_estimate: 70_000,
+            growth_delta_tokens: 10_000,
+            required_tokens: 80_000,
+        };
+        assert_eq!(
+            plan_maintenance(&policy, 75_000, &state),
+            MaintenanceDecision::Skip(backing_off)
+        );
+        assert_eq!(
+            plan_maintenance(&policy, 79_999, &state),
+            MaintenanceDecision::Skip(backing_off)
+        );
+        assert_eq!(
+            plan_maintenance(&policy, 80_000, &state),
+            MaintenanceDecision::Trim
+        );
+
+        // When the growth target is below the smart-zone trigger, the trigger
+        // dominates.
+        state.last_post_pass_estimate = Some(60_000);
+        assert_eq!(
+            plan_maintenance(&policy, 74_999, &state),
+            MaintenanceDecision::Skip(MaintenanceSkip::BelowTrigger)
+        );
+        assert_eq!(
+            plan_maintenance(&policy, 75_000, &state),
+            MaintenanceDecision::Trim
+        );
+
+        // A successful pass resets eligibility to the normal trigger even
+        // though it still records the post-pass estimate.
+        state.last_post_pass_estimate = Some(90_000);
+        state.diminishing = false;
+        state.last_outcome = Some(MaintenanceOutcome::Trimmed);
+        assert_eq!(
+            plan_maintenance(&policy, 74_999, &state),
+            MaintenanceDecision::Skip(MaintenanceSkip::BelowTrigger)
+        );
+        assert_eq!(
+            plan_maintenance(&policy, 75_000, &state),
+            MaintenanceDecision::Trim
+        );
+
+        // Tiny windows stay ineligible regardless of state.
+        let tiny = MaintenancePolicy::new(16_000, 75);
+        assert_eq!(
+            plan_maintenance(&tiny, 20_000, &state),
+            MaintenanceDecision::Skip(MaintenanceSkip::IneligibleWindow)
+        );
+    }
+
+    #[test]
+    fn maintenance_state_round_trips_through_json_and_defaults_missing_fields() {
+        let state = MaintenanceState {
+            last_post_pass_estimate: Some(72_000),
+            last_savings_tokens: 4_321,
+            diminishing: true,
+            last_outcome: Some(MaintenanceOutcome::Diminishing),
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let parsed: MaintenanceState = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, state);
+
+        let empty: MaintenanceState = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, MaintenanceState::default());
+        assert_eq!(empty.last_post_pass_estimate, None);
+        assert!(!empty.diminishing);
+        assert_eq!(empty.last_outcome, None);
     }
 
     #[test]

@@ -347,6 +347,20 @@ tokens, and summary usage, and reports that usage with the compaction purpose
 without consuming a turn slot or moving the task context gauge. If trimming
 already lowers context below the trigger, no summarizer call is made.
 
+After each pass Brokk persists the post-pass context estimate and outcome in
+`context.maintenance.json`. If the combined trim and compaction savings are
+below the meaningful-savings floor the pass is treated as diminishing, and any
+failed or non-adopted pass also backs off from the recorded estimate. Another
+automatic pass becomes eligible only after the projected request both reaches
+the smart-zone trigger and grows by the configured growth delta (10% of the
+window, at least 8,000 tokens) from that recorded estimate. Backed-off rounds
+send no summarizer call and no repeated user notice, but record a
+`context_maintenance_skipped` audit event with the reason and token sizes;
+failed passes record `context_maintenance_failed` and keep the previous
+context and files intact. A successful pass resets eligibility to the normal
+smart-zone trigger. The state survives resume and provider/wire-format
+changes, and each runtime (main or subagent) has its own session-scoped state.
+
 A last-good snapshot is kept beside the working file, and a codec identity
 sidecar tracks the provider/model/wire format so switching providers or
 resuming after a crash re-serializes the working file safely. Last-resort
@@ -605,8 +619,9 @@ workspace server row.
     `turn` index, so one user message and everything it triggered (tool calls,
     results, assistant text) group under the same index: `jq 'select(.turn==N)'`.
   - `context.json` — harness-owned working context (not model-editable).
-  - `context.last-good.json`, `context.codec.json`, `context.archive-<id>.json`
-    — recovery, codec, and pre-trim/pre-compaction archive artifacts.
+  - `context.last-good.json`, `context.codec.json`, `context.maintenance.json`,
+    `context.archive-<id>.json` — recovery, codec, maintenance backoff state,
+    and pre-trim/pre-compaction archive artifacts.
   - `attachments/` — normalized uploaded images.
   - `mcp/` — normalized binary content blocks returned by MCP tools.
   - `output/` — captured tool output files.

@@ -93,4 +93,7 @@ Harness-owned upkeep of a runtime's working context: a deterministic trim of
 old failed tool calls and oversized tool results into bounded stubs/excerpts,
 followed by guarded task-focused compaction when needed, with notices and
 append-only audit events. The model never edits its own working context, and
-the append-only conversation transcript remains the truthful record.
+the append-only conversation transcript remains the truthful record. After a
+pass that saves less than the meaningful-savings floor, or that fails, the
+runtime backs off and persists its post-pass estimate until the context grows
+enough to retry (`context.maintenance.json`).

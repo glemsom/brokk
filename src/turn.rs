@@ -16,7 +16,10 @@ use crate::agent::{AgentEvent, AgentHandle, AgentParams, CompactionHandle, INTER
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::compaction;
 use crate::config::{ProviderConfig, ReasoningEffort};
-use crate::context_maintenance::{self, MaintenanceDecision, MaintenancePolicy, PostTrimDecision};
+use crate::context_maintenance::{
+    self, MaintenanceDecision, MaintenanceOutcome, MaintenancePolicy, MaintenanceSkip,
+    PostTrimDecision,
+};
 use crate::conversation::Conversation;
 use crate::estimator::estimate_messages_tokens;
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
@@ -156,20 +159,33 @@ impl RuntimeCore {
         let cancel_task = cancel.clone();
         let state = self.state.clone();
         let params = (*self.params).clone();
+        let system_prompt = self.system_prompt.clone();
         let join = tokio::spawn(async move {
             let outcome = {
-                let (provider_config, smart_zone_percent) = {
+                let (provider_config, smart_zone_percent, system) = {
                     let config = params
                         .config
                         .read()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let system = system_prompt
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
                     (
                         config.provider.clone(),
                         config.context_maintenance.smart_zone_percent,
+                        system,
                     )
                 };
                 let policy =
                     MaintenancePolicy::new(provider_config.context_window, smart_zone_percent);
+                let before_tokens = {
+                    let mut state = lock_agent_state(&state);
+                    state
+                        .working
+                        .load_maintenance_state_if_needed(&params.session);
+                    state.working.context_estimate(&system)
+                };
                 match (params.provider_factory)(&provider_config, &params.session) {
                     Ok(provider) => {
                         let outcome = run_compaction(
@@ -185,6 +201,14 @@ impl RuntimeCore {
                             Some(&tx),
                         )
                         .await;
+                        record_compaction_pass_outcome(
+                            &state,
+                            &params.session,
+                            &policy,
+                            &system,
+                            before_tokens,
+                            &outcome,
+                        );
                         match &outcome {
                             CompactionOutcome::Failed { reason, .. } => {
                                 let _ = tx.send(AgentEvent::Error(format!(
@@ -204,10 +228,19 @@ impl RuntimeCore {
                     Err(error) => {
                         let reason = format!("failed to build provider: {error:#}");
                         let _ = tx.send(AgentEvent::Error(format!("compaction failed: {reason}")));
-                        CompactionOutcome::Failed {
+                        let outcome = CompactionOutcome::Failed {
                             reason,
                             usage: None,
-                        }
+                        };
+                        record_compaction_pass_outcome(
+                            &state,
+                            &params.session,
+                            &policy,
+                            &system,
+                            before_tokens,
+                            &outcome,
+                        );
+                        outcome
                     }
                 }
             };
@@ -664,71 +697,128 @@ impl TurnEngine {
 
             let model = provider_config.model.clone();
             let system = self.system_prompt_string();
-            let trim_notices = {
+            let mut trim_notices = Vec::new();
+            let mut maintenance_before = None;
+            let mut trim_failure = None;
+            {
                 let mut state = self.lock_state();
                 state.provider_model = model.clone();
+                state
+                    .working
+                    .load_maintenance_state_if_needed(&self.params.session);
                 let estimate_before = state.working.context_estimate(&system);
-                let mut notices = Vec::new();
-                if matches!(
-                    context_maintenance::plan_maintenance(&maintenance_policy, estimate_before),
-                    MaintenanceDecision::Trim
-                ) {
-                    let outcome = state.working.trim(
-                        &self.params.session,
-                        provider.as_ref(),
-                        &maintenance_policy,
-                        current_turn_start,
-                        provider_config.vision,
-                    );
-                    match outcome {
-                        TrimOutcome::Trimmed { .. } | TrimOutcome::Unchanged => {}
-                        TrimOutcome::Failed { reason } => {
-                            tracing::warn!(
-                                %reason,
-                                "context trim failed; keeping original context"
-                            );
-                        }
-                    }
-                    notices = state.working.take_notices();
-                }
-                notices
-            };
-            self.emit_notices(trim_notices);
-
-            let compact_after_trim = {
-                let state = self.lock_state();
-                let estimate_after_trim = state.working.context_estimate(&system);
-                matches!(
-                    context_maintenance::plan_compaction_after_trim(
-                        &maintenance_policy,
-                        estimate_after_trim
-                    ),
-                    PostTrimDecision::Compact
-                )
-            };
-            if compact_after_trim {
-                match run_compaction(
-                    &self.state,
-                    &self.params.session,
-                    &provider,
-                    CompactionCall {
-                        provider_config: &provider_config,
-                        policy: &maintenance_policy,
-                        origin: CompactionOrigin::Maintenance,
-                    },
-                    &self.cancel,
-                    Some(&self.events),
-                )
-                .await
-                {
-                    CompactionOutcome::Compacted { .. } | CompactionOutcome::EditWon { .. } => {}
-                    CompactionOutcome::Failed { reason, .. } => {
-                        tracing::warn!(
-                            %reason,
-                            "context maintenance compaction failed; keeping trimmed context"
+                let decision = context_maintenance::plan_maintenance(
+                    &maintenance_policy,
+                    estimate_before,
+                    state.working.maintenance_state(),
+                );
+                match decision {
+                    MaintenanceDecision::Skip(MaintenanceSkip::BackingOff {
+                        last_post_pass_estimate,
+                        growth_delta_tokens,
+                        required_tokens,
+                    }) => {
+                        let reason = format!(
+                            "diminishing returns: projected {estimate_before} tokens is below retry threshold {required_tokens} (last post-pass {last_post_pass_estimate} + growth delta {growth_delta_tokens}; smart-zone trigger {})",
+                            maintenance_policy.trigger_tokens()
+                        );
+                        self.params.session.record_or_warn(
+                            &TranscriptEvent::context_maintenance_skipped(
+                                reason,
+                                estimate_before as u64,
+                                last_post_pass_estimate as u64,
+                                0,
+                            ),
                         );
                     }
+                    MaintenanceDecision::Skip(_) => {}
+                    MaintenanceDecision::Trim => {
+                        maintenance_before = Some(estimate_before);
+                        match state.working.trim(
+                            &self.params.session,
+                            provider.as_ref(),
+                            &maintenance_policy,
+                            current_turn_start,
+                            provider_config.vision,
+                        ) {
+                            TrimOutcome::Trimmed { .. } | TrimOutcome::Unchanged => {}
+                            TrimOutcome::Failed { reason } => {
+                                tracing::warn!(
+                                    %reason,
+                                    "context trim failed; keeping original context"
+                                );
+                                trim_failure = Some(format!("context trim failed: {reason}"));
+                            }
+                        }
+                        trim_notices = state.working.take_notices();
+                    }
                 }
+            }
+            self.emit_notices(trim_notices);
+
+            if let Some(before) = maintenance_before {
+                let mut pass_kind = MaintenanceOutcome::Trimmed;
+                let mut failure = trim_failure;
+                if failure.is_none() {
+                    let compact_after_trim = {
+                        let state = self.lock_state();
+                        let estimate_after_trim = state.working.context_estimate(&system);
+                        matches!(
+                            context_maintenance::plan_compaction_after_trim(
+                                &maintenance_policy,
+                                estimate_after_trim
+                            ),
+                            PostTrimDecision::Compact
+                        )
+                    };
+                    if compact_after_trim {
+                        let outcome = run_compaction(
+                            &self.state,
+                            &self.params.session,
+                            &provider,
+                            CompactionCall {
+                                provider_config: &provider_config,
+                                policy: &maintenance_policy,
+                                origin: CompactionOrigin::Maintenance,
+                            },
+                            &self.cancel,
+                            Some(&self.events),
+                        )
+                        .await;
+                        match &outcome {
+                            CompactionOutcome::Compacted { .. } => {
+                                pass_kind = MaintenanceOutcome::Compacted;
+                            }
+                            CompactionOutcome::EditWon { .. } => {
+                                failure = Some(
+                                    "context maintenance not adopted: context changed during compaction"
+                                        .to_string(),
+                                );
+                            }
+                            CompactionOutcome::Failed { reason, .. } => {
+                                tracing::warn!(
+                                    %reason,
+                                    "context maintenance compaction failed; keeping trimmed context"
+                                );
+                                failure = Some(format!("context compaction failed: {reason}"));
+                            }
+                        }
+                    }
+                }
+                let kind = if failure.is_some() {
+                    MaintenanceOutcome::Failed
+                } else {
+                    pass_kind
+                };
+                record_maintenance_pass_outcome(
+                    &self.state,
+                    &self.params.session,
+                    &maintenance_policy,
+                    &system,
+                    before,
+                    kind,
+                    failure,
+                );
                 if self.cancel.is_cancelled() {
                     self.commit_assistant_segment("", true, &[]);
                     return Ok(());
@@ -753,7 +843,12 @@ impl TurnEngine {
                 failure::ContextGate::TryCompaction => {
                     loop_state.threshold_compaction_tried = true;
                     match self
-                        .attempt_compaction(&provider, &provider_config, &maintenance_policy)
+                        .attempt_compaction(
+                            &provider,
+                            &provider_config,
+                            &maintenance_policy,
+                            &system,
+                        )
                         .await
                     {
                         CompactionOutcome::Compacted { .. } | CompactionOutcome::EditWon { .. } => {
@@ -875,6 +970,7 @@ impl TurnEngine {
                                     &provider,
                                     &provider_config,
                                     &maintenance_policy,
+                                    &system,
                                 )
                                 .await
                             {
@@ -1047,8 +1143,10 @@ impl TurnEngine {
         provider: &Arc<dyn Provider>,
         provider_config: &ProviderConfig,
         policy: &MaintenancePolicy,
+        system: &str,
     ) -> CompactionOutcome {
-        run_compaction(
+        let before_tokens = self.lock_state().working.context_estimate(system);
+        let outcome = run_compaction(
             &self.state,
             &self.params.session,
             provider,
@@ -1060,7 +1158,16 @@ impl TurnEngine {
             &self.cancel,
             Some(&self.events),
         )
-        .await
+        .await;
+        record_compaction_pass_outcome(
+            &self.state,
+            &self.params.session,
+            policy,
+            system,
+            before_tokens,
+            &outcome,
+        );
+        outcome
     }
 
     async fn run_tool_call(&self, mut call: ToolCall) -> Result<(), String> {
@@ -1273,6 +1380,71 @@ fn lock_agent_state(state: &Arc<Mutex<AgentState>>) -> std::sync::MutexGuard<'_,
     state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Persists the post-pass estimate/outcome and records an audit event for a
+/// failed or non-adopted pass. Successful passes record their own trim or
+/// compaction event in the working-context module.
+fn record_maintenance_pass_outcome(
+    state: &Arc<Mutex<AgentState>>,
+    session: &Session,
+    policy: &MaintenancePolicy,
+    system: &str,
+    before_tokens: usize,
+    kind: MaintenanceOutcome,
+    failure_reason: Option<String>,
+) -> MaintenanceOutcome {
+    let (recorded, after_tokens) = {
+        let mut state = lock_agent_state(state);
+        let after_tokens = state.working.context_estimate(system);
+        let recorded = state.working.record_maintenance_pass(
+            session,
+            policy,
+            kind,
+            before_tokens,
+            after_tokens,
+        );
+        (recorded, after_tokens)
+    };
+    if let Some(reason) = failure_reason {
+        session.record_or_warn(&TranscriptEvent::context_maintenance_failed(
+            reason,
+            before_tokens as u64,
+            after_tokens as u64,
+            before_tokens.saturating_sub(after_tokens) as u64,
+        ));
+    }
+    recorded
+}
+
+fn record_compaction_pass_outcome(
+    state: &Arc<Mutex<AgentState>>,
+    session: &Session,
+    policy: &MaintenancePolicy,
+    system: &str,
+    before_tokens: usize,
+    outcome: &CompactionOutcome,
+) -> MaintenanceOutcome {
+    let (kind, failure_reason) = match outcome {
+        CompactionOutcome::Compacted { .. } => (MaintenanceOutcome::Compacted, None),
+        CompactionOutcome::Failed { reason, .. } => (
+            MaintenanceOutcome::Failed,
+            Some(format!("context compaction failed: {reason}")),
+        ),
+        CompactionOutcome::EditWon { .. } => (
+            MaintenanceOutcome::Failed,
+            Some("context maintenance not adopted: context changed during compaction".to_string()),
+        ),
+    };
+    record_maintenance_pass_outcome(
+        state,
+        session,
+        policy,
+        system,
+        before_tokens,
+        kind,
+        failure_reason,
+    )
 }
 
 async fn request_compaction_summary(
@@ -2551,6 +2723,7 @@ mod tests {
                 &provider,
                 &ProviderConfig::default(),
                 &MaintenancePolicy::default(),
+                "",
             )
             .await;
 
