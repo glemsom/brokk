@@ -12,6 +12,7 @@
 //! - `context.json` — harness-owned working-context file (not the audit log)
 //! - `context.last-good.json` — recovery copy of the last accepted context
 //! - `context.codec.json` — sidecar metadata naming the codec that wrote it
+//! - `context.maintenance.json` — persisted post-pass maintenance/backoff state
 //! - `context.archive-<id>.json` — archived context snapshots (adopted rewrites and last-resort compaction)
 //! - `skills.json` — skill identities already activated in this session
 //! - `session.json` — schema-versioned session metadata (workspace, config
@@ -48,6 +49,8 @@ pub const CONTEXT_FILE: &str = "context.json";
 pub const CONTEXT_LAST_GOOD_FILE: &str = "context.last-good.json";
 
 pub const CONTEXT_CODEC_FILE: &str = "context.codec.json";
+
+pub const CONTEXT_MAINTENANCE_FILE: &str = "context.maintenance.json";
 
 /// Per-session set of skill identities whose full activation body has been
 /// delivered.
@@ -280,6 +283,11 @@ impl Session {
     /// context (kept outside the context file's message envelope).
     pub fn context_codec_path(&self) -> PathBuf {
         self.dir.join(CONTEXT_CODEC_FILE)
+    }
+
+    /// Path of the sidecar persisting post-pass maintenance/backoff state.
+    pub fn context_maintenance_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_MAINTENANCE_FILE)
     }
 
     /// Path of an archived working-context snapshot keyed by `id`.
@@ -632,6 +640,28 @@ pub enum TranscriptEvent {
         after_tokens: u64,
         saved_tokens: u64,
     },
+    /// Automatic context maintenance was skipped because a previous pass saved
+    /// too little and the context has not yet grown enough to retry.
+    ContextMaintenanceSkipped {
+        ts: String,
+        #[serde(default)]
+        turn: u64,
+        reason: String,
+        before_tokens: u64,
+        after_tokens: u64,
+        saved_tokens: u64,
+    },
+    /// A context-maintenance pass failed or was not adopted; the previous
+    /// context was kept and maintenance backs off.
+    ContextMaintenanceFailed {
+        ts: String,
+        #[serde(default)]
+        turn: u64,
+        reason: String,
+        before_tokens: u64,
+        after_tokens: u64,
+        saved_tokens: u64,
+    },
 }
 
 impl TranscriptEvent {
@@ -658,7 +688,9 @@ impl TranscriptEvent {
             | Self::ContextEditReverted { turn, .. }
             | Self::ContextRestored { turn, .. }
             | Self::ContextCompacted { turn, .. }
-            | Self::ContextTrimmed { turn, .. } => turn,
+            | Self::ContextTrimmed { turn, .. }
+            | Self::ContextMaintenanceSkipped { turn, .. }
+            | Self::ContextMaintenanceFailed { turn, .. } => turn,
         };
         *slot = turn;
     }
@@ -883,6 +915,38 @@ impl TranscriptEvent {
             ts: now(),
             turn: 0,
             archive: archive.into(),
+            before_tokens,
+            after_tokens,
+            saved_tokens,
+        }
+    }
+
+    pub fn context_maintenance_skipped(
+        reason: impl Into<String>,
+        before_tokens: u64,
+        after_tokens: u64,
+        saved_tokens: u64,
+    ) -> Self {
+        Self::ContextMaintenanceSkipped {
+            ts: now(),
+            turn: 0,
+            reason: reason.into(),
+            before_tokens,
+            after_tokens,
+            saved_tokens,
+        }
+    }
+
+    pub fn context_maintenance_failed(
+        reason: impl Into<String>,
+        before_tokens: u64,
+        after_tokens: u64,
+        saved_tokens: u64,
+    ) -> Self {
+        Self::ContextMaintenanceFailed {
+            ts: now(),
+            turn: 0,
+            reason: reason.into(),
             before_tokens,
             after_tokens,
             saved_tokens,
@@ -1273,6 +1337,24 @@ mod tests {
                     800,
                 ),
             ),
+            (
+                "context_maintenance_skipped",
+                TranscriptEvent::context_maintenance_skipped(
+                    "diminishing returns: projected 75000 tokens",
+                    75_000,
+                    70_000,
+                    0,
+                ),
+            ),
+            (
+                "context_maintenance_failed",
+                TranscriptEvent::context_maintenance_failed(
+                    "context compaction failed: summary was refused",
+                    80_000,
+                    79_000,
+                    1_000,
+                ),
+            ),
         ];
 
         for (tag, event) in events {
@@ -1322,6 +1404,8 @@ mod tests {
             TranscriptEvent::context_restored("corrupted working context"),
             TranscriptEvent::context_compacted("/tmp/a.json", 1000, 400, 600, 10, 5, Some(2)),
             TranscriptEvent::context_trimmed("/tmp/b.json", 500, 400, 100),
+            TranscriptEvent::context_maintenance_skipped("diminishing", 500, 400, 0),
+            TranscriptEvent::context_maintenance_failed("failed", 500, 450, 50),
         ];
 
         for event in events {

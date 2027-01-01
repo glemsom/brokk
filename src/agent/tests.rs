@@ -5219,3 +5219,271 @@ async fn external_working_file_edit_during_maintenance_summary_is_ignored_and_ov
     assert!(types.iter().any(|kind| kind == "context_compacted"));
     assert!(!types.iter().any(|kind| kind == "context_edit_loaded"));
 }
+
+fn projected_context_estimate(runtime: &AgentRuntime) -> usize {
+    crate::estimator::context_estimate(&runtime.history(), &runtime.system_prompt(), None)
+}
+
+fn inject_filler_to_target(runtime: &AgentRuntime, target_tokens: usize) {
+    let current = projected_context_estimate(runtime);
+    let needed = target_tokens.saturating_sub(current + 4).max(1);
+    runtime.inject_user_message(format!("filler {}", text_with_tokens(needed)));
+}
+
+fn read_maintenance_state(harness: &Harness) -> crate::context_maintenance::MaintenanceState {
+    serde_json::from_slice(
+        &std::fs::read(harness.session.context_maintenance_path()).expect("maintenance state"),
+    )
+    .expect("valid maintenance state")
+}
+
+#[tokio::test]
+async fn diminishing_trim_backs_off_until_growth_then_compacts_once() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenancePolicy};
+
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    let policy = MaintenancePolicy::new(80_000, 50);
+    let trigger = policy.trigger_tokens();
+    let growth_delta = policy.growth_delta_tokens();
+    let savings_floor = policy.meaningful_savings_tokens();
+
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![
+            tool_call("fail-long", "printf 'error line %.0s' {1..300}; exit 3"),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("old attempt done"), StreamEvent::Done]),
+        Script::Events(vec![text_delta("replied after trim"), StreamEvent::Done]),
+        Script::Events(vec![text_delta("still backed off"), StreamEvent::Done]),
+        Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(500, 30),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("after maintenance"), StreamEvent::Done]),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+
+    let mut first = runtime.spawn_turn("run failing check".to_string()).unwrap();
+    drain(&mut first).await;
+    first.join.await.unwrap();
+    assert_eq!(provider.requests().len(), 2);
+
+    inject_filler_to_target(&runtime, trigger + 120);
+    let before_trim = projected_context_estimate(&runtime);
+    assert!(
+        before_trim > trigger && before_trim < trigger + 400,
+        "calibration: before={before_trim} trigger={trigger}"
+    );
+    let mut second = runtime
+        .spawn_turn("continue after trim".to_string())
+        .unwrap();
+    let second_events = drain(&mut second).await;
+    second.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3, "trim alone must not call the summarizer");
+    assert!(requests.iter().all(|request| !request.tools.is_empty()));
+    assert_eq!(archive_files(&harness).len(), 1);
+    let state = read_maintenance_state(&harness);
+    assert!(state.diminishing);
+    assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Diminishing));
+    assert!(
+        state.last_savings_tokens > 0 && state.last_savings_tokens < savings_floor,
+        "saved={} floor={savings_floor}",
+        state.last_savings_tokens
+    );
+    let last_post = state.last_post_pass_estimate.expect("post-pass estimate");
+    assert!(last_post < trigger, "last_post={last_post}");
+    assert!(second_events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::Notice(message) if message.starts_with("context trimmed:"))));
+    assert!(!second_events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::CompactionNotice(_))));
+
+    let required = trigger.max(last_post + growth_delta);
+    inject_filler_to_target(&runtime, trigger + 500);
+    let backed_off_estimate = projected_context_estimate(&runtime);
+    assert!(
+        backed_off_estimate >= trigger && backed_off_estimate < required,
+        "calibration: estimate={backed_off_estimate} required={required}"
+    );
+    let mut third = runtime.spawn_turn("backed off turn".to_string()).unwrap();
+    let third_events = drain(&mut third).await;
+    third.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4, "backed-off round sends one task request");
+    assert!(!requests[3].tools.is_empty());
+    assert_eq!(archive_files(&harness).len(), 1);
+    assert!(!third_events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Notice(_) | AgentEvent::CompactionNotice(_)
+    )));
+    let state_after_skip = read_maintenance_state(&harness);
+    assert_eq!(
+        state_after_skip, state,
+        "backoff state unchanged while skipped"
+    );
+    let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+    let skipped = transcript
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|line| line["type"] == "context_maintenance_skipped")
+        .expect("skip audit event");
+    assert!(
+        skipped["reason"]
+            .as_str()
+            .unwrap()
+            .contains("diminishing returns"),
+        "{skipped}"
+    );
+    let skipped_before = skipped["before_tokens"].as_u64().unwrap();
+    assert!(
+        skipped_before >= backed_off_estimate as u64 && skipped_before < required as u64,
+        "skipped_before={skipped_before} estimate={backed_off_estimate} required={required}"
+    );
+    assert_eq!(skipped["after_tokens"].as_u64(), Some(last_post as u64));
+    assert_eq!(skipped["saved_tokens"].as_u64(), Some(0));
+
+    inject_filler_to_target(&runtime, required + 200);
+    assert!(projected_context_estimate(&runtime) >= required);
+    let mut fourth = runtime
+        .spawn_turn("grew enough to retry".to_string())
+        .unwrap();
+    let fourth_events = drain(&mut fourth).await;
+    fourth.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        6,
+        "growth retries maintenance: one summary call then one task request"
+    );
+    assert!(requests[4].tools.is_empty(), "summary request");
+    assert_eq!(requests[4].system, compaction::SUMMARY_SYSTEM_PROMPT);
+    assert!(!requests[5].tools.is_empty());
+    let state = read_maintenance_state(&harness);
+    assert!(!state.diminishing);
+    assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Compacted));
+    assert!(state.last_savings_tokens >= savings_floor);
+    let types = harness.transcript_types();
+    assert_eq!(
+        types
+            .iter()
+            .filter(|kind| kind.as_str() == "context_trimmed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        types
+            .iter()
+            .filter(|kind| kind.as_str() == "context_compacted")
+            .count(),
+        1
+    );
+    assert!(types
+        .iter()
+        .any(|kind| kind == "context_maintenance_skipped"));
+    assert!(fourth_events.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionNotice(message) if message.starts_with("context compacted:")
+    )));
+}
+
+#[tokio::test]
+async fn failed_maintenance_backoff_survives_resume_and_retries_after_growth() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenancePolicy};
+
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    let policy = MaintenancePolicy::new(80_000, 50);
+    let trigger = policy.trigger_tokens();
+    let growth_delta = policy.growth_delta_tokens();
+
+    let mut scripts = maintenance_first_turn_scripts();
+    scripts.push(Script::Events(vec![
+        text_delta("## Current task and user constraints\nsummary"),
+        tool_call("summary-call", "echo no"),
+        usage(50, 5),
+        StreamEvent::Done,
+    ]));
+    scripts.push(Script::Events(vec![
+        text_delta("continued after failed compaction"),
+        StreamEvent::Done,
+    ]));
+    let provider = MockProvider::new(scripts);
+    let runtime = run_maintenance_first_turn(&harness, provider.clone()).await;
+    let mut second = runtime.spawn_turn("now continue".to_string()).unwrap();
+    drain(&mut second).await;
+    second.join.await.unwrap();
+    assert_eq!(provider.requests().len(), 5);
+
+    let failed_state = read_maintenance_state(&harness);
+    assert!(failed_state.diminishing);
+    assert_eq!(failed_state.last_outcome, Some(MaintenanceOutcome::Failed));
+    let last_post = failed_state
+        .last_post_pass_estimate
+        .expect("post-pass estimate");
+    assert!(last_post >= trigger, "last_post={last_post}");
+
+    // Crash/resume with the same provider/session: the sidecar restores the
+    // backoff state, so the next turn does not repeat the summary call.
+    let resumed_provider = MockProvider::new(vec![
+        Script::Events(vec![
+            text_delta("resumed while backed off"),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(400, 20),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("after resumed growth"), StreamEvent::Done]),
+    ]);
+    let resumed = harness.runtime(resumed_provider.clone());
+    let mut third = resumed.spawn_turn("resume backed off".to_string()).unwrap();
+    let third_events = drain(&mut third).await;
+    third.join.await.unwrap();
+
+    let requests = resumed_provider.requests();
+    assert_eq!(requests.len(), 1, "no repeated summary call after resume");
+    assert!(!requests[0].tools.is_empty());
+    assert!(!third_events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Notice(_) | AgentEvent::CompactionNotice(_)
+    )));
+    assert_eq!(read_maintenance_state(&harness), failed_state);
+    assert!(harness
+        .transcript_types()
+        .iter()
+        .any(|kind| kind == "context_maintenance_skipped"));
+
+    let required = trigger.max(last_post + growth_delta);
+    inject_filler_to_target(&resumed, required + 200);
+    assert!(projected_context_estimate(&resumed) >= required);
+    let mut fourth = resumed
+        .spawn_turn("growth after resume".to_string())
+        .unwrap();
+    let fourth_events = drain(&mut fourth).await;
+    fourth.join.await.unwrap();
+
+    let requests = resumed_provider.requests();
+    assert_eq!(requests.len(), 3, "summary plus task request after growth");
+    assert!(requests[1].tools.is_empty(), "summary request");
+    assert_eq!(requests[1].system, compaction::SUMMARY_SYSTEM_PROMPT);
+    assert!(!requests[2].tools.is_empty());
+    let state = read_maintenance_state(&harness);
+    assert!(!state.diminishing);
+    assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Compacted));
+    assert!(fourth_events.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionNotice(message) if message.starts_with("context compacted:")
+    )));
+    assert!(harness
+        .transcript_types()
+        .iter()
+        .any(|kind| kind == "context_compacted"));
+}
