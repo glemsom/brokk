@@ -103,6 +103,11 @@ impl RuntimeCore {
         state.working.append_user_message(content);
     }
 
+    pub(crate) fn inject_contract_message(&self, content: String) {
+        let mut state = self.lock();
+        state.working.append_contract_message(content);
+    }
+
     pub(crate) fn spawn_turn(
         &self,
         prompt: String,

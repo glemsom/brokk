@@ -1192,7 +1192,7 @@ impl App {
         let id = self.active().id;
         let session = self.deps.session.clone();
         let delivered = skill
-            .deliver_activation(session.skill_activations(), false, |text| {
+            .deliver_activation_with_kind(session.skill_activations(), false, |text| {
                 if let Err(error) = crate::skills::record_activation(&session, &skill, text) {
                     tracing::warn!(
                         skill = %skill.name,
@@ -1225,7 +1225,11 @@ impl App {
             .tab(id)
             .and_then(|tab| tab.transcript_snapshot().runtime())
         {
-            runtime.inject_user_message(delivered);
+            if delivered.is_payload {
+                runtime.inject_contract_message(delivered.text);
+            } else {
+                runtime.inject_user_message(delivered.text);
+            }
         }
         self.start_turn(prompt, ui_tx)
     }

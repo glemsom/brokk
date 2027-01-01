@@ -6679,7 +6679,7 @@ async fn manual_compaction_preserves_active_skill_contract_verbatim_through_summ
         usage(300, 25),
         StreamEvent::Done,
     ])]));
-    runtime.inject_user_message(contract.to_string());
+    runtime.inject_contract_message(contract.to_string());
     runtime.inject_user_message(format!("old filler {}", text_with_tokens(15_000)));
     runtime.inject_user_message(format!("recent filler {}", text_with_tokens(5_000)));
     let (_, outcome) = run_manual_compaction(&runtime).await;
@@ -6930,6 +6930,47 @@ async fn last_resort_compaction_trims_a_failed_tool_pair_before_summarizing() {
         state.last_outcome,
         Some(crate::context_maintenance::MaintenanceOutcome::Compacted)
     );
+}
+
+#[tokio::test]
+async fn repeated_backed_off_provider_rounds_record_one_skip_event() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState};
+
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    let state = MaintenanceState {
+        last_post_pass_estimate: Some(40_000),
+        last_savings_tokens: 1_000,
+        diminishing: true,
+        last_outcome: Some(MaintenanceOutcome::Diminishing),
+    };
+    write_maintenance_state(&harness, &state);
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![tool_call("echo-once", "echo hi"), StreamEvent::Done]),
+        Script::Events(vec![text_delta("done after tool"), StreamEvent::Done]),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+    inject_filler_to_target(&runtime, 45_000);
+
+    let mut handle = runtime
+        .spawn_turn("tool round while backed off".to_string())
+        .unwrap();
+    drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    assert_eq!(provider.requests().len(), 2, "two provider rounds ran");
+    let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+    let skipped: Vec<_> = transcript
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|line| line["type"] == "context_maintenance_skipped")
+        .collect();
+    assert_eq!(
+        skipped.len(),
+        1,
+        "backoff skip must be coalesced across provider rounds: {skipped:?}"
+    );
+    assert_eq!(read_maintenance_state(&harness), state);
 }
 
 #[tokio::test]
