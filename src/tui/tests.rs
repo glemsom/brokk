@@ -529,11 +529,15 @@ fn markdown_images_render_inline_only_for_safe_local_files() {
     let mut app = sample_app();
     let local = app.deps.workspace.join("diagram.png");
     std::fs::write(&local, png_bytes(20, 10)).unwrap();
+    let local_url = app.deps.workspace.join("url-diagram.png");
+    std::fs::write(&local_url, png_bytes(20, 10)).unwrap();
     let outside_dir = tempfile::tempdir().unwrap();
     let outside = outside_dir.path().join("secret.png");
     std::fs::write(&outside, png_bytes(20, 10)).unwrap();
     let body = format!(
-            "Here is a diagram:\n\n![diagram](diagram.png)\n\nOutside root: ![outside]({})\n\nAnd a remote one: ![remote](https://example.com/x.png)",
+            "Here is a diagram:\n\n![diagram](diagram.png)\n\nFile URL: ![file](file://{})\n\nOutside root: ![outside]({})\n\nOutside file URL: ![outside-url](file://{})\n\nAnd a remote one: ![remote](https://example.com/x.png)",
+            local_url.display(),
+            outside.display(),
             outside.display()
         );
 
@@ -542,8 +546,8 @@ fn markdown_images_render_inline_only_for_safe_local_files() {
     let artifact = build_transcript_rows(&app.tabs[0], 80);
     assert_eq!(
         artifact.images.len(),
-        1,
-        "only the allowed local image renders"
+        2,
+        "allowed local path and in-root file URL render; outside targets do not"
     );
     assert_eq!(
         artifact.images[0].attachment.origin,
@@ -551,7 +555,9 @@ fn markdown_images_render_inline_only_for_safe_local_files() {
     );
     let visible = artifact.plain_rows().join("\n");
     assert!(visible.contains("diagram"), "{visible}");
+    assert!(visible.contains("file"), "{visible}");
     assert!(visible.contains("outside"), "alt fallback: {visible}");
+    assert!(visible.contains("outside-url"), "alt fallback: {visible}");
     assert!(visible.contains("remote"), "alt fallback: {visible}");
     assert!(
         !visible.contains("!["),

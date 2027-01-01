@@ -132,6 +132,7 @@ fn state_files_are_created_owner_only_without_temp_artifacts() {
     context.sync();
     assert_owner_only(&session.context_path());
     assert_owner_only(&session.context_last_good_path());
+    assert_owner_only(&session.context_contracts_path());
 
     let mut identified = working_context(&session);
     assert!(identified.reserialize_if_codec_changed());
@@ -210,6 +211,16 @@ fn symlinked_sidecars_and_metadata_are_refused_without_touching_their_targets() 
     assert!(session.context_path().exists());
     assert_no_temp_artifacts(session.dir());
 
+    // context.contracts.json
+    let session = Session::create_in(root.path()).unwrap();
+    let victim = write_victim(root.path(), "victim-contracts", b"victim contracts\n");
+    replace_with_symlink(&session.context_contracts_path(), &victim);
+    working_context(&session).sync();
+    assert_eq!(std::fs::read(&victim).unwrap(), b"victim contracts\n");
+    assert_still_symlink_to(&session.context_contracts_path(), &victim);
+    assert!(session.context_path().exists());
+    assert_no_temp_artifacts(session.dir());
+
     // context.maintenance.json
     let session = Session::create_in(root.path()).unwrap();
     let victim = write_victim(root.path(), "victim-maintenance", b"victim maintenance\n");
@@ -278,6 +289,13 @@ fn non_regular_state_targets_are_rejected() {
     std::fs::create_dir(session.context_codec_path()).unwrap();
     assert!(working_context(&session).reserialize_if_codec_changed());
     assert!(session.context_codec_path().is_dir());
+
+    // context.contracts.json directory
+    let session = Session::create_in(root.path()).unwrap();
+    std::fs::create_dir(session.context_contracts_path()).unwrap();
+    working_context(&session).sync();
+    assert!(session.context_contracts_path().is_dir());
+    assert!(session.context_path().is_file());
 
     // context.maintenance.json directory
     let session = Session::create_in(root.path()).unwrap();

@@ -328,7 +328,7 @@ fn classify_pass(
     compaction: Option<&CompactionOutcome>,
     synthesized_trim_failure: bool,
 ) -> (MaintenanceAttempt, Option<String>) {
-    match trigger {
+    let (attempt, failure) = match trigger {
         PassTrigger::Automatic => {
             let mut attempt = match compaction {
                 Some(CompactionOutcome::Compacted { .. }) => MaintenanceAttempt::Compacted,
@@ -373,7 +373,8 @@ fn classify_pass(
                 Some("context maintenance produced no compaction outcome".to_string()),
             ),
         },
-    }
+    };
+    (attempt, failure.map(|reason| redact_credentials(&reason)))
 }
 
 async fn request_compaction_summary(
@@ -654,6 +655,7 @@ mod tests {
         let provider: Arc<dyn Provider> = provider;
         let config = ProviderConfig::default();
         let host = bound_host(&session, Conversation::new("small"), &provider, &config);
+        let policy = MaintenancePolicy::new(40_000, 75);
 
         let report = run_pass(
             &host,
@@ -661,7 +663,7 @@ mod tests {
                 session: &session,
                 provider: &provider,
                 provider_config: &config,
-                policy: &MaintenancePolicy::default(),
+                policy: &policy,
                 system: "",
                 current_turn_start: 0,
                 trigger: PassTrigger::LastResort,
@@ -772,6 +774,7 @@ mod tests {
         let provider: Arc<dyn Provider> = Arc::new(SummaryProvider::new(vec![StreamEvent::Done]));
         let config = ProviderConfig::default();
         let host = bound_host(&session, Conversation::new("small"), &provider, &config);
+        let policy = MaintenancePolicy::new(40_000, 75);
 
         let report = run_pass(
             &host,
@@ -779,7 +782,7 @@ mod tests {
                 session: &session,
                 provider: &provider,
                 provider_config: &config,
-                policy: &MaintenancePolicy::default(),
+                policy: &policy,
                 system: "",
                 current_turn_start: 0,
                 trigger: PassTrigger::Manual,
@@ -908,6 +911,7 @@ mod tests {
             last_savings_tokens: 1_000,
             diminishing: true,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
         };
         std::fs::write(
             session.context_maintenance_path(),
@@ -983,6 +987,7 @@ mod tests {
             last_savings_tokens: 1_000,
             diminishing: true,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
         };
         std::fs::write(
             session.context_maintenance_path(),
@@ -1442,6 +1447,65 @@ mod tests {
         assert_eq!(failed[0]["saved_tokens"].as_u64(), Some(0));
     }
 
+    #[test]
+    fn failure_classification_redacts_credentials_for_every_trigger() {
+        let secret = "sk-live-SECRET123456";
+        let outcome = CompactionOutcome::Failed {
+            reason: format!("upstream rejected Authorization: Bearer {secret}"),
+            usage: None,
+        };
+        for trigger in [
+            PassTrigger::Automatic,
+            PassTrigger::Manual,
+            PassTrigger::LastResort,
+        ] {
+            let (attempt, failure) = classify_pass(trigger, None, Some(&outcome), false);
+            assert_eq!(attempt, MaintenanceAttempt::Failed);
+            let failure = failure.expect("failure reason");
+            assert!(!failure.contains(secret), "{failure}");
+            assert!(failure.contains("[REDACTED]"), "{failure}");
+        }
+        let synthesized = format!("context trim failed: api_key={secret}");
+        let (_, failure) = classify_pass(
+            PassTrigger::Manual,
+            None,
+            Some(&CompactionOutcome::Failed {
+                reason: synthesized,
+                usage: None,
+            }),
+            true,
+        );
+        let failure = failure.expect("synthesized failure");
+        assert!(!failure.contains(secret), "{failure}");
+    }
+
+    #[tokio::test]
+    async fn record_failed_compaction_pass_redacts_credentials_in_audit_and_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(SummaryProvider::new(Vec::new()));
+        let config = ProviderConfig::default();
+        let host = bound_host(
+            &session,
+            Conversation::from_messages(vec![ChatMessage::text(Role::User, "existing context")]),
+            &provider,
+            &config,
+        );
+        let policy = MaintenancePolicy::new(40_000, 75);
+        let secret = "sk-live-SECRET123456";
+        let outcome = CompactionOutcome::Failed {
+            reason: format!("provider returned https://user:hunter2@example.com/?api_key={secret}"),
+            usage: None,
+        };
+        record_failed_compaction_pass(&host, &session, &policy, "", &outcome);
+        let failed = failed_audit_events(&session);
+        assert_eq!(failed.len(), 1);
+        let reason = failed[0]["reason"].as_str().unwrap();
+        assert!(!reason.contains(secret), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
+        assert!(reason.contains("[REDACTED]"), "{reason}");
+    }
+
     #[tokio::test]
     async fn summary_input_budget_applies_to_every_maintenance_trigger() {
         for trigger in [
@@ -1494,8 +1558,9 @@ mod tests {
             let requests = provider_impl.requests.lock().unwrap();
             assert_eq!(requests.len(), 1, "{trigger:?}");
             let input = &requests[0].messages[0].content;
-            let budget =
-                policy.summary_input_budget_tokens(crate::estimator::TokenCalibration::IDENTITY);
+            let budget = policy.summary_input_budget_tokens(
+                crate::estimator::estimate_text_tokens(compaction::SUMMARY_SYSTEM_PROMPT),
+            );
             assert!(
                 crate::estimator::estimate_text_tokens(input) <= budget,
                 "{trigger:?}: {} tokens over budget {budget}",
@@ -1743,6 +1808,7 @@ mod tests {
             last_savings_tokens: 100,
             diminishing: true,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
         };
         write_state(&session, &state);
 

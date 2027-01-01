@@ -5800,6 +5800,7 @@ async fn manual_compaction_bypasses_backoff_state() {
             last_savings_tokens: 1_000,
             diminishing: true,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
         },
     );
     let provider = MockProvider::new(vec![Script::Events(vec![
@@ -6013,6 +6014,7 @@ async fn last_resort_threshold_compaction_still_runs_after_maintenance_backoff()
             last_savings_tokens: 1_000,
             diminishing: true,
             last_outcome: Some(crate::context_maintenance::MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
         },
     );
     let provider = MockProvider::new(vec![
@@ -6076,6 +6078,7 @@ async fn last_resort_overflow_compaction_still_runs_after_maintenance_backoff() 
             last_savings_tokens: 1_000,
             diminishing: true,
             last_outcome: Some(crate::context_maintenance::MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
         },
     );
     let provider = MockProvider::new(vec![
@@ -6848,6 +6851,7 @@ async fn last_resort_compaction_trims_a_failed_tool_pair_before_summarizing() {
             last_savings_tokens: 1_000,
             diminishing: true,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
         },
     );
     let history = vec![
@@ -6943,6 +6947,7 @@ async fn repeated_backed_off_provider_rounds_record_one_skip_event() {
         last_savings_tokens: 1_000,
         diminishing: true,
         last_outcome: Some(MaintenanceOutcome::Diminishing),
+        calibration_identity: None,
     };
     write_maintenance_state(&harness, &state);
     let provider = MockProvider::new(vec![
@@ -6986,6 +6991,7 @@ async fn backed_off_round_below_trigger_records_skip_event_with_sizes() {
             last_savings_tokens: 1_000,
             diminishing: true,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
         },
     );
     let provider = MockProvider::new(vec![Script::Events(vec![

@@ -229,37 +229,62 @@ impl WritablePaths {
         paths
     }
 
-    /// The writable bind list: the [`SANDBOX_TMP`] bind first, then workspace
-    /// and extras shadowed with themselves. Binding `/tmp` first keeps a
-    /// workspace or extra under `/tmp` visible instead of shadowing it.
+    /// The writable bind list: workspace and extras shadowed with themselves,
+    /// plus the [`SANDBOX_TMP`] bind. For ordinary paths `/tmp` stays last,
+    /// preserving the pre-containment mount order.
     ///
-    /// A configured writable path that already *is* `/tmp` keeps its own bind,
-    /// so the scratch dir never shadows a directory the user asked for, and the
-    /// target is never bound twice.
+    /// A configured writable path under `/tmp` needs the `/tmp` bind emitted
+    /// before it so the scratch mount does not hide it. A configured path that
+    /// already *is* `/tmp` keeps its own bind, so the scratch dir never shadows
+    /// a directory the user asked for, and the target is never bound twice.
     pub fn writable_mounts(&self) -> Vec<Mount> {
+        let paths: Vec<&Path> = std::iter::once(self.workspace.as_path())
+            .chain(self.extras.iter().map(PathBuf::as_path))
+            .collect();
+        let explicit_tmp = paths
+            .iter()
+            .copied()
+            .find(|path| *path == Path::new(SANDBOX_TMP));
+        let tmp_mount = || {
+            explicit_tmp.map_or_else(
+                || Mount {
+                    source: self.scratch.clone(),
+                    target: PathBuf::from(SANDBOX_TMP),
+                    read_only: false,
+                },
+                |path| Mount {
+                    source: path.to_path_buf(),
+                    target: path.to_path_buf(),
+                    read_only: false,
+                },
+            )
+        };
+        let needs_tmp_first = paths
+            .iter()
+            .any(|path| *path != Path::new(SANDBOX_TMP) && path.starts_with(SANDBOX_TMP));
         let mut mounts = Vec::new();
-        let mut tmp_mount = None;
-        for path in std::iter::once(&self.workspace).chain(self.extras.iter()) {
-            let mount = Mount {
-                source: path.clone(),
-                target: path.clone(),
-                read_only: false,
-            };
-            if path == Path::new(SANDBOX_TMP) {
-                tmp_mount = Some(mount);
-            } else {
-                mounts.push(mount);
-            }
+        let mut tmp_emitted = false;
+        if needs_tmp_first {
+            mounts.push(tmp_mount());
+            tmp_emitted = true;
         }
-        // `/tmp` must be bound before path-identical mounts: a workspace or
-        // extra living under `/tmp` would otherwise be hidden by the scratch
-        // bind emitted after it.
-        let tmp_mount = tmp_mount.unwrap_or_else(|| Mount {
-            source: self.scratch.clone(),
-            target: PathBuf::from(SANDBOX_TMP),
-            read_only: false,
-        });
-        mounts.insert(0, tmp_mount);
+        for path in paths {
+            if path == Path::new(SANDBOX_TMP) {
+                if !tmp_emitted {
+                    mounts.push(tmp_mount());
+                    tmp_emitted = true;
+                }
+                continue;
+            }
+            mounts.push(Mount {
+                source: path.to_path_buf(),
+                target: path.to_path_buf(),
+                read_only: false,
+            });
+        }
+        if !tmp_emitted {
+            mounts.push(tmp_mount());
+        }
         mounts
     }
 

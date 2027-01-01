@@ -345,8 +345,14 @@ runtime path):
   last-good snapshot while preserving items appended during the current turn.
   Without a usable snapshot it resets to the current in-memory context and
   rewrites the files.
+- Active-contract bookkeeping persists in its own sidecar and is verified
+  against the persisted/last-good history, so active skill contracts survive
+  programmatic resume and last-good recovery without treating text-shaped user
+  messages as contracts.
 - The maintenance state sidecar is also loaded when the runtime opens, so
-  backoff survives reopening a session programmatically and provider changes.
+  backoff survives reopening a session programmatically under the same provider
+  identity; a provider, wire-format, model, or base-URL change resets the old
+  token units and calibration.
 
 At each provider-round boundary, when the projected next request reaches the
 configured smart-zone percentage of `context_window` (default 75%), Brokk runs
@@ -410,7 +416,9 @@ Every trim, compaction, failure, and skip record uses one consistent
 calibrated `ContextSize` token estimate. The unanchored estimator is
 calibrated from each reported provider round usage against the raw local
 estimate (ignoring tiny samples, clamped to a conservative range, defaulting
-to identity until calibrated, and reset on provider/model change). Pass
+to identity until calibrated, and reset on provider, wire-format, model, or
+base-URL change, which also clears the usage anchor and old-provider
+maintenance estimates). Pass
 savings compare the before/after unanchored calibrated measurement, and backoff
 persists that pass's calibrated after size as the post-pass estimate. After
 each pass Brokk persists that estimate and outcome in
@@ -429,12 +437,12 @@ and files intact. Before/after savings, eligibility/backoff arithmetic,
 persisted post-pass estimates, summary budgets, and audit/notice sizes all use
 the calibrated estimate. A successful pass resets eligibility to the normal
 smart-zone trigger. The state survives reopening the session programmatically
-and provider/wire-format changes, and each runtime (main or subagent) has its
-own session-scoped state.
+under the same provider/wire/model/base-URL identity, and each runtime (main or
+subagent) has its own session-scoped state.
 
 A last-good snapshot is kept beside the working file, and a codec identity
-sidecar tracks the provider/model/wire format so switching providers or
-reopening after a crash re-serializes the working file safely. Host-owned
+sidecar tracks the provider/model/wire format/base URL so switching providers
+or reopening after a crash re-serializes the working file safely. Host-owned
 session files reject symlink and non-regular targets and are created
 owner-only; a refused write warns without following the target. If a provider
 rejects an adopted maintenance result with a context-validation error, Brokk
@@ -731,9 +739,10 @@ workspace server row.
     `turn` index, so one user message and everything it triggered (tool calls,
     results, assistant text) group under the same index: `jq 'select(.turn==N)'`.
   - `context.json` — harness-owned working context (not model-editable).
-  - `context.last-good.json`, `context.codec.json`, `context.maintenance.json`,
-    `context.archive-<id>.json` — recovery, codec, maintenance backoff state,
-    and pre-trim/pre-compaction archive artifacts.
+  - `context.last-good.json`, `context.codec.json`, `context.contracts.json`,
+    `context.maintenance.json`, `context.archive-<id>.json` — recovery, codec,
+    active-contract bookkeeping, maintenance backoff state, and
+    pre-trim/pre-compaction archive artifacts.
   - `attachments/` — normalized uploaded images (read-only in sandbox).
   - `mcp/` — normalized binary content blocks returned by MCP tools (read-only
     in sandbox).
@@ -765,10 +774,11 @@ workspace server row.
 
 Images can be attached by clipboard (`Ctrl+V`), drag-and-drop or pasted local
 image paths/`file://` URLs, or Markdown image references in assistant messages.
-Markdown image references resolve only to safe local files inside the
-workspace, session, or attachment roots; remote URLs, `file://` URLs,
-parent-directory traversal, symlink escapes, and outside-root host paths fall
-back to alt text and are never fetched or opened. Limits: up to 4 images per
+Markdown image references resolve only to safe local files (or `file://` URLs)
+whose canonical target stays inside the workspace, session, or attachment
+roots; remote URLs, remote-host or outside-root `file://` targets, other URL
+schemes, parent-directory traversal, symlink escapes, and outside-root host
+paths fall back to alt text and are never fetched or opened. Limits: up to 4 images per
 message, 10 MiB each, 2048 px longest edge. PNG/JPEG/GIF/WebP are accepted;
 oversized images are downscaled, and animated GIFs are flattened to their
 first frame with a visible note.

@@ -39,14 +39,14 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session directory, `SessionLayout` separating harness-private state from sandbox-visible artifact roots/scratch/socket, JSONL transcript, metadata and skill-activation persistence through hardened state writes |
-| `src/state_file.rs` | private hardened writer for host-owned session state: no-follow/regular/current-owner validation, owner-only `0600` creation, atomic temp-file-and-rename and append helpers |
+| `src/state_file.rs` | private hardened writer for host-owned session state and artifacts: no-follow/regular/current-owner validation, owner-only `0600` creation, atomic temp-file-and-rename, append, create-new, and private-directory helpers |
 | `src/sessions.rs` | session discovery/index and transcript/metadata/tool-pairing verifier backing the `brokk sessions` CLI |
-| `src/working_context.rs` | harness-owned working-context files and owned `Session`/conversation: bound provider codec (`bind_provider`/`bind_codec`), initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`) and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, `ContextSize` measurements, provider-usage calibration, harness-owned active-contract bookkeeping, pending provider-acceptance state, and trim/compaction state transitions/file effects with no per-call session or codec arguments |
+| `src/working_context.rs` | harness-owned working-context files and owned `Session`/conversation: bound provider codec (`bind_provider`/`bind_codec`), initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`), active-contract (`context.contracts.json`), and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, `ContextSize` measurements, provider-usage calibration, harness-owned active-contract bookkeeping, pending provider-acceptance state, and trim/compaction state transitions/file effects with no per-call session or codec arguments |
 | `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, summary-input/result and small-window budgets, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts) over calibrated `ContextSize`, and growth/savings/outcome arithmetic plus persisted maintenance state; no IO or runtime orchestration |
 | `src/maintenance.rs` | single deep context-maintenance pass interface for automatic, manual, and last-resort triggers: smart-zone planning and transition-coalesced backoff-skip audit, trim-then-compact orchestration, isolated compaction summary driver, pass outcome/failure classification with credential-redacted failure reasons, notices/audit/backoff/usage recording, and provider-rejection revert |
 | `src/sandbox.rs` | confinement contract: session-layout consumption (private-root masking, read-only artifact roots, connect-only socket exposure), writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding, SSH key-hiding bypass warning; argv and the child `Command` are projections of it |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
-| `src/bash.rs` | `bash` tool schema, execution, output capture |
+| `src/bash.rs` | `bash` tool schema, execution, and owner-only no-follow output capture |
 | `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth, shared provider-error snippet formatting and credential redaction |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
@@ -94,7 +94,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/markdown.rs` | brand markdown styling, code/diff cards, width-aware tables, and safe local image references |
 | `src/tui/mission.rs` | `F3` mission-control overlay and capped, hover-aware agent toasts |
 | `src/assets.rs` | embedded `assets/face.png` |
-| `src/attachment.rs` | image attachment validation/normalization/storage, root-restricted markdown image resolution, and Kitty clipboard packets |
+| `src/attachment.rs` | image attachment validation/normalization/owner-only storage, root-restricted markdown image resolution (including in-root `file://`), and Kitty clipboard packets |
 | `src/logging.rs` | non-ANSI file logging |
 | `src/error.rs` | shared error type |
 | `tests/` | binary-level CLI and devbox integration tests |
@@ -170,6 +170,15 @@ pub struct ProviderConfig {
     pub api_key_env: String,
     pub vision: bool,                   // default true; image attachments allowed
 }
+
+pub struct CodecIdentity {
+    pub provider: String,
+    pub wire_format: WireFormat,
+    pub model: String,
+    pub base_url: String,
+}
+// Shared identity for context.codec.json, calibration reset, and
+// context.maintenance.json estimate units.
 
 pub enum ReasoningEffort { Auto, None, Low, Medium, High } // serde snake_case, default Auto
 
@@ -302,6 +311,7 @@ impl SessionLayout {
     pub fn context_path(&self) -> PathBuf;
     pub fn context_last_good_path(&self) -> PathBuf;
     pub fn context_codec_path(&self) -> PathBuf;
+    pub fn context_contracts_path(&self) -> PathBuf;  // <dir>/context.contracts.json (active contracts)
     pub fn context_maintenance_path(&self) -> PathBuf;
     pub fn context_archive_path(&self, id: &str) -> PathBuf;
     pub fn skills_path(&self) -> PathBuf;             // <dir>/skills.json
@@ -326,6 +336,7 @@ impl Session {
     pub fn context_path(&self) -> PathBuf;            // <dir>/context.json (harness-owned working context)
     pub fn context_last_good_path(&self) -> PathBuf;  // <dir>/context.last-good.json
     pub fn context_codec_path(&self) -> PathBuf;      // <dir>/context.codec.json (codec sidecar)
+    pub fn context_contracts_path(&self) -> PathBuf;  // <dir>/context.contracts.json (active-contract bookkeeping)
     pub fn context_maintenance_path(&self) -> PathBuf; // <dir>/context.maintenance.json (backoff state)
     pub fn context_archive_path(&self, id: &str) -> PathBuf; // <dir>/context.archive-<id>.json
     pub fn meta_path(&self) -> PathBuf;               // <dir>/session.json
@@ -421,10 +432,15 @@ private `state_file` helpers. Atomic writes validate an existing target (a
 symlink, non-regular file, or foreign-owned file is refused), create a sibling
 temporary file with mode `0600` and `O_NOFOLLOW`, verify the target again, and
 rename over it; failures remove the temporary file. `append_owner_only` uses
-`O_APPEND` with `O_NOFOLLOW | O_NONBLOCK`, requires an existing regular
-current-user target, and keeps mode `0600`. This covers transcript appends,
-session metadata, skill activations, working/last-good context files, codec and
-maintenance sidecars, archive snapshots, and rollback restores. Refusals are
+`O_APPEND` with `O_NOFOLLOW | O_NONBLOCK`, refuses an existing symlink,
+non-regular, or foreign-owned target, creates a missing file owner-only
+(`0600`) on first append, and keeps mode `0600`. `create_new_owner_only`
+refuses any existing target and creates `0600` without following symlinks;
+`ensure_private_dir` validates that an artifact root is a real owner-owned
+directory rather than a symlink. This covers transcript appends, session
+metadata, skill activations, working/last-good context files, codec, contract,
+and maintenance sidecars, archive snapshots, rollback restores, and output,
+attachment, and MCP artifact writes. Refusals are
 warnings/errors at the caller: a refused transcript append returns `Err`
 (`record_or_warn` logs it and never fails a turn), a refused skill-activation
 persist still updates the in-memory set but logs a warning, and a refused
@@ -560,7 +576,9 @@ and exits 1. Missing/ambiguous selectors are stderr errors with non-zero exit.
 smart-zone eligibility and backoff arithmetic, the relative recent verbatim
 tail boundary, deterministic trim planning, and persisted maintenance state.
 It depends only on `estimator`, `config`, `meter::HARNESS_PREFIX`, and provider
-message types, never on the turn engine, session IO, or provider calls.
+message types, never on the turn engine, compaction prompt, session IO, or
+provider calls; callers pass the calibrated summary-prompt token cost into the
+budget methods.
 `ContextSize` (defined in `src/estimator.rs`) is the shared measured
 before/after context-size pair; `TokenDelta` is the shared before/after token
 pair with derived `saved = before.saturating_sub(after)`.
@@ -611,8 +629,8 @@ impl MaintenancePolicy {
     pub fn recent_tail_tokens(&self) -> usize;
     pub fn growth_delta_tokens(&self) -> usize;
     pub fn meaningful_savings_tokens(&self) -> usize;
-    pub fn summary_input_budget_tokens(&self, calibration: TokenCalibration) -> usize;
-    pub fn compaction_budget(&self, calibration: TokenCalibration)
+    pub fn summary_input_budget_tokens(&self, summary_prompt_tokens: usize) -> usize;
+    pub fn compaction_budget(&self, summary_prompt_tokens: usize)
         -> Result<CompactionBudget, String>;
 }
 impl Default for MaintenancePolicy { /* 0 window, default 75% */ }
@@ -626,6 +644,7 @@ pub struct MaintenanceState {
     pub last_savings_tokens: usize,             // serde default 0
     pub diminishing: bool,                      // serde default false
     pub last_outcome: Option<MaintenanceOutcome>, // serde default None
+    pub calibration_identity: Option<CodecIdentity>, // serde default None; estimates' provider units
 }
 
 pub enum MaintenanceSkip {
@@ -676,8 +695,9 @@ pub fn plan_trim(messages: &[ChatMessage], policy: &MaintenancePolicy,
 by `window / 2` (so windows 0 and 1 get budget 0; the newest message is always
 protected by `recent_tail_boundary` regardless). Tail boundaries, trim
 measurements, and changed/shrunk checks use the supplied `TokenCalibration`.
-`summary_input_budget_tokens` reserves the calibrated summary system prompt and
-25% of the window for expected output; `compaction_budget` returns a clear
+`summary_input_budget_tokens` reserves the caller-supplied calibrated summary
+system-prompt token cost and 25% of the window for expected output;
+`compaction_budget` takes the same prompt cost and returns a clear
 "context window ... is too small for compaction" error below
 `prompt + MIN_SUMMARY_INPUT_BUDGET_TOKENS + MIN_SUMMARY_RESULT_BUDGET_TOKENS`,
 otherwise supplies the input budget and result budget (`trigger_tokens()` for
@@ -745,6 +765,11 @@ pub(crate) fn record_failed_compaction_pass(host: &impl MaintenanceHost,
     outcome: &CompactionOutcome);
 ```
 
+Compaction/trim failure reasons are redacted through
+`provider::redact_credentials` once in `classify_pass` before they reach
+`PassReport.failure`, `ContextMaintenanceFailed` audit events,
+`record_failed_compaction_pass`, logs, or turn-engine error events.
+
 Every trigger runs the same deterministic trim (the `LastResort` trigger trims
 too before forcing compaction); manual and last-resort force compaction and
 ignore trigger/backoff, while automatic compacts only when the post-trim
@@ -778,8 +803,9 @@ and actionable small-window errors.
 
 `working_context` is the single owner of the harness-owned working-context
 files named by `Session` (`context.json`, `context.last-good.json`,
-`context.codec.json`, `context.maintenance.json`, and
-`context.archive-<id>.json`): atomic writes, byte hashing, sync bookkeeping,
+`context.codec.json`, `context.contracts.json`,
+`context.maintenance.json`, and `context.archive-<id>.json`): atomic writes,
+byte hashing, sync bookkeeping,
 snapshot ordering, archive writes, codec identity and maintenance-state
 sidecars, one-time initial load validation, last-good recovery, and trim/compaction
 state transitions and file effects. The model never receives a path or edits these files; after the
@@ -909,14 +935,20 @@ methods (which wrap `Conversation`'s own mutations); it never obtains a mutable
 reference to the underlying conversation. File, archive, and codec-sidecar
 helpers stay private to the module.
 
-Active skill/capability contracts are tracked by harness-owned in-memory indices
+Active skill/capability contracts are tracked by harness-owned indices
 in `WorkingContext` (`append_contract_message` appends a user message and marks
 its index). This bookkeeping is never inferred from message text shape, so a
 user message that merely resembles a `<brokk-skill>` wrapper is not preserved
-as a contract. The indices are remapped across `replace_history`, trim,
-compaction, rollback, and provider-rejection revert; initial load/restore
-remaps only contracts in the preserved current-turn tail (persisted text is
-never reclassified). `compaction::plan_compaction` and
+as a contract. `context.contracts.json` persists the bookmarked indices plus
+each contract's user-message content through the hardened atomic state writer;
+initial load and last-good recovery verify those bookmarks against the decoded
+baseline (with index/content matching) and remap only bookmarked messages, so
+resume and last-good recovery preserve active contracts without reclassifying
+text-shaped user messages. Transactional rollback snapshots and restores the
+sidecar with the context files. All index transformations (message-identity
+remap, tail restore, and compaction head/tail mapping) go through one shared
+transform so trim, compaction, rollback, revert, load, and recovery cannot
+desynchronize bookmarks. `compaction::plan_compaction` and
 `EditValidator::validate_compaction_replacement` consume these indices.
 
 `context_size(system)` returns the projected next-request `ContextSize`
@@ -927,19 +959,25 @@ with `TokenCalibration::IDENTITY` are the raw local measurement.
 `anchor_round_usage(usage, system)` sets the usage anchor and derives a
 `TokenCalibration` factor from reported input+output tokens versus the raw
 unanchored estimate when both meet the minimum sample (1,000 tokens), clamped
-to `[0.5, 2.0]`. Calibration defaults to identity, is keyed by codec identity
-and model (a change resets to identity; re-binding the same identity keeps the
-learned factor), and is not persisted. All unanchored policy arithmetic —
-maintenance triggers, trim/tail planning and savings, compaction notices,
-summary budgets/result sizes, persisted post-pass estimates, and backoff —
-uses that calibrated measurement consistently.
+to `[0.5, 2.0]`. Calibration defaults to identity and is keyed by the full
+`CodecIdentity` (provider, wire format, model, and base URL); any change resets
+calibration to identity, clears the usage anchor, and resets persisted
+maintenance estimates to default with the new identity, while re-binding the
+same identity keeps the learned factor and anchor. Calibration is not
+persisted, but the maintenance sidecar carries its `calibration_identity` so a
+provider/wire/base-URL/model change cannot apply old token units to the new
+budget. All unanchored policy arithmetic — maintenance triggers, trim/tail
+planning and savings, compaction notices, summary budgets/result sizes,
+persisted post-pass estimates, and backoff — uses that calibrated measurement
+consistently.
 
 `write_context_files` is the single context-write path: it encodes history once
-and writes the working file through hardened `state_file::atomic_write`, then
-writes last-good from the same encoding; a working-file failure (including a
-refused symlink/non-regular/foreign-owned target) skips last-good so the
-snapshots never advance independently, and failed writes are logged warnings,
-never turn errors. Archive writes, sidecar writes, and rollback restores use
+and writes the working file through hardened `state_file::atomic_write`; on
+success it writes the contract-bookkeeping sidecar and last-good from the same
+history. A working-file failure (including a refused
+symlink/non-regular/foreign-owned target) skips the sidecar and last-good so
+the snapshots never advance independently, and failed writes are logged
+warnings, never turn errors. Archive writes, sidecar writes, and rollback restores use
 the same hardened atomic writer, so a refused target is left untouched. `sync`
 uses it and records the returned hash/length and last-good length through one
 shared bookkeeping apply site. `reserialize_if_codec_changed` is owned by
@@ -1031,10 +1069,11 @@ isolated provider summary call without owning context files or race checks.
 `begin_compaction` takes the frozen `MaintenancePolicy`, a `CompactionOrigin`
 that labels the notice, the system prompt used for `ContextSize`
 measurements, and the frozen vision flag used by replacement validation. It
-plans a safe cut over the harness-bookmarked active contracts using calibrated
-token counts, asks `MaintenancePolicy::compaction_budget(calibration)` for the
-summary input/result budgets (returning an actionable "too small for
-compaction" failure for windows below the minimum), and returns a
+checks `MaintenancePolicy::compaction_budget` with the calibrated summary
+prompt cost before cut planning (returning an actionable "too small for
+compaction" failure for windows below the minimum even when no plan would
+exist), then plans a safe cut over the harness-bookmarked active contracts
+using calibrated token counts and returns a
 `CompactionJob` carrying the deterministic budgeted summary input, system
 prompt, active-contract indices, and pre-summary generation snapshot.
 `finish_compaction` consumes the injected `CompactionSummary`: interrupted,
@@ -1059,9 +1098,12 @@ The pure planner/serializer/validator/formatter stay in `src/compaction.rs`.
 
 `WorkingContext` owns the persisted post-pass maintenance state in
 `context.maintenance.json`, a raw estimate/outcome sidecar independent of the
-wire-format codec and untouched by codec-switch reserialization. The loader
-reads it once per runtime; missing or malformed state starts fresh with a
-warning. `record_maintenance_pass` takes a typed `MaintenanceAttempt`
+wire-format codec and untouched by codec-switch reserialization itself. It
+records the calibration identity alongside the estimates; the loader reads it
+once per runtime, missing or malformed state starts fresh with a warning, and
+a sidecar written under a different provider/wire/model/base URL is reset to
+default for the active identity and persisted so old token units cannot distort
+the new budget. `record_maintenance_pass` takes a typed `MaintenanceAttempt`
 (`Trimmed`/`Compacted`/`Failed`), the pass's `TokenDelta` before/after pair
 (derived from the consistent calibrated unanchored `ContextSize`
 measurement), and the pass's calibrated unanchored after estimate used as the
@@ -1072,9 +1114,10 @@ record `Trimmed`/`Compacted` and reset diminishing. Failed or non-adopted
 passes record `MaintenanceOutcome::Failed` and backoff using the post-pass
 estimate.
 Every recorded pass atomically writes the sidecar with the latest post-pass
-estimate, saved tokens, outcome, and backoff flag; thresholds, trigger, and
-growth delta are never persisted, so resume and provider changes apply the
-current configuration.
+estimate, saved tokens, outcome, backoff flag, and active calibration
+identity; thresholds, trigger, and growth delta are never persisted, so resume
+under the same identity and configuration changes apply the current
+configuration.
 
 Adopted trim and compaction results are tentatively pending provider
 acceptance: the first adoption in a pass retains the pre-pass history as its
@@ -1192,15 +1235,16 @@ The same validation/storage path is shared by every image source:
   an explicit `file://` payload is consumed with an actionable status instead of
   inserting the raw path. Terminals without drag-and-drop simply never emit one,
   and every path degrades to the normal text paste.
-- `resolve_local_image_path(raw, base, allowed_roots)` accepts only plain
-  relative/absolute local paths with no `..` component and an existing file
-  with a supported image extension; the canonical target must stay inside one
-  of the canonicalized `allowed_roots`. Markdown image calls pass workspace,
-  session directory, and attachment roots (session output/MCP artifacts sit
-  under the session root). URL schemes including `file://` and `http(s)`,
-  parent traversal, symlink escapes, missing files, and unsupported extensions
-  return `None`, so markdown can never trigger a network fetch or read
-  arbitrary host files.
+- `resolve_local_image_path(raw, base, allowed_roots)` accepts plain
+  relative/absolute local paths with no `..` component and `file://` URLs whose
+  local target exists with a supported image extension; the canonical target
+  must stay inside one of the canonicalized `allowed_roots`. Markdown image
+  calls pass workspace, session directory, and attachment roots (session
+  output/MCP artifacts sit under the session root). Other URL schemes
+  (`http(s)` etc.), remote-host or outside-root `file://` targets, parent
+  traversal, symlink escapes, missing files, and unsupported extensions return
+  `None`, so markdown can never trigger a network fetch or read arbitrary host
+  files.
 - `LIMITS_HINT` is the single one-line description of the documented limits
   (`MAX_ATTACHMENTS` = 4 images per message, `MAX_ATTACHMENT_BYTES` = 10 MiB
   each, `MAX_DIMENSION` = 2048 px longest edge). Count errors and unsupported
@@ -1220,7 +1264,7 @@ pub struct WritablePaths {
 }
 impl WritablePaths {
     pub fn all(&self) -> Vec<&Path>;                 // workspace, extras, scratch
-    pub fn writable_mounts(&self) -> Vec<Mount>;     // /tmp scratch first, then workspace/extras
+    pub fn writable_mounts(&self) -> Vec<Mount>;     // workspace/extras then /tmp; /tmp first only for paths under it
     pub fn describe(&self) -> String; // one source for model-facing docs
 }
 
@@ -1290,10 +1334,11 @@ while preserving the same confinement and writable set.
 The writable-path set is constructed once and feeds both bwrap argv and the
 model-facing description. It includes the workspace, configured extras, and the
 host directory behind the sandbox's `/tmp` scratch bind; the private session
-directory is never writable. `WritablePaths::writable_mounts()` emits the `/tmp`
-scratch bind before path-identical workspace/extra mounts so a workspace or
-extra under `/tmp` is not shadowed, and `writable_cwd` still selects the
-workspace rather than `/tmp`. `Sandbox::mounts()` is the same seam for
+directory is never writable. `WritablePaths::writable_mounts()` preserves the
+ordinary order (workspace, extras, then `/tmp`), emitting the `/tmp` bind before
+path-identical mounts only when a workspace or extra lies under `/tmp` so it is
+not shadowed; a writable path that already is `/tmp` keeps its own single bind.
+`writable_cwd` still selects the workspace rather than `/tmp`. `Sandbox::mounts()` is the same seam for
 confinement: one mount list is the source, the argv bind flags are emitted from
 it, and callers that care about a mount rather than a string read it
 structurally. Posture is session-wide.
@@ -1569,6 +1614,12 @@ words, saying what the command does without echoing flags, paths, or command
 text, with worked examples. Missing model descriptions are tolerated as `""`;
 `TranscriptEvent::ToolCall.description` also defaults to `""` so pre-description
 transcripts deserialize.
+
+Output capture lands at `<session>/output/<seq>.log` through hardened host
+state writes: the output root is validated as a real owner-owned directory
+(refusing a symlinked root), and the capture file is created new with
+`O_NOFOLLOW` and mode `0600` so a planted symlink cannot redirect writes or
+overwrite another file.
 
 The child is spawned with `setpgid(0, 0)` and `PR_SET_NO_NEW_PRIVS`; a failure
 of either aborts the spawn rather than running an unhardened child. Both postures
@@ -1971,7 +2022,8 @@ same saved tokens feed the meaningful-savings floor. The post-pass estimate
 persisted for backoff is the same calibrated unanchored after size
 (`delta.after`); both `saved_tokens` and `post_pass_estimate` are passed to
 `WorkingContext::record_maintenance_pass`, persisted in
-`context.maintenance.json` across runtime reopen and provider/codec switches.
+`context.maintenance.json` across runtime reopen under the same provider
+identity and reset when the provider, wire format, model, or base URL changes.
 A pass whose combined trim-plus-compaction savings fall below the
 meaningful-savings floor is classified as diminishing, and any failed or
 non-adopted pass records backoff; both mark the runtime as backing off from
@@ -2111,9 +2163,11 @@ shared `context_percent` / `context_percent_f64` / `context_fraction` helpers
 (public so the turn engine, maintenance, working context, compaction, meter,
 TUI, and tests consume one interface). `WorkingContext::anchor_round_usage`
 recalibrates unanchored estimates from each reported provider round usage
-against the raw estimate for the same history, keyed by codec identity + model
-so provider/model changes reset it to identity while an exact usage anchor
-remains authoritative for messages added since. Trim/compaction notices,
+against the raw estimate for the same history, keyed by full `CodecIdentity`
+(provider, wire format, model, base URL) so any identity change resets it to
+identity, clears the usage anchor, and resets persisted maintenance estimate
+units while an exact usage anchor remains authoritative for messages added
+since. Trim/compaction notices,
 summary input/result budgets, and maintenance pass savings, failure audit, and
 backoff savings floors all measure through the calibrated `ContextSize`/helper
 interface. The compaction planner depends on `estimator`, not on the turn
@@ -2600,10 +2654,11 @@ The TUI owns:
   request. A bracketed paste that is a `file://` URL or an existing local image
   path is treated as drag-and-drop and goes through the same
   validation/storage path, with no raw path text leaked into the composer.
-- markdown images: `![alt](path)` in assistant messages with a safe local file
-  whose canonical target stays within the workspace, session, or attachment
-  roots are stored as `AttachmentOrigin::Markdown` and rendered by the same
-  inline image pipeline; remote/`file://` URLs, parent traversal, symlink
+- markdown images: `![alt](path)` in assistant messages with a safe local path
+  or in-root `file://` URL whose canonical target stays within the workspace,
+  session, or attachment roots are stored as `AttachmentOrigin::Markdown` and
+  rendered by the same inline image pipeline; remote URLs, outside-root or
+  remote-host `file://` targets, other schemes, parent traversal, symlink
   escapes, outside-root host paths, missing files, and unsupported targets
   keep the alt text and are never fetched or opened.
 - settings overlay (`Ctrl+S` or `F2`), Esc interrupt, Ctrl+C quit, F6/Ctrl+Y
@@ -3902,9 +3957,8 @@ cannot cover it.
   that kind to inject the full payload as a harness-bookmarked contract message
   (`inject_contract_message`) and an already-active note as a plain user
   message, while the model-initiated `brokk ctl skill` output is returned as
-  command output. `is_activation_payload` remains a text-shape helper only;
-  compaction contract preservation uses the working-context bookkeeping, never
-  this text shape. Both paths record `skill_invoked` with the delivered text's
+  command output. Compaction contract preservation uses the working-context
+  bookkeeping, never text shape. Both paths record `skill_invoked` with the delivered text's
   byte size; the ctl path in the main session also notifies the trust panel.
   The `[skills] enabled` config toggle empties the scanned catalog and makes
   `brokk ctl skill` report unknown names for scanned skills; builtin skills
@@ -4109,24 +4163,28 @@ busy glow.
 - bash execution/output capture (inline boundary, pointer, 64 MiB cap).
 - sandbox argv and real bwrap runs where available, including session-layout
   containment (private session root masked, artifact roots read-only, socket
-  inaccessible for unlink/replace, `/tmp` scratch mounts ordered before
-  path-identical mounts), and SSH key-hiding bypass warnings for writable
-  `~/.ssh` coverage or unusable `HOME`.
-- hardened host state writes (`tests/state_writes.rs` plus working-context and
-  session tests): owner-only `0600` creation, no temp artifacts, symlink and
-  non-regular target refusal without touching victims, atomic rename, and
-  transcript append refusal.
+  inaccessible for unlink/replace, `/tmp` scratch ordered before paths under
+  `/tmp` while ordinary writable order stays workspace/extras then `/tmp`),
+  and SSH key-hiding bypass warnings for writable `~/.ssh` coverage or
+  unusable `HOME`.
+- hardened host state writes (`tests/state_writes.rs` plus working-context,
+  session, bash, attachment, and MCP tests): owner-only `0600` creation, no
+  temp artifacts, symlink and non-regular target refusal without touching
+  victims, symlinked artifact-root refusal, atomic rename, and transcript
+  append refusal.
 - compaction and maintenance seams: summary-input total budget and priority
   truncation across triggers, marker escaping/untrusted summary framing,
   refusal detection with Markdown headings, harness-owned contract bookkeeping
-  through trim/compaction, small-window actionable errors, coalesced backoff
-  skip events, and calibrated estimate effects on triggers/savings/backoff and
-  persisted state plus reset on provider/model change.
+  through trim/compaction/resume/last-good recovery/rollback, small-window
+  actionable errors before cut planning, coalesced backoff skip events, and
+  calibrated estimate effects on triggers/savings/backoff and persisted state
+  plus reset on provider/wire/model/base-URL change.
 - provider error credential redaction across HTTP snippets, chat/responses
   errors, stream collector turn/summary failures, and maintenance failure
   reasons.
-- markdown image root restriction (workspace/session/attachment acceptance;
-  outside paths, traversal, symlink escapes, and `file://`/remote rejection).
+- markdown image root restriction (workspace/session/attachment acceptance,
+  including in-root `file://`; outside paths, traversal, symlink escapes,
+  remote-host `file://`, other URL schemes, and remote rejection).
 - prompt single-pass rendering/sanitisation and trust-tier snapshots; settings
   workspace `.mcp.json` confirmation warning snapshots and cancel/confirm
   behavior; trust-rail SSH key-hiding warning rendering/snapshot; `.mcp.json`

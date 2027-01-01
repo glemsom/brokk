@@ -4,7 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DEFAULT_SMART_ZONE_PERCENT, SMART_ZONE_MAX_PERCENT, SMART_ZONE_MIN_PERCENT};
+use crate::config::{
+    CodecIdentity, DEFAULT_SMART_ZONE_PERCENT, SMART_ZONE_MAX_PERCENT, SMART_ZONE_MIN_PERCENT,
+};
 use crate::estimator::{compaction_eligible, ContextSize, TokenCalibration, TokenDelta};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, Role, ToolCall};
@@ -83,17 +85,18 @@ impl MaintenancePolicy {
 
     /// Token budget for the serialized compaction summary input.
     ///
-    /// Reserves the summary system prompt and a quarter of the window for
-    /// expected summary output so the isolated summarization request stays
-    /// within the effective context window.
-    pub fn summary_input_budget_tokens(&self, calibration: TokenCalibration) -> usize {
-        let prompt_tokens = calibration.text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
+    /// `summary_prompt_tokens` is the calibrated cost of the isolated
+    /// summarization system prompt, supplied by the caller so this module stays
+    /// independent of the compaction prompt. Reserves that prompt and a quarter
+    /// of the window for expected summary output so the isolated summarization
+    /// request stays within the effective context window.
+    pub fn summary_input_budget_tokens(&self, summary_prompt_tokens: usize) -> usize {
         let output_reserve = self
             .context_window
             .saturating_mul(SUMMARY_OUTPUT_RESERVE_PERCENT)
             / 100;
         self.context_window
-            .saturating_sub(prompt_tokens)
+            .saturating_sub(summary_prompt_tokens)
             .saturating_sub(output_reserve)
     }
 
@@ -102,11 +105,11 @@ impl MaintenancePolicy {
     /// request and result.
     pub fn compaction_budget(
         &self,
-        calibration: TokenCalibration,
+        summary_prompt_tokens: usize,
     ) -> Result<CompactionBudget, String> {
-        let prompt_tokens = calibration.text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
-        let minimum_window =
-            prompt_tokens + MIN_SUMMARY_INPUT_BUDGET_TOKENS + MIN_SUMMARY_RESULT_BUDGET_TOKENS;
+        let minimum_window = summary_prompt_tokens
+            + MIN_SUMMARY_INPUT_BUDGET_TOKENS
+            + MIN_SUMMARY_RESULT_BUDGET_TOKENS;
         if self.context_window < minimum_window {
             return Err(format!(
                 "context window of {} tokens is too small for compaction (requires at least {} tokens for the summary prompt, input, and output); start a new session or use a model with a larger context window",
@@ -114,9 +117,9 @@ impl MaintenancePolicy {
             ));
         }
         let summary_input_tokens = if self.maintenance_eligible() {
-            self.summary_input_budget_tokens(calibration)
+            self.summary_input_budget_tokens(summary_prompt_tokens)
         } else {
-            self.summary_input_budget_tokens(calibration)
+            self.summary_input_budget_tokens(summary_prompt_tokens)
                 .max(MIN_SUMMARY_INPUT_BUDGET_TOKENS)
         };
         let max_result_tokens = if self.maintenance_eligible() {
@@ -124,7 +127,7 @@ impl MaintenancePolicy {
         } else {
             self.trigger_tokens()
                 .max(MIN_SUMMARY_RESULT_BUDGET_TOKENS)
-                .min(self.context_window.saturating_sub(prompt_tokens))
+                .min(self.context_window.saturating_sub(summary_prompt_tokens))
         };
         Ok(CompactionBudget {
             summary_input_tokens,
@@ -186,6 +189,10 @@ pub struct MaintenanceState {
     pub diminishing: bool,
     #[serde(default)]
     pub last_outcome: Option<MaintenanceOutcome>,
+    /// Provider/model/wire/base-URL identity whose token units the persisted
+    /// estimates use. Absent in legacy sidecars, which are treated as current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_identity: Option<CodecIdentity>,
 }
 
 /// The two successful maintenance kinds recorded in persisted state.
@@ -677,7 +684,7 @@ fn excerpt_tool_result(
 mod tests {
     use super::*;
     use crate::config::{SMART_ZONE_MAX_PERCENT, SMART_ZONE_MIN_PERCENT};
-    use crate::estimator::{estimate_messages_tokens, estimate_text_tokens};
+    use crate::estimator::estimate_messages_tokens;
     use crate::test_support::text_with_tokens;
 
     const ARCHIVE: &str = "/tmp/session/context.archive-test.json";
@@ -797,35 +804,38 @@ mod tests {
 
     #[test]
     fn summary_input_budget_reserves_prompt_and_expected_output() {
-        let prompt_tokens = estimate_text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
+        let prompt_tokens = 300usize;
         for window in [40_000, 80_000, 200_000] {
             let policy = MaintenancePolicy::new(window, 75);
             let output_reserve = window * SUMMARY_OUTPUT_RESERVE_PERCENT / 100;
-            let budget = policy.summary_input_budget_tokens(TokenCalibration::IDENTITY);
+            let budget = policy.summary_input_budget_tokens(prompt_tokens);
             assert_eq!(budget, window - prompt_tokens - output_reserve);
             assert!(budget + prompt_tokens + output_reserve <= window);
         }
+        let scaled_prompt = TokenCalibration::from_factor(2.0).scale_tokens(prompt_tokens);
         assert_eq!(
-            MaintenancePolicy::new(0, 75).summary_input_budget_tokens(TokenCalibration::IDENTITY),
+            MaintenancePolicy::new(40_000, 75).summary_input_budget_tokens(scaled_prompt),
+            40_000 - 2 * prompt_tokens - 10_000
+        );
+        assert_eq!(
+            MaintenancePolicy::new(0, 75).summary_input_budget_tokens(prompt_tokens),
             0
         );
     }
 
     #[test]
     fn compaction_budget_uses_safe_minimum_or_actionable_small_window_error() {
-        let prompt_tokens = estimate_text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
+        let prompt_tokens = 250usize;
         let minimum_window =
             prompt_tokens + MIN_SUMMARY_INPUT_BUDGET_TOKENS + MIN_SUMMARY_RESULT_BUDGET_TOKENS;
 
         let tiny = MaintenancePolicy::new(minimum_window - 1, 50);
-        let error = tiny
-            .compaction_budget(TokenCalibration::IDENTITY)
-            .unwrap_err();
+        let error = tiny.compaction_budget(prompt_tokens).unwrap_err();
         assert!(error.contains("too small for compaction"), "{error}");
         assert!(error.contains("larger context window"), "{error}");
 
         let small = MaintenancePolicy::new(minimum_window + 200, 50);
-        let budget = small.compaction_budget(TokenCalibration::IDENTITY).unwrap();
+        let budget = small.compaction_budget(prompt_tokens).unwrap();
         assert!(budget.summary_input_tokens >= MIN_SUMMARY_INPUT_BUDGET_TOKENS);
         assert!(budget.max_result_tokens >= MIN_SUMMARY_RESULT_BUDGET_TOKENS);
         assert!(
@@ -839,12 +849,9 @@ mod tests {
 
         let eligible = MaintenancePolicy::new(40_000, 75);
         assert_eq!(
-            eligible
-                .compaction_budget(TokenCalibration::IDENTITY)
-                .unwrap(),
+            eligible.compaction_budget(prompt_tokens).unwrap(),
             CompactionBudget {
-                summary_input_tokens: eligible
-                    .summary_input_budget_tokens(TokenCalibration::IDENTITY),
+                summary_input_tokens: eligible.summary_input_budget_tokens(prompt_tokens),
                 max_result_tokens: eligible.trigger_tokens(),
             }
         );
@@ -1482,6 +1489,7 @@ mod tests {
             last_savings_tokens: 2_000,
             diminishing: true,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
         };
         let backing_off = MaintenanceSkip::BackingOff {
             last_post_pass_estimate: 70_000,
@@ -1550,6 +1558,7 @@ mod tests {
             last_savings_tokens: 4_321,
             diminishing: true,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
         };
         let json = serde_json::to_string(&state).unwrap();
         let parsed: MaintenanceState = serde_json::from_str(&json).unwrap();

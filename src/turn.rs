@@ -222,6 +222,7 @@ impl RuntimeCore {
                                 });
                         match &outcome {
                             CompactionOutcome::Failed { reason, .. } => {
+                                let reason = redact_credentials(reason);
                                 let _ = tx.send(AgentEvent::Error(format!(
                                     "compaction failed: {reason}"
                                 )));
@@ -237,7 +238,8 @@ impl RuntimeCore {
                         outcome
                     }
                     Err(error) => {
-                        let reason = format!("failed to build provider: {error:#}");
+                        let reason =
+                            redact_credentials(&format!("failed to build provider: {error:#}"));
                         let _ = tx.send(AgentEvent::Error(format!("compaction failed: {reason}")));
                         let outcome = CompactionOutcome::Failed {
                             reason,
@@ -2027,6 +2029,43 @@ mod tests {
             .messages()
             .iter()
             .any(|message| message.content == "edited"));
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_provider_factory_error_is_redacted_before_model_event() {
+        let fixture = Fixture::new();
+        let secret = "sk-live-SECRET123456";
+        let factory: ProviderFactory = Arc::new(move |_, _| {
+            Err(anyhow!(
+                "gateway rejected Authorization: Bearer {secret} for https://user:hunter2@example.com"
+            ))
+        });
+        let core = RuntimeCore::new(fixture.params(factory), "system prompt");
+        let mut handle = core.spawn_compaction().unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        let outcome = handle.join.await.unwrap();
+        let CompactionOutcome::Failed { reason, .. } = outcome else {
+            panic!("expected failed compaction, got {outcome:?}");
+        };
+        assert!(!reason.contains(secret), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
+        let error = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::Error(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .expect("compaction error event");
+        assert!(!error.contains(secret), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains("[REDACTED]"), "{error}");
     }
 
     #[tokio::test]

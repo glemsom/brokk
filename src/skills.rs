@@ -193,15 +193,6 @@ impl Skill {
         out
     }
 
-    /// Whether `text` is shaped like a canonical activation payload wrapper.
-    ///
-    /// Contract preservation uses harness-owned working-context bookkeeping
-    /// rather than this text-shape check, so user text that resembles a
-    /// wrapper is never treated as an active contract.
-    pub fn is_activation_payload(text: &str) -> bool {
-        text.starts_with("<brokk-skill>\n") && text.trim_end().ends_with(SKILL_CLOSE)
-    }
-
     /// The short, stable response for a repeat activation in the same session.
     ///
     /// The canonical payload was already delivered, so repeating it would spend
