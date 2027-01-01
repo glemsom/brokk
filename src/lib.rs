@@ -27,6 +27,8 @@ pub mod sessions;
 pub mod skills;
 mod stream_collector;
 pub mod subagent;
+#[cfg(test)]
+mod test_support;
 mod tool_record;
 pub mod tui;
 mod turn;

@@ -59,6 +59,9 @@ pub struct CompactionPlan {
     pub summarized_messages: usize,
     /// Number of messages kept verbatim.
     pub kept_messages: usize,
+    /// Active skill/capability contract messages from the summarized prefix
+    /// that must be carried into the replacement history verbatim.
+    pub preserved_contracts: Vec<ChatMessage>,
 }
 
 /// Selects a safe cut point for last-resort compaction.
@@ -122,12 +125,25 @@ pub fn plan_compaction(
     if kept_tail_tokens > keep_recent_tokens {
         return None;
     }
+    let preserved_contracts = messages[..cut_index]
+        .iter()
+        .filter(|message| is_active_contract_message(message))
+        .cloned()
+        .collect();
     Some(CompactionPlan {
         cut_index,
         kept_tail_tokens,
         summarized_messages: cut_index,
         kept_messages: messages.len() - cut_index,
+        preserved_contracts,
     })
+}
+
+/// Whether `message` is an active skill or capability contract wrapper.
+pub fn is_active_contract_message(message: &ChatMessage) -> bool {
+    message.role == Role::User
+        && message.attachments.is_empty()
+        && crate::skills::Skill::is_activation_payload(&message.content)
 }
 
 /// Whether a cut before `index` preserves valid tool-call/tool-result pairing.
@@ -223,6 +239,19 @@ pub fn format_summary_message(summary: &str) -> ChatMessage {
             summary.trim()
         ),
     )
+}
+
+/// Builds the replacement history: summary, preserved active contracts, tail.
+pub fn format_compacted_history(
+    summary: &str,
+    preserved_contracts: &[ChatMessage],
+    kept_tail: &[ChatMessage],
+) -> Vec<ChatMessage> {
+    let mut history = Vec::with_capacity(1 + preserved_contracts.len() + kept_tail.len());
+    history.push(format_summary_message(summary));
+    history.extend(preserved_contracts.iter().cloned());
+    history.extend(kept_tail.iter().cloned());
+    history
 }
 
 /// Rejects empty, incomplete, refused, or tool-calling summaries.
@@ -504,5 +533,28 @@ mod tests {
         );
         let over_budget = validate_replacement_size(10_000, 7_000, 6_000).unwrap_err();
         assert!(over_budget.contains("budget"), "{over_budget}");
+    }
+
+    #[test]
+    fn compaction_plan_carries_active_contracts_from_the_summarized_prefix() {
+        let contract =
+            "<brokk-skill>\nname: deploy\n\nRun `brokk ctl deploy --staging`.\n</brokk-skill>\n";
+        let old = "old context ".repeat(1_000);
+        let recent = "recent context ".repeat(400);
+        let messages = vec![
+            ChatMessage::text(Role::User, contract),
+            ChatMessage::text(Role::User, old),
+            ChatMessage::text(Role::User, recent),
+        ];
+        let plan = plan_compaction(&messages, 1_000).expect("safe cut");
+        assert_eq!(plan.preserved_contracts, vec![messages[0].clone()]);
+        let history = format_compacted_history(
+            "## Current task\ncontinue",
+            &plan.preserved_contracts,
+            &messages[plan.cut_index..],
+        );
+        assert!(history[0].content.starts_with(SUMMARY_PREFIX.as_str()));
+        assert_eq!(history[1], messages[0]);
+        assert_eq!(&history[2..], &messages[plan.cut_index..]);
     }
 }

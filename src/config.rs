@@ -39,6 +39,18 @@ pub const SMART_ZONE_MIN_PERCENT: u8 = 50;
 pub const SMART_ZONE_MAX_PERCENT: u8 = 85;
 pub const DEFAULT_SMART_ZONE_PERCENT: u8 = 75;
 
+/// Shared range validation for load, save, and the settings editor so the
+/// accepted range and message cannot drift.
+pub fn validate_smart_zone_percent(value: u8) -> std::result::Result<(), String> {
+    if (SMART_ZONE_MIN_PERCENT..=SMART_ZONE_MAX_PERCENT).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "smart zone percent must be between {SMART_ZONE_MIN_PERCENT} and {SMART_ZONE_MAX_PERCENT}"
+        ))
+    }
+}
+
 /// Harness-owned context-maintenance settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,13 +71,7 @@ impl Default for ContextMaintenanceConfig {
 
 impl ContextMaintenanceConfig {
     pub fn validate(&self) -> std::result::Result<(), String> {
-        if (SMART_ZONE_MIN_PERCENT..=SMART_ZONE_MAX_PERCENT).contains(&self.smart_zone_percent) {
-            Ok(())
-        } else {
-            Err(format!(
-                "smart_zone_percent must be between {SMART_ZONE_MIN_PERCENT} and {SMART_ZONE_MAX_PERCENT}"
-            ))
-        }
+        validate_smart_zone_percent(self.smart_zone_percent)
     }
 }
 
@@ -76,13 +82,8 @@ where
     use serde::de::Error as _;
 
     let value = u8::deserialize(deserializer)?;
-    if (SMART_ZONE_MIN_PERCENT..=SMART_ZONE_MAX_PERCENT).contains(&value) {
-        Ok(value)
-    } else {
-        Err(D::Error::custom(format!(
-            "smart_zone_percent must be between {SMART_ZONE_MIN_PERCENT} and {SMART_ZONE_MAX_PERCENT}"
-        )))
-    }
+    validate_smart_zone_percent(value).map_err(D::Error::custom)?;
+    Ok(value)
 }
 
 /// Provider connection settings.

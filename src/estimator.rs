@@ -4,6 +4,26 @@ use std::sync::OnceLock;
 
 use crate::provider::ChatMessage;
 
+/// A before/after context-estimate pair with derived savings.
+///
+/// Keeping the pair together prevents callers from passing a `saved` value
+/// that disagrees with the two estimates it is derived from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenDelta {
+    pub before: usize,
+    pub after: usize,
+}
+
+impl TokenDelta {
+    pub fn new(before: usize, after: usize) -> Self {
+        Self { before, after }
+    }
+
+    pub fn saved(self) -> usize {
+        self.before.saturating_sub(self.after)
+    }
+}
+
 /// Token estimate for one string, using `tiktoken-rs` (o200k).
 ///
 /// The tokenizer is built once and cached. If it cannot be built (which should

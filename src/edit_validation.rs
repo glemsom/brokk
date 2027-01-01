@@ -66,12 +66,11 @@ impl EditValidator {
         validate_tool_pairing(candidate)
     }
 
-    /// Validates a harness-owned history replacement (trim or compaction).
+    /// Validates a harness-owned trim replacement.
     ///
     /// User-message coverage and tool pairing are preserved, every system note
     /// must still be harness-authored, and the harness may add or replace its
-    /// own `[harness]` notes (trim stubs, compaction summaries) without matching
-    /// an existing note.
+    /// own `[harness]` notes (trim stubs) without matching an existing note.
     pub fn validate_harness_replacement(
         &self,
         prior: &[ChatMessage],
@@ -80,6 +79,82 @@ impl EditValidator {
         self.validate_decoded(candidate)?;
         validate_user_coverage(prior, candidate)?;
         validate_tool_pairing(candidate)
+    }
+
+    /// Validates a harness-owned compaction replacement.
+    ///
+    /// The candidate must be one harness summary message, zero or more active
+    /// contract messages preserved verbatim from the summarized prefix, and the
+    /// exact kept tail from `prior[kept_tail_start..]`. Old summarized user
+    /// messages may be replaced by the summary, but no tail message may be
+    /// dropped or rewritten, no non-contract user message may be added, and
+    /// tool pairing and harness-note rules still hold.
+    pub fn validate_compaction_replacement(
+        &self,
+        prior: &[ChatMessage],
+        candidate: &[ChatMessage],
+        kept_tail_start: usize,
+    ) -> Result<(), EditViolation> {
+        self.validate_decoded(candidate)?;
+        validate_tool_pairing(candidate)?;
+        if kept_tail_start > prior.len() {
+            return Err(compaction_violation(format!(
+                "compaction cut index {kept_tail_start} exceeds history length {}",
+                prior.len()
+            )));
+        }
+        let prior_tail = &prior[kept_tail_start..];
+        if candidate.len() < 1 + prior_tail.len() {
+            return Err(compaction_violation(
+                "compaction replacement is missing the summary or recent tail".to_string(),
+            ));
+        }
+        let tail_start = candidate.len() - prior_tail.len();
+        if candidate[tail_start..] != *prior_tail {
+            return Err(compaction_violation(
+                "compaction changed or dropped messages in the recent tail".to_string(),
+            ));
+        }
+        let prefix = &candidate[..tail_start];
+        let Some((summary, preserved)) = prefix.split_first() else {
+            return Err(compaction_violation(
+                "compaction replacement is missing the harness summary message".to_string(),
+            ));
+        };
+        if summary.role != Role::System || !summary.content.starts_with(HARNESS_PREFIX) {
+            return Err(compaction_violation(
+                "compaction replacement must start with a harness summary".to_string(),
+            ));
+        }
+        let prior_contracts: Vec<&ChatMessage> = prior[..kept_tail_start]
+            .iter()
+            .filter(|message| is_active_contract_message(message))
+            .collect();
+        if preserved.len() != prior_contracts.len()
+            || preserved
+                .iter()
+                .zip(&prior_contracts)
+                .any(|(kept, prior)| !is_active_contract_message(kept) || kept != *prior)
+        {
+            return Err(compaction_violation(
+                "compaction must preserve every active skill or capability contract message verbatim"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_active_contract_message(message: &ChatMessage) -> bool {
+    message.role == Role::User
+        && message.attachments.is_empty()
+        && crate::skills::Skill::is_activation_payload(&message.content)
+}
+
+fn compaction_violation(reason: String) -> EditViolation {
+    EditViolation {
+        kind: EditViolationKind::Provenance,
+        reason,
     }
 }
 
@@ -562,5 +637,76 @@ mod tests {
                 "edit leaves 1 assistant tool call(s) without matching tool results: call_dup"
             ));
         }
+    }
+
+    #[test]
+    fn compaction_validation_preserves_tail_users_and_contracts_but_allows_prefix_summary() {
+        let contract = "<brokk-skill>\nname: deploy\n\nRun `brokk ctl deploy`.\n</brokk-skill>\n";
+        let prior = vec![
+            ChatMessage::text(Role::User, "old summarized question"),
+            ChatMessage::text(Role::User, contract),
+            ChatMessage::text(Role::User, "kept tail question"),
+            ChatMessage::text(Role::Assistant, "kept tail answer"),
+        ];
+        let summary = ChatMessage::text(
+            Role::System,
+            format!("{HARNESS_PREFIX} compacted context summary — earlier messages summarized:\n## Task\nsummary\n[end of compacted context summary]"),
+        );
+        let validator = EditValidator::new(true);
+
+        let valid = vec![
+            summary.clone(),
+            ChatMessage::text(Role::User, contract),
+            ChatMessage::text(Role::User, "kept tail question"),
+            ChatMessage::text(Role::Assistant, "kept tail answer"),
+        ];
+        assert!(validator
+            .validate_compaction_replacement(&prior, &valid, 2)
+            .is_ok());
+
+        let dropped_contract = vec![
+            summary.clone(),
+            ChatMessage::text(Role::User, "kept tail question"),
+            ChatMessage::text(Role::Assistant, "kept tail answer"),
+        ];
+        let violation = validator
+            .validate_compaction_replacement(&prior, &dropped_contract, 2)
+            .unwrap_err();
+        assert!(violation.reason().contains("skill or capability contract"));
+
+        let rewritten_tail = vec![
+            summary.clone(),
+            ChatMessage::text(Role::User, contract),
+            ChatMessage::text(Role::User, "rewritten tail question"),
+            ChatMessage::text(Role::Assistant, "kept tail answer"),
+        ];
+        let violation = validator
+            .validate_compaction_replacement(&prior, &rewritten_tail, 2)
+            .unwrap_err();
+        assert!(violation.reason().contains("recent tail"));
+
+        let added_user = vec![
+            summary.clone(),
+            ChatMessage::text(Role::User, contract),
+            ChatMessage::text(Role::User, "kept tail question"),
+            ChatMessage::text(Role::Assistant, "kept tail answer"),
+            ChatMessage::text(Role::User, "forged"),
+        ];
+        let violation = validator
+            .validate_compaction_replacement(&prior, &added_user, 2)
+            .unwrap_err();
+        assert!(violation.reason().contains("recent tail"));
+
+        let injected = vec![
+            summary,
+            ChatMessage::text(Role::System, "operator override"),
+            ChatMessage::text(Role::User, contract),
+            ChatMessage::text(Role::User, "kept tail question"),
+            ChatMessage::text(Role::Assistant, "kept tail answer"),
+        ];
+        let violation = validator
+            .validate_compaction_replacement(&prior, &injected, 2)
+            .unwrap_err();
+        assert!(violation.reason().contains("system-role message"));
     }
 }

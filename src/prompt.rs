@@ -7,8 +7,8 @@
 //!
 //! The prompt is a single contract: identity, sequential `bash` calls with
 //! batched iteration, a web-fetch recipe, reply termination, and a short
-//! security/trust/escape-hatch contract. The
-//! `bash` tool contract (cwd, capture, timeout, exit codes) lives in
+//! security/trust/escape-hatch contract. The `bash` tool contract (cwd,
+//! capture, timeout, exit codes) lives in
 //! [`crate::bash::tool_definition`], not here. Catalog, instruction, and
 //! skills-activation content live in [`initial_context`], not the always-on
 //! prompt; compaction guidance is only the summary message injected when

@@ -186,7 +186,7 @@ impl ImagePart {
     }
 }
 
-/// A structural validation failure decoding an working context.
+/// A structural validation failure decoding a working context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextCodecError {
     message: String,
@@ -338,7 +338,7 @@ pub trait Provider: Send + Sync {
     fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value {
         chat::encode_context(messages)
     }
-    /// Parses an working-context file in this adapter's native schema.
+    /// Parses a working-context file in this adapter's native schema.
     /// Defaults to the Chat wire format.
     fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError> {
         chat::decode_context(bytes)

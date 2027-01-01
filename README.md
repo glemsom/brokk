@@ -339,14 +339,20 @@ alternatives, findings with exact paths/symbols/commands/identifiers,
 workspace/artifact state and verification status, failed attempts with
 one-line reasons, active skill and capability contracts verbatim, and next
 steps/open questions. The single marked `[harness]` summary replaces only the
-summarizable prefix after validation rejects empty, non-shrinking, over-budget,
-or tool-calling summaries; failures leave the trimmed context and files
-intact. Successful compaction archives the replaced history, rewrites the
-working and last-good files, emits a compaction notice plus
-`context_compacted` audit event with before/after token estimates, saved
-tokens, and summary usage, and reports that usage with the compaction purpose
-without consuming a turn slot or moving the task context gauge. If trimming
-already lowers context below the trigger, no summarizer call is made.
+summarizable prefix, while active skill/capability contract messages from that
+prefix are also carried through structurally and verbatim. Compaction output
+passes the harness replacement validator (tail exactness, tool pairing,
+harness-note rules, and contract preservation) plus the empty, non-shrinking,
+over-budget, and tool-calling checks; any failed, refused, interrupted, or
+non-shrinking result rolls the whole pass back to the pre-attempt context and
+files (including any tentative trim). Successful compaction archives the
+replaced history, rewrites the working and last-good files, emits a compaction
+notice plus `context_compacted` audit event with before/after token estimates,
+saved tokens, and summary usage, and reports that usage with the compaction
+purpose without consuming a turn slot or moving the task context gauge. If
+trimming already lowers context below the trigger, no summarizer call is made,
+and the last-resort threshold does not re-summon the summarizer for that
+trimmed remainder after a maintenance pass has been recorded.
 
 After each pass Brokk persists the post-pass context estimate and outcome in
 `context.maintenance.json`. If the combined trim and compaction savings are
@@ -354,11 +360,13 @@ below the meaningful-savings floor the pass is treated as diminishing, and any
 failed or non-adopted pass also backs off from the recorded estimate. Another
 automatic pass becomes eligible only after the projected request both reaches
 the smart-zone trigger and grows by the configured growth delta (10% of the
-window, at least 8,000 tokens) from that recorded estimate. Backed-off rounds
-send no summarizer call and no repeated user notice, but record a
-`context_maintenance_skipped` audit event with the reason and token sizes;
-failed passes record `context_maintenance_failed` and keep the previous
-context and files intact. A successful pass resets eligibility to the normal
+window, at least 8,000 tokens) from that recorded estimate. Backed-off rounds, even while still below the trigger, send no summarizer
+call and no repeated user notice, but record a `context_maintenance_skipped`
+audit event with the reason and token sizes; failed passes record
+`context_maintenance_failed` and keep the pre-attempt context and files
+intact. Before/after savings, eligibility/backoff arithmetic, persisted
+post-pass estimates, and audit/notice sizes all use one consistent unanchored
+context estimate. A successful pass resets eligibility to the normal
 smart-zone trigger. The state survives resume and provider/wire-format
 changes, and each runtime (main or subagent) has its own session-scoped state.
 
@@ -370,11 +378,15 @@ restores the pre-maintenance context (preserving anything appended since) and
 records the failure without a retry loop; context-overflow errors still take
 precedence and reach last-resort compaction. Last-resort compaction remains the
 safety net near the context limit or after a provider context-overflow error,
-and still attempts once after maintenance has backed off. Manual `/compact` or
-`brokk ctl compact` runs the same trim-then-compact maintenance path below the
-smart-zone trigger and bypasses backoff; it is idle-only, cancelable, never
-counts as a turn, and uses the maintenance compaction notice
-(`context compacted: ...`). Compaction summary requests always omit reasoning
+reuses the same trim-then-compact maintenance pass, and still attempts once
+after maintenance has backed off. Manual `/compact` or `brokk ctl compact`
+first loads any persisted working context for the session, then runs the same
+trim-then-compact maintenance path below the smart-zone trigger and bypasses
+backoff; it is idle-only, cancelable, never counts as a turn, and uses the
+maintenance compaction notice (`context compacted: ...`). If trim succeeds and
+leaves nothing summarizable, manual maintenance reports the successful trim
+instead of a compaction failure or backoff; cancellation or failure after trim
+rolls back to the pre-attempt context and files. Compaction summary requests always omit reasoning
 effort, even when the configured provider level is explicit.
 
 ## Sandbox and host capabilities

@@ -3,10 +3,12 @@
 use crate::agent::AgentEvent;
 use crate::compaction;
 use crate::config::{ProviderConfig, WireFormat};
-use crate::context_maintenance::{self, MaintenanceOutcome, MaintenancePolicy, MaintenanceState};
+use crate::context_maintenance::{
+    self, MaintenanceAttempt, MaintenanceOutcome, MaintenancePolicy, MaintenanceState,
+};
 use crate::conversation::Conversation;
 use crate::edit_validation::EditValidator;
-use crate::estimator::{context_estimate, estimate_messages_tokens};
+use crate::estimator::{context_estimate, TokenDelta};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, ContextCodecError, ImagePart, Provider, ToolCall, Usage};
 use crate::session::{Session, TranscriptEvent};
@@ -103,6 +105,8 @@ pub struct CompactionJob {
     generation_before: u64,
     origin: CompactionOrigin,
     max_result_tokens: usize,
+    system: String,
+    vision: bool,
 }
 
 impl CompactionJob {
@@ -118,6 +122,9 @@ pub enum CompactionOutcome {
     Compacted {
         usage: Option<Usage>,
     },
+    /// Trim succeeded and compaction was unnecessary because no summarizable
+    /// prefix remained.
+    Trimmed,
     EditWon {
         usage: Option<Usage>,
     },
@@ -133,6 +140,7 @@ impl CompactionOutcome {
             Self::Compacted { usage } | Self::EditWon { usage } | Self::Failed { usage, .. } => {
                 *usage
             }
+            Self::Trimmed => None,
         }
     }
 }
@@ -142,9 +150,7 @@ impl CompactionOutcome {
 pub enum TrimOutcome {
     Trimmed {
         archive: std::path::PathBuf,
-        before_tokens: usize,
-        after_tokens: usize,
-        saved_tokens: usize,
+        delta: TokenDelta,
         messages_before: usize,
         messages_after: usize,
     },
@@ -171,6 +177,27 @@ struct PendingMaintenance {
     adopted_len: usize,
 }
 
+#[derive(Debug)]
+enum MaintenancePassAction {
+    Event(TranscriptEvent),
+    Notice { message: String, compaction: bool },
+}
+
+#[derive(Debug)]
+struct MaintenancePassTransaction {
+    pre_history: Vec<ChatMessage>,
+    adopted_len: usize,
+    pre_usage_anchor: Option<(u64, usize)>,
+    pre_pending_maintenance: Option<PendingMaintenance>,
+    pre_file_hash: Option<u64>,
+    pre_saved_len: usize,
+    pre_last_good_len: usize,
+    pre_working_bytes: Option<Vec<u8>>,
+    pre_last_good_bytes: Option<Vec<u8>>,
+    pre_archives: std::collections::BTreeSet<std::path::PathBuf>,
+    actions: Vec<MaintenancePassAction>,
+}
+
 /// Bookkeeping that travels with the harness-owned working-context files.
 #[derive(Debug)]
 pub struct WorkingContext {
@@ -187,6 +214,8 @@ pub struct WorkingContext {
     maintenance_state: MaintenanceState,
     maintenance_loaded: bool,
     pending_maintenance: Option<PendingMaintenance>,
+    maintenance_pass: Option<MaintenancePassTransaction>,
+    resumed_tail: Option<(usize, usize)>,
 }
 
 impl WorkingContext {
@@ -203,6 +232,8 @@ impl WorkingContext {
             maintenance_state: MaintenanceState::default(),
             maintenance_loaded: false,
             pending_maintenance: None,
+            maintenance_pass: None,
+            resumed_tail: None,
         }
     }
 
@@ -235,35 +266,108 @@ impl WorkingContext {
         }
     }
 
-    /// Records a maintenance pass outcome and persists the post-pass estimate.
-    /// A pass saving less than the meaningful-savings floor becomes
-    /// `Diminishing`; failures and non-adopted passes record `Failed`.
+    /// Records a maintenance attempt and persists the post-pass estimate.
     pub fn record_maintenance_pass(
         &mut self,
         session: &Session,
         policy: &MaintenancePolicy,
-        outcome: MaintenanceOutcome,
-        before_tokens: usize,
-        after_tokens: usize,
+        attempt: MaintenanceAttempt,
+        delta: TokenDelta,
     ) -> MaintenanceOutcome {
         self.load_maintenance_state_if_needed(session);
-        let recorded = if outcome == MaintenanceOutcome::Failed {
-            context_maintenance::record_failed_pass(
-                &mut self.maintenance_state,
-                before_tokens,
-                after_tokens,
-            )
-        } else {
-            context_maintenance::record_successful_pass(
-                &mut self.maintenance_state,
-                policy,
-                outcome,
-                before_tokens,
-                after_tokens,
-            )
-        };
+        let recorded = context_maintenance::record_attempt(
+            &mut self.maintenance_state,
+            policy,
+            attempt,
+            delta,
+        );
         self.persist_maintenance_state(session);
         recorded
+    }
+
+    /// Captures the pre-pass state so the whole trim-then-compact pass can be
+    /// committed or rolled back as one unit.
+    pub(crate) fn begin_maintenance_pass(&mut self, session: &Session) {
+        let pre_working_bytes = std::fs::read(session.context_path()).ok();
+        let pre_last_good_bytes = std::fs::read(session.context_last_good_path()).ok();
+        self.maintenance_pass = Some(MaintenancePassTransaction {
+            pre_history: self.conversation.snapshot(),
+            adopted_len: self.conversation.len(),
+            pre_usage_anchor: self.usage_anchor,
+            pre_pending_maintenance: self.pending_maintenance.clone(),
+            pre_file_hash: self.file_hash,
+            pre_saved_len: self.saved_len,
+            pre_last_good_len: self.last_good_len,
+            pre_working_bytes,
+            pre_last_good_bytes,
+            pre_archives: archive_paths(session),
+            actions: Vec::new(),
+        });
+    }
+
+    /// Flushes the buffered trim/compaction audit events and notices in order.
+    pub(crate) fn commit_maintenance_pass(&mut self, session: &Session) {
+        let Some(transaction) = self.maintenance_pass.take() else {
+            return;
+        };
+        for action in transaction.actions {
+            match action {
+                MaintenancePassAction::Event(event) => session.record_or_warn(&event),
+                MaintenancePassAction::Notice {
+                    message,
+                    compaction,
+                } => {
+                    session.record_or_warn(&TranscriptEvent::notice(&message));
+                    self.pending_notices.push(if compaction {
+                        AgentEvent::CompactionNotice(message)
+                    } else {
+                        AgentEvent::Notice(message)
+                    });
+                }
+            }
+        }
+    }
+
+    /// Restores the pre-pass context and files, keeping messages appended
+    /// concurrently during the pass.
+    pub(crate) fn rollback_maintenance_pass(&mut self, session: &Session) {
+        let Some(transaction) = self.maintenance_pass.take() else {
+            return;
+        };
+        let current = self.conversation.messages();
+        let tail = if current.len() > transaction.adopted_len {
+            current[transaction.adopted_len..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut restored = transaction.pre_history;
+        restored.extend(tail);
+        self.conversation.replace_history(restored);
+        self.usage_anchor = transaction.pre_usage_anchor;
+        self.pending_maintenance = transaction.pre_pending_maintenance;
+        self.file_hash = transaction.pre_file_hash;
+        self.saved_len = transaction.pre_saved_len;
+        self.last_good_len = transaction.pre_last_good_len;
+        restore_optional_file(session.context_path(), transaction.pre_working_bytes);
+        restore_optional_file(
+            session.context_last_good_path(),
+            transaction.pre_last_good_bytes,
+        );
+        for archive in archive_paths(session).difference(&transaction.pre_archives) {
+            let _ = std::fs::remove_file(archive);
+        }
+    }
+
+    /// Offset information for recomputing the current-turn boundary after a
+    /// resumed initial load: `(new tail start, old saved length)`.
+    pub(crate) fn take_resumed_tail(&mut self) -> Option<(usize, usize)> {
+        self.resumed_tail.take()
+    }
+
+    /// Full unanchored context estimate used consistently for maintenance
+    /// eligibility, savings, and persisted post-pass state.
+    pub(crate) fn unanchored_context_estimate(&self, system: &str) -> usize {
+        context_estimate(self.conversation.messages(), system, None)
     }
 
     /// Marks the adopted maintenance result as awaiting provider acceptance.
@@ -273,6 +377,9 @@ impl WorkingContext {
     /// context before the whole pass while still preserving appended messages.
     fn note_maintenance_adoption(&mut self, baseline: Option<Vec<ChatMessage>>) {
         let len = self.conversation.len();
+        if let Some(transaction) = &mut self.maintenance_pass {
+            transaction.adopted_len = len;
+        }
         match &mut self.pending_maintenance {
             Some(pending) => pending.adopted_len = len,
             None => {
@@ -286,8 +393,8 @@ impl WorkingContext {
         }
     }
 
-    /// Clears the pending maintenance restore after the provider accepted the
-    /// resulting context.
+    /// Clears the pending maintenance restore after a provider round accepts
+    /// the resulting context or ends without a context rejection.
     pub fn accept_provider_result(&mut self) {
         self.pending_maintenance = None;
     }
@@ -392,16 +499,37 @@ impl WorkingContext {
     }
 
     fn record_notice(&mut self, session: &Session, message: String) {
-        self.push_notice(session, message, AgentEvent::Notice);
+        self.push_notice(session, message, false);
     }
 
     fn record_compaction_notice(&mut self, session: &Session, message: String) {
-        self.push_notice(session, message, AgentEvent::CompactionNotice);
+        self.push_notice(session, message, true);
     }
 
-    fn push_notice(&mut self, session: &Session, message: String, kind: fn(String) -> AgentEvent) {
+    fn push_notice(&mut self, session: &Session, message: String, compaction: bool) {
+        if let Some(transaction) = &mut self.maintenance_pass {
+            transaction.actions.push(MaintenancePassAction::Notice {
+                message,
+                compaction,
+            });
+            return;
+        }
         session.record_or_warn(&TranscriptEvent::notice(&message));
-        self.pending_notices.push(kind(message));
+        self.pending_notices.push(if compaction {
+            AgentEvent::CompactionNotice(message)
+        } else {
+            AgentEvent::Notice(message)
+        });
+    }
+
+    fn record_event(&mut self, session: &Session, event: TranscriptEvent) {
+        if let Some(transaction) = &mut self.maintenance_pass {
+            transaction
+                .actions
+                .push(MaintenancePassAction::Event(event));
+        } else {
+            session.record_or_warn(&event);
+        }
     }
 
     /// Re-serializes before any initial load can decode a stale-schema file.
@@ -449,14 +577,8 @@ impl WorkingContext {
         }
     }
 
-    /// Loads the persisted working context once at the start of a runtime.
-    ///
-    /// Only the first call can read the working file; once the harness records
-    /// a working-file hash, later on-disk changes are ignored and overwritten by
-    /// [`WorkingContext::sync`]. A valid persisted history is adopted quietly
-    /// while preserving items appended since the saved-length mark (the current
-    /// turn's prompt). Decode or validation failures return
-    /// [`ContextLoadOutcome::Corrupted`] without mutating history.
+    /// Loads the persisted working context once; see `docs/architecture.md`
+    /// for the load, validation, and recovery contract.
     pub fn load_initial_if_needed<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
@@ -484,7 +606,14 @@ impl WorkingContext {
 
         match plan {
             InitialLoadPlan::Load { new_history } => {
+                let old_saved_len = self.saved_len;
+                let tail_start = new_history.len().saturating_sub(
+                    self.conversation
+                        .len()
+                        .saturating_sub(old_saved_len.min(self.conversation.len())),
+                );
                 self.conversation.replace_history(new_history);
+                self.resumed_tail = Some((tail_start, old_saved_len));
                 self.usage_anchor = None;
                 self.sync(session, codec);
                 ContextLoadOutcome::Loaded
@@ -535,6 +664,8 @@ impl WorkingContext {
             session,
             format!("working context corrupted: {reason}; last-good context restored"),
         );
+        let old_saved_len = self.saved_len;
+        let tail_start = baseline.len();
         let mut restored = baseline;
         restored.extend(tail);
         restored.push(ChatMessage::text(
@@ -544,6 +675,7 @@ impl WorkingContext {
             ),
         ));
         self.conversation.replace_history(restored);
+        self.resumed_tail = Some((tail_start, old_saved_len));
         self.usage_anchor = None;
         self.sync(session, codec);
         true
@@ -565,6 +697,7 @@ impl WorkingContext {
         self.conversation.append_system_note(format!(
             "{HARNESS_PREFIX} working context corrupted: {reason}; no last-good context available; starting from current context"
         ));
+        self.resumed_tail = None;
         self.usage_anchor = None;
         self.sync(session, codec);
     }
@@ -592,14 +725,8 @@ impl WorkingContext {
         self.apply_write_outcome(outcome);
     }
 
-    /// Runs one deterministic trim pass over history older than both the
-    /// recent verbatim tail and the current turn.
-    ///
-    /// Archives the pre-trim history before adoption, validates the replacement
-    /// through the harness-owned provenance rules, clears the stale estimator
-    /// anchor, records the audit event and user notice, and rewrites the working
-    /// and last-good files. Unchanged or non-shrinking plans leave history,
-    /// files, and the transcript untouched.
+    /// Runs one deterministic trim pass; see `docs/architecture.md` for the
+    /// trim, validation, archive, and reporting contract.
     pub fn trim<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
@@ -607,6 +734,7 @@ impl WorkingContext {
         policy: &MaintenancePolicy,
         current_turn_start: usize,
         vision: bool,
+        system: &str,
     ) -> TrimOutcome {
         let old_history = self.conversation.snapshot();
         let archive_path = session.context_archive_path(&uuid::Uuid::now_v7().to_string());
@@ -633,6 +761,10 @@ impl WorkingContext {
         }
         let messages_before = old_history.len();
         let messages_after = plan.messages.len();
+        let delta = TokenDelta::new(
+            context_estimate(&old_history, system, None),
+            context_estimate(&plan.messages, system, None),
+        );
         let pending_baseline = self
             .pending_maintenance
             .is_none()
@@ -640,17 +772,15 @@ impl WorkingContext {
         self.conversation.replace_history(plan.messages);
         self.note_maintenance_adoption(pending_baseline);
         self.usage_anchor = None;
-        session.record_or_warn(&TranscriptEvent::context_trimmed(
-            archive_path.display().to_string(),
-            plan.before_tokens as u64,
-            plan.after_tokens as u64,
-            plan.saved_tokens as u64,
-        ));
+        self.record_event(
+            session,
+            TranscriptEvent::context_trimmed(archive_path.display().to_string(), delta),
+        );
         let notice = format!(
             "context trimmed: {} -> {} tokens ({} saved), {} -> {} messages",
-            plan.before_tokens,
-            plan.after_tokens,
-            plan.saved_tokens,
+            delta.before,
+            delta.after,
+            delta.saved(),
             messages_before,
             messages_after
         );
@@ -658,9 +788,7 @@ impl WorkingContext {
         self.sync(session, codec);
         TrimOutcome::Trimmed {
             archive: archive_path,
-            before_tokens: plan.before_tokens,
-            after_tokens: plan.after_tokens,
-            saved_tokens: plan.saved_tokens,
+            delta,
             messages_before,
             messages_after,
         }
@@ -670,6 +798,8 @@ impl WorkingContext {
         &self,
         policy: &MaintenancePolicy,
         origin: CompactionOrigin,
+        system: &str,
+        vision: bool,
     ) -> CompactionBegin {
         let plan = match compaction::plan_compaction(
             self.conversation.messages(),
@@ -687,6 +817,8 @@ impl WorkingContext {
             generation_before: self.conversation.generation(),
             origin,
             max_result_tokens: policy.trigger_tokens(),
+            system: system.to_string(),
+            vision,
         })
     }
 
@@ -736,14 +868,28 @@ impl WorkingContext {
             return CompactionOutcome::EditWon { usage };
         }
 
-        let mut new_history = Vec::with_capacity(1 + job.old_history.len() - job.plan.cut_index);
-        new_history.push(compaction::format_summary_message(&summary.text));
-        new_history.extend_from_slice(&job.old_history[job.plan.cut_index..]);
+        let new_history = compaction::format_compacted_history(
+            &summary.text,
+            &job.plan.preserved_contracts,
+            &job.old_history[job.plan.cut_index..],
+        );
+        if let Err(violation) = EditValidator::new(job.vision).validate_compaction_replacement(
+            &job.old_history,
+            &new_history,
+            job.plan.cut_index,
+        ) {
+            return CompactionOutcome::Failed {
+                reason: violation.reason().to_string(),
+                usage,
+            };
+        }
 
-        let old_tokens = estimate_messages_tokens(&job.old_history);
-        let new_tokens = estimate_messages_tokens(&new_history);
+        let delta = TokenDelta::new(
+            context_estimate(&job.old_history, &job.system, None),
+            context_estimate(&new_history, &job.system, None),
+        );
         if let Err(reason) =
-            compaction::validate_replacement_size(old_tokens, new_tokens, job.max_result_tokens)
+            compaction::validate_replacement_size(delta.before, delta.after, job.max_result_tokens)
         {
             return CompactionOutcome::Failed { reason, usage };
         }
@@ -773,19 +919,22 @@ impl WorkingContext {
         self.note_maintenance_adoption(pending_baseline);
         self.usage_anchor = None;
         let reported = usage.unwrap_or_default();
-        let saved_tokens = old_tokens - new_tokens;
-        session.record_or_warn(&TranscriptEvent::context_compacted(
-            archive_path.display().to_string(),
-            old_tokens as u64,
-            new_tokens as u64,
-            saved_tokens as u64,
-            reported.input_tokens,
-            reported.output_tokens,
-            reported.cached_tokens,
-        ));
+        self.record_event(
+            session,
+            TranscriptEvent::context_compacted(
+                archive_path.display().to_string(),
+                delta,
+                reported.input_tokens,
+                reported.output_tokens,
+                reported.cached_tokens,
+            ),
+        );
         let notice = format!(
-            "{} {old_tokens} -> {new_tokens} tokens ({saved_tokens} saved), {old_len} -> {new_len} messages",
-            job.origin.notice_prefix()
+            "{} {} -> {} tokens ({} saved), {old_len} -> {new_len} messages",
+            job.origin.notice_prefix(),
+            delta.before,
+            delta.after,
+            delta.saved()
         );
         self.record_compaction_notice(session, notice);
         self.sync(session, codec);
@@ -912,6 +1061,32 @@ fn write_archive_at<C: ContextCodec + ?Sized>(
 
 fn remove_archive(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
+}
+
+fn archive_paths(session: &Session) -> std::collections::BTreeSet<std::path::PathBuf> {
+    std::fs::read_dir(session.dir())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("context.archive-"))
+        })
+        .collect()
+}
+
+fn restore_optional_file(path: std::path::PathBuf, bytes: Option<Vec<u8>>) {
+    match bytes {
+        Some(bytes) => {
+            if let Err(error) = atomic_write(&path, &bytes) {
+                tracing::warn!(%error, path = %path.display(), "failed to restore context file");
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {

@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
+use crate::estimator::TokenDelta;
 
 pub const SKILL_ACTIVATIONS_FILE: &str = "skills.json";
 
@@ -885,9 +886,7 @@ impl TranscriptEvent {
 
     pub fn context_compacted(
         archive: impl Into<String>,
-        before_tokens: u64,
-        after_tokens: u64,
-        saved_tokens: u64,
+        delta: TokenDelta,
         summary_input_tokens: u64,
         summary_output_tokens: u64,
         summary_cached_tokens: Option<u64>,
@@ -896,28 +895,23 @@ impl TranscriptEvent {
             ts: now(),
             turn: 0,
             archive: archive.into(),
-            before_tokens,
-            after_tokens,
-            saved_tokens,
+            before_tokens: delta.before as u64,
+            after_tokens: delta.after as u64,
+            saved_tokens: delta.saved() as u64,
             summary_input_tokens,
             summary_output_tokens,
             summary_cached_tokens,
         }
     }
 
-    pub fn context_trimmed(
-        archive: impl Into<String>,
-        before_tokens: u64,
-        after_tokens: u64,
-        saved_tokens: u64,
-    ) -> Self {
+    pub fn context_trimmed(archive: impl Into<String>, delta: TokenDelta) -> Self {
         Self::ContextTrimmed {
             ts: now(),
             turn: 0,
             archive: archive.into(),
-            before_tokens,
-            after_tokens,
-            saved_tokens,
+            before_tokens: delta.before as u64,
+            after_tokens: delta.after as u64,
+            saved_tokens: delta.saved() as u64,
         }
     }
 
@@ -937,19 +931,14 @@ impl TranscriptEvent {
         }
     }
 
-    pub fn context_maintenance_failed(
-        reason: impl Into<String>,
-        before_tokens: u64,
-        after_tokens: u64,
-        saved_tokens: u64,
-    ) -> Self {
+    pub fn context_maintenance_failed(reason: impl Into<String>, delta: TokenDelta) -> Self {
         Self::ContextMaintenanceFailed {
             ts: now(),
             turn: 0,
             reason: reason.into(),
-            before_tokens,
-            after_tokens,
-            saved_tokens,
+            before_tokens: delta.before as u64,
+            after_tokens: delta.after as u64,
+            saved_tokens: delta.saved() as u64,
         }
     }
 }
@@ -1320,9 +1309,7 @@ mod tests {
                 "context_compacted",
                 TranscriptEvent::context_compacted(
                     "/tmp/session/context.archive-1.json",
-                    5000,
-                    1800,
-                    3200,
+                    TokenDelta::new(5000, 1800),
                     1200,
                     300,
                     Some(100),
@@ -1332,9 +1319,7 @@ mod tests {
                 "context_trimmed",
                 TranscriptEvent::context_trimmed(
                     "/tmp/session/context.archive-2.json",
-                    5000,
-                    4200,
-                    800,
+                    TokenDelta::new(5000, 4200),
                 ),
             ),
             (
@@ -1350,9 +1335,7 @@ mod tests {
                 "context_maintenance_failed",
                 TranscriptEvent::context_maintenance_failed(
                     "context compaction failed: summary was refused",
-                    80_000,
-                    79_000,
-                    1_000,
+                    TokenDelta::new(80_000, 79_000),
                 ),
             ),
         ];
@@ -1402,10 +1385,16 @@ mod tests {
             TranscriptEvent::context_edit_rejected("bad shape"),
             TranscriptEvent::context_edit_reverted("provider rejected messages"),
             TranscriptEvent::context_restored("corrupted working context"),
-            TranscriptEvent::context_compacted("/tmp/a.json", 1000, 400, 600, 10, 5, Some(2)),
-            TranscriptEvent::context_trimmed("/tmp/b.json", 500, 400, 100),
+            TranscriptEvent::context_compacted(
+                "/tmp/a.json",
+                TokenDelta::new(1000, 400),
+                10,
+                5,
+                Some(2),
+            ),
+            TranscriptEvent::context_trimmed("/tmp/b.json", TokenDelta::new(500, 400)),
             TranscriptEvent::context_maintenance_skipped("diminishing", 500, 400, 0),
-            TranscriptEvent::context_maintenance_failed("failed", 500, 450, 50),
+            TranscriptEvent::context_maintenance_failed("failed", TokenDelta::new(500, 450)),
         ];
 
         for event in events {
