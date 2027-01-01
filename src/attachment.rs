@@ -265,7 +265,7 @@ pub fn store(
     .map_err(|error| format!("could not read the normalized image: {error}"))?;
 
     let dir = attachments_dir(session);
-    std::fs::create_dir_all(&dir)
+    crate::state_file::ensure_private_dir(&dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
 
     let id = Uuid::now_v7().to_string();
@@ -276,7 +276,7 @@ pub fn store(
     if !path.starts_with(&dir) {
         return Err("refusing to write an attachment outside the session".to_string());
     }
-    std::fs::write(&path, &bytes)
+    crate::state_file::atomic_write(&path, &bytes)
         .map_err(|error| format!("could not store attachment {}: {error}", path.display()))?;
 
     Ok(Attachment {
@@ -320,12 +320,12 @@ pub fn store_path(
 /// `allowed_roots`.
 ///
 /// Relative plain paths resolve against `base` (normally the workspace).
-/// Absolute local paths are accepted only when their canonical target stays
-/// inside an allowed workspace, session, or attachment root. URL schemes
-/// (including `file://`), parent-directory traversal, symlink escapes, missing
-/// files, directories, control characters, and unsupported extensions return
-/// `None`, so markdown can never trigger a network fetch or read arbitrary
-/// host files; callers fall back to alt text.
+/// Absolute local paths and `file://` URLs are accepted only when their
+/// canonical target stays inside an allowed workspace, session, or attachment
+/// root. Other URL schemes (including remote `http(s)`), parent-directory
+/// traversal, symlink escapes, missing files, directories, control characters,
+/// and unsupported extensions return `None`, so markdown can never trigger a
+/// network fetch or read arbitrary host files; callers fall back to alt text.
 pub fn resolve_local_image_path(
     raw: &str,
     base: &Path,
@@ -340,21 +340,24 @@ pub fn resolve_local_image_path(
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
-    if Url::parse(raw).is_ok() {
-        // Remote URLs and explicit file:// host paths are never opened.
-        return None;
-    }
-    let raw_path = Path::new(raw);
-    if raw_path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return None;
-    }
-    let path = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
+    let path = if let Ok(url) = Url::parse(raw) {
+        if url.scheme() != "file" {
+            return None;
+        }
+        url.to_file_path().ok()?
     } else {
-        base.join(raw_path)
+        let raw_path = Path::new(raw);
+        if raw_path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return None;
+        }
+        if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            base.join(raw_path)
+        }
     };
     let resolved = std::fs::canonicalize(&path).ok()?;
     if !resolved.is_file() || !is_supported_image_path(&resolved) {
@@ -772,6 +775,32 @@ mod tests {
     }
 
     #[test]
+    fn stored_attachments_are_owner_only_and_symlinked_roots_are_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let attachment = store(&session, &png(4, 4), None, AttachmentOrigin::Paste).unwrap();
+        let mode = std::fs::symlink_metadata(&attachment.path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::remove_dir_all(attachments_dir(&session)).unwrap();
+        symlink(&outside, attachments_dir(&session)).unwrap();
+        let error = store(&session, &png(4, 4), None, AttachmentOrigin::Paste).unwrap_err();
+        assert!(
+            error.contains("symlink") || error.contains("refusing"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[test]
     fn rejects_oversized_input_before_decoding() {
         let (_root, session) = session();
         let data = vec![0u8; MAX_ATTACHMENT_BYTES as usize + 1];
@@ -1083,14 +1112,32 @@ mod tests {
                 .is_none(),
             "nested parent traversal is rejected"
         );
-        assert!(
+        assert_eq!(
             resolve_local_image_path(
                 &format!("file://{}", workspace_image.display()),
                 &workspace,
                 &roots
+            ),
+            Some(canonical(&workspace_image)),
+            "file URLs inside an allowed root are accepted"
+        );
+        assert!(
+            resolve_local_image_path(
+                &format!("file://{}", outside_image.display()),
+                &workspace,
+                &roots
             )
             .is_none(),
-            "file URLs are rejected for markdown image targets"
+            "file URLs outside allowed roots are rejected"
+        );
+        assert!(
+            resolve_local_image_path(
+                &format!("file://remote-host{}", workspace_image.display()),
+                &workspace,
+                &roots
+            )
+            .is_none(),
+            "file URLs with a remote host are rejected"
         );
         assert!(
             resolve_local_image_path("https://example.com/x.png", &workspace, &roots).is_none(),

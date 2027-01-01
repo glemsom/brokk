@@ -429,6 +429,46 @@ fn a_tmp_writable_path_is_not_bound_twice() {
 }
 
 #[test]
+fn plain_writable_mounts_keep_workspace_extras_then_tmp_order() {
+    let writable = WritablePaths {
+        workspace: PathBuf::from("/work"),
+        extras: vec![PathBuf::from("/extra")],
+        scratch: PathBuf::from("/scratch"),
+    };
+    let mounts = writable.writable_mounts();
+    let targets: Vec<&Path> = mounts.iter().map(|mount| mount.target.as_path()).collect();
+    assert_eq!(
+        targets,
+        [
+            Path::new("/work"),
+            Path::new("/extra"),
+            Path::new(SANDBOX_TMP),
+        ]
+    );
+    assert_eq!(mounts[2].source, PathBuf::from("/scratch"));
+}
+
+#[test]
+fn a_writable_path_under_tmp_keeps_the_tmp_bind_before_it() {
+    let writable = WritablePaths {
+        workspace: PathBuf::from("/tmp/project"),
+        extras: vec![PathBuf::from("/extra")],
+        scratch: PathBuf::from("/scratch"),
+    };
+    let mounts = writable.writable_mounts();
+    let targets: Vec<&Path> = mounts.iter().map(|mount| mount.target.as_path()).collect();
+    assert_eq!(
+        targets,
+        [
+            Path::new(SANDBOX_TMP),
+            Path::new("/tmp/project"),
+            Path::new("/extra"),
+        ]
+    );
+    assert_eq!(mounts[0].source, PathBuf::from("/scratch"));
+}
+
+#[test]
 fn bubblewrap_with_tmp_writable_creates_the_per_agent_temp_dir_under_host_tmp() {
     let fixture = Fixture::new();
     let name = format!("brokk-test-tmp-writable-{}", uuid::Uuid::now_v7());

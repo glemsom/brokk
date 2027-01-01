@@ -341,6 +341,21 @@ fn bounded_summary_input(
     out
 }
 
+fn largest_fitting_prefix_len(chars: &[char], mut fits: impl FnMut(&str) -> bool) -> usize {
+    let mut low = 0usize;
+    let mut high = chars.len();
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let prefix: String = chars[..mid].iter().collect();
+        if fits(&prefix) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
 fn truncate_summary_block(
     header: &str,
     body: &str,
@@ -352,19 +367,11 @@ fn truncate_summary_block(
         return None;
     }
     let chars: Vec<char> = body.chars().collect();
-    let mut low = 0usize;
-    let mut high = chars.len();
-    while low < high {
-        let mid = (low + high).div_ceil(2);
-        let prefix: String = chars[..mid].iter().collect();
+    let fit = largest_fitting_prefix_len(&chars, |prefix| {
         let candidate = format!("{header}{prefix}{SUMMARY_INPUT_TRUNCATED_MARKER}");
-        if calibration.text_tokens(&candidate) <= max_tokens {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
-    let prefix: String = chars[..low].iter().collect();
+        calibration.text_tokens(&candidate) <= max_tokens
+    });
+    let prefix: String = chars[..fit].iter().collect();
     Some(format!("{header}{prefix}{SUMMARY_INPUT_TRUNCATED_MARKER}"))
 }
 
@@ -376,18 +383,10 @@ fn truncate_text_to_tokens(text: &str, max_tokens: usize, calibration: TokenCali
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
-    let mut low = 0usize;
-    let mut high = chars.len();
-    while low < high {
-        let mid = (low + high).div_ceil(2);
-        let prefix: String = chars[..mid].iter().collect();
-        if calibration.text_tokens(&prefix) <= max_tokens {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
-    chars[..low].iter().collect()
+    let fit = largest_fitting_prefix_len(&chars, |prefix| {
+        calibration.text_tokens(prefix) <= max_tokens
+    });
+    chars[..fit].iter().collect()
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

@@ -615,20 +615,15 @@ impl SettingsPane {
     }
 
     fn save(&mut self) -> SettingsAction {
-        match self.validated() {
-            Ok(config) => {
-                if config.mcp.workspace_servers && !self.initial_workspace_mcp_servers {
-                    self.pending_workspace_mcp_confirmation = true;
-                    self.error = None;
-                    return SettingsAction::None;
-                }
-                SettingsAction::Save(Box::new(config))
-            }
-            Err(message) => {
-                self.error = Some(message);
-                SettingsAction::None
-            }
+        let Some(config) = self.validated_or_record_error() else {
+            return SettingsAction::None;
+        };
+        if config.mcp.workspace_servers && !self.initial_workspace_mcp_servers {
+            self.pending_workspace_mcp_confirmation = true;
+            self.error = None;
+            return SettingsAction::None;
         }
+        SettingsAction::Save(Box::new(config))
     }
 
     fn cancel_workspace_mcp_confirmation(&mut self) {
@@ -638,11 +633,18 @@ impl SettingsPane {
 
     fn confirm_workspace_mcp_save(&mut self) -> SettingsAction {
         self.pending_workspace_mcp_confirmation = false;
+        match self.validated_or_record_error() {
+            Some(config) => SettingsAction::Save(Box::new(config)),
+            None => SettingsAction::None,
+        }
+    }
+
+    fn validated_or_record_error(&mut self) -> Option<Config> {
         match self.validated() {
-            Ok(config) => SettingsAction::Save(Box::new(config)),
+            Ok(config) => Some(config),
             Err(message) => {
                 self.error = Some(message);
-                SettingsAction::None
+                None
             }
         }
     }

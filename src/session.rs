@@ -14,6 +14,7 @@
 //! - `context.json` — harness-owned working-context file (not the audit log)
 //! - `context.last-good.json` — recovery copy of the last accepted context
 //! - `context.codec.json` — sidecar metadata naming the codec that wrote it
+//! - `context.contracts.json` — harness-owned active-contract bookkeeping
 //! - `context.maintenance.json` — persisted post-pass maintenance/backoff state
 //! - `context.archive-<id>.json` — archived context snapshots (pre-trim and pre-compaction history)
 //! - `skills.json` — skill identities already activated in this session
@@ -55,6 +56,8 @@ pub const CONTEXT_FILE: &str = "context.json";
 pub const CONTEXT_LAST_GOOD_FILE: &str = "context.last-good.json";
 
 pub const CONTEXT_CODEC_FILE: &str = "context.codec.json";
+
+pub const CONTEXT_CONTRACTS_FILE: &str = "context.contracts.json";
 
 pub const CONTEXT_MAINTENANCE_FILE: &str = "context.maintenance.json";
 
@@ -260,6 +263,10 @@ impl SessionLayout {
         self.dir.join(CONTEXT_CODEC_FILE)
     }
 
+    pub fn context_contracts_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_CONTRACTS_FILE)
+    }
+
     pub fn context_maintenance_path(&self) -> PathBuf {
         self.dir.join(CONTEXT_MAINTENANCE_FILE)
     }
@@ -394,6 +401,11 @@ impl Session {
     /// context (kept outside the context file's message envelope).
     pub fn context_codec_path(&self) -> PathBuf {
         self.layout.context_codec_path()
+    }
+
+    /// Path of the sidecar persisting harness-owned active-contract bookkeeping.
+    pub fn context_contracts_path(&self) -> PathBuf {
+        self.layout.context_contracts_path()
     }
 
     /// Path of the sidecar persisting post-pass maintenance/backoff state.

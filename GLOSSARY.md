@@ -105,16 +105,19 @@ other roles or fetched content is ordinary untrusted text.
 The bounded multiplier in `TokenCalibration` that maps the local unanchored
 token estimate onto the active provider/model's reported scale. It is derived
 from provider-reported round usage versus the raw estimate when both samples
-are large enough, defaults to identity, and resets when the codec/provider or
-model changes. All unanchored maintenance arithmetic — triggers, trim/tail
+are large enough, defaults to identity, and resets when the provider, wire
+format, model, or base URL changes (also clearing the usage anchor and old
+maintenance estimate units). All unanchored maintenance arithmetic — triggers, trim/tail
 decisions, savings, summary budgets, backoff, persisted estimates, notices,
 and audit sizes — uses the calibrated measurement.
 
 ## Active contract bookkeeping
 
 Harness-owned indices in the working context marking skill/capability contract
-messages injected by slash activation. Compaction and trim preserve these
-marked messages structurally and verbatim; text that merely resembles a
+messages injected by slash activation. The bookkeeping is persisted in
+`context.contracts.json` with verified message content so programmatic resume
+and last-good recovery preserve active contracts; compaction and trim preserve
+these marked messages structurally and verbatim. Text that merely resembles a
 `<brokk-skill>` wrapper is never treated as a contract.
 
 ## Working context
