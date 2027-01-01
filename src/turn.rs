@@ -16,6 +16,7 @@ use crate::agent::{AgentEvent, AgentHandle, AgentParams, CompactionHandle, INTER
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::compaction;
 use crate::config::{ProviderConfig, ReasoningEffort};
+use crate::context_maintenance::{self, MaintenanceDecision, MaintenancePolicy};
 use crate::conversation::Conversation;
 use crate::estimator::estimate_messages_tokens;
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
@@ -33,7 +34,8 @@ use crate::stream_collector::{
     collect_stream, CollectedStream, CollectorMode, RoundEnd, StreamSink,
 };
 use crate::working_context::{
-    CompactionBegin, CompactionOutcome, CompactionSummary, ContextLoadOutcome, WorkingContext,
+    CompactionBegin, CompactionOutcome, CompactionSummary, ContextLoadOutcome, TrimOutcome,
+    WorkingContext,
 };
 
 /// The marker appended to a committed segment on the interruption path. The
@@ -571,7 +573,7 @@ impl TurnEngine {
         // Freeze everything a turn depends on. Settings saved while the turn
         // runs (even between provider calls) must not change this turn's
         // model, context window, or provider instance.
-        let (turn_cap, provider_config, context_window) = {
+        let (turn_cap, provider_config, context_window, smart_zone_percent) = {
             let config = self
                 .params
                 .config
@@ -581,10 +583,12 @@ impl TurnEngine {
                 config.session_turn_cap,
                 config.provider.clone(),
                 config.provider.context_window,
+                config.context_maintenance.smart_zone_percent,
             )
         };
+        let maintenance_policy = MaintenancePolicy::new(context_window, smart_zone_percent);
 
-        {
+        let current_turn_start = {
             let mut state = self.lock_state();
             if state.turns_used >= turn_cap {
                 let used = state.turns_used;
@@ -604,11 +608,13 @@ impl TurnEngine {
                     .working
                     .append_user_message_with_images(prompt, attachments.to_vec());
             }
+            let current_turn_start = state.working.conversation().len().saturating_sub(1);
             // Opening the turn before anything is written is what makes the
             // prompt and its first provider round one groupable unit; later
             // rounds of the same prompt open their own index.
             let _ = self.params.session.begin_turn();
-        }
+            current_turn_start
+        };
         self.params
             .session
             .record_or_warn(&TranscriptEvent::user_message(prompt));
@@ -648,15 +654,41 @@ impl TurnEngine {
 
             let model = provider_config.model.clone();
             let system = self.system_prompt_string();
-            let (history, estimate) = {
+            let (history, estimate, maintenance_notices) = {
                 let mut state = self.lock_state();
                 state.provider_model = model.clone();
+                let estimate_before = state.working.context_estimate(&system);
+                let mut notices = Vec::new();
+                if matches!(
+                    context_maintenance::plan_maintenance(&maintenance_policy, estimate_before),
+                    MaintenanceDecision::Trim
+                ) {
+                    let outcome = state.working.trim(
+                        &self.params.session,
+                        provider.as_ref(),
+                        &maintenance_policy,
+                        current_turn_start,
+                        provider_config.vision,
+                    );
+                    match outcome {
+                        TrimOutcome::Trimmed { .. } | TrimOutcome::Unchanged => {}
+                        TrimOutcome::Failed { reason } => {
+                            tracing::warn!(
+                                %reason,
+                                "context trim failed; keeping original context"
+                            );
+                        }
+                    }
+                    notices = state.working.take_notices();
+                }
                 let working = &state.working;
                 (
                     working.conversation().snapshot(),
                     working.context_estimate(&system),
+                    notices,
                 )
             };
+            self.emit_notices(maintenance_notices);
             let iteration_retry = loop_state.retry;
             match failure::plan_context_gate(
                 estimate,

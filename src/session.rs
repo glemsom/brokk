@@ -614,6 +614,17 @@ pub enum TranscriptEvent {
         #[serde(default)]
         summary_cached_tokens: Option<u64>,
     },
+    /// The runtime deterministically trimmed old working context, archiving the
+    /// pre-trim history before adopting stubs and bounded excerpts.
+    ContextTrimmed {
+        ts: String,
+        #[serde(default)]
+        turn: u64,
+        archive: String,
+        before_tokens: u64,
+        after_tokens: u64,
+        saved_tokens: u64,
+    },
 }
 
 impl TranscriptEvent {
@@ -639,7 +650,8 @@ impl TranscriptEvent {
             | Self::ContextEditRejected { turn, .. }
             | Self::ContextEditReverted { turn, .. }
             | Self::ContextRestored { turn, .. }
-            | Self::ContextCompacted { turn, .. } => turn,
+            | Self::ContextCompacted { turn, .. }
+            | Self::ContextTrimmed { turn, .. } => turn,
         };
         *slot = turn;
     }
@@ -845,6 +857,22 @@ impl TranscriptEvent {
             summary_input_tokens,
             summary_output_tokens,
             summary_cached_tokens,
+        }
+    }
+
+    pub fn context_trimmed(
+        archive: impl Into<String>,
+        before_tokens: u64,
+        after_tokens: u64,
+        saved_tokens: u64,
+    ) -> Self {
+        Self::ContextTrimmed {
+            ts: now(),
+            turn: 0,
+            archive: archive.into(),
+            before_tokens,
+            after_tokens,
+            saved_tokens,
         }
     }
 }
@@ -1220,6 +1248,15 @@ mod tests {
                     Some(100),
                 ),
             ),
+            (
+                "context_trimmed",
+                TranscriptEvent::context_trimmed(
+                    "/tmp/session/context.archive-2.json",
+                    5000,
+                    4200,
+                    800,
+                ),
+            ),
         ];
 
         for (tag, event) in events {
@@ -1268,6 +1305,7 @@ mod tests {
             TranscriptEvent::context_edit_reverted("provider rejected messages"),
             TranscriptEvent::context_restored("corrupted working context"),
             TranscriptEvent::context_compacted("/tmp/a.json", 10, 5, Some(2)),
+            TranscriptEvent::context_trimmed("/tmp/b.json", 500, 400, 100),
         ];
 
         for event in events {

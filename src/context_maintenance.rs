@@ -1,0 +1,966 @@
+//! Pure harness-owned context-maintenance planning.
+//!
+//! See `docs/architecture.md` (context_maintenance.rs contract). The planner
+//! owns smart-zone eligibility, the recent verbatim tail boundary, deterministic
+//! trim planning, and savings/tail policy arithmetic. It depends only on the
+//! estimator and provider message types, never on the turn engine or IO.
+
+use crate::config::{DEFAULT_SMART_ZONE_PERCENT, SMART_ZONE_MAX_PERCENT, SMART_ZONE_MIN_PERCENT};
+use crate::estimator::{compaction_eligible, estimate_messages_tokens, estimate_text_tokens};
+use crate::meter::HARNESS_PREFIX;
+use crate::provider::{ChatMessage, Role, ToolCall};
+
+pub use crate::config::{
+    DEFAULT_SMART_ZONE_PERCENT as DEFAULT_SMART_ZONE, SMART_ZONE_MAX_PERCENT as SMART_ZONE_MAX,
+    SMART_ZONE_MIN_PERCENT as SMART_ZONE_MIN,
+};
+
+/// Recent verbatim tail budget as a percentage of the configured window.
+pub const RECENT_TAIL_PERCENT: usize = 15;
+pub const MIN_RECENT_TAIL_TOKENS: usize = 8_000;
+pub const MAX_RECENT_TAIL_TOKENS: usize = 32_000;
+
+/// Automatic re-eligibility growth delta, as a percentage with a token floor.
+pub const GROWTH_DELTA_PERCENT: usize = 10;
+pub const MIN_GROWTH_DELTA_TOKENS: usize = 8_000;
+
+/// Meaningful-savings floor, as a percentage with a token floor.
+pub const MIN_MEANINGFUL_SAVINGS_PERCENT: usize = 5;
+pub const MIN_MEANINGFUL_SAVINGS_TOKENS: usize = 4_000;
+
+/// A successful old tool result above this estimated size is excerpted.
+pub const OVERSIZED_TOOL_RESULT_TOKENS: usize = 1_000;
+pub const TOOL_RESULT_EXCERPT_HEAD_CHARS: usize = 400;
+pub const TOOL_RESULT_EXCERPT_TAIL_CHARS: usize = 200;
+pub const TOOL_COMMAND_SUMMARY_CHARS: usize = 120;
+pub const TOOL_ERROR_SUMMARY_CHARS: usize = 160;
+
+/// Smart-zone and tail policy for one runtime configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaintenancePolicy {
+    context_window: usize,
+    smart_zone_percent: u8,
+}
+
+impl MaintenancePolicy {
+    pub fn new(context_window: usize, smart_zone_percent: u8) -> Self {
+        Self {
+            context_window,
+            smart_zone_percent: smart_zone_percent
+                .clamp(SMART_ZONE_MIN_PERCENT, SMART_ZONE_MAX_PERCENT),
+        }
+    }
+
+    pub fn context_window(&self) -> usize {
+        self.context_window
+    }
+
+    pub fn smart_zone_percent(&self) -> u8 {
+        self.smart_zone_percent
+    }
+
+    pub fn trigger_tokens(&self) -> usize {
+        smart_zone_trigger(self.context_window, self.smart_zone_percent)
+    }
+
+    pub fn maintenance_eligible(&self) -> bool {
+        compaction_eligible(self.context_window)
+    }
+
+    pub fn recent_tail_tokens(&self) -> usize {
+        recent_tail_budget(self.context_window)
+    }
+
+    pub fn growth_delta_tokens(&self) -> usize {
+        growth_delta(self.context_window)
+    }
+
+    pub fn meaningful_savings_tokens(&self) -> usize {
+        meaningful_savings_floor(self.context_window)
+    }
+}
+
+impl Default for MaintenancePolicy {
+    fn default() -> Self {
+        Self::new(0, DEFAULT_SMART_ZONE_PERCENT)
+    }
+}
+
+pub fn smart_zone_trigger(context_window: usize, smart_zone_percent: u8) -> usize {
+    let percent = smart_zone_percent.clamp(SMART_ZONE_MIN_PERCENT, SMART_ZONE_MAX_PERCENT) as usize;
+    context_window.saturating_mul(percent) / 100
+}
+
+pub fn recent_tail_budget(context_window: usize) -> usize {
+    let target = context_window
+        .saturating_mul(RECENT_TAIL_PERCENT)
+        .checked_div(100)
+        .unwrap_or(0)
+        .clamp(MIN_RECENT_TAIL_TOKENS, MAX_RECENT_TAIL_TOKENS);
+    target
+        .min(context_window / 2)
+        .max(if context_window == 0 { 0 } else { 1 })
+}
+
+pub fn growth_delta(context_window: usize) -> usize {
+    (context_window.saturating_mul(GROWTH_DELTA_PERCENT) / 100).max(MIN_GROWTH_DELTA_TOKENS)
+}
+
+pub fn meaningful_savings_floor(context_window: usize) -> usize {
+    (context_window.saturating_mul(MIN_MEANINGFUL_SAVINGS_PERCENT) / 100)
+        .max(MIN_MEANINGFUL_SAVINGS_TOKENS)
+}
+
+/// Why automatic maintenance is not attempted for this request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceSkip {
+    IneligibleWindow,
+    BelowTrigger,
+}
+
+/// The automatic maintenance decision at a provider-round boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceDecision {
+    Skip(MaintenanceSkip),
+    Trim,
+}
+
+/// Decides whether one automatic maintenance pass should run.
+pub fn plan_maintenance(
+    policy: &MaintenancePolicy,
+    projected_estimate: usize,
+) -> MaintenanceDecision {
+    if !policy.maintenance_eligible() {
+        return MaintenanceDecision::Skip(MaintenanceSkip::IneligibleWindow);
+    }
+    if projected_estimate >= policy.trigger_tokens() {
+        MaintenanceDecision::Trim
+    } else {
+        MaintenanceDecision::Skip(MaintenanceSkip::BelowTrigger)
+    }
+}
+
+/// Index of the first message kept in the recent verbatim tail.
+///
+/// The suffix is bounded by `tail_budget_tokens`, but the newest message is
+/// always protected even when it alone exceeds the budget.
+pub fn recent_tail_boundary(messages: &[ChatMessage], tail_budget_tokens: usize) -> usize {
+    if messages.is_empty() {
+        return 0;
+    }
+    let token_counts: Vec<usize> = messages
+        .iter()
+        .map(|message| estimate_messages_tokens(std::slice::from_ref(message)))
+        .collect();
+    let mut boundary = messages.len();
+    let mut suffix_tokens = 0usize;
+    for (index, tokens) in token_counts.iter().enumerate().rev() {
+        let next = suffix_tokens.saturating_add(*tokens);
+        if index == messages.len() - 1 || next <= tail_budget_tokens {
+            suffix_tokens = next;
+            boundary = index;
+        } else {
+            break;
+        }
+    }
+    boundary
+}
+
+/// Deterministic trim result for one history snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrimPlan {
+    pub messages: Vec<ChatMessage>,
+    pub before_tokens: usize,
+    pub after_tokens: usize,
+    pub saved_tokens: usize,
+    pub failed_pairs_collapsed: usize,
+    pub oversized_results_trimmed: usize,
+    pub changed: bool,
+}
+
+impl TrimPlan {
+    fn unchanged(messages: &[ChatMessage]) -> Self {
+        let tokens = estimate_messages_tokens(messages);
+        Self {
+            messages: messages.to_vec(),
+            before_tokens: tokens,
+            after_tokens: tokens,
+            saved_tokens: 0,
+            failed_pairs_collapsed: 0,
+            oversized_results_trimmed: 0,
+            changed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FailureInfo {
+    classification: String,
+    error_line: String,
+}
+
+/// Plans the deterministic trim for messages older than both the recent tail
+/// and the current turn.
+///
+/// `archive_ref` is the pre-trim archive location named in oversized-result
+/// pointers. The returned plan is `changed: false` when nothing was trimmed or
+/// when the rewrite would not shrink the estimated token count.
+pub fn plan_trim(
+    messages: &[ChatMessage],
+    policy: &MaintenancePolicy,
+    current_turn_start: usize,
+    archive_ref: &str,
+) -> TrimPlan {
+    let tail_boundary = recent_tail_boundary(messages, policy.recent_tail_tokens());
+    let old_limit = tail_boundary.min(current_turn_start.min(messages.len()));
+    if old_limit == 0 {
+        return TrimPlan::unchanged(messages);
+    }
+
+    let mut output = Vec::with_capacity(messages.len());
+    let mut failed_pairs_collapsed = 0usize;
+    let mut oversized_results_trimmed = 0usize;
+    let mut index = 0usize;
+    while index < messages.len() {
+        let message = &messages[index];
+        if message.role == Role::Assistant && !message.tool_calls.is_empty() {
+            let mut group_end = index + 1;
+            while group_end < messages.len() && messages[group_end].role == Role::Tool {
+                group_end += 1;
+            }
+            if index >= old_limit || group_end > old_limit {
+                output.extend_from_slice(&messages[index..group_end]);
+                index = group_end;
+                continue;
+            }
+
+            let group = &messages[index..group_end];
+            let Some(pairing) = pair_group_calls(group) else {
+                output.extend_from_slice(group);
+                index = group_end;
+                continue;
+            };
+
+            let mut failed_indices = Vec::new();
+            let mut stubs = Vec::new();
+            for (call_index, call) in message.tool_calls.iter().enumerate() {
+                let result_index = pairing[call_index];
+                let result_content = &group[result_index].content;
+                if let Some(failure) = classify_tool_failure(result_content) {
+                    failed_indices.push(call_index);
+                    stubs.push(failed_tool_stub(call, &failure));
+                }
+            }
+
+            let kept_calls: Vec<ToolCall> = message
+                .tool_calls
+                .iter()
+                .enumerate()
+                .filter(|(call_index, _)| !failed_indices.contains(call_index))
+                .map(|(_, call)| call.clone())
+                .collect();
+
+            if !failed_indices.is_empty() {
+                failed_pairs_collapsed += failed_indices.len();
+                if !kept_calls.is_empty()
+                    || !message.content.is_empty()
+                    || !message.attachments.is_empty()
+                {
+                    let mut assistant = message.clone();
+                    assistant.tool_calls = kept_calls;
+                    output.push(assistant);
+                }
+            } else {
+                output.push(message.clone());
+            }
+
+            for (call_index, _) in message.tool_calls.iter().enumerate() {
+                if failed_indices.contains(&call_index) {
+                    continue;
+                }
+                let result_index = pairing[call_index];
+                let result = &group[result_index];
+                if let Some(trimmed) = excerpt_tool_result(result, archive_ref) {
+                    oversized_results_trimmed += 1;
+                    output.push(trimmed);
+                } else {
+                    output.push(result.clone());
+                }
+            }
+            output.extend(stubs);
+            index = group_end;
+            continue;
+        }
+        output.push(message.clone());
+        index += 1;
+    }
+
+    let before_tokens = estimate_messages_tokens(messages);
+    let after_tokens = estimate_messages_tokens(&output);
+    if failed_pairs_collapsed == 0 && oversized_results_trimmed == 0
+        || after_tokens >= before_tokens
+    {
+        return TrimPlan::unchanged(messages);
+    }
+    TrimPlan {
+        messages: output,
+        before_tokens,
+        after_tokens,
+        saved_tokens: before_tokens - after_tokens,
+        failed_pairs_collapsed,
+        oversized_results_trimmed,
+        changed: true,
+    }
+}
+
+/// Maps each assistant tool call index to its matching result message index in
+/// the contiguous group. Returns `None` for malformed or incomplete pairing.
+fn pair_group_calls(group: &[ChatMessage]) -> Option<Vec<usize>> {
+    let assistant = group.first()?;
+    let mut used = vec![false; group.len()];
+    let mut pairing = Vec::with_capacity(assistant.tool_calls.len());
+    for call in &assistant.tool_calls {
+        let mut found = None;
+        for (offset, message) in group.iter().enumerate().skip(1) {
+            if used[offset] {
+                continue;
+            }
+            if message.tool_call_id.as_deref() == Some(call.id.as_str()) {
+                used[offset] = true;
+                found = Some(offset);
+                break;
+            }
+        }
+        pairing.push(found?);
+    }
+    if group[1..]
+        .iter()
+        .enumerate()
+        .any(|(offset, _)| !used[offset + 1])
+    {
+        return None;
+    }
+    Some(pairing)
+}
+
+fn classify_tool_failure(content: &str) -> Option<FailureInfo> {
+    let mut lines = content.lines();
+    let first = lines.next()?.trim_end();
+    if let Some(error) = first.strip_prefix("error:") {
+        return Some(FailureInfo {
+            classification: "failed (invalid tool arguments)".to_string(),
+            error_line: single_line_summary(error.trim(), TOOL_ERROR_SUMMARY_CHARS),
+        });
+    }
+    let rest = first.strip_prefix("exit code:")?;
+    let status = rest.split(" · ").next().unwrap_or(rest).trim();
+    if status == "0" {
+        return None;
+    }
+    let classification = if status.is_empty() {
+        "exit code: unknown".to_string()
+    } else {
+        format!("exit code: {status}")
+    };
+    let error_line = lines
+        .find(|line| !line.trim().is_empty())
+        .map(|line| single_line_summary(line.trim(), TOOL_ERROR_SUMMARY_CHARS))
+        .unwrap_or_else(|| "(no output)".to_string());
+    Some(FailureInfo {
+        classification,
+        error_line,
+    })
+}
+
+fn failed_tool_stub(call: &ToolCall, failure: &FailureInfo) -> ChatMessage {
+    let summary = summarize_tool_arguments(&call.arguments);
+    ChatMessage::text(
+        Role::System,
+        format!(
+            "{HARNESS_PREFIX} trimmed failed tool call: {} {summary}; {}; error: {}",
+            call.name, failure.classification, failure.error_line
+        ),
+    )
+}
+
+fn summarize_tool_arguments(arguments: &str) -> String {
+    let command = serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+    match command {
+        Some(command) => format!(
+            "command {:?}",
+            single_line_summary(&command, TOOL_COMMAND_SUMMARY_CHARS)
+        ),
+        None => format!(
+            "arguments {:?}",
+            single_line_summary(arguments, TOOL_COMMAND_SUMMARY_CHARS)
+        ),
+    }
+}
+
+fn single_line_summary(text: &str, max_chars: usize) -> String {
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let mut truncated: String = normalized
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    truncated.push('…');
+    truncated
+}
+
+fn excerpt_tool_result(result: &ChatMessage, archive_ref: &str) -> Option<ChatMessage> {
+    if result.role != Role::Tool {
+        return None;
+    }
+    let old_tokens = estimate_text_tokens(&result.content);
+    if old_tokens <= OVERSIZED_TOOL_RESULT_TOKENS {
+        return None;
+    }
+    let total_chars = result.content.chars().count();
+    if total_chars == 0 {
+        return None;
+    }
+    let head_chars = TOOL_RESULT_EXCERPT_HEAD_CHARS.min(total_chars / 2);
+    let tail_chars = TOOL_RESULT_EXCERPT_TAIL_CHARS.min(total_chars - head_chars);
+    let omitted = total_chars - head_chars - tail_chars;
+    let head: String = result.content.chars().take(head_chars).collect();
+    let tail: String = result
+        .content
+        .chars()
+        .skip(total_chars - tail_chars)
+        .collect();
+    let content = format!(
+        "{head}\n[... {omitted} chars trimmed; full output archived at {archive_ref} ...]\n{tail}"
+    );
+    if estimate_text_tokens(&content) >= old_tokens {
+        return None;
+    }
+    let mut trimmed = result.clone();
+    trimmed.content = content;
+    Some(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{SMART_ZONE_MAX_PERCENT, SMART_ZONE_MIN_PERCENT};
+    use crate::estimator::estimate_text_tokens;
+    use crate::meter::HARNESS_PREFIX;
+    use crate::provider::{ChatMessage, Role, ToolCall};
+
+    const ARCHIVE: &str = "/tmp/session/context.archive-test.json";
+
+    fn text_with_tokens(tokens: usize) -> String {
+        let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
+        let per_line = estimate_text_tokens(line).max(1);
+        line.repeat(tokens.div_ceil(per_line))
+    }
+
+    fn user(text: &str) -> ChatMessage {
+        ChatMessage::text(Role::User, text)
+    }
+
+    fn assistant(text: &str) -> ChatMessage {
+        ChatMessage::text(Role::Assistant, text)
+    }
+
+    fn tool_call_message(calls: &[(&str, &str, &str)]) -> ChatMessage {
+        ChatMessage {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: calls
+                .iter()
+                .map(|(id, name, arguments)| ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments: arguments.to_string(),
+                })
+                .collect(),
+            tool_call_id: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    fn bash_call(id: &str, command: &str) -> ChatMessage {
+        let arguments = serde_json::json!({ "command": command }).to_string();
+        tool_call_message(&[(id, "bash", &arguments)])
+    }
+
+    fn tool_result(id: &str, content: &str) -> ChatMessage {
+        ChatMessage::tool_result(id, content)
+    }
+
+    fn policy() -> MaintenancePolicy {
+        MaintenancePolicy::new(40_000, 75)
+    }
+
+    /// A message larger than the 8K tail budget for a 40K window, so any
+    /// messages before it sit outside the recent verbatim tail.
+    fn tail_filler() -> ChatMessage {
+        user(&text_with_tokens(8_500))
+    }
+
+    #[test]
+    fn smart_zone_trigger_and_eligibility_boundaries() {
+        assert_eq!(
+            MaintenancePolicy::new(200_000, 75).trigger_tokens(),
+            150_000
+        );
+        assert_eq!(MaintenancePolicy::new(40_000, 75).trigger_tokens(), 30_000);
+        assert_eq!(MaintenancePolicy::new(40_000, 50).trigger_tokens(), 20_000);
+        assert_eq!(MaintenancePolicy::new(40_000, 85).trigger_tokens(), 34_000);
+        assert_eq!(
+            MaintenancePolicy::new(40_000, SMART_ZONE_MIN_PERCENT - 1).smart_zone_percent(),
+            SMART_ZONE_MIN_PERCENT
+        );
+        assert_eq!(
+            MaintenancePolicy::new(40_000, SMART_ZONE_MAX_PERCENT + 1).smart_zone_percent(),
+            SMART_ZONE_MAX_PERCENT
+        );
+
+        let window = MaintenancePolicy::new(100_000, 75);
+        assert!(window.maintenance_eligible());
+        assert_eq!(
+            plan_maintenance(&window, 74_999),
+            MaintenanceDecision::Skip(MaintenanceSkip::BelowTrigger)
+        );
+        assert_eq!(plan_maintenance(&window, 75_000), MaintenanceDecision::Trim);
+        assert_eq!(plan_maintenance(&window, 90_000), MaintenanceDecision::Trim);
+
+        let tiny = MaintenancePolicy::new(16_000, 75);
+        assert!(!tiny.maintenance_eligible());
+        assert_eq!(
+            plan_maintenance(&tiny, 16_000),
+            MaintenanceDecision::Skip(MaintenanceSkip::IneligibleWindow)
+        );
+        assert_eq!(
+            plan_maintenance(&MaintenancePolicy::new(0, 75), 0),
+            MaintenanceDecision::Skip(MaintenanceSkip::IneligibleWindow)
+        );
+    }
+
+    #[test]
+    fn policy_arithmetic_matches_tail_growth_and_savings_floors() {
+        assert_eq!(recent_tail_budget(40_000), 8_000);
+        assert_eq!(recent_tail_budget(100_000), 15_000);
+        assert_eq!(recent_tail_budget(200_000), 30_000);
+        assert_eq!(recent_tail_budget(400_000), 32_000);
+        assert_eq!(recent_tail_budget(20_000), 8_000);
+        assert!(recent_tail_budget(20_000) <= 20_000 / 2);
+
+        assert_eq!(growth_delta(40_000), 8_000);
+        assert_eq!(growth_delta(100_000), 10_000);
+        assert_eq!(growth_delta(200_000), 20_000);
+        assert_eq!(growth_delta(1_000_000), 100_000);
+
+        assert_eq!(meaningful_savings_floor(10_000), 4_000);
+        assert_eq!(meaningful_savings_floor(40_000), 4_000);
+        assert_eq!(meaningful_savings_floor(100_000), 5_000);
+        assert_eq!(meaningful_savings_floor(200_000), 10_000);
+
+        let policy = MaintenancePolicy::new(100_000, 75);
+        assert_eq!(policy.recent_tail_tokens(), 15_000);
+        assert_eq!(policy.growth_delta_tokens(), 10_000);
+        assert_eq!(policy.meaningful_savings_tokens(), 5_000);
+    }
+
+    #[test]
+    fn recent_tail_boundary_walks_back_from_the_end_and_keeps_at_least_the_last_message() {
+        let messages = vec![
+            user("one two three four"),
+            user("five six seven eight"),
+            user("nine ten eleven twelve"),
+        ];
+        assert_eq!(recent_tail_boundary(&messages, 0), messages.len() - 1);
+        assert_eq!(recent_tail_boundary(&[], 10), 0);
+
+        let token_counts: Vec<usize> = messages
+            .iter()
+            .map(|message| estimate_messages_tokens(std::slice::from_ref(message)))
+            .collect();
+        let last = token_counts[2];
+        let last_two = token_counts[2] + token_counts[1];
+        assert_eq!(recent_tail_boundary(&messages, last), 2);
+        assert_eq!(recent_tail_boundary(&messages, last_two), 1);
+        assert_eq!(
+            recent_tail_boundary(&messages, token_counts.iter().sum()),
+            0
+        );
+
+        // The newest message is always protected, even when it alone exceeds
+        // the tail budget.
+        let oversized = vec![user("tiny"), user(&text_with_tokens(1_000))];
+        assert_eq!(recent_tail_boundary(&oversized, 1), 1);
+    }
+
+    #[test]
+    fn trim_plan_collapses_failed_tool_pairs_into_one_harness_stub() {
+        let messages = vec![
+            user("old task"),
+            bash_call("call-fail", "make test"),
+            tool_result(
+                "call-fail",
+                "exit code: 3 · elapsed 0.10s\n\nerror details line\nsecond line",
+            ),
+            assistant("old final reply"),
+            tail_filler(),
+        ];
+        let policy = policy();
+        let plan = plan_trim(&messages, &policy, messages.len(), ARCHIVE);
+
+        assert!(plan.changed);
+        assert_eq!(plan.failed_pairs_collapsed, 1);
+        assert_eq!(plan.saved_tokens, plan.before_tokens - plan.after_tokens);
+        assert!(plan.after_tokens < plan.before_tokens);
+
+        let stub = plan
+            .messages
+            .iter()
+            .find(|message| message.content.contains("trimmed failed tool call"))
+            .expect("failed tool stub");
+        assert_eq!(stub.role, Role::System);
+        assert!(stub.content.starts_with(HARNESS_PREFIX), "{}", stub.content);
+        assert!(stub.content.contains("bash"), "{}", stub.content);
+        assert!(stub.content.contains("make test"), "{}", stub.content);
+        assert!(stub.content.contains("exit code: 3"), "{}", stub.content);
+        assert!(
+            stub.content.contains("error details line"),
+            "{}",
+            stub.content
+        );
+        assert!(!stub.content.contains("second line"), "{}", stub.content);
+
+        assert!(!plan
+            .messages
+            .iter()
+            .any(|message| message.tool_calls.iter().any(|call| call.id == "call-fail")));
+        assert!(!plan
+            .messages
+            .iter()
+            .any(|message| message.tool_call_id.as_deref() == Some("call-fail")));
+        // User messages, assistant final replies, and harness-protected tail
+        // survive untouched.
+        assert!(plan
+            .messages
+            .iter()
+            .any(|message| message.content == "old task"));
+        assert!(plan
+            .messages
+            .iter()
+            .any(|message| message.content == "old final reply"));
+        assert_eq!(
+            plan.messages.last().unwrap().content,
+            messages.last().unwrap().content
+        );
+
+        let idempotent = plan_trim(&plan.messages, &policy, plan.messages.len(), ARCHIVE);
+        assert!(!idempotent.changed);
+        assert_eq!(idempotent.saved_tokens, 0);
+        assert_eq!(idempotent.messages, plan.messages);
+
+        let again = plan_trim(&messages, &policy, messages.len(), ARCHIVE);
+        assert_eq!(again, plan, "trim planning is deterministic");
+    }
+
+    #[test]
+    fn failed_tool_classifications_and_argument_fallbacks_are_retained() {
+        let cases = [
+            (
+                "exit code: 124 (interrupted) · elapsed 0.01s\n\npartial output",
+                "bash",
+                r#"{"command":"sleep 30"}"#,
+                "interrupted",
+                "partial output",
+            ),
+            (
+                "exit code: 124 (timed out after 5s) · elapsed 5.00s",
+                "bash",
+                r#"{"command":"sleep 30"}"#,
+                "timed out",
+                "(no output)",
+            ),
+            (
+                "exit code: killed by signal 9 · elapsed 0.02s",
+                "bash",
+                r#"{"command":"kill -9 $$"}"#,
+                "killed by signal 9",
+                "(no output)",
+            ),
+            (
+                "exit code: 1 · elapsed 0.01s\n\nboom",
+                "custom",
+                r#"{"other":"value"}"#,
+                "exit code: 1",
+                "boom",
+            ),
+        ];
+
+        for (result, name, arguments, classification, error) in cases {
+            let messages = vec![
+                tool_call_message(&[("call-1", name, arguments)]),
+                tool_result("call-1", result),
+                tail_filler(),
+            ];
+            let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+            assert!(plan.changed, "{result}");
+            let stub = plan
+                .messages
+                .iter()
+                .find(|message| message.role == Role::System)
+                .expect("stub");
+            assert!(stub.content.contains(name), "{}", stub.content);
+            assert!(
+                stub.content.contains(classification),
+                "{} missing {classification}",
+                stub.content
+            );
+            assert!(
+                stub.content.contains(error),
+                "{} missing {error}",
+                stub.content
+            );
+            assert_eq!(
+                plan.messages.last().unwrap().content,
+                messages.last().unwrap().content
+            );
+        }
+
+        // An invalid-argument failure result is short enough that its stub
+        // alone may not shrink; alongside another saving it is still collapsed.
+        let messages = vec![
+            bash_call("call-invalid", "bad"),
+            tool_result("call-invalid", "error: invalid bash arguments: bad json"),
+            bash_call("call-big", "cat big.log"),
+            tool_result(
+                "call-big",
+                &format!(
+                    "exit code: 0 · elapsed 0.02s\n\n{}",
+                    text_with_tokens(1_500)
+                ),
+            ),
+            tail_filler(),
+        ];
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        assert!(plan.changed);
+        let stub = plan
+            .messages
+            .iter()
+            .find(|message| message.content.contains("trimmed failed tool call"))
+            .expect("invalid-argument stub");
+        assert!(
+            stub.content.contains("invalid tool arguments"),
+            "{}",
+            stub.content
+        );
+        assert!(
+            stub.content.contains("invalid bash arguments: bad json"),
+            "{}",
+            stub.content
+        );
+    }
+
+    #[test]
+    fn oversized_old_tool_results_become_bounded_excerpts_with_archive_pointer() {
+        let large = text_with_tokens(1_500);
+        let content = format!("exit code: 0 · elapsed 0.02s\n\n{large}");
+        let messages = vec![
+            bash_call("call-big", "cat big.log"),
+            tool_result("call-big", &content),
+            tail_filler(),
+        ];
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+
+        assert!(plan.changed);
+        assert_eq!(plan.oversized_results_trimmed, 1);
+        assert_eq!(plan.failed_pairs_collapsed, 0);
+        assert!(plan.after_tokens < plan.before_tokens);
+        let trimmed = plan
+            .messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("call-big"))
+            .expect("tool result preserved with pairing");
+        assert_eq!(trimmed.role, Role::Tool);
+        assert!(
+            trimmed.content.contains("exit code: 0"),
+            "{}",
+            trimmed.content
+        );
+        assert!(trimmed.content.contains(ARCHIVE), "{}", trimmed.content);
+        assert!(
+            trimmed.content.contains("chars trimmed"),
+            "{}",
+            trimmed.content
+        );
+        assert!(trimmed.content.len() < content.len());
+        let head: String = content.chars().take(20).collect();
+        assert!(trimmed.content.contains(&head), "{}", trimmed.content);
+        let tail: String = content
+            .chars()
+            .rev()
+            .take(20)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        assert!(trimmed.content.contains(&tail), "{}", trimmed.content);
+
+        // A successful small result is never rewritten.
+        let small = "exit code: 0 · elapsed 0.01s\n\nok";
+        let messages = vec![
+            bash_call("call-small", "true"),
+            tool_result("call-small", small),
+            tail_filler(),
+        ];
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        assert!(!plan.changed);
+        assert_eq!(plan.messages, messages);
+
+        let idempotent = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        assert!(!idempotent.changed);
+    }
+
+    #[test]
+    fn trim_never_touches_recent_tail_current_turn_or_protected_messages() {
+        let failed_result = "exit code: 4 · elapsed 0.01s\n\nold failure";
+        let large = text_with_tokens(1_500);
+
+        // A failed pair inside the recent tail is protected verbatim.
+        let mut messages = vec![
+            tail_filler(),
+            user("recent"),
+            bash_call("old-fail", "false"),
+            tool_result("old-fail", failed_result),
+        ];
+        let boundary = recent_tail_boundary(&messages, policy().recent_tail_tokens());
+        assert_eq!(boundary, 1, "failed pair should be inside the tail");
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        assert!(!plan.changed, "tail messages are verbatim");
+        assert_eq!(plan.messages, messages);
+
+        // A failed pair outside the tail is still protected inside the current
+        // turn even when the tail boundary would allow trimming it.
+        messages = vec![
+            user("current prompt"),
+            bash_call("current-fail", "false"),
+            tool_result("current-fail", failed_result),
+            tail_filler(),
+        ];
+        let plan = plan_trim(&messages, &policy(), 0, ARCHIVE);
+        assert!(!plan.changed);
+        assert_eq!(plan.messages, messages);
+
+        // Protected roles/content are never rewritten even in the old prefix:
+        // user messages, assistant final replies, harness notes, and skill
+        // contract messages.
+        let harness_note = ChatMessage::text(
+            Role::System,
+            format!("{HARNESS_PREFIX} turn 1 | context 1/2 tokens"),
+        );
+        let skill_contract =
+            user("<brokk-skill>\nname: deploy\nexact command syntax\n</brokk-skill>");
+        let messages = vec![
+            user("old user"),
+            assistant("old assistant final reply"),
+            harness_note.clone(),
+            skill_contract.clone(),
+            bash_call("call-big", "cat big.log"),
+            tool_result(
+                "call-big",
+                &format!("exit code: 0 · elapsed 0.02s\n\n{large}"),
+            ),
+            tail_filler(),
+        ];
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        assert!(plan.changed);
+        assert_eq!(plan.messages[0], messages[0]);
+        assert_eq!(plan.messages[1], messages[1]);
+        assert_eq!(plan.messages[2], harness_note);
+        assert_eq!(plan.messages[3], skill_contract);
+    }
+
+    #[test]
+    fn mixed_tool_call_groups_keep_successful_pairs_adjacent_to_their_call() {
+        let arguments = r#"{"command":"echo hi"}"#;
+        let messages = vec![
+            ChatMessage {
+                role: Role::Assistant,
+                content: "trying two commands".to_string(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "fail".to_string(),
+                        name: "bash".to_string(),
+                        arguments: r#"{"command":"false"}"#.to_string(),
+                    },
+                    ToolCall {
+                        id: "ok".to_string(),
+                        name: "bash".to_string(),
+                        arguments: arguments.to_string(),
+                    },
+                ],
+                tool_call_id: None,
+                attachments: Vec::new(),
+            },
+            tool_result("fail", "exit code: 1 · elapsed 0.01s\n\nnope"),
+            tool_result("ok", "exit code: 0 · elapsed 0.01s\n\nhi"),
+            tail_filler(),
+        ];
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        assert!(plan.changed);
+        assert_eq!(plan.failed_pairs_collapsed, 1);
+        let roles: Vec<Role> = plan.messages.iter().map(|message| message.role).collect();
+        assert_eq!(
+            &roles[..3],
+            &[Role::Assistant, Role::Tool, Role::System],
+            "{:?}",
+            plan.messages
+        );
+        assert_eq!(plan.messages[0].content, "trying two commands");
+        assert_eq!(plan.messages[0].tool_calls.len(), 1);
+        assert_eq!(plan.messages[0].tool_calls[0].id, "ok");
+        assert_eq!(plan.messages[1].tool_call_id.as_deref(), Some("ok"));
+        assert!(plan.messages[2]
+            .content
+            .contains("trimmed failed tool call"));
+    }
+
+    #[test]
+    fn tool_pairs_straddling_the_tail_boundary_are_preserved() {
+        let large = text_with_tokens(1_500);
+        let messages = vec![
+            bash_call("call-big", "cat big.log"),
+            tool_result(
+                "call-big",
+                &format!("exit code: 0 · elapsed 0.02s\n\n{large}"),
+            ),
+            // The newest message is larger than the tail budget; the tail
+            // boundary sits at its index, leaving the pair old and trim-eligible
+            // when no current turn blocks it.
+            user(&text_with_tokens(8_500)),
+        ];
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        assert!(plan.changed);
+
+        // With the boundary cutting between the assistant call and its result,
+        // neither side is rewritten.
+        let messages = vec![
+            user("old"),
+            bash_call("call-big", "cat big.log"),
+            tool_result(
+                "call-big",
+                &format!("exit code: 0 · elapsed 0.02s\n\n{large}"),
+            ),
+        ];
+        let plan = plan_trim(&messages, &policy(), 2, ARCHIVE);
+        assert!(!plan.changed, "a current-turn result protects its call");
+        assert_eq!(plan.messages, messages);
+    }
+}

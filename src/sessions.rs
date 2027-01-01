@@ -346,7 +346,8 @@ fn event_ts(event: &TranscriptEvent) -> &str {
         | TranscriptEvent::ContextEditRejected { ts, .. }
         | TranscriptEvent::ContextEditReverted { ts, .. }
         | TranscriptEvent::ContextRestored { ts, .. }
-        | TranscriptEvent::ContextCompacted { ts, .. } => ts,
+        | TranscriptEvent::ContextCompacted { ts, .. }
+        | TranscriptEvent::ContextTrimmed { ts, .. } => ts,
     }
 }
 

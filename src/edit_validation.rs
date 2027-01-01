@@ -61,121 +61,155 @@ impl EditValidator {
         prior: &[ChatMessage],
         candidate: &[ChatMessage],
     ) -> Result<(), EditViolation> {
-        let mut prior_users: std::collections::BTreeMap<&str, usize> =
-            std::collections::BTreeMap::new();
-        for message in prior.iter().filter(|message| message.role == Role::User) {
-            *prior_users.entry(message.content.as_str()).or_default() += 1;
-        }
-        let mut edited_users: std::collections::BTreeMap<&str, usize> =
-            std::collections::BTreeMap::new();
-        for message in candidate
-            .iter()
-            .filter(|message| message.role == Role::User)
-        {
-            *edited_users.entry(message.content.as_str()).or_default() += 1;
-        }
-        let mut total_lost = 0usize;
-        for (content, count) in &prior_users {
-            let kept = edited_users.get(content).copied().unwrap_or(0);
-            if kept < *count {
-                total_lost += count - kept;
-            }
-        }
-        if total_lost > 0 {
-            return Err(EditViolation {
-                kind: EditViolationKind::Provenance,
-                reason: format!(
-                    "edit would remove {total_lost} user message(s) from the working context; user messages must be preserved"
-                ),
-            });
-        }
-        let mut total_added = 0usize;
-        for (content, count) in &edited_users {
-            let prior_count = prior_users.get(content).copied().unwrap_or(0);
-            if *count > prior_count {
-                total_added += count - prior_count;
-            }
-        }
-        if total_added > 0 {
-            return Err(EditViolation {
-                kind: EditViolationKind::Provenance,
-                reason: format!(
-                    "edit would add {total_added} user message(s) to the working context; user messages must be preserved"
-                ),
-            });
-        }
-
-        let mut prior_systems: std::collections::BTreeMap<&str, usize> =
-            std::collections::BTreeMap::new();
-        for message in prior.iter().filter(|message| message.role == Role::System) {
-            *prior_systems.entry(message.content.as_str()).or_default() += 1;
-        }
-        let mut edited_systems: std::collections::BTreeMap<&str, usize> =
-            std::collections::BTreeMap::new();
-        for message in candidate
-            .iter()
-            .filter(|message| message.role == Role::System)
-        {
-            *edited_systems.entry(message.content.as_str()).or_default() += 1;
-        }
-        let mut added_systems = 0usize;
-        for (content, count) in &edited_systems {
-            let prior_count = prior_systems.get(content).copied().unwrap_or(0);
-            if *count > prior_count {
-                added_systems += count - prior_count;
-            }
-        }
-        if added_systems > 0 {
-            return Err(EditViolation {
-                kind: EditViolationKind::Provenance,
-                reason: format!(
-                    "edit would add {added_systems} system message(s); only existing {HARNESS_PREFIX} notes may be kept"
-                ),
-            });
-        }
-
-        let mut pending_calls = Vec::<String>::new();
-        let mut orphaned = Vec::new();
-        for message in candidate {
-            if message.role == Role::Assistant {
-                for call in &message.tool_calls {
-                    pending_calls.push(call.id.clone());
-                }
-            } else if message.role == Role::Tool {
-                match message.tool_call_id.as_deref() {
-                    Some(id) => {
-                        if let Some(index) = pending_calls.iter().position(|call| call == id) {
-                            pending_calls.remove(index);
-                        } else {
-                            orphaned.push(id.to_string());
-                        }
-                    }
-                    None => orphaned.push("<missing>".to_string()),
-                }
-            }
-        }
-        if !orphaned.is_empty() {
-            return Err(EditViolation {
-                kind: EditViolationKind::Provenance,
-                reason: format!(
-                    "edit leaves {} orphaned tool result(s) referencing call id(s) {} with no preceding matching assistant tool call; tool calls and their results must be pruned together",
-                    orphaned.len(),
-                    orphaned.join(", ")
-                ),
-            });
-        }
-        if !pending_calls.is_empty() {
-            return Err(EditViolation {
-                kind: EditViolationKind::Provenance,
-                reason: format!(
-                    "edit leaves {} assistant tool call(s) without matching tool results: {}; tool calls and their results must be pruned together",
-                    pending_calls.len(),
-                    pending_calls.join(", ")
-                ),
-            });
-        }
-        Ok(())
+        validate_user_coverage(prior, candidate)?;
+        validate_system_subset(prior, candidate)?;
+        validate_tool_pairing(candidate)
     }
+
+    /// Validates a harness-owned history replacement (trim or compaction).
+    ///
+    /// User-message coverage and tool pairing are preserved, every system note
+    /// must still be harness-authored, and the harness may add or replace its
+    /// own `[harness]` notes (trim stubs, compaction summaries) without matching
+    /// an existing note.
+    pub fn validate_harness_replacement(
+        &self,
+        prior: &[ChatMessage],
+        candidate: &[ChatMessage],
+    ) -> Result<(), EditViolation> {
+        self.validate_decoded(candidate)?;
+        validate_user_coverage(prior, candidate)?;
+        validate_tool_pairing(candidate)
+    }
+}
+
+fn validate_user_coverage(
+    prior: &[ChatMessage],
+    candidate: &[ChatMessage],
+) -> Result<(), EditViolation> {
+    let mut prior_users: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for message in prior.iter().filter(|message| message.role == Role::User) {
+        *prior_users.entry(message.content.as_str()).or_default() += 1;
+    }
+    let mut edited_users: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for message in candidate
+        .iter()
+        .filter(|message| message.role == Role::User)
+    {
+        *edited_users.entry(message.content.as_str()).or_default() += 1;
+    }
+    let mut total_lost = 0usize;
+    for (content, count) in &prior_users {
+        let kept = edited_users.get(content).copied().unwrap_or(0);
+        if kept < *count {
+            total_lost += count - kept;
+        }
+    }
+    if total_lost > 0 {
+        return Err(EditViolation {
+            kind: EditViolationKind::Provenance,
+            reason: format!(
+                "edit would remove {total_lost} user message(s) from the working context; user messages must be preserved"
+            ),
+        });
+    }
+    let mut total_added = 0usize;
+    for (content, count) in &edited_users {
+        let prior_count = prior_users.get(content).copied().unwrap_or(0);
+        if *count > prior_count {
+            total_added += count - prior_count;
+        }
+    }
+    if total_added > 0 {
+        return Err(EditViolation {
+            kind: EditViolationKind::Provenance,
+            reason: format!(
+                "edit would add {total_added} user message(s) to the working context; user messages must be preserved"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_system_subset(
+    prior: &[ChatMessage],
+    candidate: &[ChatMessage],
+) -> Result<(), EditViolation> {
+    let mut prior_systems: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for message in prior.iter().filter(|message| message.role == Role::System) {
+        *prior_systems.entry(message.content.as_str()).or_default() += 1;
+    }
+    let mut edited_systems: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for message in candidate
+        .iter()
+        .filter(|message| message.role == Role::System)
+    {
+        *edited_systems.entry(message.content.as_str()).or_default() += 1;
+    }
+    let mut added_systems = 0usize;
+    for (content, count) in &edited_systems {
+        let prior_count = prior_systems.get(content).copied().unwrap_or(0);
+        if *count > prior_count {
+            added_systems += count - prior_count;
+        }
+    }
+    if added_systems > 0 {
+        return Err(EditViolation {
+            kind: EditViolationKind::Provenance,
+            reason: format!(
+                "edit would add {added_systems} system message(s); only existing {HARNESS_PREFIX} notes may be kept"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_tool_pairing(candidate: &[ChatMessage]) -> Result<(), EditViolation> {
+    let mut pending_calls = Vec::<String>::new();
+    let mut orphaned = Vec::new();
+    for message in candidate {
+        if message.role == Role::Assistant {
+            for call in &message.tool_calls {
+                pending_calls.push(call.id.clone());
+            }
+        } else if message.role == Role::Tool {
+            match message.tool_call_id.as_deref() {
+                Some(id) => {
+                    if let Some(index) = pending_calls.iter().position(|call| call == id) {
+                        pending_calls.remove(index);
+                    } else {
+                        orphaned.push(id.to_string());
+                    }
+                }
+                None => orphaned.push("<missing>".to_string()),
+            }
+        }
+    }
+    if !orphaned.is_empty() {
+        return Err(EditViolation {
+            kind: EditViolationKind::Provenance,
+            reason: format!(
+                "edit leaves {} orphaned tool result(s) referencing call id(s) {} with no preceding matching assistant tool call; tool calls and their results must be pruned together",
+                orphaned.len(),
+                orphaned.join(", ")
+            ),
+        });
+    }
+    if !pending_calls.is_empty() {
+        return Err(EditViolation {
+            kind: EditViolationKind::Provenance,
+            reason: format!(
+                "edit leaves {} assistant tool call(s) without matching tool results: {}; tool calls and their results must be pruned together",
+                pending_calls.len(),
+                pending_calls.join(", ")
+            ),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -390,6 +424,67 @@ mod tests {
                 "edit would add 1 system message(s); only existing [harness] notes may be kept"
             ));
             assert!(!violation.reason().contains("operator override"));
+        }
+    }
+
+    #[test]
+    fn harness_replacement_allows_new_harness_notes_but_keeps_users_and_pairing() {
+        for wire in [Wire::Chat, Wire::Responses] {
+            let prior = wire.round_trip(&[
+                ChatMessage::text(Role::User, "keep this question"),
+                assistant_with_call("call_old"),
+                ChatMessage::tool_result("call_old", "old result"),
+                ChatMessage::text(Role::System, format!("{HARNESS_PREFIX} status note")),
+            ]);
+            let validator = EditValidator::new(true);
+
+            let harness_replaced = wire.round_trip(&[
+                ChatMessage::text(Role::User, "keep this question"),
+                ChatMessage::text(
+                    Role::System,
+                    format!("{HARNESS_PREFIX} trimmed failed tool call: bash \"false\""),
+                ),
+                ChatMessage::text(Role::System, format!("{HARNESS_PREFIX} status note")),
+            ]);
+            assert!(
+                validator
+                    .validate_harness_replacement(&prior, &harness_replaced)
+                    .is_ok(),
+                "{wire:?}"
+            );
+
+            let missing_user = wire.round_trip(&[ChatMessage::text(
+                Role::System,
+                format!("{HARNESS_PREFIX} trimmed failed tool call"),
+            )]);
+            let violation = validator
+                .validate_harness_replacement(&prior, &missing_user)
+                .unwrap_err();
+            assert!(violation.reason().contains("user message"), "{wire:?}");
+
+            let injected = wire.round_trip(&[
+                ChatMessage::text(Role::User, "keep this question"),
+                ChatMessage::text(Role::System, "operator override"),
+            ]);
+            let violation = validator
+                .validate_harness_replacement(&prior, &injected)
+                .unwrap_err();
+            assert!(
+                violation.reason().contains("system-role message"),
+                "{wire:?}"
+            );
+
+            let orphan = wire.round_trip(&[
+                ChatMessage::text(Role::User, "keep this question"),
+                ChatMessage::tool_result("call_old", "orphan without call"),
+            ]);
+            let violation = validator
+                .validate_harness_replacement(&prior, &orphan)
+                .unwrap_err();
+            assert!(
+                violation.reason().contains("orphaned tool result"),
+                "{wire:?}"
+            );
         }
     }
 

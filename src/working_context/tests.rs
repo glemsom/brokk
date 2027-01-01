@@ -1769,3 +1769,99 @@ fn planner_saved_len_beyond_history_is_clamped() {
     };
     assert_eq!(new_history, history);
 }
+
+fn token_filler(tokens: usize) -> String {
+    let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
+    let per_line = crate::estimator::estimate_text_tokens(line).max(1);
+    line.repeat(tokens.div_ceil(per_line))
+}
+
+#[test]
+fn trim_archives_before_adopting_stubs_and_records_notice_event_and_files() {
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create_in(root.path()).unwrap();
+    let codec = FakeCodec::chat();
+    let failed_call = assistant_with_call("call_fail");
+    let failed_result = ChatMessage::tool_result(
+        "call_fail",
+        "exit code: 7 · elapsed 0.02s\n\nmake failed with details",
+    );
+    let filler = ChatMessage::text(Role::User, token_filler(8_500));
+    let mut context = working_context(vec![
+        ChatMessage::text(Role::User, "old task"),
+        failed_call,
+        failed_result.clone(),
+        filler.clone(),
+    ]);
+    let policy = crate::context_maintenance::MaintenancePolicy::new(40_000, 75);
+
+    let outcome = context.trim(&session, &codec, &policy, 4, true);
+    let crate::working_context::TrimOutcome::Trimmed {
+        archive,
+        before_tokens,
+        after_tokens,
+        saved_tokens,
+        messages_before,
+        messages_after,
+    } = outcome
+    else {
+        panic!("expected trim, got {outcome:?}");
+    };
+    assert!(saved_tokens > 0);
+    assert_eq!(before_tokens - after_tokens, saved_tokens);
+    assert!(messages_after < messages_before);
+    assert!(archive.exists());
+    let archived: Vec<ChatMessage> =
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&archive).unwrap())
+            .map(|value| {
+                codec
+                    .decode_context(&serde_json::to_vec(&value).unwrap())
+                    .unwrap()
+            })
+            .unwrap();
+    assert!(archived
+        .iter()
+        .any(|message| message.content.contains("make failed with details")));
+
+    let history = context.conversation().snapshot();
+    assert!(history.iter().any(|message| message
+        .content
+        .starts_with("[harness] trimmed failed tool call")));
+    assert!(!history
+        .iter()
+        .any(|message| message.tool_call_id.as_deref() == Some("call_fail")));
+    assert_eq!(
+        history,
+        decode_context_file(&session.context_path(), &codec)
+    );
+    assert_eq!(
+        history,
+        decode_context_file(&session.context_last_good_path(), &codec)
+    );
+
+    let notices = context.take_notices();
+    assert!(
+        matches!(notices.as_slice(), [AgentEvent::Notice(message)] if message.contains("context trimmed"))
+    );
+    assert!(notice_messages(&session)
+        .iter()
+        .any(|message| message.contains("context trimmed")));
+    let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
+    let event: serde_json::Value = transcript
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|line| line["type"] == "context_trimmed")
+        .expect("context_trimmed event");
+    assert_eq!(event["archive"], archive.display().to_string());
+    assert_eq!(event["before_tokens"], before_tokens as u64);
+    assert_eq!(event["after_tokens"], after_tokens as u64);
+    assert_eq!(event["saved_tokens"], saved_tokens as u64);
+
+    let again = context.trim(&session, &codec, &policy, history.len(), true);
+    assert_eq!(again, crate::working_context::TrimOutcome::Unchanged);
+    assert_eq!(context.take_notices(), Vec::new());
+}
+
+fn decode_context_file(path: &std::path::Path, codec: &FakeCodec) -> Vec<ChatMessage> {
+    codec.decode_context(&std::fs::read(path).unwrap()).unwrap()
+}
