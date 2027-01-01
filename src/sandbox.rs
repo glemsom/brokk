@@ -3,9 +3,12 @@
 //! Contract: `docs/architecture.md` — sandbox, SSH agent forwarding, SSH
 //! config shadow, and keyring forwarding sections.
 //!
-//! [`WritablePaths`] is the single source of truth: the same paths feed the
-//! bwrap argv and [`Sandbox::describe_paths`], so the model-facing
-//! description cannot drift from enforcement.
+//! [`WritablePaths`] is the single source of truth for writable roots: the
+//! same paths feed the bwrap argv and [`Sandbox::describe_paths`], so the
+//! model-facing description cannot drift from enforcement. The session's
+//! [`SessionLayout`] supplies the private root that is masked, the read-only
+//! artifact roots exposed at their documented paths, and the control socket
+//! exposed on a non-writable parent.
 //!
 //! Private SSH key material is hidden from the sandbox by a tmpfs over
 //! `$HOME/.ssh` with the non-secret files re-bound over it, because a
@@ -30,6 +33,7 @@ use tokio::process::Command;
 use crate::config::{Config, SandboxConfig};
 use crate::dbus_proxy::{validate_host_bus_address, DbusProxy, DbusProxyHandle};
 use crate::error::{Error, Result};
+use crate::session::SessionLayout;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
@@ -74,7 +78,7 @@ pub const SANDBOX_TMP: &str = "/tmp";
 /// Inside the user namespace, host-root-owned files appear owned by nobody,
 /// and OpenSSH refuses config files it does not own -- every ssh invocation
 /// fails. A user-owned copy of the host configs, materialized under the
-/// session temp dir at sandbox construction and bound read-only here, is the
+/// session directory at sandbox construction and bound read-only here, is the
 /// accepted trade: the copy is a construction-time snapshot (drift during a
 /// session is ignored), and the non-secret files under `~/.ssh` are shadowed
 /// the same way, so `config`, `known_hosts`, and public keys still apply.
@@ -100,7 +104,7 @@ fn host_home(host: &HashMap<OsString, OsString>) -> Option<PathBuf> {
 /// read-only remount so the sockets land on Brokk's own tmpfs.
 const RUN_BROKK_DIR: &str = "/run/brokk";
 
-/// Basename of the shadow copy under the session temp dir.
+/// Basename of the shadow copy under the session directory.
 pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
 
 /// Basename of the shadow copy of the user's non-secret `~/.ssh` files.
@@ -176,15 +180,13 @@ impl std::fmt::Display for Posture {
     }
 }
 
-/// The one writable-path set: workspace, session temp dir, configured extras,
-/// and the host directory behind the sandbox's `/tmp`. Both bwrap argv and the
-/// model-facing description derive from it.
+/// The one writable-path set: workspace, configured extras, and the host
+/// directory behind the sandbox's `/tmp`. Both bwrap argv and the model-facing
+/// description derive from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WritablePaths {
     /// Folder Brokk was launched from; every `bash` call uses it as cwd.
     pub workspace: PathBuf,
-    /// Session temp dir: output logs, socket, transcript.
-    pub session_tmp: PathBuf,
     /// Extra paths the user configured as writable.
     pub extras: Vec<PathBuf>,
     /// Host directory bound writable at [`SANDBOX_TMP`], shared across agents.
@@ -192,40 +194,46 @@ pub struct WritablePaths {
 }
 
 impl WritablePaths {
-    /// Every writable path, workspace and session temp first, then extras. The
-    /// workspace is first because the emitter picks it as the cwd.
+    /// Every writable path: workspace first, then extras, then the shared
+    /// scratch root.
     pub fn all(&self) -> Vec<&Path> {
-        let mut paths = vec![self.workspace.as_path(), self.session_tmp.as_path()];
+        let mut paths = vec![self.workspace.as_path()];
         paths.extend(self.extras.iter().map(PathBuf::as_path));
+        paths.push(self.scratch.as_path());
         paths
     }
 
-    /// The writable bind list: every path shadowed with itself, then the
-    /// [`SANDBOX_TMP`] bind -- the one mount whose source is not its target.
+    /// The writable bind list: the [`SANDBOX_TMP`] bind first, then workspace
+    /// and extras shadowed with themselves. Binding `/tmp` first keeps a
+    /// workspace or extra under `/tmp` visible instead of shadowing it.
     ///
     /// A configured writable path that already *is* `/tmp` keeps its own bind,
     /// so the scratch dir never shadows a directory the user asked for, and the
     /// target is never bound twice.
     pub fn writable_mounts(&self) -> Vec<Mount> {
-        let mut mounts: Vec<Mount> = self
-            .all()
-            .into_iter()
-            .map(|path| Mount {
-                source: path.to_path_buf(),
-                target: path.to_path_buf(),
+        let mut mounts = Vec::new();
+        let mut tmp_mount = None;
+        for path in std::iter::once(&self.workspace).chain(self.extras.iter()) {
+            let mount = Mount {
+                source: path.clone(),
+                target: path.clone(),
                 read_only: false,
-            })
-            .collect();
-        if !mounts
-            .iter()
-            .any(|mount| mount.target == Path::new(SANDBOX_TMP))
-        {
-            mounts.push(Mount {
-                source: self.scratch.clone(),
-                target: PathBuf::from(SANDBOX_TMP),
-                read_only: false,
-            });
+            };
+            if path == Path::new(SANDBOX_TMP) {
+                tmp_mount = Some(mount);
+            } else {
+                mounts.push(mount);
+            }
         }
+        // `/tmp` must be bound before path-identical mounts: a workspace or
+        // extra living under `/tmp` would otherwise be hidden by the scratch
+        // bind emitted after it.
+        let tmp_mount = tmp_mount.unwrap_or_else(|| Mount {
+            source: self.scratch.clone(),
+            target: PathBuf::from(SANDBOX_TMP),
+            read_only: false,
+        });
+        mounts.insert(0, tmp_mount);
         mounts
     }
 
@@ -237,10 +245,7 @@ impl WritablePaths {
     /// [`WritablePaths::writable_mounts`] so enforcement and prose share one
     /// source.
     pub fn describe(&self) -> String {
-        let mut lines = vec![
-            "Writable paths:".to_string(),
-            format!("- session temp: {}", self.session_tmp.display()),
-        ];
+        let mut lines = vec!["Writable paths:".to_string()];
         for extra in &self.extras {
             lines.push(format!("- extra: {}", extra.display()));
         }
@@ -271,6 +276,7 @@ impl BootReport {
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     posture: Posture,
+    layout: SessionLayout,
     writable: WritablePaths,
     share_net: bool,
     brokk_exe: PathBuf,
@@ -301,44 +307,26 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
-    /// Builds a bubblewrap sandbox, failing closed if bwrap or the argv is
-    /// invalid.
-    pub fn new(config: &Config, workspace: &Path, session_tmp: &Path) -> Result<Self> {
-        Self::with_posture(
-            config,
-            workspace,
-            session_tmp,
-            session_tmp,
-            Posture::Bubblewrap,
-        )
+    /// Builds a bubblewrap sandbox from a session layout, failing closed if
+    /// bwrap or the argv is invalid.
+    pub fn new(config: &Config, workspace: &Path, layout: &SessionLayout) -> Result<Self> {
+        Self::with_posture(config, workspace, layout, Posture::Bubblewrap)
     }
 
-    /// Builds a sandbox with an explicit posture. `tmp_source` is the host
-    /// directory behind `/tmp`; it is normally the parent session's scratch dir,
-    /// so concurrent agents share one scratch tree while each agent's temp
-    /// variables point at its own `/tmp/<session-dir-basename>` subdirectory.
+    /// Builds a sandbox with an explicit posture from the session layout.
     ///
     /// `Posture::Unsafe` is selected by `--yolo-unsafe`; it does not require
     /// bwrap, but the startup boot check still verifies the host tools.
     pub fn with_posture(
         config: &Config,
         workspace: &Path,
-        session_tmp: &Path,
-        tmp_source: &Path,
+        layout: &SessionLayout,
         posture: Posture,
     ) -> Result<Self> {
         let brokk_exe = std::env::current_exe()
             .map_err(|source| Error::other(format!("cannot locate brokk executable: {source}")))?;
         let host = std::env::vars_os().collect();
-        Self::build(
-            config,
-            workspace,
-            session_tmp,
-            tmp_source,
-            posture,
-            &brokk_exe,
-            &host,
-        )
+        Self::build(config, workspace, layout, posture, &brokk_exe, &host)
     }
 
     /// Builds a sandbox with an injected Brokk executable path.
@@ -348,42 +336,32 @@ impl Sandbox {
     pub fn with_brokk_exe(
         config: &Config,
         workspace: &Path,
-        session_tmp: &Path,
-        tmp_source: &Path,
+        layout: &SessionLayout,
         posture: Posture,
         brokk_exe: &Path,
     ) -> Result<Self> {
         let host = std::env::vars_os().collect();
-        Self::build(
-            config,
-            workspace,
-            session_tmp,
-            tmp_source,
-            posture,
-            brokk_exe,
-            &host,
-        )
+        Self::build(config, workspace, layout, posture, brokk_exe, &host)
     }
 
     fn build(
         config: &Config,
         workspace: &Path,
-        session_tmp: &Path,
-        tmp_source: &Path,
+        layout: &SessionLayout,
         posture: Posture,
         brokk_exe: &Path,
         host: &HashMap<OsString, OsString>,
     ) -> Result<Self> {
+        let host_ssh_dir = host_home(host).map(|home| home.join(HOST_SSH_DIR));
         Self::build_with_etc_ssh(
             config,
             workspace,
-            session_tmp,
-            tmp_source,
+            layout,
             posture,
             brokk_exe,
             host,
             Path::new(HOST_ETC_SSH_DIR),
-            host_home(host).as_deref(),
+            host_ssh_dir.as_deref(),
         )
     }
 
@@ -393,8 +371,7 @@ impl Sandbox {
     fn build_with_etc_ssh(
         config: &Config,
         workspace: &Path,
-        session_tmp: &Path,
-        tmp_source: &Path,
+        layout: &SessionLayout,
         posture: Posture,
         brokk_exe: &Path,
         host: &HashMap<OsString, OsString>,
@@ -402,26 +379,36 @@ impl Sandbox {
         host_ssh_dir: Option<&Path>,
     ) -> Result<Self> {
         validate_path(workspace, "workspace")?;
-        validate_path(session_tmp, "session temp directory")?;
-        validate_path(tmp_source, "sandbox tmp source directory")?;
+        validate_path(layout.private_dir(), "session directory")?;
+        validate_path(layout.scratch(), "sandbox tmp source directory")?;
+        if layout
+            .private_dir()
+            .file_name()
+            .filter(|name| !name.is_empty())
+            .is_none()
+        {
+            return Err(Error::other(format!(
+                "session directory has no basename for the per-agent temp directory: {}",
+                layout.private_dir().display()
+            )));
+        }
         if !workspace.is_dir() {
             return Err(Error::other(format!(
                 "workspace is not a directory: {}",
                 workspace.display()
             )));
         }
-        std::fs::create_dir_all(session_tmp).map_err(|source| {
-            Error::other(format!(
-                "failed to create session temp directory {}: {source}",
-                session_tmp.display()
-            ))
-        })?;
-        std::fs::create_dir_all(tmp_source).map_err(|source| {
-            Error::other(format!(
-                "failed to create the sandbox tmp source directory {}: {source}",
-                tmp_source.display()
-            ))
-        })?;
+        for dir in std::iter::once(layout.private_dir())
+            .chain(std::iter::once(layout.scratch()))
+            .chain(layout.artifact_dirs().iter().map(PathBuf::as_path))
+        {
+            std::fs::create_dir_all(dir).map_err(|source| {
+                Error::other(format!(
+                    "failed to create session layout directory {}: {source}",
+                    dir.display()
+                ))
+            })?;
+        }
 
         let mut extras = Vec::with_capacity(config.sandbox.extra_writable_paths.len());
         for extra in &config.sandbox.extra_writable_paths {
@@ -459,9 +446,8 @@ impl Sandbox {
 
         let writable = WritablePaths {
             workspace: workspace.to_path_buf(),
-            session_tmp: session_tmp.to_path_buf(),
             extras,
-            scratch: tmp_source.to_path_buf(),
+            scratch: layout.scratch().to_path_buf(),
         };
         // The unsafe posture inherits the host environment naturally; agent
         // and keyring forwarding are sandbox features and never apply there.
@@ -475,13 +461,13 @@ impl Sandbox {
         };
         let keyring_proxy = match &keyring_forward {
             Some(forward) => {
-                let socket_path = next_proxy_socket_path(session_tmp);
+                let socket_path = next_proxy_socket_path(layout.private_dir());
                 let handle = DbusProxy::start(&forward.host_bus_address, &socket_path)?;
                 Some(Arc::new(handle))
             }
             None => None,
         };
-        let tmp_env = prepare_agent_tmp(session_tmp, tmp_source, posture, &writable)?;
+        let tmp_env = prepare_agent_tmp(layout, posture, &writable)?;
         let xdg_env = match posture {
             Posture::Bubblewrap => prepare_xdg_env(&writable, host)?,
             Posture::Unsafe => Vec::new(),
@@ -490,7 +476,7 @@ impl Sandbox {
         {
             Some(target) => match host_ssh_dir {
                 Some(host_ssh_dir) => {
-                    let shadow = create_shadow_ssh(session_tmp, host_ssh_dir)?;
+                    let shadow = create_shadow_ssh(layout.private_dir(), host_ssh_dir)?;
                     (Some(target), shadow_files_in(&shadow))
                 }
                 None => (Some(target), Vec::new()),
@@ -519,12 +505,13 @@ impl Sandbox {
         // silently ship a sandbox where ssh is broken again.
         let ssh_config_shadow = match posture {
             Posture::Bubblewrap if config.sandbox.shadow_ssh_config => {
-                Some(create_shadow_etc_ssh(session_tmp, host_etc_ssh)?)
+                Some(create_shadow_etc_ssh(layout.private_dir(), host_etc_ssh)?)
             }
             _ => None,
         };
         Ok(Self {
             posture,
+            layout: layout.clone(),
             writable,
             share_net,
             brokk_exe: brokk_exe.to_path_buf(),
@@ -588,6 +575,45 @@ impl Sandbox {
 
     pub fn writable(&self) -> &WritablePaths {
         &self.writable
+    }
+
+    /// The session layout the sandbox was built from.
+    pub fn layout(&self) -> &SessionLayout {
+        &self.layout
+    }
+
+    /// The control socket exposed to the sandbox: the layout's default, or an
+    /// explicit [`Sandbox::with_socket_override`] target.
+    fn exposed_socket(&self) -> PathBuf {
+        self.socket_override
+            .clone()
+            .unwrap_or_else(|| self.layout.socket_path())
+    }
+
+    /// Read-only artifact roots and the control socket exposed from the
+    /// otherwise masked private session directory.
+    fn layout_mounts(&self) -> Vec<Mount> {
+        let mut mounts: Vec<Mount> = self
+            .layout
+            .artifact_dirs()
+            .into_iter()
+            .map(|dir| Mount {
+                source: dir.clone(),
+                target: dir,
+                read_only: true,
+            })
+            .collect();
+        let socket = self.exposed_socket();
+        // The socket may be created after sandbox construction (main starts
+        // its ctl server later); each launch derives argv from the live path.
+        if socket.exists() {
+            mounts.push(Mount {
+                source: socket.clone(),
+                target: socket,
+                read_only: true,
+            });
+        }
+        mounts
     }
 
     /// Host directory behind [`SANDBOX_TMP`], for callers that need to read or
@@ -687,12 +713,14 @@ impl Sandbox {
         match self.posture {
             Posture::Bubblewrap => {
                 let mounts = self.bind_mounts();
+                let layout_mounts = self.layout_mounts();
                 bubblewrap_prefix(
                     &self.bash,
                     self.share_net,
                     &self.env,
                     &mounts,
                     self.ssh_dir.as_deref(),
+                    Some((self.layout.private_dir(), &layout_mounts)),
                 )
             }
             Posture::Unsafe => vec!["-lc".into()],
@@ -740,6 +768,7 @@ impl Sandbox {
             });
         }
         mounts.extend(self.writable.writable_mounts());
+        mounts.extend(self.layout_mounts());
         mounts
     }
 
@@ -755,7 +784,7 @@ impl Sandbox {
                 cwd: None,
             },
             // No allowlist here: the host environment is inherited, so only the
-            // session temp dir and a per-sandbox socket override are forced.
+            // private session directory and a per-sandbox socket override are forced.
             Posture::Unsafe => ChildEnv {
                 clear: false,
                 force: self.forced_env(),
@@ -863,7 +892,7 @@ pub(crate) struct KeyringForward {
 
 static NEXT_PROXY_SOCKET: AtomicU64 = AtomicU64::new(1);
 
-/// Unique host-side proxy path under the session temp dir.
+/// Unique host-side proxy path under the private session directory.
 ///
 /// Rebuilds can overlap with a previous proxy whose task is still unwinding,
 /// so each proxy gets its own path; a stale cleanup can never unlink its
@@ -1002,39 +1031,41 @@ fn validate_explicit_agent_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Derives the per-agent in-sandbox temp directory from `session_tmp`'s
+/// Derives the per-agent in-sandbox temp directory from the session root's
 /// basename and creates its host directory eagerly.
 ///
-/// Bubblewrap's per-agent directory lives under `tmp_source` unless a writable
-/// path is exactly `/tmp`, in which case `writable_mounts()` binds host `/tmp`
-/// to itself. Unsafe always uses host `/tmp`.
+/// Bubblewrap's per-agent directory lives under the layout's shared scratch
+/// unless a writable path is exactly `/tmp`, in which case
+/// `writable_mounts()` binds host `/tmp` to itself. Unsafe always uses host
+/// `/tmp`.
 fn prepare_agent_tmp(
-    session_tmp: &Path,
-    tmp_source: &Path,
+    layout: &SessionLayout,
     posture: Posture,
     writable: &WritablePaths,
 ) -> Result<PathBuf> {
-    let name = session_tmp
+    let name = layout
+        .private_dir()
         .file_name()
         .filter(|name| !name.is_empty())
         .ok_or_else(|| {
             Error::other(format!(
-                "session temp directory has no basename for the per-agent temp directory: {}",
-                session_tmp.display()
+                "session directory has no basename for the per-agent temp directory: {}",
+                layout.private_dir().display()
             ))
         })?;
     let in_sandbox = Path::new(SANDBOX_TMP).join(name);
     let host = match posture {
         Posture::Unsafe => Path::new(SANDBOX_TMP).join(name),
         Posture::Bubblewrap => {
-            if writable
-                .all()
-                .iter()
-                .any(|path| *path == Path::new(SANDBOX_TMP))
-            {
+            let tmp_writable = writable.workspace == Path::new(SANDBOX_TMP)
+                || writable
+                    .extras
+                    .iter()
+                    .any(|path| path == Path::new(SANDBOX_TMP));
+            if tmp_writable {
                 Path::new(SANDBOX_TMP).join(name)
             } else {
-                tmp_source.join(name)
+                layout.scratch().join(name)
             }
         }
     };
@@ -1323,7 +1354,7 @@ fn shadow_files_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Creates (or refreshes) the user-owned shadow copy of `/etc/ssh` under the
-/// session temp dir and returns its path.
+/// private session directory and returns its path.
 ///
 /// Only client-side config is copied: host keys (`ssh_host_*key`) are
 /// unreadable and unused by a client. Symlinks are materialized as regular
@@ -1474,6 +1505,7 @@ fn bubblewrap_prefix(
     env: &[(OsString, OsString)],
     mounts: &[Mount],
     hidden_ssh_dir: Option<&Path>,
+    session_exposure: Option<(&Path, &[Mount])>,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
 
@@ -1522,6 +1554,19 @@ fn bubblewrap_prefix(
     // bind onto the read-only root, so binding it inside the now-closed tmpfs
     // would land in the wrong filesystem.
     push_mounts(&mut args, writable_mounts(mounts));
+
+    // The private session root is masked after the writable group so a
+    // configured workspace/extra covering the session path cannot expose it.
+    // Artifact roots and the control socket are re-bound read-only on the
+    // mask, then the mask parent is remounted read-only: the socket stays
+    // connectable but cannot be unlinked or replaced.
+    if let Some((private_root, layout_mounts)) = session_exposure {
+        push(&mut args, "--tmpfs");
+        push(&mut args, private_root);
+        push_mounts(&mut args, layout_mounts);
+        push(&mut args, "--remount-ro");
+        push(&mut args, private_root);
+    }
 
     push(&mut args, "--unshare-all");
     if share_net {
@@ -1610,10 +1655,17 @@ fn writable_mounts(mounts: &[Mount]) -> impl Iterator<Item = &Mount> {
 
 /// Every `bash` call runs in the workspace; no other mount is a cwd.
 fn writable_cwd(mounts: &[Mount]) -> &Path {
-    let workspace = writable_mounts(mounts).next().expect(
+    let mut writable = writable_mounts(mounts);
+    let first = writable.next().expect(
         "the writable set always contains the workspace; a sandbox without it would not launch",
     );
-    &workspace.target
+    if first.target != Path::new(SANDBOX_TMP) {
+        return &first.target;
+    }
+    writable
+        .find(|mount| mount.target != Path::new(SANDBOX_TMP))
+        .map(|mount| mount.target.as_path())
+        .unwrap_or(&first.target)
 }
 
 fn push_mount(args: &mut Vec<OsString>, mount: &Mount) {

@@ -288,13 +288,14 @@ impl SubagentManager {
         // own session: the main agent and its subagents hand files to each other
         // through one tree. The subagent's `$TMPDIR` is its own
         // `/tmp/<session-dir-basename>` subdirectory within that shared mount
-        // (a convention, not isolation), while its session dir still holds its
-        // transcript, socket, and context file.
+        // (a convention, not isolation), while its private session root stays
+        // masked from the sandbox.
+        let layout =
+            session.layout_with_scratch(&self.params.parent_session_dir.join(TMP_DIR_NAME));
         let sandbox = Sandbox::with_posture(
             &config,
             &self.params.workspace,
-            session.dir(),
-            &self.params.parent_session_dir.join(TMP_DIR_NAME),
+            &layout,
             self.params.posture,
         )
         .and_then(|sandbox| sandbox.with_socket_override(&session.socket_path()))

@@ -1881,8 +1881,7 @@ impl App {
             match Sandbox::with_posture(
                 &config,
                 &self.deps.workspace,
-                self.deps.session.dir(),
-                &self.deps.session.tmp_dir(),
+                self.deps.session.layout(),
                 posture,
             ) {
                 Ok(sandbox) => Some(sandbox),

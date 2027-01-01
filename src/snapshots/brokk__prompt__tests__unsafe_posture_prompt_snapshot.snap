@@ -29,7 +29,6 @@ say what is done, what is not, and the next step.
 ## Security
 
 Writable paths:
-- session temp: /home/user/.local/state/brokk/sessions/0193b0c4
 - extra: /home/user/shared
 - scratch: /tmp
 

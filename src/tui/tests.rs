@@ -47,8 +47,7 @@ fn fixed_deps() -> TuiDeps {
     let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
         &config,
         &workspace,
-        session.dir(),
-        &session.tmp_dir(),
+        session.layout(),
         crate::sandbox::Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )
@@ -126,8 +125,7 @@ fn app_with_fixture_skill() -> App {
     let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
         &config,
         &workspace,
-        session.dir(),
-        &session.tmp_dir(),
+        session.layout(),
         crate::sandbox::Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )
@@ -177,8 +175,7 @@ fn app_with_override_skill() -> App {
     let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
         &config,
         &workspace,
-        session.dir(),
-        &session.tmp_dir(),
+        session.layout(),
         crate::sandbox::Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )
@@ -10393,6 +10390,24 @@ fn saved_extras_rebuild_the_sandbox_and_system_prompt() {
         .into_iter()
         .map(PathBuf::from)
         .collect();
+    assert_eq!(
+        app.deps.sandbox.layout(),
+        app.deps.session.layout(),
+        "the rebuilt sandbox must consume the session layout"
+    );
+    for mount in app.deps.sandbox.writable().writable_mounts() {
+        for private in [
+            app.deps.session.dir().to_path_buf(),
+            app.deps.session.transcript_path(),
+            app.deps.session.context_path(),
+            app.deps.session.socket_path(),
+        ] {
+            assert!(
+                mount.source != private && mount.target != private,
+                "the rebuilt sandbox mounts private session state writable: {mount:?}"
+            );
+        }
+    }
     let trust = app.active_trust();
     assert_eq!(
         trust.writable_paths, expected_writable,
@@ -11096,8 +11111,7 @@ async fn settings_save_mcp_rebuild_queues_catalog_update_note_and_contains_refre
     let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
         &config,
         &workspace,
-        session.dir(),
-        &session.tmp_dir(),
+        session.layout(),
         crate::sandbox::Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )

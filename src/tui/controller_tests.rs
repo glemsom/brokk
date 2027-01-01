@@ -16,8 +16,7 @@ fn deps() -> (TuiDeps, PathBuf) {
     let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
         &config,
         &workspace,
-        session.dir(),
-        &session.tmp_dir(),
+        session.layout(),
         crate::sandbox::Posture::Bubblewrap,
         &std::env::current_exe().unwrap(),
     )

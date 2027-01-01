@@ -286,9 +286,6 @@ mod tests {
     fn fixture() -> PromptContext {
         let writable = WritablePaths {
             workspace: std::path::PathBuf::from("/home/user/project"),
-            session_tmp: std::path::PathBuf::from(
-                "/home/user/.local/state/brokk/sessions/0193b0c4",
-            ),
             extras: vec![std::path::PathBuf::from("/home/user/shared")],
             scratch: std::path::PathBuf::from("/home/user/.local/state/brokk/scratch"),
         };
@@ -686,8 +683,8 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("- session temp: /home/user/.local/state/brokk/sessions/0193b0c4"),
-            "{text}"
+            !text.contains("- session temp:"),
+            "the private session directory is not a writable root: {text}"
         );
         assert!(text.contains("- extra: /home/user/shared"), "{text}");
         assert!(text.contains("- scratch: /tmp"), "{text}");

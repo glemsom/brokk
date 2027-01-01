@@ -744,13 +744,7 @@ fn run(cli: Cli) -> ExitCode {
     // the runtime must already exist and be entered here.
     let sandbox = {
         let _runtime = runtime.enter();
-        match Sandbox::with_posture(
-            &config,
-            &workspace,
-            session.dir(),
-            &session.tmp_dir(),
-            posture,
-        ) {
+        match Sandbox::with_posture(&config, &workspace, session.layout(), posture) {
             Ok(sandbox) => sandbox,
             Err(error) => {
                 eprintln!("brokk: startup aborted: {error}");
