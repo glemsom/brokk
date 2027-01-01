@@ -169,8 +169,7 @@ pub struct TrustInfo {
     /// Configured/active MCP servers with provenance, last-probed
     /// availability, and shadowed-workspace markers. Empty hides the card.
     pub mcp_servers: Vec<McpTrustEntry>,
-    /// Writable paths in effect for the sandbox (workspace, session temp,
-    /// extras).
+    /// Writable paths in effect for the sandbox (workspace, scratch, extras).
     pub writable_paths: Vec<PathBuf>,
     /// Active-tab telemetry, provenance, and invoked skills.
     pub telemetry: TabTelemetry,
@@ -214,9 +213,9 @@ impl TrustInfo {
             return "bash runs with your privileges and full filesystem access. Network: shared / unfiltered.";
         }
         if self.keyring_forwarding {
-            "Filesystem: workspace + session temp writable. Network: shared / unfiltered. Keyring: Secret Service proxied."
+            "Filesystem: workspace + /tmp scratch writable. Network: shared / unfiltered. Keyring: Secret Service proxied."
         } else {
-            "Filesystem: workspace + session temp writable. Network: shared / unfiltered."
+            "Filesystem: workspace + /tmp scratch writable. Network: shared / unfiltered."
         }
     }
 

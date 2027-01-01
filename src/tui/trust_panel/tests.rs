@@ -213,7 +213,7 @@ fn posture_line_names_ssh_agent_only_when_forwarding_is_active() {
 
 #[test]
 fn posture_line_names_keyring_forwarding_accurately_and_unsafe_never_claims_it() {
-    let base = "Filesystem: workspace + session temp writable. Network: shared / unfiltered.";
+    let base = "Filesystem: workspace + /tmp scratch writable. Network: shared / unfiltered.";
     let mut ssh_only = populated();
     ssh_only.ssh_forwarding = true;
     assert_eq!(ssh_only.posture_description(), base);

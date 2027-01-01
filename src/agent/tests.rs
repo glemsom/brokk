@@ -52,15 +52,8 @@ impl Harness {
             ..Default::default()
         };
         let exe = std::env::current_exe().unwrap();
-        let sandbox = Sandbox::with_brokk_exe(
-            &config,
-            &workspace,
-            session.dir(),
-            &session.tmp_dir(),
-            posture,
-            &exe,
-        )
-        .unwrap();
+        let sandbox =
+            Sandbox::with_brokk_exe(&config, &workspace, session.layout(), posture, &exe).unwrap();
         Self {
             _tmp: tmp,
             workspace,

@@ -1380,8 +1380,7 @@ mod tests {
             let sandbox = Sandbox::with_brokk_exe(
                 &config,
                 &workspace,
-                session.dir(),
-                &session.tmp_dir(),
+                session.layout(),
                 Posture::Unsafe,
                 &exe,
             )

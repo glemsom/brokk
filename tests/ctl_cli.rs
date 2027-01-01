@@ -410,8 +410,7 @@ impl SkillFixture {
         let sandbox = Sandbox::with_brokk_exe(
             &config,
             &self.workspace,
-            self.session.dir(),
-            &self.session.tmp_dir(),
+            self.session.layout(),
             Posture::Unsafe,
             &std::env::current_exe().unwrap(),
         )
