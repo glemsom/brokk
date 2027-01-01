@@ -2126,6 +2126,122 @@ fn codec_switch_reserialization_leaves_persisted_maintenance_state_intact() {
     );
 }
 
+#[test]
+fn archive_writes_refuse_symlink_and_non_regular_targets_and_create_owner_only() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let codec = FakeCodec::chat();
+    let history = vec![ChatMessage::text(Role::User, "archive me")];
+
+    let victim = tmp.path().join("victim");
+    std::fs::write(&victim, b"victim archive\n").unwrap();
+    let symlinked = session.context_archive_path("symlink");
+    symlink(&victim, &symlinked).unwrap();
+    assert!(write_archive_at(&symlinked, &history, &codec).is_err());
+    assert_eq!(std::fs::read(&victim).unwrap(), b"victim archive\n");
+    assert!(std::fs::symlink_metadata(&symlinked)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    let directory = session.context_archive_path("directory");
+    std::fs::create_dir(&directory).unwrap();
+    assert!(write_archive_at(&directory, &history, &codec).is_err());
+    assert!(directory.is_dir());
+
+    let written = session.context_archive_path("written");
+    write_archive_at(&written, &history, &codec).unwrap();
+    let mode = std::fs::symlink_metadata(&written)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let temp_artifacts: Vec<_> = std::fs::read_dir(session.dir())
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(".tmp-"))
+        })
+        .collect();
+    assert!(temp_artifacts.is_empty(), "{temp_artifacts:?}");
+}
+
+#[test]
+fn restore_optional_file_refuses_symlink_targets() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let victim = tmp.path().join("victim");
+    std::fs::write(&victim, b"victim restore\n").unwrap();
+    let target = tmp.path().join("context.json");
+    symlink(&victim, &target).unwrap();
+
+    restore_optional_file(target.clone(), Some(b"restored bytes".to_vec()));
+
+    assert_eq!(std::fs::read(&victim).unwrap(), b"victim restore\n");
+    assert!(std::fs::symlink_metadata(&target)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[test]
+fn rollback_restores_state_files_owner_only_and_removes_new_archives() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let codec = FakeCodec::chat();
+    let history = vec![
+        ChatMessage::text(Role::User, "before"),
+        ChatMessage::text(Role::Assistant, "answer"),
+    ];
+    let mut context = working_context(&session, history.clone());
+    context.sync();
+    let pre_working = std::fs::read(session.context_path()).unwrap();
+    let pre_last_good = std::fs::read(session.context_last_good_path()).unwrap();
+
+    context.begin_maintenance_pass();
+    let archive = session.context_archive_path("during-pass");
+    write_archive_at(&archive, &history, &codec).unwrap();
+    context.append_user_message("adopted");
+    context.sync();
+    assert_ne!(std::fs::read(session.context_path()).unwrap(), pre_working);
+
+    context.rollback_maintenance_pass();
+
+    assert_eq!(std::fs::read(session.context_path()).unwrap(), pre_working);
+    assert_eq!(
+        std::fs::read(session.context_last_good_path()).unwrap(),
+        pre_last_good
+    );
+    assert!(!archive.exists());
+    for path in [session.context_path(), session.context_last_good_path()] {
+        let mode = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "{}", path.display());
+    }
+    let temp_artifacts: Vec<_> = std::fs::read_dir(session.dir())
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(".tmp-"))
+        })
+        .collect();
+    assert!(temp_artifacts.is_empty(), "{temp_artifacts:?}");
+}
+
 fn decode_context_file(path: &std::path::Path, codec: &FakeCodec) -> Vec<ChatMessage> {
     codec.decode_context(&std::fs::read(path).unwrap()).unwrap()
 }
