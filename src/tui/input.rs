@@ -815,6 +815,7 @@ impl App {
                 let attachments = self.attachments.take_all();
                 self.input.autocomplete.close();
                 if !text.trim().is_empty() || !attachments.is_empty() {
+                    self.composer.record_submit(&text);
                     self.enqueue_message(text, attachments);
                 }
                 None
@@ -973,6 +974,7 @@ impl App {
     }
 
     fn apply_submit(&mut self, text: String) -> Command {
+        self.composer.record_submit(&text);
         self.input.autocomplete.close();
         if self.active_tab() == 0 && is_compact_command(&text) {
             return Command::Compact;

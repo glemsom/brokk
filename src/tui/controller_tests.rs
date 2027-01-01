@@ -44,6 +44,7 @@ fn deps() -> (TuiDeps, PathBuf) {
         mcp_manager: None,
         mcp_catalog_updates: None,
         config_path: Some(config_path.clone()),
+        resume: false,
     };
     (deps, config_path)
 }

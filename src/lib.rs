@@ -20,6 +20,7 @@ pub mod mcp;
 pub mod meter;
 pub mod pricing;
 pub mod prompt;
+pub mod prompt_history;
 pub mod provenance;
 pub mod provider;
 pub mod sandbox;

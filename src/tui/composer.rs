@@ -4,6 +4,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::Style;
 use tui_textarea::{CursorMove, CursorRenderMode, Input, TextArea, WrapMode};
 
+use crate::prompt_history::PromptHistory;
+
 use super::theme;
 
 /// What the composer did with a key press.
@@ -17,6 +19,13 @@ pub enum ComposerAction {
 
 pub struct Composer {
     textarea: TextArea<'static>,
+    /// Persisted prompt history, oldest first; recorded on every submit.
+    history: PromptHistory,
+    /// Recall cursor: `0` is the fresh draft, negative values walk entries
+    /// toward the oldest (`-1` is the newest entry).
+    recall_index: isize,
+    /// Composer text captured when a recall began, restored on the way back.
+    recall_draft: Option<String>,
 }
 
 impl Composer {
@@ -26,6 +35,18 @@ impl Composer {
 
     /// Creates the composer with the brand style and placeholder.
     pub fn new() -> Self {
+        Self::with_history(PromptHistory::default())
+    }
+
+    /// Creates the composer against a loaded history (App startup).
+    pub fn with_history(history: PromptHistory) -> Self {
+        let mut composer = Self::blank();
+        composer.history = history;
+        composer
+    }
+
+    /// A fresh, styled textarea: cursor at offset 0, empty buffer.
+    fn blank_textarea() -> TextArea<'static> {
         let mut textarea = TextArea::default();
         textarea.set_placeholder_text(" Ask Brokk anything…");
         textarea.set_placeholder_style(theme::muted());
@@ -35,25 +56,53 @@ impl Composer {
         // Typing past the right edge wraps onto a new row instead of scrolling
         // the line sideways, so the text stays anchored at the left border.
         textarea.set_wrap_mode(WrapMode::WordOrGlyph);
-        Self { textarea }
+        textarea
+    }
+
+    fn blank() -> Self {
+        let mut textarea = Self::blank_textarea();
+        textarea.move_cursor(CursorMove::Top);
+        textarea.move_cursor(CursorMove::Head);
+        Self {
+            textarea,
+            history: PromptHistory::default(),
+            recall_index: 0,
+            recall_draft: None,
+        }
     }
 
     /// Creates a composer pre-filled with text (tests, history recall).
+    ///
+    /// The cursor lands at the buffer start; tests that need it elsewhere move
+    /// it explicitly, since `insert_str` leaves a freshly built textarea alone.
     pub fn with_text(text: &str) -> Self {
         let mut composer = Self::new();
         composer.textarea.insert_str(text);
         composer
     }
 
+    /// Creates a composer pre-filled with text against `entries` as history
+    /// (tests that exercise recall without touching the file).
+    #[cfg(test)]
+    pub fn for_recall_test(text: &str, entries: Vec<String>) -> Self {
+        let mut composer = Self::with_text(text);
+        composer.recall_index = 0;
+        composer.recall_draft = None;
+        composer.history = PromptHistory::for_test(entries);
+        composer
+    }
+
     /// Replaces the composer contents (skill picker completion).
     pub fn set_text(&mut self, text: &str) {
-        self.textarea = Self::new().textarea;
+        self.textarea = Self::blank_textarea();
         self.textarea.insert_str(text);
     }
 
     /// Handles one key event.
     ///
     /// Shift+Enter inserts a newline; Enter submits and clears the composer.
+    /// Up/Down walk prompt history only at the buffer boundary (cursor at the
+    /// first/last position); elsewhere they move the textarea cursor.
     pub fn handle_key(&mut self, key: KeyEvent) -> ComposerAction {
         if key.kind == KeyEventKind::Release {
             return ComposerAction::Handled;
@@ -67,8 +116,118 @@ impl Composer {
             return ComposerAction::Submit(self.take_text());
         }
 
+        if key.code == KeyCode::Up && self.at_buffer_start() {
+            self.recall_older();
+            return ComposerAction::Handled;
+        }
+        if key.code == KeyCode::Down && self.at_buffer_end() {
+            self.recall_newer();
+            return ComposerAction::Handled;
+        }
+
         self.textarea.input(Input::from(key));
         ComposerAction::Handled
+    }
+
+    /// Whether the cursor sits at buffer offset 0 (first line, column 0).
+    fn at_buffer_start(&self) -> bool {
+        let (row, column) = self.textarea.cursor();
+        row == 0 && column == 0
+    }
+
+    /// Whether the cursor sits at the end of the last line.
+    fn at_buffer_end(&self) -> bool {
+        let (row, column) = self.textarea.cursor();
+        let last_row = self.textarea.lines().len().saturating_sub(1);
+        let last_column = self
+            .textarea
+            .lines()
+            .last()
+            .map(|line| line.chars().count())
+            .unwrap_or(0);
+        row == last_row && column == last_column
+    }
+
+    /// Steps toward the oldest entry; refuses to jump over mid-recall edits
+    /// (text that differs from the entry currently displayed).
+    fn recall_older(&mut self) {
+        let Some(oldest_index) = self.oldest_index() else {
+            return;
+        };
+        if self.recall_index <= oldest_index {
+            return;
+        }
+        if self.recall_index < 0 && self.text_modified_during_recall() {
+            return;
+        }
+        if self.recall_index == 0 {
+            self.recall_draft = Some(self.text());
+        }
+        self.recall_index -= 1;
+        let picked = self.entry_at(self.recall_index).map(str::to_string);
+        if let Some(entry) = picked {
+            self.set_recall_text(&entry);
+        }
+    }
+
+    /// Steps toward the newest entry / draft; from `-1` the draft returns
+    /// verbatim and is cleared.
+    fn recall_newer(&mut self) {
+        if self.recall_index >= 0 {
+            return;
+        }
+        self.recall_index += 1;
+        if self.recall_index < 0 {
+            if let Some(entry) = self.entry_at(self.recall_index).map(str::to_string) {
+                self.set_recall_text(&entry);
+            }
+            return;
+        }
+        if let Some(draft) = self.recall_draft.take() {
+            self.set_recall_text(&draft);
+        }
+    }
+
+    /// The index of the oldest entry (`-(len)`), or `None` when empty.
+    fn oldest_index(&self) -> Option<isize> {
+        if self.history.entries().is_empty() {
+            None
+        } else {
+            Some(-(self.history.entries().len() as isize))
+        }
+    }
+
+    /// The entry at recall `index`: `-1` is the newest, `-len` the oldest.
+    fn entry_at(&self, index: isize) -> Option<&str> {
+        // index -1 is the newest entry, -len the oldest.
+        let offset = index.checked_neg()?;
+        let start = self.history.entries().len().checked_sub(offset as usize)?;
+        let entry = self.history.entries().get(start)?;
+        Some(entry)
+    }
+
+    /// Whether the composer text differs from the entry currently displayed,
+    /// meaning the user edited mid-recall.
+    fn text_modified_during_recall(&self) -> bool {
+        self.entry_at(self.recall_index) != Some(self.text().as_str())
+    }
+
+    fn set_recall_text(&mut self, text: &str) {
+        self.textarea = Self::blank_textarea();
+        self.textarea.insert_str(text);
+    }
+
+    /// Records `text` in history and resets the recall cursor, called by the
+    /// owner after every submit (queued prompts bypass `handle_key`).
+    pub fn record_submit(&mut self, text: &str) {
+        self.recall_index = 0;
+        self.recall_draft = None;
+        if text.is_empty() {
+            return;
+        }
+        if let Err(error) = self.history.record(text) {
+            tracing::warn!(%error, "prompt history write failed");
+        }
     }
 
     pub fn insert_text(&mut self, text: &str) {
@@ -111,7 +270,9 @@ impl Composer {
 
     pub fn take_text(&mut self) -> String {
         let text = self.text();
-        self.textarea = Self::new().textarea;
+        self.textarea = Self::blank_textarea();
+        self.recall_index = 0;
+        self.recall_draft = None;
         text
     }
 
@@ -143,6 +304,15 @@ impl Composer {
     pub fn textarea(&self) -> &TextArea<'static> {
         &self.textarea
     }
+}
+
+/// The composer used by the shell: recall walks the process-global history.
+///
+/// `App::new` builds the shell composer through this function; tests build
+/// composers with `for_recall_test` so the user's history file stays out of
+/// assertions.
+pub(crate) fn for_app() -> Composer {
+    Composer::with_history(PromptHistory::load())
 }
 
 impl Default for Composer {
@@ -277,6 +447,74 @@ mod tests {
         composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
         composer.handle_key(key(KeyCode::End, KeyModifiers::NONE));
         assert_eq!(composer.line_before_cursor(), "first");
+    }
+
+    #[test]
+    fn up_at_offset_zero_recalls_the_newest_entry() {
+        let mut composer = Composer::for_recall_test("", vec!["older".into(), "newest".into()]);
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "newest");
+    }
+
+    #[test]
+    fn up_mid_buffer_moves_the_cursor_instead_of_recalling() {
+        let mut composer = Composer::with_text("first line");
+        composer.history = PromptHistory::for_test(vec!["older".into(), "newest".into()]);
+        composer.textarea.move_cursor(CursorMove::Head);
+        composer.textarea.move_cursor(CursorMove::Forward);
+
+        let action = composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        assert_eq!(action, ComposerAction::Handled);
+        assert_eq!(composer.text(), "first line");
+        assert_eq!(composer.cursor(), (0, 1));
+    }
+
+    #[test]
+    fn an_edited_recall_refuses_the_next_up_step() {
+        let mut composer = Composer::for_recall_test("", vec!["older".into(), "newest".into()]);
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        composer.textarea.insert_char(' ');
+        type_text(&mut composer, "edited");
+        assert_eq!(composer.text(), "newest edited");
+
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "newest edited");
+    }
+
+    #[test]
+    fn down_from_the_newest_entry_restores_the_draft_verbatim() {
+        let mut composer = Composer::for_recall_test("my draft", vec!["newest".into()]);
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+        composer.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "my draft");
+    }
+
+    #[test]
+    fn down_mid_buffer_moves_the_cursor_instead_of_recalling() {
+        let mut composer = Composer::with_text("my draft");
+        composer.history = PromptHistory::for_test(vec!["newest".into()]);
+        composer.textarea.move_cursor(CursorMove::Head);
+        composer.textarea.move_cursor(CursorMove::Forward);
+
+        let action = composer.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+
+        assert_eq!(action, ComposerAction::Handled);
+        assert_eq!(composer.text(), "my draft");
+    }
+
+    #[test]
+    fn up_and_down_walk_multiline_text_between_boundaries() {
+        let mut composer = Composer::for_recall_test("one\ntwo\nthree", vec![]);
+        composer.handle_key(key(KeyCode::End, KeyModifiers::NONE));
+        composer.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+
+        assert_eq!(composer.text(), "one\ntwo\nthree");
+        assert_eq!(composer.cursor(), (1, 3));
     }
 
     #[test]

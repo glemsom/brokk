@@ -648,6 +648,7 @@ mod tests {
             mcp_manager: None,
             mcp_catalog_updates: None,
             config_path: None,
+            resume: false,
         }
     }
 

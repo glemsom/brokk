@@ -22,7 +22,8 @@ fn help_lists_the_launch_flags() {
         .success()
         .stdout(predicate::str::contains("--yolo-unsafe"))
         .stdout(predicate::str::contains("--ssh-agent"))
-        .stdout(predicate::str::contains("--config"));
+        .stdout(predicate::str::contains("--config"))
+        .stdout(predicate::str::contains("--resume"));
 }
 
 #[test]
@@ -51,4 +52,67 @@ fn malformed_config_exits_with_an_error() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("invalid config"));
+}
+
+/// A selector that matches nothing is a launch error, not a silent new session.
+#[test]
+fn resume_with_an_unknown_selector_exits_cleanly_with_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+
+    Command::cargo_bin("brokk")
+        .unwrap()
+        .arg("--resume")
+        .arg("nonexistent-selector")
+        .env("XDG_STATE_HOME", &state)
+        .env_remove("BROKK_CONFIG")
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("session not found"));
+}
+
+#[test]
+fn resume_with_a_recorded_selector_opens_that_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let root = state.join("brokk").join("sessions");
+    let session = brokk::session::Session::create_in(&root).unwrap();
+    session
+        .record(&brokk::session::TranscriptEvent::user_message("hello"))
+        .unwrap();
+
+    Command::cargo_bin("brokk")
+        .unwrap()
+        .arg("--resume")
+        .arg(session.id().to_string())
+        .env("XDG_STATE_HOME", &state)
+        .env_remove("BROKK_CONFIG")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("not a TTY"))
+        .stderr(predicate::str::is_empty());
+}
+
+/// A session directory selector opens the session it names.
+#[test]
+fn resume_with_a_session_directory_opens_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let root = state.join("brokk").join("sessions");
+    let session = brokk::session::Session::create_in(&root).unwrap();
+    session
+        .record(&brokk::session::TranscriptEvent::user_message("hello"))
+        .unwrap();
+
+    Command::cargo_bin("brokk")
+        .unwrap()
+        .arg("--resume")
+        .arg(session.dir())
+        .env("XDG_STATE_HOME", &state)
+        .env_remove("BROKK_CONFIG")
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
 }

@@ -194,7 +194,7 @@ Key points:
 ## Command line
 
 ```text
-brokk [--yolo-unsafe] [--config PATH] [--ssh-agent]
+brokk [--yolo-unsafe] [--config PATH] [--ssh-agent] [--resume [SELECTOR]]
 brokk ctl <method> [args...]
 brokk mcp list [--server <name>]
 brokk mcp describe <server> [tool]
@@ -212,10 +212,15 @@ brokk sessions verify <session>
 - `brokk ctl --list` and `brokk ctl --help` document the escape-hatch methods.
 - `brokk mcp --list` and `brokk mcp --help` document the MCP bridge commands
   and exit codes.
+- `--resume` reopens a recorded session: bare `--resume` picks the most
+  recent one, `--resume <selector>` resolves a session directory, full UUID,
+  or unique prefix (ambiguous prefixes are an error). The TUI replays the
+  session transcript (the last 200 events) so the conversation is visible
+  before the next prompt, and the first turn continues the persisted working
+  context (see [Working context and compaction](#working-context-and-compaction)).
+  A session whose control socket is still live cannot be resumed.
 - `brokk sessions` is read-only: it lists, shows, and verifies recorded
-  sessions and does not resume one. Launching `brokk` currently always creates
-  a new session; resume loading is a runtime behavior only (see
-  [Working context and compaction](#working-context-and-compaction)).
+  sessions; `--resume` is the launch path that reopens one.
 
 ## Using the TUI
 
@@ -247,6 +252,7 @@ model-facing context keep the full-word labels (`user`, `workspace, untrusted`).
 |---|---|
 | `Enter` | Send the prompt (queues it if the tab is busy) |
 | `Shift+Enter` | Insert a newline in the composer |
+| `↑` / `↓` at buffer start/end | Recall previous / next submitted prompt |
 | `Esc` | Interrupt a running turn or compaction; close/dismiss overlays, hover, or transcript focus |
 | `Ctrl+C` | Quit |
 | `Ctrl+S` / `F2` | Open settings (`Ctrl+S` saves while open) |
@@ -336,12 +342,12 @@ asked to manage its transcript; the session's private state is not writable
 from the sandbox, and editing `context.json` on disk while a runtime is active
 does not change the model's context and is overwritten on the next sync.
 
-**Session resume status:** user-facing resume is not implemented yet. The CLI
-currently always creates a new session; there is no `--resume` flag, TUI
-transcript replay, or resume picker. `brokk sessions list|show|verify` only
-inspects and verifies recorded sessions. Runtime resume loading/validation is
-supported when an existing session is opened programmatically (the library
-runtime path):
+**Session resume:** `brokk --resume [SELECTOR]` opens an existing session
+directory (`Session::open`), replays its transcript into the TUI before the
+first draw, and continues the persisted working context on the first turn.
+`brokk sessions list|show|verify` remains read-only inspection. The runtime
+resume loading/validation contract (`Session::open` +
+`WorkingContext::load_initial_if_needed`):
 
 - A valid persisted history is loaded and validated once while preserving the
   current prompt. User messages, harness-authored `[harness]` system notes,
@@ -359,6 +365,14 @@ runtime path):
   backoff survives reopening a session programmatically under the same provider
   identity; a provider, wire-format, model, or base-URL change resets the old
   token units and calibration.
+
+**Prompt history:** submitted prompts are recorded in
+`$XDG_STATE_HOME/brokk/prompt-history.jsonl` (JSON Lines, owner-only, capped
+at the 50 newest entries, adjacent duplicates skipped). In the composer,
+`↑` at the start of the buffer recalls the previous prompt and `↓` steps
+forward, restoring the edited draft when you step past the newest entry;
+`↑`/`↓` elsewhere move the cursor through multiline text. Recalled entries
+are editable before resubmission.
 
 At each provider-round boundary, when the projected next request reaches the
 configured smart-zone percentage of `context_window` (default 75%), Brokk runs

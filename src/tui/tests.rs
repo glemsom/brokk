@@ -9,7 +9,7 @@ use crossterm::event::{
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::Color;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use tempfile::TempDir;
 use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
@@ -75,6 +75,129 @@ fn fixed_deps() -> TuiDeps {
         mcp_manager: None,
         mcp_catalog_updates: None,
         config_path: None,
+        resume: false,
+    }
+}
+
+/// A resumed startup replays the session transcript instead of the welcome text.
+#[test]
+fn a_resumed_startup_replays_the_session_transcript_onto_the_main_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let session = crate::session::Session::create_in(&root.join("sessions")).unwrap();
+    session
+        .record(&crate::session::TranscriptEvent::user_message(
+            "what ran here?",
+        ))
+        .unwrap();
+    session
+        .record(&crate::session::TranscriptEvent::assistant_message(
+            "`pwd` did.",
+        ))
+        .unwrap();
+    session
+        .record(&crate::session::TranscriptEvent::tool_call(
+            "call_1", "pwd", "", 30,
+        ))
+        .unwrap();
+    session
+        .record(&crate::session::TranscriptEvent::tool_result(
+            "call_1",
+            Some(0),
+            "ok\n\n/work",
+            true,
+            None,
+            5,
+            1,
+            false,
+            0.1,
+        ))
+        .unwrap();
+
+    let deps = resumed_deps(&session, &workspace);
+    let app = App::new(deps);
+    let blocks: Vec<_> = app.tabs[0]
+        .transcript_snapshot()
+        .blocks
+        .iter()
+        .map(|block| (block.kind, block.body.clone()))
+        .collect();
+
+    assert!(!blocks.iter().any(|(kind, _)| *kind == BlockKind::Welcome));
+    assert!(blocks
+        .iter()
+        .any(|(kind, body)| *kind == BlockKind::Assistant && body == "`pwd` did."));
+    assert!(blocks
+        .iter()
+        .any(|(kind, body)| *kind == BlockKind::Tool && body.starts_with("$ pwd")));
+    let expected_notice = format!("resumed session {}", session.id());
+    assert_eq!(
+        blocks.first().map(|(kind, body)| (*kind, body.as_str())),
+        Some((BlockKind::Notice, expected_notice.as_str()))
+    );
+}
+
+/// A fresh startup keeps the welcome landing block.
+#[test]
+fn a_fresh_startup_keeps_the_welcome_block_even_with_a_recorded_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let session = crate::session::Session::create_in(&root.join("sessions")).unwrap();
+    session
+        .record(&crate::session::TranscriptEvent::user_message(
+            "not replayed",
+        ))
+        .unwrap();
+
+    let mut deps = resumed_deps(&session, &workspace);
+    deps.resume = false;
+    let app = App::new(deps);
+
+    assert!(app.tabs[0]
+        .transcript_snapshot()
+        .blocks
+        .iter()
+        .any(|block| block.kind == BlockKind::Welcome));
+}
+
+/// Deps for an opened session: the session is already recorded, not created.
+fn resumed_deps(session: &crate::session::Session, workspace: &std::path::Path) -> TuiDeps {
+    let config = Config::default();
+    let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
+        &config,
+        workspace,
+        session.layout(),
+        crate::sandbox::Posture::Unsafe,
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let provider_factory: ProviderFactory =
+        Arc::new(|_, _| Err(anyhow::anyhow!("no provider in TUI tests")));
+    TuiDeps {
+        config: Arc::new(RwLock::new(config)),
+        session: session.clone(),
+        workspace: workspace.to_path_buf(),
+        sandbox_posture: "unsafe".to_string(),
+        provider_factory,
+        sandbox: Arc::new(sandbox),
+        system_prompt: "You are Brokk.".to_string(),
+        subagent_events: None,
+        skill_invocations: None,
+        compact_requests: None,
+        skills: Arc::new(RwLock::new(SkillLoader::with_roots(
+            workspace.join("user-skills"),
+            workspace.join(".agents/skills"),
+        ))),
+        instructions: crate::instructions::InstructionSet::default(),
+        mcp_catalog: String::new(),
+        mcp_manager: None,
+        mcp_catalog_updates: None,
+        config_path: None,
+        resume: true,
     }
 }
 
@@ -151,6 +274,7 @@ fn app_with_fixture_skill() -> App {
         mcp_manager: None,
         mcp_catalog_updates: None,
         config_path: None,
+        resume: false,
     })
 }
 
@@ -200,6 +324,7 @@ fn app_with_override_skill() -> App {
         mcp_manager: None,
         mcp_catalog_updates: None,
         config_path: None,
+        resume: false,
     })
 }
 
@@ -3183,6 +3308,37 @@ fn tiny_terminals_do_not_panic_and_render_something() {
         let mut app = sample_app();
         let text = draw(&mut app, w, h);
         assert_eq!(text.lines().count(), h as usize);
+    }
+}
+
+/// Serializes tests that redirect `XDG_STATE_HOME`; process env is global.
+fn prompt_history_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[test]
+fn submitting_a_prompt_then_up_recalls_it_from_history() {
+    let _lock = prompt_history_env_lock();
+    let state = TempDir::new().unwrap();
+    let previous = std::env::var_os("XDG_STATE_HOME");
+    std::env::set_var("XDG_STATE_HOME", state.path());
+
+    let mut app = sample_app();
+    app.composer = crate::tui::composer::for_app();
+    let _ = draw(&mut app, 100, 30);
+    type_text(&mut app, "remember this");
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_submit(&action, "remember this");
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.composer.text(), "remember this");
+
+    match previous {
+        Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+        None => std::env::remove_var("XDG_STATE_HOME"),
     }
 }
 
@@ -11261,6 +11417,7 @@ async fn settings_save_mcp_rebuild_queues_catalog_update_note_and_contains_refre
         mcp_manager: Some(manager.clone()),
         mcp_catalog_updates: None,
         config_path: Some(root.join("config.toml")),
+        resume: false,
     });
     let provider = RequestRecordingProvider::new();
     let factory_provider = provider.clone();

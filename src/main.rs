@@ -41,6 +41,11 @@ struct Cli {
     #[arg(long)]
     ssh_agent: bool,
 
+    /// Continue an earlier session: bare `--resume` opens the most recent one,
+    /// `--resume <SELECTOR>` opens a session path, UUID, or unique prefix.
+    #[arg(long, value_name = "SELECTOR")]
+    resume: Option<Option<String>>,
+
     /// Escape-hatch client for the running session.
     #[command(subcommand)]
     command: Option<Command>,
@@ -677,6 +682,36 @@ fn run_mcp(args: McpArgs) -> ExitCode {
     }
 }
 
+/// Opens the session this launch works in: a new one, or the one a `--resume`
+/// selector points at.
+///
+/// A resumed session's directories and working context are rebuilt on demand,
+/// so a partially deleted or older session directory still opens.
+fn open_session(resume: Option<&Option<String>>) -> Result<Session, brokk::error::Error> {
+    match resume {
+        None => Session::create().map_err(|error| {
+            brokk::error::Error::other(format!("failed to create session: {error}"))
+        }),
+        Some(None) => {
+            let root = sessions::default_root();
+            let newest = sessions::list_sessions(&root)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    brokk::error::Error::other(format!(
+                        "no sessions to resume under {}",
+                        root.display()
+                    ))
+                })?;
+            Session::open(&newest.dir)
+        }
+        Some(Some(selector)) => Session::open(&sessions::resolve_session(
+            &sessions::default_root(),
+            selector,
+        )?),
+    }
+}
+
 fn run(cli: Cli) -> ExitCode {
     let loaded = match cli.config.as_deref() {
         Some(path) => Config::load_from(path),
@@ -690,6 +725,16 @@ fn run(cli: Cli) -> ExitCode {
         }
     };
 
+    // Session selection is resolved before the terminal check: a bad `--resume`
+    // selector is a launch error, and a pipeline must not silently start a new
+    // session in its place.
+    let session = match open_session(cli.resume.as_ref()) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("brokk: {error}");
+            return ExitCode::from(1);
+        }
+    };
     // Tests and pipelines get a short message instead of an alternate screen,
     // and always a clean exit.
     if !std::io::stdout().is_terminal() {
@@ -701,13 +746,6 @@ fn run(cli: Cli) -> ExitCode {
         Ok(workspace) => workspace,
         Err(error) => {
             eprintln!("brokk: cannot determine workspace: {error}");
-            return ExitCode::from(1);
-        }
-    };
-    let session = match Session::create() {
-        Ok(session) => session,
-        Err(error) => {
-            eprintln!("brokk: failed to create session: {error}");
             return ExitCode::from(1);
         }
     };
@@ -915,6 +953,9 @@ fn run(cli: Cli) -> ExitCode {
         mcp_manager: Some(mcp_manager.clone()),
         mcp_catalog_updates: Some(mcp_catalog_rx),
         config_path: cli.config,
+        // A launch that reaches the TUI always has an opened session, so the
+        // transcript replay runs exactly when `--resume` was passed.
+        resume: cli.resume.is_some(),
     };
 
     let ui_result = runtime.block_on(tui::run(deps));

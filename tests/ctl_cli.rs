@@ -434,6 +434,7 @@ impl SkillFixture {
             mcp_manager: None,
             mcp_catalog_updates: None,
             config_path: None,
+            resume: false,
         });
         let skill = app.resolve_skill("deploy").expect("deploy skill");
         let (tx, _rx) = mpsc::unbounded_channel();

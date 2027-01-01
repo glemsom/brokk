@@ -29,6 +29,7 @@ pub mod markdown;
 pub mod mission;
 pub mod palette;
 pub mod pixel;
+pub mod replay;
 pub mod selection;
 pub mod settings;
 pub mod skill_picker;
@@ -151,6 +152,10 @@ pub struct TuiDeps {
     /// Explicit config file written by the settings pane (the `--config`
     /// override). `None` means [`Config::save`], which honors `BROKK_CONFIG`.
     pub config_path: Option<PathBuf>,
+    /// Set when startup opened an existing session (`brokk --resume`): the
+    /// transcript of that session is replayed onto the main tab before the
+    /// first draw.
+    pub resume: bool,
 }
 
 /// Stable identity for one agent tab.
@@ -546,11 +551,17 @@ impl App {
         tab.adopt_session(deps.session.id(), deps.session.dir());
         tab.session_mut()
             .update_limits(model, context_window, turn_cap);
+        let replayed = if deps.resume {
+            let session_id = tab.session.snapshot().telemetry().session_id.clone();
+            Self::replay_session_transcript(&mut tab, &session_id)
+        } else {
+            false
+        };
         let input = input::InputOwner::new(Autocomplete::new(deps.workspace.clone()));
-        Self {
+        let mut app = Self {
             deps,
             tabs: TabRegistry::new(tab),
-            composer: Composer::new(),
+            composer: composer::for_app(),
             attachments: AttachmentDraft::new(),
             clipboard: KittyClipboardAssembler::new(),
             input,
@@ -576,7 +587,43 @@ impl App {
             chrome_interrupted: false,
             link_preview: None,
             quit: false,
+        };
+        if replayed {
+            // Start at the tail of the replayed history, not at the notice.
+            app.scroll_to_end();
         }
+        app
+    }
+
+    /// Replays an opened session's transcript onto its main tab.
+    ///
+    /// A malformed transcript never blocks startup: the reader reports the
+    /// unparseable lines, the rest of the history is replayed, and the warning
+    /// goes to the log file the TUI owns.
+    fn replay_session_transcript(tab: &mut AgentTab, session_id: &str) -> bool {
+        let dir = tab.session.snapshot().telemetry().session_dir.clone();
+        let (events, malformed) =
+            match crate::transcript::read(&dir.join(crate::transcript::TRANSCRIPT_FILE)) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to read the session transcript to replay");
+                    return false;
+                }
+            };
+        for line in &malformed {
+            tracing::warn!(
+                line = line.line,
+                reason = %line.error,
+                "skipping a malformed transcript line while replaying"
+            );
+        }
+        let replayed = replay::replay_into(tab.session_mut(), &events, session_id) > 0;
+        if replayed {
+            // The resumed history is a completed record: the tab must not show
+            // as a session with a turn still running.
+            tab.session_mut().finish_turn();
+        }
+        replayed
     }
 
     pub fn set_capabilities(&mut self, capabilities: effects::Capabilities) {
