@@ -33,7 +33,8 @@ Hide the keys by default: `sandbox.hide_ssh_keys` (default `true`).
 - The non-secret files ssh needs to work are shadowed read-only over the
   tmpfs, mirroring the existing `shadow-etc-ssh` pattern: `~/.ssh/config`,
   `~/.ssh/known_hosts`, and `*.pub` public keys are copied into the
-  session-temp shadow area at construction and bound read-only. Public keys
+  harness-private session-directory shadow area (not writable from the
+  sandbox) at construction and bound read-only. Public keys
   are kept deliberately — they are public by definition and needed for commit
   signing.
 - With hiding on, authentication proceeds through the forwarded agent, the
@@ -69,6 +70,10 @@ either being mandatory.
   material is hidden.
 - `sandbox.hide_ssh_keys = false` restores the pre-change behavior for users
   who depend on the old layout.
+- When hiding is requested but bypassed (a writable path covers `~/.ssh`, or
+  host `HOME` is unusable), Brokk logs a warning at startup and surfaces it in
+  the trust rail's `SSH KEY WARNING` card, without changing the on-by-default
+  requirement.
 - The unsafe posture is unchanged: no binds, host environment inherited.
 - SSH-agent forwarding remains the sole in-sandbox path to key material, and
   its fail-closed validation contract now carries the exfiltration guarantee,

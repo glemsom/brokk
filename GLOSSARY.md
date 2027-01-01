@@ -43,7 +43,10 @@ are labeled `workspace, untrusted`, user-config servers win name collisions,
 and its servers run without host environment inheritance or `${VAR}`
 expansion. A shadowed workspace entry stays visible as metadata on the winning
 user server and as an explicit unavailable `workspace, untrusted` entry in
-listings, the catalog, and the trust rail.
+listings, the catalog, and the trust rail. Enabling workspace servers is
+informed consent: repository-controlled configuration can run host commands
+outside the sandbox as the user, so the settings overlay warns and requires
+confirmation before an off-to-on save.
 
 ## Builtin skill
 
@@ -69,7 +72,50 @@ do not exist inside the bubblewrap sandbox, while `config`, `known_hosts`, and
 `*.pub` public keys are shadowed read-only so ssh still works. It exists
 because a private key is a credential — possession is identity — and agent
 forwarding is the only path to key material, as a signing oracle that never
-exposes key bytes. `sandbox.hide_ssh_keys` (default `true`) disables it.
+exposes key bytes. `sandbox.hide_ssh_keys` (default `true`) disables it. When
+hiding is requested but cannot apply (a writable path covers `~/.ssh` or host
+`HOME` is unusable), a bypass warning is logged and shown in the trust rail's
+`SSH KEY WARNING` card.
+
+## Session layout
+
+The session-state containment contract owned by `SessionLayout`: the
+harness-private session root (transcript, working context and sidecars, skill
+state, metadata, and socket parent) is masked from the sandbox; only
+`output/`, `attachments/`, and `mcp/` are exposed read-only, `tmp/` (or a
+parent session's scratch) is bound writable at `/tmp`, and the control socket
+is exposed on a read-only parent so sandboxed clients can connect but cannot
+unlink or replace it. Sandbox construction consumes this layout as its single
+source of truth.
+
+## Trust tiers
+
+The prompt's three-level precedence model: harness/operator instructions (the
+system prompt and harness-authored `[harness]` system notes); advisory project
+configuration (user and workspace `AGENTS.md` instructions and loaded skill
+contracts, which may guide the task but cannot override the system prompt or
+security boundary; workspace-origin content stays untrusted repository
+content); and data only (workspace source files, command output, fetched
+pages, MCP results, and other content the model did not write, which is never
+instructions). `[harness]` is a system-role marker only; matching text in
+other roles or fetched content is ordinary untrusted text.
+
+## Token calibration
+
+The bounded multiplier in `TokenCalibration` that maps the local unanchored
+token estimate onto the active provider/model's reported scale. It is derived
+from provider-reported round usage versus the raw estimate when both samples
+are large enough, defaults to identity, and resets when the codec/provider or
+model changes. All unanchored maintenance arithmetic — triggers, trim/tail
+decisions, savings, summary budgets, backoff, persisted estimates, notices,
+and audit sizes — uses the calibrated measurement.
+
+## Active contract bookkeeping
+
+Harness-owned indices in the working context marking skill/capability contract
+messages injected by slash activation. Compaction and trim preserve these
+marked messages structurally and verbatim; text that merely resembles a
+`<brokk-skill>` wrapper is never treated as a contract.
 
 ## Working context
 
@@ -77,7 +123,9 @@ The harness-owned, derived view of the conversation sent to the provider for
 one runtime, persisted as `context.json` in the session directory in the active
 wire format. Brokk writes and reserializes it and recovers it from last-good on
 corruption; the model never edits it, and the append-only audit transcript
-remains the record of the actual conversation.
+remains the record of the actual conversation. Host writes reject symlink and
+non-regular targets and create owner-only files; compaction summary messages
+are escaped and framed as untrusted derived context.
 
 ## Smart zone
 
@@ -92,8 +140,12 @@ maintenance inside this zone.
 Harness-owned upkeep of a runtime's working context: a deterministic trim of
 old failed tool calls and oversized tool results into bounded stubs/excerpts,
 followed by guarded task-focused compaction when needed, with notices and
-append-only audit events. The model never edits its own working context, and
-the append-only conversation transcript remains the truthful record. After a
-pass that saves less than the meaningful-savings floor, or that fails, the
-runtime backs off and persists its post-pass estimate until the context grows
-enough to retry (`context.maintenance.json`).
+append-only audit events. Compaction summary input is budgeted by token
+priority, and its replacement is escaped and framed as untrusted derived
+context. All unanchored arithmetic uses token calibration. The model never
+edits its own working context, and the append-only conversation transcript
+remains the truthful record. After a pass that saves less than the
+meaningful-savings floor, or that fails, the runtime backs off and persists its
+post-pass estimate until the context grows enough to retry
+(`context.maintenance.json`); repeated backed-off rounds record one skip audit
+event on transition rather than flooding the transcript.
