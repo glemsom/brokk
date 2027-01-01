@@ -97,7 +97,7 @@ mod tests {
             assert_eq!(request.session_id, "session-1");
             request
                 .reply
-                .send(Ok("last-resort compaction: 9 -> 4 messages".to_string()))
+                .send(Ok("context compacted: 9 -> 4 messages".to_string()))
                 .unwrap();
         });
 
@@ -105,7 +105,7 @@ mod tests {
 
         assert_eq!(
             result,
-            json!({ "compacted": true, "notice": "last-resort compaction: 9 -> 4 messages" })
+            json!({ "compacted": true, "notice": "context compacted: 9 -> 4 messages" })
         );
         request.await.unwrap();
         assert_eq!(

@@ -162,6 +162,15 @@ struct CodecIdentity {
     base_url: String,
 }
 
+/// The pre-maintenance history retained until the provider accepts the
+/// adopted maintenance result, plus the history length right after adoption so
+/// messages appended later (for example a new user prompt) survive a revert.
+#[derive(Debug, Clone)]
+struct PendingMaintenance {
+    baseline: Vec<ChatMessage>,
+    adopted_len: usize,
+}
+
 /// Bookkeeping that travels with the harness-owned working-context files.
 #[derive(Debug)]
 pub struct WorkingContext {
@@ -177,6 +186,7 @@ pub struct WorkingContext {
     usage_anchor: Option<(u64, usize)>,
     maintenance_state: MaintenanceState,
     maintenance_loaded: bool,
+    pending_maintenance: Option<PendingMaintenance>,
 }
 
 impl WorkingContext {
@@ -192,6 +202,7 @@ impl WorkingContext {
             usage_anchor: None,
             maintenance_state: MaintenanceState::default(),
             maintenance_loaded: false,
+            pending_maintenance: None,
         }
     }
 
@@ -253,6 +264,53 @@ impl WorkingContext {
         };
         self.persist_maintenance_state(session);
         recorded
+    }
+
+    /// Marks the adopted maintenance result as awaiting provider acceptance.
+    ///
+    /// The first adoption in a pass keeps its pre-maintenance baseline; later
+    /// adoptions update only the current length so a rejection restores the
+    /// context before the whole pass while still preserving appended messages.
+    fn note_maintenance_adoption(&mut self, baseline: Option<Vec<ChatMessage>>) {
+        let len = self.conversation.len();
+        match &mut self.pending_maintenance {
+            Some(pending) => pending.adopted_len = len,
+            None => {
+                if let Some(baseline) = baseline {
+                    self.pending_maintenance = Some(PendingMaintenance {
+                        baseline,
+                        adopted_len: len,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Clears the pending maintenance restore after the provider accepted the
+    /// resulting context.
+    pub fn accept_provider_result(&mut self) {
+        self.pending_maintenance = None;
+    }
+
+    /// Restores the pre-maintenance context after a provider context
+    /// validation rejection, preserving messages appended after adoption.
+    pub fn revert_rejected_maintenance<C: ContextCodec + ?Sized>(
+        &mut self,
+        session: &Session,
+        codec: &C,
+    ) -> bool {
+        let Some(pending) = self.pending_maintenance.take() else {
+            return false;
+        };
+        let messages = self.conversation.messages();
+        let adopted_len = pending.adopted_len.min(messages.len());
+        let tail = messages[adopted_len..].to_vec();
+        let mut restored = pending.baseline;
+        restored.extend(tail);
+        self.conversation.replace_history(restored);
+        self.usage_anchor = None;
+        self.sync(session, codec);
+        true
     }
 
     fn persist_maintenance_state(&self, session: &Session) {
@@ -575,7 +633,12 @@ impl WorkingContext {
         }
         let messages_before = old_history.len();
         let messages_after = plan.messages.len();
+        let pending_baseline = self
+            .pending_maintenance
+            .is_none()
+            .then(|| old_history.clone());
         self.conversation.replace_history(plan.messages);
+        self.note_maintenance_adoption(pending_baseline);
         self.usage_anchor = None;
         session.record_or_warn(&TranscriptEvent::context_trimmed(
             archive_path.display().to_string(),
@@ -702,7 +765,12 @@ impl WorkingContext {
 
         let old_len = job.old_history.len();
         let new_len = new_history.len();
+        let pending_baseline = self
+            .pending_maintenance
+            .is_none()
+            .then(|| job.old_history.clone());
         self.conversation.replace_history(new_history);
+        self.note_maintenance_adoption(pending_baseline);
         self.usage_anchor = None;
         let reported = usage.unwrap_or_default();
         let saved_tokens = old_tokens - new_tokens;

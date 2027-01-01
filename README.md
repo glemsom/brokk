@@ -258,10 +258,11 @@ verbatim with hard newlines, including landing-page and padding rows.
 
 ### Slash commands, skills, and instructions
 
-- `/compact` is a reserved main-tab command that runs manual working-context
-  compaction through the same guarded path as automatic compaction. It is
-  idle-only and reports failures or an edit-won race without changing context.
-  The picker query `compact` plus Enter activates it too.
+- `/compact` is a reserved main-tab command that runs the same trim-then-compact
+  maintenance pass on demand, below the smart-zone trigger and bypassing
+  backoff. It is idle-only, emits the same trim/compaction notices and audit
+  events, and reports failures or an edit-won race without changing the
+  pre-attempt context. The picker query `compact` plus Enter activates it too.
 - **Skills** live in `~/.agents/skills/<name>/SKILL.md` (user) and
   `<workspace>/.agents/skills/<name>/SKILL.md` (workspace). Workspace skills
   shadow same-named user skills. Open `/` to rescan and pick one; the first
@@ -363,11 +364,18 @@ changes, and each runtime (main or subagent) has its own session-scoped state.
 
 A last-good snapshot is kept beside the working file, and a codec identity
 sidecar tracks the provider/model/wire format so switching providers or
-resuming after a crash re-serializes the working file safely. Last-resort
-compaction remains the safety net near the context limit or after a provider
-context-overflow error, and manual `/compact` or `brokk ctl compact` reuses the
-same guarded path below the threshold. Compaction summary requests always omit
-reasoning effort, even when the configured provider level is explicit.
+resuming after a crash re-serializes the working file safely. If a provider
+rejects an adopted maintenance result with a context-validation error, Brokk
+restores the pre-maintenance context (preserving anything appended since) and
+records the failure without a retry loop; context-overflow errors still take
+precedence and reach last-resort compaction. Last-resort compaction remains the
+safety net near the context limit or after a provider context-overflow error,
+and still attempts once after maintenance has backed off. Manual `/compact` or
+`brokk ctl compact` runs the same trim-then-compact maintenance path below the
+smart-zone trigger and bypasses backoff; it is idle-only, cancelable, never
+counts as a turn, and uses the maintenance compaction notice
+(`context compacted: ...`). Compaction summary requests always omit reasoning
+effort, even when the configured provider level is explicit.
 
 ## Sandbox and host capabilities
 

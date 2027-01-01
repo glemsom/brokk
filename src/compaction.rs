@@ -1,7 +1,7 @@
 //! Pure context-compaction planning, serialization, and validation.
 //!
 //! The runtime invokes compaction after deterministic trimming in a
-//! smart-zone maintenance pass, or as a guarded last-resort/manual action.
+//! maintenance pass (automatic or manual), or as a guarded last-resort action.
 //! This module contains the pure cut-point planner, summary-input serializer,
 //! task-focused summary contract, summary-message formatter, and summary
 //! validation so those rules are unit-testable without provider calls.

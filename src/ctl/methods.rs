@@ -391,7 +391,7 @@ pub fn method_documentation() -> Vec<(String, String)> {
         ),
         (
             "compact".to_string(),
-            "Compact the working context now through the guarded last-resort path."
+            "Run context maintenance now (trim then compaction), below the smart-zone trigger and bypassing backoff."
                 .to_string(),
         ),
     ]

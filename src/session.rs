@@ -13,7 +13,7 @@
 //! - `context.last-good.json` — recovery copy of the last accepted context
 //! - `context.codec.json` — sidecar metadata naming the codec that wrote it
 //! - `context.maintenance.json` — persisted post-pass maintenance/backoff state
-//! - `context.archive-<id>.json` — archived context snapshots (adopted rewrites and last-resort compaction)
+//! - `context.archive-<id>.json` — archived context snapshots (pre-trim and pre-compaction history)
 //! - `skills.json` — skill identities already activated in this session
 //! - `session.json` — schema-versioned session metadata (workspace, config
 //!   snapshot, parent/child linkage); observability, never the source of truth
