@@ -24,6 +24,10 @@ pub const MIN_GROWTH_DELTA_TOKENS: usize = 8_000;
 pub const MIN_MEANINGFUL_SAVINGS_PERCENT: usize = 5;
 pub const MIN_MEANINGFUL_SAVINGS_TOKENS: usize = 4_000;
 
+/// Share of the effective window reserved for expected summary output when
+/// budgeting the compaction summary input.
+pub const SUMMARY_OUTPUT_RESERVE_PERCENT: usize = 25;
+
 /// A successful old tool result above this estimated size is excerpted.
 pub const OVERSIZED_TOOL_RESULT_TOKENS: usize = 1_000;
 pub const TOOL_RESULT_EXCERPT_HEAD_CHARS: usize = 400;
@@ -65,6 +69,22 @@ impl MaintenancePolicy {
 
     pub fn meaningful_savings_tokens(&self) -> usize {
         meaningful_savings_floor(self.context_window)
+    }
+
+    /// Token budget for the serialized compaction summary input.
+    ///
+    /// Reserves the summary system prompt and a quarter of the window for
+    /// expected summary output so the isolated summarization request stays
+    /// within the effective context window.
+    pub fn summary_input_budget_tokens(&self) -> usize {
+        let prompt_tokens = estimate_text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
+        let output_reserve = self
+            .context_window
+            .saturating_mul(SUMMARY_OUTPUT_RESERVE_PERCENT)
+            / 100;
+        self.context_window
+            .saturating_sub(prompt_tokens)
+            .saturating_sub(output_reserve)
     }
 }
 
@@ -717,6 +737,22 @@ mod tests {
         assert_eq!(
             plan_compaction_after_trim(&tiny, 16_000),
             PostTrimDecision::Skip(MaintenanceSkip::IneligibleWindow)
+        );
+    }
+
+    #[test]
+    fn summary_input_budget_reserves_prompt_and_expected_output() {
+        let prompt_tokens = estimate_text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
+        for window in [40_000, 80_000, 200_000] {
+            let policy = MaintenancePolicy::new(window, 75);
+            let output_reserve = window * SUMMARY_OUTPUT_RESERVE_PERCENT / 100;
+            let budget = policy.summary_input_budget_tokens();
+            assert_eq!(budget, window - prompt_tokens - output_reserve);
+            assert!(budget + prompt_tokens + output_reserve <= window);
+        }
+        assert_eq!(
+            MaintenancePolicy::new(0, 75).summary_input_budget_tokens(),
+            0
         );
     }
 
