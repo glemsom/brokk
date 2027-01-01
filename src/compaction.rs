@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use std::sync::LazyLock;
 
-use crate::estimator::{estimate_messages_tokens, estimate_text_tokens, ContextSize};
+use crate::estimator::{ContextSize, TokenCalibration};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, Role};
 
@@ -86,13 +86,14 @@ pub fn plan_compaction(
     messages: &[ChatMessage],
     keep_recent_tokens: usize,
     active_contract_indices: &[usize],
+    calibration: TokenCalibration,
 ) -> Option<CompactionPlan> {
     if messages.len() < 2 {
         return None;
     }
     let token_counts: Vec<usize> = messages
         .iter()
-        .map(|message| estimate_messages_tokens(std::slice::from_ref(message)))
+        .map(|message| calibration.messages_tokens(std::slice::from_ref(message)))
         .collect();
 
     // Find the earliest index whose suffix fits within the kept-recent budget.
@@ -133,7 +134,7 @@ pub fn plan_compaction(
     if cut_index == 0 {
         return None;
     }
-    let kept_tail_tokens = estimate_messages_tokens(&messages[cut_index..]);
+    let kept_tail_tokens = calibration.messages_tokens(&messages[cut_index..]);
     if kept_tail_tokens > keep_recent_tokens {
         return None;
     }
@@ -195,7 +196,11 @@ fn is_safe_boundary(messages: &[ChatMessage], index: usize) -> bool {
 /// allocated deterministically by priority (user constraints, task decisions,
 /// recent messages, then old tool details), and every truncation or omission is
 /// marked visibly.
-pub fn summary_input(messages: &[ChatMessage], budget_tokens: usize) -> String {
+pub fn summary_input(
+    messages: &[ChatMessage],
+    budget_tokens: usize,
+    calibration: TokenCalibration,
+) -> String {
     if messages.is_empty() {
         return String::new();
     }
@@ -205,19 +210,19 @@ pub fn summary_input(messages: &[ChatMessage], budget_tokens: usize) -> String {
         .map(|(index, message)| summary_block(index, message))
         .collect();
     let full: String = blocks.iter().map(|block| block.full()).collect();
-    if estimate_text_tokens(&full) <= budget_tokens {
+    if calibration.text_tokens(&full) <= budget_tokens {
         return full;
     }
 
     let mut budget = budget_tokens;
     loop {
-        let candidate = bounded_summary_input(messages, &blocks, budget);
-        let used = estimate_text_tokens(&candidate);
+        let candidate = bounded_summary_input(messages, &blocks, budget, calibration);
+        let used = calibration.text_tokens(&candidate);
         if used <= budget_tokens {
             return candidate;
         }
         if budget == 0 {
-            return truncate_text_to_tokens(&candidate, budget_tokens);
+            return truncate_text_to_tokens(&candidate, budget_tokens, calibration);
         }
         budget = budget.saturating_sub((used - budget_tokens).max(1));
     }
@@ -288,10 +293,12 @@ fn bounded_summary_input(
     messages: &[ChatMessage],
     blocks: &[SummaryBlock],
     budget_tokens: usize,
+    calibration: TokenCalibration,
 ) -> String {
     let notice_reserve =
-        estimate_text_tokens(&summary_budget_notice(messages.len(), messages.len()));
-    let overhead = notice_reserve.saturating_add(SUMMARY_INPUT_SAFETY_MARGIN_TOKENS);
+        calibration.text_tokens(&summary_budget_notice(messages.len(), messages.len()));
+    let overhead =
+        notice_reserve.saturating_add(calibration.scale_tokens(SUMMARY_INPUT_SAFETY_MARGIN_TOKENS));
     let mut remaining = budget_tokens.saturating_sub(overhead);
 
     let mut order: Vec<usize> = (0..messages.len()).collect();
@@ -308,14 +315,14 @@ fn bounded_summary_input(
     for index in order {
         let block = &blocks[index];
         let full = block.full();
-        let cost = estimate_text_tokens(&full);
+        let cost = calibration.text_tokens(&full);
         if cost <= remaining {
             remaining = remaining.saturating_sub(cost);
             segments[index] = Some(full);
         } else if let Some(truncated) =
-            truncate_summary_block(&block.header, &block.body, remaining)
+            truncate_summary_block(&block.header, &block.body, remaining, calibration)
         {
-            let cost = estimate_text_tokens(&truncated);
+            let cost = calibration.text_tokens(&truncated);
             remaining = remaining.saturating_sub(cost);
             segments[index] = Some(truncated);
             shortened += 1;
@@ -334,9 +341,14 @@ fn bounded_summary_input(
     out
 }
 
-fn truncate_summary_block(header: &str, body: &str, max_tokens: usize) -> Option<String> {
+fn truncate_summary_block(
+    header: &str,
+    body: &str,
+    max_tokens: usize,
+    calibration: TokenCalibration,
+) -> Option<String> {
     let minimal = format!("{header}{SUMMARY_INPUT_TRUNCATED_MARKER}");
-    if estimate_text_tokens(&minimal) > max_tokens {
+    if calibration.text_tokens(&minimal) > max_tokens {
         return None;
     }
     let chars: Vec<char> = body.chars().collect();
@@ -346,7 +358,7 @@ fn truncate_summary_block(header: &str, body: &str, max_tokens: usize) -> Option
         let mid = (low + high).div_ceil(2);
         let prefix: String = chars[..mid].iter().collect();
         let candidate = format!("{header}{prefix}{SUMMARY_INPUT_TRUNCATED_MARKER}");
-        if estimate_text_tokens(&candidate) <= max_tokens {
+        if calibration.text_tokens(&candidate) <= max_tokens {
             low = mid;
         } else {
             high = mid - 1;
@@ -356,11 +368,11 @@ fn truncate_summary_block(header: &str, body: &str, max_tokens: usize) -> Option
     Some(format!("{header}{prefix}{SUMMARY_INPUT_TRUNCATED_MARKER}"))
 }
 
-fn truncate_text_to_tokens(text: &str, max_tokens: usize) -> String {
+fn truncate_text_to_tokens(text: &str, max_tokens: usize, calibration: TokenCalibration) -> String {
     if max_tokens == 0 {
         return String::new();
     }
-    if estimate_text_tokens(text) <= max_tokens {
+    if calibration.text_tokens(text) <= max_tokens {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -369,7 +381,7 @@ fn truncate_text_to_tokens(text: &str, max_tokens: usize) -> String {
     while low < high {
         let mid = (low + high).div_ceil(2);
         let prefix: String = chars[..mid].iter().collect();
-        if estimate_text_tokens(&prefix) <= max_tokens {
+        if calibration.text_tokens(&prefix) <= max_tokens {
             low = mid;
         } else {
             high = mid - 1;
@@ -530,6 +542,7 @@ fn looks_like_refusal(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::estimator::{estimate_messages_tokens, estimate_text_tokens};
     use crate::provider::ToolCall;
 
     fn user(text: &str) -> ChatMessage {
@@ -557,7 +570,10 @@ mod tests {
     #[test]
     fn short_history_within_keep_budget_is_not_compacted() {
         let messages = vec![user("hello"), assistant("hi"), user("next")];
-        assert_eq!(plan_compaction(&messages, 20_000, &[]), None);
+        assert_eq!(
+            plan_compaction(&messages, 20_000, &[], TokenCalibration::IDENTITY),
+            None
+        );
     }
 
     #[test]
@@ -572,7 +588,8 @@ mod tests {
             user(&recent),
             assistant("latest"),
         ];
-        let plan = plan_compaction(&messages, 1_000, &[]).expect("safe cut");
+        let plan =
+            plan_compaction(&messages, 1_000, &[], TokenCalibration::IDENTITY).expect("safe cut");
         assert!(plan.cut_index > 0);
         assert_eq!(messages[plan.cut_index].role, Role::User);
         assert!(plan.kept_tail_tokens <= 1_000);
@@ -593,7 +610,8 @@ mod tests {
             assistant("done"),
         ];
         let budget_tokens = estimate_messages_tokens(std::slice::from_ref(&messages[5])) + 1;
-        let plan = plan_compaction(&messages, budget_tokens, &[]).expect("safe cut");
+        let plan = plan_compaction(&messages, budget_tokens, &[], TokenCalibration::IDENTITY)
+            .expect("safe cut");
         // `earliest` lands at the final assistant message; that would summarize
         // every earlier message, which is safe. Ensure no cut lands inside the
         // call/result pair by checking the boundary rule for every candidate.
@@ -607,7 +625,8 @@ mod tests {
         // With a larger keep budget the natural budget boundary falls inside
         // the tool group, so selection must move past it.
         let budget_tokens = estimate_messages_tokens(&messages[3..]) + 1;
-        let plan = plan_compaction(&messages, budget_tokens, &[]).expect("safe cut");
+        let plan = plan_compaction(&messages, budget_tokens, &[], TokenCalibration::IDENTITY)
+            .expect("safe cut");
         assert!(is_safe_boundary(&messages, plan.cut_index));
         assert!(
             plan.cut_index == 3 || plan.cut_index == 6,
@@ -627,7 +646,7 @@ mod tests {
             ChatMessage::user_with_images("look at this", vec![image]),
             ChatMessage::tool_result("call-1", huge.clone()),
         ];
-        let input = summary_input(&messages, 10_000);
+        let input = summary_input(&messages, 10_000, TokenCalibration::IDENTITY);
         assert!(input.contains("look at this"));
         assert!(input.contains("[image 1: image/png omitted from summary input]"));
         assert!(!input.contains("QUJDREVGRw=="));
@@ -653,12 +672,18 @@ mod tests {
         ];
         let newest_tokens = estimate_messages_tokens(std::slice::from_ref(&messages[1]));
         assert_eq!(
-            plan_compaction(&messages, newest_tokens.saturating_sub(1), &[]),
+            plan_compaction(
+                &messages,
+                newest_tokens.saturating_sub(1),
+                &[],
+                TokenCalibration::IDENTITY
+            ),
             None,
             "no plan may summarize the newest message away leaving an empty tail"
         );
 
-        let plan = plan_compaction(&messages, newest_tokens, &[]).expect("tail fits exactly");
+        let plan = plan_compaction(&messages, newest_tokens, &[], TokenCalibration::IDENTITY)
+            .expect("tail fits exactly");
         assert_eq!(plan.cut_index, 1);
         assert_eq!(plan.kept_messages, 1);
         assert_eq!(plan.kept_tail_tokens, newest_tokens);
@@ -673,7 +698,7 @@ mod tests {
         ];
         let result_tokens = estimate_messages_tokens(std::slice::from_ref(&messages[2]));
         assert_eq!(
-            plan_compaction(&messages, result_tokens, &[]),
+            plan_compaction(&messages, result_tokens, &[], TokenCalibration::IDENTITY),
             None,
             "a lone tool result cannot be kept without splitting the call pair"
         );
@@ -758,7 +783,8 @@ mod tests {
             ChatMessage::text(Role::User, old),
             ChatMessage::text(Role::User, recent),
         ];
-        let plan = plan_compaction(&messages, 1_000, &[0]).expect("safe cut");
+        let plan =
+            plan_compaction(&messages, 1_000, &[0], TokenCalibration::IDENTITY).expect("safe cut");
         assert_eq!(plan.preserved_contracts, vec![messages[0].clone()]);
         let history = format_compacted_history(
             "## Current task\ncontinue",
@@ -781,7 +807,8 @@ mod tests {
             ChatMessage::text(Role::User, old),
             ChatMessage::text(Role::User, recent),
         ];
-        let plan = plan_compaction(&messages, 1_000, &[]).expect("safe cut");
+        let plan =
+            plan_compaction(&messages, 1_000, &[], TokenCalibration::IDENTITY).expect("safe cut");
         assert!(plan.preserved_contracts.is_empty());
     }
 
@@ -877,7 +904,7 @@ mod tests {
             )));
         }
         let budget = 800;
-        let input = summary_input(&messages, budget);
+        let input = summary_input(&messages, budget, TokenCalibration::IDENTITY);
         assert!(
             estimate_text_tokens(&input) <= budget,
             "summary input used {} tokens over budget {budget}",
@@ -889,8 +916,46 @@ mod tests {
         );
         assert_eq!(
             input,
-            summary_input(&messages, budget),
+            summary_input(&messages, budget, TokenCalibration::IDENTITY),
             "must be deterministic"
+        );
+    }
+
+    #[test]
+    fn summary_input_budget_accounts_for_calibration() {
+        let mut messages = Vec::new();
+        for index in 0..8 {
+            messages.push(user(&format!(
+                "user message {index} {}",
+                "alpha beta gamma delta epsilon zeta eta theta iota kappa\n".repeat(120)
+            )));
+            messages.push(ChatMessage::tool_result(
+                "call",
+                format!(
+                    "tool result {index} {}",
+                    "alpha beta gamma delta epsilon zeta eta theta iota kappa\n".repeat(120)
+                ),
+            ));
+        }
+        let budget = 800;
+        let identity = TokenCalibration::IDENTITY;
+        let calibrated = TokenCalibration::from_factor(2.0);
+        let raw_input = summary_input(&messages, budget, identity);
+        let calibrated_input = summary_input(&messages, budget, calibrated);
+
+        assert!(identity.text_tokens(&raw_input) <= budget);
+        assert!(calibrated.text_tokens(&calibrated_input) <= budget);
+        assert!(
+            estimate_text_tokens(&calibrated_input) <= estimate_text_tokens(&raw_input),
+            "higher calibration must tighten raw-token output for the same true-token budget"
+        );
+        assert!(
+            estimate_text_tokens(&calibrated_input) <= budget / 2,
+            "raw estimate must fit the scaled-down budget"
+        );
+        assert!(
+            calibrated_input.contains("truncated to fit token budget")
+                || calibrated_input.contains("omitted")
         );
     }
 
@@ -917,7 +982,7 @@ mod tests {
             )),
         ];
         let budget = 800;
-        let input = summary_input(&messages, budget);
+        let input = summary_input(&messages, budget, TokenCalibration::IDENTITY);
         assert!(estimate_text_tokens(&input) <= budget);
         assert!(
             input.contains("RECENT_USER_CONSTRAINT_END"),

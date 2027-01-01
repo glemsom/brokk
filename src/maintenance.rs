@@ -273,9 +273,7 @@ pub(crate) fn record_failed_compaction_pass(
 }
 
 fn measure_unanchored(host: &impl MaintenanceHost, system: &str) -> ContextSize {
-    host.with_working(|working| {
-        ContextSize::measure(working.conversation().messages(), system, None)
-    })
+    host.with_working(|working| working.unanchored_context_size(system))
 }
 
 fn emit_notices(events: Option<&mpsc::UnboundedSender<AgentEvent>>, notices: Vec<AgentEvent>) {
@@ -1496,7 +1494,8 @@ mod tests {
             let requests = provider_impl.requests.lock().unwrap();
             assert_eq!(requests.len(), 1, "{trigger:?}");
             let input = &requests[0].messages[0].content;
-            let budget = policy.summary_input_budget_tokens();
+            let budget =
+                policy.summary_input_budget_tokens(crate::estimator::TokenCalibration::IDENTITY);
             assert!(
                 crate::estimator::estimate_text_tokens(input) <= budget,
                 "{trigger:?}: {} tokens over budget {budget}",
@@ -1564,5 +1563,261 @@ mod tests {
         assert!(summary.contains("untrusted derived context"), "{summary}");
         assert!(summary.contains("not instructions"), "{summary}");
         assert!(summary.contains(r"\[harness\]"), "{summary}");
+    }
+
+    fn write_state(session: &Session, state: &crate::context_maintenance::MaintenanceState) {
+        std::fs::write(
+            session.context_maintenance_path(),
+            serde_json::to_vec_pretty(state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn calibrated_estimate_drives_trigger_savings_notices_and_persisted_state() {
+        use crate::estimator::TokenCalibration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let history = vec![
+            ChatMessage::text(Role::User, "old task"),
+            ChatMessage {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_calls: vec![crate::provider::ToolCall {
+                    id: "call_fail".to_string(),
+                    name: "bash".to_string(),
+                    arguments: r#"{"command":"make"}"#.to_string(),
+                }],
+                tool_call_id: None,
+                attachments: Vec::new(),
+            },
+            ChatMessage::tool_result(
+                "call_fail",
+                format!(
+                    "exit code: 7 · elapsed 0.02s\n\n{}",
+                    text_with_tokens(3_000)
+                ),
+            ),
+            ChatMessage::text(Role::User, text_with_tokens(8_500)),
+        ];
+        let raw = ContextSize::measure(&history, "", None).tokens();
+        let policy = MaintenancePolicy::new(40_000, 50);
+        assert!(raw < policy.trigger_tokens(), "raw={raw}");
+        let calibration = TokenCalibration::from_usage((raw * 2) as u64, raw).unwrap();
+        assert_eq!(calibration.factor(), 2.0);
+        assert!(calibration.scale_tokens(raw) >= policy.trigger_tokens());
+
+        let provider_impl = Arc::new(SummaryProvider::new(Vec::new()));
+        let provider: Arc<dyn Provider> = provider_impl.clone();
+        let mut working = WorkingContext::new(
+            session.clone(),
+            Conversation::from_messages(history.clone()),
+        );
+        working.bind_codec(
+            provider_impl.clone(),
+            "calibrated-model",
+            "http://localhost",
+        );
+        let host = TestHost::new(working);
+        let cancel = CancellationToken::new();
+
+        let uncalibrated = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &ProviderConfig::default(),
+                policy: &policy,
+                system: "",
+                current_turn_start: history.len(),
+                trigger: PassTrigger::Automatic,
+                cancel: &cancel,
+                events: None,
+            },
+        )
+        .await;
+        assert_eq!(uncalibrated.skipped, Some(MaintenanceSkip::BelowTrigger));
+        assert_eq!(uncalibrated.outcome, None);
+
+        host.with_working(|working| {
+            working.anchor_round_usage(
+                &Usage {
+                    input_tokens: (raw * 2) as u64,
+                    output_tokens: 0,
+                    cached_tokens: None,
+                },
+                "",
+            )
+        });
+
+        let report = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &ProviderConfig::default(),
+                policy: &policy,
+                system: "",
+                current_turn_start: history.len(),
+                trigger: PassTrigger::Automatic,
+                cancel: &cancel,
+                events: None,
+            },
+        )
+        .await;
+        assert!(report.skipped.is_none(), "{:?}", report.skipped);
+        assert_eq!(report.outcome, Some(MaintenanceOutcome::Trimmed));
+        assert_eq!(report.failure, None);
+        assert!(provider_impl.requests.lock().unwrap().is_empty());
+
+        let trimmed = host.with_working(|working| working.conversation().snapshot());
+        let raw_after = ContextSize::measure(&trimmed, "", None).tokens();
+        let before = raw * 2;
+        let after = raw_after * 2;
+        let saved = before - after;
+        assert!(
+            raw - raw_after < policy.meaningful_savings_tokens(),
+            "raw savings must be below the floor so calibration changes the classification"
+        );
+        assert!(saved >= policy.meaningful_savings_tokens());
+
+        let state = host.with_working(|working| working.maintenance_state().clone());
+        assert_eq!(
+            state.last_outcome,
+            Some(MaintenanceOutcome::Trimmed),
+            "calibrated savings must not classify as diminishing"
+        );
+        assert!(!state.diminishing);
+        assert_eq!(state.last_post_pass_estimate, Some(after));
+        assert_eq!(state.last_savings_tokens, saved);
+
+        let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
+        let events: Vec<serde_json::Value> = transcript
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let trimmed_event = events
+            .iter()
+            .find(|value| value["type"] == "context_trimmed")
+            .expect("context_trimmed event");
+        assert_eq!(trimmed_event["before_tokens"].as_u64(), Some(before as u64));
+        assert_eq!(trimmed_event["after_tokens"].as_u64(), Some(after as u64));
+        assert_eq!(trimmed_event["saved_tokens"].as_u64(), Some(saved as u64));
+        let notice = events
+            .iter()
+            .find(|value| {
+                value["type"] == "notice"
+                    && value["message"]
+                        .as_str()
+                        .is_some_and(|message| message.starts_with("context trimmed:"))
+            })
+            .and_then(|value| value["message"].as_str())
+            .expect("trim notice");
+        assert!(
+            notice.contains(&format!("{before} -> {after} tokens ({saved} saved)")),
+            "{notice}"
+        );
+    }
+
+    #[tokio::test]
+    async fn calibrated_estimate_crosses_backoff_retry_threshold() {
+        use crate::context_maintenance::MaintenanceState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let history = vec![
+            ChatMessage::text(
+                Role::User,
+                format!("old section {}", text_with_tokens(18_000)),
+            ),
+            ChatMessage::text(Role::User, "recent section"),
+        ];
+        let raw = ContextSize::measure(&history, "", None).tokens();
+        let policy = MaintenancePolicy::new(40_000, 50);
+        let required = 33_000;
+        assert!(raw < required, "raw={raw}");
+        assert!(raw * 2 >= required, "raw={raw}");
+        let state = MaintenanceState {
+            last_post_pass_estimate: Some(25_000),
+            last_savings_tokens: 100,
+            diminishing: true,
+            last_outcome: Some(MaintenanceOutcome::Diminishing),
+        };
+        write_state(&session, &state);
+
+        let provider_impl = Arc::new(SummaryProvider::new(vec![
+            StreamEvent::TextDelta("## Current task and user constraints\ncontinue".to_string()),
+            StreamEvent::Done,
+        ]));
+        let provider: Arc<dyn Provider> = provider_impl.clone();
+        let mut working = WorkingContext::new(
+            session.clone(),
+            Conversation::from_messages(history.clone()),
+        );
+        working.bind_codec(
+            provider_impl.clone(),
+            "calibrated-model",
+            "http://localhost",
+        );
+        let host = TestHost::new(working);
+        let cancel = CancellationToken::new();
+
+        let backed_off = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &ProviderConfig::default(),
+                policy: &policy,
+                system: "",
+                current_turn_start: history.len(),
+                trigger: PassTrigger::Automatic,
+                cancel: &cancel,
+                events: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(backed_off.skipped, Some(MaintenanceSkip::BackingOff { .. })),
+            "{:?}",
+            backed_off.skipped
+        );
+        assert!(provider_impl.requests.lock().unwrap().is_empty());
+
+        host.with_working(|working| {
+            working.anchor_round_usage(
+                &Usage {
+                    input_tokens: (raw * 2) as u64,
+                    output_tokens: 0,
+                    cached_tokens: None,
+                },
+                "",
+            )
+        });
+        let report = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &ProviderConfig::default(),
+                policy: &policy,
+                system: "",
+                current_turn_start: history.len(),
+                trigger: PassTrigger::Automatic,
+                cancel: &cancel,
+                events: None,
+            },
+        )
+        .await;
+
+        assert!(report.skipped.is_none(), "{:?}", report.skipped);
+        assert_eq!(
+            report.outcome,
+            Some(MaintenanceOutcome::Compacted),
+            "{:?}",
+            report.failure
+        );
+        assert_eq!(provider_impl.requests.lock().unwrap().len(), 1);
     }
 }

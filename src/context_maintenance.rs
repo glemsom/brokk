@@ -5,9 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DEFAULT_SMART_ZONE_PERCENT, SMART_ZONE_MAX_PERCENT, SMART_ZONE_MIN_PERCENT};
-use crate::estimator::{
-    compaction_eligible, estimate_messages_tokens, estimate_text_tokens, ContextSize, TokenDelta,
-};
+use crate::estimator::{compaction_eligible, ContextSize, TokenCalibration, TokenDelta};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, Role, ToolCall};
 
@@ -88,8 +86,8 @@ impl MaintenancePolicy {
     /// Reserves the summary system prompt and a quarter of the window for
     /// expected summary output so the isolated summarization request stays
     /// within the effective context window.
-    pub fn summary_input_budget_tokens(&self) -> usize {
-        let prompt_tokens = estimate_text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
+    pub fn summary_input_budget_tokens(&self, calibration: TokenCalibration) -> usize {
+        let prompt_tokens = calibration.text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
         let output_reserve = self
             .context_window
             .saturating_mul(SUMMARY_OUTPUT_RESERVE_PERCENT)
@@ -102,8 +100,11 @@ impl MaintenancePolicy {
     /// Safe compaction budgets for any trigger, or a clear actionable error
     /// when the context window is too small to hold even the minimal summary
     /// request and result.
-    pub fn compaction_budget(&self) -> Result<CompactionBudget, String> {
-        let prompt_tokens = estimate_text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
+    pub fn compaction_budget(
+        &self,
+        calibration: TokenCalibration,
+    ) -> Result<CompactionBudget, String> {
+        let prompt_tokens = calibration.text_tokens(crate::compaction::SUMMARY_SYSTEM_PROMPT);
         let minimum_window =
             prompt_tokens + MIN_SUMMARY_INPUT_BUDGET_TOKENS + MIN_SUMMARY_RESULT_BUDGET_TOKENS;
         if self.context_window < minimum_window {
@@ -113,9 +114,9 @@ impl MaintenancePolicy {
             ));
         }
         let summary_input_tokens = if self.maintenance_eligible() {
-            self.summary_input_budget_tokens()
+            self.summary_input_budget_tokens(calibration)
         } else {
-            self.summary_input_budget_tokens()
+            self.summary_input_budget_tokens(calibration)
                 .max(MIN_SUMMARY_INPUT_BUDGET_TOKENS)
         };
         let max_result_tokens = if self.maintenance_eligible() {
@@ -356,13 +357,17 @@ pub fn plan_compaction_after_trim(
 ///
 /// The suffix is bounded by `tail_budget_tokens`, but the newest message is
 /// always protected even when it alone exceeds the budget.
-pub fn recent_tail_boundary(messages: &[ChatMessage], tail_budget_tokens: usize) -> usize {
+pub fn recent_tail_boundary(
+    messages: &[ChatMessage],
+    tail_budget_tokens: usize,
+    calibration: TokenCalibration,
+) -> usize {
     if messages.is_empty() {
         return 0;
     }
     let token_counts: Vec<usize> = messages
         .iter()
-        .map(|message| estimate_messages_tokens(std::slice::from_ref(message)))
+        .map(|message| calibration.messages_tokens(std::slice::from_ref(message)))
         .collect();
     let mut boundary = messages.len();
     let mut suffix_tokens = 0usize;
@@ -394,8 +399,8 @@ impl TrimPlan {
         self.after.saved_since(self.before)
     }
 
-    fn unchanged(messages: &[ChatMessage], system: &str) -> Self {
-        let size = ContextSize::measure(messages, system, None);
+    fn unchanged(messages: &[ChatMessage], system: &str, calibration: TokenCalibration) -> Self {
+        let size = ContextSize::measure_with_calibration(messages, system, None, calibration);
         Self {
             messages: messages.to_vec(),
             before: size,
@@ -425,11 +430,12 @@ pub fn plan_trim(
     current_turn_start: usize,
     archive_ref: &str,
     system: &str,
+    calibration: TokenCalibration,
 ) -> TrimPlan {
-    let tail_boundary = recent_tail_boundary(messages, policy.recent_tail_tokens());
+    let tail_boundary = recent_tail_boundary(messages, policy.recent_tail_tokens(), calibration);
     let old_limit = tail_boundary.min(current_turn_start.min(messages.len()));
     if old_limit == 0 {
-        return TrimPlan::unchanged(messages, system);
+        return TrimPlan::unchanged(messages, system, calibration);
     }
 
     let mut output = Vec::with_capacity(messages.len());
@@ -495,7 +501,7 @@ pub fn plan_trim(
                 }
                 let result_index = pairing[call_index];
                 let result = &group[result_index];
-                if let Some(trimmed) = excerpt_tool_result(result, archive_ref) {
+                if let Some(trimmed) = excerpt_tool_result(result, archive_ref, calibration) {
                     oversized_results_trimmed += 1;
                     output.push(trimmed);
                 } else {
@@ -510,12 +516,12 @@ pub fn plan_trim(
         index += 1;
     }
 
-    let before = ContextSize::measure(messages, system, None);
-    let after = ContextSize::measure(&output, system, None);
+    let before = ContextSize::measure_with_calibration(messages, system, None, calibration);
+    let after = ContextSize::measure_with_calibration(&output, system, None, calibration);
     if failed_pairs_collapsed == 0 && oversized_results_trimmed == 0
         || after.tokens() >= before.tokens()
     {
-        return TrimPlan::unchanged(messages, system);
+        return TrimPlan::unchanged(messages, system, calibration);
     }
     TrimPlan {
         messages: output,
@@ -631,11 +637,15 @@ fn single_line_summary(text: &str, max_chars: usize) -> String {
     truncated
 }
 
-fn excerpt_tool_result(result: &ChatMessage, archive_ref: &str) -> Option<ChatMessage> {
+fn excerpt_tool_result(
+    result: &ChatMessage,
+    archive_ref: &str,
+    calibration: TokenCalibration,
+) -> Option<ChatMessage> {
     if result.role != Role::Tool {
         return None;
     }
-    let old_tokens = estimate_text_tokens(&result.content);
+    let old_tokens = calibration.text_tokens(&result.content);
     if old_tokens <= OVERSIZED_TOOL_RESULT_TOKENS {
         return None;
     }
@@ -655,7 +665,7 @@ fn excerpt_tool_result(result: &ChatMessage, archive_ref: &str) -> Option<ChatMe
     let content = format!(
         "{head}\n[... {omitted} chars trimmed; full output archived at {archive_ref} ...]\n{tail}"
     );
-    if estimate_text_tokens(&content) >= old_tokens {
+    if calibration.text_tokens(&content) >= old_tokens {
         return None;
     }
     let mut trimmed = result.clone();
@@ -667,6 +677,7 @@ fn excerpt_tool_result(result: &ChatMessage, archive_ref: &str) -> Option<ChatMe
 mod tests {
     use super::*;
     use crate::config::{SMART_ZONE_MAX_PERCENT, SMART_ZONE_MIN_PERCENT};
+    use crate::estimator::{estimate_messages_tokens, estimate_text_tokens};
     use crate::test_support::text_with_tokens;
 
     const ARCHIVE: &str = "/tmp/session/context.archive-test.json";
@@ -790,12 +801,12 @@ mod tests {
         for window in [40_000, 80_000, 200_000] {
             let policy = MaintenancePolicy::new(window, 75);
             let output_reserve = window * SUMMARY_OUTPUT_RESERVE_PERCENT / 100;
-            let budget = policy.summary_input_budget_tokens();
+            let budget = policy.summary_input_budget_tokens(TokenCalibration::IDENTITY);
             assert_eq!(budget, window - prompt_tokens - output_reserve);
             assert!(budget + prompt_tokens + output_reserve <= window);
         }
         assert_eq!(
-            MaintenancePolicy::new(0, 75).summary_input_budget_tokens(),
+            MaintenancePolicy::new(0, 75).summary_input_budget_tokens(TokenCalibration::IDENTITY),
             0
         );
     }
@@ -807,12 +818,14 @@ mod tests {
             prompt_tokens + MIN_SUMMARY_INPUT_BUDGET_TOKENS + MIN_SUMMARY_RESULT_BUDGET_TOKENS;
 
         let tiny = MaintenancePolicy::new(minimum_window - 1, 50);
-        let error = tiny.compaction_budget().unwrap_err();
+        let error = tiny
+            .compaction_budget(TokenCalibration::IDENTITY)
+            .unwrap_err();
         assert!(error.contains("too small for compaction"), "{error}");
         assert!(error.contains("larger context window"), "{error}");
 
         let small = MaintenancePolicy::new(minimum_window + 200, 50);
-        let budget = small.compaction_budget().unwrap();
+        let budget = small.compaction_budget(TokenCalibration::IDENTITY).unwrap();
         assert!(budget.summary_input_tokens >= MIN_SUMMARY_INPUT_BUDGET_TOKENS);
         assert!(budget.max_result_tokens >= MIN_SUMMARY_RESULT_BUDGET_TOKENS);
         assert!(
@@ -826,9 +839,12 @@ mod tests {
 
         let eligible = MaintenancePolicy::new(40_000, 75);
         assert_eq!(
-            eligible.compaction_budget().unwrap(),
+            eligible
+                .compaction_budget(TokenCalibration::IDENTITY)
+                .unwrap(),
             CompactionBudget {
-                summary_input_tokens: eligible.summary_input_budget_tokens(),
+                summary_input_tokens: eligible
+                    .summary_input_budget_tokens(TokenCalibration::IDENTITY),
                 max_result_tokens: eligible.trigger_tokens(),
             }
         );
@@ -892,8 +908,11 @@ mod tests {
             user("five six seven eight"),
             user("nine ten eleven twelve"),
         ];
-        assert_eq!(recent_tail_boundary(&messages, 0), messages.len() - 1);
-        assert_eq!(recent_tail_boundary(&[], 10), 0);
+        assert_eq!(
+            recent_tail_boundary(&messages, 0, TokenCalibration::IDENTITY),
+            messages.len() - 1
+        );
+        assert_eq!(recent_tail_boundary(&[], 10, TokenCalibration::IDENTITY), 0);
 
         let token_counts: Vec<usize> = messages
             .iter()
@@ -901,17 +920,30 @@ mod tests {
             .collect();
         let last = token_counts[2];
         let last_two = token_counts[2] + token_counts[1];
-        assert_eq!(recent_tail_boundary(&messages, last), 2);
-        assert_eq!(recent_tail_boundary(&messages, last_two), 1);
         assert_eq!(
-            recent_tail_boundary(&messages, token_counts.iter().sum()),
+            recent_tail_boundary(&messages, last, TokenCalibration::IDENTITY),
+            2
+        );
+        assert_eq!(
+            recent_tail_boundary(&messages, last_two, TokenCalibration::IDENTITY),
+            1
+        );
+        assert_eq!(
+            recent_tail_boundary(
+                &messages,
+                token_counts.iter().sum(),
+                TokenCalibration::IDENTITY
+            ),
             0
         );
 
         // The newest message is always protected, even when it alone exceeds
         // the tail budget.
         let oversized = vec![user("tiny"), user(&text_with_tokens(1_000))];
-        assert_eq!(recent_tail_boundary(&oversized, 1), 1);
+        assert_eq!(
+            recent_tail_boundary(&oversized, 1, TokenCalibration::IDENTITY),
+            1
+        );
     }
 
     #[test]
@@ -927,7 +959,14 @@ mod tests {
             tail_filler(),
         ];
         let policy = policy();
-        let plan = plan_trim(&messages, &policy, messages.len(), ARCHIVE, "");
+        let plan = plan_trim(
+            &messages,
+            &policy,
+            messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
 
         assert!(plan.changed);
         assert_eq!(plan.failed_pairs_collapsed, 1);
@@ -977,13 +1016,81 @@ mod tests {
             messages.last().unwrap().content
         );
 
-        let idempotent = plan_trim(&plan.messages, &policy, plan.messages.len(), ARCHIVE, "");
+        let idempotent = plan_trim(
+            &plan.messages,
+            &policy,
+            plan.messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
         assert!(!idempotent.changed);
         assert_eq!(idempotent.saved_tokens(), 0);
         assert_eq!(idempotent.messages, plan.messages);
 
-        let again = plan_trim(&messages, &policy, messages.len(), ARCHIVE, "");
+        let again = plan_trim(
+            &messages,
+            &policy,
+            messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
         assert_eq!(again, plan, "trim planning is deterministic");
+    }
+
+    #[test]
+    fn calibrated_trim_estimates_scale_before_after_savings_and_tail_boundary() {
+        let messages = vec![
+            user("old task"),
+            bash_call("call-fail", "make test"),
+            tool_result(
+                "call-fail",
+                &format!(
+                    "exit code: 3 · elapsed 0.10s\n\n{}",
+                    text_with_tokens(3_000)
+                ),
+            ),
+            assistant("old final reply"),
+            tail_filler(),
+        ];
+        let policy = policy();
+        let raw = plan_trim(
+            &messages,
+            &policy,
+            messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
+        let calibration = TokenCalibration::from_factor(2.0);
+        let calibrated = plan_trim(&messages, &policy, messages.len(), ARCHIVE, "", calibration);
+
+        assert!(raw.changed && calibrated.changed);
+        assert_eq!(calibrated.messages, raw.messages);
+        assert_eq!(calibrated.before.tokens(), raw.before.tokens() * 2);
+        assert_eq!(calibrated.after.tokens(), raw.after.tokens() * 2);
+        assert_eq!(calibrated.saved_tokens(), raw.saved_tokens() * 2);
+
+        let tail_messages = vec![
+            user("one two three four five six seven eight"),
+            user("one two three four five six seven eight"),
+            user("one two three four five six seven eight"),
+        ];
+        let counts: Vec<usize> = tail_messages
+            .iter()
+            .map(|message| estimate_messages_tokens(std::slice::from_ref(message)))
+            .collect();
+        let budget = counts[1] + counts[2];
+        assert_eq!(
+            recent_tail_boundary(&tail_messages, budget, TokenCalibration::IDENTITY),
+            1
+        );
+        assert_eq!(
+            recent_tail_boundary(&tail_messages, budget, calibration),
+            2,
+            "calibrated per-message estimates consume the true-token tail budget faster"
+        );
     }
 
     #[test]
@@ -1025,7 +1132,14 @@ mod tests {
                 tool_result("call-1", result),
                 tail_filler(),
             ];
-            let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
+            let plan = plan_trim(
+                &messages,
+                &policy(),
+                messages.len(),
+                ARCHIVE,
+                "",
+                TokenCalibration::IDENTITY,
+            );
             assert!(plan.changed, "{result}");
             let stub = plan
                 .messages
@@ -1064,7 +1178,14 @@ mod tests {
             ),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
+        let plan = plan_trim(
+            &messages,
+            &policy(),
+            messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
         assert!(plan.changed);
         let stub = plan
             .messages
@@ -1092,7 +1213,14 @@ mod tests {
             tool_result("call-big", &content),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
+        let plan = plan_trim(
+            &messages,
+            &policy(),
+            messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
 
         assert!(plan.changed);
         assert_eq!(plan.oversized_results_trimmed, 1);
@@ -1135,11 +1263,25 @@ mod tests {
             tool_result("call-small", small),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
+        let plan = plan_trim(
+            &messages,
+            &policy(),
+            messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
         assert!(!plan.changed);
         assert_eq!(plan.messages, messages);
 
-        let idempotent = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
+        let idempotent = plan_trim(
+            &messages,
+            &policy(),
+            messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
         assert!(!idempotent.changed);
     }
 
@@ -1155,9 +1297,20 @@ mod tests {
             bash_call("old-fail", "false"),
             tool_result("old-fail", failed_result),
         ];
-        let boundary = recent_tail_boundary(&messages, policy().recent_tail_tokens());
+        let boundary = recent_tail_boundary(
+            &messages,
+            policy().recent_tail_tokens(),
+            TokenCalibration::IDENTITY,
+        );
         assert_eq!(boundary, 1, "failed pair should be inside the tail");
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
+        let plan = plan_trim(
+            &messages,
+            &policy(),
+            messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
         assert!(!plan.changed, "tail messages are verbatim");
         assert_eq!(plan.messages, messages);
 
@@ -1169,7 +1322,14 @@ mod tests {
             tool_result("current-fail", failed_result),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), 0, ARCHIVE, "");
+        let plan = plan_trim(
+            &messages,
+            &policy(),
+            0,
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
         assert!(!plan.changed);
         assert_eq!(plan.messages, messages);
 
@@ -1194,7 +1354,14 @@ mod tests {
             ),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
+        let plan = plan_trim(
+            &messages,
+            &policy(),
+            messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
         assert!(plan.changed);
         assert_eq!(plan.messages[0], messages[0]);
         assert_eq!(plan.messages[1], messages[1]);
@@ -1228,7 +1395,14 @@ mod tests {
             tool_result("ok", "exit code: 0 · elapsed 0.01s\n\nhi"),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
+        let plan = plan_trim(
+            &messages,
+            &policy(),
+            messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
         assert!(plan.changed);
         assert_eq!(plan.failed_pairs_collapsed, 1);
         let roles: Vec<Role> = plan.messages.iter().map(|message| message.role).collect();
@@ -1402,7 +1576,14 @@ mod tests {
             // when no current turn blocks it.
             user(&text_with_tokens(8_500)),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
+        let plan = plan_trim(
+            &messages,
+            &policy(),
+            messages.len(),
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
         assert!(plan.changed);
 
         // With the boundary cutting between the assistant call and its result,
@@ -1415,7 +1596,14 @@ mod tests {
                 &format!("exit code: 0 · elapsed 0.02s\n\n{large}"),
             ),
         ];
-        let plan = plan_trim(&messages, &policy(), 2, ARCHIVE, "");
+        let plan = plan_trim(
+            &messages,
+            &policy(),
+            2,
+            ARCHIVE,
+            "",
+            TokenCalibration::IDENTITY,
+        );
         assert!(!plan.changed, "a current-turn result protects its call");
         assert_eq!(plan.messages, messages);
     }
