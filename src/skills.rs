@@ -175,6 +175,14 @@ impl Skill {
         out
     }
 
+    /// Whether `text` is a canonical activation payload wrapper.
+    ///
+    /// Compaction uses this to carry active skill and capability contracts
+    /// through verbatim instead of relying on the summarizer to copy them.
+    pub fn is_activation_payload(text: &str) -> bool {
+        text.starts_with("<brokk-skill>\n") && text.trim_end().ends_with(SKILL_CLOSE)
+    }
+
     /// The short, stable response for a repeat activation in the same session.
     ///
     /// The canonical payload was already delivered, so repeating it would spend

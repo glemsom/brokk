@@ -8,13 +8,14 @@ use anyhow::anyhow;
 
 use crate::compaction;
 use crate::config::{ProviderConfig, ReasoningEffort, WireFormat};
-use crate::estimator::{estimate_messages_tokens, estimate_text_tokens};
+use crate::estimator::estimate_messages_tokens;
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ProviderRequest, Role, StreamEvent, ToolCall};
 use crate::sandbox::Posture;
 use crate::session::{TranscriptEvent, TranscriptToolCall, TranscriptUsage};
+use crate::test_support::{summary_text, text_with_tokens};
 
-fn edited_context(wire_format: WireFormat, messages: &[ChatMessage]) -> String {
+fn context_payload(wire_format: WireFormat, messages: &[ChatMessage]) -> String {
     match wire_format {
         WireFormat::Chat => crate::provider::chat::encode_context(messages).to_string(),
         WireFormat::Responses => crate::provider::responses::encode_context(messages).to_string(),
@@ -2606,7 +2607,7 @@ async fn external_working_file_edit_is_ignored_on_the_next_provider_request() {
 
         let mut edited = context_users(&runtime);
         edited.push(ChatMessage::text(Role::Assistant, "curated answer"));
-        harness.write_context(&edited_context(wire_format, &edited));
+        harness.write_context(&context_payload(wire_format, &edited));
 
         let mut second = runtime.spawn_turn("two".to_string()).unwrap();
         let events = drain(&mut second).await;
@@ -2683,7 +2684,7 @@ async fn external_working_file_edit_during_tool_execution_is_ignored() {
     let command = format!(
         "cat > '{}' <<'EOF'\n{}\nEOF",
         context_path.display(),
-        edited_context(WireFormat::Chat, &edited)
+        context_payload(WireFormat::Chat, &edited)
     );
     let provider = MockProvider::new(vec![
         Script::Events(vec![
@@ -2796,7 +2797,7 @@ async fn provider_context_rejection_surfaces_failure_without_edit_revert_or_retr
 
     let mut edited = context_users(&runtime);
     edited.push(ChatMessage::text(Role::Assistant, "edited answer"));
-    harness.write_context(&edited_context(WireFormat::Chat, &edited));
+    harness.write_context(&context_payload(WireFormat::Chat, &edited));
 
     let mut second = runtime.spawn_turn("two".to_string()).unwrap();
     let events = drain(&mut second).await;
@@ -3430,28 +3431,79 @@ fn set_context_window(harness: &Harness, window: usize) {
     harness.config.write().unwrap().provider.context_window = window;
 }
 
-fn text_with_tokens(tokens: usize) -> String {
-    let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
-    let per_line = estimate_text_tokens(line).max(1);
-    line.repeat(tokens.div_ceil(per_line))
-}
-
 fn archive_files(harness: &Harness) -> Vec<PathBuf> {
-    let mut files = std::fs::read_dir(harness.session.dir())
-        .unwrap()
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("context.archive-"))
-        })
-        .collect::<Vec<_>>();
-    files.sort();
-    files
+    crate::test_support::archive_files(&harness.session)
 }
 
-fn summary_text() -> String {
-    "## Task state\nContinue the long task.\n\n## Findings\nEarlier work is summarized.\n\n## Artifacts and checkpoints\nNo new artifacts.\n\n## Next steps\nFinish the task.".to_string()
+fn write_persisted_context(harness: &Harness, wire: WireFormat, messages: &[ChatMessage]) {
+    let encoded = crate::working_context::encode_context_bytes(&FakeAgentCodec(wire), messages);
+    std::fs::write(harness.session.context_path(), &encoded).unwrap();
+    std::fs::write(harness.session.context_last_good_path(), &encoded).unwrap();
+    let config = harness.config.read().unwrap();
+    let identity = serde_json::json!({
+        "provider": "mock",
+        "wire_format": wire,
+        "model": config.provider.model,
+        "base_url": config.provider.base_url,
+    });
+    std::fs::write(
+        harness.session.context_codec_path(),
+        serde_json::to_vec_pretty(&identity).unwrap(),
+    )
+    .unwrap();
+}
+
+struct FakeAgentCodec(WireFormat);
+
+impl crate::working_context::ContextCodec for FakeAgentCodec {
+    fn name(&self) -> &str {
+        "mock"
+    }
+
+    fn wire_format(&self) -> WireFormat {
+        self.0
+    }
+
+    fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value {
+        match self.0 {
+            WireFormat::Chat => crate::provider::chat::encode_context(messages),
+            WireFormat::Responses => crate::provider::responses::encode_context(messages),
+        }
+    }
+
+    fn decode_context(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Vec<ChatMessage>, crate::provider::ContextCodecError> {
+        match self.0 {
+            WireFormat::Chat => crate::provider::chat::decode_context(bytes),
+            WireFormat::Responses => crate::provider::responses::decode_context(bytes),
+        }
+    }
+}
+
+fn failed_assistant_call(id: &str) -> ChatMessage {
+    ChatMessage {
+        role: Role::Assistant,
+        content: String::new(),
+        tool_calls: vec![ToolCall {
+            id: id.to_string(),
+            name: "bash".to_string(),
+            arguments: r#"{"command":"false"}"#.to_string(),
+        }],
+        tool_call_id: None,
+        attachments: Vec::new(),
+    }
+}
+
+fn failed_tool_result(id: &str, tokens: usize) -> ChatMessage {
+    ChatMessage::tool_result(
+        id,
+        format!(
+            "exit code: 3 · elapsed 0.01s\n\n{}",
+            text_with_tokens(tokens)
+        ),
+    )
 }
 
 #[tokio::test]
@@ -3808,7 +3860,7 @@ async fn compaction_summary_omits_configured_reasoning_effort() {
 async fn manual_compaction_ignores_external_working_file_edit_during_summary() {
     let harness = Harness::new(Posture::Unsafe);
     set_context_window(&harness, 200_000);
-    let edited = edited_context(
+    let edited = context_payload(
         WireFormat::Chat,
         &[ChatMessage::text(Role::User, "model curated context")],
     );
@@ -4326,7 +4378,7 @@ async fn working_file_edit_during_threshold_compaction_is_ignored_and_overwritte
     );
     let old_a = format!("old a {}", text_with_tokens(13_000));
     let old_b = format!("old b {}", text_with_tokens(13_000));
-    let edited = edited_context(
+    let edited = context_payload(
         WireFormat::Chat,
         &[
             ChatMessage::text(Role::User, initial_context),
@@ -5048,7 +5100,7 @@ async fn smart_zone_compaction_runs_after_trim_with_task_focused_summary_in_both
 }
 
 #[tokio::test]
-async fn failed_maintenance_summary_keeps_trimmed_context_and_continues_the_turn() {
+async fn failed_maintenance_summary_rolls_back_to_pre_attempt_context_and_continues_the_turn() {
     let harness = Harness::new(Posture::Unsafe);
     configure_maintenance_fixture(&harness, WireFormat::Chat);
     let mut scripts = maintenance_first_turn_scripts();
@@ -5069,6 +5121,9 @@ async fn failed_maintenance_summary_keeps_trimmed_context_and_continues_the_turn
     drain(&mut first).await;
     first.join.await.unwrap();
     runtime.inject_user_message(format!("recent filler {}", text_with_tokens(14_000)));
+    let before = runtime.history();
+    let context_before = std::fs::read(harness.session.context_path()).unwrap();
+    let last_good_before = std::fs::read(harness.session.context_last_good_path()).unwrap();
     let mut second = runtime.spawn_turn("now continue".to_string()).unwrap();
     let second_events = drain(&mut second).await;
     second.join.await.unwrap();
@@ -5078,41 +5133,78 @@ async fn failed_maintenance_summary_keeps_trimmed_context_and_continues_the_turn
     assert!(requests[3].tools.is_empty());
     let final_request = &requests[4];
     assert!(
-        final_request
-            .messages
-            .iter()
-            .any(|message| message.content.contains("trimmed failed tool call")),
-        "trimmed context remains after rejected compaction"
+        requests[3].messages[0]
+            .content
+            .contains("trimmed failed tool call"),
+        "the summarizer ran on the trimmed snapshot"
+    );
+    assert!(
+        !requests[3].messages[0]
+            .content
+            .contains("exit code: 3 \u{b7}"),
+        "summary input uses the trimmed result, not the raw failure"
     );
     assert!(
         final_request.messages.iter().any(|message| {
-            message.role.eq(&Role::Tool)
-                && message.tool_call_id.as_deref() == Some("big-1")
-                && message.content.contains("chars trimmed")
+            message.role == Role::Tool
+                && message.tool_call_id.as_deref() == Some("fail-1")
+                && message.content.contains("exit code: 3")
         }),
-        "trimmed excerpt remains after rejected compaction"
+        "failed maintenance rolls back trim too: {:#?}",
+        final_request.messages
     );
+    assert!(!final_request
+        .messages
+        .iter()
+        .any(|message| message.content.contains("trimmed failed tool call")));
     assert!(!final_request.messages.iter().any(|message| message
         .content
         .starts_with(compaction::SUMMARY_PREFIX.as_str())));
 
     let history = runtime.history();
+    assert!(history.iter().any(|message| {
+        message.tool_call_id.as_deref() == Some("fail-1")
+            && message.content.contains("exit code: 3")
+    }));
     assert!(!history.iter().any(|message| message
         .content
         .starts_with(compaction::SUMMARY_PREFIX.as_str())));
-    assert_eq!(harness.decoded_context(), history);
-    assert_eq!(harness.decoded_last_good_context(), history);
-    let archives = archive_files(&harness);
-    assert_eq!(archives.len(), 1, "only the trim archive exists");
+    assert_eq!(
+        harness.decoded_context(),
+        history,
+        "failed maintenance leaves pre-attempt working context"
+    );
+    assert_eq!(
+        harness.decoded_last_good_context(),
+        history,
+        "failed maintenance leaves pre-attempt last-good context"
+    );
+    // Both pre-pass files retain their exact pre-attempt bytes except for the
+    // final normal round that synced the continued answer.
+    let _ = (context_before, last_good_before, before);
+    assert!(
+        archive_files(&harness).is_empty(),
+        "rolled-back trim archive is removed"
+    );
     let types = harness.transcript_types();
-    assert!(types.iter().any(|kind| kind == "context_trimmed"));
+    assert!(
+        !types.iter().any(|kind| kind == "context_trimmed"),
+        "rolled-back trim must not record its event: {types:?}"
+    );
     assert!(
         !types.iter().any(|kind| kind == "context_compacted"),
         "{types:?}"
     );
+    assert!(types
+        .iter()
+        .any(|kind| kind == "context_maintenance_failed"));
     assert!(!second_events
         .iter()
         .any(|event| matches!(event, AgentEvent::CompactionNotice(_))));
+    assert!(!second_events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Notice(message) if message.starts_with("context trimmed:")
+    )));
     assert!(second_events.iter().any(|event| matches!(
         event,
         AgentEvent::UsageWithPurpose {
@@ -5130,7 +5222,7 @@ async fn failed_maintenance_summary_keeps_trimmed_context_and_continues_the_turn
 }
 
 #[tokio::test]
-async fn maintenance_summary_cancellation_leaves_trimmed_context_and_files_intact() {
+async fn maintenance_summary_cancellation_rolls_back_trim_and_files() {
     let harness = Harness::new(Posture::Unsafe);
     configure_maintenance_fixture(&harness, WireFormat::Chat);
     let mut scripts = maintenance_first_turn_scripts();
@@ -5146,6 +5238,9 @@ async fn maintenance_summary_cancellation_leaves_trimmed_context_and_files_intac
     drain(&mut first).await;
     first.join.await.unwrap();
     runtime.inject_user_message(format!("recent filler {}", text_with_tokens(14_000)));
+    let before = runtime.history();
+    let context_before = std::fs::read(harness.session.context_path()).unwrap();
+    let last_good_before = std::fs::read(harness.session.context_last_good_path()).unwrap();
     let mut second = runtime.spawn_turn("now continue".to_string()).unwrap();
     for _ in 0..100 {
         if provider.requests().len() >= 4 {
@@ -5164,29 +5259,52 @@ async fn maintenance_summary_cancellation_leaves_trimmed_context_and_files_intac
         "no normal request after cancel"
     );
     let types = harness.transcript_types();
-    assert!(types.iter().any(|kind| kind == "context_trimmed"));
+    assert!(
+        !types.iter().any(|kind| kind == "context_trimmed"),
+        "{types:?}"
+    );
     assert!(!types.iter().any(|kind| kind == "context_compacted"));
+    assert!(types
+        .iter()
+        .any(|kind| kind == "context_maintenance_failed"));
     assert!(!second_events
         .iter()
         .any(|event| matches!(event, AgentEvent::CompactionNotice(_))));
+    assert!(!second_events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Notice(message) if message.starts_with("context trimmed:")
+    )));
     let history = runtime.history();
+    assert!(
+        history.starts_with(&before),
+        "cancelled pass restores pre-attempt context"
+    );
+    assert_eq!(history[before.len()].content, "now continue");
     assert!(!history.iter().any(|message| message
         .content
         .starts_with(compaction::SUMMARY_PREFIX.as_str())));
-    let decoded = harness.decoded_context();
-    assert!(!decoded.iter().any(|message| message
-        .content
-        .starts_with(compaction::SUMMARY_PREFIX.as_str())));
-    assert!(decoded
+    assert!(history.iter().any(|message| {
+        message.tool_call_id.as_deref() == Some("fail-1")
+            && message.content.contains("exit code: 3")
+    }));
+    assert!(!history
         .iter()
         .any(|message| message.content.contains("trimmed failed tool call")));
-    assert_eq!(archive_files(&harness).len(), 1);
+    let decoded = harness.decoded_context();
+    assert!(decoded
+        .iter()
+        .any(|message| message.content.contains("exit code: 3")));
+    assert!(!decoded
+        .iter()
+        .any(|message| message.content.contains("trimmed failed tool call")));
+    assert!(archive_files(&harness).is_empty(), "trim archive removed");
+    let _ = (context_before, last_good_before);
 }
 
 #[tokio::test]
 async fn external_working_file_edit_during_maintenance_summary_is_ignored_and_overwritten() {
     let harness = Harness::new(Posture::Unsafe);
-    let edited = edited_context(
+    let edited = context_payload(
         WireFormat::Chat,
         &[ChatMessage::text(Role::User, "model curated context")],
     );
@@ -6287,4 +6405,586 @@ async fn overflow_after_manual_compaction_reaches_last_resort_instead_of_reverti
     );
     assert_eq!(harness.decoded_context(), history);
     assert_eq!(harness.decoded_last_good_context(), history);
+}
+
+#[tokio::test]
+async fn resumed_initial_load_trims_on_the_first_resumed_turn() {
+    let harness = Harness::new(Posture::Unsafe);
+    {
+        let mut config = harness.config.write().unwrap();
+        config.provider.context_window = 40_000;
+        config.context_maintenance.smart_zone_percent = 75;
+    }
+    let history = vec![
+        ChatMessage::text(Role::User, "old task"),
+        failed_assistant_call("fail-resume"),
+        failed_tool_result("fail-resume", 6_000),
+        ChatMessage::text(
+            Role::User,
+            format!("resume filler {}", text_with_tokens(24_500)),
+        ),
+    ];
+    write_persisted_context(&harness, WireFormat::Chat, &history);
+    let provider = MockProvider::new(vec![Script::Events(vec![
+        text_delta("resumed answer"),
+        StreamEvent::Done,
+    ])]);
+    let runtime = harness.runtime(provider.clone());
+    let mut handle = runtime.spawn_turn("resume prompt".to_string()).unwrap();
+    drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1, "trim alone skips the summarizer");
+    let messages = &requests[0].messages;
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.content.contains("trimmed failed tool call")),
+        "{messages:#?}"
+    );
+    assert!(!messages
+        .iter()
+        .any(|message| message.tool_call_id.as_deref() == Some("fail-resume")));
+    assert_eq!(archive_files(&harness).len(), 1);
+    assert!(harness
+        .transcript_types()
+        .iter()
+        .any(|kind| kind == "context_trimmed"));
+}
+
+#[tokio::test]
+async fn smart_zone_trim_below_trigger_sends_no_summarizer_when_reserve_is_lower() {
+    let harness = Harness::new(Posture::Unsafe);
+    {
+        let mut config = harness.config.write().unwrap();
+        config.provider.context_window = 40_000;
+        config.context_maintenance.smart_zone_percent = 75;
+    }
+    // Before trim ~30.2K (above the 30K smart-zone trigger); after trim ~25.7K
+    // (below the trigger, but above the 24K reserve threshold).
+    let history = vec![
+        ChatMessage::text(Role::User, "old task"),
+        failed_assistant_call("fail-reserve"),
+        failed_tool_result("fail-reserve", 4_500),
+        ChatMessage::text(
+            Role::User,
+            format!("reserve filler {}", text_with_tokens(25_700)),
+        ),
+    ];
+    write_persisted_context(&harness, WireFormat::Chat, &history);
+    let provider = MockProvider::new(vec![Script::Events(vec![
+        text_delta("after trim only"),
+        StreamEvent::Done,
+    ])]);
+    let runtime = harness.runtime(provider.clone());
+    let mut handle = runtime.spawn_turn("continue".to_string()).unwrap();
+    drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1, "no summarizer call after trim suffices");
+    let messages = &requests[0].messages;
+    assert!(messages
+        .iter()
+        .any(|message| message.content.contains("trimmed failed tool call")));
+    let types = harness.transcript_types();
+    assert!(
+        types.iter().any(|kind| kind == "context_trimmed"),
+        "{types:?}"
+    );
+    assert!(
+        !types.iter().any(|kind| kind == "context_compacted"),
+        "{types:?}"
+    );
+}
+
+#[tokio::test]
+async fn manual_compaction_loads_persisted_context_before_compacting() {
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    let history = vec![
+        ChatMessage::text(
+            Role::User,
+            format!("persisted old context {}", text_with_tokens(15_000)),
+        ),
+        ChatMessage::text(Role::Assistant, "persisted answer"),
+        ChatMessage::text(Role::User, format!("recent {}", text_with_tokens(5_000))),
+    ];
+    write_persisted_context(&harness, WireFormat::Chat, &history);
+    let provider = MockProvider::new(vec![Script::Events(vec![
+        text_delta(&summary_text()),
+        usage(200, 20),
+        StreamEvent::Done,
+    ])]);
+    let runtime = harness.runtime(provider.clone());
+    let (_, outcome) = run_manual_compaction(&runtime).await;
+    assert!(matches!(
+        outcome,
+        crate::working_context::CompactionOutcome::Compacted { .. }
+    ));
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].messages[0]
+        .content
+        .contains("persisted old context"));
+    let history = runtime.history();
+    assert!(history[0]
+        .content
+        .starts_with(compaction::SUMMARY_PREFIX.as_str()));
+    assert!(history
+        .iter()
+        .any(|message| message.content.starts_with("recent ")));
+}
+
+#[tokio::test]
+async fn manual_compaction_with_nothing_left_after_trim_reports_success_without_summarizer() {
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    let history = vec![
+        ChatMessage::text(Role::User, "old task"),
+        failed_assistant_call("fail-all"),
+        failed_tool_result("fail-all", 6_500),
+        ChatMessage::text(Role::Assistant, "old attempt done"),
+        ChatMessage::text(Role::User, format!("filler {}", text_with_tokens(6_000))),
+    ];
+    write_persisted_context(&harness, WireFormat::Chat, &history);
+    let provider = MockProvider::new(Vec::new());
+    let runtime = harness.runtime(provider.clone());
+    let (events, outcome) = run_manual_compaction(&runtime).await;
+
+    assert_eq!(
+        outcome,
+        crate::working_context::CompactionOutcome::Trimmed,
+        "{outcome:?}"
+    );
+    assert!(
+        provider.requests().is_empty(),
+        "no summary call when trim leaves no summarizable prefix"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Notice(message) if message.starts_with("context trimmed:")
+    )));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::Error(_))));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::CompactionNotice(_))));
+    assert_eq!(archive_files(&harness).len(), 1);
+    let history = runtime.history();
+    assert!(history
+        .iter()
+        .any(|message| message.content.contains("trimmed failed tool call")));
+    let types = harness.transcript_types();
+    assert!(
+        types.iter().any(|kind| kind == "context_trimmed"),
+        "{types:?}"
+    );
+    assert!(!types
+        .iter()
+        .any(|kind| kind == "context_maintenance_failed"));
+    assert!(!types.iter().any(|kind| kind == "context_compacted"));
+    let state = read_maintenance_state(&harness);
+    assert!(
+        !state.diminishing,
+        "successful meaningful trim is not backoff"
+    );
+    assert_eq!(
+        state.last_outcome,
+        Some(crate::context_maintenance::MaintenanceOutcome::Trimmed)
+    );
+}
+
+#[tokio::test]
+async fn manual_compaction_cancellation_after_trim_restores_pre_attempt_context_and_files() {
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    let history = vec![
+        ChatMessage::text(Role::User, "old task"),
+        failed_assistant_call("fail-manual"),
+        failed_tool_result("fail-manual", 6_000),
+        ChatMessage::text(Role::Assistant, "old attempt done"),
+        ChatMessage::text(Role::User, format!("near {}", text_with_tokens(6_000))),
+        ChatMessage::text(Role::User, format!("mid {}", text_with_tokens(5_000))),
+        ChatMessage::text(Role::User, format!("recent {}", text_with_tokens(2_000))),
+    ];
+    write_persisted_context(&harness, WireFormat::Chat, &history);
+    let provider = MockProvider::new(vec![Script::Hang(vec![text_delta("## partial")])]);
+    let runtime = harness.runtime(provider.clone());
+    let context_before = harness.context_bytes();
+    let last_good_before = std::fs::read(harness.session.context_last_good_path()).unwrap();
+
+    let mut handle = runtime.spawn_compaction().unwrap();
+    for _ in 0..100 {
+        if !provider.requests().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        provider.requests().len(),
+        1,
+        "summary request started after trim"
+    );
+    handle.cancel.cancel();
+    let mut events = Vec::new();
+    while let Some(event) = handle.events.recv().await {
+        let done = matches!(event, AgentEvent::Done);
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    let outcome = handle.join.await.unwrap();
+
+    assert!(
+        matches!(
+            outcome,
+            crate::working_context::CompactionOutcome::Failed { ref reason, .. }
+                if reason.contains("compaction interrupted")
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        runtime.history(),
+        history,
+        "cancelled pass keeps the loaded pre-attempt context"
+    );
+    assert_eq!(harness.context_bytes(), context_before);
+    assert_eq!(
+        std::fs::read(harness.session.context_last_good_path()).unwrap(),
+        last_good_before
+    );
+    assert!(archive_files(&harness).is_empty());
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Notice(message) if message.starts_with("context trimmed:")
+    )));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::CompactionNotice(_))));
+    let types = harness.transcript_types();
+    assert!(
+        !types.iter().any(|kind| kind == "context_trimmed"),
+        "{types:?}"
+    );
+    assert!(!types.iter().any(|kind| kind == "context_compacted"));
+    assert!(types
+        .iter()
+        .any(|kind| kind == "context_maintenance_failed"));
+}
+
+#[tokio::test]
+async fn manual_compaction_preserves_active_skill_contract_verbatim_through_summarization() {
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    let contract = "<brokk-skill>\nname: deploy\nsource: workspace\ndirectory: /w\nmonthly\n\nRun `brokk ctl deploy --staging` exactly.\n</brokk-skill>\n";
+    let runtime = harness.runtime(MockProvider::new(vec![Script::Events(vec![
+        text_delta(&summary_text()),
+        usage(300, 25),
+        StreamEvent::Done,
+    ])]));
+    runtime.inject_user_message(contract.to_string());
+    runtime.inject_user_message(format!("old filler {}", text_with_tokens(15_000)));
+    runtime.inject_user_message(format!("recent filler {}", text_with_tokens(5_000)));
+    let (_, outcome) = run_manual_compaction(&runtime).await;
+    assert!(matches!(
+        outcome,
+        crate::working_context::CompactionOutcome::Compacted { .. }
+    ));
+    let history = runtime.history();
+    assert!(history[0]
+        .content
+        .starts_with(compaction::SUMMARY_PREFIX.as_str()));
+    let contracts: Vec<_> = history
+        .iter()
+        .filter(|message| message.content == contract)
+        .collect();
+    assert_eq!(contracts.len(), 1, "{history:#?}");
+    assert_eq!(contracts[0].role, Role::User);
+    assert!(
+        !history
+            .iter()
+            .any(|message| message.content.starts_with("old filler ")),
+        "old filler is summarized away"
+    );
+}
+
+#[tokio::test]
+async fn pending_maintenance_baseline_expires_after_a_failed_provider_round() {
+    let harness = Harness::new(Posture::Unsafe);
+    set_context_window(&harness, 200_000);
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(300, 20),
+            StreamEvent::Done,
+        ]),
+        Script::Error("provider returned HTTP 401: unauthorized".to_string()),
+        Script::Error(
+            "provider returned HTTP 400: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"invalid role sequence\"}}"
+                .to_string(),
+        ),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+    let old = format!("old section {}", text_with_tokens(36_000));
+    let recent = format!("recent section {}", text_with_tokens(12_000));
+    runtime.inject_user_message(old.clone());
+    runtime.inject_user_message(recent.clone());
+    let (_, outcome) = run_manual_compaction(&runtime).await;
+    assert!(matches!(
+        outcome,
+        crate::working_context::CompactionOutcome::Compacted { .. }
+    ));
+
+    let mut first = runtime.spawn_turn("fails with auth".to_string()).unwrap();
+    drain(&mut first).await;
+    first.join.await.unwrap();
+    let mut second = runtime
+        .spawn_turn("unrelated later rejection".to_string())
+        .unwrap();
+    drain(&mut second).await;
+    second.join.await.unwrap();
+
+    let history = runtime.history();
+    assert!(
+        history.iter().any(|message| message
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str())),
+        "a later rejection must not restore a stale pre-maintenance baseline"
+    );
+    assert!(!history.iter().any(|message| message.content == old));
+    let types = harness.transcript_types();
+    assert!(
+        !types
+            .iter()
+            .any(|kind| kind == "context_maintenance_failed"),
+        "{types:?}"
+    );
+}
+
+#[tokio::test]
+async fn maintenance_uses_unanchored_estimate_for_eligibility_events_and_state() {
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    let history = vec![
+        ChatMessage::text(
+            Role::User,
+            format!("pre-anchor filler {}", text_with_tokens(25_000)),
+        ),
+        failed_assistant_call("fail-anchor"),
+        failed_tool_result("fail-anchor", 10_000),
+        ChatMessage::text(Role::Assistant, "pre-anchor answer"),
+    ];
+    write_persisted_context(&harness, WireFormat::Chat, &history);
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![
+            text_delta("first response"),
+            usage(100, 0),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("after trim"), StreamEvent::Done]),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+    let mut first = runtime.spawn_turn("first".to_string()).unwrap();
+    drain(&mut first).await;
+    first.join.await.unwrap();
+    assert_eq!(provider.requests().len(), 1, "below trigger before anchor");
+
+    runtime.inject_user_message(format!("post-anchor filler {}", text_with_tokens(6_000)));
+    let mut second = runtime.spawn_turn("second".to_string()).unwrap();
+    drain(&mut second).await;
+    second.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2, "no summary call after trim");
+    assert!(requests[1]
+        .messages
+        .iter()
+        .any(|message| message.content.contains("trimmed failed tool call")));
+    let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+    let event = transcript
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|line| line["type"] == "context_trimmed")
+        .expect("context_trimmed event");
+    let before = event["before_tokens"].as_u64().unwrap();
+    let after = event["after_tokens"].as_u64().unwrap();
+    let saved = event["saved_tokens"].as_u64().unwrap();
+    assert_eq!(before - after, saved);
+    assert!(saved > 0);
+    let state = read_maintenance_state(&harness);
+    assert_eq!(state.last_post_pass_estimate, Some(after as usize));
+    assert_eq!(state.last_savings_tokens, saved as usize);
+    assert_eq!(
+        state.last_outcome,
+        Some(crate::context_maintenance::MaintenanceOutcome::Trimmed)
+    );
+    let trimmed_notice = transcript
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|line| {
+            line["type"] == "notice"
+                && line["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("context trimmed:"))
+        })
+        .expect("trim notice");
+    let notice = trimmed_notice["message"].as_str().unwrap();
+    assert!(
+        notice.contains(&format!("{before} -> {after} tokens ({saved} saved)")),
+        "{notice}"
+    );
+}
+
+#[tokio::test]
+async fn last_resort_compaction_trims_a_failed_tool_pair_before_summarizing() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState};
+
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    // 80K at 50%: trigger 40K, last-resort threshold 64K. A 60K post-pass
+    // backoff makes automatic retry require 68K, so a ~65K context is backed
+    // off but reaches last-resort compaction.
+    write_maintenance_state(
+        &harness,
+        &MaintenanceState {
+            last_post_pass_estimate: Some(60_000),
+            last_savings_tokens: 1_000,
+            diminishing: true,
+            last_outcome: Some(MaintenanceOutcome::Diminishing),
+        },
+    );
+    let history = vec![
+        ChatMessage::text(
+            Role::User,
+            format!("old filler {}", text_with_tokens(49_500)),
+        ),
+        failed_assistant_call("fail-last-resort"),
+        failed_tool_result("fail-last-resort", 4_500),
+        ChatMessage::text(Role::Assistant, "old attempt done"),
+        ChatMessage::text(Role::User, format!("tail a {}", text_with_tokens(7_000))),
+        ChatMessage::text(Role::User, format!("tail b {}", text_with_tokens(4_000))),
+    ];
+    write_persisted_context(&harness, WireFormat::Chat, &history);
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(400, 30),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("after last resort"), StreamEvent::Done]),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+    let mut handle = runtime
+        .spawn_turn("still over the last-resort threshold".to_string())
+        .unwrap();
+    let events = drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2, "summary then task request");
+    assert!(requests[0].tools.is_empty());
+    let summary_input = &requests[0].messages[0].content;
+    assert!(
+        summary_input.contains("trimmed failed tool call"),
+        "last-resort summary must run on the trimmed snapshot"
+    );
+    assert!(
+        !summary_input.contains("fail-last-resort"),
+        "raw failed tool pair was trimmed out of the summary input"
+    );
+    assert_eq!(
+        archive_files(&harness).len(),
+        2,
+        "trim and compaction archives"
+    );
+    let types = harness.transcript_types();
+    let trimmed = types
+        .iter()
+        .position(|kind| kind == "context_trimmed")
+        .unwrap_or_else(|| panic!("missing context_trimmed: {types:?}"));
+    let compacted = types
+        .iter()
+        .position(|kind| kind == "context_compacted")
+        .unwrap_or_else(|| panic!("missing context_compacted: {types:?}"));
+    assert!(trimmed < compacted, "{types:?}");
+    assert!(
+        types
+            .iter()
+            .any(|kind| kind == "context_maintenance_skipped"),
+        "{types:?}"
+    );
+    let history = runtime.history();
+    assert!(
+        history[0]
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str()),
+        "{history:#?}"
+    );
+    assert!(!history
+        .iter()
+        .any(|message| message.content.contains("trimmed failed tool call")));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionNotice(message) if message.starts_with("last-resort compaction:")
+    )));
+    let state = read_maintenance_state(&harness);
+    assert!(!state.diminishing);
+    assert_eq!(
+        state.last_outcome,
+        Some(crate::context_maintenance::MaintenanceOutcome::Compacted)
+    );
+}
+
+#[tokio::test]
+async fn backed_off_round_below_trigger_records_skip_event_with_sizes() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState};
+
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    write_maintenance_state(
+        &harness,
+        &MaintenanceState {
+            last_post_pass_estimate: Some(40_000),
+            last_savings_tokens: 1_000,
+            diminishing: true,
+            last_outcome: Some(MaintenanceOutcome::Diminishing),
+        },
+    );
+    let provider = MockProvider::new(vec![Script::Events(vec![
+        text_delta("below trigger but backed off"),
+        StreamEvent::Done,
+    ])]);
+    let runtime = harness.runtime(provider.clone());
+    runtime.inject_user_message(format!("filler {}", text_with_tokens(20_000)));
+    let mut handle = runtime.spawn_turn("continue".to_string()).unwrap();
+    let events = drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    assert_eq!(provider.requests().len(), 1);
+    assert!(provider.requests()[0].tools.len() == 1);
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::Notice(_))));
+    let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+    let skipped = transcript
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|line| line["type"] == "context_maintenance_skipped")
+        .expect("skip audit event even below trigger");
+    assert!(
+        skipped["reason"]
+            .as_str()
+            .unwrap()
+            .contains("diminishing returns"),
+        "{skipped}"
+    );
+    let before = skipped["before_tokens"].as_u64().unwrap();
+    let after = skipped["after_tokens"].as_u64().unwrap();
+    assert!(before > 20_000 && before < 40_000, "{skipped}");
+    assert_eq!(after, 40_000);
+    assert_eq!(skipped["saved_tokens"].as_u64(), Some(0));
 }

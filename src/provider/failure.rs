@@ -135,20 +135,29 @@ pub(crate) enum ContextGate {
 }
 
 /// Gate decision for a request of `estimate` tokens against `context_window`,
-/// given how this iteration got here (`retry`) and whether the once-per-round
-/// threshold compaction already ran (`compaction_tried`). A retry following
-/// overflow compaction bypasses the gate entirely; otherwise compaction is
-/// attempted before the stop threshold can end the turn.
+/// given the smart-zone trigger and how this iteration got here (`retry`) and
+/// whether the once-per-round threshold compaction already ran
+/// (`compaction_tried`). A retry following overflow compaction bypasses the
+/// gate entirely; otherwise compaction is attempted before the stop threshold
+/// can end the turn. `last_resort_floor` raises the last-resort threshold when
+/// maintenance has recorded a post-pass estimate, so a trim that leaves the
+/// context below the smart-zone trigger does not immediately summon the
+/// summarizer.
 pub(crate) fn plan_context_gate(
     estimate: usize,
     context_window: usize,
+    last_resort_floor: usize,
     retry: LoopRetry,
     compaction_tried: bool,
 ) -> ContextGate {
     if retry == LoopRetry::OverflowCompacted {
         return ContextGate::Proceed;
     }
-    let trigger_threshold = compaction_threshold(context_window);
+    let trigger_threshold = if compaction_eligible(context_window) {
+        compaction_threshold(context_window).max(last_resort_floor)
+    } else {
+        compaction_threshold(context_window)
+    };
     if estimate < trigger_threshold {
         return ContextGate::Proceed;
     }
@@ -292,7 +301,7 @@ mod tests {
     }
 
     fn gate(estimate: usize, window: usize, retry: LoopRetry, tried: bool) -> ContextGate {
-        plan_context_gate(estimate, window, retry, tried)
+        plan_context_gate(estimate, window, 0, retry, tried)
     }
 
     #[test]
@@ -399,6 +408,20 @@ mod tests {
                 "context window nearly full (15500 / 17000 tokens, 91%) — start a new session"
                     .to_string()
             )
+        );
+    }
+
+    #[test]
+    fn gate_does_not_compact_below_the_smart_zone_even_when_reserve_threshold_is_lower() {
+        // 40K window at 75% smart zone: trigger 30K, but the reserve threshold
+        // is 24K. A trim to 28K must proceed without a summarizer call.
+        assert_eq!(
+            plan_context_gate(28_000, 40_000, 30_000, LoopRetry::None, false),
+            ContextGate::Proceed
+        );
+        assert_eq!(
+            plan_context_gate(30_000, 40_000, 30_000, LoopRetry::None, false),
+            ContextGate::TryCompaction
         );
     }
 }

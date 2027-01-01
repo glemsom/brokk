@@ -177,6 +177,18 @@ impl RuntimeCore {
                         lock_agent_state(&state)
                             .working
                             .bind_provider(&provider, &provider_config);
+                        let load_notices = {
+                            let mut state = lock_agent_state(&state);
+                            state.working.load_maintenance_state_if_needed();
+                            if params.session.context_path().exists() {
+                                state.working.reserialize_if_codec_changed();
+                            }
+                            state.load_initial_context_if_needed(provider_config.vision);
+                            state.working.take_notices()
+                        };
+                        for event in load_notices {
+                            let _ = tx.send(event);
+                        }
                         let current_turn_start = {
                             let state = lock_agent_state(&state);
                             state.working.conversation().len()
@@ -216,7 +228,7 @@ impl RuntimeCore {
                                         .to_string(),
                                 ));
                             }
-                            CompactionOutcome::Compacted { .. } => {}
+                            CompactionOutcome::Compacted { .. } | CompactionOutcome::Trimmed => {}
                         }
                         outcome
                     }
@@ -546,13 +558,17 @@ impl TurnEngine {
         }
     }
 
-    fn load_initial_context_if_needed(&self, vision: bool) {
-        let notices = {
+    fn load_initial_context_if_needed(&self, vision: bool) -> Option<(usize, usize)> {
+        let (notices, resumed_tail) = {
             let mut state = self.lock_state();
             state.load_initial_context_if_needed(vision);
-            state.working.take_notices()
+            (
+                state.working.take_notices(),
+                state.working.take_resumed_tail(),
+            )
         };
         self.emit_notices(notices);
+        resumed_tail
     }
 
     /// Heals malformed tool-call arguments in history after a provider rejected
@@ -616,7 +632,7 @@ impl TurnEngine {
         };
         let maintenance_policy = MaintenancePolicy::new(context_window, smart_zone_percent);
 
-        let current_turn_start = {
+        let mut current_turn_start = {
             let mut state = self.lock_state();
             if state.turns_used >= turn_cap {
                 let used = state.turns_used;
@@ -677,7 +693,11 @@ impl TurnEngine {
             // write the current conversation so the working file matches what
             // will be sent (including any prompt/note appended since the last
             // turn). On-disk edits after that first load are never adopted.
-            self.load_initial_context_if_needed(provider_config.vision);
+            if let Some((tail_start, old_saved_len)) =
+                self.load_initial_context_if_needed(provider_config.vision)
+            {
+                current_turn_start = tail_start + current_turn_start.saturating_sub(old_saved_len);
+            }
             self.lock_state().working.sync();
 
             let model = provider_config.model.clone();
@@ -703,17 +723,29 @@ impl TurnEngine {
                 return Ok(());
             }
 
-            let (history, estimate) = {
+            let (history, estimate, last_resort_floor) = {
                 let state = self.lock_state();
+                let floor = if state
+                    .working
+                    .maintenance_state()
+                    .last_post_pass_estimate
+                    .is_some()
+                {
+                    maintenance_policy.trigger_tokens()
+                } else {
+                    0
+                };
                 (
                     state.working.conversation().snapshot(),
                     state.working.context_size(&system).tokens(),
+                    floor,
                 )
             };
             let iteration_retry = loop_state.retry;
             match failure::plan_context_gate(
                 estimate,
                 context_window,
+                last_resort_floor,
                 iteration_retry,
                 loop_state.threshold_compaction_tried,
             ) {
@@ -737,6 +769,7 @@ impl TurnEngine {
                     .await;
                     match report.compaction {
                         Some(CompactionOutcome::Compacted { .. })
+                        | Some(CompactionOutcome::Trimmed)
                         | Some(CompactionOutcome::EditWon { .. }) => {
                             continue;
                         }
@@ -748,6 +781,7 @@ impl TurnEngine {
                             if let failure::ContextGate::Stop(message) = failure::plan_context_gate(
                                 estimate,
                                 context_window,
+                                last_resort_floor,
                                 iteration_retry,
                                 true,
                             ) {
@@ -852,6 +886,7 @@ impl TurnEngine {
                         message,
                     );
                 }
+                self.lock_state().working.accept_provider_result();
                 let mut tried = failure::TriedRules::default();
                 loop {
                     match failure::next_recovery(
@@ -879,6 +914,7 @@ impl TurnEngine {
                             .await;
                             match report.compaction {
                                 Some(CompactionOutcome::Compacted { .. })
+                                | Some(CompactionOutcome::Trimmed)
                                 | Some(CompactionOutcome::EditWon { .. }) => {
                                     loop_state.retry = LoopRetry::OverflowCompacted;
                                     break;
@@ -994,9 +1030,7 @@ impl TurnEngine {
         }
 
         self.lock_state().apply_round_usage(usage, model);
-        if matches!(&end, RoundEnd::Completed) {
-            self.lock_state().working.accept_provider_result();
-        }
+        self.lock_state().working.accept_provider_result();
 
         let disposition = failure::plan_round_disposition(&end, has_calls);
         // The planner cannot run tool calls; a call error fails the round even

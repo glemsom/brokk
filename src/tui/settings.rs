@@ -22,10 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::config::{
-    validate_env_name, Config, ReasoningEffort, WireFormat, SMART_ZONE_MAX_PERCENT,
-    SMART_ZONE_MIN_PERCENT,
-};
+use crate::config::{validate_env_name, Config, ReasoningEffort, WireFormat};
 use crate::tui::theme;
 
 /// What the pane asks the TUI to do after a key or mouse event.
@@ -511,11 +508,7 @@ impl SettingsPane {
                 let parsed = value
                     .parse::<u8>()
                     .map_err(|_| "smart zone percent must be a whole number".to_string())?;
-                if !(SMART_ZONE_MIN_PERCENT..=SMART_ZONE_MAX_PERCENT).contains(&parsed) {
-                    return Err(format!(
-                        "smart zone percent must be between {SMART_ZONE_MIN_PERCENT} and {SMART_ZONE_MAX_PERCENT}"
-                    ));
-                }
+                crate::config::validate_smart_zone_percent(parsed)?;
                 self.config.context_maintenance.smart_zone_percent = parsed;
             }
             TextTarget::SessionTurnCap => {

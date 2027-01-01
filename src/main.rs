@@ -503,16 +503,8 @@ fn render_event(event: &TranscriptEvent) -> String {
             before_tokens,
             after_tokens,
             saved_tokens,
-        } => {
-            out.push_str(&event_header(*turn, ts, "context_maintenance_skipped"));
-            let _ = writeln!(
-                out,
-                "  before_tokens={before_tokens} after_tokens={after_tokens} saved_tokens={saved_tokens}"
-            );
-            out.push_str("  reason:\n");
-            push_indented(&mut out, "    ", reason);
         }
-        TranscriptEvent::ContextMaintenanceFailed {
+        | TranscriptEvent::ContextMaintenanceFailed {
             ts,
             turn,
             reason,
@@ -520,7 +512,11 @@ fn render_event(event: &TranscriptEvent) -> String {
             after_tokens,
             saved_tokens,
         } => {
-            out.push_str(&event_header(*turn, ts, "context_maintenance_failed"));
+            let tag = match event {
+                TranscriptEvent::ContextMaintenanceSkipped { .. } => "context_maintenance_skipped",
+                _ => "context_maintenance_failed",
+            };
+            out.push_str(&event_header(*turn, ts, tag));
             let _ = writeln!(
                 out,
                 "  before_tokens={before_tokens} after_tokens={after_tokens} saved_tokens={saved_tokens}"

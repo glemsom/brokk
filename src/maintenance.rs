@@ -10,10 +10,10 @@ use crate::agent::AgentEvent;
 use crate::compaction;
 use crate::config::{ProviderConfig, ReasoningEffort};
 use crate::context_maintenance::{
-    self, MaintenanceDecision, MaintenanceOutcome, MaintenancePolicy, MaintenanceSkip,
-    PostTrimDecision,
+    self, MaintenanceAttempt, MaintenanceDecision, MaintenanceOutcome, MaintenancePolicy,
+    MaintenanceSkip, PostTrimDecision,
 };
-use crate::estimator::ContextSize;
+use crate::estimator::{ContextSize, TokenDelta};
 use crate::provider::{ChatMessage, Provider, ProviderRequest, Role, Usage, UsagePurpose};
 use crate::session::{Session, TranscriptEvent};
 use crate::stream_collector::{collect_stream, CollectorMode, RoundEnd};
@@ -39,7 +39,7 @@ pub(crate) enum PassTrigger {
     Automatic,
     /// Ignore trigger and backoff; trim then force compaction.
     Manual,
-    /// Compaction only, without trim, regardless of maintenance backoff.
+    /// Ignore trigger and backoff; trim then force compaction.
     LastResort,
 }
 
@@ -81,7 +81,7 @@ pub(crate) async fn run_pass(host: &impl MaintenanceHost, request: PassRequest<'
     if trigger == PassTrigger::Automatic {
         let (estimate_before, decision) = host.with_working(|working| {
             working.load_maintenance_state_if_needed();
-            let estimate_before = working.context_size(system).tokens();
+            let estimate_before = working.unanchored_context_estimate(system);
             let decision = context_maintenance::plan_maintenance(
                 policy,
                 estimate_before,
@@ -117,20 +117,19 @@ pub(crate) async fn run_pass(host: &impl MaintenanceHost, request: PassRequest<'
     }
 
     let before = measure_unanchored(host, system);
+    host.with_working(|working| working.begin_maintenance_pass());
 
-    let mut trim_failure = None;
-    if matches!(trigger, PassTrigger::Automatic | PassTrigger::Manual) {
-        let (trim_outcome, notices) = host.with_working(|working| {
-            let outcome = working.trim(policy, system, current_turn_start, provider_config.vision);
-            let notices = working.take_notices();
-            (outcome, notices)
-        });
-        emit_notices(events, notices);
-        if let TrimOutcome::Failed { reason } = trim_outcome {
+    let trim_outcome = host.with_working(|working| {
+        working.trim(policy, system, current_turn_start, provider_config.vision)
+    });
+    let trim_changed = matches!(trim_outcome, TrimOutcome::Trimmed { .. });
+    let trim_failure = match &trim_outcome {
+        TrimOutcome::Failed { reason } => {
             tracing::warn!(%reason, "context trim failed; keeping original context");
-            trim_failure = Some(format!("context trim failed: {reason}"));
+            Some(format!("context trim failed: {reason}"))
         }
-    }
+        TrimOutcome::Trimmed { .. } | TrimOutcome::Unchanged => None,
+    };
 
     let mut compaction = None;
     let mut synthesized_trim_failure = false;
@@ -138,7 +137,7 @@ pub(crate) async fn run_pass(host: &impl MaintenanceHost, request: PassRequest<'
         PassTrigger::Automatic => {
             if trim_failure.is_none() {
                 let compact = host.with_working(|working| {
-                    let estimate_after_trim = working.context_size(system).tokens();
+                    let estimate_after_trim = working.unanchored_context_estimate(system);
                     matches!(
                         context_maintenance::plan_compaction_after_trim(
                             policy,
@@ -148,25 +147,44 @@ pub(crate) async fn run_pass(host: &impl MaintenanceHost, request: PassRequest<'
                     )
                 });
                 if compact {
-                    compaction =
-                        Some(run_compaction(host, &request, CompactionOrigin::Maintenance).await);
+                    let outcome =
+                        run_compaction(host, &request, CompactionOrigin::Maintenance, trim_changed)
+                            .await;
+                    let rollback = matches!(
+                        outcome,
+                        CompactionOutcome::Failed { .. } | CompactionOutcome::EditWon { .. }
+                    );
+                    settle_pass(host, events, rollback);
+                    compaction = Some(outcome);
+                } else {
+                    settle_pass(host, events, false);
                 }
+            } else {
+                settle_pass(host, events, true);
             }
         }
-        PassTrigger::Manual => {
+        PassTrigger::Manual | PassTrigger::LastResort => {
             if let Some(reason) = trim_failure.clone() {
                 synthesized_trim_failure = true;
+                settle_pass(host, events, true);
                 compaction = Some(CompactionOutcome::Failed {
                     reason,
                     usage: None,
                 });
             } else {
-                compaction =
-                    Some(run_compaction(host, &request, CompactionOrigin::Maintenance).await);
+                let origin = if trigger == PassTrigger::Manual {
+                    CompactionOrigin::Maintenance
+                } else {
+                    CompactionOrigin::LastResort
+                };
+                let outcome = run_compaction(host, &request, origin, trim_changed).await;
+                let rollback = matches!(
+                    outcome,
+                    CompactionOutcome::Failed { .. } | CompactionOutcome::EditWon { .. }
+                );
+                settle_pass(host, events, rollback);
+                compaction = Some(outcome);
             }
-        }
-        PassTrigger::LastResort => {
-            compaction = Some(run_compaction(host, &request, CompactionOrigin::LastResort).await);
         }
     }
 
@@ -174,18 +192,26 @@ pub(crate) async fn run_pass(host: &impl MaintenanceHost, request: PassRequest<'
         if let Some(CompactionOutcome::Failed { reason, .. }) = &compaction {
             tracing::warn!(
                 %reason,
-                "context maintenance compaction failed; keeping trimmed context"
+                "context maintenance compaction failed; rolling back pass"
             );
         }
     }
 
-    let (kind, failure) = classify_pass(
+    let (attempt, failure) = classify_pass(
         trigger,
         trim_failure,
         compaction.as_ref(),
         synthesized_trim_failure,
     );
-    let recorded = record_pass_result(host, session, policy, system, before, kind, failure.clone());
+    let recorded = record_pass_result(
+        host,
+        session,
+        policy,
+        system,
+        before,
+        attempt,
+        failure.clone(),
+    );
     PassReport {
         skipped: None,
         outcome: Some(recorded),
@@ -214,7 +240,7 @@ pub(crate) fn revert_rejected_maintenance(
         policy,
         system,
         before,
-        MaintenanceOutcome::Failed,
+        MaintenanceAttempt::Failed,
         Some(reason),
     );
     true
@@ -230,8 +256,8 @@ pub(crate) fn record_failed_compaction_pass(
     outcome: &CompactionOutcome,
 ) {
     let before = measure_unanchored(host, system);
-    let (kind, failure) = classify_pass(PassTrigger::Manual, None, Some(outcome), false);
-    record_pass_result(host, session, policy, system, before, kind, failure);
+    let (attempt, failure) = classify_pass(PassTrigger::Manual, None, Some(outcome), false);
+    record_pass_result(host, session, policy, system, before, attempt, failure);
 }
 
 fn measure_unanchored(host: &impl MaintenanceHost, system: &str) -> ContextSize {
@@ -248,28 +274,39 @@ fn emit_notices(events: Option<&mpsc::UnboundedSender<AgentEvent>>, notices: Vec
     }
 }
 
+fn settle_pass(
+    host: &impl MaintenanceHost,
+    events: Option<&mpsc::UnboundedSender<AgentEvent>>,
+    rollback: bool,
+) {
+    let notices = host.with_working(|working| {
+        if rollback {
+            working.rollback_maintenance_pass();
+            Vec::new()
+        } else {
+            working.commit_maintenance_pass();
+            working.take_notices()
+        }
+    });
+    emit_notices(events, notices);
+}
+
 fn record_pass_result(
     host: &impl MaintenanceHost,
     session: &Session,
     policy: &MaintenancePolicy,
     system: &str,
     before: ContextSize,
-    kind: MaintenanceOutcome,
+    attempt: MaintenanceAttempt,
     failure: Option<String>,
 ) -> MaintenanceOutcome {
     let after = measure_unanchored(host, system);
-    let saved_tokens = after.saved_since(before);
+    let delta = TokenDelta::new(before.tokens(), after.tokens());
     let recorded = host.with_working(|working| {
-        let post_pass_estimate = working.context_size(system).tokens();
-        working.record_maintenance_pass(policy, kind, saved_tokens, post_pass_estimate)
+        working.record_maintenance_pass(policy, attempt, delta, delta.after)
     });
     if let Some(reason) = failure {
-        session.record_or_warn(&TranscriptEvent::context_maintenance_failed(
-            reason,
-            before.tokens() as u64,
-            after.tokens() as u64,
-            saved_tokens as u64,
-        ));
+        session.record_or_warn(&TranscriptEvent::context_maintenance_failed(reason, delta));
     }
     recorded
 }
@@ -279,17 +316,20 @@ fn classify_pass(
     trim_failure: Option<String>,
     compaction: Option<&CompactionOutcome>,
     synthesized_trim_failure: bool,
-) -> (MaintenanceOutcome, Option<String>) {
+) -> (MaintenanceAttempt, Option<String>) {
     match trigger {
         PassTrigger::Automatic => {
-            let mut kind = if compaction.is_some() {
-                MaintenanceOutcome::Compacted
-            } else {
-                MaintenanceOutcome::Trimmed
+            let mut attempt = match compaction {
+                Some(CompactionOutcome::Compacted { .. }) => MaintenanceAttempt::Compacted,
+                Some(CompactionOutcome::Trimmed) | None => MaintenanceAttempt::Trimmed,
+                Some(CompactionOutcome::EditWon { .. }) => MaintenanceAttempt::Failed,
+                Some(CompactionOutcome::Failed { .. }) => MaintenanceAttempt::Failed,
             };
             let mut failure = trim_failure;
             match compaction {
-                Some(CompactionOutcome::Compacted { .. }) | None => {}
+                Some(CompactionOutcome::Compacted { .. })
+                | Some(CompactionOutcome::Trimmed)
+                | None => {}
                 Some(CompactionOutcome::EditWon { .. }) => {
                     failure = Some(NOT_ADOPTED_REASON.to_string());
                 }
@@ -298,14 +338,15 @@ fn classify_pass(
                 }
             }
             if failure.is_some() {
-                kind = MaintenanceOutcome::Failed;
+                attempt = MaintenanceAttempt::Failed;
             }
-            (kind, failure)
+            (attempt, failure)
         }
         PassTrigger::Manual | PassTrigger::LastResort => match compaction {
-            Some(CompactionOutcome::Compacted { .. }) => (MaintenanceOutcome::Compacted, None),
+            Some(CompactionOutcome::Compacted { .. }) => (MaintenanceAttempt::Compacted, None),
+            Some(CompactionOutcome::Trimmed) => (MaintenanceAttempt::Trimmed, None),
             Some(CompactionOutcome::EditWon { .. }) => (
-                MaintenanceOutcome::Failed,
+                MaintenanceAttempt::Failed,
                 Some(NOT_ADOPTED_REASON.to_string()),
             ),
             Some(CompactionOutcome::Failed { reason, .. }) => {
@@ -314,10 +355,10 @@ fn classify_pass(
                 } else {
                     format!("context compaction failed: {reason}")
                 };
-                (MaintenanceOutcome::Failed, Some(failure))
+                (MaintenanceAttempt::Failed, Some(failure))
             }
             None => (
-                MaintenanceOutcome::Failed,
+                MaintenanceAttempt::Failed,
                 Some("context maintenance produced no compaction outcome".to_string()),
             ),
         },
@@ -361,6 +402,7 @@ async fn run_compaction(
     host: &impl MaintenanceHost,
     request: &PassRequest<'_>,
     origin: CompactionOrigin,
+    trim_changed: bool,
 ) -> CompactionOutcome {
     let provider = request.provider;
     let provider_config = request.provider_config;
@@ -368,10 +410,15 @@ async fn run_compaction(
     let system = request.system;
     let cancel = request.cancel;
     let events = request.events;
-    let begin = host.with_working(|working| working.begin_compaction(policy, origin, system));
+    let begin = host.with_working(|working| {
+        working.begin_compaction(policy, origin, system, provider_config.vision)
+    });
     let job = match begin {
         CompactionBegin::Ready(job) => job,
         CompactionBegin::Failed(reason) => {
+            if trim_changed {
+                return CompactionOutcome::Trimmed;
+            }
             return CompactionOutcome::Failed {
                 reason,
                 usage: None,
@@ -385,12 +432,7 @@ async fn run_compaction(
         cancel,
     )
     .await;
-    let (outcome, notices) = host.with_working(|working| {
-        let outcome = working.finish_compaction(job, summary);
-        let notices = working.take_notices();
-        (outcome, notices)
-    });
-    emit_notices(events, notices);
+    let outcome = host.with_working(|working| working.finish_compaction(job, summary));
     if let Some(usage) = outcome.usage() {
         host.apply_compaction_usage(usage, &provider_config.model);
         if let Some(events) = events {
@@ -837,11 +879,11 @@ mod tests {
         let trim_failure = Some("context trim failed: validator rejected".to_string());
         assert_eq!(
             classify_pass(PassTrigger::Automatic, None, None, false),
-            (MaintenanceOutcome::Trimmed, None)
+            (MaintenanceAttempt::Trimmed, None)
         );
         assert_eq!(
             classify_pass(PassTrigger::Automatic, trim_failure.clone(), None, false),
-            (MaintenanceOutcome::Failed, trim_failure.clone())
+            (MaintenanceAttempt::Failed, trim_failure.clone())
         );
         assert_eq!(
             classify_pass(
@@ -850,7 +892,7 @@ mod tests {
                 Some(&CompactionOutcome::Compacted { usage: None }),
                 false
             ),
-            (MaintenanceOutcome::Compacted, None)
+            (MaintenanceAttempt::Compacted, None)
         );
         assert_eq!(
             classify_pass(
@@ -860,7 +902,7 @@ mod tests {
                 false
             ),
             (
-                MaintenanceOutcome::Failed,
+                MaintenanceAttempt::Failed,
                 Some(NOT_ADOPTED_REASON.to_string())
             )
         );
@@ -875,7 +917,7 @@ mod tests {
                 false
             ),
             (
-                MaintenanceOutcome::Failed,
+                MaintenanceAttempt::Failed,
                 Some("context compaction failed: summary was empty".to_string())
             )
         );
@@ -888,7 +930,7 @@ mod tests {
                     Some(&CompactionOutcome::Compacted { usage: None }),
                     false
                 ),
-                (MaintenanceOutcome::Compacted, None)
+                (MaintenanceAttempt::Compacted, None)
             );
             assert_eq!(
                 classify_pass(
@@ -898,7 +940,7 @@ mod tests {
                     false
                 ),
                 (
-                    MaintenanceOutcome::Failed,
+                    MaintenanceAttempt::Failed,
                     Some(NOT_ADOPTED_REASON.to_string())
                 )
             );
@@ -913,7 +955,7 @@ mod tests {
                     false
                 ),
                 (
-                    MaintenanceOutcome::Failed,
+                    MaintenanceAttempt::Failed,
                     Some("context compaction failed: compaction interrupted".to_string())
                 )
             );
@@ -927,7 +969,7 @@ mod tests {
                     }),
                     true
                 ),
-                (MaintenanceOutcome::Failed, trim_failure.clone())
+                (MaintenanceAttempt::Failed, trim_failure.clone())
             );
         }
     }

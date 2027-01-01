@@ -366,6 +366,10 @@ pub enum TranscriptEvent {
                        summary_cached_tokens: Option<u64> /* serde default None */ },
     ContextTrimmed { ts: String, turn: u64, archive: String, before_tokens: u64,
                      after_tokens: u64, saved_tokens: u64 },
+    ContextMaintenanceSkipped { ts: String, turn: u64, reason: String,
+                                before_tokens: u64, after_tokens: u64, saved_tokens: u64 },
+    ContextMaintenanceFailed { ts: String, turn: u64, reason: String,
+                               before_tokens: u64, after_tokens: u64, saved_tokens: u64 },
 }
 ```
 
@@ -492,6 +496,192 @@ and exits 1. Missing/ambiguous selectors are stderr errors with non-zero exit.
 `--root` is global on the `sessions` command and defaults to
 `session::sessions_root()`.
 
+### context_maintenance.rs
+
+`context_maintenance` is the pure maintenance policy and planner: it owns
+smart-zone eligibility and backoff arithmetic, the relative recent verbatim
+tail boundary, deterministic trim planning, and persisted maintenance state.
+It depends only on `estimator`, `config`, `meter::HARNESS_PREFIX`, and provider
+message types, never on the turn engine, session IO, or provider calls.
+`ContextSize` (defined in `src/estimator.rs`) is the shared measured
+before/after context-size pair; `TokenDelta` is the shared before/after token
+pair with derived `saved = before.saturating_sub(after)`.
+
+```rust
+pub struct TokenDelta { pub before: usize, pub after: usize }
+impl TokenDelta {
+    pub fn new(before: usize, after: usize) -> Self;
+    pub fn saved(self) -> usize;
+}
+
+pub struct ContextSize { /* measured tokens */ }
+impl ContextSize {
+    pub fn measure(messages: &[ChatMessage], system: &str,
+                   usage_anchor: Option<(u64, usize)>) -> Self;
+    pub fn tokens(&self) -> usize;
+    pub fn saved_since(self, before: Self) -> usize;
+}
+
+pub const RECENT_TAIL_PERCENT: usize = 15;
+pub const MIN_RECENT_TAIL_TOKENS: usize = 8_000;
+pub const MAX_RECENT_TAIL_TOKENS: usize = 32_000;
+pub const GROWTH_DELTA_PERCENT: usize = 10;
+pub const MIN_GROWTH_DELTA_TOKENS: usize = 8_000;
+pub const MIN_MEANINGFUL_SAVINGS_PERCENT: usize = 5;
+pub const MIN_MEANINGFUL_SAVINGS_TOKENS: usize = 4_000;
+pub const OVERSIZED_TOOL_RESULT_TOKENS: usize = 1_000;
+pub const TOOL_RESULT_EXCERPT_HEAD_CHARS: usize = 400;
+pub const TOOL_RESULT_EXCERPT_TAIL_CHARS: usize = 200;
+pub const TOOL_COMMAND_SUMMARY_CHARS: usize = 120;
+pub const TOOL_ERROR_SUMMARY_CHARS: usize = 160;
+
+pub struct MaintenancePolicy { /* context window + clamped 50..=85 smart zone */ }
+impl MaintenancePolicy {
+    pub fn new(context_window: usize, smart_zone_percent: u8) -> Self;
+    pub fn trigger_tokens(&self) -> usize;
+    pub fn maintenance_eligible(&self) -> bool;
+    pub fn recent_tail_tokens(&self) -> usize;
+    pub fn growth_delta_tokens(&self) -> usize;
+    pub fn meaningful_savings_tokens(&self) -> usize;
+}
+impl Default for MaintenancePolicy { /* 0 window, default 75% */ }
+
+pub enum MaintenanceOutcome { Trimmed, Compacted, Diminishing, Failed } // serde snake_case
+pub enum MaintenanceSuccess { Trimmed, Compacted }
+pub enum MaintenanceAttempt { Trimmed, Compacted, Failed }
+
+pub struct MaintenanceState {
+    pub last_post_pass_estimate: Option<usize>, // serde default None
+    pub last_savings_tokens: usize,             // serde default 0
+    pub diminishing: bool,                      // serde default false
+    pub last_outcome: Option<MaintenanceOutcome>, // serde default None
+}
+
+pub enum MaintenanceSkip {
+    IneligibleWindow,
+    BelowTrigger,
+    BackingOff { last_post_pass_estimate: usize, growth_delta_tokens: usize,
+                 required_tokens: usize },
+}
+pub enum MaintenanceDecision { Skip(MaintenanceSkip), Maintain }
+pub enum PostTrimDecision { Skip(MaintenanceSkip), Compact }
+
+pub struct TrimPlan {
+    pub messages: Vec<ChatMessage>,
+    pub before: ContextSize,
+    pub after: ContextSize,
+    pub failed_pairs_collapsed: usize,
+    pub oversized_results_trimmed: usize,
+    pub changed: bool,
+}
+impl TrimPlan {
+    pub fn saved_tokens(&self) -> usize;
+}
+
+pub fn smart_zone_trigger(context_window: usize, smart_zone_percent: u8) -> usize;
+pub fn recent_tail_budget(context_window: usize) -> usize; // <= window / 2 for every window
+pub fn growth_delta(context_window: usize) -> usize;
+pub fn meaningful_savings_floor(context_window: usize) -> usize;
+pub fn record_successful_pass(state: &mut MaintenanceState, policy: &MaintenancePolicy,
+    kind: MaintenanceSuccess, delta: TokenDelta,
+    post_pass_estimate: usize) -> MaintenanceOutcome;
+pub fn record_failed_pass(state: &mut MaintenanceState, delta: TokenDelta,
+    post_pass_estimate: usize) -> MaintenanceOutcome;
+pub fn record_attempt(state: &mut MaintenanceState, policy: &MaintenancePolicy,
+    attempt: MaintenanceAttempt, delta: TokenDelta,
+    post_pass_estimate: usize) -> MaintenanceOutcome;
+pub fn plan_maintenance(policy: &MaintenancePolicy, projected_estimate: usize,
+    state: &MaintenanceState) -> MaintenanceDecision;
+pub fn plan_compaction_after_trim(policy: &MaintenancePolicy,
+    post_trim_estimate: usize) -> PostTrimDecision;
+pub fn recent_tail_boundary(messages: &[ChatMessage], tail_budget_tokens: usize) -> usize;
+pub fn plan_trim(messages: &[ChatMessage], policy: &MaintenancePolicy,
+    current_turn_start: usize, archive_ref: &str, system: &str) -> TrimPlan;
+```
+
+`recent_tail_budget` is 15% of the window clamped to 8K–32K tokens and bounded
+by `window / 2` (so windows 0 and 1 get budget 0; the newest message is always
+protected by `recent_tail_boundary` regardless). `plan_maintenance` checks
+ineligibility first, then diminishing backoff (so a backed-off round below the
+trigger still reports `BackingOff` with its required threshold), then the
+smart-zone trigger; a successful pass resets diminishing and eligibility to
+the trigger alone. `record_successful_pass` accepts only `MaintenanceSuccess`
+and classifies savings below the floor as `Diminishing`; `record_failed_pass`
+records `Failed` and backoff; `record_attempt` dispatches on the typed attempt.
+Trim planning is deterministic and idempotent, touches only messages older
+than both the recent tail and `current_turn_start`, stubs failed/aborted tool
+pairs, excerpts oversized results with an archive pointer, preserves user
+messages, assistant final replies, harness notes, active contracts, and
+pairing, and returns `changed: false` unless the rewrite shrinks the estimate.
+
+### maintenance.rs
+
+`maintenance` is the single orchestration seam for context-maintenance passes.
+Automatic, manual (`/compact` / `brokk ctl compact`), and last-resort callers all
+enter `run_pass` with a `PassTrigger`; the returned `PassReport` carries the
+already-classified persisted outcome, optional formatted failure reason, skip
+decision, and raw compaction outcome for callers that decide retry or user-error
+decisions. The module owns the smart-zone/backoff planning decision, skip/backoff
+audit event, trim-then-compact orchestration, isolated summary provider call,
+notices, audit events, backoff persistence, transactional commit/rollback, and
+compaction usage accounting and emission. It never owns context files or
+working-context bookkeeping; those stay in `src/working_context.rs`.
+
+```rust
+pub(crate) trait MaintenanceHost {
+    fn with_working<R>(&self, f: impl FnOnce(&mut WorkingContext) -> R) -> R;
+    fn apply_compaction_usage(&self, usage: Usage, model: &str);
+}
+
+pub(crate) enum PassTrigger { Automatic, Manual, LastResort }
+
+pub(crate) struct PassRequest<'a> {
+    pub session: &'a Session,
+    pub provider: &'a Arc<dyn Provider>,
+    pub provider_config: &'a ProviderConfig,
+    pub policy: &'a MaintenancePolicy,
+    pub system: &'a str,
+    pub current_turn_start: usize,
+    pub trigger: PassTrigger,
+    pub cancel: &'a CancellationToken,
+    pub events: Option<&'a mpsc::UnboundedSender<AgentEvent>>,
+}
+
+pub(crate) struct PassReport {
+    pub skipped: Option<MaintenanceSkip>,       // automatic planning skip only
+    pub outcome: Option<MaintenanceOutcome>,    // present iff a pass ran
+    pub failure: Option<String>,                // formatted failure/non-adoption
+    pub compaction: Option<CompactionOutcome>,  // raw outcome for retry/error callsites
+}
+
+pub(crate) async fn run_pass(host: &impl MaintenanceHost,
+    request: PassRequest<'_>) -> PassReport;
+pub(crate) fn revert_rejected_maintenance(host: &impl MaintenanceHost,
+    session: &Session, policy: &MaintenancePolicy, system: &str,
+    message: &str) -> bool;
+pub(crate) fn record_failed_compaction_pass(host: &impl MaintenanceHost,
+    session: &Session, policy: &MaintenancePolicy, system: &str,
+    outcome: &CompactionOutcome);
+```
+
+Every trigger runs the same deterministic trim (the `LastResort` trigger trims
+too before forcing compaction); manual and last-resort force compaction and
+ignore trigger/backoff, while automatic compacts only when the post-trim
+estimate still reaches the smart-zone trigger. When trim succeeds but no
+summarizable prefix remains, `run_compaction` returns `CompactionOutcome::Trimmed`
+instead of a failure. Automatic planning uses the consistent unanchored
+`ContextSize` basis for eligibility/backoff, before/after savings, failure
+audit events, and the persisted post-pass estimate; `TokenDelta` carries the
+before/after pair into `WorkingContext::record_maintenance_pass`. A whole pass is
+transactional: `begin_maintenance_pass` snapshots history, pending-maintenance
+and anchor state, working/last-good file bytes, bookkeeping lengths, and
+existing archive paths, and buffers trim/compaction events and notices in order;
+commit flushes them and rollback restores the pre-pass state (including removing
+new archives) while preserving messages appended concurrently during the awaited
+summary call. Failure/non-adoption classification lives only here, so
+`src/turn.rs` maps the report to retry/stop or user errors without duplicating
+outcome rules.
+
 ### working_context.rs
 
 `working_context` is the single owner of the harness-owned working-context
@@ -535,13 +725,16 @@ pub enum CompactionBegin {
     Failed(String), // no safe cut point
 }
 
-pub struct CompactionJob { /* old history, cut plan, summary input, generation snapshot, system */ }
+pub struct CompactionJob { /* old history, cut plan, summary input, generation snapshot, system, vision */ }
 impl CompactionJob {
     pub fn summary_input(&self) -> &str;
 }
 
+pub enum CompactionOrigin { LastResort, Maintenance } // notice label
+
 pub enum CompactionOutcome {
     Compacted { usage: Option<Usage> },
+    Trimmed, // trim succeeded; no summarizable prefix remained
     EditWon { usage: Option<Usage> }, // in-memory history mutation won the race
     Failed { reason: String, usage: Option<Usage> },
 }
@@ -586,16 +779,21 @@ impl WorkingContext {
     pub fn maintenance_state(&self) -> &MaintenanceState;
     pub fn load_maintenance_state_if_needed(&mut self);
     pub fn record_maintenance_pass(
-        &mut self, policy: &MaintenancePolicy, outcome: MaintenanceOutcome,
-        saved_tokens: usize, post_pass_estimate: usize,
+        &mut self, policy: &MaintenancePolicy, attempt: MaintenanceAttempt,
+        delta: TokenDelta, post_pass_estimate: usize,
     ) -> MaintenanceOutcome;
-    pub fn accept_provider_result(&mut self);
+    pub fn accept_provider_result(&mut self); // clear pending restore on any non-rejection round end
     pub fn revert_rejected_maintenance(&mut self) -> bool; // restore pre-maintenance context, keeping appended messages
     pub fn begin_compaction(
-        &self, policy: &MaintenancePolicy, origin: CompactionOrigin, system: &str,
+        &self, policy: &MaintenancePolicy, origin: CompactionOrigin, system: &str, vision: bool,
     ) -> CompactionBegin;
     pub(crate) fn anchor_round_usage(&mut self, usage: &Usage);
     pub(crate) fn context_size(&self, system: &str) -> ContextSize;
+    pub(crate) fn unanchored_context_estimate(&self, system: &str) -> usize;
+    pub(crate) fn begin_maintenance_pass(&mut self);
+    pub(crate) fn commit_maintenance_pass(&mut self);
+    pub(crate) fn rollback_maintenance_pass(&mut self);
+    pub(crate) fn take_resumed_tail(&mut self) -> Option<(usize, usize)>;
     pub fn finish_compaction(
         &mut self, job: CompactionJob, summary: CompactionSummary,
     ) -> CompactionOutcome;
@@ -617,9 +815,10 @@ conversation. File, archive, and codec-sidecar helpers stay private to the
 module.
 
 `context_size(system)` returns the projected next-request `ContextSize`
-(calibrated by the usage anchor when present); `ContextSize::measure(history,
-system, None)` is the shared unanchored measurement used by trim/compaction
-notices and by maintenance pass savings/audit arithmetic.
+(calibrated by the usage anchor when present); `unanchored_context_estimate`
+and `ContextSize::measure(history, system, None)` are the shared unanchored
+measurement used by maintenance eligibility/backoff, pass savings/audit
+arithmetic, persisted post-pass estimates, and trim/compaction notices.
 
 `write_context_files` is the single context-write path: it encodes history once
 and atomically writes the working file, then writes last-good from the same
@@ -652,7 +851,10 @@ available, falling back to the fresh in-memory conversation; the candidate is
 the decoded file plus the tail appended since the internal saved-length mark
 (the current prompt). A valid file replaces history with the decoded messages
 plus that tail and syncs both working and last-good quietly (no harness note,
-notice, archive, or transcript event). Decode or validation failures return
+notice, archive, or transcript event); the offset between the old and new tail
+positions is exposed through `take_resumed_tail` so the turn engine recomputes
+`current_turn_start` and the first resumed turn can still trim old persisted
+messages. A last-good restore similarly records the resumed tail offset. Decode or validation failures return
 `ContextLoadOutcome::Corrupted { reason }` without mutating history; the caller
 hands the reason to `recover_corrupted_working_file`, which restores last-good
 while preserving items appended during the current turn, appends a `[harness]`
@@ -710,9 +912,10 @@ Compaction orchestration is a two-step seam so `src/maintenance.rs` supplies the
 isolated provider summary call without owning context files or race checks.
 `begin_compaction` takes the frozen `MaintenancePolicy` (relative recent-tail
 budget and result budget = smart-zone trigger), a `CompactionOrigin` that
-labels the notice, and the system prompt used for `ContextSize` measurements;
-it plans a safe cut and returns a `CompactionJob` carrying the serialized
-summary input, system prompt, and pre-summary generation snapshot.
+labels the notice, the system prompt used for `ContextSize` measurements, and
+the frozen vision flag used by replacement validation; it plans a safe cut and
+returns a `CompactionJob` carrying the serialized summary input, system prompt,
+and pre-summary generation snapshot.
 `finish_compaction` consumes the injected `CompactionSummary`: interrupted,
 errored, refused, tool-calling, empty, incomplete, non-shrinking, or
 over-budget summaries fail without touching history, files, or the transcript,
@@ -721,25 +924,28 @@ and emit as `UsageWithPurpose { purpose: Compaction }`. An in-memory generation
 change before the archive is written returns `EditWon`; a concurrent in-memory
 change after the archive is written rolls back by removing the archive.
 External working-file edits never win and are overwritten. On success it writes
-exactly one atomic archive of the original context, replaces the summarized
-prefix with the formatted summary message plus the kept recent tail, advances
-the conversation change counter, clears the estimator anchor, records
-`ContextCompacted` with before/after/saved token estimates, and rewrites the
-working and last-good files through `sync`. The pure planner/serializer/
-validator/formatter stay in `src/compaction.rs`.
+exactly one atomic archive of the original context, validates the replacement
+through `EditValidator::validate_compaction_replacement`, and replaces the
+summarized prefix with the formatted summary message, every active
+skill/capability contract message from that prefix carried verbatim, and the
+kept recent tail. It advances the conversation change counter, clears the
+estimator anchor, records `ContextCompacted` with before/after/saved token
+estimates, and rewrites the working and last-good files through `sync`. The
+pure planner/serializer/validator/formatter stay in `src/compaction.rs`.
 
 `WorkingContext` owns the persisted post-pass maintenance state in
 `context.maintenance.json`, a raw estimate/outcome sidecar independent of the
 wire-format codec and untouched by codec-switch reserialization. The loader
 reads it once per runtime; missing or malformed state starts fresh with a
-warning. `record_maintenance_pass` takes separate `saved_tokens` (from the
-pass's consistent unanchored `ContextSize` before/after measurement) and
-`post_pass_estimate` (the projected next-request estimate backing off) and
-classifies an adopted pass through the pure planner: savings below the
-meaningful-savings floor record `MaintenanceOutcome::Diminishing` and set
-backoff, while meaningful savings record `Trimmed`/`Compacted` and reset
-diminishing. Failed or non-adopted passes record
-`MaintenanceOutcome::Failed` and backoff using the current post-pass estimate.
+warning. `record_maintenance_pass` takes a typed `MaintenanceAttempt`
+(`Trimmed`/`Compacted`/`Failed`), the pass's `TokenDelta` before/after pair
+(derived from the consistent unanchored `ContextSize` measurement), and the
+projected post-pass estimate used for backoff, then classifies an adopted pass
+through the pure planner: savings below the meaningful-savings floor record
+`MaintenanceOutcome::Diminishing` and set backoff, while meaningful savings
+record `Trimmed`/`Compacted` and reset diminishing. Failed or non-adopted
+passes record `MaintenanceOutcome::Failed` and backoff using the post-pass
+estimate.
 Every recorded pass atomically writes the sidecar with the latest post-pass
 estimate, saved tokens, outcome, and backoff flag; thresholds, trigger, and
 growth delta are never persisted, so resume and provider changes apply the
@@ -749,12 +955,24 @@ Adopted trim and compaction results are tentatively pending provider
 acceptance: the first adoption in a pass retains the pre-pass history as its
 baseline (later adoptions in the same pass only update the current length), and
 `accept_provider_result` clears the pending state when a provider round
-completes. A non-overflow provider context-validation rejection calls
+completes or ends interrupted/failed without a context rejection; this
+prevents a later unrelated rejection from restoring a stale earlier baseline. A
+non-overflow provider context-validation rejection calls
 `revert_rejected_maintenance`, restoring that baseline plus any messages
 appended since adoption, syncing the working and last-good files, and returning
 true; `maintenance::revert_rejected_maintenance` records the failed pass and
 audit event with the unified `ContextSize` measurement so the turn engine does
 not retry. Overflow errors never revert and still reach last-resort compaction.
+
+A whole maintenance pass is transactional: `begin_maintenance_pass` snapshots
+pre-pass history, pending maintenance, estimator anchor, working/last-good file
+bytes, bookkeeping lengths, and existing archive paths, and buffers all trim
+and compaction audit events/notices in order. A successful compaction or
+trim-only pass commits them; any failed or non-adopted compaction (including
+cancellation) rolls back history, files, archive artifacts, and buffered events
+while preserving messages appended concurrently during the pass. The transaction
+state lives on `WorkingContext` across the awaited summary call without holding
+the mutex.
 
 ### edit_validation.rs
 
@@ -779,6 +997,9 @@ impl EditValidator {
     pub fn validate_harness_replacement(
         &self, prior: &[ChatMessage], candidate: &[ChatMessage],
     ) -> Result<(), EditViolation>;
+    pub fn validate_compaction_replacement(
+        &self, prior: &[ChatMessage], candidate: &[ChatMessage], kept_tail_start: usize,
+    ) -> Result<(), EditViolation>;
 }
 ```
 
@@ -793,12 +1014,531 @@ fabricated), and enforces symmetric tool-call/result pairing: both orphaned
 rejected, while paired assistant-tool pruning remains allowed. The `[harness]`
 prefix is a policy heuristic over decoded messages, not a security boundary.
 `validate_harness_replacement` is the harness-owned replacement path used by
-trim (and later compaction): it enforces decoded-message rules (every system
-message is `[harness]`-prefixed and vision gating), exact user-message coverage,
-and symmetric tool-call/result pairing, while allowing the harness to add or
+trim: it enforces decoded-message rules (every system message is
+`[harness]`-prefixed and vision gating), exact user-message coverage, and
+symmetric tool-call/result pairing, while allowing the harness to add or
 replace its own `[harness]` notes rather than requiring them to match an
-existing note. Both checks operate on decoded native messages and therefore
-cover both Chat and Responses wire formats.
+existing note. `validate_compaction_replacement` is the compaction-aware mode:
+the candidate must start with one harness summary, carry every active
+skill/capability contract message from `prior[..kept_tail_start]` verbatim (no
+contract may be dropped or rewritten), contain no other fabricated user
+messages in the prefix, and end with the exact `prior[kept_tail_start..]` tail;
+decoded-message rules and symmetric tool pairing still apply. Older user
+messages in the summarized prefix are intentionally replaced by the summary.
+All checks operate on decoded native messages and therefore cover both Chat
+and Responses wire formats.
+
+### attachment.rs
+
+```rust
+pub enum AttachmentOrigin { Paste, DragDrop, Markdown, Path }
+pub struct Attachment {
+    pub id: String, pub mime: String, pub bytes: usize,
+    pub width: u32, pub height: u32, pub path: PathBuf,
+    pub origin: AttachmentOrigin, pub animated: bool, pub note: Option<String>,
+}
+pub const MAX_ATTACHMENTS: usize = 4;
+pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_DIMENSION: u32 = 2048;
+
+pub fn store(session: &Session, data: &[u8], mime_hint: Option<&str>,
+             origin: AttachmentOrigin) -> Result<Attachment, String>;
+pub struct KittyClipboard { pub mime: Option<String>, pub data: Vec<u8> }
+pub fn parse_kitty_clipboard_packet(packet: &str) -> Option<KittyClipboard>;
+pub struct KittyClipboardAssembler; // concatenates 4096-byte Kitty chunks until DONE
+```
+
+`store` accepts PNG/JPEG/GIF/WebP, rejects unsupported MIME hints, empty data,
+and input over 10 MiB with a clear message. Images with an edge over 2048 px are
+downscaled; animated GIFs are flattened to their first frame and re-encoded as
+PNG. Only the normalized bytes are written, under
+`<session>/attachments/<uuid>.<ext>`.
+
+The same validation/storage path is shared by every image source:
+
+- `store_path` reads a local path and calls `store`; it is used by
+  drag-and-drop, path paste, and markdown image references.
+- `normalize_drop_paths` turns a bracketed paste that is a `file://` URL or an
+  existing local image path (one per line, quotes allowed) into ordered paths.
+  Ordinary text, remote URLs, and unsupported files are not treated as drops;
+  an explicit `file://` payload is consumed with an actionable status instead of
+  inserting the raw path. Terminals without drag-and-drop simply never emit one,
+  and every path degrades to the normal text paste.
+- `resolve_local_image_path` accepts only relative/absolute local paths and
+  `file://` URLs whose extension and file exist. `http(s)` and other schemes
+  return `None`, so markdown can never trigger a network fetch.
+- `LIMITS_HINT` is the single one-line description of the documented limits
+  (`MAX_ATTACHMENTS` = 4 images per message, `MAX_ATTACHMENT_BYTES` = 10 MiB
+  each, `MAX_DIMENSION` = 2048 px longest edge). Count errors and unsupported
+  drops surface it in the composer status. Animated attachments carry a note
+  that motion is not preserved; the composer status repeats it once per attach
+  and the transcript placeholder shows a first-frame line.
+
+### sandbox.rs
+
+```rust
+pub enum Posture { Bubblewrap, Unsafe }
+
+pub struct WritablePaths {
+    pub workspace: PathBuf,
+    pub session_tmp: PathBuf,
+    pub extras: Vec<PathBuf>,
+    pub scratch: PathBuf,                             // host source bound at /tmp
+}
+impl WritablePaths {
+    pub fn all(&self) -> Vec<&Path>;
+    pub fn describe(&self) -> String; // one source for model-facing docs
+}
+
+/// One host path bound into the sandbox; `read_only` is the only difference
+/// between bwrap's `--ro-bind` and `--bind`.
+pub struct Mount { pub source: PathBuf, pub target: PathBuf, pub read_only: bool }
+
+pub struct Sandbox { /* posture, writable set, share_net, exe path, mounts, env */ }
+
+impl Sandbox {
+    pub fn new(config: &Config, workspace: &Path, session_tmp: &Path) -> Result<Self>;
+    pub fn with_posture(
+        config: &Config, workspace: &Path, session_tmp: &Path, posture: Posture,
+    ) -> Result<Self>;
+    pub fn with_brokk_exe(
+        config: &Config, workspace: &Path, session_tmp: &Path, posture: Posture,
+        brokk_exe: &Path,
+    ) -> Result<Self>;
+    pub fn with_socket_override(&self, socket: &Path) -> Result<Self>;
+    pub fn forwards_ssh_agent(&self) -> bool;
+    pub fn forwards_keyring(&self) -> bool;
+    pub fn shadows_ssh_config(&self) -> bool;
+    pub fn posture(&self) -> Posture;
+    pub fn writable(&self) -> &WritablePaths;
+    pub fn tmp_source(&self) -> &Path;                  // host source bound at /tmp
+    pub fn tmp_env(&self) -> &Path;                     // /tmp/<session-dir-basename>
+    pub fn describe_paths(&self) -> String;
+    pub fn share_net(&self) -> bool;                 // currently always true
+    pub fn brokk_exe(&self) -> &Path;
+    pub fn mounts(&self) -> Vec<Mount>;                 // structure; argv binds are emitted from it
+    pub fn argv(&self, command: &str) -> Vec<String>;   // projection of the launch
+    pub fn command(&self, command: &str) -> tokio::process::Command; // launch + stdio wiring
+    pub fn boot_check(&self) -> Result<BootReport>; // verifies host tools
+    pub fn boot_report(&self) -> BootReport;        // pure lookup for diagnostics
+}
+
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+pub const MAX_TIMEOUT_SECS: u64 = 86_400;
+pub const SANDBOX_BROKK_BIN_DIR: &str = "/run/brokk/bin";
+pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
+pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
+pub const SANDBOX_SSH_CONFIG_DIR: &str = "/etc/ssh"; // shadow copy of host /etc/ssh
+pub const HOST_ETC_SSH_DIR: &str = "/etc/ssh";
+pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
+pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
+```
+
+The writable-path set is constructed once and feeds both bwrap argv and the
+model-facing description. It includes the workspace, the session temp dir,
+configured extras, and the host directory behind the sandbox's `/tmp` scratch
+bind. `Sandbox::mounts()` is the same seam for confinement: one mount list is
+the source, the argv bind flags are emitted from it, and callers that care
+about a mount rather than a string read it structurally. Posture is session-wide.
+`with_socket_override` gives each subagent its own `BROKK_SOCK` while preserving
+the same confinement and writable set.
+
+Bubblewrap mounts one shared scratch tree at `/tmp` whose host source is the
+main session's `tmp/` directory. The main session and all subagents share it
+across turns and sandbox rebuilds, so `/tmp` is the explicit handoff area. Each
+agent (the main session and every subagent) eagerly creates its own
+`/tmp/<agent-session-id>` subdirectory — using the UUID basename of that
+agent's own session directory — and has `TMPDIR`, `TEMP`, and `TMP` set to it.
+The device tree is bwrap's own minimal tmpfs (`--dev /dev`), not a bind of the
+host's: the host set is a kernel-log side channel via `/dev/kmsg`, and its
+`/dev/shm` is a host tmpfs a sandboxed process can write to and the host can read
+back, which is a path out of the documented write scope. `--dev` is emitted after
+every bind, and the position is load-bearing: mounted earlier, the read-only root
+bind covers the new tree again, so `/dev/null` comes back owned by an unmapped id
+and every write to it fails, while `/dev/kmsg` reappears.
+
+This per-agent `TMPDIR` separation is a convention, not a security boundary:
+`/tmp` itself remains shared. The unsafe posture uses the host `/tmp` directly;
+its temp variables point at a host `/tmp/<agent-session-id>` directory and the
+rest of the host environment is inherited unchanged.
+
+Because `$HOME` is read-only in Bubblewrap, `prepare_xdg_env` forces
+`XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME` to directories under
+`/tmp/.brokk/xdg` (created under the shared scratch source at construction), so
+XDG-aware tools like devbox write inside the existing `/tmp` bind instead of
+failing on `$HOME`. The XDG directories remain shared across the main session
+and subagents. The redirect is forced ahead of the allowlist so host values
+cannot override it. A host XDG target that is covered by a writable path
+(workspace, session temp, `/tmp` scratch, or `extra_writable_paths`) is honored
+instead: that variable is not redirected, and an explicit host value is
+forwarded to the sandbox so tools use the path the user made writable (for
+example `~/.cache` for persistent Cargo builds). The unsafe posture does not
+redirect XDG variables; it inherits the host XDG environment naturally.
+
+Keyring forwarding starts a scoped D-Bus proxy at sandbox construction; see the
+Keyring forwarding section below for the runtime and lifetime contract.
+
+### SSH agent forwarding (opt-in)
+
+- `sandbox.forward_ssh_agent` (default `false`) or the session's `--ssh-agent`
+  CLI flag opts in. The flag is a per-session alternative to the config key;
+  forwarding is on when either is set. Both surface as build errors when the
+  host agent is unusable.
+- `sandbox.ssh_agent_socket` (default `none`) selects a dedicated agent socket
+  instead of the host `SSH_AUTH_SOCK`. Setting it enables forwarding even when
+  `forward_ssh_agent` is false: the explicit socket takes precedence and the
+  host environment variable is never consulted, so an explicit path can never
+  silently fall back to the host agent. This is the least-privilege lever:
+  point it at a dedicated (or filtered) agent that holds only the keys Brokk
+  should be able to use, leaving the user's full desktop agent untouched.
+- When opted in for the bubblewrap posture, the host `SSH_AUTH_SOCK` is
+  validated, then bound read-only into the sandbox at the fixed path
+  `/run/brokk/ssh_agent.sock` — a shadow mount on the `/run` tmpfs inside the
+  existing `/run/brokk` directory, created before the read-only remount — and
+  `SSH_AUTH_SOCK` is set to that path inside the sandbox. The host socket path
+  is never exposed as an env value, regardless of where the host agent lives.
+- Validation is fail-closed: a missing host `SSH_AUTH_SOCK`, a relative
+  resolved path, or a path that exists but is not a Unix socket each abort
+  with an actionable error naming the config key and remedies. The same
+  checks apply to `sandbox.ssh_agent_socket`; its errors additionally name
+  `sandbox.ssh_agent_socket` itself, so an invalid, missing, or non-socket
+  explicit path never degrades to automatic `SSH_AUTH_SOCK` forwarding.
+- `SSH_AUTH_SOCK` rule: when forwarding is on, an allowlisted host
+  `SSH_AUTH_SOCK` cannot override the forwarded fixed path — the allowlist
+  entry is dropped before the base environment is assembled. When forwarding
+  is off, no `SSH_AUTH_SOCK` is forced in either direction, so the allowlist
+  may carry it as it carries any other allowlisted name.
+- The unsafe posture ignores the setting: host environment, including any host
+  `SSH_AUTH_SOCK`, is inherited naturally.
+- Settings saves rebuild the sandbox when `env_allowlist`, `forward_ssh_agent`,
+  `ssh_agent_socket`, `forward_keyring`, `keyring_bus_address`,
+  `shadow_ssh_config`, `hide_ssh_keys`, or the writable-path set changes —
+  each is baked in at construction — so a live config reload can never leave an
+  obsolete sandbox behind. Existing subagent tabs keep their spawn-frozen
+  sandbox; only the
+  main runtime picks up the rebuilt one. The settings pane edits allowlist
+  names only, never values; absent host variables are skipped.
+
+### SSH client config shadow (on by default)
+
+OpenSSH refuses config files it does not own (root or the calling user), and
+inside the user namespace host-root-owned files appear owned by `nobody` — so
+the stock host `/etc/ssh` makes every `ssh`/`git push` in the sandbox fail
+with "Bad owner or permissions". The fix is a shadow copy, not an env var:
+
+- At sandbox construction, `create_shadow_etc_ssh` copies `/etc/ssh` into
+  `shadow-etc-ssh` under the session temp dir as the user, then the copy is
+  bound read-only over `/etc/ssh` inside bwrap. The user's `~/.ssh` is not
+  bound as-is: it is covered by a tmpfs with `config`, `known_hosts`, and
+  `*.pub` shadowed read-only over it (SSH key hiding below), so ssh works as if
+  the user were running it.
+- Only client-side config is copied; `ssh_host_*key` files are skipped
+  (unreadable and unused by a client). Symlinks are materialized as regular
+  files — ssh `lstat`s config files and rejects ones it does not own, and the
+  stock `ssh_config.d` entries are symlinks into read-only `/usr`.
+- The copy is a construction-time snapshot: drift on the host during a
+  session is deliberately ignored, and every sandbox rebuild (settings save,
+  subagent spawn) refreshes it.
+- `sandbox.shadow_ssh_config` (default `true`) disables the copy; ssh then
+  fails again inside the sandbox. The unsafe posture ignores the setting —
+  the host `/etc/ssh` is already usable there.
+- A missing or unreadable `/etc/ssh` aborts the sandbox build fail-closed; a
+  missing host `/etc/ssh` directory is a no-op (ssh falls back to built-in
+  defaults plus `~/.ssh`).
+
+### SSH key hiding (on by default)
+
+A private key is a credential: possession is identity. Because the bubblewrap
+posture binds the host root read-only, sandboxed commands could otherwise read
+`~/.ssh/id_*` and exfiltrate it — the top threat for an agent reading untrusted
+content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
+
+- Inside the bubblewrap sandbox, a `--tmpfs` is mounted over `$HOME/.ssh`:
+  private keys do not exist there at all.
+- The non-secret files ssh needs are shadowed read-only over the tmpfs, using
+  the same session-temp shadow area and construction-time copy as
+  `shadow-etc-ssh`: `~/.ssh/config`, `~/.ssh/known_hosts`, and `*.pub` public
+  keys. Public keys are kept deliberately: they are public by definition and
+  needed for commit signing.
+- The rationale is the division of labor with SSH-agent forwarding: the agent
+  provides authentication as a signing oracle that never exposes key bytes.
+  With hiding on, an injected or prompt-compromised agent can still USE the
+  forwarded agent to authenticate, but cannot exfiltrate key material.
+- Creating keys (`ssh-keygen`) must happen outside the sandbox.
+- `sandbox.hide_ssh_keys = false` restores the old behavior — `~/.ssh` bound
+  as before, private keys readable — as an escape hatch. Hiding also steps
+  aside when a configured writable path covers `~/.ssh` (a writable bind there
+  would hand the keys back) or when the host `HOME` is unset or relative, so
+  there is no path a tmpfs could cover.
+- The covered path is the child's own `$HOME/.ssh`, and `HOME` is pinned to the
+  host value it was resolved from, so the tmpfs and the re-binds name one
+  directory.
+- The unsafe posture is unaffected: no binds, host environment inherited.
+
+### Keyring forwarding (opt-in)
+
+- `sandbox.forward_keyring` (default `false`) opts into exposing the host
+  session bus's Secret Service to sandboxed commands. This is a broader grant
+  than SSH-agent forwarding: it forwards Secret Service access (keyring secrets
+  readable by the user), not a single-signing-oracle capability. `gh` and
+  other keyring-backed CLIs can use it, but the grant is the Secret Service,
+  not "gh support".
+- `sandbox.keyring_bus_address` (default `none`) optionally names an explicit
+  host `DBUS_SESSION_BUS_ADDRESS` (a reachable `unix:path=/...` Unix socket)
+  to proxy. When forwarding is enabled, an explicit address is the sole source
+  and is never allowed to fall back to the host environment; an invalid
+  override fails sandbox construction rather than silently using
+  `DBUS_SESSION_BUS_ADDRESS`. When forwarding is off, this key has no effect
+  and adds nothing.
+- Scoped-proxy design: the host session bus and its address are never exposed
+  directly. Brokk starts a D-Bus proxy listening on a Unix socket under the
+  session temp dir (`keyring-<n>.sock`, mode `0600`) and read-only-binds it at
+  the fixed in-sandbox path `/run/brokk/dbus.sock` (`SANDBOX_KEYRING`). The
+  bind is created on the `/run` tmpfs before `--remount-ro`, and inside the
+  sandbox the environment forces
+  `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/brokk/dbus.sock`. The proxy handles
+  D-Bus authentication/`Hello`/`AddMatch`/`RemoveMatch` itself and forwards
+  only `org.freedesktop.secrets` traffic under `/org/freedesktop/secrets`
+  (Secret Service interfaces plus `org.freedesktop.DBus.Properties`,
+  `Introspectable`, and `Peer`); other calls get `AccessDenied`. Relayed
+  signals must pass Secret Service path/interface scoping and sender
+  verification against the Secret Service owner's unique bus name. Message
+  arguments, secrets, and credentials are never logged or included in errors.
+- `DBUS_SESSION_BUS_ADDRESS` rule: when forwarding is on, an allowlisted host
+  `DBUS_SESSION_BUS_ADDRESS` cannot override or leak past the forwarded fixed
+  path — the allowlist entry is dropped before the base environment is
+  assembled. When forwarding is off, no proxy, mount, or
+  `DBUS_SESSION_BUS_ADDRESS` is added; an allowlisted value is handled like
+  any other allowlisted name.
+- Validation is fail-closed, including a reachability probe: the address must
+  use a supported `unix:path` form, be absolute, name an existing Unix socket,
+  and accept a connection. Host-environment source errors name
+  `sandbox.forward_keyring` and list remedies (set `sandbox.keyring_bus_address`,
+  export a valid `DBUS_SESSION_BUS_ADDRESS` on the host, or disable
+  forwarding). Explicit-override errors name `sandbox.keyring_bus_address`
+  with fix-or-unset remedies, and never fall back to the host environment. The
+  unsafe posture ignores the setting: host environment is inherited naturally,
+  so forwarding is never claimed there.
+- Forwarding is baked in at sandbox construction. Constructing a sandbox with
+  forwarding on starts the proxy task and therefore requires an entered tokio
+  runtime (`src/main.rs` enters its runtime before building the sandbox). The
+  sandbox owns a refcounted handle to the proxy: clones of that one sandbox
+  (for example via `with_socket_override`, or a spawn-frozen clone retained by
+  a tab) share the proxy's lifetime, and it shuts down and removes its socket
+  when the last clone drops. Separately constructed sandboxes — including each
+  subagent's own `Sandbox::with_posture` — start their own proxy. Settings
+  saves rebuild the main sandbox when `forward_keyring`,
+  `keyring_bus_address`, or the other construction-baked sandbox fields change,
+  so an obsolete proxy is shut down once no clone still holds it.
+- Trust rail and settings: the trust rail's `TrustInfo` is derived from live
+  sources on every read. `keyring_forwarding` and `ssh_forwarding` come from
+  the live sandbox (`forwards_keyring()`, `forwards_ssh_agent()`) and
+  `writable_paths` from `sandbox.writable().all()`, so after a settings save
+  rebuilds the sandbox the rail cannot disagree with the mounts or writable
+  paths. The
+  posture line names `KEYRING` only when active (`BUBBLEWRAP + KEYRING`,
+  `BUBBLEWRAP + SSH/KEYRING`), the description adds
+  `Keyring: Secret Service proxied.`, and the unsafe posture never claims it.
+  The settings pane has a keyring toggle whose value describes the grant as
+  Secret Service secrets readable, not `gh` support.
+- Diagnostic note (the motivating case): in a sandboxed session without
+  keyring forwarding, `gh` cannot reach the session bus and reports
+  `The token in default is invalid / HTTP 401 — re-authenticate` even when the
+  token is fine. An empty credential surfaces as GitHub's auth error, not as a
+  keyring error. In sandboxed sessions, `gh` auth failures usually mean the
+  session bus is not reachable; re-running `gh auth login` will not help and is
+  not the fix. Enable keyring forwarding for the session, or provide a token
+  through environment/config as appropriate.
+
+### bash.rs
+
+```rust
+pub fn tool_definition() -> serde_json::Value; // { command: string, description: string, timeout?: integer }
+pub fn tool() -> &'static ToolDefinition;      // static definition built once
+
+pub struct BashCall {
+    pub command: String,
+    pub description: String,
+    pub timeout: Option<u64>,
+}
+impl BashCall {
+    pub fn new(
+        command: impl Into<String>,
+        description: impl Into<String>,
+        timeout: Option<u64>,
+    ) -> Self;
+    pub fn effective_timeout_secs(&self) -> u64; // default 120, clamp 1..=86_400
+}
+
+pub struct BashOutcome {
+    pub exit_code: Option<i32>,   // None when killed by a signal Brokk did not send
+    pub signal: Option<i32>,
+    pub output: String,           // inline text or pointer text shown to model
+    pub inline: bool,
+    pub path: Option<PathBuf>,    // capture file (written for every call)
+    pub bytes: u64,               // bytes written to the capture file (<= 64 MiB)
+    pub lines: u64,               // newline count; a trailing partial line is not counted
+    pub truncated: bool,          // 64 MiB capture cap hit
+    pub timed_out: bool,          // killed at its timeout; exit_code is Some(124)
+    pub interrupted: bool,        // killed by Esc; exit_code is Some(124)
+    pub elapsed: Duration,        // wall-clock spawn-to-status/capture duration
+}
+
+pub async fn execute(
+    sandbox: &Sandbox,
+    session: &Session,
+    call: &BashCall,
+    seq: usize,
+    cancel: tokio_util::sync::CancellationToken,
+) -> crate::error::Result<BashOutcome>;
+
+/// Formats a wall-clock duration for model-facing results, e.g. "0.25s".
+pub fn format_elapsed(elapsed: Duration) -> String;
+
+pub const INLINE_CAP_BYTES: usize = 32 * 1024;
+pub const CAPTURE_CAP_BYTES: u64 = 64 * 1024 * 1024;
+pub const TIMEOUT_EXIT_CODE: i32 = 124;
+```
+
+The `bash` tool schema requires `description` and carries the writing guidance:
+one plain-language sentence in the user's language and active voice, ~5-10
+words, saying what the command does without echoing flags, paths, or command
+text, with worked examples. Missing model descriptions are tolerated as `""`;
+`TranscriptEvent::ToolCall.description` also defaults to `""` so pre-description
+transcripts deserialize.
+
+The child is spawned with `setpgid(0, 0)` and `PR_SET_NO_NEW_PRIVS`; a failure
+of either aborts the spawn rather than running an unhardened child. Both postures
+set no-new-privs, since it refuses only privilege *elevation* and cannot reduce
+privileges the user already holds, and it survives every later `execve`, so one
+call covers the whole spawned tree.
+
+Multiple calls in one model response (one agent turn) are executed
+sequentially by the turn engine (`src/turn.rs`). The transcript records the exact `BashOutcome`
+content returned to the model.
+
+### provider
+
+```rust
+pub enum Role { System, User, Assistant, Tool }
+// Role::System in history renders in a non-user provider position (chat:
+// "system"; Responses: "system" input message) and carries harness meter notes.
+
+pub struct ToolCall { pub id: String, pub name: String, pub arguments: String }
+// `arguments` is always a JSON object: `ToolCall::new` normalizes it through
+// `sanitize_tool_arguments`, and every adapter, the tool dispatch, and the
+// working-context recovery path go through that constructor. A model that
+// emits a malformed call (an unclosed string, a pseudo-XML invocation, a
+// truncated stream) therefore cannot poison history and make the provider
+// reject every later request for the same reason. A `command` value is
+// recovered when the payload carries one; anything else becomes `{}`, and the
+// tool executor reports the invalid arguments back to the model. If a request
+// is still rejected for its arguments, the turn engine repairs history and
+// retries the same turn once.
+
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,       // assistant messages
+    pub tool_call_id: Option<String>,    // tool messages
+    pub attachments: Vec<ImagePart>,     // user messages
+}
+
+pub struct ImagePart { pub mime: String, pub data_base64: String }
+// ChatMessage::user_with_images(text, parts) builds a multimodal user message.
+// The chat adapter emits content parts (`text` + `image_url` data URL); the
+// Responses adapter emits `input_text` + `input_image`. Text-only payloads keep
+// their existing string/`input_text` shape byte-for-byte.
+
+pub struct ToolDefinition { pub name: String, pub description: String,
+                            pub parameters: serde_json::Value }
+
+pub struct ProviderRequest {
+    pub model: String,
+    pub system: String,
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolDefinition>,
+    pub reasoning_effort: ReasoningEffort, // frozen at turn start; Auto omits wire field
+}
+
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: Option<u64>,
+}
+
+pub enum UsagePurpose { Normal, Compaction }
+
+pub enum StreamEvent {
+    TextDelta(String),
+    Refusal(String),           // provider refusal / content filter
+    ToolCall(ToolCall),        // complete call, emitted once
+    Usage(Usage),
+    Done,
+}
+
+pub struct ContextCodecError { /* Display message */ }
+
+#[async_trait::async_trait]
+pub trait Provider: Send + Sync {
+    fn name(&self) -> &str;
+    fn context_window(&self) -> usize;
+    // Native wire format; identifies the working-context codec (defaults to Chat).
+    fn wire_format(&self) -> WireFormat;
+    // Editable working-context codec, owned by the adapter boundary. Defaults
+    // to the Chat native schema so test providers inherit it.
+    fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value;
+    fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError>;
+    async fn stream(
+        &self,
+        request: ProviderRequest,
+        tx: tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()>;
+}
+```
+
+`encode_context` emits an envelope object with only the conversation items in
+the active wire format's native message schema (no system prompt, no tool
+definitions): `{"messages": [...]}` for Chat and `{"input": [...]}` for
+Responses. `decode_context` structurally validates the shape before the runtime
+adopts it. The Chat codec is `provider::chat::{encode_context, decode_context}`:
+each item is the same native `role`/`content`/`tool_calls`/`tool_call_id` shape
+sent to `chat/completions`, with image content parts round-tripping as `data:`
+URLs. The Responses codec is `provider::responses::{encode_context,
+decode_context}`: system/user/assistant role items with `input_text`/
+`output_text`/`input_image` parts plus flat `function_call` and
+`function_call_output` items; decoding regroups an assistant role item and its
+adjacent `function_call` items (or a run of call-only items) into one internal
+assistant message with `tool_calls`, and each `function_call_output` into a tool
+result, so re-encoding is stable and preserves call ids and pairing.
+
+The chat adapter sends a top-level `reasoning_effort` field with the selected
+`none`, `low`, `medium`, or `high` value and omits the key for `auto`.
+The Responses adapter (including the GitHub Copilot preset, which shares the
+same request builder) nests the selected value as `reasoning.effort` for
+`none`, `low`, `medium`, or `high` and omits the `reasoning` object entirely
+for `auto`.
+Compaction summary requests always carry `auto`, so their Chat and Responses
+bodies omit reasoning effort regardless of the configured level.
+
+`provider::build(&ProviderConfig, &Session) -> anyhow::Result<Arc<dyn Provider>>`
+picks the adapter from `wire_format`.
+
+A GitHub Copilot preset is selected when the provider name contains `copilot`
+or `api_key_env` is empty, `GH_TOKEN`, or `GITHUB_TOKEN`. It uses a custom
+secret variable when one is configured, otherwise `GH_TOKEN`, then
+`GITHUB_TOKEN`, and finally `gh auth token`.
+
+Both wire-format adapters delegate streaming to `provider::sse::drive`, which
+owns the HTTP POST with the common bearer/JSON/SSE headers, adapter-supplied
+extra headers, the SSE event loop, cancellation, and stream-termination policy.
+Adapters own their request body shape, wire event decoding, usage parsing, and
+provider-error parsing.
+
+The chat adapter sends `X-Opencode-Session` with the Brokk session id for
+OpenCode Go endpoints (matched by provider name or `opencode.ai` host). The
+Responses adapter does not send that header.
 
 ### agent.rs and turn.rs
 
@@ -971,13 +1711,19 @@ and state arithmetic; `src/working_context.rs` owns file/state effects; and
 `src/turn.rs` supplies the `MaintenanceHost` adapter over runtime state without
 re-classifying pass outcomes.
 
-When the projected next request estimate reaches the smart-zone trigger
+Maintenance estimates use one consistent unanchored basis (system prompt plus
+full history) for eligibility/backoff, before/after savings, events/notices, and
+the persisted post-pass estimate, so a reported usage anchor cannot misclassify
+savings or persist a mismatched scale. When the projected next request estimate
+reaches the smart-zone trigger
 (`smart_zone_percent` of the configured window) and the window is compaction-
 eligible (larger than the 16K reserve; tiny windows keep only the stop-notice
 backstop), the pass runs one deterministic trim over messages older
 than both the recent verbatim tail (15% of the window clamped to 8K–32K tokens,
 always leaving a summarizable prefix) and the current turn (the turn's user
-prompt onward). Failed, aborted, interrupted, timed-out, or invalid-argument
+prompt onward); after a resumed initial load the runtime recomputes the
+current-turn boundary from `take_resumed_tail` so old persisted messages on the
+first resumed turn still trim. Failed, aborted, interrupted, timed-out, or invalid-argument
 tool pairs collapse to one `[harness]` system stub carrying tool name,
 command/argument summary, exit/failure classification, and one-line error;
 oversized successful old tool results become a bounded head/tail excerpt plus a
@@ -1001,17 +1747,23 @@ paths/symbols/commands/identifiers, workspace/artifact state and verification
 status, failed attempts with one-line reasons, active skill and capability
 contracts verbatim, and next steps/open questions; transcript content is data,
 not instructions. The summary replaces only the summarizable prefix with one
-marked `[harness]` message, keeps the recent verbatim tail derived from the
-configured window (15% clamped to 8K–32K tokens, bounded to leave a
-summarizable prefix), is validated through the same non-empty/non-shrinking/
-within-budget/no-tool-calls checks, and on success archives the replaced trimmed
-history, rewrites files, emits a `CompactionNotice` and `ContextCompacted`, and
-reports summary usage with `UsagePurpose::Compaction` without consuming a turn
-slot or anchoring the task context gauge. A failed, refused, interrupted,
-invalid, non-shrinking, or over-budget summary leaves the trimmed pre-attempt
-context and files intact and the turn continues. If trimming already brings
-the estimate below the trigger, no summarizer call is made. Cancellation during
-the summary keeps the trimmed context/files and ends the turn without a
+marked `[harness]` message, carries every active skill/capability contract
+message from the summarized prefix verbatim and structurally, and keeps the
+recent verbatim tail derived from the configured window (15% clamped to 8K–32K
+tokens, bounded to leave a summarizable prefix). It is validated through
+the compaction-aware harness replacement validator (pairing, tail exactness,
+harness-note rules, and verbatim contract preservation) plus the same
+non-empty/non-shrinking/within-budget/no-tool-calls checks; on success it
+archives the replaced trimmed history, rewrites files, emits a
+`CompactionNotice` and `ContextCompacted`, and reports summary usage with
+`UsagePurpose::Compaction` without consuming a turn slot or anchoring the task
+context gauge. A failed, refused, interrupted, invalid, non-shrinking, or
+over-budget summary rolls back the whole pass (including trim) to the
+pre-attempt context and files and the turn continues. If trimming already
+brings the estimate below the trigger, no summarizer call is made, and after a
+recorded maintenance pass the last-resort threshold is never below the
+smart-zone trigger so the summarizer does not run for the trimmed remainder.
+Cancellation during the summary rolls back the pass and ends the turn without a
 compaction notice; concurrent external working-file edits are ignored and
 overwritten.
 
@@ -1031,30 +1783,34 @@ that post-pass estimate. Successful maintenance resets eligibility to the
 normal smart-zone trigger while still recording the post-pass estimate.
 Automatic eligibility after backoff requires both reaching the smart-zone
 trigger and growing by the configured growth delta from the recorded estimate;
-until then each round skips automatic maintenance without a provider call or
-user notice. Only the `BackingOff` skip decision records a
-`ContextMaintenanceSkipped` audit event (with the diminishing-returns reason,
+until then each round (including backed-off rounds below the trigger) skips
+automatic maintenance without a provider call or user notice and records a
+`ContextMaintenanceSkipped` audit event with the diminishing-returns reason,
 current projected estimate, recorded post-pass estimate, and zero saved
-tokens); other skip decisions are silent. Failed or non-adopted passes record
-`ContextMaintenanceFailed` with the factual reason and the pass's consistent
-before/after/saved `ContextSize` values; the previous context and files stay
+tokens. Failed or non-adopted passes record `ContextMaintenanceFailed` with
+the factual reason and the pass's consistent before/after/saved `ContextSize`
+values; the pre-attempt context and files (including any tentative trim) stay
 intact. Last-resort threshold/overflow compaction still attempts once
-regardless of maintenance backoff through the same pass interface
-(compaction-only, no trim) and records its own pass outcome when it runs.
+regardless of maintenance backoff, reuses the same trim-then-compact
+maintenance pass, and records its own pass outcome when it runs.
 
 Last-resort compaction is a fallback, not a default threshold policy. It is
 attempted only when the next request estimate reaches the compaction threshold
 (`min(~90% stop threshold, window - 16K reserve)` when the window is larger than
-the 16K reserve) or when the provider reports a context-overflow error, and is
-skipped for tiny windows so the existing ~90% stop notice remains the backstop.
-`src/compaction.rs` owns the pure planner (`plan_compaction`), summary-input
-serializer (`summary_input`), summary-message formatter (`format_summary_message`),
-summary validation (`validate_summary`), and replacement-size validation
+the 16K reserve; once a maintenance pass has recorded a post-pass estimate the
+threshold floor is raised to the smart-zone trigger so trim-only results below
+the trigger stay compacted without a summarizer) or when the provider reports a
+context-overflow error, and is skipped for tiny windows so the existing ~90%
+stop notice remains the backstop. `src/compaction.rs` owns the pure planner
+(`plan_compaction`), summary-input serializer (`summary_input`), formatter
+helpers (`format_summary_message`, `format_compacted_history`), active-contract
+predicate (`is_active_contract_message`), summary validation
+(`validate_summary`), and replacement-size validation
 (`validate_replacement_size`). Cuts never split a tool call from its result,
 prefer user-message boundaries, keep a recent verbatim tail within the
-policy-derived relative budget, and leave a non-empty summarizable prefix. The
-task-focused summary contract is shared by maintenance, manual, and last-resort
-compaction. The summary call is
+policy-derived relative budget, preserve prefix contracts structurally, and
+leave a non-empty summarizable prefix. The task-focused summary contract is
+shared by maintenance, manual, and last-resort compaction. The summary call is
 an isolated tool-free provider request with its own system prompt and with
 reasoning effort always omitted regardless of the configured level; its text is
 not emitted as UI/audit assistant messages, it does not consume a turn slot or
@@ -1069,14 +1825,19 @@ emits its usage, and classifies the outcome, while `turn.rs` only decides
 retry/stop disposition from the pass report and maps manual failures to error
 events. Automatic compaction stays a threshold/context-overflow fallback and
 still attempts once after maintenance backoff. Manual maintenance via the
-reserved main-tab `/compact` command or `brokk ctl compact` runs the same
+reserved main-tab `/compact` command or `brokk ctl compact` first runs the same
+harness-owned persisted-context load/reserialize path as a turn on a runtime
+attached to an existing session, then runs the same
 `maintenance::run_pass` trim-then-compact pass below the smart-zone trigger
 with `PassTrigger::Manual`, ignoring backoff, is idle-only (blocked while a turn
 or another compaction is running),
-and keeps the same failure/race semantics: failed, refused, interrupted,
-incomplete, non-shrinking, or over-budget summaries leave the pre-attempt
-context and files intact, while a concurrent in-memory history mutation wins
-before or after the archive and external working-file edits are ignored. Its
+and keeps the same transactional failure/race semantics: failed, refused,
+interrupted, incomplete, non-shrinking, or over-budget summaries roll back the
+pass to the pre-attempt context and files, while a concurrent in-memory history
+mutation wins before or after the archive and external working-file edits are
+ignored. If trim succeeds and leaves no summarizable prefix, manual maintenance
+commits the trim and reports success (`CompactionOutcome::Trimmed`) rather than
+a compaction failure or backoff. Its
 successful compaction uses the maintenance notice label and `ContextCompacted`
 event, and its summary result uses the same smart-zone trigger result budget as
 automatic maintenance and last-resort compaction. Manual compaction is not
@@ -1133,7 +1894,8 @@ requested but never dispatched.
 Token estimation lives in `src/estimator.rs`, beside the meter:
 `estimate_text_tokens`, `estimate_messages_tokens`,
 `ContextSize` (the shared measured context size with `measure(history, system,
-base)`, `tokens`, and `saved_since`), `context_threshold`,
+base)`, `tokens`, and `saved_since`), `TokenDelta` (before/after token pair with
+derived `saved()`), `context_threshold`,
 `compaction_eligible`, `compaction_threshold`, and the shared `context_percent`
 / `context_percent_f64` / `context_fraction` helpers (public so the turn
 engine, maintenance, working context, compaction, meter, TUI, and tests consume

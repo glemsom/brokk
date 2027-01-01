@@ -1,6 +1,7 @@
 use super::*;
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::Role;
+use crate::test_support::{archive_files, summary_text, text_with_tokens};
 
 #[derive(Clone, Copy)]
 struct FakeCodec {
@@ -873,16 +874,6 @@ fn initial_sync_writes_working_file_and_last_good_snapshot() {
     );
 }
 
-fn text_with_tokens(tokens: usize) -> String {
-    let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
-    let per_line = crate::estimator::estimate_text_tokens(line).max(1);
-    line.repeat(tokens.div_ceil(per_line))
-}
-
-fn summary_text() -> String {
-    "## Task state\nContinue the long task.\n\n## Findings\nEarlier work is summarized.".to_string()
-}
-
 fn compaction_summary(text: &str, usage: Option<crate::provider::Usage>) -> CompactionSummary {
     CompactionSummary {
         text: text.to_string(),
@@ -893,20 +884,6 @@ fn compaction_summary(text: &str, usage: Option<crate::provider::Usage>) -> Comp
         interrupted: false,
         error: None,
     }
-}
-
-fn archive_files(session: &Session) -> Vec<std::path::PathBuf> {
-    let mut files: Vec<_> = std::fs::read_dir(session.dir())
-        .unwrap()
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("context.archive-"))
-        })
-        .collect();
-    files.sort();
-    files
 }
 
 fn transcript_types(session: &Session) -> Vec<String> {
@@ -953,8 +930,12 @@ fn compaction_success_archives_replaces_resets_and_rewrites_files() {
     let mut context = working_context(&session, old_history.clone());
     context.sync();
 
-    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort, "")
-    {
+    let job = match context.begin_compaction(
+        &compaction_policy(),
+        CompactionOrigin::LastResort,
+        "",
+        true,
+    ) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1029,8 +1010,12 @@ fn compaction_success_records_distinct_user_facing_notice_with_counts() {
     let old_len = old_history.len();
     let mut context = working_context(&session, old_history);
     context.sync();
-    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort, "")
-    {
+    let job = match context.begin_compaction(
+        &compaction_policy(),
+        CompactionOrigin::LastResort,
+        "",
+        true,
+    ) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1058,8 +1043,12 @@ fn external_working_file_edit_between_begin_and_finish_is_ignored() {
     let mut context = working_context(&session, old_history.clone());
     context.sync();
 
-    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort, "")
-    {
+    let job = match context.begin_compaction(
+        &compaction_policy(),
+        CompactionOrigin::LastResort,
+        "",
+        true,
+    ) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1103,8 +1092,12 @@ fn in_memory_history_mutation_between_begin_and_finish_wins() {
     context.sync();
     let working_bytes = std::fs::read(session.context_path()).unwrap();
 
-    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort, "")
-    {
+    let job = match context.begin_compaction(
+        &compaction_policy(),
+        CompactionOrigin::LastResort,
+        "",
+        true,
+    ) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1134,8 +1127,12 @@ fn external_working_file_edit_after_archive_is_overwritten() {
     let mut context = working_context(&session, old_history.clone());
     context.sync();
 
-    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort, "")
-    {
+    let job = match context.begin_compaction(
+        &compaction_policy(),
+        CompactionOrigin::LastResort,
+        "",
+        true,
+    ) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1175,8 +1172,12 @@ fn non_shrinking_summary_is_rejected_preserving_context_files_and_usage() {
     let working_bytes = std::fs::read(session.context_path()).unwrap();
     let last_good_bytes = std::fs::read(session.context_last_good_path()).unwrap();
 
-    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort, "")
-    {
+    let job = match context.begin_compaction(
+        &compaction_policy(),
+        CompactionOrigin::LastResort,
+        "",
+        true,
+    ) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1232,8 +1233,12 @@ fn over_budget_summary_is_rejected_preserving_context_files_and_usage() {
     let mut context = working_context(&session, old_history.clone());
     context.sync();
     let working_bytes = std::fs::read(session.context_path()).unwrap();
-    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort, "")
-    {
+    let job = match context.begin_compaction(
+        &compaction_policy(),
+        CompactionOrigin::LastResort,
+        "",
+        true,
+    ) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1273,11 +1278,15 @@ fn maintenance_compaction_uses_a_maintenance_notice_label() {
     let session = Session::create_in(tmp.path()).unwrap();
     let mut context = working_context(&session, compaction_history());
     context.sync();
-    let job =
-        match context.begin_compaction(&compaction_policy(), CompactionOrigin::Maintenance, "") {
-            CompactionBegin::Ready(job) => job,
-            other => panic!("expected compaction job, got {other:?}"),
-        };
+    let job = match context.begin_compaction(
+        &compaction_policy(),
+        CompactionOrigin::Maintenance,
+        "",
+        true,
+    ) {
+        CompactionBegin::Ready(job) => job,
+        other => panic!("expected compaction job, got {other:?}"),
+    };
     let outcome = context.finish_compaction(job, compaction_summary(&summary_text(), None));
     assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
     let notices = notice_messages(&session);
@@ -1339,6 +1348,7 @@ fn failed_refused_empty_tool_calling_and_interrupted_summaries_keep_usage_and_co
             &compaction_policy(),
             CompactionOrigin::LastResort,
             "",
+            true,
         ) {
             CompactionBegin::Ready(job) => job,
             other => panic!("{label}: expected compaction job, got {other:?}"),
@@ -1390,8 +1400,12 @@ fn successful_compaction_archives_and_rewrites_files_without_edit_events() {
     let mut context = working_context(&session, before_compaction.clone());
     context.sync();
 
-    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort, "")
-    {
+    let job = match context.begin_compaction(
+        &compaction_policy(),
+        CompactionOrigin::LastResort,
+        "",
+        true,
+    ) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1880,9 +1894,7 @@ fn planner_saved_len_beyond_history_is_clamped() {
 }
 
 fn token_filler(tokens: usize) -> String {
-    let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
-    let per_line = crate::estimator::estimate_text_tokens(line).max(1);
-    line.repeat(tokens.div_ceil(per_line))
+    text_with_tokens(tokens)
 }
 
 #[test]
@@ -1995,7 +2007,9 @@ fn trim_archives_before_adopting_stubs_and_records_notice_event_and_files() {
 
 #[test]
 fn maintenance_state_persists_and_restores_across_working_context_instances() {
-    use crate::context_maintenance::{MaintenanceOutcome, MaintenancePolicy, MaintenanceState};
+    use crate::context_maintenance::{
+        MaintenanceAttempt, MaintenanceOutcome, MaintenancePolicy, MaintenanceState,
+    };
 
     let root = tempfile::tempdir().unwrap();
     let session = Session::create_in(root.path()).unwrap();
@@ -2008,8 +2022,12 @@ fn maintenance_state_persists_and_restores_across_working_context_instances() {
 
     // Saving 4_900 of the 5_000 floor is diminishing and persists backward
     // state with the post-pass estimate.
-    let recorded =
-        context.record_maintenance_pass(&policy, MaintenanceOutcome::Trimmed, 4_900, 75_100);
+    let recorded = context.record_maintenance_pass(
+        &policy,
+        MaintenanceAttempt::Trimmed,
+        TokenDelta::new(80_000, 75_100),
+        75_100,
+    );
     assert_eq!(recorded, MaintenanceOutcome::Diminishing);
     let persisted: MaintenanceState =
         serde_json::from_slice(&std::fs::read(session.context_maintenance_path()).unwrap())
@@ -2028,8 +2046,12 @@ fn maintenance_state_persists_and_restores_across_working_context_instances() {
     assert_eq!(resumed.maintenance_state(), &persisted);
 
     // A successful pass resets diminishing while recording its post-pass size.
-    let recorded =
-        resumed.record_maintenance_pass(&policy, MaintenanceOutcome::Compacted, 20_000, 70_000);
+    let recorded = resumed.record_maintenance_pass(
+        &policy,
+        MaintenanceAttempt::Compacted,
+        TokenDelta::new(90_000, 70_000),
+        70_000,
+    );
     assert_eq!(recorded, MaintenanceOutcome::Compacted);
     assert!(!resumed.maintenance_state().diminishing);
     assert_eq!(
@@ -2042,7 +2064,12 @@ fn maintenance_state_persists_and_restores_across_working_context_instances() {
 
     // A failed pass records backoff without touching the context files.
     let context_before = std::fs::read(session.context_path()).ok();
-    let recorded = reloaded.record_maintenance_pass(&policy, MaintenanceOutcome::Failed, 0, 71_000);
+    let recorded = reloaded.record_maintenance_pass(
+        &policy,
+        MaintenanceAttempt::Failed,
+        TokenDelta::new(71_000, 71_000),
+        71_000,
+    );
     assert_eq!(recorded, MaintenanceOutcome::Failed);
     assert!(reloaded.maintenance_state().diminishing);
     assert_eq!(
@@ -2060,7 +2087,7 @@ fn maintenance_state_persists_and_restores_across_working_context_instances() {
 
 #[test]
 fn codec_switch_reserialization_leaves_persisted_maintenance_state_intact() {
-    use crate::context_maintenance::{MaintenanceOutcome, MaintenancePolicy};
+    use crate::context_maintenance::MaintenancePolicy;
 
     let root = tempfile::tempdir().unwrap();
     let session = Session::create_in(root.path()).unwrap();
@@ -2071,7 +2098,12 @@ fn codec_switch_reserialization_leaves_persisted_maintenance_state_intact() {
     ];
     let mut original = working_context(&session, history.clone());
     original.sync();
-    original.record_maintenance_pass(&policy, MaintenanceOutcome::Failed, 1_000, 79_000);
+    original.record_maintenance_pass(
+        &policy,
+        MaintenanceAttempt::Failed,
+        TokenDelta::new(80_000, 79_000),
+        79_000,
+    );
     let state_bytes = std::fs::read(session.context_maintenance_path()).unwrap();
 
     let config = ProviderConfig {
