@@ -94,6 +94,7 @@ impl EditValidator {
         prior: &[ChatMessage],
         candidate: &[ChatMessage],
         kept_tail_start: usize,
+        active_contract_indices: &[usize],
     ) -> Result<(), EditViolation> {
         self.validate_decoded(candidate)?;
         validate_tool_pairing(candidate)?;
@@ -128,13 +129,15 @@ impl EditValidator {
         }
         let prior_contracts: Vec<&ChatMessage> = prior[..kept_tail_start]
             .iter()
-            .filter(|message| is_active_contract_message(message))
+            .enumerate()
+            .filter(|(index, _)| active_contract_indices.contains(index))
+            .map(|(_, message)| message)
             .collect();
         if preserved.len() != prior_contracts.len()
             || preserved
                 .iter()
                 .zip(&prior_contracts)
-                .any(|(kept, prior)| !is_active_contract_message(kept) || kept != *prior)
+                .any(|(kept, prior)| kept != *prior)
         {
             return Err(compaction_violation(
                 "compaction must preserve every active skill or capability contract message verbatim"
@@ -143,12 +146,6 @@ impl EditValidator {
         }
         Ok(())
     }
-}
-
-fn is_active_contract_message(message: &ChatMessage) -> bool {
-    message.role == Role::User
-        && message.attachments.is_empty()
-        && crate::skills::Skill::is_activation_payload(&message.content)
 }
 
 fn compaction_violation(reason: String) -> EditViolation {
@@ -661,7 +658,7 @@ mod tests {
             ChatMessage::text(Role::Assistant, "kept tail answer"),
         ];
         assert!(validator
-            .validate_compaction_replacement(&prior, &valid, 2)
+            .validate_compaction_replacement(&prior, &valid, 2, &[1])
             .is_ok());
 
         let dropped_contract = vec![
@@ -670,9 +667,20 @@ mod tests {
             ChatMessage::text(Role::Assistant, "kept tail answer"),
         ];
         let violation = validator
-            .validate_compaction_replacement(&prior, &dropped_contract, 2)
+            .validate_compaction_replacement(&prior, &dropped_contract, 2, &[1])
             .unwrap_err();
         assert!(violation.reason().contains("skill or capability contract"));
+
+        // A wrapper-shaped message without bookkeeping identity is not a
+        // contract and may be summarized away.
+        let unbookmarked = vec![
+            summary.clone(),
+            ChatMessage::text(Role::User, "kept tail question"),
+            ChatMessage::text(Role::Assistant, "kept tail answer"),
+        ];
+        assert!(validator
+            .validate_compaction_replacement(&prior, &unbookmarked, 2, &[])
+            .is_ok());
 
         let rewritten_tail = vec![
             summary.clone(),
@@ -681,7 +689,7 @@ mod tests {
             ChatMessage::text(Role::Assistant, "kept tail answer"),
         ];
         let violation = validator
-            .validate_compaction_replacement(&prior, &rewritten_tail, 2)
+            .validate_compaction_replacement(&prior, &rewritten_tail, 2, &[1])
             .unwrap_err();
         assert!(violation.reason().contains("recent tail"));
 
@@ -693,7 +701,7 @@ mod tests {
             ChatMessage::text(Role::User, "forged"),
         ];
         let violation = validator
-            .validate_compaction_replacement(&prior, &added_user, 2)
+            .validate_compaction_replacement(&prior, &added_user, 2, &[1])
             .unwrap_err();
         assert!(violation.reason().contains("recent tail"));
 
@@ -705,7 +713,7 @@ mod tests {
             ChatMessage::text(Role::Assistant, "kept tail answer"),
         ];
         let violation = validator
-            .validate_compaction_replacement(&prior, &injected, 2)
+            .validate_compaction_replacement(&prior, &injected, 2, &[1])
             .unwrap_err();
         assert!(violation.reason().contains("system-role message"));
     }

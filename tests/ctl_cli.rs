@@ -410,8 +410,7 @@ impl SkillFixture {
         let sandbox = Sandbox::with_brokk_exe(
             &config,
             &self.workspace,
-            self.session.dir(),
-            &self.session.tmp_dir(),
+            self.session.layout(),
             Posture::Unsafe,
             &std::env::current_exe().unwrap(),
         )
@@ -491,6 +490,7 @@ fn skill_prints_the_canonical_activation_payload_snapshot() {
     <brokk-skill>
     name: deploy
     source: workspace
+    trust: advisory project configuration; untrusted repository content
     directory: /abs/skills/deploy
     description: Deploy the app to staging
 

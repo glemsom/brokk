@@ -2,20 +2,22 @@
 //! codec, and `ContextSize`-based trim/compaction state effects. See
 //! `docs/architecture.md` (working_context.rs contract).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::agent::AgentEvent;
 use crate::compaction;
-use crate::config::{ProviderConfig, WireFormat};
+use crate::config::{CodecIdentity, ProviderConfig, WireFormat};
 use crate::context_maintenance::{
     self, MaintenanceAttempt, MaintenanceOutcome, MaintenancePolicy, MaintenanceState,
 };
 use crate::conversation::Conversation;
 use crate::edit_validation::EditValidator;
-use crate::estimator::{ContextSize, TokenDelta};
+use crate::estimator::{ContextSize, TokenCalibration, TokenDelta};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, ContextCodecError, ImagePart, Provider, ToolCall, Usage};
 use crate::session::{Session, TranscriptEvent};
+use crate::state_file::atomic_write;
 
 /// Prefix of the user-facing last-resort compaction notice.
 const COMPACTION_NOTICE_PREFIX: &str = "last-resort compaction:";
@@ -146,6 +148,7 @@ pub struct CompactionJob {
     generation_before: u64,
     origin: CompactionOrigin,
     max_result_tokens: usize,
+    active_contracts: Vec<usize>,
     system: String,
     vision: bool,
 }
@@ -212,11 +215,15 @@ impl TrimOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct CodecIdentity {
-    provider: String,
-    wire_format: WireFormat,
-    model: String,
-    base_url: String,
+struct ContractBookmark {
+    index: usize,
+    content: String,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ContractBookkeeping {
+    #[serde(default)]
+    contracts: Vec<ContractBookmark>,
 }
 
 /// The pre-maintenance history retained until the provider accepts the
@@ -225,6 +232,7 @@ struct CodecIdentity {
 #[derive(Debug, Clone)]
 struct PendingMaintenance {
     baseline: Vec<ChatMessage>,
+    baseline_contracts: std::collections::BTreeSet<usize>,
     adopted_len: usize,
 }
 
@@ -237,6 +245,7 @@ enum MaintenancePassAction {
 #[derive(Debug)]
 struct MaintenancePassTransaction {
     pre_history: Vec<ChatMessage>,
+    pre_contracts: std::collections::BTreeSet<usize>,
     adopted_len: usize,
     pre_usage_anchor: Option<(u64, usize)>,
     pre_pending_maintenance: Option<PendingMaintenance>,
@@ -245,6 +254,7 @@ struct MaintenancePassTransaction {
     pre_last_good_len: usize,
     pre_working_bytes: Option<Vec<u8>>,
     pre_last_good_bytes: Option<Vec<u8>>,
+    pre_contracts_bytes: Option<Vec<u8>>,
     pre_archives: std::collections::BTreeSet<std::path::PathBuf>,
     actions: Vec<MaintenancePassAction>,
 }
@@ -259,13 +269,20 @@ pub struct WorkingContext {
     last_good_len: usize,
     codec_identity: Option<CodecIdentity>,
     conversation: Conversation,
+    /// Harness-owned indices of active skill/capability contract messages in
+    /// `conversation`. Never inferred from message text shape so user text
+    /// merely shaped like a skill wrapper is not preserved as a contract.
+    active_contracts: std::collections::BTreeSet<usize>,
     pending_notices: Vec<AgentEvent>,
     /// Authoritative token base from the last reported round usage plus the
     /// history length it covered. The anchor is stale once history is rewritten;
     /// only a reported usage round re-anchors it.
     usage_anchor: Option<(u64, usize)>,
+    calibration: TokenCalibration,
+    calibration_identity: Option<CodecIdentity>,
     maintenance_state: MaintenanceState,
     maintenance_loaded: bool,
+    backoff_skip_recorded: bool,
     pending_maintenance: Option<PendingMaintenance>,
     maintenance_pass: Option<MaintenancePassTransaction>,
     resumed_tail: Option<(usize, usize)>,
@@ -282,10 +299,14 @@ impl WorkingContext {
             last_good_len: 0,
             codec_identity: None,
             conversation,
+            active_contracts: std::collections::BTreeSet::new(),
             pending_notices: Vec::new(),
             usage_anchor: None,
+            calibration: TokenCalibration::IDENTITY,
+            calibration_identity: None,
             maintenance_state: MaintenanceState::default(),
             maintenance_loaded: false,
+            backoff_skip_recorded: false,
             pending_maintenance: None,
             maintenance_pass: None,
             resumed_tail: None,
@@ -293,19 +314,53 @@ impl WorkingContext {
     }
 
     pub fn bind_provider(&mut self, provider: &Arc<dyn Provider>, config: &ProviderConfig) {
-        self.codec = Some(BoundCodec {
-            codec: Arc::new(ProviderCodec(provider.clone())),
-            model: config.model.clone(),
-            base_url: config.base_url.clone(),
-        });
+        self.bind_codec_inner(
+            Arc::new(ProviderCodec(provider.clone())),
+            &config.model,
+            &config.base_url,
+        );
     }
 
     pub fn bind_codec(&mut self, codec: Arc<dyn ContextCodec>, model: &str, base_url: &str) {
+        self.bind_codec_inner(codec, model, base_url);
+    }
+
+    fn bind_codec_inner(&mut self, codec: Arc<dyn ContextCodec>, model: &str, base_url: &str) {
+        let identity = CodecIdentity::new(codec.name(), codec.wire_format(), model, base_url);
+        if self.calibration_identity.as_ref() != Some(&identity) {
+            let had_identity = self.calibration_identity.is_some();
+            let loaded_stale_state = self.maintenance_loaded
+                && self
+                    .maintenance_state
+                    .calibration_identity
+                    .as_ref()
+                    .is_some_and(|stored| stored != &identity);
+            self.calibration = TokenCalibration::IDENTITY;
+            self.calibration_identity = Some(identity.clone());
+            self.usage_anchor = None;
+            if had_identity || loaded_stale_state {
+                self.reset_maintenance_state_for_identity(&identity);
+            }
+        }
         self.codec = Some(BoundCodec {
             codec,
             model: model.to_string(),
             base_url: base_url.to_string(),
         });
+    }
+
+    fn reset_maintenance_state_for_identity(&mut self, identity: &CodecIdentity) {
+        self.maintenance_state = MaintenanceState {
+            calibration_identity: Some(identity.clone()),
+            ..MaintenanceState::default()
+        };
+        if self.maintenance_loaded {
+            self.persist_maintenance_state();
+        }
+    }
+
+    pub(crate) fn calibrated_messages_tokens(&self, messages: &[ChatMessage]) -> usize {
+        self.calibration.messages_tokens(messages)
     }
 
     fn bound_codec(&self) -> &BoundCodec {
@@ -328,7 +383,28 @@ impl WorkingContext {
         self.maintenance_loaded = true;
         match std::fs::read(self.session.context_maintenance_path()) {
             Ok(bytes) => match serde_json::from_slice::<MaintenanceState>(&bytes) {
-                Ok(state) => self.maintenance_state = state,
+                Ok(state) => {
+                    let mismatched = match (
+                        state.calibration_identity.as_ref(),
+                        self.calibration_identity.as_ref(),
+                    ) {
+                        (Some(stored), Some(current)) => stored != current,
+                        _ => false,
+                    };
+                    if mismatched {
+                        let identity = self.calibration_identity.clone();
+                        tracing::info!(
+                            "provider identity changed; discarding persisted maintenance state"
+                        );
+                        self.maintenance_state = MaintenanceState {
+                            calibration_identity: identity,
+                            ..MaintenanceState::default()
+                        };
+                        self.persist_maintenance_state();
+                    } else {
+                        self.maintenance_state = state;
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(
                         %error,
@@ -343,6 +419,21 @@ impl WorkingContext {
         }
     }
 
+    /// Returns true once per uninterrupted backed-off episode so repeated
+    /// automatic skips do not flood the transcript.
+    pub(crate) fn note_backoff_skip_transition(&mut self) -> bool {
+        if self.backoff_skip_recorded {
+            false
+        } else {
+            self.backoff_skip_recorded = true;
+            true
+        }
+    }
+
+    pub(crate) fn clear_backoff_skip_transition(&mut self) {
+        self.backoff_skip_recorded = false;
+    }
+
     /// Records a maintenance attempt and persists the post-pass estimate.
     pub fn record_maintenance_pass(
         &mut self,
@@ -352,6 +443,7 @@ impl WorkingContext {
         post_pass_estimate: usize,
     ) -> MaintenanceOutcome {
         self.load_maintenance_state_if_needed();
+        self.maintenance_state.calibration_identity = self.calibration_identity.clone();
         let recorded = context_maintenance::record_attempt(
             &mut self.maintenance_state,
             policy,
@@ -368,8 +460,10 @@ impl WorkingContext {
     pub(crate) fn begin_maintenance_pass(&mut self) {
         let pre_working_bytes = std::fs::read(self.session.context_path()).ok();
         let pre_last_good_bytes = std::fs::read(self.session.context_last_good_path()).ok();
+        let pre_contracts_bytes = std::fs::read(self.session.context_contracts_path()).ok();
         self.maintenance_pass = Some(MaintenancePassTransaction {
             pre_history: self.conversation.snapshot(),
+            pre_contracts: self.active_contracts.clone(),
             adopted_len: self.conversation.len(),
             pre_usage_anchor: self.usage_anchor,
             pre_pending_maintenance: self.pending_maintenance.clone(),
@@ -378,6 +472,7 @@ impl WorkingContext {
             pre_last_good_len: self.last_good_len,
             pre_working_bytes,
             pre_last_good_bytes,
+            pre_contracts_bytes,
             pre_archives: archive_paths(&self.session),
             actions: Vec::new(),
         });
@@ -419,9 +514,19 @@ impl WorkingContext {
         } else {
             Vec::new()
         };
+        let restored_len = transaction.pre_history.len();
+        let mut restored_contracts = transaction.pre_contracts;
+        restored_contracts.extend(transform_contract_indices(
+            self.active_contracts.iter().copied(),
+            ContractTransform::Tail {
+                old_start: transaction.adopted_len,
+                new_start: restored_len,
+            },
+        ));
         let mut restored = transaction.pre_history;
         restored.extend(tail);
         self.conversation.replace_history(restored);
+        self.active_contracts = restored_contracts;
         self.usage_anchor = transaction.pre_usage_anchor;
         self.pending_maintenance = transaction.pre_pending_maintenance;
         self.file_hash = transaction.pre_file_hash;
@@ -431,6 +536,10 @@ impl WorkingContext {
         restore_optional_file(
             self.session.context_last_good_path(),
             transaction.pre_last_good_bytes,
+        );
+        restore_optional_file(
+            self.session.context_contracts_path(),
+            transaction.pre_contracts_bytes,
         );
         for archive in archive_paths(&self.session).difference(&transaction.pre_archives) {
             let _ = std::fs::remove_file(archive);
@@ -446,7 +555,16 @@ impl WorkingContext {
     /// Full unanchored context estimate used consistently for maintenance
     /// eligibility, savings, and persisted post-pass state.
     pub(crate) fn unanchored_context_estimate(&self, system: &str) -> usize {
-        ContextSize::measure(self.conversation.messages(), system, None).tokens()
+        self.unanchored_context_size(system).tokens()
+    }
+
+    pub(crate) fn unanchored_context_size(&self, system: &str) -> ContextSize {
+        ContextSize::measure_with_calibration(
+            self.conversation.messages(),
+            system,
+            None,
+            self.calibration,
+        )
     }
 
     /// Marks the adopted maintenance result as awaiting provider acceptance.
@@ -454,7 +572,10 @@ impl WorkingContext {
     /// The first adoption in a pass keeps its pre-maintenance baseline; later
     /// adoptions update only the current length so a rejection restores the
     /// context before the whole pass while still preserving appended messages.
-    fn note_maintenance_adoption(&mut self, baseline: Option<Vec<ChatMessage>>) {
+    fn note_maintenance_adoption(
+        &mut self,
+        baseline: Option<(Vec<ChatMessage>, std::collections::BTreeSet<usize>)>,
+    ) {
         let len = self.conversation.len();
         if let Some(transaction) = &mut self.maintenance_pass {
             transaction.adopted_len = len;
@@ -462,9 +583,10 @@ impl WorkingContext {
         match &mut self.pending_maintenance {
             Some(pending) => pending.adopted_len = len,
             None => {
-                if let Some(baseline) = baseline {
+                if let Some((baseline, baseline_contracts)) = baseline {
                     self.pending_maintenance = Some(PendingMaintenance {
                         baseline,
+                        baseline_contracts,
                         adopted_len: len,
                     });
                 }
@@ -487,9 +609,19 @@ impl WorkingContext {
         let messages = self.conversation.messages();
         let adopted_len = pending.adopted_len.min(messages.len());
         let tail = messages[adopted_len..].to_vec();
+        let baseline_len = pending.baseline.len();
+        let mut restored_contracts = pending.baseline_contracts;
+        restored_contracts.extend(transform_contract_indices(
+            self.active_contracts.iter().copied(),
+            ContractTransform::Tail {
+                old_start: adopted_len,
+                new_start: baseline_len,
+            },
+        ));
         let mut restored = pending.baseline;
         restored.extend(tail);
         self.conversation.replace_history(restored);
+        self.active_contracts = restored_contracts;
         self.usage_anchor = None;
         self.sync();
         true
@@ -509,15 +641,25 @@ impl WorkingContext {
         }
     }
 
-    /// Anchors the context estimate to the history this provider round covered.
-    pub(crate) fn anchor_round_usage(&mut self, usage: &Usage) {
+    /// Anchors the context estimate to the history this provider round covered
+    /// and recalibrates the unanchored estimator from the reported usage.
+    pub(crate) fn anchor_round_usage(&mut self, usage: &Usage, system: &str) {
         let total = usage.input_tokens.saturating_add(usage.output_tokens);
         self.usage_anchor = Some((total, self.conversation.len()));
+        let raw = ContextSize::measure(self.conversation.messages(), system, None).tokens();
+        if let Some(calibration) = TokenCalibration::from_usage(total, raw) {
+            self.calibration = calibration;
+        }
     }
 
     /// Measures the context size of the next provider request.
     pub(crate) fn context_size(&self, system: &str) -> ContextSize {
-        ContextSize::measure(self.conversation.messages(), system, self.usage_anchor)
+        ContextSize::measure_with_calibration(
+            self.conversation.messages(),
+            system,
+            self.usage_anchor,
+            self.calibration,
+        )
     }
 
     pub fn conversation(&self) -> &Conversation {
@@ -526,6 +668,14 @@ impl WorkingContext {
 
     pub fn append_user_message(&mut self, content: impl Into<String>) {
         self.conversation.append_user_message(content);
+    }
+
+    /// Appends a harness-authored active skill or capability contract message.
+    pub fn append_contract_message(&mut self, content: impl Into<String>) {
+        self.conversation.append_user_message(content);
+        if let Some(index) = self.conversation.len().checked_sub(1) {
+            self.active_contracts.insert(index);
+        }
     }
 
     pub fn append_user_message_with_images(
@@ -557,7 +707,16 @@ impl WorkingContext {
     /// Replaces the conversation with a corrected copy of it and rewrites the
     /// context files.
     pub fn replace_history(&mut self, messages: Vec<ChatMessage>) {
+        let old_messages = self.conversation.snapshot();
+        let remapped = transform_contract_indices(
+            self.active_contracts.iter().copied(),
+            ContractTransform::ByMessage {
+                old_messages: &old_messages,
+                new_messages: &messages,
+            },
+        );
         self.conversation.replace_history(messages);
+        self.active_contracts = remapped;
         self.usage_anchor = None;
         self.sync();
     }
@@ -625,8 +784,12 @@ impl WorkingContext {
         if stored.as_ref() == Some(&identity) {
             return false;
         }
-        let outcome =
-            write_context_files(&self.session, codec.as_ref(), self.conversation.messages());
+        let outcome = write_context_files(
+            &self.session,
+            codec.as_ref(),
+            self.conversation.messages(),
+            &self.active_contracts,
+        );
         if outcome.working_hash.is_some() {
             self.codec_identity = Some(identity.clone());
             write_codec_identity(&self.session, &identity);
@@ -671,12 +834,24 @@ impl WorkingContext {
         match plan {
             InitialLoadPlan::Load { new_history } => {
                 let old_saved_len = self.saved_len;
-                let tail_start = new_history.len().saturating_sub(
-                    self.conversation
-                        .len()
-                        .saturating_sub(old_saved_len.min(self.conversation.len())),
+                let old_len = self.conversation.len();
+                let tail_source_start = old_saved_len.min(old_len);
+                let tail_start = new_history
+                    .len()
+                    .saturating_sub(old_len - tail_source_start);
+                let mut loaded_contracts = read_persisted_contracts(
+                    &self.session,
+                    &new_history[..tail_start.min(new_history.len())],
                 );
+                loaded_contracts.extend(transform_contract_indices(
+                    self.active_contracts.iter().copied(),
+                    ContractTransform::Tail {
+                        old_start: tail_source_start,
+                        new_start: tail_start,
+                    },
+                ));
                 self.conversation.replace_history(new_history);
+                self.active_contracts = loaded_contracts;
                 self.resumed_tail = Some((tail_start, old_saved_len));
                 self.usage_anchor = None;
                 self.sync();
@@ -721,6 +896,16 @@ impl WorkingContext {
         ));
         let old_saved_len = self.saved_len;
         let tail_start = baseline.len();
+        let tail_len = tail.len();
+        let tail_source_start = self.conversation.len() - tail_len;
+        let mut restored_contracts = read_persisted_contracts(&self.session, &baseline);
+        restored_contracts.extend(transform_contract_indices(
+            self.active_contracts.iter().copied(),
+            ContractTransform::Tail {
+                old_start: tail_source_start,
+                new_start: tail_start,
+            },
+        ));
         let mut restored = baseline;
         restored.extend(tail);
         restored.push(ChatMessage::text(
@@ -730,6 +915,7 @@ impl WorkingContext {
             ),
         ));
         self.conversation.replace_history(restored);
+        self.active_contracts = restored_contracts;
         self.resumed_tail = Some((tail_start, old_saved_len));
         self.usage_anchor = None;
         self.sync();
@@ -772,8 +958,12 @@ impl WorkingContext {
     /// Writes the current history to the working file and advances last-good.
     pub fn sync(&mut self) {
         let codec = self.bound_codec().codec.clone();
-        let outcome =
-            write_context_files(&self.session, codec.as_ref(), self.conversation.messages());
+        let outcome = write_context_files(
+            &self.session,
+            codec.as_ref(),
+            self.conversation.messages(),
+            &self.active_contracts,
+        );
         self.apply_write_outcome(outcome);
     }
 
@@ -797,6 +987,7 @@ impl WorkingContext {
             current_turn_start,
             &archive_path.display().to_string(),
             system,
+            self.calibration,
         );
         if !plan.changed {
             return TrimOutcome::Unchanged;
@@ -822,8 +1013,16 @@ impl WorkingContext {
         let pending_baseline = self
             .pending_maintenance
             .is_none()
-            .then(|| old_history.clone());
+            .then(|| (old_history.clone(), self.active_contracts.clone()));
+        let new_contracts = transform_contract_indices(
+            self.active_contracts.iter().copied(),
+            ContractTransform::ByMessage {
+                old_messages: &old_history,
+                new_messages: &plan.messages,
+            },
+        );
         self.conversation.replace_history(plan.messages);
+        self.active_contracts = new_contracts;
         self.note_maintenance_adoption(pending_baseline);
         self.usage_anchor = None;
         self.record_event(TranscriptEvent::context_trimmed(
@@ -852,22 +1051,37 @@ impl WorkingContext {
         system: &str,
         vision: bool,
     ) -> CompactionBegin {
+        let prompt_tokens = self
+            .calibration
+            .text_tokens(compaction::SUMMARY_SYSTEM_PROMPT);
+        let budget = match policy.compaction_budget(prompt_tokens) {
+            Ok(budget) => budget,
+            Err(reason) => return CompactionBegin::Failed(reason),
+        };
+        let active_contracts: Vec<usize> = self.active_contracts.iter().copied().collect();
         let plan = match compaction::plan_compaction(
             self.conversation.messages(),
             policy.recent_tail_tokens(),
+            &active_contracts,
+            self.calibration,
         ) {
             Some(plan) => plan,
             None => return CompactionBegin::Failed("no safe compaction cut point".to_string()),
         };
         let old_history = self.conversation.snapshot();
-        let summary_input = compaction::summary_input(&old_history[..plan.cut_index]);
+        let summary_input = compaction::summary_input(
+            &old_history[..plan.cut_index],
+            budget.summary_input_tokens,
+            self.calibration,
+        );
         CompactionBegin::Ready(CompactionJob {
             old_history,
             plan,
             summary_input,
             generation_before: self.conversation.generation(),
             origin,
-            max_result_tokens: policy.trigger_tokens(),
+            max_result_tokens: budget.max_result_tokens,
+            active_contracts: active_contracts.clone(),
             system: system.to_string(),
             vision,
         })
@@ -924,6 +1138,7 @@ impl WorkingContext {
             &job.old_history,
             &new_history,
             job.plan.cut_index,
+            &job.active_contracts,
         ) {
             return CompactionOutcome::Failed {
                 reason: violation.reason().to_string(),
@@ -931,8 +1146,18 @@ impl WorkingContext {
             };
         }
 
-        let old_size = ContextSize::measure(&job.old_history, &job.system, None);
-        let new_size = ContextSize::measure(&new_history, &job.system, None);
+        let old_size = ContextSize::measure_with_calibration(
+            &job.old_history,
+            &job.system,
+            None,
+            self.calibration,
+        );
+        let new_size = ContextSize::measure_with_calibration(
+            &new_history,
+            &job.system,
+            None,
+            self.calibration,
+        );
         if let Err(reason) =
             compaction::validate_replacement_size(old_size, new_size, job.max_result_tokens)
         {
@@ -957,11 +1182,21 @@ impl WorkingContext {
 
         let old_len = job.old_history.len();
         let new_len = new_history.len();
+        let cut_index = job.plan.cut_index;
+        let kept_start = 1 + job.plan.preserved_contracts.len();
+        let new_contracts = transform_contract_indices(
+            job.active_contracts.iter().copied(),
+            ContractTransform::Compaction {
+                cut_index,
+                kept_start,
+            },
+        );
         let pending_baseline = self
             .pending_maintenance
             .is_none()
-            .then(|| job.old_history.clone());
+            .then(|| (job.old_history.clone(), self.active_contracts.clone()));
         self.conversation.replace_history(new_history);
+        self.active_contracts = new_contracts;
         self.note_maintenance_adoption(pending_baseline);
         self.usage_anchor = None;
         let reported = usage.unwrap_or_default();
@@ -1133,31 +1368,157 @@ fn restore_optional_file(path: std::path::PathBuf, bytes: Option<Vec<u8>>) {
     }
 }
 
+/// One shared mapping from old active-contract indices to a rewritten history.
+enum ContractTransform<'a> {
+    /// Match each bookmarked message by identity in order.
+    ByMessage {
+        old_messages: &'a [ChatMessage],
+        new_messages: &'a [ChatMessage],
+    },
+    /// Keep only bookmarks at/after `old_start`, shifted to `new_start`.
+    Tail { old_start: usize, new_start: usize },
+    /// Preserve pre-cut bookmarks as leading contracts after the summary and
+    /// shift post-cut bookmarks past the kept tail start.
+    Compaction { cut_index: usize, kept_start: usize },
+}
+
+fn transform_contract_indices(
+    old_indices: impl IntoIterator<Item = usize>,
+    transform: ContractTransform<'_>,
+) -> BTreeSet<usize> {
+    let old_indices: Vec<usize> = old_indices.into_iter().collect();
+    let mut remapped = BTreeSet::new();
+    match transform {
+        ContractTransform::ByMessage {
+            old_messages,
+            new_messages,
+        } => {
+            let mut cursor = 0usize;
+            for old_index in old_indices {
+                let Some(message) = old_messages.get(old_index) else {
+                    continue;
+                };
+                while cursor < new_messages.len() {
+                    if &new_messages[cursor] == message {
+                        remapped.insert(cursor);
+                        cursor += 1;
+                        break;
+                    }
+                    cursor += 1;
+                }
+            }
+        }
+        ContractTransform::Tail {
+            old_start,
+            new_start,
+        } => {
+            for index in old_indices {
+                if index >= old_start {
+                    remapped.insert(new_start + (index - old_start));
+                }
+            }
+        }
+        ContractTransform::Compaction {
+            cut_index,
+            kept_start,
+        } => {
+            let mut preserved_rank = 0usize;
+            for index in old_indices {
+                if index < cut_index {
+                    remapped.insert(1 + preserved_rank);
+                    preserved_rank += 1;
+                } else {
+                    remapped.insert(kept_start + (index - cut_index));
+                }
+            }
+        }
+    }
+    remapped
+}
+
+fn contract_bookkeeping(
+    history: &[ChatMessage],
+    active_contracts: &BTreeSet<usize>,
+) -> ContractBookkeeping {
+    ContractBookkeeping {
+        contracts: active_contracts
+            .iter()
+            .filter_map(|index| {
+                history.get(*index).and_then(|message| {
+                    (message.role == crate::provider::Role::User).then(|| ContractBookmark {
+                        index: *index,
+                        content: message.content.clone(),
+                    })
+                })
+            })
+            .collect(),
+    }
+}
+
+fn write_contract_bookkeeping(
+    session: &Session,
+    history: &[ChatMessage],
+    active_contracts: &BTreeSet<usize>,
+) {
+    let bookkeeping = contract_bookkeeping(history, active_contracts);
+    let mut bytes = match serde_json::to_vec_pretty(&bookkeeping) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(%error, "failed to serialize contract bookkeeping");
+            return;
+        }
+    };
+    bytes.push(b'\n');
+    if let Err(error) = atomic_write(&session.context_contracts_path(), &bytes) {
+        tracing::warn!(%error, "failed to write contract bookkeeping");
+    }
+}
+
+fn read_persisted_contracts(session: &Session, history: &[ChatMessage]) -> BTreeSet<usize> {
+    let bytes = match std::fs::read(session.context_contracts_path()) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
+        Err(error) => {
+            tracing::warn!(%error, "failed to read contract bookkeeping");
+            return BTreeSet::new();
+        }
+    };
+    let bookkeeping: ContractBookkeeping = match serde_json::from_slice(&bytes) {
+        Ok(bookkeeping) => bookkeeping,
+        Err(error) => {
+            tracing::warn!(%error, "malformed contract bookkeeping; ignoring");
+            return BTreeSet::new();
+        }
+    };
+    let mut matched = BTreeSet::new();
+    let mut pending = Vec::new();
+    for bookmark in bookkeeping.contracts {
+        let exact = history.get(bookmark.index).is_some_and(|message| {
+            message.role == crate::provider::Role::User && message.content == bookmark.content
+        });
+        if exact && !matched.contains(&bookmark.index) {
+            matched.insert(bookmark.index);
+        } else {
+            pending.push(bookmark.content);
+        }
+    }
+    for content in pending {
+        if let Some((index, _)) = history.iter().enumerate().find(|(index, message)| {
+            message.role == crate::provider::Role::User
+                && message.content == content
+                && !matched.contains(index)
+        }) {
+            matched.insert(index);
+        }
+    }
+    matched
+}
+
 pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
     use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hasher.write(bytes);
     hasher.finish()
-}
-
-/// Writes `bytes` to `path` via a sibling temp file and atomic rename.
-pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("context");
-    let temp = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::now_v7()));
-    let result = (|| {
-        std::fs::write(&temp, bytes)?;
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
 }
 
 pub(crate) fn encode_context_bytes<C: ContextCodec + ?Sized>(
@@ -1219,6 +1580,7 @@ fn write_context_files<C: ContextCodec + ?Sized>(
     session: &Session,
     codec: &C,
     history: &[ChatMessage],
+    active_contracts: &BTreeSet<usize>,
 ) -> ContextWriteOutcome {
     let bytes = encode_context_bytes(codec, history);
     let history_len = history.len();
@@ -1233,6 +1595,7 @@ fn write_context_files<C: ContextCodec + ?Sized>(
             };
         }
     };
+    write_contract_bookkeeping(session, history, active_contracts);
     let advanced_last_good = write_last_good_bytes(session, &bytes);
     ContextWriteOutcome {
         working_hash,

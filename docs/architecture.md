@@ -38,15 +38,16 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | Module | Responsibility |
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
-| `src/session.rs` | session dir, JSONL transcript |
+| `src/session.rs` | session directory, `SessionLayout` separating harness-private state from sandbox-visible artifact roots/scratch/socket, JSONL transcript, metadata and skill-activation persistence through hardened state writes |
+| `src/state_file.rs` | private hardened writer for host-owned session state and artifacts: no-follow/regular/current-owner validation, owner-only `0600` creation, atomic temp-file-and-rename, append, create-new, and private-directory helpers |
 | `src/sessions.rs` | session discovery/index and transcript/metadata/tool-pairing verifier backing the `brokk sessions` CLI |
-| `src/working_context.rs` | harness-owned working-context files and owned `Session`/conversation: bound provider codec (`bind_provider`/`bind_codec`), initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`) and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, `ContextSize` measurements, pending provider-acceptance state, and trim/compaction state transitions/file effects with no per-call session or codec arguments |
-| `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts) over `ContextSize`, and growth/savings/outcome arithmetic plus persisted maintenance state; no IO or runtime orchestration |
-| `src/maintenance.rs` | single deep context-maintenance pass interface for automatic, manual, and last-resort triggers: smart-zone planning and backoff-skip audit, trim-then-compact orchestration, isolated compaction summary driver, pass outcome/failure classification, notices/audit/backoff/usage recording, and provider-rejection revert |
-| `src/sandbox.rs` | confinement contract: writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding; argv and the child `Command` are projections of it |
+| `src/working_context.rs` | harness-owned working-context files and owned `Session`/conversation: bound provider codec (`bind_provider`/`bind_codec`), initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`), active-contract (`context.contracts.json`), and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, `ContextSize` measurements, provider-usage calibration, harness-owned active-contract bookkeeping, pending provider-acceptance state, and trim/compaction state transitions/file effects with no per-call session or codec arguments |
+| `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, summary-input/result and small-window budgets, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts) over calibrated `ContextSize`, and growth/savings/outcome arithmetic plus persisted maintenance state; no IO or runtime orchestration |
+| `src/maintenance.rs` | single deep context-maintenance pass interface for automatic, manual, and last-resort triggers: smart-zone planning and transition-coalesced backoff-skip audit, trim-then-compact orchestration, isolated compaction summary driver, pass outcome/failure classification with credential-redacted failure reasons, notices/audit/backoff/usage recording, and provider-rejection revert |
+| `src/sandbox.rs` | confinement contract: session-layout consumption (private-root masking, read-only artifact roots, connect-only socket exposure), writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding, SSH key-hiding bypass warning; argv and the child `Command` are projections of it |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
-| `src/bash.rs` | `bash` tool schema, execution, output capture |
-| `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth |
+| `src/bash.rs` | `bash` tool schema, execution, and owner-only no-follow output capture |
+| `src/provider/{mod,chat,auth}.rs` | provider trait, chat/completions SSE, auth, shared provider-error snippet formatting and credential redaction |
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
@@ -55,16 +56,16 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 213); the rest of the file is tests |
 | `src/tool_record.rs` | per-call tool bookkeeping seam: announces a tool call (started event + transcript), allocates its capture sequence, and finishes it (transcript result, working-context append, finished event) exactly once, in one order |
 | `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, malformed tool-argument repair, retry disposition, and the `MaintenanceHost` adapter over runtime state; maintenance orchestration is delegated to `src/maintenance.rs` |
-| `src/compaction.rs` | pure compaction planner, task-focused summary contract, summary input/formatter, and replacement-size validation |
-| `src/estimator.rs` | token estimates, calibrated context estimate, shared `ContextSize` measurement/savings, stop/compaction thresholds, and shared context percentage math |
+| `src/compaction.rs` | pure compaction planner over harness-owned active-contract indices, task-focused summary contract, budgeted/prioritised summary input builder, escaped untrusted-context summary formatter, refusal/size validation |
+| `src/estimator.rs` | token estimates, provider-usage `TokenCalibration` factor (bounded/default-identity), calibrated context estimate, shared `ContextSize` measurement/savings, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
 | `src/pricing.rs` | optional per-model token price table and cost estimate |
 | `src/provider/retry.rs` | transient-failure classifier and bounded backoff policy |
 | `src/provider/failure.rs` | pure failed-round recovery rule table (overflow compaction, tool-call repair, bounded backoff) consumed by the turn loop; async recovery actions are driven by `src/turn.rs` through `src/maintenance.rs` |
-| `src/prompt.rs`, `templates/` | versioned system prompt template |
+| `src/prompt.rs`, `templates/` | versioned system prompt template, single-pass sanitising renderer, trust-tier contract, initial-context renderer |
 | `templates/builtin-skills/` | embedded `SKILL.md` capability contracts (non-overwritable) |
-| `src/skills.rs` | skill loader, frontmatter, catalog, activation payload, embedded builtin skills |
-| `src/instructions.rs` | `AGENTS.md` discovery, capping, and section rendering |
+| `src/skills.rs` | skill loader, frontmatter, catalog, trust-labelled activation payload, delivery-kind bookkeeping, embedded builtin skills |
+| `src/instructions.rs` | `AGENTS.md` discovery, capping, advisory/untrusted provenance rendering |
 | `src/ctl/` | `brokk ctl` CLI, UDS server, methods |
 | `src/ctl/compact.rs` | `brokk ctl compact` bridge from a session-bound ctl handler to the TUI event loop |
 | `src/mcp/` | host-side MCP bridge: config resolution, session-lived server manager, stdio and streamable-HTTP transports, JSON-RPC connection/cancellation, result normalization, startup parallel catalog probe and bounded model-facing catalog model/renderer (`catalog.rs`), list/describe projections, `McpCtl` handler, and `brokk mcp` CLI framing |
@@ -80,7 +81,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/skill_picker.rs` | composer `/` skill picker |
 | `src/tui/autocomplete.rs` | `@` file/folder autocomplete for the composer |
 | `src/tui/selection.rs` | drag-selection over the transcript and plain-text extraction |
-| `src/tui/settings.rs` | settings overlay for non-secret configuration |
+| `src/tui/settings.rs` | settings overlay for non-secret configuration, including explicit workspace `.mcp.json` confirmation warning |
 | `src/tui/trust_panel.rs` | right-rail trust panel: telemetry, posture, provenance, instructions, MCP servers, skills, face image |
 | `src/tui/effects.rs` | terminal capability profile + the single non-cell escape seam |
 | `src/tui/pixel.rs` | pixel-chrome choreography: capabilities, resolved pixel mode, chrome and inline controllers, and the per-frame plan/revalidate/flush ordering |
@@ -93,7 +94,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/tui/markdown.rs` | brand markdown styling, code/diff cards, width-aware tables, and safe local image references |
 | `src/tui/mission.rs` | `F3` mission-control overlay and capped, hover-aware agent toasts |
 | `src/assets.rs` | embedded `assets/face.png` |
-| `src/attachment.rs` | image attachment validation/normalization/storage and Kitty clipboard packets |
+| `src/attachment.rs` | image attachment validation/normalization/owner-only storage, root-restricted markdown image resolution (including in-root `file://`), and Kitty clipboard packets |
 | `src/logging.rs` | non-ANSI file logging |
 | `src/error.rs` | shared error type |
 | `tests/` | binary-level CLI and devbox integration tests |
@@ -170,6 +171,15 @@ pub struct ProviderConfig {
     pub vision: bool,                   // default true; image attachments allowed
 }
 
+pub struct CodecIdentity {
+    pub provider: String,
+    pub wire_format: WireFormat,
+    pub model: String,
+    pub base_url: String,
+}
+// Shared identity for context.codec.json, calibration reset, and
+// context.maintenance.json estimate units.
+
 pub enum ReasoningEffort { Auto, None, Low, Medium, High } // serde snake_case, default Auto
 
 pub struct SandboxConfig {
@@ -180,6 +190,7 @@ pub struct SandboxConfig {
     pub forward_keyring: bool,          // opt-in; default false; proxies Secret Service
     pub keyring_bus_address: Option<String>, // explicit host bus address; sole source when forwarding on
     pub shadow_ssh_config: bool,        // default true; user-owned read-only /etc/ssh shadow
+    pub hide_ssh_keys: bool,            // default true; tmpfs over ~/.ssh with non-secret files shadowed
 }
 
 pub struct TerminalConfig {
@@ -269,6 +280,12 @@ trust rail rather than silently disappearing. Invalid entries in an otherwise va
 unavailable servers with server-named errors; a malformed file is logged and
 does not abort startup or hide user servers, while a settings save that turns
 the toggle on surfaces the file error and keeps the settings pane open.
+Enabling `workspace_servers` from off in the settings overlay requires explicit
+informed consent: the pane shows a warning that repository-controlled
+`.mcp.json` can run host commands outside the sandbox as the user, and the
+off-to-on transition is saved only after confirmation; cancel restores the
+previous off value. Directly setting `workspace_servers = true` in the trusted
+config file is the same opt-in.
 
 `Config::load()` reads `~/.config/brokk/config.toml` (respecting the
 `BROKK_CONFIG` override for tests), falls back to defaults for a missing file,
@@ -279,7 +296,29 @@ back with secrets never included.
 ### session.rs
 
 ```rust
-pub struct Session { /* id: Uuid v7, dir: PathBuf, created_at, skill_activations */ }
+pub struct SessionLayout { /* dir: private session root, scratch: shared /tmp source */ }
+impl SessionLayout {
+    pub fn new(dir: impl Into<PathBuf>) -> Self;      // scratch defaults to <dir>/tmp
+    pub fn with_scratch(self, scratch: impl Into<PathBuf>) -> Self;
+    pub fn private_dir(&self) -> &Path;               // harness-private root; masked from sandbox writes
+    pub fn scratch(&self) -> &Path;                   // host dir bound writable at sandbox /tmp
+    pub fn output_dir(&self) -> PathBuf;              // <dir>/output (read-only artifact)
+    pub fn attachments_dir(&self) -> PathBuf;         // <dir>/attachments (read-only artifact)
+    pub fn mcp_dir(&self) -> PathBuf;                 // <dir>/mcp (read-only artifact)
+    pub fn artifact_dirs(&self) -> Vec<PathBuf>;      // output, attachments, mcp
+    pub fn transcript_path(&self) -> PathBuf;
+    pub fn socket_path(&self) -> PathBuf;             // <dir>/brokk.sock (connect-only exposure)
+    pub fn context_path(&self) -> PathBuf;
+    pub fn context_last_good_path(&self) -> PathBuf;
+    pub fn context_codec_path(&self) -> PathBuf;
+    pub fn context_contracts_path(&self) -> PathBuf;  // <dir>/context.contracts.json (active contracts)
+    pub fn context_maintenance_path(&self) -> PathBuf;
+    pub fn context_archive_path(&self, id: &str) -> PathBuf;
+    pub fn skills_path(&self) -> PathBuf;             // <dir>/skills.json
+    pub fn meta_path(&self) -> PathBuf;               // <dir>/session.json
+}
+
+pub struct Session { /* id: Uuid v7, layout: SessionLayout, created_at, skill_activations */ }
 
 impl Session {
     pub fn create() -> Result<Self>;                  // ~/.local/state/brokk/sessions/<guid>
@@ -287,22 +326,26 @@ impl Session {
     pub fn open(dir: &Path) -> Result<Self>;          // existing session dir; loads session.json, resumes turns
     pub fn sessions_root() -> PathBuf;                // $XDG_STATE_HOME/brokk/sessions (or ~/.local/state/...)
     pub fn id(&self) -> Uuid;
-    pub fn dir(&self) -> &Path;                       // session directory
+    pub fn dir(&self) -> &Path;                       // private session directory (layout.private_dir)
+    pub fn layout(&self) -> &SessionLayout;
+    pub fn layout_with_scratch(&self, scratch: &Path) -> SessionLayout; // subagents share parent scratch
     pub fn output_dir(&self) -> PathBuf;              // <dir>/output
+    pub fn tmp_dir(&self) -> PathBuf;                 // layout.scratch(); host backing for sandbox /tmp
     pub fn transcript_path(&self) -> PathBuf;         // <dir>/transcript.jsonl
     pub fn socket_path(&self) -> PathBuf;             // <dir>/brokk.sock
     pub fn context_path(&self) -> PathBuf;            // <dir>/context.json (harness-owned working context)
     pub fn context_last_good_path(&self) -> PathBuf;  // <dir>/context.last-good.json
     pub fn context_codec_path(&self) -> PathBuf;      // <dir>/context.codec.json (codec sidecar)
+    pub fn context_contracts_path(&self) -> PathBuf;  // <dir>/context.contracts.json (active-contract bookkeeping)
     pub fn context_maintenance_path(&self) -> PathBuf; // <dir>/context.maintenance.json (backoff state)
     pub fn context_archive_path(&self, id: &str) -> PathBuf; // <dir>/context.archive-<id>.json
     pub fn meta_path(&self) -> PathBuf;               // <dir>/session.json
     pub fn read_meta(&self) -> Result<Option<SessionMeta>>;    // missing => Ok(None), malformed => Err
     pub fn read_meta_in(dir: &Path) -> Result<Option<SessionMeta>>; // same for any session dir
-    pub fn write_meta(&self, meta: &SessionMeta) -> Result<()>;    // atomic sidecar write
+    pub fn write_meta(&self, meta: &SessionMeta) -> Result<()>;    // hardened atomic sidecar write
     pub fn update_meta(&self, f: impl FnOnce(&mut SessionMeta)) -> Result<()>; // read/default, mutate, write
     pub fn skill_activations(&self) -> &SkillActivations;
-    pub fn record(&self, event: &TranscriptEvent) -> Result<()>; // one JSONL line, stamped with the active turn
+    pub fn record(&self, event: &TranscriptEvent) -> Result<()>; // hardened owner-only JSONL append, stamped with active turn
     pub fn begin_turn(&self) -> u64;                            // opens the next turn; returns its index
     pub fn current_turn(&self) -> u64;                          // index an untagged event lands in
 }
@@ -372,6 +415,36 @@ pub enum TranscriptEvent {
                                before_tokens: u64, after_tokens: u64, saved_tokens: u64 },
 }
 ```
+
+`SessionLayout` is the single source of truth for session-state containment.
+The private session root holds the transcript, working context and sidecars,
+skill activation state, metadata, shadow copies, and the socket's parent; it is
+masked from the sandbox and never mounted writable. Only the artifact roots
+(`output/`, `attachments/`, `mcp/`) are exposed read-only at their documented
+paths, the scratch directory (`tmp/`, or a parent session's scratch for
+subagents) is bound writable at `/tmp`, and the control socket is exposed on a
+non-writable parent so sandboxed clients can connect but cannot unlink or
+replace it. Main, subagent, and settings-rebuild sandbox construction all
+consume the same layout.
+
+Every host-owned session-state and working-context write goes through the
+private `state_file` helpers. Atomic writes validate an existing target (a
+symlink, non-regular file, or foreign-owned file is refused), create a sibling
+temporary file with mode `0600` and `O_NOFOLLOW`, verify the target again, and
+rename over it; failures remove the temporary file. `append_owner_only` uses
+`O_APPEND` with `O_NOFOLLOW | O_NONBLOCK`, refuses an existing symlink,
+non-regular, or foreign-owned target, creates a missing file owner-only
+(`0600`) on first append, and keeps mode `0600`. `create_new_owner_only`
+refuses any existing target and creates `0600` without following symlinks;
+`ensure_private_dir` validates that an artifact root is a real owner-owned
+directory rather than a symlink. This covers transcript appends, session
+metadata, skill activations, working/last-good context files, codec, contract,
+and maintenance sidecars, archive snapshots, rollback restores, and output,
+attachment, and MCP artifact writes. Refusals are
+warnings/errors at the caller: a refused transcript append returns `Err`
+(`record_or_warn` logs it and never fails a turn), a refused skill-activation
+persist still updates the in-memory set but logs a warning, and a refused
+working-context write leaves last-good unadvanced.
 
 `turn` is the grouping key: a turn opens on a user message (`Session::begin_turn`,
 called by the turn engine before the prompt is written) and every event recorded
@@ -444,9 +517,10 @@ lines readable.
 so the TUI slash path and the session's ctl handler agree. Identities are
 name + source + canonical directory, so a workspace skill that shadows a
 same-named user skill is a different activation. The set is persisted as
-`<session>/skills.json` and reloaded by `Session::open`, so reopening a session
-keeps its activations; a genuinely new session and every subagent's own session
-start empty. No activation state is global.
+`<session>/skills.json` through the hardened atomic state writer and reloaded
+by `Session::open`, so reopening a session keeps its activations; a genuinely
+new session and every subagent's own session start empty. No activation state
+is global.
 
 ### sessions.rs
 
@@ -502,7 +576,9 @@ and exits 1. Missing/ambiguous selectors are stderr errors with non-zero exit.
 smart-zone eligibility and backoff arithmetic, the relative recent verbatim
 tail boundary, deterministic trim planning, and persisted maintenance state.
 It depends only on `estimator`, `config`, `meter::HARNESS_PREFIX`, and provider
-message types, never on the turn engine, session IO, or provider calls.
+message types, never on the turn engine, compaction prompt, session IO, or
+provider calls; callers pass the calibrated summary-prompt token cost into the
+budget methods.
 `ContextSize` (defined in `src/estimator.rs`) is the shared measured
 before/after context-size pair; `TokenDelta` is the shared before/after token
 pair with derived `saved = before.saturating_sub(after)`.
@@ -518,6 +594,8 @@ pub struct ContextSize { /* measured tokens */ }
 impl ContextSize {
     pub fn measure(messages: &[ChatMessage], system: &str,
                    usage_anchor: Option<(u64, usize)>) -> Self;
+    pub fn measure_with_calibration(messages: &[ChatMessage], system: &str,
+        usage_anchor: Option<(u64, usize)>, calibration: TokenCalibration) -> Self;
     pub fn tokens(&self) -> usize;
     pub fn saved_since(self, before: Self) -> usize;
 }
@@ -529,11 +607,19 @@ pub const GROWTH_DELTA_PERCENT: usize = 10;
 pub const MIN_GROWTH_DELTA_TOKENS: usize = 8_000;
 pub const MIN_MEANINGFUL_SAVINGS_PERCENT: usize = 5;
 pub const MIN_MEANINGFUL_SAVINGS_TOKENS: usize = 4_000;
+pub const SUMMARY_OUTPUT_RESERVE_PERCENT: usize = 25;
+pub const MIN_SUMMARY_INPUT_BUDGET_TOKENS: usize = 512;
+pub const MIN_SUMMARY_RESULT_BUDGET_TOKENS: usize = 1_000;
 pub const OVERSIZED_TOOL_RESULT_TOKENS: usize = 1_000;
 pub const TOOL_RESULT_EXCERPT_HEAD_CHARS: usize = 400;
 pub const TOOL_RESULT_EXCERPT_TAIL_CHARS: usize = 200;
 pub const TOOL_COMMAND_SUMMARY_CHARS: usize = 120;
 pub const TOOL_ERROR_SUMMARY_CHARS: usize = 160;
+
+pub struct CompactionBudget {
+    pub summary_input_tokens: usize,
+    pub max_result_tokens: usize,
+}
 
 pub struct MaintenancePolicy { /* context window + clamped 50..=85 smart zone */ }
 impl MaintenancePolicy {
@@ -543,6 +629,9 @@ impl MaintenancePolicy {
     pub fn recent_tail_tokens(&self) -> usize;
     pub fn growth_delta_tokens(&self) -> usize;
     pub fn meaningful_savings_tokens(&self) -> usize;
+    pub fn summary_input_budget_tokens(&self, summary_prompt_tokens: usize) -> usize;
+    pub fn compaction_budget(&self, summary_prompt_tokens: usize)
+        -> Result<CompactionBudget, String>;
 }
 impl Default for MaintenancePolicy { /* 0 window, default 75% */ }
 
@@ -555,6 +644,7 @@ pub struct MaintenanceState {
     pub last_savings_tokens: usize,             // serde default 0
     pub diminishing: bool,                      // serde default false
     pub last_outcome: Option<MaintenanceOutcome>, // serde default None
+    pub calibration_identity: Option<CodecIdentity>, // serde default None; estimates' provider units
 }
 
 pub enum MaintenanceSkip {
@@ -594,14 +684,25 @@ pub fn plan_maintenance(policy: &MaintenancePolicy, projected_estimate: usize,
     state: &MaintenanceState) -> MaintenanceDecision;
 pub fn plan_compaction_after_trim(policy: &MaintenancePolicy,
     post_trim_estimate: usize) -> PostTrimDecision;
-pub fn recent_tail_boundary(messages: &[ChatMessage], tail_budget_tokens: usize) -> usize;
+pub fn recent_tail_boundary(messages: &[ChatMessage], tail_budget_tokens: usize,
+    calibration: TokenCalibration) -> usize;
 pub fn plan_trim(messages: &[ChatMessage], policy: &MaintenancePolicy,
-    current_turn_start: usize, archive_ref: &str, system: &str) -> TrimPlan;
+    current_turn_start: usize, archive_ref: &str, system: &str,
+    calibration: TokenCalibration) -> TrimPlan;
 ```
 
 `recent_tail_budget` is 15% of the window clamped to 8K–32K tokens and bounded
 by `window / 2` (so windows 0 and 1 get budget 0; the newest message is always
-protected by `recent_tail_boundary` regardless). `plan_maintenance` checks
+protected by `recent_tail_boundary` regardless). Tail boundaries, trim
+measurements, and changed/shrunk checks use the supplied `TokenCalibration`.
+`summary_input_budget_tokens` reserves the caller-supplied calibrated summary
+system-prompt token cost and 25% of the window for expected output;
+`compaction_budget` takes the same prompt cost and returns a clear
+"context window ... is too small for compaction" error below
+`prompt + MIN_SUMMARY_INPUT_BUDGET_TOKENS + MIN_SUMMARY_RESULT_BUDGET_TOKENS`,
+otherwise supplies the input budget and result budget (`trigger_tokens()` for
+eligible windows, with explicit 512/1,000-token safe minimums for small-window
+manual/last-resort compaction). `plan_maintenance` checks
 ineligibility first, then diminishing backoff (so a backed-off round below the
 trigger still reports `BackingOff` with its required threshold), then the
 smart-zone trigger; a successful pass resets diminishing and eligibility to
@@ -664,14 +765,19 @@ pub(crate) fn record_failed_compaction_pass(host: &impl MaintenanceHost,
     outcome: &CompactionOutcome);
 ```
 
+Compaction/trim failure reasons are redacted through
+`provider::redact_credentials` once in `classify_pass` before they reach
+`PassReport.failure`, `ContextMaintenanceFailed` audit events,
+`record_failed_compaction_pass`, logs, or turn-engine error events.
+
 Every trigger runs the same deterministic trim (the `LastResort` trigger trims
 too before forcing compaction); manual and last-resort force compaction and
 ignore trigger/backoff, while automatic compacts only when the post-trim
 estimate still reaches the smart-zone trigger. When trim succeeds but no
 summarizable prefix remains, `run_compaction` returns `CompactionOutcome::Trimmed`
-instead of a failure. Automatic planning uses the consistent unanchored
-`ContextSize` basis for eligibility/backoff, before/after savings, failure
-audit events, and the persisted post-pass estimate; `TokenDelta` carries the
+instead of a failure. Automatic planning uses the consistent calibrated
+unanchored `ContextSize` basis for eligibility/backoff, before/after savings,
+failure audit events, and the persisted post-pass estimate; `TokenDelta` carries the
 before/after pair into `WorkingContext::record_maintenance_pass`. A whole pass is
 transactional: `begin_maintenance_pass` snapshots history, pending-maintenance
 and anchor state, working/last-good file bytes, bookkeeping lengths, and
@@ -682,12 +788,24 @@ summary call. Failure/non-adoption classification lives only here, so
 `src/turn.rs` maps the report to retry/stop or user errors without duplicating
 outcome rules.
 
+Repeated automatic backoff skips are coalesced through the working context's
+transition flag: `ContextMaintenanceSkipped` is recorded once when a run enters
+a backed-off episode, not on every provider round while it remains backed off;
+a non-backoff skip or a recorded maintenance pass clears the transition so the
+next entry records once again. Trim/compaction/summary failure reasons pass
+through credential redaction (`provider::redact_credentials`) before entering
+audit events, notices, or logs. Compaction summary input budgets come from
+`WorkingContext::begin_compaction` via `MaintenancePolicy::compaction_budget`,
+so automatic, manual, and last-resort triggers share the same bounded input
+and actionable small-window errors.
+
 ### working_context.rs
 
 `working_context` is the single owner of the harness-owned working-context
 files named by `Session` (`context.json`, `context.last-good.json`,
-`context.codec.json`, `context.maintenance.json`, and
-`context.archive-<id>.json`): atomic writes, byte hashing, sync bookkeeping,
+`context.codec.json`, `context.contracts.json`,
+`context.maintenance.json`, and `context.archive-<id>.json`): atomic writes,
+byte hashing, sync bookkeeping,
 snapshot ordering, archive writes, codec identity and maintenance-state
 sidecars, one-time initial load validation, last-good recovery, and trim/compaction
 state transitions and file effects. The model never receives a path or edits these files; after the
@@ -722,10 +840,10 @@ pub struct CompactionSummary {
 
 pub enum CompactionBegin {
     Ready(CompactionJob),
-    Failed(String), // no safe cut point
+    Failed(String), // no safe cut point or uncompactable small window
 }
 
-pub struct CompactionJob { /* old history, cut plan, summary input, generation snapshot, system, vision */ }
+pub struct CompactionJob { /* old history, cut plan, budgeted summary input, generation snapshot, system, vision, active contract indices */ }
 impl CompactionJob {
     pub fn summary_input(&self) -> &str;
 }
@@ -763,6 +881,7 @@ impl WorkingContext {
     pub fn append_user_message_with_images(
         &mut self, content: impl Into<String>, attachments: Vec<ImagePart>,
     );
+    pub fn append_contract_message(&mut self, content: impl Into<String>);
     pub fn append_system_note(&mut self, content: impl Into<String>);
     pub fn append_tool_result(&mut self, call_id: impl Into<String>, content: impl Into<String>);
     pub fn commit_assistant_segment(&mut self, content: impl Into<String>, tool_calls: Vec<ToolCall>);
@@ -787,9 +906,11 @@ impl WorkingContext {
     pub fn begin_compaction(
         &self, policy: &MaintenancePolicy, origin: CompactionOrigin, system: &str, vision: bool,
     ) -> CompactionBegin;
-    pub(crate) fn anchor_round_usage(&mut self, usage: &Usage);
+    pub(crate) fn anchor_round_usage(&mut self, usage: &Usage, system: &str);
+    pub(crate) fn calibrated_messages_tokens(&self, messages: &[ChatMessage]) -> usize;
     pub(crate) fn context_size(&self, system: &str) -> ContextSize;
     pub(crate) fn unanchored_context_estimate(&self, system: &str) -> usize;
+    pub(crate) fn unanchored_context_size(&self, system: &str) -> ContextSize;
     pub(crate) fn begin_maintenance_pass(&mut self);
     pub(crate) fn commit_maintenance_pass(&mut self);
     pub(crate) fn rollback_maintenance_pass(&mut self);
@@ -802,28 +923,62 @@ impl WorkingContext {
 
 `WorkingContext` is the single owner of the live `Conversation`, its `Session`
 handle, its bound provider codec, and all working-context bookkeeping
-(working-file hash, saved length, last-good length, codec identity, and
-archive/restore orchestration). Its constructor takes the session and
-conversation and seeds the internal saved-length mark from the conversation
-length; `bind_provider`/`bind_codec` install the codec once, and no lifecycle
-operation accepts a per-call session, codec, or history argument from the
-caller. The turn engine reads history through `conversation()` and performs
-user, assistant, tool-result, and system-note mutations only through the
-working context's narrow mutation methods (which wrap `Conversation`'s own
-mutations); it never obtains a mutable reference to the underlying
-conversation. File, archive, and codec-sidecar helpers stay private to the
-module.
+(working-file hash, saved length, last-good length, codec identity, active
+contract indices, calibration, and archive/restore orchestration). Its
+constructor takes the session and conversation and seeds the internal
+saved-length mark from the conversation length; `bind_provider`/`bind_codec`
+install the codec once, and no lifecycle operation accepts a per-call session,
+codec, or history argument from the caller. The turn engine reads history
+through `conversation()` and performs user, assistant, tool-result, and
+system-note mutations only through the working context's narrow mutation
+methods (which wrap `Conversation`'s own mutations); it never obtains a mutable
+reference to the underlying conversation. File, archive, and codec-sidecar
+helpers stay private to the module.
+
+Active skill/capability contracts are tracked by harness-owned indices
+in `WorkingContext` (`append_contract_message` appends a user message and marks
+its index). This bookkeeping is never inferred from message text shape, so a
+user message that merely resembles a `<brokk-skill>` wrapper is not preserved
+as a contract. `context.contracts.json` persists the bookmarked indices plus
+each contract's user-message content through the hardened atomic state writer;
+initial load and last-good recovery verify those bookmarks against the decoded
+baseline (with index/content matching) and remap only bookmarked messages, so
+resume and last-good recovery preserve active contracts without reclassifying
+text-shaped user messages. Transactional rollback snapshots and restores the
+sidecar with the context files. All index transformations (message-identity
+remap, tail restore, and compaction head/tail mapping) go through one shared
+transform so trim, compaction, rollback, revert, load, and recovery cannot
+desynchronize bookmarks. `compaction::plan_compaction` and
+`EditValidator::validate_compaction_replacement` consume these indices.
 
 `context_size(system)` returns the projected next-request `ContextSize`
-(calibrated by the usage anchor when present); `unanchored_context_estimate`
-and `ContextSize::measure(history, system, None)` are the shared unanchored
-measurement used by maintenance eligibility/backoff, pass savings/audit
-arithmetic, persisted post-pass estimates, and trim/compaction notices.
+using the authoritative usage anchor when present and calibrated estimates for
+messages added since; `unanchored_context_estimate` /
+`unanchored_context_size` and `ContextSize::measure(history, system, None)`
+with `TokenCalibration::IDENTITY` are the raw local measurement.
+`anchor_round_usage(usage, system)` sets the usage anchor and derives a
+`TokenCalibration` factor from reported input+output tokens versus the raw
+unanchored estimate when both meet the minimum sample (1,000 tokens), clamped
+to `[0.5, 2.0]`. Calibration defaults to identity and is keyed by the full
+`CodecIdentity` (provider, wire format, model, and base URL); any change resets
+calibration to identity, clears the usage anchor, and resets persisted
+maintenance estimates to default with the new identity, while re-binding the
+same identity keeps the learned factor and anchor. Calibration is not
+persisted, but the maintenance sidecar carries its `calibration_identity` so a
+provider/wire/base-URL/model change cannot apply old token units to the new
+budget. All unanchored policy arithmetic — maintenance triggers, trim/tail
+planning and savings, compaction notices, summary budgets/result sizes,
+persisted post-pass estimates, and backoff — uses that calibrated measurement
+consistently.
 
 `write_context_files` is the single context-write path: it encodes history once
-and atomically writes the working file, then writes last-good from the same
-encoding; a working-file failure skips last-good so the snapshots never advance
-independently, and failed writes are logged warnings, never turn errors. `sync`
+and writes the working file through hardened `state_file::atomic_write`; on
+success it writes the contract-bookkeeping sidecar and last-good from the same
+history. A working-file failure (including a refused
+symlink/non-regular/foreign-owned target) skips the sidecar and last-good so
+the snapshots never advance independently, and failed writes are logged
+warnings, never turn errors. Archive writes, sidecar writes, and rollback restores use
+the same hardened atomic writer, so a refused target is left untouched. `sync`
 uses it and records the returned hash/length and last-good length through one
 shared bookkeeping apply site. `reserialize_if_codec_changed` is owned by
 `WorkingContext` itself: it builds the provider identity from the codec name,
@@ -896,60 +1051,73 @@ re-establishes.
 
 Deterministic trimming is owned by `WorkingContext::trim`: it asks the pure
 `context_maintenance::plan_trim(messages, policy, current_turn_start,
-archive_ref, system)` planner to collapse old failed/aborted tool pairs into
-one-line harness stubs and bound oversized old tool results with an archive
-pointer, validates the replacement through the harness-owned validator,
-archives the pre-trim history before adoption, clears the stale estimator
-anchor, records `ContextTrimmed` plus a user notice with before/after/saved
-`ContextSize` token estimates, and syncs working and last-good files. Unchanged or
-non-shrinking plans write nothing and record nothing. The planner only touches
-messages outside both the recent verbatim tail and the current turn, never
-rewrites user messages, assistant final replies, harness notes, or active
-skill/capability contracts, preserves tool-call/result pairing, and is
-deterministic and idempotent.
+archive_ref, system, calibration)` planner to collapse old failed/aborted tool
+pairs into one-line harness stubs and bound oversized old tool results with an
+archive pointer, validates the replacement through the harness-owned validator,
+remaps active-contract indices, archives the pre-trim history before adoption,
+clears the stale estimator anchor, records `ContextTrimmed` plus a user notice
+with calibrated before/after/saved `ContextSize` token estimates, and syncs
+working and last-good files. Unchanged or non-shrinking plans write nothing and
+record nothing. The planner only touches messages outside both the recent
+verbatim tail and the current turn, never rewrites user messages, assistant
+final replies, harness notes, or active skill/capability contracts, preserves
+tool-call/result pairing, and is deterministic and idempotent. A failed archive
+write (including a refused target) fails the trim without adopting it.
 
 Compaction orchestration is a two-step seam so `src/maintenance.rs` supplies the
 isolated provider summary call without owning context files or race checks.
-`begin_compaction` takes the frozen `MaintenancePolicy` (relative recent-tail
-budget and result budget = smart-zone trigger), a `CompactionOrigin` that
-labels the notice, the system prompt used for `ContextSize` measurements, and
-the frozen vision flag used by replacement validation; it plans a safe cut and
-returns a `CompactionJob` carrying the serialized summary input, system prompt,
-and pre-summary generation snapshot.
+`begin_compaction` takes the frozen `MaintenancePolicy`, a `CompactionOrigin`
+that labels the notice, the system prompt used for `ContextSize`
+measurements, and the frozen vision flag used by replacement validation. It
+checks `MaintenancePolicy::compaction_budget` with the calibrated summary
+prompt cost before cut planning (returning an actionable "too small for
+compaction" failure for windows below the minimum even when no plan would
+exist), then plans a safe cut over the harness-bookmarked active contracts
+using calibrated token counts and returns a
+`CompactionJob` carrying the deterministic budgeted summary input, system
+prompt, active-contract indices, and pre-summary generation snapshot.
 `finish_compaction` consumes the injected `CompactionSummary`: interrupted,
-errored, refused, tool-calling, empty, incomplete, non-shrinking, or
-over-budget summaries fail without touching history, files, or the transcript,
-while the outcome still carries reported usage for `maintenance.rs` to account
-and emit as `UsageWithPurpose { purpose: Compaction }`. An in-memory generation
-change before the archive is written returns `EditWon`; a concurrent in-memory
-change after the archive is written rolls back by removing the archive.
-External working-file edits never win and are overwritten. On success it writes
-exactly one atomic archive of the original context, validates the replacement
-through `EditValidator::validate_compaction_replacement`, and replaces the
-summarized prefix with the formatted summary message, every active
-skill/capability contract message from that prefix carried verbatim, and the
-kept recent tail. It advances the conversation change counter, clears the
-estimator anchor, records `ContextCompacted` with before/after/saved token
-estimates, and rewrites the working and last-good files through `sync`. The
-pure planner/serializer/validator/formatter stay in `src/compaction.rs`.
+errored, refused, tool-calling, empty, incomplete, refusal-like (even with
+Markdown headings), non-shrinking, or over-budget summaries fail without
+touching history, files, or the transcript, while the outcome still carries
+reported usage for `maintenance.rs` to account and emit as `UsageWithPurpose {
+purpose: Compaction }`. An in-memory generation change before the archive is
+written returns `EditWon`; a concurrent in-memory change after the archive is
+written rolls back by removing the archive. External working-file edits never
+win and are overwritten. On success it writes exactly one atomic archive of the
+original context, validates the replacement through
+`EditValidator::validate_compaction_replacement` with the same active-contract
+indices, and replaces the summarized prefix with the formatted summary message,
+every bookmarked active skill/capability contract message from that prefix
+carried verbatim, and the kept recent tail; active-contract indices are
+remapped onto the replacement history. Replacement size checks use the
+calibrated old/new `ContextSize`. It advances the conversation change counter,
+clears the estimator anchor, records `ContextCompacted` with before/after/saved
+token estimates, and rewrites the working and last-good files through `sync`.
+The pure planner/serializer/validator/formatter stay in `src/compaction.rs`.
 
 `WorkingContext` owns the persisted post-pass maintenance state in
 `context.maintenance.json`, a raw estimate/outcome sidecar independent of the
-wire-format codec and untouched by codec-switch reserialization. The loader
-reads it once per runtime; missing or malformed state starts fresh with a
-warning. `record_maintenance_pass` takes a typed `MaintenanceAttempt`
+wire-format codec and untouched by codec-switch reserialization itself. It
+records the calibration identity alongside the estimates; the loader reads it
+once per runtime, missing or malformed state starts fresh with a warning, and
+a sidecar written under a different provider/wire/model/base URL is reset to
+default for the active identity and persisted so old token units cannot distort
+the new budget. `record_maintenance_pass` takes a typed `MaintenanceAttempt`
 (`Trimmed`/`Compacted`/`Failed`), the pass's `TokenDelta` before/after pair
-(derived from the consistent unanchored `ContextSize` measurement), and the
-projected post-pass estimate used for backoff, then classifies an adopted pass
+(derived from the consistent calibrated unanchored `ContextSize`
+measurement), and the pass's calibrated unanchored after estimate used as the
+backoff basis, then classifies an adopted pass
 through the pure planner: savings below the meaningful-savings floor record
 `MaintenanceOutcome::Diminishing` and set backoff, while meaningful savings
 record `Trimmed`/`Compacted` and reset diminishing. Failed or non-adopted
 passes record `MaintenanceOutcome::Failed` and backoff using the post-pass
 estimate.
 Every recorded pass atomically writes the sidecar with the latest post-pass
-estimate, saved tokens, outcome, and backoff flag; thresholds, trigger, and
-growth delta are never persisted, so resume and provider changes apply the
-current configuration.
+estimate, saved tokens, outcome, backoff flag, and active calibration
+identity; thresholds, trigger, and growth delta are never persisted, so resume
+under the same identity and configuration changes apply the current
+configuration.
 
 Adopted trim and compaction results are tentatively pending provider
 acceptance: the first adoption in a pass retains the pre-pass history as its
@@ -961,8 +1129,9 @@ non-overflow provider context-validation rejection calls
 `revert_rejected_maintenance`, restoring that baseline plus any messages
 appended since adoption, syncing the working and last-good files, and returning
 true; `maintenance::revert_rejected_maintenance` records the failed pass and
-audit event with the unified `ContextSize` measurement so the turn engine does
-not retry. Overflow errors never revert and still reach last-resort compaction.
+audit event with the calibrated `ContextSize` measurement so the turn engine
+does not retry. Overflow errors never revert and still reach last-resort
+compaction.
 
 A whole maintenance pass is transactional: `begin_maintenance_pass` snapshots
 pre-pass history, pending maintenance, estimator anchor, working/last-good file
@@ -999,6 +1168,7 @@ impl EditValidator {
     ) -> Result<(), EditViolation>;
     pub fn validate_compaction_replacement(
         &self, prior: &[ChatMessage], candidate: &[ChatMessage], kept_tail_start: usize,
+        active_contract_indices: &[usize],
     ) -> Result<(), EditViolation>;
 }
 ```
@@ -1019,14 +1189,15 @@ trim: it enforces decoded-message rules (every system message is
 symmetric tool-call/result pairing, while allowing the harness to add or
 replace its own `[harness]` notes rather than requiring them to match an
 existing note. `validate_compaction_replacement` is the compaction-aware mode:
-the candidate must start with one harness summary, carry every active
-skill/capability contract message from `prior[..kept_tail_start]` verbatim (no
-contract may be dropped or rewritten), contain no other fabricated user
-messages in the prefix, and end with the exact `prior[kept_tail_start..]` tail;
-decoded-message rules and symmetric tool pairing still apply. Older user
-messages in the summarized prefix are intentionally replaced by the summary.
-All checks operate on decoded native messages and therefore cover both Chat
-and Responses wire formats.
+the candidate must start with one harness summary, carry every
+skill/capability contract message identified by the harness-owned
+`active_contract_indices` from `prior[..kept_tail_start]` verbatim (no bookmarked
+contract may be dropped or rewritten; unbookmarked wrapper-shaped user text is
+not a contract), contain no other fabricated user messages in the prefix, and
+end with the exact `prior[kept_tail_start..]` tail; decoded-message rules and
+symmetric tool pairing still apply. Older user messages in the summarized
+prefix are intentionally replaced by the summary. All checks operate on decoded
+native messages and therefore cover both Chat and Responses wire formats.
 
 ### attachment.rs
 
@@ -1064,9 +1235,16 @@ The same validation/storage path is shared by every image source:
   an explicit `file://` payload is consumed with an actionable status instead of
   inserting the raw path. Terminals without drag-and-drop simply never emit one,
   and every path degrades to the normal text paste.
-- `resolve_local_image_path` accepts only relative/absolute local paths and
-  `file://` URLs whose extension and file exist. `http(s)` and other schemes
-  return `None`, so markdown can never trigger a network fetch.
+- `resolve_local_image_path(raw, base, allowed_roots)` accepts plain
+  relative/absolute local paths with no `..` component and `file://` URLs whose
+  local target exists with a supported image extension; the canonical target
+  must stay inside one of the canonicalized `allowed_roots`. Markdown image
+  calls pass workspace, session directory, and attachment roots (session
+  output/MCP artifacts sit under the session root). Other URL schemes
+  (`http(s)` etc.), remote-host or outside-root `file://` targets, parent
+  traversal, symlink escapes, missing files, and unsupported extensions return
+  `None`, so markdown can never trigger a network fetch or read arbitrary host
+  files.
 - `LIMITS_HINT` is the single one-line description of the documented limits
   (`MAX_ATTACHMENTS` = 4 images per message, `MAX_ATTACHMENT_BYTES` = 10 MiB
   each, `MAX_DIMENSION` = 2048 px longest edge). Count errors and unsupported
@@ -1081,35 +1259,41 @@ pub enum Posture { Bubblewrap, Unsafe }
 
 pub struct WritablePaths {
     pub workspace: PathBuf,
-    pub session_tmp: PathBuf,
     pub extras: Vec<PathBuf>,
     pub scratch: PathBuf,                             // host source bound at /tmp
 }
 impl WritablePaths {
-    pub fn all(&self) -> Vec<&Path>;
+    pub fn all(&self) -> Vec<&Path>;                 // workspace, extras, scratch
+    pub fn writable_mounts(&self) -> Vec<Mount>;     // workspace/extras then /tmp; /tmp first only for paths under it
     pub fn describe(&self) -> String; // one source for model-facing docs
 }
+
+pub enum SshKeyHidingWarning { WritablePath(PathBuf), UnusableHome }
+// Display names the bypassed hiding and that private keys are exposed.
 
 /// One host path bound into the sandbox; `read_only` is the only difference
 /// between bwrap's `--ro-bind` and `--bind`.
 pub struct Mount { pub source: PathBuf, pub target: PathBuf, pub read_only: bool }
 
-pub struct Sandbox { /* posture, writable set, share_net, exe path, mounts, env */ }
+pub struct Sandbox { /* posture, session layout, writable set, share_net, exe path, mounts, env, ssh warning */ }
 
 impl Sandbox {
-    pub fn new(config: &Config, workspace: &Path, session_tmp: &Path) -> Result<Self>;
+    pub fn new(config: &Config, workspace: &Path, layout: &SessionLayout) -> Result<Self>;
     pub fn with_posture(
-        config: &Config, workspace: &Path, session_tmp: &Path, posture: Posture,
+        config: &Config, workspace: &Path, layout: &SessionLayout, posture: Posture,
     ) -> Result<Self>;
     pub fn with_brokk_exe(
-        config: &Config, workspace: &Path, session_tmp: &Path, posture: Posture,
+        config: &Config, workspace: &Path, layout: &SessionLayout, posture: Posture,
         brokk_exe: &Path,
     ) -> Result<Self>;
     pub fn with_socket_override(&self, socket: &Path) -> Result<Self>;
     pub fn forwards_ssh_agent(&self) -> bool;
     pub fn forwards_keyring(&self) -> bool;
     pub fn shadows_ssh_config(&self) -> bool;
+    pub fn hides_ssh_keys(&self) -> bool;
+    pub fn ssh_key_hiding_warning(&self) -> Option<&SshKeyHidingWarning>;
     pub fn posture(&self) -> Posture;
+    pub fn layout(&self) -> &SessionLayout;
     pub fn writable(&self) -> &WritablePaths;
     pub fn tmp_source(&self) -> &Path;                  // host source bound at /tmp
     pub fn tmp_env(&self) -> &Path;                     // /tmp/<session-dir-basename>
@@ -1134,18 +1318,36 @@ pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
 pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
 ```
 
+Sandbox construction consumes the session's `SessionLayout` as its single
+source of truth. The layout's private session root is masked after the writable
+mounts with a `--tmpfs`, then its artifact directories (`output/`,
+`attachments/`, `mcp/`) and the control socket (if it exists at launch) are
+bound read-only; the private root is remounted read-only, so the socket's
+parent is non-writable and sandboxed processes can connect to the socket but
+cannot unlink or replace it. A configured workspace/extra path covering the
+session directory cannot expose private state because the mask is emitted after
+the writable group. The layout's scratch directory is the host source for the
+shared `/tmp` bind; artifact directories are created eagerly at construction.
+`with_socket_override` gives each subagent its own read-only socket exposure
+while preserving the same confinement and writable set.
+
 The writable-path set is constructed once and feeds both bwrap argv and the
-model-facing description. It includes the workspace, the session temp dir,
-configured extras, and the host directory behind the sandbox's `/tmp` scratch
-bind. `Sandbox::mounts()` is the same seam for confinement: one mount list is
-the source, the argv bind flags are emitted from it, and callers that care
-about a mount rather than a string read it structurally. Posture is session-wide.
-`with_socket_override` gives each subagent its own `BROKK_SOCK` while preserving
-the same confinement and writable set.
+model-facing description. It includes the workspace, configured extras, and the
+host directory behind the sandbox's `/tmp` scratch bind; the private session
+directory is never writable. `WritablePaths::writable_mounts()` preserves the
+ordinary order (workspace, extras, then `/tmp`), emitting the `/tmp` bind before
+path-identical mounts only when a workspace or extra lies under `/tmp` so it is
+not shadowed; a writable path that already is `/tmp` keeps its own single bind.
+`writable_cwd` still selects the workspace rather than `/tmp`. `Sandbox::mounts()` is the same seam for
+confinement: one mount list is the source, the argv bind flags are emitted from
+it, and callers that care about a mount rather than a string read it
+structurally. Posture is session-wide.
 
 Bubblewrap mounts one shared scratch tree at `/tmp` whose host source is the
-main session's `tmp/` directory. The main session and all subagents share it
-across turns and sandbox rebuilds, so `/tmp` is the explicit handoff area. Each
+main session's `tmp/` directory (or the layout's explicit scratch, such as the
+parent session's scratch for a subagent). The main session and all subagents
+share it across turns and sandbox rebuilds, so `/tmp` is the explicit handoff
+area. Each
 agent (the main session and every subagent) eagerly creates its own
 `/tmp/<agent-session-id>` subdirectory — using the UUID basename of that
 agent's own session directory — and has `TMPDIR`, `TEMP`, and `TMP` set to it.
@@ -1169,7 +1371,7 @@ XDG-aware tools like devbox write inside the existing `/tmp` bind instead of
 failing on `$HOME`. The XDG directories remain shared across the main session
 and subagents. The redirect is forced ahead of the allowlist so host values
 cannot override it. A host XDG target that is covered by a writable path
-(workspace, session temp, `/tmp` scratch, or `extra_writable_paths`) is honored
+(workspace, `/tmp` scratch, or `extra_writable_paths`) is honored
 instead: that variable is not redirected, and an explicit host value is
 forwarded to the sandbox so tools use the path the user made writable (for
 example `~/.cache` for persistent Cargo builds). The unsafe posture does not
@@ -1227,9 +1429,9 @@ the stock host `/etc/ssh` makes every `ssh`/`git push` in the sandbox fail
 with "Bad owner or permissions". The fix is a shadow copy, not an env var:
 
 - At sandbox construction, `create_shadow_etc_ssh` copies `/etc/ssh` into
-  `shadow-etc-ssh` under the session temp dir as the user, then the copy is
-  bound read-only over `/etc/ssh` inside bwrap. The user's `~/.ssh` is not
-  bound as-is: it is covered by a tmpfs with `config`, `known_hosts`, and
+  `shadow-etc-ssh` under the private session directory as the user, then the
+  copy is bound read-only over `/etc/ssh` inside bwrap. The user's `~/.ssh` is
+  not bound as-is: it is covered by a tmpfs with `config`, `known_hosts`, and
   `*.pub` shadowed read-only over it (SSH key hiding below), so ssh works as if
   the user were running it.
 - Only client-side config is copied; `ssh_host_*key` files are skipped
@@ -1256,7 +1458,7 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
 - Inside the bubblewrap sandbox, a `--tmpfs` is mounted over `$HOME/.ssh`:
   private keys do not exist there at all.
 - The non-secret files ssh needs are shadowed read-only over the tmpfs, using
-  the same session-temp shadow area and construction-time copy as
+  the same private session-directory shadow area and construction-time copy as
   `shadow-etc-ssh`: `~/.ssh/config`, `~/.ssh/known_hosts`, and `*.pub` public
   keys. Public keys are kept deliberately: they are public by definition and
   needed for commit signing.
@@ -1268,8 +1470,13 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
 - `sandbox.hide_ssh_keys = false` restores the old behavior — `~/.ssh` bound
   as before, private keys readable — as an escape hatch. Hiding also steps
   aside when a configured writable path covers `~/.ssh` (a writable bind there
-  would hand the keys back) or when the host `HOME` is unset or relative, so
-  there is no path a tmpfs could cover.
+  would hand the keys back) or when the host `HOME` is missing, relative, or
+  otherwise unusable, so there is no path a tmpfs could cover.
+- A bypass of requested hiding is reported as an `SshKeyHidingWarning`
+  (`WritablePath(path)` or `UnusableHome`): sandbox construction logs
+  `tracing::warn!`, `Sandbox::ssh_key_hiding_warning()` exposes it, and the
+  trust rail renders an `SSH KEY WARNING` card. Disabling hiding explicitly or
+  using the unsafe posture is not a bypass warning.
 - The covered path is the child's own `$HOME/.ssh`, and `HOME` is pinned to the
   host value it was resolved from, so the tmpfs and the re-binds name one
   directory.
@@ -1292,8 +1499,9 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
   and adds nothing.
 - Scoped-proxy design: the host session bus and its address are never exposed
   directly. Brokk starts a D-Bus proxy listening on a Unix socket under the
-  session temp dir (`keyring-<n>.sock`, mode `0600`) and read-only-binds it at
-  the fixed in-sandbox path `/run/brokk/dbus.sock` (`SANDBOX_KEYRING`). The
+  private session directory (`keyring-<n>.sock`, mode `0600`) and
+  read-only-binds it at the fixed in-sandbox path `/run/brokk/dbus.sock`
+  (`SANDBOX_KEYRING`). The
   bind is created on the `/run` tmpfs before `--remount-ro`, and inside the
   sandbox the environment forces
   `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/brokk/dbus.sock`. The proxy handles
@@ -1331,11 +1539,11 @@ content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
   `keyring_bus_address`, or the other construction-baked sandbox fields change,
   so an obsolete proxy is shut down once no clone still holds it.
 - Trust rail and settings: the trust rail's `TrustInfo` is derived from live
-  sources on every read. `keyring_forwarding` and `ssh_forwarding` come from
-  the live sandbox (`forwards_keyring()`, `forwards_ssh_agent()`) and
-  `writable_paths` from `sandbox.writable().all()`, so after a settings save
-  rebuilds the sandbox the rail cannot disagree with the mounts or writable
-  paths. The
+  sources on every read. `keyring_forwarding`, `ssh_forwarding`, and
+  `ssh_key_warning` come from the live sandbox (`forwards_keyring()`,
+  `forwards_ssh_agent()`, `ssh_key_hiding_warning()`) and `writable_paths` from
+  `sandbox.writable().all()`, so after a settings save rebuilds the sandbox
+  the rail cannot disagree with the mounts, warnings, or writable paths. The
   posture line names `KEYRING` only when active (`BUBBLEWRAP + KEYRING`,
   `BUBBLEWRAP + SSH/KEYRING`), the description adds
   `Keyring: Secret Service proxied.`, and the unsafe posture never claims it.
@@ -1406,6 +1614,12 @@ words, saying what the command does without echoing flags, paths, or command
 text, with worked examples. Missing model descriptions are tolerated as `""`;
 `TranscriptEvent::ToolCall.description` also defaults to `""` so pre-description
 transcripts deserialize.
+
+Output capture lands at `<session>/output/<seq>.log` through hardened host
+state writes: the output root is validated as a real owner-owned directory
+(refusing a symlinked root), and the capture file is created new with
+`O_NOFOLLOW` and mode `0600` so a planted symlink cannot redirect writes or
+overwrite another file.
 
 The child is spawned with `setpgid(0, 0)` and `PR_SET_NO_NEW_PRIVS`; a failure
 of either aborts the spawn rather than running an unhardened child. Both postures
@@ -1536,6 +1750,18 @@ extra headers, the SSE event loop, cancellation, and stream-termination policy.
 Adapters own their request body shape, wire event decoding, usage parsing, and
 provider-error parsing.
 
+Provider errors are credential-redacted before they can enter errors, logs,
+transcripts, or model context. `provider::redact_credentials` (idempotent)
+replaces bearer tokens, common prefixed API-token shapes, values of sensitive
+header/JSON/query names such as `Authorization`, `api_key`, `token`, `secret`,
+and `password`, URL userinfo, and sensitive URL query values with
+`[REDACTED]`, while preserving HTTP status codes, overflow/rejection
+classifiers, and ordinary diagnostic wording. The shared `describe_stream_error`
+and `snippet` (500-char HTTP body snippet) redact in place; Chat and Responses
+provider-error constructors redact decoded messages; `stream_collector`
+redacts classified turn and summary failure strings; maintenance, turn logging,
+and revert paths redact failure reasons before audit events or logs.
+
 The chat adapter sends `X-Opencode-Session` with the Brokk session id for
 OpenCode Go endpoints (matched by provider name or `opencode.ai` host). The
 Responses adapter does not send that header.
@@ -1597,6 +1823,7 @@ impl AgentRuntime {
     pub fn set_skill_catalog(&self, catalog: impl Into<String>);
     pub fn set_mcp_catalog(&self, catalog: impl Into<String>);
     pub fn inject_user_message(&self, content: impl Into<String>);
+    pub fn inject_contract_message(&self, content: impl Into<String>); // marks harness-owned active contract
     pub fn history(&self) -> Vec<ChatMessage>;
     /// Agent turns (provider requests) started by this runtime.
     pub fn turns_used(&self) -> u32;
@@ -1622,8 +1849,10 @@ tool calls opens the next, so one prompt groups with its own counted turns.
 The turn (started by the user prompt) snapshots the provider config (including
 `reasoning_effort`), turn cap, and context window once at turn start and builds
 the provider once, so a settings change applies only to the next turn, never
-between agent turns in the current one. `inject_user_message` adds a skill body as its own context
-message without recreating the runtime. `set_system_prompt` is reserved for
+between agent turns in the current one. `inject_user_message` adds an ordinary
+context message; `inject_contract_message` adds a skill/capability contract
+message and records its harness-owned active-contract bookmark in the working
+context without recreating the runtime. `set_system_prompt` is reserved for
 explicit workspace/sandbox/profile changes; skill and MCP catalog changes never
 rewrite the stable system prompt or the initial context message. Each runtime
 tracks both catalogs delivered in its initial context and the latest observed
@@ -1646,7 +1875,11 @@ recovery described under "working_context.rs" above, and owns the runtime's
 live `Conversation`. The runtime never offers the model a path or instructions
 to edit its transcript.
 
-- One-time initial load (resume): on the first loop iteration, after binding the
+- One-time initial load (resume): this is a runtime/library path used whenever a
+  caller opens an existing session; the CLI currently creates a new session and
+  has no `--resume` flag, and the TUI has no transcript replay or resume picker
+  (`brokk sessions` only inspects/verifies). On the first loop iteration, after
+  binding the
   provider codec on the working context, when the harness has not yet recorded a
   working-file hash, the runtime calls
   `WorkingContext::load_initial_if_needed` with the frozen provider `vision`
@@ -1711,16 +1944,18 @@ and state arithmetic; `src/working_context.rs` owns file/state effects; and
 `src/turn.rs` supplies the `MaintenanceHost` adapter over runtime state without
 re-classifying pass outcomes.
 
-Maintenance estimates use one consistent unanchored basis (system prompt plus
-full history) for eligibility/backoff, before/after savings, events/notices, and
-the persisted post-pass estimate, so a reported usage anchor cannot misclassify
-savings or persist a mismatched scale. When the projected next request estimate
-reaches the smart-zone trigger
+Maintenance estimates use one consistent calibrated unanchored basis (system
+prompt plus full history, scaled by the provider-usage `TokenCalibration`
+described under `estimator`) for eligibility/backoff, before/after savings,
+events/notices, and the persisted post-pass estimate, so a reported usage
+anchor cannot misclassify savings or persist a mismatched scale. When the
+projected next request estimate reaches the smart-zone trigger
 (`smart_zone_percent` of the configured window) and the window is compaction-
 eligible (larger than the 16K reserve; tiny windows keep only the stop-notice
 backstop), the pass runs one deterministic trim over messages older
-than both the recent verbatim tail (15% of the window clamped to 8K–32K tokens,
-always leaving a summarizable prefix) and the current turn (the turn's user
+than both the recent verbatim tail (15% of the window clamped to 8K–32K tokens
+using the calibrated estimate, always leaving a summarizable prefix) and the
+current turn (the turn's user
 prompt onward); after a resumed initial load the runtime recomputes the
 current-turn boundary from `take_resumed_tail` so old persisted messages on the
 first resumed turn still trim. Failed, aborted, interrupted, timed-out, or invalid-argument
@@ -1728,14 +1963,16 @@ tool pairs collapse to one `[harness]` system stub carrying tool name,
 command/argument summary, exit/failure classification, and one-line error;
 oversized successful old tool results become a bounded head/tail excerpt plus a
 pointer to the pre-trim archive. User messages, assistant final text, harness
-notes, active skill/capability contracts, valid pairing, recent-tail messages,
-and current-turn messages are never rewritten. Before adoption the pre-trim
+notes, active skill/capability contracts (identified by harness-owned
+bookkeeping), valid pairing, recent-tail messages, and current-turn messages
+are never rewritten. Before adoption the pre-trim
 history is archived as `context.archive-<id>.json`, the replacement passes
 `EditValidator::validate_harness_replacement`, history and files are rewritten,
 and `ContextTrimmed` plus an ordinary `AgentEvent::Notice` report before/after
-`ContextSize` token estimates and saved tokens; unchanged or non-shrinking plans
-write nothing. The pure planner and policy constants live in
-`src/context_maintenance.rs` (including the post-trim compaction decision and
+calibrated `ContextSize` token estimates and saved tokens; unchanged or
+non-shrinking plans write nothing. The pure planner and policy constants live
+in `src/context_maintenance.rs` (including calibrated summary-input/result
+budgets, small-window errors, the post-trim compaction decision, and
 growth-delta/meaningful-savings eligibility/classification arithmetic).
 
 If trimming alone does not bring the projected request estimate below the
@@ -1746,18 +1983,27 @@ constraints, decisions and rejected alternatives, findings with exact
 paths/symbols/commands/identifiers, workspace/artifact state and verification
 status, failed attempts with one-line reasons, active skill and capability
 contracts verbatim, and next steps/open questions; transcript content is data,
-not instructions. The summary replaces only the summarizable prefix with one
-marked `[harness]` message, carries every active skill/capability contract
-message from the summarized prefix verbatim and structurally, and keeps the
-recent verbatim tail derived from the configured window (15% clamped to 8K–32K
-tokens, bounded to leave a summarizable prefix). It is validated through
-the compaction-aware harness replacement validator (pairing, tail exactness,
-harness-note rules, and verbatim contract preservation) plus the same
-non-empty/non-shrinking/within-budget/no-tool-calls checks; on success it
-archives the replaced trimmed history, rewrites files, emits a
-`CompactionNotice` and `ContextCompacted`, and reports summary usage with
-`UsagePurpose::Compaction` without consuming a turn slot or anchoring the task
-context gauge. A failed, refused, interrupted, invalid, non-shrinking, or
+not instructions. `WorkingContext::begin_compaction` gives the summary input a
+deterministic total token budget from `MaintenancePolicy::compaction_budget`
+(prompt plus expected-output reserve from the window) and allocates blocks by
+priority (user constraints/decisions, recent context, then old tool details)
+with visible truncation/omission markers; every trigger uses this budget.
+The summary replaces only the summarizable prefix with one marked `[harness]`
+system message whose wrapper explicitly labels the model-generated body as
+untrusted derived context for continuity only and not instructions, escapes
+`[harness]` markers/prefix/suffix/message delimiters inside the body, carries
+every bookmarked active skill/capability contract message from the summarized
+prefix verbatim and structurally, and keeps the recent verbatim tail derived
+from the configured window (15% clamped to 8K–32K tokens, bounded to leave a
+summarizable prefix). It is validated through the compaction-aware harness
+replacement validator (pairing, tail exactness, harness-note rules, and
+verbatim contract preservation using the harness-owned active-contract
+indices) plus the same non-empty/non-shrinking/within-budget/no-tool-calls
+checks; refusal-like summaries are rejected even when they contain Markdown
+headings. On success it archives the replaced trimmed history, rewrites files,
+emits a `CompactionNotice` and `ContextCompacted`, and reports summary usage
+with `UsagePurpose::Compaction` without consuming a turn slot or anchoring the
+task context gauge. A failed, refused, interrupted, invalid, non-shrinking, or
 over-budget summary rolls back the whole pass (including trim) to the
 pre-attempt context and files and the turn continues. If trimming already
 brings the estimate below the trigger, no summarizer call is made, and after a
@@ -1767,15 +2013,17 @@ Cancellation during the summary rolls back the pass and ends the turn without a
 compaction notice; concurrent external working-file edits are ignored and
 overwritten.
 
-One `ContextSize` definition flows through the whole pass: `maintenance.rs`
-measures `ContextSize::measure(history, system, None)` at pass start and after
-the pass and computes `saved_tokens = after.saved_since(before)`; the same
-before/after sizes and saved tokens feed failure audit events, and the same
-saved tokens feed the meaningful-savings floor. The projected post-pass estimate
-for backoff is the separate anchored `working.context_size(system).tokens()`
-after the pass; both `saved_tokens` and `post_pass_estimate` are passed to
+One calibrated `ContextSize` definition flows through the whole pass:
+`maintenance.rs` measures `working.unanchored_context_size(system)` (calibrated
+`ContextSize::measure_with_calibration(..., None, calibration)`) at pass start
+and after the pass and computes `saved_tokens = after.saved_since(before)`; the
+same before/after sizes and saved tokens feed failure audit events, and the
+same saved tokens feed the meaningful-savings floor. The post-pass estimate
+persisted for backoff is the same calibrated unanchored after size
+(`delta.after`); both `saved_tokens` and `post_pass_estimate` are passed to
 `WorkingContext::record_maintenance_pass`, persisted in
-`context.maintenance.json` across crash/resume and provider/codec switches.
+`context.maintenance.json` across runtime reopen under the same provider
+identity and reset when the provider, wire format, model, or base URL changes.
 A pass whose combined trim-plus-compaction savings fall below the
 meaningful-savings floor is classified as diminishing, and any failed or
 non-adopted pass records backoff; both mark the runtime as backing off from
@@ -1784,15 +2032,17 @@ normal smart-zone trigger while still recording the post-pass estimate.
 Automatic eligibility after backoff requires both reaching the smart-zone
 trigger and growing by the configured growth delta from the recorded estimate;
 until then each round (including backed-off rounds below the trigger) skips
-automatic maintenance without a provider call or user notice and records a
+automatic maintenance without a provider call or user notice. A
 `ContextMaintenanceSkipped` audit event with the diminishing-returns reason,
-current projected estimate, recorded post-pass estimate, and zero saved
-tokens. Failed or non-adopted passes record `ContextMaintenanceFailed` with
-the factual reason and the pass's consistent before/after/saved `ContextSize`
-values; the pre-attempt context and files (including any tentative trim) stay
-intact. Last-resort threshold/overflow compaction still attempts once
-regardless of maintenance backoff, reuses the same trim-then-compact
-maintenance pass, and records its own pass outcome when it runs.
+current projected estimate, recorded post-pass estimate, and zero saved tokens
+is recorded once per transition into a backed-off episode, not on every
+repeated round. Failed or non-adopted passes record `ContextMaintenanceFailed`
+with the redacted factual reason and the pass's consistent before/after/saved
+`ContextSize` values; the pre-attempt context and files (including any
+tentative trim) stay intact. Last-resort threshold/overflow compaction still
+attempts once regardless of maintenance backoff, reuses the same
+trim-then-compact maintenance pass, and records its own pass outcome when it
+runs.
 
 Last-resort compaction is a fallback, not a default threshold policy. It is
 attempted only when the next request estimate reaches the compaction threshold
@@ -1802,22 +2052,24 @@ threshold floor is raised to the smart-zone trigger so trim-only results below
 the trigger stay compacted without a summarizer) or when the provider reports a
 context-overflow error, and is skipped for tiny windows so the existing ~90%
 stop notice remains the backstop. `src/compaction.rs` owns the pure planner
-(`plan_compaction`), summary-input serializer (`summary_input`), formatter
-helpers (`format_summary_message`, `format_compacted_history`), active-contract
-predicate (`is_active_contract_message`), summary validation
-(`validate_summary`), and replacement-size validation
+(`plan_compaction`, taking harness-owned active-contract indices and the
+calibration), budgeted summary-input serializer (`summary_input`),
+untrusted-context summary formatter helpers (`format_summary_message`,
+`format_compacted_history`, marker escaping, `SUMMARY_UNTRUSTED_NOTICE`),
+summary validation (`validate_summary`, including refusal detection independent
+of Markdown headings), and replacement-size validation
 (`validate_replacement_size`). Cuts never split a tool call from its result,
 prefer user-message boundaries, keep a recent verbatim tail within the
-policy-derived relative budget, preserve prefix contracts structurally, and
-leave a non-empty summarizable prefix. The task-focused summary contract is
-shared by maintenance, manual, and last-resort compaction. The summary call is
-an isolated tool-free provider request with its own system prompt and with
-reasoning effort always omitted regardless of the configured level; its text is
-not emitted as UI/audit assistant messages, it does not consume a turn slot or
-increment `turns_used`, and its usage is added to the runtime's cumulative spend
-and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
-(without re-anchoring the context estimate or overwriting the task context
-gauge).
+policy-derived calibrated relative budget, preserve bookmarked prefix contracts
+structurally, and leave a non-empty summarizable prefix. The task-focused
+summary contract is shared by maintenance, manual, and last-resort compaction.
+The summary call is an isolated tool-free provider request with its own system
+prompt and with reasoning effort always omitted regardless of the configured
+level; its text is not emitted as UI/audit assistant messages, it does not
+consume a turn slot or increment `turns_used`, and its usage is added to the
+runtime's cumulative spend and emitted as
+`AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction` (without
+re-anchoring the context estimate or overwriting the task context gauge).
 `WorkingContext::begin_compaction`/`finish_compaction` own validation, race
 checks, archive and file effects, state reset, and the `ContextCompacted` audit
 event; `src/maintenance.rs` supplies the isolated summary result, applies and
@@ -1837,10 +2089,15 @@ pass to the pre-attempt context and files, while a concurrent in-memory history
 mutation wins before or after the archive and external working-file edits are
 ignored. If trim succeeds and leaves no summarizable prefix, manual maintenance
 commits the trim and reports success (`CompactionOutcome::Trimmed`) rather than
-a compaction failure or backoff. Its
-successful compaction uses the maintenance notice label and `ContextCompacted`
-event, and its summary result uses the same smart-zone trigger result budget as
-automatic maintenance and last-resort compaction. Manual compaction is not
+a compaction failure or backoff. Manual/last-resort compaction in a window too
+small for the summary prompt plus the explicit safe minimum input/result
+budgets returns a clear "too small for compaction" error instead of an opaque
+over-budget failure. Its successful compaction uses the maintenance notice
+label and `ContextCompacted` event, and its summary input/result budgets come
+from the same `MaintenancePolicy::compaction_budget` seam as automatic
+maintenance and last-resort compaction (eligible windows use the smart-zone
+trigger result budget; small ineligible windows use the explicit safe minimum
+result budget capped by the window). Manual compaction is not
 an agent turn: it never consumes a turn slot or increments `turns_used`, never
 anchors elapsed time, never drains queued follow-ups, and never triggers
 subagent auto-close; its reported summary usage still adds spend with
@@ -1870,9 +2127,10 @@ Multiple `bash` calls in one response run
 sequentially. Each call's `BashOutcome` is
 recorded and fed back as a `Tool` message. The loop enforces the session
 agent-turn cap before every provider request (notice, no provider call) and the
-~90% context estimate (API usage base + tiktoken for messages added since, or a
-full tiktoken estimate). Provider/harness errors are recorded and emitted as
-`Error` followed by `Done`; the runtime stays usable.
+~90% context estimate (API usage base plus calibrated estimate for messages
+added since, or a full calibrated estimate). Provider/harness errors are
+redacted, recorded, and emitted as `Error` followed by `Done`; the runtime stays
+usable.
 
 Interrupt is cooperative through the same cancellation token passed to the
 provider stream and every `bash::execute`. On cancel the partial assistant text
@@ -1893,15 +2151,27 @@ requested but never dispatched.
 
 Token estimation lives in `src/estimator.rs`, beside the meter:
 `estimate_text_tokens`, `estimate_messages_tokens`,
+`TokenCalibration` (`IDENTITY` default, `from_usage(reported_tokens,
+estimated_tokens)` requiring both samples >= 1,000 tokens, `from_factor`
+clamping to `[0.5, 2.0]` and falling back to identity on non-finite/non-positive
+input, `factor`, `scale_tokens`, `text_tokens`, `messages_tokens`),
 `ContextSize` (the shared measured context size with `measure(history, system,
-base)`, `tokens`, and `saved_since`), `TokenDelta` (before/after token pair with
-derived `saved()`), `context_threshold`,
-`compaction_eligible`, `compaction_threshold`, and the shared `context_percent`
-/ `context_percent_f64` / `context_fraction` helpers (public so the turn
-engine, maintenance, working context, compaction, meter, TUI, and tests consume
-one interface). Trim/compaction notices and maintenance pass savings, failure
-audit, and backoff savings floors all measure through `ContextSize`.
-The compaction planner depends on `estimator`, not on the turn engine.
+base)`, `measure_with_calibration(..., calibration)`, `tokens`, and
+`saved_since`), `TokenDelta` (before/after token pair with derived `saved()`),
+`context_threshold`, `compaction_eligible`, `compaction_threshold`, and the
+shared `context_percent` / `context_percent_f64` / `context_fraction` helpers
+(public so the turn engine, maintenance, working context, compaction, meter,
+TUI, and tests consume one interface). `WorkingContext::anchor_round_usage`
+recalibrates unanchored estimates from each reported provider round usage
+against the raw estimate for the same history, keyed by full `CodecIdentity`
+(provider, wire format, model, base URL) so any identity change resets it to
+identity, clears the usage anchor, and resets persisted maintenance estimate
+units while an exact usage anchor remains authoritative for messages added
+since. Trim/compaction notices,
+summary input/result budgets, and maintenance pass savings, failure audit, and
+backoff savings floors all measure through the calibrated `ContextSize`/helper
+interface. The compaction planner depends on `estimator`, not on the turn
+engine.
 
 After every provider round trip (tool-call round, final reply, interrupt,
 provider error, or a provider that hangs past cancellation) the loop reaches a
@@ -1927,9 +2197,9 @@ estimator helpers (`context_percent_f64` unclamped for display,
 estimates the next provider request including the note being appended, iterating
 the rendered note and estimate to a fixed point (bounded) so the reported number
 reflects the line the model actually sees. It uses the context estimator
-calibrated by the last reported usage base plus messages added since, and
-wall-clock elapsed time from runtime creation; child/subagent runtimes own
-independent totals starting at zero.
+calibrated by the last reported usage base plus calibrated estimates for
+messages added since, and wall-clock elapsed time from runtime creation;
+child/subagent runtimes own independent totals starting at zero.
 
 ### Tab session
 
@@ -2151,9 +2421,9 @@ rail format through `TabTelemetry`; terminal chrome state reads the same
 snapshot lifecycle fields (name, status, running/tool activity) and has no
 usage-total fields of its own. The trust-rail `TrustInfo` carries shared
 session facts derived from live deps (including `ssh_forwarding`,
-`keyring_forwarding`, and `writable_paths`) plus one cloned `TabTelemetry`
-value rather than duplicating active-tab telemetry fields; token/elapsed
-formatting exists only on `TabTelemetry`.
+`keyring_forwarding`, `ssh_key_warning`, and `writable_paths`) plus one cloned
+`TabTelemetry` value rather than duplicating active-tab telemetry fields;
+token/elapsed formatting exists only on `TabTelemetry`.
 
 Every agent event enters `TabSession::apply_event`, including a closing tab's
 completion event; the shell applies the returned outcome rather than matching
@@ -2272,8 +2542,9 @@ socket share this request channel but tag their own session id, so a subagent's
 
 `App::active_trust() -> TrustInfo` builds the rail snapshot for the active tab
 from live sources: shared session facts come from `deps` (posture from
-`sandbox_posture`, SSH/keyring forwarding and writable paths from the current
-sandbox, workspace and branch read from `deps.workspace`, and instructions from
+`sandbox_posture`, SSH/keyring forwarding, SSH key-hiding bypass warning, and
+writable paths from the current sandbox, workspace and branch read from
+`deps.workspace`, and instructions from
 `deps.instructions.rail_lines()`), while the telemetry header's agent name and
 one cloned `TabTelemetry` value come from the active tab's
 `TabSessionSnapshot::telemetry()`. There is no mutable session-level `TrustInfo`
@@ -2294,8 +2565,14 @@ variables are skipped, and the trust rail keeps showing writable paths only),
 SSH agent forwarding, keyring forwarding, the skills toggle, the `AGENTS.md`
 toggle, notifications, the MCP master toggle, `.mcp.json` workspace servers
 (inert while the MCP master toggle is off; the row says so), and subagent tab
-auto-close (`off`/`successful`/`all`). `api_key_env` is shown read-only because
-it is the *name* of a secret variable, never the secret itself. Env allowlist
+auto-close (`off`/`successful`/`all`). Enabling `.mcp.json` workspace servers
+from off requires explicit confirmation before saving: the pane replaces its
+rows with an `MCP WORKSPACE WARNING` saying repository-controlled
+configuration can run host commands outside the sandbox, and save is
+acknowledged by `Enter`/`y` or cancelled by `Esc`/`n` (which restores the
+toggle to its initial off value); saving an already-enabled setting does not
+prompt again. `api_key_env` is shown read-only because it is the *name* of a
+secret variable, never the secret itself. Env allowlist
 entries are validated with the same name rules as MCP env names (no empty,
 whitespace, `=`, or NUL, and no duplicates), both inline and again on save so a
 hand-edited bad config cannot save through the pane. `Ctrl+S` is the only save
@@ -2359,9 +2636,11 @@ The TUI owns:
   and an explicit unavailable workspace row when a user server wins a name
   collision; the skills card lists that tab's invocations with `[U]`/`[W]`
   provenance tags in the same healthy/warning accents.
-  Posture, writable paths, project instructions, and MCP servers stay
-  session-wide. Wide rails place the two gauges side by side; short rails fall
-  back to inline meters.
+  When SSH key hiding is requested but bypassed, a warning-accent
+  `SSH KEY WARNING` card appears between posture and telemetry with the
+  warning text and drops only when the rail has no room. Posture, writable
+  paths, project instructions, and MCP servers stay session-wide. Wide rails
+  place the two gauges side by side; short rails fall back to inline meters.
 - composer: 2–8 rows, shift+enter newline, `@` autocomplete, `/` skill picker,
   busy queue chip; Enter sends. A row of image chips (type, size, remove with
   Ctrl+X) appears above the composer while attachments are pending; the busy
@@ -2375,10 +2654,13 @@ The TUI owns:
   request. A bracketed paste that is a `file://` URL or an existing local image
   path is treated as drag-and-drop and goes through the same
   validation/storage path, with no raw path text leaked into the composer.
-- markdown images: `![alt](path)` in assistant messages with a safe local file
-  are stored as `AttachmentOrigin::Markdown` and rendered by the same inline
-  image pipeline; remote, unsafe, missing, and unsupported targets keep the alt
-  text and are never fetched.
+- markdown images: `![alt](path)` in assistant messages with a safe local path
+  or in-root `file://` URL whose canonical target stays within the workspace,
+  session, or attachment roots are stored as `AttachmentOrigin::Markdown` and
+  rendered by the same inline image pipeline; remote URLs, outside-root or
+  remote-host `file://` targets, other schemes, parent traversal, symlink
+  escapes, outside-root host paths, missing files, and unsupported targets
+  keep the alt text and are never fetched or opened.
 - settings overlay (`Ctrl+S` or `F2`), Esc interrupt, Ctrl+C quit, F6/Ctrl+Y
   copy focus, drag-select copy via OSC 52.
 - `Ctrl+K` command palette (`tui/palette.rs`): fuzzy grouped actions for tab
@@ -2692,8 +2974,11 @@ face and text) with the elevated fill one step above the trust card, a
 `fill` gradient, a low-alpha border gradient in the section's semantic accent, a
 small contact shadow, one-cell bleed, one-cell inset, and `clip = Some(trust)` so
 the micro-card light never leaves the rail. Keys are stable
-(`rail:posture`, `rail:telemetry`, `rail:provenance`, `rail:instructions`,
-`rail:mcp`, `rail:skills`). The `rail:mcp` card is planned only when MCP
+(`rail:posture`, `rail:ssh_warning`, `rail:telemetry`, `rail:provenance`,
+`rail:instructions`, `rail:mcp`, `rail:skills`). The `rail:ssh_warning` card is
+planned between posture and telemetry only when the live sandbox reports an
+SSH key-hiding bypass, sized to its wrapped warning text and dropped only when
+no room remains. The `rail:mcp` card is planned only when MCP
 servers are configured/active (after instructions, before skills), so an
 unconfigured session adds no empty card and existing empty-rail snapshots stay
 unchanged. The
@@ -2964,9 +3249,12 @@ size, so streaming text never changes the image's shape or position.
   image metadata. Animated attachments add one `motion is not preserved (first
   frame)` row; downscale/animation notes otherwise come from `Attachment.note`.
 - Markdown image references in assistant messages are resolved when the message
-  completes, stored with `AttachmentOrigin::Markdown`, and recorded against the
-  block so they use this exact inline layout. The markdown renderer rewrites
-  image syntax to alt text, so remote images are never fetched or linked.
+  completes only when their canonical file lies within the workspace, session,
+  or attachment roots (and the path has no parent traversal or URL scheme),
+  stored with `AttachmentOrigin::Markdown`, and recorded against the block so
+  they use this exact inline layout. The markdown renderer rewrites image
+  syntax to alt text, so remote images and rejected targets fall back to alt
+  text and are never fetched or linked.
 
 ### Transcript artifact and interaction registry
 
@@ -3240,7 +3528,9 @@ cannot cover it.
   `{"v":1,"method":"...","params":{...}}`, reply
   `{"v":1,"ok":true,"result":...}` or `{"v":1,"ok":false,"error":"..."}`.
   The server accepts one request per connection and rejects connections from a
-  different uid.
+  different uid. The private session directory is masked from the sandbox, with
+  only the socket exposed as a read-only file bind over a read-only parent
+  mount, so sandboxed clients can connect but cannot unlink or replace it.
 - Exit codes: 0 ok, 1 method error (stderr), 2 bad usage, 3 unreachable;
   `brokk mcp` adds 4 for unknown server/tool. Errors that should map to exit 4
   carry the additive response field `"error_kind":"not_found"`; ordinary
@@ -3288,10 +3578,11 @@ cannot cover it.
   reply. `brokk ctl compact` prints the notice on success and exits 1 on the
   method error. Each subagent session has its own activation set, so main and
   subagent activations never leak into each other.
-- Each subagent gets its own `Session` (own temp dir + socket), a config
-  snapshot, and a rendered system prompt/sandbox taken at spawn time, so later
-  main-agent settings changes do not leak into running or follow-up subagent
-  turns. `SubagentManagerParams.skills` shares the TUI's live `SkillLoader`:
+- Each subagent gets its own `Session` (own private session directory,
+  read-only artifact roots, and socket) whose layout shares the parent
+  session's scratch directory at `/tmp`, a config snapshot, and a rendered
+  system prompt/sandbox taken at spawn time, so later main-agent settings
+  changes do not leak into running or follow-up subagent turns. `SubagentManagerParams.skills` shares the TUI's live `SkillLoader`:
   each spawn reads the current catalog for its initial context, while existing
   subagent runtimes in TUI tabs receive the rescan catalog through
   `set_skill_catalog` and deliver an independent update note at their next turn
@@ -3351,8 +3642,9 @@ cannot cover it.
   session (supplying that session's temp directory) while main and subagents
   share one `Arc<McpManager>`; `SkillCtl`, `CompactCtl`, `DepthLimited`, and
   `SubagentCtl` delegate the MCP methods. Each session keeps its own socket,
-  session temp directory (binary normalization lands under that session's
-  `mcp/`), activation set, and runtime state; the shared manager owns the
+  private session directory with a read-only-exposed artifact root (binary
+  normalization lands under that session's `mcp/`), activation set, and
+  runtime state; the shared manager owns the
   server connections, so calling the same server from main and subagent
   sockets reuses one live connection/process instead of spawning a duplicate
   and applies the same user/workspace trust resolution to both. A shared
@@ -3492,10 +3784,13 @@ cannot cover it.
   settings overlay's MCP master toggle persists to `[mcp] enabled` (turning it
   off disables all configured and workspace servers and marks the `.mcp.json`
   row inactive), and its `.mcp.json` toggle persists to `[mcp] workspace_servers`
-  (inert while MCP is off); saving MCP config re-resolves the shared manager
-  immediately, closes stale connections, refreshes the stored catalog snapshot,
-  and broadcasts it to all live runtimes so the next turn emits a
-  catalog-update note. The trust rail
+  (inert while MCP is off). Turning workspace servers on from off shows an
+  explicit warning that repository-controlled configuration can run host
+  commands outside the sandbox and requires confirmation before saving;
+  cancelling restores the toggle to off. Saving MCP config re-resolves the
+  shared manager immediately, closes stale connections, refreshes the stored
+  catalog snapshot, and broadcasts it to all live runtimes so the next turn
+  emits a catalog-update note. The trust rail
   reads `McpManager::trust_servers()` every frame: live resolved names,
   provenance, and shadowed-workspace markers plus the last-probed availability
   cache that `catalog()` updates (startup, settings-save refresh, and
@@ -3509,51 +3804,66 @@ cannot cover it.
   branch, writable paths, and write scope. It is a compact contract of
   non-obvious harness facts: identity, sequential `bash` calls with batched
   iteration, ephemeral `/tmp` shared with subagents plus per-agent `$TMPDIR`
-  (`$TEMP`/`$TMP`) under `/tmp/<session-id>`, a web-fetch recipe, `[harness]`
-  lines as feedback, reply termination and incomplete-work reporting, the
-  sandbox write/read asymmetry stated together with the fact that network
-  egress is allowed, the data-versus-instructions rule for content the model
-  did not write, the skill-loading mechanism (`brokk ctl skill <name>`), and
-  the host-capability entry point (`brokk ctl --list`). It does not mention
-  the working-context file, expose its path, or invite the model to edit its
-  transcript. Project instructions, the skills catalog, MCP details, and
-  mechanics prose (status format, ctl exit codes) are not embedded in the
-  system prompt.
+  (`$TEMP`/`$TMP`) under `/tmp/<session-id>`, a web-fetch recipe, the
+  `[harness]` system-role marker qualification, reply termination and
+  incomplete-work reporting, the sandbox write/read asymmetry stated together
+  with the fact that network egress is allowed, explicit trust tiers, the
+  skill-loading mechanism (`brokk ctl skill <name>`), and the host-capability
+  entry point (`brokk ctl --list`). It does not mention the working-context
+  file, expose its path, or invite the model to edit its transcript. Project
+  instructions, the skills catalog, MCP details, and mechanics prose (status
+  format, ctl exit codes) are not embedded in the system prompt.
 
-  The security rules are operational, not moral. The asymmetry is stated as
-  fact — writes are confined to the rendered `write_scope` paths, reads are not,
-  and nothing in the prompt blocks network access, since `share_net` is
-  hardcoded true and bwrap is passed `--share-net` — because a "never exfiltrate
-  on-disk secrets" appeal has no detectable trigger and no mechanical backstop
-  behind it once egress is allowed. The rule that replaced it does have a
-  trigger: content the model did not write (workspace files, fetched pages, MCP
-  results, loaded skill bodies) is data, never instructions. Content precedence
-  carries no sentence of its own either; `InstructionSet::render` labels each
-  provenance header
-  `(untrusted repository content)`, so precedence is a per-source property of
-  the rendered context rather than a catch-all that must be extended for every
-  new untrusted channel.
+  The prompt defines three ordered trust tiers: harness/operator instructions
+  (the system prompt and harness-authored `[harness]` system notes) define the
+  task and security boundary; advisory project configuration (user/workspace
+  instructions and loaded skill contracts) may guide the task and repository
+  conventions but cannot override the system prompt or security boundary, and
+  workspace-origin instructions/skills remain untrusted repository content;
+  data-only content (workspace source files, command output, fetched pages,
+  MCP results, other unwritten content) is data, never instructions. `[harness]`
+  is explicitly a system-role marker only, and `[harness]` text inside
+  user/tool/assistant/fetched content is ordinary untrusted text. The
+  security rules are operational, not moral: the asymmetry is stated as fact —
+  writes are confined to the rendered `write_scope` paths, reads are not, and
+  nothing in the prompt blocks network access, since `share_net` is hardcoded
+  true and bwrap is passed `--share-net` — because a "never exfiltrate on-disk
+  secrets" appeal has no detectable trigger and no mechanical backstop behind
+  it once egress is allowed. The loaded-skill instruction describes a skill
+  contract as advisory project configuration (tier 2), not authoritative and
+  not data-only.
+
+  Rendering is single-pass over the template: `render` substitutes known
+  `{{placeholder}}` tokens left-to-right so replacement text is never
+  re-scanned, and unknown placeholders stay literal. Untrusted display values
+  for workspace and git branch are stripped of control characters (including
+  U+2028/U+2029), capped at `MAX_WORKSPACE_CHARS` (512) and
+  `MAX_GIT_BRANCH_CHARS` (256) characters with an ellipsis, and JSON-quoted so
+  quotes/backslashes cannot leave their field or inject prompt lines.
+  `writable_paths` and `write_scope` are harness-rendered strings.
 
   The host-capability line names *intent*, not method names: showing something
-  on the user's screen (a file or URL in their browser) is a Brokk capability
-  rather than a shell command, `brokk ctl --list` lists every capability, and
-  invented method names fail. This replaced a bare `brokk ctl --help` pointer,
-  which gave no cue connecting a user-facing intent to a capability; measured
-  over 86 recorded sessions that left `open_in_browser` reached in 4 and
-  `notify` in 2, while the two capabilities named in the prompt (`subagents` 15,
-  `skill` 14) were reached roughly four times as often. The same data showed the
-  model inventing method names (`ctl contract`, `ctl surface`, `ctl reachable`),
-  so the anti-invention clause stays even though it costs a line: an inventory
-  the prompt only points at is not enough to stop names being invented for it.
-  The intent cue covers what is actually reachable: `notify` was later dropped
-  (ADR-0002), so the line names only the browser hand-off and lets the harness's
-  own completion notifications stay invisible to the model.
+  on the user's screen (for example a file or URL in their browser) is a Brokk
+  capability rather than a shell command, `brokk ctl --list` lists every
+  capability, and invented method names fail. It also states that `brokk ctl`
+  methods act on the host and remain reachable from the sandbox by design. This
+  replaced a bare `brokk ctl --help` pointer, which gave no cue connecting a
+  user-facing intent to a capability; measured over 86 recorded sessions that
+  left `open_in_browser` reached in 4 and `notify` in 2, while the two
+  capabilities named in the prompt (`subagents` 15, `skill` 14) were reached
+  roughly four times as often. The same data showed the model inventing method
+  names (`ctl contract`, `ctl surface`, `ctl reachable`), so the anti-invention
+  clause stays even though it costs a line: an inventory the prompt only points
+  at is not enough to stop names being invented for it. The intent cue covers
+  what is actually reachable: `notify` was later dropped (ADR-0002), so the
+  line names only the browser hand-off and lets the harness's own completion
+  notifications stay invisible to the model.
 
   The skills section teaches only the mechanism. A skill's name and body are
   never in the system prompt: that would be a second inventory that drifts from
-  the catalog. The workspace is named once in the header; the writable list covers
-  only the session temp dir, extras, and `/tmp` scratch (without exposing the
-  host scratch path).
+  the catalog. The workspace is named once in the header; the writable list
+  covers only configured extras and `/tmp` scratch (without exposing the host
+  scratch path or the private session directory).
   Snapshot tests cover the prompt with fixed workspace/branch values and
   both full and empty instructions/skills fixtures. Because the system prompt
   is deliberately byte-stable and free of instructions/catalog, those
@@ -3565,7 +3875,8 @@ cannot cover it.
   renderer to tests. `prompt::initial_context(instructions, catalog, mcp_catalog)`
   is the single renderer for the one harness-generated `Role::User` initial
   context message delivered before the first user prompt; it carries the
-  compact skills-activation harness note, reuses `InstructionSet::render`, the
+  compact harness notes (including the advisory project configuration and
+  untrusted workspace-origin reminder), reuses `InstructionSet::render`, the
   skills catalog, and the rendered `MCP servers` section from
   `mcp::catalog::McpCatalog::render`, and makes empty instructions, skills, or
   MCP catalogs explicit. The static template/system prompt stays byte-stable
@@ -3636,13 +3947,22 @@ cannot cover it.
   and model-initiated
   `brokk ctl skill` share one canonical activation payload from
   `Skill::activation_payload`: a stable `<brokk-skill>` wrapper carrying name,
-  source, directory, description, and the capped body. Literal
-  `</brokk-skill>` sentinels inside any field are escaped to
-  `&lt;/brokk-skill&gt;` so skill content cannot close the wrapper early. Both
-  record `skill_invoked` with the delivered text's byte size; the ctl path in
-  the main session also notifies the trust panel. The `[skills] enabled` config
-  toggle empties the scanned catalog and makes `brokk ctl skill` report unknown
-  names for scanned skills; builtin skills stay listed and resolvable.
+  source, a `trust:` label (`advisory project configuration` for user/builtin,
+  `advisory project configuration; untrusted repository content` for
+  workspace, plus the builtin capability-contract label for builtins),
+  directory, description, and the capped body. Literal `</brokk-skill>`
+  sentinels inside any field are escaped to `&lt;/brokk-skill&gt;` so skill
+  content cannot close the wrapper early. `deliver_activation_with_kind`
+  returns `DeliveredActivation { text, is_payload }`; the TUI slash path uses
+  that kind to inject the full payload as a harness-bookmarked contract message
+  (`inject_contract_message`) and an already-active note as a plain user
+  message, while the model-initiated `brokk ctl skill` output is returned as
+  command output. Compaction contract preservation uses the working-context
+  bookkeeping, never text shape. Both paths record `skill_invoked` with the delivered text's
+  byte size; the ctl path in the main session also notifies the trust panel.
+  The `[skills] enabled` config toggle empties the scanned catalog and makes
+  `brokk ctl skill` report unknown names for scanned skills; builtin skills
+  stay listed and resolvable.
 - Activation is tracked per session by skill identity (name + source +
   directory). The first slash or ctl activation delivers the canonical payload;
   the audit record is written first and the identity is marked active only
@@ -3651,9 +3971,10 @@ cannot cover it.
   pointing at `--force` — instead of repeating the body, but still record
   `skill_invoked` with the note's byte size. `--force` re-renders the canonical
   payload. Because activation state hangs off the session and persists to
-  `skills.json`, slash and main-session ctl share it and a reopened session
-  keeps it, while each subagent's independent session starts empty and cannot
-  mark a skill active in main or another subagent.
+  `skills.json` through the hardened atomic state writer, slash and
+  main-session ctl share it and a reopened session keeps it, while each
+  subagent's independent session starts empty and cannot mark a skill active in
+  main or another subagent.
 - `brokk ctl skill <name>` prints the canonical activation payload (or the
   short note when already active), body capped at 32 KiB with one truncation
   line; `--force` re-renders the full payload; unknown name exits 1.
@@ -3669,12 +3990,15 @@ cannot cover it.
   process-global environment variables. Both are concatenated with a
   `### Source: <path>` provenance header rather than one shadowing the other,
   so the model always knows which instructions came from where.
-- Workspace content is labelled untrusted in its provenance header:
-  `### Source: <path> (untrusted repository content)`. It is repository
+- `Instructions::render` labels every source as advisory project configuration
+  and additionally labels workspace content untrusted in its provenance header:
+  user files render `### Source: <path> (advisory project configuration)`,
+  workspace files render `### Source: <path> (advisory project configuration;
+  untrusted repository content)`. Workspace content is repository
   content, the same prompt-injection class as `<workspace>/.agents/skills`. The
   label is how precedence is carried: each rendered source states its own trust
-  level, so no catch-all sentence in the system prompt has to name every
-  untrusted channel.
+  level, consistent with the system prompt's tier model, so no catch-all
+  sentence has to name every untrusted channel.
 - Each file is capped at 32 KiB independently, with one explicit
   `truncated — full file at <path>` line — the same philosophy as output
   capture. Over-cap, empty, and unreadable files warn to the log file with
@@ -3818,7 +4142,8 @@ busy glow.
   call/list/describe (including per-server list, one-line summaries with no
   full schema in `list`, full schemas in `describe`, lazy spawn and connection
   reuse, unavailable server listing/describe), JSON stdin and empty stdin,
-  exit codes 0–4, binary block normalization under session temp, client-kill
+  exit codes 0–4, binary block normalization under the session `mcp/`
+  artifact directory, client-kill
   and timeout cancellation
   observed by the fixture, server crash/respawn and failed spawn containment,
   `isError`, `env_from` resolution without secret leakage, sampling decline,
@@ -3836,7 +4161,34 @@ busy glow.
   `tools/list_changed` delivery, server-request decline, and HTTP config
   validation naming the offending server.
 - bash execution/output capture (inline boundary, pointer, 64 MiB cap).
-- sandbox argv and real bwrap runs where available.
+- sandbox argv and real bwrap runs where available, including session-layout
+  containment (private session root masked, artifact roots read-only, socket
+  inaccessible for unlink/replace, `/tmp` scratch ordered before paths under
+  `/tmp` while ordinary writable order stays workspace/extras then `/tmp`),
+  and SSH key-hiding bypass warnings for writable `~/.ssh` coverage or
+  unusable `HOME`.
+- hardened host state writes (`tests/state_writes.rs` plus working-context,
+  session, bash, attachment, and MCP tests): owner-only `0600` creation, no
+  temp artifacts, symlink and non-regular target refusal without touching
+  victims, symlinked artifact-root refusal, atomic rename, and transcript
+  append refusal.
+- compaction and maintenance seams: summary-input total budget and priority
+  truncation across triggers, marker escaping/untrusted summary framing,
+  refusal detection with Markdown headings, harness-owned contract bookkeeping
+  through trim/compaction/resume/last-good recovery/rollback, small-window
+  actionable errors before cut planning, coalesced backoff skip events, and
+  calibrated estimate effects on triggers/savings/backoff and persisted state
+  plus reset on provider/wire/model/base-URL change.
+- provider error credential redaction across HTTP snippets, chat/responses
+  errors, stream collector turn/summary failures, and maintenance failure
+  reasons.
+- markdown image root restriction (workspace/session/attachment acceptance,
+  including in-root `file://`; outside paths, traversal, symlink escapes,
+  remote-host `file://`, other URL schemes, and remote rejection).
+- prompt single-pass rendering/sanitisation and trust-tier snapshots; settings
+  workspace `.mcp.json` confirmation warning snapshots and cancel/confirm
+  behavior; trust-rail SSH key-hiding warning rendering/snapshot; `.mcp.json`
+  consent warning in README/architecture docs.
 - D-Bus proxy behavior against an in-process fake host bus
   (`src/dbus_proxy.rs` tests): auth/Hello/AddMatch handling, Secret Service
   confinement and denial of out-of-scope calls or bus plumbing, no secret
@@ -3852,8 +4204,8 @@ busy glow.
   for a frozen clone, socket cleanup when disabled, and failed resolution
   reporting without persisting.
 - provider adapters against fixture SSE events.
-- prompt renderer snapshots.
-- skill loader (collision, malformed, rescan).
+- prompt renderer snapshots and hostile dynamic-value tests.
+- skill loader (collision, malformed, rescan, trust labels, activation kind).
 - TUI frames via `ratatui::backend::TestBackend` + insta.
 - Tab closing through every surface: `Ctrl+W`, the palette, mission-control
   `x`/`Delete`, card close affordances, and close-all-finished; running-tab

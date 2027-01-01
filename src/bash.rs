@@ -215,13 +215,15 @@ pub async fn execute(
 ) -> Result<BashOutcome> {
     let timeout_secs = call.effective_timeout_secs();
     let output_dir = session.output_dir();
-    std::fs::create_dir_all(&output_dir).with_context(|| {
+    crate::state_file::ensure_private_dir(&output_dir).with_context(|| {
         format!(
-            "failed to create session output directory {}",
+            "failed to prepare session output directory {}",
             output_dir.display()
         )
     })?;
     let path = output_dir.join(format!("{seq}.log"));
+    let capture_file = crate::state_file::create_new_owner_only(&path)
+        .with_context(|| format!("failed to create capture file {}", path.display()))?;
 
     let (read_end, stdout_end, stderr_end) = output_pipe()?;
 
@@ -267,8 +269,8 @@ pub async fn execute(
         .ok_or_else(|| anyhow::anyhow!("spawned child has no pid"))?;
 
     let reader_read = tokio::fs::File::from_std(read_end);
-    let reader_path = path.clone();
-    let reader = tokio::spawn(async move { capture(reader_read, reader_path).await });
+    let capture_out = tokio::fs::File::from_std(capture_file);
+    let reader = tokio::spawn(async move { capture(reader_read, capture_out).await });
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut timed_out = false;
@@ -354,8 +356,7 @@ pub fn format_elapsed(elapsed: Duration) -> String {
 /// the child never blocks. The directory preflight in [`execute`] uses tiny
 /// synchronous `std::fs` calls; they are one-shot per bash call and measured in
 /// microseconds, so an extra blocking-pool hop is not warranted here.
-async fn capture(mut read: tokio::fs::File, path: PathBuf) -> std::io::Result<Capture> {
-    let mut out = tokio::fs::File::create(&path).await?;
+async fn capture(mut read: tokio::fs::File, mut out: tokio::fs::File) -> std::io::Result<Capture> {
     let mut buffer = vec![0u8; READ_CHUNK];
     let mut bytes: u64 = 0;
     let mut lines: u64 = 0;
@@ -497,15 +498,9 @@ mod tests {
             let session = Session::create_in(&sessions).unwrap();
             let config = Config::default();
             let exe = std::env::current_exe().unwrap();
-            let sandbox = Sandbox::with_brokk_exe(
-                &config,
-                &workspace,
-                session.dir(),
-                &session.tmp_dir(),
-                posture,
-                &exe,
-            )
-            .unwrap();
+            let sandbox =
+                Sandbox::with_brokk_exe(&config, &workspace, session.layout(), posture, &exe)
+                    .unwrap();
             Self {
                 _tmp: tmp,
                 workspace,
@@ -1164,6 +1159,75 @@ mod tests {
             BashCall::new("true", "", Some(99_999)).effective_timeout_secs(),
             86_400
         );
+    }
+
+    #[tokio::test]
+    async fn a_symlinked_capture_path_is_refused_without_touching_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new(Posture::Unsafe);
+        let victim = fixture._tmp.path().join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let capture = fixture.session.output_dir().join("0.log");
+        std::os::unix::fs::symlink(&victim, &capture).unwrap();
+
+        let error = execute(
+            &fixture.sandbox,
+            &fixture.session,
+            &BashCall::new("echo should-not-run", "", None),
+            0,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("refusing") || rendered.contains("symlink"),
+            "{rendered}"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert!(std::fs::symlink_metadata(&capture)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let fresh = execute(
+            &fixture.sandbox,
+            &fixture.session,
+            &BashCall::new("echo owner-only", "", None),
+            1,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let path = fresh.path.unwrap();
+        let mode = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[tokio::test]
+    async fn a_symlinked_output_root_is_refused() {
+        let fixture = Fixture::new(Posture::Unsafe);
+        let outside = fixture._tmp.path().join("outside-output");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::remove_dir_all(fixture.session.output_dir()).unwrap();
+        std::os::unix::fs::symlink(&outside, fixture.session.output_dir()).unwrap();
+
+        assert!(execute(
+            &fixture.sandbox,
+            &fixture.session,
+            &BashCall::new("echo should-not-run", "", None),
+            0,
+            CancellationToken::new(),
+        )
+        .await
+        .is_err());
+        assert!(!outside.join("0.log").exists());
     }
 
     #[test]

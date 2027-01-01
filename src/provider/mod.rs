@@ -382,7 +382,7 @@ pub(crate) enum StreamError {
 /// Shared by both wire-format adapters so HTTP/error wording never drifts
 /// between them; event parsing stays adapter-specific.
 pub(crate) async fn describe_stream_error(error: StreamError) -> String {
-    match error {
+    let message = match error {
         StreamError::InvalidStatusCode(status, response) => {
             let body = response.text().await.unwrap_or_default();
             format!("provider returned HTTP {status}: {}", snippet(&body))
@@ -397,12 +397,15 @@ pub(crate) async fn describe_stream_error(error: StreamError) -> String {
         StreamError::Transport(error) => format!("provider request failed: {error}"),
         StreamError::StreamEnded => "provider stream ended unexpectedly".to_string(),
         StreamError::Other(error) => format!("provider stream error: {error}"),
-    }
+    };
+    redact_credentials(&message)
 }
 
-/// Trims an HTTP error body to a short, single-snippet message.
+/// Trims an HTTP error body to a short, single-snippet message and redacts
+/// credential-like values before they can reach the transcript or model.
 pub(crate) fn snippet(body: &str) -> String {
-    let trimmed = body.trim();
+    let redacted = redact_credentials(body);
+    let trimmed = redacted.trim();
     if trimmed.is_empty() {
         return "<empty response body>".to_string();
     }
@@ -411,6 +414,364 @@ pub(crate) fn snippet(body: &str) -> String {
         snippet.push('…');
     }
     snippet
+}
+
+/// Redacts common credential shapes from provider error text while preserving
+/// ordinary diagnostic wording and HTTP/error classifiers.
+pub(crate) fn redact_credentials(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let chars = redact_url_credentials(&chars);
+    let chars = redact_prefixed_tokens(&chars);
+    let chars = redact_bearer_tokens(&chars);
+    let chars = redact_named_secrets(&chars);
+    chars.into_iter().collect()
+}
+
+const REDACTED: &str = "[REDACTED]";
+
+fn char_is_ascii_whitespace(ch: char) -> bool {
+    ch.is_ascii_whitespace()
+}
+
+fn matches_ascii_word(chars: &[char], start: usize, word: &str) -> bool {
+    if start + word.len() > chars.len() {
+        return false;
+    }
+    chars[start..start + word.len()]
+        .iter()
+        .zip(word.bytes())
+        .all(|(ch, byte)| ch.is_ascii() && (*ch as u8).eq_ignore_ascii_case(&byte))
+}
+
+fn has_word_boundary_before(chars: &[char], start: usize) -> bool {
+    start == 0 || !(chars[start - 1].is_ascii_alphanumeric() || chars[start - 1] == '_')
+}
+
+fn is_authority_delimiter(ch: char) -> bool {
+    char_is_ascii_whitespace(ch)
+        || matches!(
+            ch,
+            '/' | '?' | '#' | '"' | '\'' | ')' | ']' | '}' | '>' | '<' | ',' | ';' | '`'
+        )
+}
+
+fn is_url_tail_delimiter(ch: char) -> bool {
+    char_is_ascii_whitespace(ch) || matches!(ch, '"' | '\'' | ')' | ']' | '}' | '>' | '<' | '`')
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "key"
+            | "api_key"
+            | "api-key"
+            | "apikey"
+            | "token"
+            | "access_token"
+            | "access-token"
+            | "refresh_token"
+            | "refresh-token"
+            | "id_token"
+            | "auth"
+            | "authorization"
+            | "password"
+            | "passwd"
+            | "pass"
+            | "secret"
+            | "client_secret"
+            | "client-secret"
+            | "sig"
+            | "signature"
+            | "session"
+            | "sessionid"
+            | "session_id"
+            | "code"
+    ) || [
+        "_key",
+        "-key",
+        "_token",
+        "-token",
+        "_secret",
+        "-secret",
+        "_password",
+        "-password",
+        "_auth",
+        "-auth",
+        "_sig",
+        "-sig",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
+fn redact_url_credentials(chars: &[char]) -> Vec<char> {
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == ':' && i + 2 < chars.len() && chars[i + 1] == '/' && chars[i + 2] == '/' {
+            out.extend_from_slice(&chars[i..i + 3]);
+            let authority_start = i + 3;
+            let mut authority_end = authority_start;
+            while authority_end < chars.len() && !is_authority_delimiter(chars[authority_end]) {
+                authority_end += 1;
+            }
+            let authority = &chars[authority_start..authority_end];
+            if let Some(at) = authority.iter().rposition(|&ch| ch == '@') {
+                out.extend(REDACTED.chars());
+                out.push('@');
+                out.extend_from_slice(&authority[at + 1..]);
+            } else {
+                out.extend_from_slice(authority);
+            }
+
+            let mut tail_end = authority_end;
+            while tail_end < chars.len() && !is_url_tail_delimiter(chars[tail_end]) {
+                tail_end += 1;
+            }
+            let tail = &chars[authority_end..tail_end];
+            if let Some(query_start) = tail.iter().position(|&ch| ch == '?') {
+                out.extend_from_slice(&tail[..=query_start]);
+                let after_query = &tail[query_start + 1..];
+                let (query, fragment) = match after_query.iter().position(|&ch| ch == '#') {
+                    Some(hash) => (&after_query[..hash], Some(&after_query[hash..])),
+                    None => (after_query, None),
+                };
+                let mut k = 0;
+                while k < query.len() {
+                    let segment_start = k;
+                    while k < query.len() && query[k] != '&' {
+                        k += 1;
+                    }
+                    let segment = &query[segment_start..k];
+                    if let Some(eq) = segment.iter().position(|&ch| ch == '=') {
+                        let key: String = segment[..eq].iter().collect();
+                        if is_sensitive_query_key(&key) {
+                            out.extend_from_slice(&segment[..=eq]);
+                            out.extend(REDACTED.chars());
+                        } else {
+                            out.extend_from_slice(segment);
+                        }
+                    } else {
+                        out.extend_from_slice(segment);
+                    }
+                    if k < query.len() {
+                        out.push('&');
+                        k += 1;
+                    }
+                }
+                if let Some(fragment) = fragment {
+                    out.extend_from_slice(fragment);
+                }
+            } else {
+                out.extend_from_slice(tail);
+            }
+            i = tail_end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn redact_prefixed_tokens(chars: &[char]) -> Vec<char> {
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "rk-",
+        "rk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "glpat-",
+        "hf_",
+        "npm_",
+        "AIza",
+        "AKIA",
+        "ASIA",
+    ];
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if has_word_boundary_before(chars, i) {
+            if let Some(prefix) = PREFIXES
+                .iter()
+                .find(|prefix| matches_ascii_word(chars, i, prefix))
+            {
+                let token_start = i + prefix.len();
+                let mut token_end = token_start;
+                while token_end < chars.len()
+                    && (chars[token_end].is_ascii_alphanumeric()
+                        || chars[token_end] == '_'
+                        || chars[token_end] == '-')
+                {
+                    token_end += 1;
+                }
+                if token_end - token_start >= 4 {
+                    out.extend(REDACTED.chars());
+                    i = token_end;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn redact_bearer_tokens(chars: &[char]) -> Vec<char> {
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if has_word_boundary_before(chars, i) && matches_ascii_word(chars, i, "bearer") {
+            let mut token_start = i + "bearer".len();
+            while token_start < chars.len()
+                && (chars[token_start] == ' ' || chars[token_start] == '\t')
+            {
+                token_start += 1;
+            }
+            if token_start > i + "bearer".len() && token_start < chars.len() {
+                let mut token_end = token_start;
+                while token_end < chars.len()
+                    && !char_is_ascii_whitespace(chars[token_end])
+                    && !matches!(
+                        chars[token_end],
+                        '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '&' | '<' | '>' | '#' | '`'
+                    )
+                {
+                    token_end += 1;
+                }
+                let token: String = chars[token_start..token_end].iter().collect();
+                if !token.is_empty() && token != REDACTED {
+                    out.extend_from_slice(&chars[i..token_start]);
+                    out.extend(REDACTED.chars());
+                    i = token_end;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+const SENSITIVE_NAMES: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "proxy_authorization",
+    "x-api-key",
+    "x_api_key",
+    "api_key",
+    "api-key",
+    "apikey",
+    "x-auth-token",
+    "auth_token",
+    "auth-token",
+    "access_token",
+    "access-token",
+    "refresh_token",
+    "refresh-token",
+    "id_token",
+    "client_secret",
+    "client-secret",
+    "api_secret",
+    "api-secret",
+    "session_token",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "key",
+    "cookie",
+    "set-cookie",
+];
+
+fn is_header_like_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    )
+}
+
+fn redact_named_secrets(chars: &[char]) -> Vec<char> {
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if has_word_boundary_before(chars, i) {
+            if let Some(name) = SENSITIVE_NAMES
+                .iter()
+                .find(|name| matches_ascii_word(chars, i, name))
+            {
+                let mut cursor = i + name.len();
+                if cursor < chars.len() && (chars[cursor] == '"' || chars[cursor] == '\'') {
+                    cursor += 1;
+                }
+                while cursor < chars.len() && (chars[cursor] == ' ' || chars[cursor] == '\t') {
+                    cursor += 1;
+                }
+                if cursor < chars.len() && (chars[cursor] == ':' || chars[cursor] == '=') {
+                    let mut value_start = cursor + 1;
+                    while value_start < chars.len()
+                        && (chars[value_start] == ' ' || chars[value_start] == '\t')
+                    {
+                        value_start += 1;
+                    }
+                    if value_start < chars.len() {
+                        let value_end = if chars[value_start] == '"' || chars[value_start] == '\'' {
+                            let quote = chars[value_start];
+                            value_start += 1;
+                            let mut end = value_start;
+                            while end < chars.len() && chars[end] != quote && chars[end] != '\n' {
+                                end += 1;
+                            }
+                            end
+                        } else {
+                            let header_like = is_header_like_name(name);
+                            let mut end = value_start;
+                            while end < chars.len() {
+                                let ch = chars[end];
+                                let stop = if header_like {
+                                    matches!(
+                                        ch,
+                                        '\r' | '\n' | ',' | ';' | '&' | '#' | '"' | '\'' | '}'
+                                    )
+                                } else {
+                                    char_is_ascii_whitespace(ch)
+                                        || matches!(ch, ',' | ';' | '&' | '#' | '"' | '\'' | '}')
+                                };
+                                if stop {
+                                    break;
+                                }
+                                end += 1;
+                            }
+                            end
+                        };
+                        let value: String = chars[value_start..value_end].iter().collect();
+                        if !value.is_empty() && value != REDACTED {
+                            out.extend_from_slice(&chars[i..value_start]);
+                            out.extend(REDACTED.chars());
+                            i = value_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Conservative classifier for provider API validation rejections of an edited
@@ -563,6 +924,79 @@ mod tests {
         ] {
             assert_eq!(sanitize_tool_arguments(payload), "{}", "{payload:?}");
         }
+    }
+
+    #[test]
+    fn snippet_redacts_common_credentials_and_preserves_diagnostics() {
+        let cases = [
+            (
+                "provider returned HTTP 429: rejected Bearer sk-live-SECRET123456 while rate limiting",
+                "SECRET123456",
+            ),
+            (
+                "provider returned HTTP 401: Authorization: Basic dXNlcjpwYXNzd29yZA==\nbad credentials",
+                "dXNlcjpwYXNzd29yZA==",
+            ),
+            (
+                "provider returned HTTP 400: invalid api key sk-proj-abc123SECRET in request",
+                "abc123SECRET",
+            ),
+            (
+                "provider returned HTTP 502: upstream https://alice:hunter2@example.com/v1?api_key=topsecret&model=x failed",
+                "hunter2",
+            ),
+            (
+                "provider returned HTTP 502: upstream https://example.com/v1?api_key=topsecret&model=x failed",
+                "topsecret",
+            ),
+            (
+                r#"provider returned HTTP 400: {"error":{"message":"rejected key","api_key":"json-secret-value"}}"#,
+                "json-secret-value",
+            ),
+        ];
+        for (body, secret) in cases {
+            let redacted = snippet(body);
+            assert!(!redacted.contains(secret), "{body:?} => {redacted}");
+            assert!(redacted.contains("provider returned HTTP"), "{redacted}");
+        }
+
+        let redacted = snippet(cases[3].0);
+        assert!(redacted.contains("https://"), "{redacted}");
+        assert!(redacted.contains("example.com"), "{redacted}");
+        assert!(redacted.contains("model=x"), "{redacted}");
+    }
+
+    #[test]
+    fn redaction_is_idempotent() {
+        let once = redact_credentials("Authorization: Bearer sk-secret1234; status 429");
+        assert_eq!(once, "Authorization: [REDACTED]; status 429");
+        assert_eq!(redact_credentials(&once), once);
+    }
+
+    #[tokio::test]
+    async fn stream_error_description_redacts_credentials() {
+        let message = describe_stream_error(StreamError::Other(
+            "upstream echoed Bearer sk-live-SECRET123456".to_string(),
+        ))
+        .await;
+        assert!(message.starts_with("provider stream error:"), "{message}");
+        assert!(!message.contains("SECRET123456"), "{message}");
+    }
+
+    #[test]
+    fn redaction_preserves_error_classifiers_and_ordinary_messages() {
+        let overflow = snippet(
+            "maximum context length is 8192 tokens; auth header Authorization: Bearer sk-secret1234",
+        );
+        assert!(is_provider_context_overflow(&overflow), "{overflow}");
+        assert!(!overflow.contains("sk-secret1234"), "{overflow}");
+
+        let rejection = snippet("invalid message: api_key=sk-secret1234");
+        assert!(is_provider_context_rejection(&rejection), "{rejection}");
+        assert!(!rejection.contains("sk-secret1234"), "{rejection}");
+
+        let ordinary = snippet("The model exploded");
+        assert_eq!(ordinary, "The model exploded");
     }
 
     #[test]

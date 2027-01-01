@@ -26,6 +26,7 @@ pub mod sandbox;
 pub mod session;
 pub mod sessions;
 pub mod skills;
+mod state_file;
 mod stream_collector;
 pub mod subagent;
 #[cfg(test)]

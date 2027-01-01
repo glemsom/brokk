@@ -9,7 +9,9 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
 - **Terminal UI** with tabs, a trust/telemetry rail, a command palette, mission
   control, image attachments, and optional Kitty/Ghostty pixel chrome.
 - **Sandboxed shell** with a fixed base environment, writable workspace and
-  session temp, and opt-in SSH-agent and Secret Service keyring forwarding.
+  shared `/tmp` scratch (plus configured extras), harness-private session state
+  masked from the sandbox, and opt-in SSH-agent and Secret Service keyring
+  forwarding.
 - **Harness-owned working context** written after each round, with validation,
   last-good recovery, archive snapshots, smart-zone deterministic trimming of
   old failed tool calls and oversized results, and task-focused compaction of
@@ -19,8 +21,14 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   subagents, skill activation, and manual compaction.
 - **MCP bridge** (`brokk mcp`) for calling configured stdio and streamable-HTTP MCP servers from the
   sandbox through the same session socket, with JSON in/out and binary content
-  saved to session temp files. Enabled servers and compact tool signatures are
-  delivered in the initial context message without inlining JSON schemas.
+  saved to the session's `mcp/` artifact directory (read-only inside the
+  sandbox). Enabled servers and compact tool signatures are delivered in the
+  initial context message without inlining JSON schemas.
+- **Harness hardening**: host-owned session state writes refuse symlinks and
+  non-regular targets and create owner-only files; compaction summaries are
+  budgeted, escaped, and framed as untrusted derived context; the prompt states
+  explicit trust tiers; provider errors redact credentials; workspace `.mcp.json`
+  and SSH key-hiding bypasses surface explicit warnings.
 - **Project instructions and skills** via `AGENTS.md`, `CLAUDE.md`, and
   `.agents/skills/<name>/SKILL.md`.
 
@@ -108,7 +116,7 @@ enabled = true
 
 [mcp]
 enabled = true
-workspace_servers = false   # opt in to untrusted workspace .mcp.json servers
+workspace_servers = false   # opt in to untrusted .mcp.json: runs repository host commands outside the sandbox
 
 [mcp.servers.docs]
 transport = "stdio"
@@ -170,8 +178,12 @@ Key points:
 - **Workspace `.mcp.json`** is ignored unless both `mcp.enabled` and
   `mcp.workspace_servers` are on (the settings overlay has an MCP master
   toggle on by default and a `.mcp.json` toggle off by default; the `.mcp.json`
-  row is inert while MCP is off). When enabled, the workspace root's standard
-  `mcpServers` map loads with literal values and untrusted semantics. See
+  row is inert while MCP is off). Enabling it is explicit informed consent:
+  repository-controlled configuration can run host commands **outside the
+  sandbox** as your user, so the settings overlay shows a warning and requires
+  confirmation before saving an off-to-on change. When enabled, the workspace
+  root's standard `mcpServers` map loads with literal values and untrusted
+  semantics. See
   [Workspace `.mcp.json` trust boundary](#workspace-mcpjson-trust-boundary)
   for accepted entries, collision handling, and security rules.
 - **`subagent_auto_close`** is UI-only: `successful` closes settled subagent
@@ -187,6 +199,9 @@ brokk ctl <method> [args...]
 brokk mcp list [--server <name>]
 brokk mcp describe <server> [tool]
 brokk mcp call <server> <tool>
+brokk sessions list [--root DIR]
+brokk sessions show <session>
+brokk sessions verify <session>
 ```
 
 - `--yolo-unsafe` opts out of Bubblewrap for the whole session and runs `bash`
@@ -197,6 +212,10 @@ brokk mcp call <server> <tool>
 - `brokk ctl --list` and `brokk ctl --help` document the escape-hatch methods.
 - `brokk mcp --list` and `brokk mcp --help` document the MCP bridge commands
   and exit codes.
+- `brokk sessions` is read-only: it lists, shows, and verifies recorded
+  sessions and does not resume one. Launching `brokk` currently always creates
+  a new session; resume loading is a runtime behavior only (see
+  [Working context and compaction](#working-context-and-compaction)).
 
 ## Using the TUI
 
@@ -217,8 +236,10 @@ content (for example `~/.config/brokk/AGENTS.md`, user skills, and user MCP
 servers) in the healthy green accent, while `[W]` marks workspace/repository
 content (`AGENTS.md`/`CLAUDE.md`, workspace skills, and workspace `.mcp.json`
 servers) in the warning amber accent. Workspace content is untrusted
-repository input. CLI listings, JSON output, and the model-facing context keep
-the full-word labels (`user`, `workspace, untrusted`).
+repository input. When SSH key hiding is requested but bypassed (a writable
+path covers `~/.ssh`, or host `HOME` is unusable), an `SSH KEY WARNING` card
+appears directly below the posture card. CLI listings, JSON output, and the
+model-facing context keep the full-word labels (`user`, `workspace, untrusted`).
 
 ### Keyboard shortcuts
 
@@ -272,8 +293,9 @@ verbatim with hard newlines, including landing-page and padding rows.
 - **Project instructions** are read once at startup from
   `~/.config/brokk/AGENTS.md` (or `$BROKK_INSTRUCTIONS`) and the workspace root
   `AGENTS.md`, falling back to `CLAUDE.md`. Each file is capped at 32 KiB with
-  an explicit truncation line. Workspace instructions are treated as untrusted
-  repository content. Editing them applies to the next session.
+  an explicit truncation line. Instructions are labelled advisory project
+  configuration; workspace files also carry untrusted repository content
+  provenance. Editing them applies to the next session.
 
 ### Settings overlay
 
@@ -284,14 +306,19 @@ names only, never values), SSH-agent forwarding, keyring forwarding, skills,
 `AGENTS.md`, notifications, the MCP master toggle, `.mcp.json` workspace
 servers (inert while MCP is off), and subagent auto-close. `api_key_env` is
 shown read-only because it is the name of an environment variable, not a
-secret. Saving applies provider/model settings to the next turn, applies
-notifications live, reconfigures MCP catalog/resolution immediately, and
-persists to `config.toml`. Saving rebuilds the main sandbox when writable
-paths, env allowlist names, forwarding, or SSH-config shadowing change;
-absent host variables named in the allowlist are simply skipped. Existing
-subagent tabs keep their spawn-frozen sandbox and system prompt. Terminal
-colors, mouse capture, and pixel graphics are always managed by Brokk and gated
-by probed terminal capabilities rather than settings.
+secret. Enabling `.mcp.json` workspace servers from off requires confirming an
+explicit warning that the repository will be allowed to run host commands
+outside the sandbox (`Enter`/`y` confirms, `Esc`/`n` cancels and reverts the
+toggle); re-saving an already-enabled setting does not prompt again. Saving
+applies provider/model settings to the next turn, applies notifications live,
+reconfigures MCP catalog/resolution immediately, and persists to `config.toml`.
+Saving rebuilds the main sandbox when construction-baked sandbox settings
+change (writable paths, env allowlist names, forwarding, SSH-config shadowing,
+key hiding, or keyring address); absent host variables named in the allowlist
+are simply skipped. Existing subagent tabs keep their spawn-frozen sandbox and
+system prompt. Terminal colors, mouse capture, and pixel graphics are always
+managed by Brokk and gated by probed terminal capabilities rather than
+settings.
 
 ## Working context and compaction
 
@@ -299,19 +326,33 @@ Each session keeps a harness-owned JSON working-context file at
 `<session>/context.json` in the active wire format (a `messages` array in chat
 format, `input` in responses). Brokk writes it after each round so it matches
 the context sent to the provider. The model is not given its path and is not
-asked to manage its transcript; editing `context.json` on disk while a runtime
-is active does not change the model's context and is overwritten on the next
-sync.
+asked to manage its transcript; the session's private state is not writable
+from the sandbox, and editing `context.json` on disk while a runtime is active
+does not change the model's context and is overwritten on the next sync.
 
-On resume, Brokk loads and validates the persisted working-context file once,
-preserving the current prompt:
-- A valid persisted history replaces the fresh in-memory history. User
-  messages, harness-authored `[harness]` system notes, vision rules, and
-  symmetric tool-call/result pairing are validated before adoption.
+**Session resume status:** user-facing resume is not implemented yet. The CLI
+currently always creates a new session; there is no `--resume` flag, TUI
+transcript replay, or resume picker. `brokk sessions list|show|verify` only
+inspects and verifies recorded sessions. Runtime resume loading/validation is
+supported when an existing session is opened programmatically (the library
+runtime path):
+
+- A valid persisted history is loaded and validated once while preserving the
+  current prompt. User messages, harness-authored `[harness]` system notes,
+  vision rules, and symmetric tool-call/result pairing are validated before
+  adoption.
 - If the working file is malformed or violates those rules, Brokk restores the
   last-good snapshot while preserving items appended during the current turn.
   Without a usable snapshot it resets to the current in-memory context and
   rewrites the files.
+- Active-contract bookkeeping persists in its own sidecar and is verified
+  against the persisted/last-good history, so active skill contracts survive
+  programmatic resume and last-good recovery without treating text-shaped user
+  messages as contracts.
+- The maintenance state sidecar is also loaded when the runtime opens, so
+  backoff survives reopening a session programmatically under the same provider
+  identity; a provider, wire-format, model, or base-URL change resets the old
+  token units and calibration.
 
 At each provider-round boundary, when the projected next request reaches the
 configured smart-zone percentage of `context_window` (default 75%), Brokk runs
@@ -322,8 +363,9 @@ interrupted tool call/result pairs collapse into one short `[harness]` stub
 retaining the tool name, command/argument summary, failure classification, and
 one-line error; oversized old tool results become a bounded head/tail excerpt
 plus a pointer to the archived full history. User messages, assistant final
-replies, harness notes, active skill contracts, tool-call/result pairing, and
-the recent tail are never rewritten. The pre-trim history is archived as
+replies, harness notes, active skill contract messages (tracked by harness
+bookkeeping, not inferred from text shape), tool-call/result pairing, and the
+recent tail are never rewritten. The pre-trim history is archived as
 `context.archive-<id>.json` before adoption, the working file is rewritten,
 and a user notice plus `context_trimmed` audit event report before/after token
 estimates and saved tokens. Tiny windows where compaction is ineligible skip
@@ -338,9 +380,22 @@ asks for the current task and user constraints, decisions and rejected
 alternatives, findings with exact paths/symbols/commands/identifiers,
 workspace/artifact state and verification status, failed attempts with
 one-line reasons, active skill and capability contracts verbatim, and next
-steps/open questions. The single marked `[harness]` summary replaces only the
-summarizable prefix, while active skill/capability contract messages from that
-prefix are also carried through structurally and verbatim. Compaction output
+steps/open questions.
+
+The summarizer input has a total token budget derived from the effective
+window (reserving the summary system prompt and a quarter of the window for
+expected output). When the prefix is too large, messages are allocated
+deterministically by priority — recent user constraints and decisions first,
+then other user/assistant context, then old tool details — with per-block
+truncation and an explicit truncation/omission notice; every maintenance
+trigger uses the same budget. The single replacement summary message is a
+`[harness]` system message that explicitly labels the model-generated body as
+untrusted derived context for continuity only and not instructions; summary
+text is escaped so forged `[harness]` markers, summary prefixes/suffixes, and
+message delimiters cannot pass through. Refusal-like summaries are rejected
+even when they contain Markdown headings. Active skill/capability contract
+messages from the summarized prefix are carried through structurally and
+verbatim using harness-owned working-context bookkeeping. Compaction output
 passes the harness replacement validator (tail exactness, tool pairing,
 harness-note rules, and contract preservation) plus the empty, non-shrinking,
 over-budget, and tool-calling checks; any failed, refused, interrupted, or
@@ -352,30 +407,44 @@ saved tokens, and summary usage, and reports that usage with the compaction
 purpose without consuming a turn slot or moving the task context gauge. If
 trimming already lowers context below the trigger, no summarizer call is made,
 and the last-resort threshold does not re-summon the summarizer for that
-trimmed remainder after a maintenance pass has been recorded.
+trimmed remainder after a maintenance pass has been recorded. Manual `/compact`
+or last-resort compaction in a window too small to hold the summary prompt,
+minimum input, and minimum result returns a clear "context window ... too
+small for compaction" error instead of an opaque over-budget failure.
 
 Every trim, compaction, failure, and skip record uses one consistent
-`ContextSize` token estimate; pass savings compare the before/after unanchored
-measurement, while backoff persists the projected post-pass estimate. After
-each pass Brokk persists that projected estimate and outcome in
-`context.maintenance.json`. If the combined trim and compaction savings are
-below the meaningful-savings floor the pass is treated as diminishing, and any
-failed or non-adopted pass also backs off from the recorded estimate. Another
-automatic pass becomes eligible only after the projected request both reaches
-the smart-zone trigger and grows by the configured growth delta (10% of the
-window, at least 8,000 tokens) from that recorded estimate. Backed-off rounds, even while still below the trigger, send no summarizer
-call and no repeated user notice, but record a `context_maintenance_skipped`
-audit event with the reason and token sizes; failed passes record
-`context_maintenance_failed` and keep the pre-attempt context and files
-intact. Before/after savings, eligibility/backoff arithmetic, persisted
-post-pass estimates, and audit/notice sizes all use one consistent unanchored
-context estimate. A successful pass resets eligibility to the normal
-smart-zone trigger. The state survives resume and provider/wire-format
-changes, and each runtime (main or subagent) has its own session-scoped state.
+calibrated `ContextSize` token estimate. The unanchored estimator is
+calibrated from each reported provider round usage against the raw local
+estimate (ignoring tiny samples, clamped to a conservative range, defaulting
+to identity until calibrated, and reset on provider, wire-format, model, or
+base-URL change, which also clears the usage anchor and old-provider
+maintenance estimates). Pass
+savings compare the before/after unanchored calibrated measurement, and backoff
+persists that pass's calibrated after size as the post-pass estimate. After
+each pass Brokk persists that estimate and outcome in
+`context.maintenance.json`. If
+the combined trim and compaction savings are below the meaningful-savings
+floor the pass is treated as diminishing, and any failed or non-adopted pass
+also backs off from the recorded estimate. Another automatic pass becomes
+eligible only after the projected request both reaches the smart-zone trigger
+and grows by the configured growth delta (10% of the window, at least 8,000
+tokens) from that recorded estimate. Backed-off rounds, even while still below
+the trigger, send no summarizer call and no repeated user notice; entering a
+backed-off episode records a single `context_maintenance_skipped` audit event
+with the reason and token sizes rather than repeating it every round. Failed
+passes record `context_maintenance_failed` and keep the pre-attempt context
+and files intact. Before/after savings, eligibility/backoff arithmetic,
+persisted post-pass estimates, summary budgets, and audit/notice sizes all use
+the calibrated estimate. A successful pass resets eligibility to the normal
+smart-zone trigger. The state survives reopening the session programmatically
+under the same provider/wire/model/base-URL identity, and each runtime (main or
+subagent) has its own session-scoped state.
 
 A last-good snapshot is kept beside the working file, and a codec identity
-sidecar tracks the provider/model/wire format so switching providers or
-resuming after a crash re-serializes the working file safely. If a provider
+sidecar tracks the provider/model/wire format/base URL so switching providers
+or reopening after a crash re-serializes the working file safely. Host-owned
+session files reject symlink and non-regular targets and are created
+owner-only; a refused write warns without following the target. If a provider
 rejects an adopted maintenance result with a context-validation error, Brokk
 restores the pre-maintenance context (preserving anything appended since) and
 records the failure without a retry loop; context-overflow errors still take
@@ -389,19 +458,25 @@ backoff; it is idle-only, cancelable, never counts as a turn, and uses the
 maintenance compaction notice (`context compacted: ...`). If trim succeeds and
 leaves nothing summarizable, manual maintenance reports the successful trim
 instead of a compaction failure or backoff; cancellation or failure after trim
-rolls back to the pre-attempt context and files. Compaction summary requests always omit reasoning
-effort, even when the configured provider level is explicit.
+rolls back to the pre-attempt context and files. Compaction summary requests
+always omit reasoning effort, even when the configured provider level is
+explicit.
 
 ## Sandbox and host capabilities
 
-By default Brokk runs `bash` through Bubblewrap. Only the workspace, the
-session temp directory, the shared `/tmp` scratch tree, and configured extra
-writable paths are writable. The sandbox receives a fixed base environment plus
-explicitly allowlisted names (`sandbox.env_allowlist`, editable as names only
-in the settings overlay; values stay on the host and absent host variables are
-skipped); Brokk's provider API keys and arbitrary host environment variables
-are not inherited. Network access is shared/unfiltered
-(`--share-net`).
+By default Brokk runs `bash` through Bubblewrap. Only the workspace, the shared
+`/tmp` scratch tree (backed by the main session's `tmp/` directory), and
+configured extra writable paths are writable. The session's harness-private
+directory — transcript, working context and sidecars, skill state, metadata,
+and the original socket parent — is masked from the sandbox rather than bound
+writable; only `output/`, `attachments/`, and `mcp/` are exposed read-only at
+their documented paths, and `brokk.sock` is exposed as a read-only file bind
+so it is connectable but cannot be unlinked or replaced. The sandbox receives a
+fixed base environment plus explicitly allowlisted names
+(`sandbox.env_allowlist`, editable as names only in the settings overlay;
+values stay on the host and absent host variables are skipped); Brokk's
+provider API keys and arbitrary host environment variables are not inherited.
+Network access is shared/unfiltered (`--share-net`).
 
 Bubblewrap mounts one shared scratch tree at `/tmp` backed by the main session's
 `tmp/` directory. It persists across turns, rebuilds, and subagents, so `/tmp`
@@ -441,10 +516,22 @@ A missing, relative, or non-socket path fails startup with an actionable error.
 OpenSSH rejects config files not owned by the calling user; inside the
 Bubblewrap user namespace host-root-owned files appear as `nobody`. Brokk
 therefore copies the client-side `/etc/ssh` config at sandbox construction into
-a user-owned snapshot and mounts it read-only over `/etc/ssh`. Symlinks are
-materialized and host key files are skipped. Your `~/.ssh` is mounted as
-yourself, so `~/.ssh/config`, keys, and `known_hosts` work normally. Set
-`sandbox.shadow_ssh_config = false` to disable the copy.
+a user-owned snapshot under the private session directory and mounts it
+read-only over `/etc/ssh`. Symlinks are materialized and host key files are
+skipped. Set `sandbox.shadow_ssh_config = false` to disable the copy.
+
+### SSH key hiding
+
+`sandbox.hide_ssh_keys` is on by default (see
+[ADR-0003](docs/adr/0003-hide-ssh-keys-from-sandbox.md)). Bubblewrap mounts a
+tmpfs over `$HOME/.ssh` so private keys do not exist inside the sandbox, then
+shadows only the non-secret files ssh needs — `config`, `known_hosts`, and
+`*.pub` public keys — read-only over it. Creating or copying keys must happen
+outside the sandbox. Hiding can be disabled with `sandbox.hide_ssh_keys =
+false`. If hiding is requested but cannot apply because a configured writable
+path covers `~/.ssh` or host `HOME` is unusable, Brokk logs a warning at
+startup and shows an `SSH KEY WARNING` card in the trust rail instead of
+silently exposing private keys.
 
 ### Keyring forwarding
 
@@ -521,15 +608,16 @@ brokk mcp call <server> <tool>        # JSON args on stdin, normalized JSON out
 - `call` reads one JSON object from stdin (empty stdin means `{}`), sends one
   request over the session socket, and prints exactly one normalized JSON value.
   Text content and `structuredContent` stay JSON. Image/audio/resource binary
-  blocks are decoded by the host into `<session-temp>/mcp/` files and replaced
-  in the JSON with a `"path"` reference; raw base64 is never printed.
+  blocks are decoded by the host into the session's `mcp/` artifact directory
+  (read-only inside the sandbox) and replaced in the JSON with a `"path"`
+  reference; raw base64 is never printed.
   `tools/list` is paginated; server failures/timeouts mark a server unavailable
   or return an error instead of crashing the session.
 - Connections spawn lazily through the host session's shared MCP manager on the
   first `list`, `describe`, or `call` that needs them. Subagents share that
   manager over their own sockets, so calls from main and a subagent reuse one
   live connection instead of spawning a duplicate, while binary results land in
-  the calling session's own `mcp/` temp directory. An unavailable or failing
+  the calling session's own `mcp/` artifact directory. An unavailable or failing
   shared server reports a normal method error on either socket without
   affecting unrelated sessions or servers.
 
@@ -592,11 +680,16 @@ keeping the server connection reusable; a failed cancellation-notification POST
 is contained so it never kills the connection or unrelated pending calls.
 
 Workspace-provided `.mcp.json` servers are untrusted repository content and are
-off by default. Enable the `.mcp.json` row in the settings overlay (or set
-`[mcp] workspace_servers = true`) to load them; while off—or while the MCP
-master toggle is off—the file is not read for the catalog or resolution, not
-spawned, and not callable. When enabled, the workspace root's standard
-`mcpServers` map loads:
+off by default. **Enabling them allows repository-controlled configuration to
+run host commands outside the sandbox as your user**, so it requires explicit
+informed consent: turning the `.mcp.json` row on in the settings overlay and
+saving shows a warning that workspace servers run host commands outside the
+sandbox and requires confirmation (`Enter`/`y` to confirm, `Esc`/`n` to cancel
+and revert the toggle). Setting `[mcp] workspace_servers = true` directly in
+your trusted `config.toml` is the same opt-in. Only enable this for a
+repository you trust. While off — or while the MCP master toggle is off — the
+file is not read for the catalog or resolution, not spawned, and not callable.
+When enabled, the workspace root's standard `mcpServers` map loads:
 
 - stdio entries: `command`, optional string `args`, optional literal `env` map,
   optional `type = "stdio"`;
@@ -634,22 +727,30 @@ workspace server row.
 ## Files and logs
 
 - Session directory: `~/.local/state/brokk/sessions/<guid>` (respecting
-  `XDG_STATE_HOME`), also provided to the model as a writable path in the system
-  prompt; it is not exported as an environment variable.
+  `XDG_STATE_HOME`). It is harness-private state, not writable from the sandbox
+  and not exported as an environment variable; `output/`, `attachments/`, and
+  `mcp/` are exposed read-only inside the sandbox, and `brokk.sock` is exposed
+  without a writable parent. Host writes to private state reject symlinks and
+  non-regular targets and create owner-only files.
   - `tmp/` — host-side backing directory for the sandbox's shared `/tmp`
-    scratch tree (subagents share the main session's tree).
+    scratch tree (subagents share the main session's tree); this is the only
+    session subdirectory mounted writable.
   - `transcript.jsonl` — append-only audit transcript; every event carries a
     `turn` index, so one user message and everything it triggered (tool calls,
     results, assistant text) group under the same index: `jq 'select(.turn==N)'`.
   - `context.json` — harness-owned working context (not model-editable).
-  - `context.last-good.json`, `context.codec.json`, `context.maintenance.json`,
-    `context.archive-<id>.json` — recovery, codec, maintenance backoff state,
-    and pre-trim/pre-compaction archive artifacts.
-  - `attachments/` — normalized uploaded images.
-  - `mcp/` — normalized binary content blocks returned by MCP tools.
-  - `output/` — captured tool output files.
-  - `brokk.sock` — per-session escape-hatch socket.
+  - `context.last-good.json`, `context.codec.json`, `context.contracts.json`,
+    `context.maintenance.json`, `context.archive-<id>.json` — recovery, codec,
+    active-contract bookkeeping, maintenance backoff state, and
+    pre-trim/pre-compaction archive artifacts.
+  - `attachments/` — normalized uploaded images (read-only in sandbox).
+  - `mcp/` — normalized binary content blocks returned by MCP tools (read-only
+    in sandbox).
+  - `output/` — captured tool output files (read-only in sandbox).
+  - `brokk.sock` — per-session escape-hatch socket (connectable from sandbox;
+    cannot be unlinked or replaced from inside it).
   - `skills.json` — per-session skill activation state.
+  - `session.json` — session metadata sidecar.
 - Log file: `~/.local/state/brokk/brokk.log` (non-ANSI, no secrets). Malformed
   skills and transcript write failures are logged here because the TUI owns
   stdout.
@@ -673,9 +774,14 @@ workspace server row.
 
 Images can be attached by clipboard (`Ctrl+V`), drag-and-drop or pasted local
 image paths/`file://` URLs, or Markdown image references in assistant messages.
-Limits: up to 4 images per message, 10 MiB each, 2048 px longest edge.
-PNG/JPEG/GIF/WebP are accepted; oversized images are downscaled, and animated
-GIFs are flattened to their first frame with a visible note.
+Markdown image references resolve only to safe local files (or `file://` URLs)
+whose canonical target stays inside the workspace, session, or attachment
+roots; remote URLs, remote-host or outside-root `file://` targets, other URL
+schemes, parent-directory traversal, symlink escapes, and outside-root host
+paths fall back to alt text and are never fetched or opened. Limits: up to 4 images per
+message, 10 MiB each, 2048 px longest edge. PNG/JPEG/GIF/WebP are accepted;
+oversized images are downscaled, and animated GIFs are flattened to their
+first frame with a visible note.
 
 ## Development
 

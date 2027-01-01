@@ -133,7 +133,14 @@ async fn a_subagent_tmp_is_the_main_sessions_scratch_dir() {
 
     let sandbox = harness.manager.sandbox(&spawned.id).unwrap();
     assert_eq!(sandbox.tmp_source(), expected);
-    assert_eq!(sandbox.writable().session_tmp, spawned.session_dir);
+    assert_eq!(sandbox.layout().private_dir(), spawned.session_dir);
+    assert_eq!(sandbox.layout().scratch(), expected);
+    assert!(!sandbox
+        .writable()
+        .writable_mounts()
+        .iter()
+        .any(|mount| mount.source.starts_with(&spawned.session_dir)
+            || mount.target.starts_with(&spawned.session_dir)));
 }
 
 #[tokio::test]
@@ -198,11 +205,12 @@ async fn main_and_subagent_have_distinct_tmpdir_env_under_one_shared_tmp_source(
 
     let shared = harness.parent_session_dir.join(TMP_DIR_NAME);
     let main_config = harness.config.read().unwrap().clone();
+    let main_layout =
+        crate::session::SessionLayout::new(&harness.parent_session_dir).with_scratch(&shared);
     let main_sandbox = Sandbox::with_brokk_exe(
         &main_config,
         &harness.workspace,
-        &harness.parent_session_dir,
-        &shared,
+        &main_layout,
         Posture::Bubblewrap,
         &std::env::current_exe().unwrap(),
     )
@@ -1099,8 +1107,7 @@ async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_h
     let parent_sandbox = Sandbox::with_brokk_exe(
         &parent_config,
         &workspace,
-        parent_session.dir(),
-        parent_session.tmp_dir().as_path(),
+        parent_session.layout(),
         Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )
@@ -1190,8 +1197,7 @@ async fn each_subagent_runtime_has_its_own_working_context_file() {
     let parent_sandbox = Sandbox::with_brokk_exe(
         &parent_config,
         &harness.workspace,
-        parent_session.dir(),
-        parent_session.tmp_dir().as_path(),
+        parent_session.layout(),
         Posture::Unsafe,
         &std::env::current_exe().unwrap(),
     )

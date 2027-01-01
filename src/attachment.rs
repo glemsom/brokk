@@ -4,7 +4,7 @@
 //! Contract: `docs/architecture.md` — attachment.rs section.
 
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
 use image::codecs::gif::GifDecoder;
@@ -265,7 +265,7 @@ pub fn store(
     .map_err(|error| format!("could not read the normalized image: {error}"))?;
 
     let dir = attachments_dir(session);
-    std::fs::create_dir_all(&dir)
+    crate::state_file::ensure_private_dir(&dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
 
     let id = Uuid::now_v7().to_string();
@@ -276,7 +276,7 @@ pub fn store(
     if !path.starts_with(&dir) {
         return Err("refusing to write an attachment outside the session".to_string());
     }
-    std::fs::write(&path, &bytes)
+    crate::state_file::atomic_write(&path, &bytes)
         .map_err(|error| format!("could not store attachment {}: {error}", path.display()))?;
 
     Ok(Attachment {
@@ -316,13 +316,21 @@ pub fn store_path(
     store(session, &data, mime, origin)
 }
 
-/// Resolves a markdown image target to a safe local image path.
+/// Resolves a markdown image target to a safe local image path inside
+/// `allowed_roots`.
 ///
-/// Only plain local paths (relative to `base`) and `file://` URLs are accepted.
-/// `http(s)` and other schemes return `None`, so markdown can never trigger a
-/// network fetch. Control characters, missing files, directories, and
-/// unsupported extensions also return `None`; callers fall back to alt text.
-pub fn resolve_local_image_path(raw: &str, base: &Path) -> Option<PathBuf> {
+/// Relative plain paths resolve against `base` (normally the workspace).
+/// Absolute local paths and `file://` URLs are accepted only when their
+/// canonical target stays inside an allowed workspace, session, or attachment
+/// root. Other URL schemes (including remote `http(s)`), parent-directory
+/// traversal, symlink escapes, missing files, directories, control characters,
+/// and unsupported extensions return `None`, so markdown can never trigger a
+/// network fetch or read arbitrary host files; callers fall back to alt text.
+pub fn resolve_local_image_path(
+    raw: &str,
+    base: &Path,
+    allowed_roots: &[PathBuf],
+) -> Option<PathBuf> {
     let raw = raw.trim();
     let raw = raw
         .strip_prefix('<')
@@ -332,20 +340,35 @@ pub fn resolve_local_image_path(raw: &str, base: &Path) -> Option<PathBuf> {
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
-    let path = if raw.starts_with("file://") {
-        Url::parse(raw).ok()?.to_file_path().ok()?
-    } else if Url::parse(raw).is_ok() {
-        // Remote URLs are never fetched.
+    let path = if let Ok(url) = Url::parse(raw) {
+        if url.scheme() != "file" {
+            return None;
+        }
+        url.to_file_path().ok()?
+    } else {
+        let raw_path = Path::new(raw);
+        if raw_path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return None;
+        }
+        if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            base.join(raw_path)
+        }
+    };
+    let resolved = std::fs::canonicalize(&path).ok()?;
+    if !resolved.is_file() || !is_supported_image_path(&resolved) {
         return None;
-    } else {
-        PathBuf::from(raw)
-    };
-    let path = if path.is_absolute() {
-        path
-    } else {
-        base.join(path)
-    };
-    (path.is_file() && is_supported_image_path(&path)).then_some(path)
+    }
+    let within_allowed = allowed_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .ok()
+            .is_some_and(|canonical_root| resolved.starts_with(canonical_root))
+    });
+    within_allowed.then_some(resolved)
 }
 
 /// A normalized drag/drop payload extracted from a paste event.
@@ -752,6 +775,32 @@ mod tests {
     }
 
     #[test]
+    fn stored_attachments_are_owner_only_and_symlinked_roots_are_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let attachment = store(&session, &png(4, 4), None, AttachmentOrigin::Paste).unwrap();
+        let mode = std::fs::symlink_metadata(&attachment.path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::remove_dir_all(attachments_dir(&session)).unwrap();
+        symlink(&outside, attachments_dir(&session)).unwrap();
+        let error = store(&session, &png(4, 4), None, AttachmentOrigin::Paste).unwrap_err();
+        assert!(
+            error.contains("symlink") || error.contains("refusing"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[test]
     fn rejects_oversized_input_before_decoding() {
         let (_root, session) = session();
         let data = vec![0u8; MAX_ATTACHMENT_BYTES as usize + 1];
@@ -978,31 +1027,140 @@ mod tests {
         assert!(explicit.paths.is_empty());
     }
 
+    fn canonical(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap()
+    }
+
     #[test]
-    fn resolves_safe_local_markdown_names_and_rejects_remote_or_unsafe_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("diagram.png");
-        std::fs::write(&file, b"png").unwrap();
+    fn resolves_markdown_images_only_within_allowed_roots() {
+        let outer = tempfile::tempdir().unwrap();
+        let workspace = outer.path().join("workspace");
+        let session = Session::create_in(&outer.path().join("sessions")).unwrap();
+        let session_dir = session.dir().to_path_buf();
+        let attachments = attachments_dir(&session);
+        let output = session_dir.join("output");
+        let mcp = session_dir.join("mcp");
+        let outside = outer.path().join("outside");
+        for dir in [
+            &workspace,
+            &session_dir,
+            &attachments,
+            &output,
+            &mcp,
+            &outside,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let workspace_image = workspace.join("diagram.png");
+        let nested_dir = workspace.join("nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let nested_image = nested_dir.join("chart.png");
+        let output_image = output.join("out.png");
+        let mcp_image = mcp.join("blob.png");
+        let attachment_image = attachments.join("attached.png");
+        let outside_image = outside.join("secret.png");
+        for file in [
+            &workspace_image,
+            &nested_image,
+            &output_image,
+            &mcp_image,
+            &attachment_image,
+            &outside_image,
+        ] {
+            std::fs::write(file, b"png").unwrap();
+        }
+        let roots = vec![workspace.clone(), session_dir.clone(), attachments.clone()];
 
         assert_eq!(
-            resolve_local_image_path("diagram.png", dir.path()),
-            Some(file.clone())
+            resolve_local_image_path("diagram.png", &workspace, &roots),
+            Some(canonical(&workspace_image))
         );
         assert_eq!(
-            resolve_local_image_path(&format!("file://{}", file.display()), dir.path()),
-            Some(file)
+            resolve_local_image_path("nested/chart.png", &workspace, &roots),
+            Some(canonical(&nested_image))
+        );
+        assert_eq!(
+            resolve_local_image_path(workspace_image.to_str().unwrap(), &workspace, &roots),
+            Some(canonical(&workspace_image))
+        );
+        assert_eq!(
+            resolve_local_image_path(output_image.to_str().unwrap(), &workspace, &roots),
+            Some(canonical(&output_image)),
+            "session output artifacts remain readable"
+        );
+        assert_eq!(
+            resolve_local_image_path(mcp_image.to_str().unwrap(), &workspace, &roots),
+            Some(canonical(&mcp_image)),
+            "session MCP artifacts remain readable"
+        );
+        assert_eq!(
+            resolve_local_image_path(attachment_image.to_str().unwrap(), &workspace, &roots),
+            Some(canonical(&attachment_image)),
+            "attachment artifacts remain readable"
+        );
+
+        assert!(
+            resolve_local_image_path(outside_image.to_str().unwrap(), &workspace, &roots).is_none(),
+            "absolute host paths outside allowed roots are rejected"
         );
         assert!(
-            resolve_local_image_path("https://example.com/x.png", dir.path()).is_none(),
+            resolve_local_image_path("../outside/secret.png", &workspace, &roots).is_none(),
+            "parent traversal is rejected"
+        );
+        assert!(
+            resolve_local_image_path("nested/../../outside/secret.png", &workspace, &roots)
+                .is_none(),
+            "nested parent traversal is rejected"
+        );
+        assert_eq!(
+            resolve_local_image_path(
+                &format!("file://{}", workspace_image.display()),
+                &workspace,
+                &roots
+            ),
+            Some(canonical(&workspace_image)),
+            "file URLs inside an allowed root are accepted"
+        );
+        assert!(
+            resolve_local_image_path(
+                &format!("file://{}", outside_image.display()),
+                &workspace,
+                &roots
+            )
+            .is_none(),
+            "file URLs outside allowed roots are rejected"
+        );
+        assert!(
+            resolve_local_image_path(
+                &format!("file://remote-host{}", workspace_image.display()),
+                &workspace,
+                &roots
+            )
+            .is_none(),
+            "file URLs with a remote host are rejected"
+        );
+        assert!(
+            resolve_local_image_path("https://example.com/x.png", &workspace, &roots).is_none(),
             "remote images are never fetched"
         );
         assert!(
-            resolve_local_image_path("javascript:alert(1)", dir.path()).is_none(),
+            resolve_local_image_path("javascript:alert(1)", &workspace, &roots).is_none(),
             "unsafe schemes are rejected"
         );
-        assert!(resolve_local_image_path("missing.png", dir.path()).is_none());
-        std::fs::write(dir.path().join("notes.txt"), b"text").unwrap();
-        assert!(resolve_local_image_path("notes.txt", dir.path()).is_none());
+        assert!(resolve_local_image_path("missing.png", &workspace, &roots).is_none());
+        std::fs::write(workspace.join("notes.txt"), b"text").unwrap();
+        assert!(resolve_local_image_path("notes.txt", &workspace, &roots).is_none());
+
+        std::os::unix::fs::symlink(&outside_image, workspace.join("escape.png")).unwrap();
+        assert!(
+            resolve_local_image_path("escape.png", &workspace, &roots).is_none(),
+            "symlink escapes outside allowed roots are rejected"
+        );
+        std::os::unix::fs::symlink(&outside, workspace.join("linked-dir")).unwrap();
+        assert!(
+            resolve_local_image_path("linked-dir/secret.png", &workspace, &roots).is_none(),
+            "symlinked directory escapes are rejected"
+        );
     }
 
     #[test]

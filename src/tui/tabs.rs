@@ -579,8 +579,7 @@ mod tests {
             Sandbox::with_brokk_exe(
                 &config,
                 &workspace,
-                session.dir(),
-                &session.tmp_dir(),
+                session.layout(),
                 Posture::Unsafe,
                 &std::env::current_exe().unwrap(),
             )

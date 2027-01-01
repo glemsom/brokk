@@ -15,7 +15,6 @@ use crate::agent::{AgentEvent, AgentHandle, AgentParams, CompactionHandle, INTER
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::context_maintenance::MaintenancePolicy;
 use crate::conversation::Conversation;
-use crate::estimator::estimate_messages_tokens;
 use crate::maintenance::{self, MaintenanceHost, PassRequest, PassTrigger};
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
 use crate::pricing;
@@ -23,8 +22,8 @@ pub(crate) use crate::provider::failure::LoopRetry;
 use crate::provider::failure::{self, RoundDisposition};
 use crate::provider::retry::{self, RetryPolicy};
 use crate::provider::{
-    is_provider_context_overflow, is_provider_context_rejection, sanitize_tool_arguments,
-    ChatMessage, ImagePart, ProviderRequest, Role, ToolCall, Usage,
+    is_provider_context_overflow, is_provider_context_rejection, redact_credentials,
+    sanitize_tool_arguments, ChatMessage, ImagePart, ProviderRequest, Role, ToolCall, Usage,
 };
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent, TranscriptToolCall, TranscriptUsage};
@@ -101,6 +100,11 @@ impl RuntimeCore {
     pub(crate) fn inject_user_message(&self, content: String) {
         let mut state = self.lock();
         state.working.append_user_message(content);
+    }
+
+    pub(crate) fn inject_contract_message(&self, content: String) {
+        let mut state = self.lock();
+        state.working.append_contract_message(content);
     }
 
     pub(crate) fn spawn_turn(
@@ -218,6 +222,7 @@ impl RuntimeCore {
                                 });
                         match &outcome {
                             CompactionOutcome::Failed { reason, .. } => {
+                                let reason = redact_credentials(reason);
                                 let _ = tx.send(AgentEvent::Error(format!(
                                     "compaction failed: {reason}"
                                 )));
@@ -233,7 +238,8 @@ impl RuntimeCore {
                         outcome
                     }
                     Err(error) => {
-                        let reason = format!("failed to build provider: {error:#}");
+                        let reason =
+                            redact_credentials(&format!("failed to build provider: {error:#}"));
                         let _ = tx.send(AgentEvent::Error(format!("compaction failed: {reason}")));
                         let outcome = CompactionOutcome::Failed {
                             reason,
@@ -370,9 +376,9 @@ impl AgentState {
 
     /// Applies the latest usage snapshot from one provider round trip exactly
     /// once.
-    fn apply_round_usage(&mut self, usage: Option<Usage>, model: &str) {
+    fn apply_round_usage(&mut self, usage: Option<Usage>, model: &str, system: &str) {
         if let Some(usage) = usage {
-            self.working.anchor_round_usage(&usage);
+            self.working.anchor_round_usage(&usage, system);
             self.usage_totals.apply(&usage);
             if let Some(cost) = pricing::estimate_cost(model, &usage) {
                 self.estimated_cost += cost;
@@ -443,7 +449,10 @@ impl AgentState {
         for _ in 0..8 {
             let line = self.render_status_line(context_tokens, context_window, elapsed);
             let note = ChatMessage::text(Role::System, line.clone());
-            let next = base_estimate + estimate_messages_tokens(std::slice::from_ref(&note));
+            let next = base_estimate
+                + self
+                    .working
+                    .calibrated_messages_tokens(std::slice::from_ref(&note));
             if next == context_tokens {
                 self.working.append_system_note(line);
                 return;
@@ -774,6 +783,7 @@ impl TurnEngine {
                             continue;
                         }
                         Some(CompactionOutcome::Failed { reason, .. }) => {
+                            let reason = redact_credentials(&reason);
                             tracing::warn!(%reason, "context compaction failed; keeping original context");
                             // A failed attempt must not defer the stop check
                             // past this iteration: re-plan with the attempt
@@ -920,6 +930,7 @@ impl TurnEngine {
                                     break;
                                 }
                                 Some(CompactionOutcome::Failed { reason, .. }) => {
+                                    let reason = redact_credentials(&reason);
                                     tracing::warn!(%reason, "overflow-triggered compaction failed; keeping original context");
                                     tried.mark_tried(false);
                                 }
@@ -974,6 +985,7 @@ impl TurnEngine {
             match self
                 .finish_round(
                     &model,
+                    &system,
                     RoundWork {
                         text: &text,
                         calls,
@@ -1005,6 +1017,7 @@ impl TurnEngine {
     async fn finish_round(
         &self,
         model: &str,
+        system: &str,
         work: RoundWork<'_>,
     ) -> Result<RoundDisposition, String> {
         let RoundWork {
@@ -1029,7 +1042,7 @@ impl TurnEngine {
             }
         }
 
-        self.lock_state().apply_round_usage(usage, model);
+        self.lock_state().apply_round_usage(usage, model, system);
         self.lock_state().working.accept_provider_result();
 
         let disposition = failure::plan_round_disposition(&end, has_calls);
@@ -1380,8 +1393,7 @@ mod tests {
             let sandbox = Sandbox::with_brokk_exe(
                 &config,
                 &workspace,
-                session.dir(),
-                &session.tmp_dir(),
+                session.layout(),
                 Posture::Unsafe,
                 &exe,
             )
@@ -1965,6 +1977,7 @@ mod tests {
                 cached_tokens: Some(2),
             }),
             "unknown-model",
+            "",
         );
         assert_eq!(state.working.context_size("ignored").tokens(), 15);
         assert_eq!(state.usage_totals.input_tokens, 10);
@@ -1994,7 +2007,7 @@ mod tests {
             .bind_provider(&provider, &ProviderConfig::default());
         // A zero-token anchor over the single-message history: the anchored
         // estimate is 0, so anything above it means the anchor is gone.
-        state.working.anchor_round_usage(&Usage::default());
+        state.working.anchor_round_usage(&Usage::default(), "");
         assert_eq!(state.working.conversation().len(), 1);
         assert_eq!(state.working.context_size("").tokens(), 0);
         std::fs::write(
@@ -2016,6 +2029,43 @@ mod tests {
             .messages()
             .iter()
             .any(|message| message.content == "edited"));
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_provider_factory_error_is_redacted_before_model_event() {
+        let fixture = Fixture::new();
+        let secret = "sk-live-SECRET123456";
+        let factory: ProviderFactory = Arc::new(move |_, _| {
+            Err(anyhow!(
+                "gateway rejected Authorization: Bearer {secret} for https://user:hunter2@example.com"
+            ))
+        });
+        let core = RuntimeCore::new(fixture.params(factory), "system prompt");
+        let mut handle = core.spawn_compaction().unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            let done = matches!(event, AgentEvent::Done);
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        let outcome = handle.join.await.unwrap();
+        let CompactionOutcome::Failed { reason, .. } = outcome else {
+            panic!("expected failed compaction, got {outcome:?}");
+        };
+        assert!(!reason.contains(secret), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
+        let error = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::Error(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .expect("compaction error event");
+        assert!(!error.contains(secret), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains("[REDACTED]"), "{error}");
     }
 
     #[tokio::test]

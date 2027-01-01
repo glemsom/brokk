@@ -2,27 +2,32 @@
 //!
 //! Each run gets its own directory under the XDG state dir
 //! (`$XDG_STATE_HOME/brokk/sessions/<uuid-v7>/`, defaulting to
-//! `~/.local/state/...`). The directory is the session temp dir exposed to the
-//! rest of the app and mounted writable into the sandbox:
+//! `~/.local/state/...`). [`SessionLayout`] separates harness-private state
+//! from the sandbox-visible roots the sandbox consumes:
 //!
-//! - `output/<n>.log` — captured command output
+//! - `output/<n>.log` — captured command output, read-only in the sandbox
+//! - `attachments/` — stored attachments, read-only in the sandbox
+//! - `mcp/` — MCP binary artifacts, read-only in the sandbox
 //! - `tmp/` — host side of the sandbox's shared `/tmp` scratch mount
-//! - `brokk.sock` — escape-hatch socket
+//! - `brokk.sock` — escape-hatch socket, exposed without a writable parent
 //! - `transcript.jsonl` — append-only, one self-describing JSON line per event
 //! - `context.json` — harness-owned working-context file (not the audit log)
 //! - `context.last-good.json` — recovery copy of the last accepted context
 //! - `context.codec.json` — sidecar metadata naming the codec that wrote it
+//! - `context.contracts.json` — harness-owned active-contract bookkeeping
 //! - `context.maintenance.json` — persisted post-pass maintenance/backoff state
 //! - `context.archive-<id>.json` — archived context snapshots (pre-trim and pre-compaction history)
 //! - `skills.json` — skill identities already activated in this session
 //! - `session.json` — schema-versioned session metadata (workspace, config
 //!   snapshot, parent/child linkage); observability, never the source of truth
 //!
+//! Everything outside the declared artifact roots, scratch, and socket is
+//! masked from the sandbox; it is never mounted writable.
+//!
 //! Every transcript line carries the `turn` it belongs to, so "what happened on
 //! turn N" is a filter rather than an inference over interleaved events.
 
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +38,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::estimator::TokenDelta;
+use crate::state_file::{append_owner_only, atomic_write};
 
 pub const SKILL_ACTIVATIONS_FILE: &str = "skills.json";
 
@@ -50,6 +56,8 @@ pub const CONTEXT_FILE: &str = "context.json";
 pub const CONTEXT_LAST_GOOD_FILE: &str = "context.last-good.json";
 
 pub const CONTEXT_CODEC_FILE: &str = "context.codec.json";
+
+pub const CONTEXT_CONTRACTS_FILE: &str = "context.contracts.json";
 
 pub const CONTEXT_MAINTENANCE_FILE: &str = "context.maintenance.json";
 
@@ -118,7 +126,7 @@ impl SkillActivations {
                 .and_then(|_| serde_json::to_vec(&*active).ok())
         };
         if let (Some(path), Some(bytes)) = (&self.path, snapshot) {
-            if let Err(error) = std::fs::write(path, bytes) {
+            if let Err(error) = atomic_write(path, &bytes) {
                 tracing::warn!(
                     path = %path.display(),
                     %error,
@@ -177,6 +185,105 @@ impl SessionMeta {
     }
 }
 
+/// Layout of one session's harness-private state and sandbox-visible roots.
+///
+/// Owned here so sandbox construction consumes the same layout as the session
+/// path API: the private root holds the transcript, working context, skills and
+/// metadata, while only the artifact roots, shared scratch, and control socket
+/// are exposed to the sandbox. `scratch` may be another session's directory so
+/// subagents share `/tmp` handoff with their parent while keeping their own
+/// private state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLayout {
+    dir: PathBuf,
+    scratch: PathBuf,
+}
+
+impl SessionLayout {
+    /// Layout for a session root, with `tmp/` as its own shared scratch.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        let scratch = dir.join(TMP_DIR_NAME);
+        Self { dir, scratch }
+    }
+
+    /// Overrides the host directory bound at the sandbox's shared `/tmp`.
+    pub fn with_scratch(mut self, scratch: impl Into<PathBuf>) -> Self {
+        self.scratch = scratch.into();
+        self
+    }
+
+    /// Harness-private session root; masked read-only in the sandbox.
+    pub fn private_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Host directory bound writable at the sandbox's shared `/tmp`.
+    pub fn scratch(&self) -> &Path {
+        &self.scratch
+    }
+
+    /// Captured tool output root, exposed read-only in the sandbox.
+    pub fn output_dir(&self) -> PathBuf {
+        self.dir.join("output")
+    }
+
+    /// Attachment root, exposed read-only in the sandbox.
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.dir.join("attachments")
+    }
+
+    /// MCP binary-artifact root, exposed read-only in the sandbox.
+    pub fn mcp_dir(&self) -> PathBuf {
+        self.dir.join("mcp")
+    }
+
+    /// Sandbox-visible read-only artifact roots at their documented paths.
+    pub fn artifact_dirs(&self) -> Vec<PathBuf> {
+        vec![self.output_dir(), self.attachments_dir(), self.mcp_dir()]
+    }
+
+    pub fn transcript_path(&self) -> PathBuf {
+        self.dir.join("transcript.jsonl")
+    }
+
+    pub fn socket_path(&self) -> PathBuf {
+        self.dir.join("brokk.sock")
+    }
+
+    pub fn context_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_FILE)
+    }
+
+    pub fn context_last_good_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_LAST_GOOD_FILE)
+    }
+
+    pub fn context_codec_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_CODEC_FILE)
+    }
+
+    pub fn context_contracts_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_CONTRACTS_FILE)
+    }
+
+    pub fn context_maintenance_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_MAINTENANCE_FILE)
+    }
+
+    pub fn context_archive_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("context.archive-{id}.json"))
+    }
+
+    pub fn skills_path(&self) -> PathBuf {
+        self.dir.join(SKILL_ACTIVATIONS_FILE)
+    }
+
+    pub fn meta_path(&self) -> PathBuf {
+        self.dir.join(SESSION_META_FILE)
+    }
+}
+
 /// A single Brokk run: a time-ordered id plus its state directory.
 ///
 /// Cheap to clone; transcripts are appended with `O_APPEND` per record, so
@@ -185,7 +292,7 @@ impl SessionMeta {
 #[derive(Debug, Clone)]
 pub struct Session {
     id: Uuid,
-    dir: PathBuf,
+    layout: SessionLayout,
     /// Creation timestamp carried into metadata defaults. Legacy session
     /// directories without `session.json` have an empty value.
     created_at: String,
@@ -225,14 +332,14 @@ impl Session {
     /// created eagerly along with the initial metadata sidecar.
     pub fn create_in(root: &Path) -> Result<Self> {
         let id = Uuid::now_v7();
-        let dir = root.join(id.to_string());
-        std::fs::create_dir_all(dir.join("output"))?;
-        std::fs::create_dir_all(dir.join(TMP_DIR_NAME))?;
+        let layout = SessionLayout::new(root.join(id.to_string()));
+        std::fs::create_dir_all(layout.output_dir())?;
+        std::fs::create_dir_all(layout.scratch())?;
         let created_at = now();
-        let skill_activations = SkillActivations::load(dir.join(SKILL_ACTIVATIONS_FILE));
+        let skill_activations = SkillActivations::load(layout.skills_path());
         let session = Self {
             id,
-            dir,
+            layout,
             created_at: created_at.clone(),
             skill_activations,
             turns: Arc::new(TurnTracker::default()),
@@ -248,64 +355,79 @@ impl Session {
 
     /// Session directory.
     pub fn dir(&self) -> &Path {
-        &self.dir
+        self.layout.private_dir()
+    }
+
+    /// The session's layout: private state, scratch, artifacts, and socket.
+    pub fn layout(&self) -> &SessionLayout {
+        &self.layout
+    }
+
+    /// Layout sharing `scratch` (the parent session's scratch for subagents).
+    pub fn layout_with_scratch(&self, scratch: &Path) -> SessionLayout {
+        self.layout.clone().with_scratch(scratch)
     }
 
     pub fn output_dir(&self) -> PathBuf {
-        self.dir.join("output")
+        self.layout.output_dir()
     }
 
     /// Host directory bound at the sandbox's shared `/tmp`.
     pub fn tmp_dir(&self) -> PathBuf {
-        self.dir.join(TMP_DIR_NAME)
+        self.layout.scratch().to_path_buf()
     }
 
     /// Path of the append-only JSONL transcript.
     pub fn transcript_path(&self) -> PathBuf {
-        self.dir.join("transcript.jsonl")
+        self.layout.transcript_path()
     }
 
     /// Path reserved for the escape-hatch socket.
     pub fn socket_path(&self) -> PathBuf {
-        self.dir.join("brokk.sock")
+        self.layout.socket_path()
     }
 
     /// Path of the harness-owned working-context file, inside the session
     /// directory and separate from the append-only audit transcript.
     pub fn context_path(&self) -> PathBuf {
-        self.dir.join(CONTEXT_FILE)
+        self.layout.context_path()
     }
 
     pub fn context_last_good_path(&self) -> PathBuf {
-        self.dir.join(CONTEXT_LAST_GOOD_FILE)
+        self.layout.context_last_good_path()
     }
 
     /// Path of the sidecar metadata naming the codec that wrote the working
     /// context (kept outside the context file's message envelope).
     pub fn context_codec_path(&self) -> PathBuf {
-        self.dir.join(CONTEXT_CODEC_FILE)
+        self.layout.context_codec_path()
+    }
+
+    /// Path of the sidecar persisting harness-owned active-contract bookkeeping.
+    pub fn context_contracts_path(&self) -> PathBuf {
+        self.layout.context_contracts_path()
     }
 
     /// Path of the sidecar persisting post-pass maintenance/backoff state.
     pub fn context_maintenance_path(&self) -> PathBuf {
-        self.dir.join(CONTEXT_MAINTENANCE_FILE)
+        self.layout.context_maintenance_path()
     }
 
     /// Path of an archived working-context snapshot keyed by `id`.
     pub fn context_archive_path(&self, id: &str) -> PathBuf {
-        self.dir.join(format!("context.archive-{id}.json"))
+        self.layout.context_archive_path(id)
     }
 
     /// Path of the session metadata sidecar (`<dir>/session.json`).
     pub fn meta_path(&self) -> PathBuf {
-        self.dir.join(SESSION_META_FILE)
+        self.layout.meta_path()
     }
 
     /// Reads this session's metadata. Returns `Ok(None)` when the sidecar is
     /// missing (e.g. a legacy session directory) and an error when it exists
     /// but cannot be read or parsed.
     pub fn read_meta(&self) -> Result<Option<SessionMeta>> {
-        Self::read_meta_in(&self.dir)
+        Self::read_meta_in(self.layout.private_dir())
     }
 
     /// Reads metadata from an arbitrary session directory. Returns `Ok(None)`
@@ -385,7 +507,8 @@ impl Session {
                 dir.display()
             ))
         })?;
-        let skill_activations = SkillActivations::load(dir.join(SKILL_ACTIVATIONS_FILE));
+        let layout = SessionLayout::new(dir);
+        let skill_activations = SkillActivations::load(layout.skills_path());
         let meta = match Self::read_meta_in(dir) {
             Ok(meta) => meta,
             Err(error) => {
@@ -398,10 +521,10 @@ impl Session {
             }
         };
         let created_at = meta.map(|meta| meta.created_at).unwrap_or_default();
-        let next_turn = resume_next_turn(&dir.join("transcript.jsonl"));
+        let next_turn = resume_next_turn(&layout.transcript_path());
         Ok(Self {
             id,
-            dir: dir.to_path_buf(),
+            layout,
             created_at,
             skill_activations,
             turns: Arc::new(TurnTracker {
@@ -428,11 +551,7 @@ impl Session {
         })?;
         line.push('\n');
 
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.transcript_path())?;
-        file.write_all(line.as_bytes())?;
+        append_owner_only(&self.transcript_path(), line.as_bytes())?;
         Ok(())
     }
 
@@ -948,26 +1067,6 @@ fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-/// Writes `bytes` to `path` via a sibling temp file and rename.
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("session");
-    let temp = parent.join(format!(".{name}.tmp-{}", Uuid::now_v7()));
-    let result = (|| {
-        std::fs::write(&temp, bytes)?;
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
-}
-
 /// The next turn index after the highest `turn` present in an existing
 /// transcript. Missing files, malformed lines, and lines without a `turn`
 /// field do not contribute a new index; absent any lines the result is `0`.
@@ -1045,6 +1144,32 @@ mod tests {
         );
         assert_ne!(session.context_path(), session.transcript_path());
         assert!(!session.context_path().exists());
+    }
+
+    #[test]
+    fn layout_separates_private_state_from_artifacts_and_shared_scratch() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Session::create_in(root.path()).unwrap();
+        let layout = session.layout();
+
+        assert_eq!(layout.private_dir(), session.dir());
+        assert_eq!(layout.scratch(), session.tmp_dir());
+        assert_eq!(
+            layout.artifact_dirs(),
+            vec![
+                session.dir().join("output"),
+                session.dir().join("attachments"),
+                session.dir().join("mcp"),
+            ]
+        );
+        assert_eq!(layout.transcript_path(), session.transcript_path());
+        assert_eq!(layout.context_path(), session.context_path());
+        assert_eq!(layout.socket_path(), session.socket_path());
+        assert_eq!(layout.meta_path(), session.meta_path());
+
+        let shared = layout.clone().with_scratch("/tmp/shared-scratch");
+        assert_eq!(shared.private_dir(), layout.private_dir());
+        assert_eq!(shared.scratch(), Path::new("/tmp/shared-scratch"));
     }
 
     #[test]

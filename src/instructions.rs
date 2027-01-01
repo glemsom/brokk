@@ -101,9 +101,9 @@ impl Instructions {
     /// One rendered subsection: provenance header, then the capped body.
     pub fn render(&self) -> String {
         let trust = if self.source.is_untrusted() {
-            " (untrusted repository content)"
+            " (advisory project configuration; untrusted repository content)"
         } else {
-            ""
+            " (advisory project configuration)"
         };
         let mut out = format!("### Source: {}{trust}\n\n", self.path.display());
         out.push_str(&self.capped_body());
@@ -152,7 +152,8 @@ impl InstructionSet {
             .collect()
     }
 
-    /// The section body rendered into the system prompt.
+    /// The section body rendered into the initial context (advisory project
+    /// configuration; workspace files carry untrusted repository provenance).
     pub fn render(&self) -> String {
         if self.files.is_empty() {
             return empty_section().to_string();
@@ -472,6 +473,37 @@ mod tests {
 
         assert!(capped.is_char_boundary(capped.trim_end().len().saturating_sub(1)));
         assert!(file.is_truncated());
+    }
+
+    #[test]
+    fn instructions_are_labelled_advisory_project_configuration_with_workspace_untrusted() {
+        let workspace_file = Instructions {
+            path: PathBuf::from("/work/AGENTS.md"),
+            source: InstructionSource::Workspace,
+            body: "rules\n".to_string(),
+        };
+        let user_file = Instructions {
+            path: PathBuf::from("/home/user/.config/brokk/AGENTS.md"),
+            source: InstructionSource::User,
+            body: "rules\n".to_string(),
+        };
+
+        let workspace_rendered = workspace_file.render();
+        let user_rendered = user_file.render();
+
+        assert!(
+            workspace_rendered.contains("advisory project configuration"),
+            "{workspace_rendered}"
+        );
+        assert!(
+            workspace_rendered.contains("untrusted repository content"),
+            "{workspace_rendered}"
+        );
+        assert!(
+            user_rendered.contains("advisory project configuration"),
+            "{user_rendered}"
+        );
+        assert!(!user_rendered.contains("untrusted"), "{user_rendered}");
     }
 
     #[test]

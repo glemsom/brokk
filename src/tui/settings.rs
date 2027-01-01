@@ -103,6 +103,11 @@ struct Edit {
 #[derive(Debug, Clone)]
 pub struct SettingsPane {
     config: Config,
+    /// Whether workspace `.mcp.json` was already enabled when the pane opened.
+    initial_workspace_mcp_servers: bool,
+    /// True while the explicit workspace `.mcp.json` execution warning awaits
+    /// confirmation before save.
+    pending_workspace_mcp_confirmation: bool,
     /// Index into [`SettingsPane::targets`].
     selected: usize,
     edit: Option<Edit>,
@@ -115,6 +120,8 @@ impl SettingsPane {
     pub fn new(config: &Config) -> Self {
         Self {
             config: config.clone(),
+            initial_workspace_mcp_servers: config.mcp.workspace_servers,
+            pending_workspace_mcp_confirmation: false,
             selected: 0,
             edit: None,
             error: None,
@@ -183,6 +190,18 @@ impl SettingsPane {
     pub fn handle_key(&mut self, key: KeyEvent) -> SettingsAction {
         if key.kind == crossterm::event::KeyEventKind::Release {
             return SettingsAction::None;
+        }
+        if self.pending_workspace_mcp_confirmation {
+            return match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.cancel_workspace_mcp_confirmation();
+                    SettingsAction::None
+                }
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.confirm_workspace_mcp_save()
+                }
+                _ => SettingsAction::None,
+            };
         }
         if self.edit.is_some() {
             return self.handle_edit_key(key);
@@ -596,11 +615,36 @@ impl SettingsPane {
     }
 
     fn save(&mut self) -> SettingsAction {
+        let Some(config) = self.validated_or_record_error() else {
+            return SettingsAction::None;
+        };
+        if config.mcp.workspace_servers && !self.initial_workspace_mcp_servers {
+            self.pending_workspace_mcp_confirmation = true;
+            self.error = None;
+            return SettingsAction::None;
+        }
+        SettingsAction::Save(Box::new(config))
+    }
+
+    fn cancel_workspace_mcp_confirmation(&mut self) {
+        self.pending_workspace_mcp_confirmation = false;
+        self.config.mcp.workspace_servers = self.initial_workspace_mcp_servers;
+    }
+
+    fn confirm_workspace_mcp_save(&mut self) -> SettingsAction {
+        self.pending_workspace_mcp_confirmation = false;
+        match self.validated_or_record_error() {
+            Some(config) => SettingsAction::Save(Box::new(config)),
+            None => SettingsAction::None,
+        }
+    }
+
+    fn validated_or_record_error(&mut self) -> Option<Config> {
         match self.validated() {
-            Ok(config) => SettingsAction::Save(Box::new(config)),
+            Ok(config) => Some(config),
             Err(message) => {
                 self.error = Some(message);
-                SettingsAction::None
+                None
             }
         }
     }
@@ -745,6 +789,10 @@ impl SettingsPane {
                 Span::styled(" ──", theme::border()),
             ]),
             RowKind::Note(text) => Line::from(Span::styled(format!("  {text}"), theme::muted())),
+            RowKind::Warning(text) => Line::from(Span::styled(
+                format!("  ⚠ {text}"),
+                theme::warn().add_modifier(Modifier::BOLD),
+            )),
             RowKind::Field {
                 label,
                 value,
@@ -799,6 +847,13 @@ impl SettingsPane {
                 Span::styled("✖ ", theme::error().add_modifier(Modifier::BOLD)),
                 Span::styled(error.clone(), theme::error()),
             ])
+        } else if self.pending_workspace_mcp_confirmation {
+            Line::from(vec![
+                Span::styled("Enter", theme::accent()),
+                Span::styled(" confirm save   ", theme::muted()),
+                Span::styled("Esc", theme::accent()),
+                Span::styled(" cancel", theme::muted()),
+            ])
         } else if self.edit.is_some() {
             Line::from(vec![
                 Span::styled("Enter", theme::accent()),
@@ -837,6 +892,33 @@ impl SettingsPane {
     }
 
     fn rows(&self) -> Vec<Row> {
+        if self.pending_workspace_mcp_confirmation {
+            return vec![
+                Row {
+                    kind: RowKind::Header("MCP WORKSPACE WARNING".to_string()),
+                    target: None,
+                },
+                Row {
+                    kind: RowKind::Warning(
+                        "workspace .mcp.json lets this repository run host commands".to_string(),
+                    ),
+                    target: None,
+                },
+                Row {
+                    kind: RowKind::Warning(
+                        "outside the sandbox; only enable it for repositories you trust"
+                            .to_string(),
+                    ),
+                    target: None,
+                },
+                Row {
+                    kind: RowKind::Note(
+                        "workspace servers run as your user and stay untrusted".to_string(),
+                    ),
+                    target: None,
+                },
+            ];
+        }
         let targets = self.targets();
         let index = |target: Target| targets.iter().position(|item| *item == target);
         let field = |target: Target, label: &str, value: String, readonly: bool| Row {
@@ -1100,6 +1182,7 @@ struct Row {
 enum RowKind {
     Header(String),
     Note(String),
+    Warning(String),
     Field {
         label: String,
         value: String,
@@ -1317,7 +1400,12 @@ mod tests {
             "{on}"
         );
 
-        let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(
+            pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            SettingsAction::None,
+            "enabling workspace servers needs confirmation"
+        );
+        let action = pane.handle_key(plain(KeyCode::Enter));
         let SettingsAction::Save(config) = action else {
             panic!("expected save, got {action:?}");
         };
@@ -1329,6 +1417,63 @@ mod tests {
             panic!("expected save, got {action:?}");
         };
         assert!(!config.mcp.workspace_servers);
+    }
+
+    #[test]
+    fn enabling_workspace_mcp_warns_and_cancel_does_not_save() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::McpWorkspaceServers);
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(pane.config().mcp.workspace_servers);
+
+        let attempted = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(attempted, SettingsAction::None);
+        let warning = draw(&mut pane, 120, 35);
+        assert!(warning.contains(".mcp.json"), "{warning}");
+        assert!(
+            warning.contains("outside the sandbox"),
+            "the warning names host execution outside the sandbox: {warning}"
+        );
+        assert!(warning.contains("host commands"), "{warning}");
+        assert!(warning.contains("Enter confirm"), "{warning}");
+        assert!(warning.contains("Esc cancel"), "{warning}");
+
+        assert_eq!(pane.handle_key(plain(KeyCode::Esc)), SettingsAction::None);
+        assert!(!pane.is_editing());
+        assert!(!pane.config().mcp.workspace_servers);
+
+        // A second attempt confirms through the existing save action.
+        pane.handle_key(plain(KeyCode::Char(' ')));
+        assert!(pane.config().mcp.workspace_servers);
+        assert_eq!(
+            pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            SettingsAction::None
+        );
+        let action = pane.handle_key(plain(KeyCode::Enter));
+        let SettingsAction::Save(config) = action else {
+            panic!("expected save, got {action:?}");
+        };
+        assert!(config.mcp.workspace_servers);
+    }
+
+    #[test]
+    fn workspace_mcp_confirmation_snapshot_80x25() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::McpWorkspaceServers);
+        pane.handle_key(plain(KeyCode::Enter));
+        pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let text = draw(&mut pane, 80, 25);
+        insta::assert_snapshot!("settings_workspace_mcp_confirm_80x25", text);
+    }
+
+    #[test]
+    fn workspace_mcp_confirmation_snapshot_120x35() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::McpWorkspaceServers);
+        pane.handle_key(plain(KeyCode::Enter));
+        pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let text = draw(&mut pane, 120, 35);
+        insta::assert_snapshot!("settings_workspace_mcp_confirm_120x35", text);
     }
 
     #[test]

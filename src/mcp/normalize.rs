@@ -154,14 +154,14 @@ fn store_bytes(
     session_dir: &Path,
 ) -> Result<String, McpError> {
     let dir = session_dir.join("mcp");
-    std::fs::create_dir_all(&dir).map_err(|source| McpError::Storage {
+    crate::state_file::ensure_private_dir(&dir).map_err(|source| McpError::Storage {
         server: server.to_string(),
         reason: format!("cannot create {}: {source}", dir.display()),
     })?;
     let extension = extension_for_mime(mime);
     let filename = format!("{}.{extension}", uuid::Uuid::now_v7());
     let path = dir.join(filename);
-    std::fs::write(&path, bytes).map_err(|source| McpError::Storage {
+    crate::state_file::atomic_write(&path, bytes).map_err(|source| McpError::Storage {
         server: server.to_string(),
         reason: format!("cannot write {}: {source}", path.display()),
     })?;
@@ -246,6 +246,33 @@ mod tests {
         let resource_path = blocks[2]["resource"]["path"].as_str().unwrap();
         assert_eq!(std::fs::read(resource_path).unwrap(), b"bin-bytes");
         assert!(blocks[2]["resource"].get("blob").is_none());
+    }
+
+    #[test]
+    fn stored_binary_artifacts_are_owner_only_and_symlinked_roots_are_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let image = base64::engine::general_purpose::STANDARD.encode(b"png-bytes");
+        let result = json!({
+            "content": [{"type": "image", "data": image, "mimeType": "image/png"}],
+        });
+        let normalized = normalize_call_result(&result, "srv", dir.path()).unwrap();
+        let path = normalized["content"][0]["path"].as_str().unwrap();
+        let mode = std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::remove_dir_all(dir.path().join("mcp")).unwrap();
+        symlink(&outside, dir.path().join("mcp")).unwrap();
+        let error = normalize_call_result(&result, "srv", dir.path()).unwrap_err();
+        assert!(error.to_string().contains("symlink") || error.to_string().contains("refusing"));
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     }
 
     #[test]

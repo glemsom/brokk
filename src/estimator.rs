@@ -52,6 +52,71 @@ pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
         .sum()
 }
 
+/// Conservative bounds for the provider-calibration multiplier.
+pub const MIN_CALIBRATION_FACTOR: f64 = 0.5;
+pub const MAX_CALIBRATION_FACTOR: f64 = 2.0;
+
+/// Minimum reported and estimated tokens for a usage sample to be usable.
+pub const MIN_CALIBRATION_SAMPLE_TOKENS: usize = 1_000;
+
+/// Multiplier converting the local unanchored tokenizer estimate into the
+/// active provider/model's reported token scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TokenCalibration {
+    factor: f64,
+}
+
+impl Default for TokenCalibration {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl TokenCalibration {
+    pub const IDENTITY: Self = Self { factor: 1.0 };
+
+    pub fn from_factor(factor: f64) -> Self {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Self::IDENTITY;
+        }
+        Self {
+            factor: factor.clamp(MIN_CALIBRATION_FACTOR, MAX_CALIBRATION_FACTOR),
+        }
+    }
+
+    /// Derives a calibration from provider-reported usage and the raw
+    /// unanchored estimate for the same request history. Tiny samples are
+    /// rejected so per-request overhead noise cannot move policy thresholds.
+    pub fn from_usage(reported_tokens: u64, estimated_tokens: usize) -> Option<Self> {
+        let reported = usize::try_from(reported_tokens).ok()?;
+        if reported < MIN_CALIBRATION_SAMPLE_TOKENS
+            || estimated_tokens < MIN_CALIBRATION_SAMPLE_TOKENS
+        {
+            return None;
+        }
+        Some(Self::from_factor(reported as f64 / estimated_tokens as f64))
+    }
+
+    pub fn factor(self) -> f64 {
+        self.factor
+    }
+
+    pub fn scale_tokens(self, tokens: usize) -> usize {
+        if self.factor == 1.0 {
+            return tokens;
+        }
+        ((tokens as f64) * self.factor).round() as usize
+    }
+
+    pub fn text_tokens(self, text: &str) -> usize {
+        self.scale_tokens(estimate_text_tokens(text))
+    }
+
+    pub fn messages_tokens(self, messages: &[ChatMessage]) -> usize {
+        self.scale_tokens(estimate_messages_tokens(messages))
+    }
+}
+
 pub const COMPACTION_RESERVE_TOKENS: usize = 16_000;
 
 pub fn context_threshold(context_window: usize) -> usize {
@@ -108,7 +173,16 @@ pub struct ContextSize(usize);
 
 impl ContextSize {
     pub fn measure(history: &[ChatMessage], system: &str, base: Option<(u64, usize)>) -> Self {
-        Self(context_estimate(history, system, base))
+        Self::measure_with_calibration(history, system, base, TokenCalibration::IDENTITY)
+    }
+
+    pub fn measure_with_calibration(
+        history: &[ChatMessage],
+        system: &str,
+        base: Option<(u64, usize)>,
+        calibration: TokenCalibration,
+    ) -> Self {
+        Self(context_estimate(history, system, base, calibration))
     }
 
     pub fn tokens(self) -> usize {
@@ -124,14 +198,19 @@ impl ContextSize {
 /// Estimates the context size for the next provider call.
 ///
 /// With an API usage base, the reported total (input + output) is authoritative
-/// and only messages added since are estimated. Without one, the system prompt
-/// and the whole history are estimated.
-fn context_estimate(history: &[ChatMessage], system: &str, base: Option<(u64, usize)>) -> usize {
+/// and only messages added since are calibrated-estimated. Without one, the
+/// system prompt and the whole history are estimated through the calibration.
+fn context_estimate(
+    history: &[ChatMessage],
+    system: &str,
+    base: Option<(u64, usize)>,
+    calibration: TokenCalibration,
+) -> usize {
     match base {
         Some((tokens, index)) if index <= history.len() => {
-            tokens as usize + estimate_messages_tokens(&history[index..])
+            tokens as usize + calibration.messages_tokens(&history[index..])
         }
-        _ => estimate_text_tokens(system) + estimate_messages_tokens(history),
+        _ => calibration.text_tokens(system) + calibration.messages_tokens(history),
     }
 }
 
@@ -156,22 +235,24 @@ mod tests {
     fn context_estimate_uses_the_usage_base_when_present() {
         let empty: Vec<ChatMessage> = Vec::new();
         assert_eq!(
-            context_estimate(&empty, "", None),
+            ContextSize::measure(&empty, "", None).tokens(),
             0,
             "no messages and no system prompt is zero"
         );
-        assert!(context_estimate(&empty, "You are Brokk.", None) > 0);
+        assert!(ContextSize::measure(&empty, "You are Brokk.", None).tokens() > 0);
         assert_eq!(
-            context_estimate(&empty, "ignored", Some((1234, 0))),
+            ContextSize::measure(&empty, "ignored", Some((1234, 0))).tokens(),
             1234,
             "usage base is authoritative when nothing was added"
         );
         assert!(
-            context_estimate(
+            ContextSize::measure(
                 &[ChatMessage::text(Role::User, "hello")],
                 "ignored",
                 Some((1234, 0))
-            ) > 1234
+            )
+            .tokens()
+                > 1234
         );
 
         let history = vec![
@@ -181,8 +262,75 @@ mod tests {
         ];
         let expected = 5_000 + estimate_messages_tokens(&history[2..]);
         assert_eq!(
-            context_estimate(&history, "ignored", Some((5_000, 2))),
+            ContextSize::measure(&history, "ignored", Some((5_000, 2))).tokens(),
             expected
+        );
+    }
+
+    #[test]
+    fn calibration_defaults_to_identity_and_clamps_samples() {
+        assert_eq!(TokenCalibration::default(), TokenCalibration::IDENTITY);
+        assert_eq!(TokenCalibration::IDENTITY.factor(), 1.0);
+        assert_eq!(TokenCalibration::from_factor(f64::NAN).factor(), 1.0);
+        assert_eq!(TokenCalibration::from_factor(0.0).factor(), 1.0);
+        assert_eq!(TokenCalibration::from_factor(-1.0).factor(), 1.0);
+        assert_eq!(TokenCalibration::from_factor(10.0).factor(), 2.0);
+        assert_eq!(TokenCalibration::from_factor(0.01).factor(), 0.5);
+
+        assert_eq!(TokenCalibration::from_usage(999, 5_000), None);
+        assert_eq!(TokenCalibration::from_usage(5_000, 999), None);
+        assert_eq!(
+            TokenCalibration::from_usage(10_000, 2_000)
+                .unwrap()
+                .factor(),
+            2.0
+        );
+        assert_eq!(
+            TokenCalibration::from_usage(1_000, 100_000)
+                .unwrap()
+                .factor(),
+            0.5
+        );
+    }
+
+    #[test]
+    fn calibration_scales_unanchored_estimates_and_keeps_the_base_authoritative() {
+        let history = vec![ChatMessage::text(Role::User, "hello ".repeat(1_000))];
+        let system = "You are Brokk, a careful coding agent.";
+        let raw = ContextSize::measure(&history, system, None).tokens();
+        assert!(raw >= MIN_CALIBRATION_SAMPLE_TOKENS, "raw={raw}");
+
+        let calibration = TokenCalibration::from_usage((raw * 2) as u64, raw).unwrap();
+        assert_eq!(calibration.factor(), 2.0);
+        assert_eq!(
+            ContextSize::measure_with_calibration(&history, system, None, calibration).tokens(),
+            raw * 2
+        );
+
+        let mut with_added = history.clone();
+        with_added.push(ChatMessage::text(Role::User, "new message"));
+        let added = &with_added[history.len()..];
+        let expected = 1_234 + calibration.messages_tokens(added);
+        assert_eq!(
+            ContextSize::measure_with_calibration(
+                &with_added,
+                "ignored",
+                Some((1_234, history.len())),
+                calibration
+            )
+            .tokens(),
+            expected
+        );
+        assert_eq!(
+            ContextSize::measure_with_calibration(
+                &history,
+                "ignored",
+                Some((1_234, 1)),
+                calibration
+            )
+            .tokens(),
+            1_234,
+            "an exact usage anchor is unaffected by calibration"
         );
     }
 
@@ -194,7 +342,7 @@ mod tests {
         let after = ContextSize::measure(&after_history, "system", None);
         assert_eq!(
             before.tokens(),
-            context_estimate(&before_history, "system", None)
+            ContextSize::measure(&before_history, "system", None).tokens()
         );
         assert_eq!(after.saved_since(before), before.tokens() - after.tokens());
         assert_eq!(before.saved_since(before), 0);

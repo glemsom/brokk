@@ -11,6 +11,7 @@ fn info(posture: &str) -> TrustInfo {
         posture: posture.to_string(),
         ssh_forwarding: false,
         keyring_forwarding: false,
+        ssh_key_warning: None,
         git_branch: "main".to_string(),
         instructions: Vec::new(),
         mcp_servers: Vec::new(),
@@ -213,7 +214,7 @@ fn posture_line_names_ssh_agent_only_when_forwarding_is_active() {
 
 #[test]
 fn posture_line_names_keyring_forwarding_accurately_and_unsafe_never_claims_it() {
-    let base = "Filesystem: workspace + session temp writable. Network: shared / unfiltered.";
+    let base = "Filesystem: workspace + /tmp scratch writable. Network: shared / unfiltered.";
     let mut ssh_only = populated();
     ssh_only.ssh_forwarding = true;
     assert_eq!(ssh_only.posture_description(), base);
@@ -253,6 +254,60 @@ fn posture_line_names_keyring_forwarding_accurately_and_unsafe_never_claims_it()
     assert!(!unsafe_posture
         .posture_description()
         .contains("Secret Service"));
+}
+
+fn with_ssh_warning() -> TrustInfo {
+    let mut info = populated();
+    info.ssh_key_warning = Some(crate::sandbox::SshKeyHidingWarning::WritablePath(
+        PathBuf::from("/home/user/.ssh"),
+    ));
+    info
+}
+
+#[test]
+fn rail_snapshot_ssh_key_hiding_bypass_warning() {
+    let text = draw(&with_ssh_warning(), 80, 70);
+    let flat = text
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(flat.contains("SSH key hiding bypassed"), "{text}");
+    assert!(flat.contains("~/.ssh"), "{text}");
+    assert!(flat.contains("private keys are exposed"), "{text}");
+    insta::assert_snapshot!("rail_ssh_key_hiding_bypass_warning", text);
+}
+
+#[test]
+fn unusable_home_warning_mentions_home_and_keeps_the_rail_layout() {
+    let mut info = populated();
+    info.ssh_key_warning = Some(crate::sandbox::SshKeyHidingWarning::UnusableHome);
+    let text = draw(&info, 80, 70);
+    let flat = text
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(flat.contains("SSH key hiding bypassed"), "{text}");
+    assert!(flat.contains("HOME is unusable"), "{text}");
+    for (width, height) in [(24u16, 24u16), (40, 30), (40, 50), (80, 70)] {
+        let area = Rect::new(0, 0, width, height);
+        let rail = plan(area, &info);
+        let mut cursor = area.y + 1;
+        if let Some(face) = rail.face {
+            assert!(face.y >= cursor);
+            cursor = face.bottom();
+        }
+        for card in &rail.cards {
+            assert!(
+                card.rect.y >= cursor,
+                "{width}x{height}: {} overlaps the previous section",
+                card.key
+            );
+            assert!(card.rect.bottom() <= area.bottom());
+            cursor = card.rect.bottom();
+        }
+    }
 }
 
 #[test]

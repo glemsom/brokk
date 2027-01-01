@@ -16,8 +16,7 @@ fn deps() -> (TuiDeps, PathBuf) {
     let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
         &config,
         &workspace,
-        session.dir(),
-        &session.tmp_dir(),
+        session.layout(),
         crate::sandbox::Posture::Bubblewrap,
         &std::env::current_exe().unwrap(),
     )
@@ -385,6 +384,29 @@ async fn settings_save_rebuilds_the_sandbox_when_forward_keyring_toggle_changes(
         "trust rail must reflect disabled keyring forwarding"
     );
     assert!(socket_gone, "disabling must clean up the old proxy socket");
+}
+
+#[test]
+fn active_trust_surfaces_ssh_key_hiding_bypass_from_live_sandbox() {
+    let (mut deps, _config_path) = deps();
+    let mut config = Config::default();
+    config.sandbox.extra_writable_paths.push(PathBuf::from("/"));
+    let sandbox = crate::sandbox::Sandbox::with_brokk_exe(
+        &config,
+        &deps.workspace,
+        deps.session.layout(),
+        crate::sandbox::Posture::Bubblewrap,
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    assert!(sandbox.ssh_key_hiding_warning().is_some());
+    deps.sandbox = Arc::new(sandbox);
+    let app = App::new(deps);
+
+    assert!(matches!(
+        app.active_trust().ssh_key_warning,
+        Some(crate::sandbox::SshKeyHidingWarning::WritablePath(_))
+    ));
 }
 
 #[test]

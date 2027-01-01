@@ -112,6 +112,22 @@ impl SkillSource {
             Self::User | Self::Builtin => Provenance::User,
         }
     }
+
+    /// Trust label carried by the activation payload for this skill source.
+    pub fn trust_label(self) -> &'static str {
+        match self {
+            Self::User => "advisory project configuration",
+            Self::Workspace => "advisory project configuration; untrusted repository content",
+            Self::Builtin => "advisory project configuration; builtin capability contract",
+        }
+    }
+}
+
+/// Result of delivering one skill activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveredActivation {
+    pub text: String,
+    pub is_payload: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,10 +165,11 @@ impl Skill {
     /// The canonical activation payload shared by slash invocation and
     /// `brokk ctl skill`.
     ///
-    /// A stable `<brokk-skill>` wrapper identifies the skill, its provenance,
-    /// and its directory, so the model and the harness can separate skill
-    /// instructions from surrounding conversation. Every path returns these
-    /// exact bytes; only [`MAX_BODY_BYTES`] of the body is included.
+    /// A stable `<brokk-skill>` wrapper identifies the skill, its source and
+    /// trust tier, and its directory, so the model and the harness can separate
+    /// skill contracts (advisory project configuration) from surrounding
+    /// conversation. Every path returns these exact bytes; only
+    /// [`MAX_BODY_BYTES`] of the body is included.
     ///
     /// The wrapper closes with a literal `</brokk-skill>` line. Any occurrence
     /// of that sentinel inside the name, description, directory, or body is
@@ -160,9 +177,10 @@ impl Skill {
     /// early boundary.
     pub fn activation_payload(&self) -> String {
         let mut out = format!(
-            "<brokk-skill>\nname: {}\nsource: {}\ndirectory: {}\ndescription: {}\n\n",
+            "<brokk-skill>\nname: {}\nsource: {}\ntrust: {}\ndirectory: {}\ndescription: {}\n\n",
             escape_skill_close(&self.name),
             self.source.as_str(),
+            self.source.trust_label(),
             escape_skill_close(&self.dir.display().to_string()),
             escape_skill_close(&self.description)
         );
@@ -173,14 +191,6 @@ impl Skill {
         out.push_str(SKILL_CLOSE);
         out.push('\n');
         out
-    }
-
-    /// Whether `text` is a canonical activation payload wrapper.
-    ///
-    /// Compaction uses this to carry active skill and capability contracts
-    /// through verbatim instead of relying on the summarizer to copy them.
-    pub fn is_activation_payload(text: &str) -> bool {
-        text.starts_with("<brokk-skill>\n") && text.trim_end().ends_with(SKILL_CLOSE)
     }
 
     /// The short, stable response for a repeat activation in the same session.
@@ -225,15 +235,29 @@ impl Skill {
         force: bool,
         record: impl FnOnce(&str) -> Result<(), E>,
     ) -> Result<String, E> {
+        self.deliver_activation_with_kind(activations, force, record)
+            .map(|delivered| delivered.text)
+    }
+
+    /// Like [`Self::deliver_activation`] but reports whether the delivered
+    /// text is the full canonical contract payload or only the already-active
+    /// note, so harness bookkeeping does not have to infer it from text shape.
+    pub fn deliver_activation_with_kind<E>(
+        &self,
+        activations: &SkillActivations,
+        force: bool,
+        record: impl FnOnce(&str) -> Result<(), E>,
+    ) -> Result<DeliveredActivation, E> {
         let key = self.activation_key();
-        let delivered = if force || !activations.is_active(&key) {
+        let is_payload = force || !activations.is_active(&key);
+        let text = if is_payload {
             self.activation_payload()
         } else {
             self.already_active_note()
         };
-        record(&delivered)?;
+        record(&text)?;
         activations.activate(&key);
-        Ok(delivered)
+        Ok(DeliveredActivation { text, is_payload })
     }
 
     /// The body capped at [`MAX_BODY_BYTES`], with one explicit truncation line
@@ -1971,12 +1995,52 @@ mod tests {
         <brokk-skill>
         name: deploy
         source: user
+        trust: advisory project configuration
         directory: /abs/skills/deploy
         description: Deploy the app to staging
 
         Run `scripts/deploy.sh`.
         </brokk-skill>
         "###);
+    }
+
+    #[test]
+    fn workspace_skill_activation_payload_marks_it_advisory_and_untrusted() {
+        let (_tmp, _user, workspace) = fixture();
+        write_skill(
+            &workspace,
+            "deploy",
+            "---\nname: deploy\ndescription: Workspace deploy\n---\nworkspace body\n",
+        );
+        let loader = scanned_loader(&_user, &workspace);
+
+        let payload = loader.get("deploy").unwrap().activation_payload();
+
+        assert!(payload.contains("source: workspace\n"), "{payload}");
+        assert!(
+            payload
+                .contains("trust: advisory project configuration; untrusted repository content\n"),
+            "{payload}"
+        );
+    }
+
+    #[test]
+    fn user_skill_activation_payload_is_advisory_but_not_untrusted() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(&user, "deploy", deploy());
+        let loader = scanned_loader(&user, &workspace);
+
+        let payload = loader.get("deploy").unwrap().activation_payload();
+
+        assert!(payload.contains("source: user\n"), "{payload}");
+        assert!(
+            payload.contains("trust: advisory project configuration\n"),
+            "{payload}"
+        );
+        assert!(
+            !payload.contains("untrusted repository content"),
+            "{payload}"
+        );
     }
 
     #[test]

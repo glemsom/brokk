@@ -776,6 +776,7 @@ impl App {
             posture: self.deps.sandbox_posture.clone(),
             ssh_forwarding: self.deps.sandbox.forwards_ssh_agent(),
             keyring_forwarding: self.deps.sandbox.forwards_keyring(),
+            ssh_key_warning: self.deps.sandbox.ssh_key_hiding_warning().cloned(),
             git_branch: trust_panel::read_git_branch(&self.deps.workspace),
             instructions: self.deps.instructions.rail_lines(),
             mcp_servers: self
@@ -1191,7 +1192,7 @@ impl App {
         let id = self.active().id;
         let session = self.deps.session.clone();
         let delivered = skill
-            .deliver_activation(session.skill_activations(), false, |text| {
+            .deliver_activation_with_kind(session.skill_activations(), false, |text| {
                 if let Err(error) = crate::skills::record_activation(&session, &skill, text) {
                     tracing::warn!(
                         skill = %skill.name,
@@ -1224,7 +1225,11 @@ impl App {
             .tab(id)
             .and_then(|tab| tab.transcript_snapshot().runtime())
         {
-            runtime.inject_user_message(delivered);
+            if delivered.is_payload {
+                runtime.inject_contract_message(delivered.text);
+            } else {
+                runtime.inject_user_message(delivered.text);
+            }
         }
         self.start_turn(prompt, ui_tx)
     }
@@ -1375,6 +1380,11 @@ impl App {
         if images.is_empty() {
             return;
         }
+        let allowed_roots = vec![
+            self.deps.workspace.clone(),
+            self.deps.session.dir().to_path_buf(),
+            attachment::attachments_dir(&self.deps.session),
+        ];
         let mut stored = Vec::new();
         for image in images {
             if stored.len() >= attachment::MAX_ATTACHMENTS {
@@ -1388,9 +1398,11 @@ impl App {
                 );
                 break;
             }
-            let Some(path) =
-                attachment::resolve_local_image_path(&image.target, &self.deps.workspace)
-            else {
+            let Some(path) = attachment::resolve_local_image_path(
+                &image.target,
+                &self.deps.workspace,
+                &allowed_roots,
+            ) else {
                 continue;
             };
             match attachment::store_path(&self.deps.session, &path, AttachmentOrigin::Markdown) {
@@ -1874,8 +1886,7 @@ impl App {
             match Sandbox::with_posture(
                 &config,
                 &self.deps.workspace,
-                self.deps.session.dir(),
-                &self.deps.session.tmp_dir(),
+                self.deps.session.layout(),
                 posture,
             ) {
                 Ok(sandbox) => Some(sandbox),

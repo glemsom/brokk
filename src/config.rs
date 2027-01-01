@@ -114,6 +114,35 @@ pub enum WireFormat {
     Responses,
 }
 
+/// Stable identity of the bound working-context codec/provider endpoint.
+///
+/// Shared by the `context.codec.json` sidecar, estimator calibration, and
+/// persisted maintenance state so provider, wire-format, model, or base-URL
+/// changes all invalidate derived measurements together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodecIdentity {
+    pub provider: String,
+    pub wire_format: WireFormat,
+    pub model: String,
+    pub base_url: String,
+}
+
+impl CodecIdentity {
+    pub fn new(
+        provider: impl Into<String>,
+        wire_format: WireFormat,
+        model: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            wire_format,
+            model: model.into(),
+            base_url: base_url.into(),
+        }
+    }
+}
+
 /// Reasoning effort level accepted by `provider.reasoning_effort`.
 ///
 /// Wire mapping lives in `docs/architecture.md`.

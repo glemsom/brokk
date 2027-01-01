@@ -15,9 +15,11 @@ use super::theme;
 use crate::instructions::{InstructionSet, InstructionSource};
 use crate::mcp::catalog::{one_line, truncate_chars, MAX_REASON_CHARS};
 use crate::mcp::{McpAvailability, McpProvenance, McpTrustEntry};
+use crate::sandbox::SshKeyHidingWarning;
 
 /// Stable chrome keys for the trust-rail sections, in reading order.
 pub const KEY_POSTURE: &str = "rail:posture";
+pub const KEY_SSH_WARNING: &str = "rail:ssh_warning";
 pub const KEY_TELEMETRY: &str = "rail:telemetry";
 pub const KEY_PROVENANCE: &str = "rail:provenance";
 pub const KEY_INSTRUCTIONS: &str = "rail:instructions";
@@ -160,6 +162,8 @@ pub struct TrustInfo {
     pub ssh_forwarding: bool,
     /// Whether the live sandbox exposes the scoped host keyring proxy.
     pub keyring_forwarding: bool,
+    /// Why requested SSH key hiding was bypassed for the live sandbox.
+    pub ssh_key_warning: Option<SshKeyHidingWarning>,
     /// Git branch, or `—` when unavailable. Only the top bar's workspace chip
     /// shows it; the SESSION card carries session facts alone.
     pub git_branch: String,
@@ -169,8 +173,7 @@ pub struct TrustInfo {
     /// Configured/active MCP servers with provenance, last-probed
     /// availability, and shadowed-workspace markers. Empty hides the card.
     pub mcp_servers: Vec<McpTrustEntry>,
-    /// Writable paths in effect for the sandbox (workspace, session temp,
-    /// extras).
+    /// Writable paths in effect for the sandbox (workspace, scratch, extras).
     pub writable_paths: Vec<PathBuf>,
     /// Active-tab telemetry, provenance, and invoked skills.
     pub telemetry: TabTelemetry,
@@ -214,9 +217,9 @@ impl TrustInfo {
             return "bash runs with your privileges and full filesystem access. Network: shared / unfiltered.";
         }
         if self.keyring_forwarding {
-            "Filesystem: workspace + session temp writable. Network: shared / unfiltered. Keyring: Secret Service proxied."
+            "Filesystem: workspace + /tmp scratch writable. Network: shared / unfiltered. Keyring: Secret Service proxied."
         } else {
-            "Filesystem: workspace + session temp writable. Network: shared / unfiltered."
+            "Filesystem: workspace + /tmp scratch writable. Network: shared / unfiltered."
         }
     }
 
@@ -410,6 +413,29 @@ pub fn plan(area: Rect, info: &TrustInfo) -> RailPlan {
         }
     }
 
+    // SSH key-hiding bypass warning: surfaced above telemetry because it is a
+    // security regression, but sized to its wrapped text and dropped only when
+    // the rail has no room left.
+    if info.ssh_key_warning.is_some() {
+        let inner_width = remaining.width.saturating_sub(2).max(1);
+        let content_lines = ssh_warning_lines(info, inner_width).len().max(1) as u16;
+        let desired_height = content_lines.saturating_add(2);
+        let gap_after = u16::from(!compact);
+        let available = remaining.height.saturating_sub(gap_after);
+        if available >= 3 {
+            let height = desired_height.min(available);
+            let area = take(&mut remaining, height);
+            plan.cards.push(RailCard {
+                key: KEY_SSH_WARNING,
+                rect: area,
+                accent: accent(theme::WARN),
+            });
+            if !compact {
+                gap(&mut remaining);
+            }
+        }
+    }
+
     // Telemetry is the live core; keep it even on short terminals.
     let metrics_height = match size {
         RailSize::Compact => 5,
@@ -591,6 +617,9 @@ pub fn render(
     if let Some(area) = plan.card(KEY_POSTURE) {
         render_posture(frame, area, info, pixel_chrome);
     }
+    if let Some(area) = plan.card(KEY_SSH_WARNING) {
+        render_ssh_warning(frame, area, info, pixel_chrome);
+    }
     if let Some(area) = plan.card(KEY_TELEMETRY) {
         render_metrics(frame, area, info, plan.telemetry_layout, pixel_chrome);
     }
@@ -649,6 +678,30 @@ fn render_face(frame: &mut Frame<'_>, area: Rect, face_pixels: bool) {
     frame.render_widget(placeholder, area);
 }
 
+fn ssh_warning_lines(info: &TrustInfo, width: u16) -> Vec<Line<'static>> {
+    let Some(warning) = &info.ssh_key_warning else {
+        return Vec::new();
+    };
+    let text = warning.to_string();
+    let words = text
+        .split_whitespace()
+        .enumerate()
+        .map(|(index, word)| StyledWord {
+            text: if index == 0 {
+                format!("⚠ {word}")
+            } else {
+                word.to_string()
+            },
+            style: if index == 0 {
+                theme::warn().add_modifier(Modifier::BOLD)
+            } else {
+                theme::warn()
+            },
+        })
+        .collect::<Vec<_>>();
+    wrap_styled_words(&words, width, 2)
+}
+
 fn render_posture(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
     if area.height < 3 {
         return;
@@ -674,6 +727,18 @@ fn render_posture(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chr
         Paragraph::new(lines)
             .style(Style::default().bg(theme::PANEL))
             .wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
+fn render_ssh_warning(frame: &mut Frame<'_>, area: Rect, info: &TrustInfo, pixel_chrome: bool) {
+    if area.height < 3 {
+        return;
+    }
+    let inner = section_header(frame, area, "SSH KEY WARNING", theme::WARN, pixel_chrome);
+    let lines = ssh_warning_lines(info, inner.width);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme::PANEL)),
         inner,
     );
 }

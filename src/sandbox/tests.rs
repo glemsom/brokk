@@ -110,7 +110,7 @@ impl Fixture {
     }
 
     fn sandbox(&self, posture: Posture) -> Sandbox {
-        Sandbox::build_with_etc_ssh(
+        legacy_build_with_etc_ssh(
             &self.config,
             &self.workspace,
             &self.session_tmp,
@@ -145,6 +145,44 @@ fn env_value<'a>(argv: &'a [String], name: &str) -> Option<&'a str> {
     argv.windows(3)
         .find(|window| window[0] == "--setenv" && window[1] == name)
         .map(|window| window[2].as_str())
+}
+
+fn legacy_build(
+    config: &Config,
+    workspace: &Path,
+    session_tmp: &Path,
+    tmp_source: &Path,
+    posture: Posture,
+    brokk_exe: &Path,
+    host: &HashMap<OsString, OsString>,
+) -> Result<Sandbox> {
+    let layout = crate::session::SessionLayout::new(session_tmp).with_scratch(tmp_source);
+    Sandbox::build(config, workspace, &layout, posture, brokk_exe, host)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn legacy_build_with_etc_ssh(
+    config: &Config,
+    workspace: &Path,
+    session_tmp: &Path,
+    tmp_source: &Path,
+    posture: Posture,
+    brokk_exe: &Path,
+    host: &HashMap<OsString, OsString>,
+    host_etc_ssh: &Path,
+    host_ssh_dir: Option<&Path>,
+) -> Result<Sandbox> {
+    let layout = crate::session::SessionLayout::new(session_tmp).with_scratch(tmp_source);
+    Sandbox::build_with_etc_ssh(
+        config,
+        workspace,
+        &layout,
+        posture,
+        brokk_exe,
+        host,
+        host_etc_ssh,
+        host_ssh_dir,
+    )
 }
 
 #[test]
@@ -289,18 +327,34 @@ fn the_private_device_tree_is_mounted_after_every_bind() {
 }
 
 #[test]
-fn writable_mounts_include_workspace_session_temp_and_extras() {
+fn writable_mounts_include_workspace_scratch_and_extras_only() {
     let fixture = Fixture::new();
     let sandbox = fixture.sandbox(Posture::Bubblewrap);
     let argv = sandbox.argv("true");
 
-    for path in [&fixture.workspace, &fixture.session_tmp, &fixture.extras] {
+    for path in [&fixture.workspace, &fixture.extras] {
         let path = path.to_string_lossy().into_owned();
         assert!(
             window_contains(&argv, &["--bind", &path, &path]),
             "missing bind for {path}: {argv:?}"
         );
     }
+    let session = fixture.session_tmp.to_string_lossy().into_owned();
+    assert!(
+        !window_contains(&argv, &["--bind", &session, &session]),
+        "the private session directory is still mounted writable: {argv:?}"
+    );
+    assert!(
+        window_contains(
+            &argv,
+            &[
+                "--ro-bind",
+                &fixture.session_tmp.join("output").to_string_lossy(),
+                &fixture.session_tmp.join("output").to_string_lossy(),
+            ]
+        ),
+        "artifact root is not exposed read-only: {argv:?}"
+    );
 }
 
 /// `/tmp` is the one writable bind whose source is not its target: a blind
@@ -361,7 +415,6 @@ fn the_description_lists_tmp_as_writable_scratch() {
 fn a_tmp_writable_path_is_not_bound_twice() {
     let writable = WritablePaths {
         workspace: PathBuf::from("/work"),
-        session_tmp: PathBuf::from("/session"),
         extras: vec![PathBuf::from(SANDBOX_TMP)],
         scratch: PathBuf::from("/scratch"),
     };
@@ -376,13 +429,53 @@ fn a_tmp_writable_path_is_not_bound_twice() {
 }
 
 #[test]
+fn plain_writable_mounts_keep_workspace_extras_then_tmp_order() {
+    let writable = WritablePaths {
+        workspace: PathBuf::from("/work"),
+        extras: vec![PathBuf::from("/extra")],
+        scratch: PathBuf::from("/scratch"),
+    };
+    let mounts = writable.writable_mounts();
+    let targets: Vec<&Path> = mounts.iter().map(|mount| mount.target.as_path()).collect();
+    assert_eq!(
+        targets,
+        [
+            Path::new("/work"),
+            Path::new("/extra"),
+            Path::new(SANDBOX_TMP),
+        ]
+    );
+    assert_eq!(mounts[2].source, PathBuf::from("/scratch"));
+}
+
+#[test]
+fn a_writable_path_under_tmp_keeps_the_tmp_bind_before_it() {
+    let writable = WritablePaths {
+        workspace: PathBuf::from("/tmp/project"),
+        extras: vec![PathBuf::from("/extra")],
+        scratch: PathBuf::from("/scratch"),
+    };
+    let mounts = writable.writable_mounts();
+    let targets: Vec<&Path> = mounts.iter().map(|mount| mount.target.as_path()).collect();
+    assert_eq!(
+        targets,
+        [
+            Path::new(SANDBOX_TMP),
+            Path::new("/tmp/project"),
+            Path::new("/extra"),
+        ]
+    );
+    assert_eq!(mounts[0].source, PathBuf::from("/scratch"));
+}
+
+#[test]
 fn bubblewrap_with_tmp_writable_creates_the_per_agent_temp_dir_under_host_tmp() {
     let fixture = Fixture::new();
     let name = format!("brokk-test-tmp-writable-{}", uuid::Uuid::now_v7());
     let session_tmp = fixture._tmp.path().join(&name);
     let mut config = fixture.config.clone();
     config.sandbox.extra_writable_paths = vec![PathBuf::from(SANDBOX_TMP)];
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &session_tmp,
@@ -413,7 +506,7 @@ fn bubblewrap_with_tmp_writable_creates_the_per_agent_temp_dir_under_host_tmp() 
 #[test]
 fn session_tmp_without_a_basename_fails_closed() {
     let fixture = Fixture::new();
-    let error = Sandbox::build(
+    let error = legacy_build(
         &fixture.config,
         &fixture.workspace,
         Path::new("/"),
@@ -450,7 +543,7 @@ fn mount_view_marks_fixed_and_forwarded_binds_read_only() {
     let fixture = Fixture::new();
     let mut config = fixture.config.clone();
     config.sandbox.shadow_ssh_config = false;
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -483,7 +576,7 @@ fn mount_view_lists_the_forwarded_agent_socket_as_read_only() {
     let mut config = fixture.config.clone();
     config.sandbox.ssh_agent_socket = Some(fixture.session_tmp.join("a"));
     let _agent = unix_listener_at(config.sandbox.ssh_agent_socket.as_ref().unwrap());
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -576,13 +669,13 @@ fn mount_list_covers_the_fixed_and_writable_binds_in_order() {
                 read_only: true
             },
             Mount {
-                source: fixture.workspace.clone(),
-                target: fixture.workspace.clone(),
-                read_only: false
+                source: fixture.scratch_tmp.clone(),
+                target: PathBuf::from(SANDBOX_TMP),
+                read_only: false,
             },
             Mount {
-                source: fixture.session_tmp.clone(),
-                target: fixture.session_tmp.clone(),
+                source: fixture.workspace.clone(),
+                target: fixture.workspace.clone(),
                 read_only: false
             },
             Mount {
@@ -591,9 +684,19 @@ fn mount_list_covers_the_fixed_and_writable_binds_in_order() {
                 read_only: false
             },
             Mount {
-                source: fixture.scratch_tmp.clone(),
-                target: PathBuf::from(SANDBOX_TMP),
-                read_only: false,
+                source: fixture.session_tmp.join("output"),
+                target: fixture.session_tmp.join("output"),
+                read_only: true,
+            },
+            Mount {
+                source: fixture.session_tmp.join("attachments"),
+                target: fixture.session_tmp.join("attachments"),
+                read_only: true,
+            },
+            Mount {
+                source: fixture.session_tmp.join("mcp"),
+                target: fixture.session_tmp.join("mcp"),
+                read_only: true,
             },
         ]
     );
@@ -633,7 +736,7 @@ fn sandbox_with_forwarding(
         );
     }
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -732,15 +835,22 @@ async fn forwarding_combinations_emit_the_run_choreography_in_one_order() {
                     ]);
                 }
                 expected.extend(["--remount-ro".into(), "/run".into()]);
-                for path in [&fixture.workspace, &fixture.session_tmp, &fixture.extras] {
-                    let path = path.to_string_lossy().into_owned();
-                    expected.extend(["--bind".into(), path.clone(), path]);
-                }
                 expected.extend([
                     "--bind".into(),
                     fixture.scratch_tmp.to_string_lossy().into_owned(),
                     SANDBOX_TMP.into(),
                 ]);
+                for path in [&fixture.workspace, &fixture.extras] {
+                    let path = path.to_string_lossy().into_owned();
+                    expected.extend(["--bind".into(), path.clone(), path]);
+                }
+                let private = fixture.session_tmp.to_string_lossy().into_owned();
+                expected.extend(["--tmpfs".into(), private.clone()]);
+                for dir in ["output", "attachments", "mcp"] {
+                    let path = fixture.session_tmp.join(dir).to_string_lossy().into_owned();
+                    expected.extend(["--ro-bind".into(), path.clone(), path]);
+                }
+                expected.extend(["--remount-ro".into(), private]);
                 let prefix: &[String] = &argv[1..1 + expected.len()];
                 assert_eq!(
                     prefix,
@@ -882,7 +992,7 @@ fn the_ssh_shadow_carries_the_non_secret_files_only() {
 #[test]
 fn a_missing_ssh_directory_still_gets_an_empty_tmpfs() {
     let fixture = Fixture::new();
-    let sandbox = Sandbox::build_with_etc_ssh(
+    let sandbox = legacy_build_with_etc_ssh(
         &fixture.config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -919,7 +1029,7 @@ fn a_writable_ssh_directory_wins_over_hiding() {
     let mut host = fixture.host();
     host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
 
-    let sandbox = Sandbox::build_with_etc_ssh(
+    let sandbox = legacy_build_with_etc_ssh(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -949,7 +1059,7 @@ fn a_relative_host_home_disables_ssh_hiding() {
     let mut host = fixture.host();
     host.insert(OsString::from("HOME"), OsString::from("relative/home"));
 
-    let sandbox = Sandbox::build_with_etc_ssh(
+    let sandbox = legacy_build_with_etc_ssh(
         &fixture.config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -981,6 +1091,134 @@ fn unsafe_posture_never_covers_the_ssh_directory() {
     assert!(!fixture.session_tmp.join(SHADOW_SSH_DIR).exists());
 }
 
+#[derive(Clone, Default)]
+struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
+    let log = CapturedLog::default();
+    let sink = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || sink.clone())
+        .finish();
+    let value = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (value, text)
+}
+
+#[test]
+fn normal_ssh_hiding_does_not_report_a_bypass_warning() {
+    let fixture = Fixture::new();
+    let (sandbox, log) = capture_warnings(|| fixture.sandbox(Posture::Bubblewrap));
+
+    assert!(sandbox.hides_ssh_keys());
+    assert!(sandbox.ssh_key_hiding_warning().is_none());
+    assert!(!log.contains("SSH key hiding"), "{log}");
+}
+
+#[test]
+fn a_writable_path_covering_ssh_reports_and_logs_the_bypass() {
+    let fixture = Fixture::new();
+    let home = fixture._tmp.path().join("home");
+    let ssh = home.join(".ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    let mut config = fixture.config.clone();
+    config.sandbox.extra_writable_paths.push(ssh.clone());
+    let mut host = fixture.host();
+    host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
+
+    let (sandbox, log) = capture_warnings(|| {
+        legacy_build_with_etc_ssh(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            &fixture.scratch_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+            &fixture.host_etc_ssh,
+            Some(&ssh),
+        )
+        .unwrap()
+    });
+
+    assert!(!sandbox.hides_ssh_keys());
+    let warning = sandbox
+        .ssh_key_hiding_warning()
+        .expect("a writable ~/.ssh bypass must be reported");
+    assert_eq!(warning, &SshKeyHidingWarning::WritablePath(ssh.clone()));
+    assert!(log.contains("SSH key hiding bypassed"), "{log}");
+    assert!(log.contains(&ssh.display().to_string()), "{log}");
+}
+
+#[test]
+fn an_unusable_host_home_reports_and_logs_the_bypass() {
+    let fixture = Fixture::new();
+    let mut host = fixture.host();
+    host.insert(OsString::from("HOME"), OsString::from("relative/home"));
+
+    let (sandbox, log) = capture_warnings(|| {
+        legacy_build_with_etc_ssh(
+            &fixture.config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            &fixture.scratch_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+            &fixture.host_etc_ssh,
+            Some(&fixture.host_ssh_dir),
+        )
+        .unwrap()
+    });
+
+    assert!(!sandbox.hides_ssh_keys());
+    assert_eq!(
+        sandbox.ssh_key_hiding_warning(),
+        Some(&SshKeyHidingWarning::UnusableHome)
+    );
+    assert!(log.contains("SSH key hiding bypassed"), "{log}");
+}
+
+#[test]
+fn unsafe_posture_and_disabled_hiding_do_not_report_bypass_warnings() {
+    let fixture = Fixture::new();
+    let (unsafe_sandbox, unsafe_log) = capture_warnings(|| fixture.sandbox(Posture::Unsafe));
+    assert!(unsafe_sandbox.ssh_key_hiding_warning().is_none());
+    assert!(!unsafe_log.contains("SSH key hiding"), "{unsafe_log}");
+
+    let mut config = fixture.config.clone();
+    config.sandbox.hide_ssh_keys = false;
+    let (disabled_sandbox, disabled_log) = capture_warnings(|| {
+        legacy_build_with_etc_ssh(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            &fixture.scratch_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+            &fixture.host_etc_ssh,
+            Some(&fixture.host_ssh_dir),
+        )
+        .unwrap()
+    });
+    assert!(disabled_sandbox.ssh_key_hiding_warning().is_none());
+    assert!(!disabled_log.contains("SSH key hiding"), "{disabled_log}");
+}
+
 /// A NUL byte in a host environment value has no argv encoding, so a sandbox
 /// carrying one must fail closed at build time instead of emitting a truncated
 /// variable. Reachable because only paths, not host env values, are validated
@@ -993,7 +1231,7 @@ fn a_nul_byte_in_the_host_environment_fails_the_build() {
     let mut host = fixture.host();
     host.insert(OsString::from("POISONED"), OsString::from("trunc\0ated"));
 
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1194,7 +1432,7 @@ fn allowlisted_host_xdg_values_cannot_override_scratch_redirects() {
         OsString::from("XDG_CACHE_HOME"),
         OsString::from("/home/tester/.cache"),
     );
-    let sandbox = Sandbox::build_with_etc_ssh(
+    let sandbox = legacy_build_with_etc_ssh(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1224,7 +1462,7 @@ fn writable_home_xdg_dir_is_honored_instead_of_redirected() {
     config.sandbox.extra_writable_paths.push(cache.clone());
     let mut host = fixture.host();
     host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
-    let sandbox = Sandbox::build_with_etc_ssh(
+    let sandbox = legacy_build_with_etc_ssh(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1262,7 +1500,7 @@ fn explicit_host_xdg_value_under_a_writable_path_is_forwarded() {
         OsString::from("XDG_CACHE_HOME"),
         custom.as_os_str().to_os_string(),
     );
-    let sandbox = Sandbox::build_with_etc_ssh(
+    let sandbox = legacy_build_with_etc_ssh(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1302,7 +1540,7 @@ fn empty_allowlist_name_and_missing_host_vars_add_nothing() {
     let fixture = Fixture::new();
     let mut config = fixture.config.clone();
     config.sandbox.env_allowlist = vec!["".to_string(), "ABSENT_ENV".to_string()];
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1323,7 +1561,7 @@ fn unsafe_posture_runs_plain_bash_in_the_workspace_and_redirects_temp() {
     let fixture = Fixture::new();
     let name = format!("brokk-test-unsafe-{}", uuid::Uuid::now_v7());
     let session_tmp = fixture._tmp.path().join(&name);
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &fixture.config,
         &fixture.workspace,
         &session_tmp,
@@ -1374,7 +1612,7 @@ fn fail_closed_when_bwrap_is_missing() {
     let fixture = Fixture::new();
     fs::remove_file(fixture.bin.join("bwrap")).unwrap();
 
-    let error = Sandbox::build(
+    let error = legacy_build(
         &fixture.config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1393,7 +1631,7 @@ fn unsafe_posture_does_not_require_bwrap() {
     let fixture = Fixture::new();
     fs::remove_file(fixture.bin.join("bwrap")).unwrap();
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &fixture.config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1420,7 +1658,7 @@ fn socket_override_retains_ssh_agent_forwarding() {
         OsString::from("SSH_AUTH_SOCK"),
         host_sock.as_os_str().to_os_string(),
     );
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1464,7 +1702,7 @@ fn unsafe_posture_ignores_forwarding_and_inherits_the_host_agent() {
     let mut config = fixture.config.clone();
     config.sandbox.forward_ssh_agent = true;
     // No SSH_AUTH_SOCK on the host: unsafe must not fail on it.
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1497,7 +1735,7 @@ fn non_absolute_extras_are_rejected() {
     let mut config = fixture.config.clone();
     config.sandbox.extra_writable_paths = vec![PathBuf::from("relative/extra")];
 
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1518,7 +1756,7 @@ fn missing_extras_are_created_so_they_can_be_bound() {
     let mut config = fixture.config.clone();
     config.sandbox.extra_writable_paths = vec![extra.clone()];
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1592,7 +1830,7 @@ fn ssh_forwarding_without_a_host_agent_fails_actionably() {
     let mut config = fixture.config.clone();
     config.sandbox.forward_ssh_agent = true;
     // fixture.host() carries no SSH_AUTH_SOCK.
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1619,7 +1857,7 @@ fn ssh_forwarding_rejects_a_relative_host_socket() {
         OsString::from("relative/agent.sock"),
     );
 
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1645,7 +1883,7 @@ fn ssh_forwarding_rejects_a_missing_socket() {
         missing.as_os_str().to_os_string(),
     );
 
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1673,7 +1911,7 @@ fn ssh_forwarding_rejects_a_non_socket_file() {
         plain.as_os_str().to_os_string(),
     );
 
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1705,7 +1943,7 @@ fn ssh_forwarding_prevents_an_allowlisted_host_sock_from_leaking() {
         host_sock.as_os_str().to_os_string(),
     );
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1764,7 +2002,7 @@ fn ssh_forwarding_opt_in_binds_the_host_socket_at_the_fixed_path() {
         host_sock.as_os_str().to_os_string(),
     );
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1806,7 +2044,7 @@ fn ssh_agent_socket_selects_an_explicit_agent_socket() {
     let mut config = fixture.config.clone();
     config.sandbox.ssh_agent_socket = Some(explicit.clone());
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1841,7 +2079,7 @@ fn ssh_agent_socket_rejects_a_missing_path_naming_the_setting() {
     let mut config = fixture.config.clone();
     config.sandbox.ssh_agent_socket = Some(missing);
 
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1871,7 +2109,7 @@ fn ssh_agent_socket_rejects_a_non_socket_path_naming_the_setting() {
     let mut config = fixture.config.clone();
     config.sandbox.ssh_agent_socket = Some(plain);
 
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1899,7 +2137,7 @@ fn ssh_agent_socket_rejects_a_relative_path_naming_the_setting() {
     let mut config = fixture.config.clone();
     config.sandbox.ssh_agent_socket = Some(PathBuf::from("relative/agent.sock"));
 
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1939,7 +2177,7 @@ fn ssh_agent_socket_takes_precedence_over_the_host_env() {
         host_sock.as_os_str().to_os_string(),
     );
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -1994,12 +2232,16 @@ async fn keyring_forwarding_off_by_default_adds_no_mount_env_or_proxy() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    // The SSH shadows are the intentional default-on session artifacts; no
-    // forwarding feature may leave anything else behind.
+    // The SSH shadows and sandbox artifact roots are the intentional session
+    // artifacts; no forwarding feature may leave anything else behind.
     assert!(
-        entries
-            .iter()
-            .all(|name| name == SHADOW_ETC_SSH_DIR || name == SHADOW_SSH_DIR),
+        entries.iter().all(|name| {
+            name == SHADOW_ETC_SSH_DIR
+                || name == SHADOW_SSH_DIR
+                || name == "output"
+                || name == "attachments"
+                || name == "mcp"
+        }),
         "default-off created session files: {entries:?}"
     );
 }
@@ -2017,7 +2259,7 @@ async fn keyring_forwarding_opt_in_binds_the_proxy_at_the_fixed_path_and_forces_
         OsString::from(format!("unix:path={}", host_bus.display())),
     );
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2081,7 +2323,7 @@ async fn explicit_keyring_bus_address_wins_and_never_falls_back_to_host_env() {
         OsString::from(format!("unix:path={}", host_bus.display())),
     );
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2106,7 +2348,7 @@ async fn explicit_keyring_bus_address_wins_and_never_falls_back_to_host_env() {
     // An unusable explicit address errors naming the setting and does not
     // silently use the healthy host bus.
     config.sandbox.keyring_bus_address = Some("tcp:host=127.0.0.1,port=1234".to_string());
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2132,7 +2374,7 @@ fn keyring_forwarding_without_a_usable_host_bus_fails_actionably() {
     let fixture = Fixture::new();
     let mut config = fixture.config.clone();
     config.sandbox.forward_keyring = true;
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2165,7 +2407,7 @@ fn keyring_forwarding_without_a_usable_host_bus_fails_actionably() {
             OsString::from("DBUS_SESSION_BUS_ADDRESS"),
             OsString::from(address),
         );
-        let error = Sandbox::build(
+        let error = legacy_build(
             &config,
             &fixture.workspace,
             &fixture.session_tmp,
@@ -2195,7 +2437,7 @@ fn keyring_forwarding_toggle_off_ignores_explicit_bus_address() {
     let mut config = fixture.config.clone();
     config.sandbox.keyring_bus_address = Some(format!("unix:path={}", explicit_bus.display()));
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2210,16 +2452,22 @@ fn keyring_forwarding_toggle_off_ignores_explicit_bus_address() {
     assert!(!sandbox.forwards_keyring());
     assert_eq!(env_value(&argv, "DBUS_SESSION_BUS_ADDRESS"), None);
     assert!(!argv.iter().any(|arg| arg == SANDBOX_KEYRING));
-    // The SSH shadows are the default-on session artifacts.
+    // The SSH shadows and artifact roots are the default-on session artifacts.
     assert!(fs::read_dir(&fixture.session_tmp)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
-        .all(|name| name == SHADOW_ETC_SSH_DIR || name == SHADOW_SSH_DIR));
+        .all(|name| {
+            name == SHADOW_ETC_SSH_DIR
+                || name == SHADOW_SSH_DIR
+                || name == "output"
+                || name == "attachments"
+                || name == "mcp"
+        }));
 
     // Even an invalid explicit address is inert while the toggle is off.
     let mut config = fixture.config.clone();
     config.sandbox.keyring_bus_address = Some("not even an address".to_string());
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2250,7 +2498,7 @@ fn keyring_forwarding_rejects_a_stale_bus_socket_naming_the_config_key() {
     let mut config = fixture.config.clone();
     config.sandbox.forward_keyring = true;
     config.sandbox.keyring_bus_address = Some(stale_address.clone());
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2282,7 +2530,7 @@ fn keyring_forwarding_rejects_a_stale_bus_socket_naming_the_config_key() {
         OsString::from("DBUS_SESSION_BUS_ADDRESS"),
         OsString::from(stale_address.clone()),
     );
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2312,7 +2560,7 @@ fn keyring_bus_address_rejects_a_non_socket_naming_the_setting() {
     config.sandbox.forward_keyring = true;
     config.sandbox.keyring_bus_address = Some(format!("unix:path={}", plain.display()));
 
-    let error = Sandbox::build(
+    let error = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2345,7 +2593,7 @@ async fn keyring_forwarding_prevents_an_allowlisted_host_bus_from_leaking() {
         OsString::from(format!("unix:path={}", host_bus.display())),
     );
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2386,7 +2634,7 @@ fn keyring_forwarding_off_still_honors_allowlist_unchanged() {
         OsString::from(&host_address),
     );
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2419,7 +2667,7 @@ async fn socket_override_retains_keyring_proxy_and_mount() {
         OsString::from("DBUS_SESSION_BUS_ADDRESS"),
         OsString::from(format!("unix:path={}", host_bus.display())),
     );
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2476,7 +2724,7 @@ fn unsafe_posture_ignores_keyring_forwarding() {
     let mut config = fixture.config.clone();
     config.sandbox.forward_keyring = true;
     config.sandbox.keyring_bus_address = Some("not even an address".to_string());
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &fixture.workspace,
         &fixture.session_tmp,
@@ -2501,7 +2749,7 @@ fn userns_unavailable(stderr: &str) -> bool {
 
 #[tokio::test]
 async fn real_bwrap_confines_writes_and_allows_stdout() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = real_tempdir();
     let workspace = tmp.path().join("workspace");
     let session_tmp = tmp.path().join("session");
     let scratch = tmp.path().join("scratch");
@@ -2519,11 +2767,11 @@ async fn real_bwrap_confines_writes_and_allows_stdout() {
         ..Default::default()
     };
     let brokk_exe = std::env::current_exe().unwrap();
+    let layout = crate::session::SessionLayout::new(&session_tmp).with_scratch(&scratch);
     let sandbox = Sandbox::with_brokk_exe(
         &config,
         &workspace,
-        &session_tmp,
-        &scratch,
+        &layout,
         Posture::Bubblewrap,
         &brokk_exe,
     )
@@ -2603,7 +2851,7 @@ async fn real_bwrap_confines_writes_and_allows_stdout() {
 /// dir rather than the read-only host root, in both directions.
 #[tokio::test]
 async fn real_bwrap_writes_to_sandbox_tmp_land_in_the_host_scratch_dir() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = real_tempdir();
     let workspace = tmp.path().join("workspace");
     let session_tmp = tmp.path().join("session");
     let scratch = tmp.path().join("scratch");
@@ -2612,7 +2860,7 @@ async fn real_bwrap_writes_to_sandbox_tmp_land_in_the_host_scratch_dir() {
     fs::create_dir_all(&scratch).unwrap();
     fs::write(scratch.join("pre-existing"), "host side\n").unwrap();
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &Config::default(),
         &workspace,
         &session_tmp,
@@ -2686,7 +2934,7 @@ async fn real_bwrap_writes_to_sandbox_tmp_land_in_the_host_scratch_dir() {
 /// sandbox sees the non-secret files and nothing else under `~/.ssh`.
 #[tokio::test]
 async fn real_bwrap_hides_ssh_private_keys() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = real_tempdir();
     let workspace = tmp.path().join("workspace");
     let session_tmp = tmp.path().join("session");
     let scratch = tmp.path().join("scratch");
@@ -2708,7 +2956,7 @@ async fn real_bwrap_hides_ssh_private_keys() {
     );
     host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
 
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &Config::default(),
         &workspace,
         &session_tmp,
@@ -2720,9 +2968,9 @@ async fn real_bwrap_hides_ssh_private_keys() {
     .unwrap();
     assert!(sandbox.hides_ssh_keys());
 
-    let script = "ls -A '$HOME/.ssh' | sort | tr '\\n' ' '; echo; \
-         test -r '$HOME/.ssh/config' && echo config-readable; \
-         test -r '$HOME/.ssh/id_ed25519' && echo private-key-readable || echo private-key-hidden";
+    let script = "ls -A \"$HOME/.ssh\" | sort | tr '\\n' ' '; echo; \
+         test -r \"$HOME/.ssh/config\" && echo config-readable; \
+         test -r \"$HOME/.ssh/id_ed25519\" && echo private-key-readable || echo private-key-hidden";
     let output = match tokio::time::timeout(
         std::time::Duration::from_secs(30),
         sandbox.command(script).output(),
@@ -2760,7 +3008,7 @@ async fn real_bwrap_hides_ssh_private_keys() {
 
 #[tokio::test]
 async fn real_bwrap_forwarded_ssh_agent_socket_accepts_a_connection() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = real_tempdir();
     let workspace = tmp.path().join("workspace");
     let session_tmp = tmp.path().join("session");
     let scratch = tmp.path().join("scratch");
@@ -2796,7 +3044,7 @@ async fn real_bwrap_forwarded_ssh_agent_socket_accepts_a_connection() {
         ..Default::default()
     };
     let brokk_exe = std::env::current_exe().unwrap();
-    let sandbox = Sandbox::build(
+    let sandbox = legacy_build(
         &config,
         &workspace,
         &session_tmp,
@@ -2845,5 +3093,415 @@ async fn real_bwrap_forwarded_ssh_agent_socket_accepts_a_connection() {
     assert!(
         accepted.load(std::sync::atomic::Ordering::SeqCst),
         "the host listener never accepted the forwarded connection"
+    );
+}
+
+// --- Session layout containment ---
+
+fn real_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap())
+}
+
+fn real_host(home: &Path) -> HashMap<OsString, OsString> {
+    let mut host: HashMap<OsString, OsString> = std::env::vars_os().collect();
+    if let Some(path) = std::env::var_os("PATH") {
+        host.insert(OsString::from("PATH"), path);
+    }
+    host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
+    host
+}
+
+fn real_bwrap_sandbox(
+    workspace: &Path,
+    layout: &crate::session::SessionLayout,
+    config: &Config,
+    host: &HashMap<OsString, OsString>,
+) -> Sandbox {
+    let root = workspace.parent().unwrap();
+    let host_etc_ssh = root.join("host-etc-ssh");
+    let host_ssh = root.join("host-ssh");
+    fs::create_dir_all(&host_etc_ssh).unwrap();
+    fs::create_dir_all(&host_ssh).unwrap();
+    Sandbox::build_with_etc_ssh(
+        config,
+        workspace,
+        layout,
+        Posture::Bubblewrap,
+        &std::env::current_exe().unwrap(),
+        host,
+        &host_etc_ssh,
+        Some(&host_ssh),
+    )
+    .unwrap()
+}
+
+fn shell_quote(path: &Path) -> String {
+    path.to_string_lossy().replace('\'', "'\\''")
+}
+
+#[tokio::test]
+async fn real_bwrap_session_layout_containment() {
+    use crate::session::{Session, SESSION_META_FILE, SKILL_ACTIVATIONS_FILE};
+
+    let tmp = real_tempdir();
+    let workspace = tmp.path().join("workspace");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+    let layout = session.layout().clone();
+
+    fs::write(session.transcript_path(), "secret transcript\n").unwrap();
+    fs::write(session.context_path(), "secret context\n").unwrap();
+    fs::write(session.dir().join(SKILL_ACTIVATIONS_FILE), "[]\n").unwrap();
+    fs::write(session.dir().join(SESSION_META_FILE), "{}\n").unwrap();
+
+    fs::create_dir_all(layout.output_dir()).unwrap();
+    fs::write(layout.output_dir().join("0.log"), "artifact output\n").unwrap();
+    fs::create_dir_all(layout.attachments_dir()).unwrap();
+    fs::write(layout.attachments_dir().join("a.png"), "attachment body\n").unwrap();
+    fs::create_dir_all(layout.mcp_dir()).unwrap();
+    fs::write(layout.mcp_dir().join("b.bin"), "mcp artifact\n").unwrap();
+
+    let socket_path = session.socket_path();
+    let listener = unix_listener_at(&socket_path);
+    let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepted_flag = accepted.clone();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            accepted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let mut host = real_host(&home);
+    host.insert(
+        OsString::from("BROKK_SOCK"),
+        socket_path.as_os_str().to_os_string(),
+    );
+    let config = Config::default();
+    let sandbox = real_bwrap_sandbox(&workspace, &layout, &config, &host);
+
+    let writable = sandbox.writable().writable_mounts();
+    assert_eq!(writable.len(), 2, "{writable:?}");
+    assert!(writable
+        .iter()
+        .any(|mount| mount.source == workspace && mount.target == workspace));
+    assert!(writable.iter().any(|mount| {
+        mount.source == session.tmp_dir() && mount.target == Path::new(SANDBOX_TMP)
+    }));
+    for private in [
+        session.transcript_path(),
+        session.context_path(),
+        session.dir().join(SKILL_ACTIVATIONS_FILE),
+        session.dir().join(SESSION_META_FILE),
+    ] {
+        assert!(
+            !writable
+                .iter()
+                .any(|mount| mount.source == private || mount.target == private),
+            "private state file is in a writable mount: {private:?} {writable:?}"
+        );
+    }
+    for dir in layout.artifact_dirs() {
+        assert!(
+            sandbox
+                .mounts()
+                .iter()
+                .any(|mount| mount.read_only && mount.target == dir && mount.source == dir),
+            "artifact root is not exposed read-only: {dir:?} in {:?}",
+            sandbox.mounts()
+        );
+    }
+    assert!(
+        sandbox
+            .mounts()
+            .iter()
+            .any(|mount| mount.read_only && mount.target == socket_path),
+        "control socket is not exposed: {:?}",
+        sandbox.mounts()
+    );
+
+    let argv = sandbox.argv("true");
+    let private = session.dir().to_string_lossy().into_owned();
+    assert!(window_contains(&argv, &["--tmpfs", &private]), "{argv:?}");
+    assert!(
+        window_contains(&argv, &["--remount-ro", &private]),
+        "{argv:?}"
+    );
+
+    let private_q = shell_quote(session.dir());
+    let transcript_q = shell_quote(&session.transcript_path());
+    let context_q = shell_quote(&session.context_path());
+    let skills_q = shell_quote(&session.dir().join(SKILL_ACTIVATIONS_FILE));
+    let meta_q = shell_quote(&session.dir().join(SESSION_META_FILE));
+    let output_q = shell_quote(&layout.output_dir().join("0.log"));
+    let attachment_q = shell_quote(&layout.attachments_dir().join("a.png"));
+    let mcp_q = shell_quote(&layout.mcp_dir().join("b.bin"));
+    let socket_q = shell_quote(&socket_path);
+    let script = format!(
+        "for f in '{transcript_q}' '{context_q}' '{skills_q}' '{meta_q}'; do\n\
+           if cat \"$f\" >/dev/null 2>&1; then echo readable-private; else echo hidden-private; fi\n\
+           if echo nope > \"$f\" 2>/dev/null; then echo writable-private; else echo ok-denied; fi\n\
+         done\n\
+         cat '{output_q}'; cat '{attachment_q}'; cat '{mcp_q}'\n\
+         if echo nope > '{output_q}' 2>/dev/null; then echo writable-artifact; else echo artifact-ro; fi\n\
+         if echo nope > '{private_q}/new-file' 2>/dev/null; then echo writable-parent; else echo parent-ro; fi\n\
+         if ln -s '{private_q}/evil' '{private_q}/link' 2>/dev/null; then echo link-created; else echo link-denied; fi\n\
+         if rm '{socket_q}' 2>/dev/null; then echo socket-unlinked; else echo socket-unlink-denied; fi\n\
+         python3 -c \"import socket, os; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(os.environ['BROKK_SOCK']); s.sendall(b'x'); s.close(); print('socket-connected')\"\n"
+    );
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        sandbox.command(&script).output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => panic!("failed to spawn bwrap: {error}"),
+        Err(_) => panic!("session layout containment smoke test timed out"),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && userns_unavailable(&stderr) {
+        eprintln!("skipping real bwrap session layout test: user namespaces unavailable: {stderr}");
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "layout containment failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(!stdout.contains("readable-private"), "{stdout}");
+    assert!(!stdout.contains("writable-private"), "{stdout}");
+    assert!(!stdout.contains("writable-artifact"), "{stdout}");
+    assert!(!stdout.contains("writable-parent"), "{stdout}");
+    assert!(!stdout.contains("link-created"), "{stdout}");
+    assert!(!stdout.contains("socket-unlinked"), "{stdout}");
+    assert!(stdout.contains("hidden-private"), "{stdout}");
+    assert!(stdout.contains("ok-denied"), "{stdout}");
+    assert!(stdout.contains("artifact output"), "{stdout}");
+    assert!(stdout.contains("attachment body"), "{stdout}");
+    assert!(stdout.contains("mcp artifact"), "{stdout}");
+    assert!(stdout.contains("artifact-ro"), "{stdout}");
+    assert!(stdout.contains("parent-ro"), "{stdout}");
+    assert!(stdout.contains("link-denied"), "{stdout}");
+    assert!(stdout.contains("socket-unlink-denied"), "{stdout}");
+    assert!(stdout.contains("socket-connected"), "{stdout}");
+    assert!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        "host listener never accepted sandbox connection"
+    );
+}
+
+#[test]
+fn sandbox_writable_mounts_are_only_workspace_scratch_and_extras() {
+    use crate::session::Session;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let extra = tmp.path().join("extra");
+    fs::create_dir_all(&workspace).unwrap();
+    let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+    let config = Config {
+        sandbox: SandboxConfig {
+            extra_writable_paths: vec![extra.clone()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sandbox = Sandbox::with_brokk_exe(
+        &config,
+        &workspace,
+        session.layout(),
+        Posture::Unsafe,
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        sandbox.writable().writable_mounts(),
+        vec![
+            Mount {
+                source: session.tmp_dir(),
+                target: PathBuf::from(SANDBOX_TMP),
+                read_only: false,
+            },
+            Mount {
+                source: workspace.clone(),
+                target: workspace.clone(),
+                read_only: false,
+            },
+            Mount {
+                source: extra.clone(),
+                target: extra.clone(),
+                read_only: false,
+            },
+        ]
+    );
+    assert_eq!(
+        sandbox.writable().all(),
+        vec![
+            workspace.as_path(),
+            extra.as_path(),
+            session.tmp_dir().as_path(),
+        ]
+    );
+    assert_eq!(sandbox.layout().private_dir(), session.dir());
+    assert_eq!(sandbox.layout().scratch(), session.tmp_dir());
+}
+
+#[test]
+fn main_style_sandbox_uses_the_session_layout() {
+    use crate::session::Session;
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+    let sandbox = Sandbox::with_brokk_exe(
+        &Config::default(),
+        &workspace,
+        session.layout(),
+        Posture::Unsafe,
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(sandbox.layout(), session.layout());
+    assert_eq!(sandbox.layout().private_dir(), session.dir());
+    assert_eq!(sandbox.layout().scratch(), session.tmp_dir());
+}
+
+#[test]
+fn socket_override_exposes_the_override_socket_without_unprotecting_private_state() {
+    use crate::session::{Session, SKILL_ACTIVATIONS_FILE};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let main = Session::create_in(&tmp.path().join("sessions")).unwrap();
+    let sub = Session::create_in(&tmp.path().join("sub-sessions")).unwrap();
+    fs::write(sub.dir().join(SKILL_ACTIVATIONS_FILE), "[]\n").unwrap();
+    let socket_path = sub.socket_path();
+    let _listener = unix_listener_at(&socket_path);
+
+    let layout = sub.layout_with_scratch(&main.tmp_dir());
+    let sandbox = Sandbox::with_brokk_exe(
+        &Config::default(),
+        &workspace,
+        &layout,
+        Posture::Unsafe,
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap()
+    .with_socket_override(&socket_path)
+    .unwrap();
+
+    assert_eq!(sandbox.layout().private_dir(), sub.dir());
+    assert_eq!(sandbox.layout().scratch(), main.tmp_dir());
+    assert_eq!(
+        sandbox
+            .writable()
+            .writable_mounts()
+            .iter()
+            .filter(|m| {
+                let private = sub.dir();
+                m.source.starts_with(private) || m.target.starts_with(private)
+            })
+            .count(),
+        0
+    );
+    // Override socket is the exposed socket, not the layout default.
+    let command = sandbox.command("true");
+    let env: HashMap<_, _> = command.as_std().get_envs().collect();
+    assert_eq!(
+        env.get(OsStr::new("BROKK_SOCK"))
+            .and_then(|value| *value)
+            .map(|value| value.to_string_lossy().into_owned()),
+        Some(socket_path.to_string_lossy().into_owned())
+    );
+    let mounts = sandbox.mounts();
+    assert!(mounts
+        .iter()
+        .any(|mount| mount.read_only && mount.target == socket_path));
+}
+
+#[tokio::test]
+async fn real_bwrap_socket_override_is_reachable_while_private_state_stays_masked() {
+    use crate::session::Session;
+
+    let tmp = real_tempdir();
+    let workspace = tmp.path().join("workspace");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    let main = Session::create_in(&tmp.path().join("main-sessions")).unwrap();
+    let sub = Session::create_in(&tmp.path().join("sub-sessions")).unwrap();
+    fs::write(sub.transcript_path(), "subagent secret\n").unwrap();
+    let socket_path = sub.socket_path();
+    let listener = unix_listener_at(&socket_path);
+    let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepted_flag = accepted.clone();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            accepted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let mut host = real_host(&home);
+    host.insert(
+        OsString::from("BROKK_SOCK"),
+        socket_path.as_os_str().to_os_string(),
+    );
+    let layout = sub.layout_with_scratch(&main.tmp_dir());
+    let sandbox = real_bwrap_sandbox(&workspace, &layout, &Config::default(), &host)
+        .with_socket_override(&socket_path)
+        .unwrap();
+    assert!(sandbox.mounts().iter().any(|mount| {
+        mount.read_only && mount.source == socket_path && mount.target == socket_path
+    }));
+
+    let transcript_q = shell_quote(&sub.transcript_path());
+    let socket_q = shell_quote(&socket_path);
+    let script = format!(
+        "if cat '{transcript_q}' >/dev/null 2>&1; then echo readable-private; else echo hidden-private; fi\n\
+         if rm '{socket_q}' 2>/dev/null; then echo socket-unlinked; else echo unlink-denied; fi\n\
+         python3 -c \"import socket, os; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(os.environ['BROKK_SOCK']); s.sendall(b'x'); s.close(); print('connected')\"\n"
+    );
+    let argv = sandbox.argv("true");
+    assert!(window_contains(
+        &argv,
+        &["--tmpfs", &sub.dir().to_string_lossy()]
+    ));
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        sandbox.command(&script).output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => panic!("failed to spawn bwrap: {error}"),
+        Err(_) => panic!("socket override smoke test timed out"),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && userns_unavailable(&stderr) {
+        eprintln!("skipping socket override bwrap test: user namespaces unavailable: {stderr}");
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "socket override failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
+    assert!(stdout.contains("hidden-private"), "{stdout}");
+    assert!(stdout.contains("unlink-denied"), "{stdout}");
+    assert!(stdout.contains("connected"), "{stdout}");
+    assert!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        "host listener never accepted overridden socket connection"
     );
 }

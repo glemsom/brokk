@@ -11,7 +11,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::provider::{Provider, ProviderRequest, StreamEvent, ToolCall, Usage};
+use crate::provider::{
+    redact_credentials, Provider, ProviderRequest, StreamEvent, ToolCall, Usage,
+};
 
 const STREAM_CHANNEL_CAPACITY: usize = 64;
 const CANCEL_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -180,7 +182,7 @@ fn classify_turn(
         if let Some(error) = stream_error {
             return RoundEnd::Failed {
                 interrupted: false,
-                message: format!("provider stream error: {error:#}"),
+                message: redact_credentials(&format!("provider stream error: {error:#}")),
             };
         }
     }
@@ -192,11 +194,11 @@ fn classify_turn(
         TaskResult::Completed => RoundEnd::Completed,
         TaskResult::ProviderError(error) => RoundEnd::Failed {
             interrupted: false,
-            message: format!("provider error: {error:#}"),
+            message: redact_credentials(&format!("provider error: {error:#}")),
         },
         TaskResult::TaskFailed(join_error) => RoundEnd::Failed {
             interrupted: false,
-            message: format!("provider task failed: {join_error}"),
+            message: redact_credentials(&format!("provider task failed: {join_error}")),
         },
     }
 }
@@ -226,12 +228,12 @@ fn classify_summary(
     match (cancelled, error) {
         (true, Some(message)) => RoundEnd::Failed {
             interrupted: true,
-            message,
+            message: redact_credentials(&message),
         },
         (true, None) => RoundEnd::Interrupted,
         (false, Some(message)) => RoundEnd::Failed {
             interrupted: false,
-            message,
+            message: redact_credentials(&message),
         },
         (false, None) => RoundEnd::Completed,
     }
@@ -572,6 +574,73 @@ mod tests {
                 message: "summary provider error: backend down".to_string(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn provider_errors_redact_credentials_across_turn_and_summary_modes() {
+        let cancel = CancellationToken::new();
+        let mut sink = RecordingSink::default();
+
+        let stream_error =
+            "HTTP 429 rate limit exceeded; Authorization: Bearer sk-live-SECRET123456";
+        let turn_stream = collect_stream(
+            &mock(Script::StreamError(stream_error)),
+            request(),
+            &cancel,
+            CollectorMode::Turn { sink: &mut sink },
+        )
+        .await;
+        let RoundEnd::Failed { message, .. } = turn_stream.end else {
+            panic!("expected failed turn stream");
+        };
+        assert!(message.contains("HTTP 429"), "{message}");
+        assert!(message.contains("rate limit"), "{message}");
+        assert!(!message.contains("SECRET123456"), "{message}");
+        assert!(
+            crate::provider::retry::is_retryable_provider_error(&message),
+            "{message}"
+        );
+
+        let summary_stream = collect_stream(
+            &mock(Script::StreamError(stream_error)),
+            request(),
+            &cancel,
+            CollectorMode::Summary,
+        )
+        .await;
+        let RoundEnd::Failed { message, .. } = summary_stream.end else {
+            panic!("expected failed summary stream");
+        };
+        assert!(!message.contains("SECRET123456"), "{message}");
+
+        let provider_error = "upstream failed for https://user:pass@example.com/?api_key=topsecret";
+        let turn_provider = collect_stream(
+            &mock(Script::ReturnError(provider_error)),
+            request(),
+            &cancel,
+            CollectorMode::Turn { sink: &mut sink },
+        )
+        .await;
+        let RoundEnd::Failed { message, .. } = turn_provider.end else {
+            panic!("expected failed provider turn");
+        };
+        assert!(message.starts_with("provider error:"), "{message}");
+        assert!(!message.contains("pass@"), "{message}");
+        assert!(!message.contains("topsecret"), "{message}");
+
+        let summary_provider = collect_stream(
+            &mock(Script::ReturnError(provider_error)),
+            request(),
+            &cancel,
+            CollectorMode::Summary,
+        )
+        .await;
+        let RoundEnd::Failed { message, .. } = summary_provider.end else {
+            panic!("expected failed provider summary");
+        };
+        assert!(message.starts_with("summary provider error:"), "{message}");
+        assert!(!message.contains("pass@"), "{message}");
+        assert!(!message.contains("topsecret"), "{message}");
     }
 
     #[tokio::test]
