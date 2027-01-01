@@ -100,9 +100,9 @@ mod tests {
         (session, tmp)
     }
 
-    fn state() -> Arc<Mutex<AgentState>> {
+    fn state(session: &Session) -> Arc<Mutex<AgentState>> {
         Arc::new(Mutex::new(AgentState::new_for_tool_record(
-            WorkingContext::new(Conversation::new("seed")),
+            WorkingContext::new(session.clone(), Conversation::new("seed")),
         )))
     }
 
@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn start_emits_started_then_records_transcript_tool_call() {
         let (session, _tmp) = fixture();
-        let state = state();
+        let state = state(&session);
         let (events, mut rx) = mpsc::unbounded_channel();
 
         let record = ToolCallRecord::start(
@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn reserve_seq_allocates_monotonic_sequences() {
         let (session, _tmp) = fixture();
-        let state = state();
+        let state = state(&session);
         let (events, _rx) = mpsc::unbounded_channel();
         let record = ToolCallRecord::start(&session, &events, &state, "call-1", "pwd", "", 30);
 
@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn finish_appends_working_context_exactly_once_and_emits_finished() {
         let (session, _tmp) = fixture();
-        let state = state();
+        let state = state(&session);
         let (events, mut rx) = mpsc::unbounded_channel();
 
         ToolCallRecord::start(&session, &events, &state, "call-1", "pwd", "", 30)
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn finish_records_transcript_result_after_result_append_and_start_records_before() {
         let (session, _tmp) = fixture();
-        let state = state();
+        let state = state(&session);
         let (events, _rx) = mpsc::unbounded_channel();
 
         ToolCallRecord::start(&session, &events, &state, "call-1", "pwd", "", 30)

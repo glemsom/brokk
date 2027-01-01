@@ -1,0 +1,1183 @@
+//! Single orchestration interface for automatic, manual, and last-resort
+//! context-maintenance passes. See `docs/architecture.md` (context maintenance).
+
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::AgentEvent;
+use crate::compaction;
+use crate::config::{ProviderConfig, ReasoningEffort};
+use crate::context_maintenance::{
+    self, MaintenanceDecision, MaintenanceOutcome, MaintenancePolicy, MaintenanceSkip,
+    PostTrimDecision,
+};
+use crate::estimator::ContextSize;
+use crate::provider::{ChatMessage, Provider, ProviderRequest, Role, Usage, UsagePurpose};
+use crate::session::{Session, TranscriptEvent};
+use crate::stream_collector::{collect_stream, CollectorMode, RoundEnd};
+use crate::working_context::{
+    CompactionBegin, CompactionOrigin, CompactionOutcome, CompactionSummary, TrimOutcome,
+    WorkingContext,
+};
+
+const NOT_ADOPTED_REASON: &str =
+    "context maintenance not adopted: context changed during compaction";
+
+/// The narrow host seam the maintenance pass mutates working context and
+/// accounting through. Implementations must not hold their lock across awaits.
+pub(crate) trait MaintenanceHost {
+    fn with_working<R>(&self, f: impl FnOnce(&mut WorkingContext) -> R) -> R;
+    fn apply_compaction_usage(&self, usage: Usage, model: &str);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PassTrigger {
+    /// Smart-zone plan with backoff skip, deterministic trim, then conditional
+    /// compaction.
+    Automatic,
+    /// Ignore trigger and backoff; trim then force compaction.
+    Manual,
+    /// Compaction only, without trim, regardless of maintenance backoff.
+    LastResort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PassReport {
+    /// The automatic planning skip decision; never set for manual or last-resort.
+    pub skipped: Option<MaintenanceSkip>,
+    /// The persisted pass outcome, present iff a pass ran.
+    pub outcome: Option<MaintenanceOutcome>,
+    /// The formatted failure or non-adoption reason, if any.
+    pub failure: Option<String>,
+    /// Raw compaction outcome for callers that decide retry or user errors.
+    pub compaction: Option<CompactionOutcome>,
+}
+
+pub(crate) struct PassRequest<'a> {
+    pub session: &'a Session,
+    pub provider: &'a Arc<dyn Provider>,
+    pub provider_config: &'a ProviderConfig,
+    pub policy: &'a MaintenancePolicy,
+    pub system: &'a str,
+    pub current_turn_start: usize,
+    pub trigger: PassTrigger,
+    pub cancel: &'a CancellationToken,
+    pub events: Option<&'a mpsc::UnboundedSender<AgentEvent>>,
+}
+
+/// Runs one maintenance pass for any trigger and returns an already-classified
+/// report. The caller binds the provider to the working context before calling.
+pub(crate) async fn run_pass(host: &impl MaintenanceHost, request: PassRequest<'_>) -> PassReport {
+    let session = request.session;
+    let provider_config = request.provider_config;
+    let policy = request.policy;
+    let system = request.system;
+    let current_turn_start = request.current_turn_start;
+    let trigger = request.trigger;
+    let events = request.events;
+
+    if trigger == PassTrigger::Automatic {
+        let (estimate_before, decision) = host.with_working(|working| {
+            working.load_maintenance_state_if_needed();
+            let estimate_before = working.context_size(system).tokens();
+            let decision = context_maintenance::plan_maintenance(
+                policy,
+                estimate_before,
+                working.maintenance_state(),
+            );
+            (estimate_before, decision)
+        });
+        if let MaintenanceDecision::Skip(skip) = decision {
+            if let MaintenanceSkip::BackingOff {
+                last_post_pass_estimate,
+                growth_delta_tokens,
+                required_tokens,
+            } = skip
+            {
+                let reason = format!(
+                    "diminishing returns: projected {estimate_before} tokens is below retry threshold {required_tokens} (last post-pass {last_post_pass_estimate} + growth delta {growth_delta_tokens}; smart-zone trigger {})",
+                    policy.trigger_tokens()
+                );
+                session.record_or_warn(&TranscriptEvent::context_maintenance_skipped(
+                    reason,
+                    estimate_before as u64,
+                    last_post_pass_estimate as u64,
+                    0,
+                ));
+            }
+            return PassReport {
+                skipped: Some(skip),
+                outcome: None,
+                failure: None,
+                compaction: None,
+            };
+        }
+    }
+
+    let before = measure_unanchored(host, system);
+
+    let mut trim_failure = None;
+    if matches!(trigger, PassTrigger::Automatic | PassTrigger::Manual) {
+        let (trim_outcome, notices) = host.with_working(|working| {
+            let outcome = working.trim(policy, system, current_turn_start, provider_config.vision);
+            let notices = working.take_notices();
+            (outcome, notices)
+        });
+        emit_notices(events, notices);
+        if let TrimOutcome::Failed { reason } = trim_outcome {
+            tracing::warn!(%reason, "context trim failed; keeping original context");
+            trim_failure = Some(format!("context trim failed: {reason}"));
+        }
+    }
+
+    let mut compaction = None;
+    let mut synthesized_trim_failure = false;
+    match trigger {
+        PassTrigger::Automatic => {
+            if trim_failure.is_none() {
+                let compact = host.with_working(|working| {
+                    let estimate_after_trim = working.context_size(system).tokens();
+                    matches!(
+                        context_maintenance::plan_compaction_after_trim(
+                            policy,
+                            estimate_after_trim
+                        ),
+                        PostTrimDecision::Compact
+                    )
+                });
+                if compact {
+                    compaction =
+                        Some(run_compaction(host, &request, CompactionOrigin::Maintenance).await);
+                }
+            }
+        }
+        PassTrigger::Manual => {
+            if let Some(reason) = trim_failure.clone() {
+                synthesized_trim_failure = true;
+                compaction = Some(CompactionOutcome::Failed {
+                    reason,
+                    usage: None,
+                });
+            } else {
+                compaction =
+                    Some(run_compaction(host, &request, CompactionOrigin::Maintenance).await);
+            }
+        }
+        PassTrigger::LastResort => {
+            compaction = Some(run_compaction(host, &request, CompactionOrigin::LastResort).await);
+        }
+    }
+
+    if trigger == PassTrigger::Automatic {
+        if let Some(CompactionOutcome::Failed { reason, .. }) = &compaction {
+            tracing::warn!(
+                %reason,
+                "context maintenance compaction failed; keeping trimmed context"
+            );
+        }
+    }
+
+    let (kind, failure) = classify_pass(
+        trigger,
+        trim_failure,
+        compaction.as_ref(),
+        synthesized_trim_failure,
+    );
+    let recorded = record_pass_result(host, session, policy, system, before, kind, failure.clone());
+    PassReport {
+        skipped: None,
+        outcome: Some(recorded),
+        failure,
+        compaction,
+    }
+}
+
+/// Reverts an adopted maintenance result rejected by the provider and records
+/// the failed backoff pass and audit event. Returns whether a revert happened.
+pub(crate) fn revert_rejected_maintenance(
+    host: &impl MaintenanceHost,
+    session: &Session,
+    policy: &MaintenancePolicy,
+    system: &str,
+    message: &str,
+) -> bool {
+    let before = measure_unanchored(host, system);
+    if !host.with_working(|working| working.revert_rejected_maintenance()) {
+        return false;
+    }
+    let reason = format!("provider rejected maintained context: {message}");
+    record_pass_result(
+        host,
+        session,
+        policy,
+        system,
+        before,
+        MaintenanceOutcome::Failed,
+        Some(reason),
+    );
+    true
+}
+
+/// Records a compaction pass that could not run (for example because provider
+/// construction failed).
+pub(crate) fn record_failed_compaction_pass(
+    host: &impl MaintenanceHost,
+    session: &Session,
+    policy: &MaintenancePolicy,
+    system: &str,
+    outcome: &CompactionOutcome,
+) {
+    let before = measure_unanchored(host, system);
+    let (kind, failure) = classify_pass(PassTrigger::Manual, None, Some(outcome), false);
+    record_pass_result(host, session, policy, system, before, kind, failure);
+}
+
+fn measure_unanchored(host: &impl MaintenanceHost, system: &str) -> ContextSize {
+    host.with_working(|working| {
+        ContextSize::measure(working.conversation().messages(), system, None)
+    })
+}
+
+fn emit_notices(events: Option<&mpsc::UnboundedSender<AgentEvent>>, notices: Vec<AgentEvent>) {
+    if let Some(events) = events {
+        for event in notices {
+            let _ = events.send(event);
+        }
+    }
+}
+
+fn record_pass_result(
+    host: &impl MaintenanceHost,
+    session: &Session,
+    policy: &MaintenancePolicy,
+    system: &str,
+    before: ContextSize,
+    kind: MaintenanceOutcome,
+    failure: Option<String>,
+) -> MaintenanceOutcome {
+    let after = measure_unanchored(host, system);
+    let saved_tokens = after.saved_since(before);
+    let recorded = host.with_working(|working| {
+        let post_pass_estimate = working.context_size(system).tokens();
+        working.record_maintenance_pass(policy, kind, saved_tokens, post_pass_estimate)
+    });
+    if let Some(reason) = failure {
+        session.record_or_warn(&TranscriptEvent::context_maintenance_failed(
+            reason,
+            before.tokens() as u64,
+            after.tokens() as u64,
+            saved_tokens as u64,
+        ));
+    }
+    recorded
+}
+
+fn classify_pass(
+    trigger: PassTrigger,
+    trim_failure: Option<String>,
+    compaction: Option<&CompactionOutcome>,
+    synthesized_trim_failure: bool,
+) -> (MaintenanceOutcome, Option<String>) {
+    match trigger {
+        PassTrigger::Automatic => {
+            let mut kind = if compaction.is_some() {
+                MaintenanceOutcome::Compacted
+            } else {
+                MaintenanceOutcome::Trimmed
+            };
+            let mut failure = trim_failure;
+            match compaction {
+                Some(CompactionOutcome::Compacted { .. }) | None => {}
+                Some(CompactionOutcome::EditWon { .. }) => {
+                    failure = Some(NOT_ADOPTED_REASON.to_string());
+                }
+                Some(CompactionOutcome::Failed { reason, .. }) => {
+                    failure = Some(format!("context compaction failed: {reason}"));
+                }
+            }
+            if failure.is_some() {
+                kind = MaintenanceOutcome::Failed;
+            }
+            (kind, failure)
+        }
+        PassTrigger::Manual | PassTrigger::LastResort => match compaction {
+            Some(CompactionOutcome::Compacted { .. }) => (MaintenanceOutcome::Compacted, None),
+            Some(CompactionOutcome::EditWon { .. }) => (
+                MaintenanceOutcome::Failed,
+                Some(NOT_ADOPTED_REASON.to_string()),
+            ),
+            Some(CompactionOutcome::Failed { reason, .. }) => {
+                let failure = if synthesized_trim_failure {
+                    reason.clone()
+                } else {
+                    format!("context compaction failed: {reason}")
+                };
+                (MaintenanceOutcome::Failed, Some(failure))
+            }
+            None => (
+                MaintenanceOutcome::Failed,
+                Some("context maintenance produced no compaction outcome".to_string()),
+            ),
+        },
+    }
+}
+
+async fn request_compaction_summary(
+    provider: &Arc<dyn Provider>,
+    provider_config: &ProviderConfig,
+    input: String,
+    cancel: &CancellationToken,
+) -> CompactionSummary {
+    let request = ProviderRequest {
+        model: provider_config.model.clone(),
+        system: compaction::SUMMARY_SYSTEM_PROMPT.to_string(),
+        messages: vec![ChatMessage::text(Role::User, input)],
+        tools: Vec::new(),
+        reasoning_effort: ReasoningEffort::Auto,
+    };
+    let collected = collect_stream(provider, request, cancel, CollectorMode::Summary).await;
+    let (interrupted, error) = match collected.end {
+        RoundEnd::Completed => (false, None),
+        RoundEnd::Interrupted => (true, None),
+        RoundEnd::Failed {
+            interrupted,
+            message,
+        } => (interrupted, Some(message)),
+    };
+    CompactionSummary {
+        text: collected.text,
+        usage: collected.usage,
+        completed: collected.completed,
+        called_tools: !collected.calls.is_empty(),
+        refused: collected.refused,
+        interrupted,
+        error,
+    }
+}
+
+async fn run_compaction(
+    host: &impl MaintenanceHost,
+    request: &PassRequest<'_>,
+    origin: CompactionOrigin,
+) -> CompactionOutcome {
+    let provider = request.provider;
+    let provider_config = request.provider_config;
+    let policy = request.policy;
+    let system = request.system;
+    let cancel = request.cancel;
+    let events = request.events;
+    let begin = host.with_working(|working| working.begin_compaction(policy, origin, system));
+    let job = match begin {
+        CompactionBegin::Ready(job) => job,
+        CompactionBegin::Failed(reason) => {
+            return CompactionOutcome::Failed {
+                reason,
+                usage: None,
+            };
+        }
+    };
+    let summary = request_compaction_summary(
+        provider,
+        provider_config,
+        job.summary_input().to_string(),
+        cancel,
+    )
+    .await;
+    let (outcome, notices) = host.with_working(|working| {
+        let outcome = working.finish_compaction(job, summary);
+        let notices = working.take_notices();
+        (outcome, notices)
+    });
+    emit_notices(events, notices);
+    if let Some(usage) = outcome.usage() {
+        host.apply_compaction_usage(usage, &provider_config.model);
+        if let Some(events) = events {
+            let _ = events.send(AgentEvent::UsageWithPurpose {
+                usage,
+                purpose: UsagePurpose::Compaction,
+            });
+        }
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use crate::config::WireFormat;
+    use crate::conversation::Conversation;
+    use crate::provider::StreamEvent;
+    use crate::working_context::WorkingContext;
+    use tokio::sync::mpsc;
+
+    struct TestHost {
+        working: Mutex<WorkingContext>,
+        applied: Mutex<Vec<(Usage, String)>>,
+    }
+
+    impl TestHost {
+        fn new(working: WorkingContext) -> Self {
+            Self {
+                working: Mutex::new(working),
+                applied: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl MaintenanceHost for TestHost {
+        fn with_working<R>(&self, f: impl FnOnce(&mut WorkingContext) -> R) -> R {
+            let mut working = self
+                .working
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            f(&mut working)
+        }
+
+        fn apply_compaction_usage(&self, usage: Usage, model: &str) {
+            self.applied
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((usage, model.to_string()));
+        }
+    }
+
+    struct SummaryProvider {
+        events: Mutex<Option<Vec<StreamEvent>>>,
+        requests: Mutex<Vec<ProviderRequest>>,
+    }
+
+    impl SummaryProvider {
+        fn new(events: Vec<StreamEvent>) -> Self {
+            Self {
+                events: Mutex::new(Some(events)),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for SummaryProvider {
+        fn name(&self) -> &str {
+            "summary-test"
+        }
+
+        fn context_window(&self) -> usize {
+            200_000
+        }
+
+        fn wire_format(&self) -> WireFormat {
+            WireFormat::Chat
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+            tx: mpsc::Sender<anyhow::Result<StreamEvent>>,
+            _cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+            let events = self
+                .events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(events) = events {
+                for event in events {
+                    let _ = tx.send(Ok(event)).await;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn text_with_tokens(tokens: usize) -> String {
+        let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
+        let per_line = crate::estimator::estimate_text_tokens(line).max(1);
+        line.repeat(tokens.div_ceil(per_line))
+    }
+
+    fn trim_triggering_history() -> Vec<ChatMessage> {
+        let failed_call = ChatMessage {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: vec![crate::provider::ToolCall {
+                id: "call_fail".to_string(),
+                name: "bash".to_string(),
+                arguments: r#"{"command":"make"}"#.to_string(),
+            }],
+            tool_call_id: None,
+            attachments: Vec::new(),
+        };
+        let failed_result = ChatMessage::tool_result(
+            "call_fail",
+            format!(
+                "exit code: 7 · elapsed 0.02s\n\n{}",
+                text_with_tokens(40_000)
+            ),
+        );
+        vec![
+            ChatMessage::text(Role::User, "old task"),
+            failed_call,
+            failed_result,
+            ChatMessage::text(Role::User, text_with_tokens(8_500)),
+        ]
+    }
+
+    fn failed_audit_events(session: &Session) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(session.transcript_path())
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|value| value["type"] == "context_maintenance_failed")
+            .collect()
+    }
+
+    fn bound_host(
+        session: &Session,
+        conversation: Conversation,
+        provider: &Arc<dyn Provider>,
+        config: &ProviderConfig,
+    ) -> TestHost {
+        let mut working = WorkingContext::new(session.clone(), conversation);
+        working.bind_provider(provider, config);
+        TestHost::new(working)
+    }
+
+    #[tokio::test]
+    async fn request_summary_maps_stream_result_to_compaction_summary() {
+        let usage = Usage {
+            input_tokens: 30,
+            output_tokens: 4,
+            cached_tokens: None,
+        };
+        let provider = Arc::new(SummaryProvider::new(vec![
+            StreamEvent::TextDelta("## Task state\nsummary".to_string()),
+            StreamEvent::Usage(usage),
+            StreamEvent::Done,
+        ]));
+        let provider_requests = provider.clone();
+        let provider: Arc<dyn Provider> = provider;
+        let cancel = CancellationToken::new();
+
+        let summary = request_compaction_summary(
+            &provider,
+            &ProviderConfig::default(),
+            "history".to_string(),
+            &cancel,
+        )
+        .await;
+
+        assert_eq!(summary.text, "## Task state\nsummary");
+        assert_eq!(summary.usage, Some(usage));
+        assert!(summary.completed);
+        assert!(!summary.called_tools);
+        assert!(!summary.refused);
+        assert!(!summary.interrupted);
+        assert_eq!(summary.error, None);
+        let requests = provider_requests
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].system, compaction::SUMMARY_SYSTEM_PROMPT);
+        assert!(requests[0].tools.is_empty());
+        assert_eq!(requests[0].messages.len(), 1);
+        assert_eq!(requests[0].messages[0].content, "history");
+    }
+
+    #[tokio::test]
+    async fn attempt_compaction_fails_without_summary_call_when_no_cut_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let provider = Arc::new(SummaryProvider::new(vec![StreamEvent::Done]));
+        let provider_requests = provider.clone();
+        let provider: Arc<dyn Provider> = provider;
+        let config = ProviderConfig::default();
+        let host = bound_host(&session, Conversation::new("small"), &provider, &config);
+
+        let report = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &config,
+                policy: &MaintenancePolicy::default(),
+                system: "",
+                current_turn_start: 0,
+                trigger: PassTrigger::LastResort,
+                cancel: &CancellationToken::new(),
+                events: None,
+            },
+        )
+        .await;
+
+        assert!(report.skipped.is_none());
+        assert_eq!(report.outcome, Some(MaintenanceOutcome::Failed));
+        assert!(
+            matches!(
+                report.compaction,
+                Some(CompactionOutcome::Failed { usage: None, .. })
+            ),
+            "{:?}",
+            report.compaction
+        );
+        assert!(report
+            .failure
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("context compaction failed:")));
+        assert!(provider_requests
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_pass_compacts_with_fake_provider_and_records_usage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let usage = Usage {
+            input_tokens: 600,
+            output_tokens: 40,
+            cached_tokens: None,
+        };
+        let provider = Arc::new(SummaryProvider::new(vec![
+            StreamEvent::TextDelta("## Task state\nsummary".to_string()),
+            StreamEvent::Usage(usage),
+            StreamEvent::Done,
+        ]));
+        let provider: Arc<dyn Provider> = provider;
+        let config = ProviderConfig::default();
+        let old = format!("old section {}", text_with_tokens(9_000));
+        let conversation = Conversation::from_messages(vec![
+            ChatMessage::text(Role::User, old),
+            ChatMessage::text(Role::User, "recent section"),
+        ]);
+        let host = bound_host(&session, conversation, &provider, &config);
+        let policy = MaintenancePolicy::new(40_000, 75);
+        let (events, mut rx) = mpsc::unbounded_channel();
+
+        let report = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &config,
+                policy: &policy,
+                system: "",
+                current_turn_start: 2,
+                trigger: PassTrigger::Manual,
+                cancel: &CancellationToken::new(),
+                events: Some(&events),
+            },
+        )
+        .await;
+
+        assert!(report.skipped.is_none());
+        assert_eq!(report.outcome, Some(MaintenanceOutcome::Compacted));
+        assert_eq!(report.failure, None);
+        assert!(matches!(
+            report.compaction,
+            Some(CompactionOutcome::Compacted { usage: Some(found) }) if found == usage
+        ));
+        assert_eq!(
+            host.applied.lock().unwrap().as_slice(),
+            &[(usage, config.model.clone())]
+        );
+        let mut sent = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            sent.push(event);
+        }
+        assert!(sent.iter().any(|event| matches!(
+            event,
+            AgentEvent::CompactionNotice(message) if message.starts_with("context compacted:")
+        )));
+        assert!(sent.iter().any(|event| matches!(
+            event,
+            AgentEvent::UsageWithPurpose {
+                purpose: UsagePurpose::Compaction,
+                ..
+            }
+        )));
+        let history = host.with_working(|working| working.conversation().snapshot());
+        assert!(history[0]
+            .content
+            .starts_with(compaction::SUMMARY_PREFIX.as_str()));
+    }
+
+    #[tokio::test]
+    async fn manual_pass_records_failed_audit_when_no_cut_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(SummaryProvider::new(vec![StreamEvent::Done]));
+        let config = ProviderConfig::default();
+        let host = bound_host(&session, Conversation::new("small"), &provider, &config);
+
+        let report = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &config,
+                policy: &MaintenancePolicy::default(),
+                system: "",
+                current_turn_start: 0,
+                trigger: PassTrigger::Manual,
+                cancel: &CancellationToken::new(),
+                events: None,
+            },
+        )
+        .await;
+
+        assert_eq!(report.outcome, Some(MaintenanceOutcome::Failed));
+        assert_eq!(
+            report.failure.as_deref(),
+            Some("context compaction failed: no safe compaction cut point")
+        );
+        let transcript = std::fs::read_to_string(session.transcript_path()).unwrap_or_default();
+        let failed: Vec<serde_json::Value> = transcript
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|value| value["type"] == "context_maintenance_failed")
+            .collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(
+            failed[0]["reason"],
+            "context compaction failed: no safe compaction cut point"
+        );
+        let state = host.with_working(|working| working.maintenance_state().clone());
+        assert!(state.diminishing);
+        assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Failed));
+    }
+
+    #[tokio::test]
+    async fn automatic_backoff_skip_records_audit_and_does_not_mutate_state() {
+        use crate::context_maintenance::MaintenanceState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let state = MaintenanceState {
+            last_post_pass_estimate: Some(10_000),
+            last_savings_tokens: 1_000,
+            diminishing: true,
+            last_outcome: Some(MaintenanceOutcome::Diminishing),
+        };
+        std::fs::write(
+            session.context_maintenance_path(),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let conversation = Conversation::from_messages(vec![ChatMessage::text(
+            Role::User,
+            text_with_tokens(10_500),
+        )]);
+        let mut working = WorkingContext::new(session.clone(), conversation);
+        working.bind_codec(
+            Arc::new(SummaryProvider::new(Vec::new())),
+            "test-model",
+            "http://localhost",
+        );
+        let host = TestHost::new(working);
+        let provider: Arc<dyn Provider> = Arc::new(SummaryProvider::new(Vec::new()));
+        let config = ProviderConfig::default();
+        let policy = MaintenancePolicy::new(20_000, 50);
+
+        let report = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &config,
+                policy: &policy,
+                system: "",
+                current_turn_start: 0,
+                trigger: PassTrigger::Automatic,
+                cancel: &CancellationToken::new(),
+                events: None,
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(report.skipped, Some(MaintenanceSkip::BackingOff { .. })),
+            "{:?}",
+            report.skipped
+        );
+        assert_eq!(report.outcome, None);
+        assert_eq!(report.failure, None);
+        assert_eq!(report.compaction, None);
+        let transcript = std::fs::read_to_string(session.transcript_path()).unwrap();
+        let skipped: Vec<serde_json::Value> = transcript
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|value| value["type"] == "context_maintenance_skipped")
+            .collect();
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("diminishing returns"));
+        assert_eq!(skipped[0]["after_tokens"].as_u64(), Some(10_000));
+        assert_eq!(skipped[0]["saved_tokens"].as_u64(), Some(0));
+        assert_eq!(
+            host.with_working(|working| working.maintenance_state().clone()),
+            state
+        );
+    }
+
+    #[test]
+    fn pass_outcome_classification_matches_triggers_and_failures() {
+        let trim_failure = Some("context trim failed: validator rejected".to_string());
+        assert_eq!(
+            classify_pass(PassTrigger::Automatic, None, None, false),
+            (MaintenanceOutcome::Trimmed, None)
+        );
+        assert_eq!(
+            classify_pass(PassTrigger::Automatic, trim_failure.clone(), None, false),
+            (MaintenanceOutcome::Failed, trim_failure.clone())
+        );
+        assert_eq!(
+            classify_pass(
+                PassTrigger::Automatic,
+                None,
+                Some(&CompactionOutcome::Compacted { usage: None }),
+                false
+            ),
+            (MaintenanceOutcome::Compacted, None)
+        );
+        assert_eq!(
+            classify_pass(
+                PassTrigger::Automatic,
+                None,
+                Some(&CompactionOutcome::EditWon { usage: None }),
+                false
+            ),
+            (
+                MaintenanceOutcome::Failed,
+                Some(NOT_ADOPTED_REASON.to_string())
+            )
+        );
+        assert_eq!(
+            classify_pass(
+                PassTrigger::Automatic,
+                None,
+                Some(&CompactionOutcome::Failed {
+                    reason: "summary was empty".to_string(),
+                    usage: None,
+                }),
+                false
+            ),
+            (
+                MaintenanceOutcome::Failed,
+                Some("context compaction failed: summary was empty".to_string())
+            )
+        );
+
+        for trigger in [PassTrigger::Manual, PassTrigger::LastResort] {
+            assert_eq!(
+                classify_pass(
+                    trigger,
+                    None,
+                    Some(&CompactionOutcome::Compacted { usage: None }),
+                    false
+                ),
+                (MaintenanceOutcome::Compacted, None)
+            );
+            assert_eq!(
+                classify_pass(
+                    trigger,
+                    None,
+                    Some(&CompactionOutcome::EditWon { usage: None }),
+                    false
+                ),
+                (
+                    MaintenanceOutcome::Failed,
+                    Some(NOT_ADOPTED_REASON.to_string())
+                )
+            );
+            assert_eq!(
+                classify_pass(
+                    trigger,
+                    None,
+                    Some(&CompactionOutcome::Failed {
+                        reason: "compaction interrupted".to_string(),
+                        usage: None,
+                    }),
+                    false
+                ),
+                (
+                    MaintenanceOutcome::Failed,
+                    Some("context compaction failed: compaction interrupted".to_string())
+                )
+            );
+            assert_eq!(
+                classify_pass(
+                    trigger,
+                    trim_failure.clone(),
+                    Some(&CompactionOutcome::Failed {
+                        reason: "context trim failed: validator rejected".to_string(),
+                        usage: None,
+                    }),
+                    true
+                ),
+                (MaintenanceOutcome::Failed, trim_failure.clone())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_trim_only_pass_below_trigger_skips_summary_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let provider = Arc::new(SummaryProvider::new(vec![StreamEvent::Done]));
+        let provider_requests = provider.clone();
+        let provider: Arc<dyn Provider> = provider;
+        let config = ProviderConfig::default();
+        let host = bound_host(
+            &session,
+            Conversation::from_messages(trim_triggering_history()),
+            &provider,
+            &config,
+        );
+        let policy = MaintenancePolicy::new(40_000, 75);
+
+        let report = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &config,
+                policy: &policy,
+                system: "",
+                current_turn_start: 4,
+                trigger: PassTrigger::Automatic,
+                cancel: &CancellationToken::new(),
+                events: None,
+            },
+        )
+        .await;
+
+        assert!(report.skipped.is_none());
+        assert_eq!(report.outcome, Some(MaintenanceOutcome::Trimmed));
+        assert_eq!(report.failure, None);
+        assert_eq!(report.compaction, None);
+        assert!(provider_requests
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+        let history = host.with_working(|working| working.conversation().snapshot());
+        assert!(history
+            .iter()
+            .any(|message| message.content.contains("trimmed failed tool call")));
+        let state = host.with_working(|working| working.maintenance_state().clone());
+        assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Trimmed));
+        assert!(!state.diminishing);
+    }
+
+    #[tokio::test]
+    async fn manual_pass_synthesizes_failed_compaction_when_trim_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let provider = Arc::new(SummaryProvider::new(vec![StreamEvent::Done]));
+        let provider_requests = provider.clone();
+        let provider: Arc<dyn Provider> = provider;
+        let config = ProviderConfig::default();
+        let host = bound_host(
+            &session,
+            Conversation::from_messages(trim_triggering_history()),
+            &provider,
+            &config,
+        );
+        let policy = MaintenancePolicy::new(40_000, 75);
+        // Removing the session directory makes pre-trim archiving fail through
+        // the real trim path, without needing an invalid trim plan.
+        std::fs::remove_dir_all(session.dir()).unwrap();
+
+        let report = run_pass(
+            &host,
+            PassRequest {
+                session: &session,
+                provider: &provider,
+                provider_config: &config,
+                policy: &policy,
+                system: "",
+                current_turn_start: 4,
+                trigger: PassTrigger::Manual,
+                cancel: &CancellationToken::new(),
+                events: None,
+            },
+        )
+        .await;
+
+        assert!(report.skipped.is_none());
+        assert_eq!(report.outcome, Some(MaintenanceOutcome::Failed));
+        let reason = match &report.compaction {
+            Some(CompactionOutcome::Failed {
+                reason,
+                usage: None,
+            }) => reason.clone(),
+            other => panic!("expected synthesized failed compaction, got {other:?}"),
+        };
+        assert_eq!(report.failure.as_deref(), Some(reason.as_str()));
+        assert!(
+            reason.starts_with("context trim failed: failed to archive pre-trim context:"),
+            "{reason}"
+        );
+        assert!(provider_requests
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+        assert_eq!(
+            host.with_working(|working| working.conversation().snapshot()),
+            trim_triggering_history()
+        );
+    }
+
+    #[test]
+    fn revert_rejected_maintenance_returns_false_without_pending_adoption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let working = WorkingContext::new(
+            session.clone(),
+            Conversation::from_messages(vec![ChatMessage::text(Role::User, "existing context")]),
+        );
+        let host = TestHost::new(working);
+        let policy = MaintenancePolicy::new(40_000, 75);
+
+        let reverted = revert_rejected_maintenance(
+            &host,
+            &session,
+            &policy,
+            "system prompt",
+            "context validation rejected",
+        );
+
+        assert!(!reverted);
+        assert!(failed_audit_events(&session).is_empty());
+    }
+
+    #[test]
+    fn revert_rejected_maintenance_restores_trim_baseline_and_records_failed_audit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(SummaryProvider::new(Vec::new()));
+        let config = ProviderConfig::default();
+        let old_history = trim_triggering_history();
+        let mut working = WorkingContext::new(
+            session.clone(),
+            Conversation::from_messages(old_history.clone()),
+        );
+        working.bind_provider(&provider, &config);
+        let host = TestHost::new(working);
+        let policy = MaintenancePolicy::new(40_000, 75);
+        let system = "You are Brokk, a careful coding agent.";
+
+        let trimmed = host.with_working(|working| working.trim(&policy, system, 4, true));
+        assert!(
+            matches!(trimmed, TrimOutcome::Trimmed { .. }),
+            "{trimmed:?}"
+        );
+        let trimmed_history = host.with_working(|working| working.conversation().snapshot());
+        let before_revert = ContextSize::measure(&trimmed_history, system, None);
+        let after_revert = ContextSize::measure(&old_history, system, None);
+        assert!(before_revert.tokens() < after_revert.tokens());
+
+        let reverted = revert_rejected_maintenance(
+            &host,
+            &session,
+            &policy,
+            system,
+            "context validation rejected",
+        );
+
+        assert!(reverted);
+        assert_eq!(
+            host.with_working(|working| working.conversation().snapshot()),
+            old_history
+        );
+        let failed = failed_audit_events(&session);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(
+            failed[0]["reason"],
+            "provider rejected maintained context: context validation rejected"
+        );
+        assert_eq!(
+            failed[0]["before_tokens"].as_u64(),
+            Some(before_revert.tokens() as u64)
+        );
+        assert_eq!(
+            failed[0]["after_tokens"].as_u64(),
+            Some(after_revert.tokens() as u64)
+        );
+        assert_eq!(failed[0]["saved_tokens"].as_u64(), Some(0));
+        let state = host.with_working(|working| working.maintenance_state().clone());
+        assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Failed));
+        assert!(state.diminishing);
+        assert_eq!(state.last_savings_tokens, 0);
+        let post_pass_estimate = host.with_working(|working| working.context_size(system).tokens());
+        assert_eq!(state.last_post_pass_estimate, Some(post_pass_estimate));
+        assert!(!revert_rejected_maintenance(
+            &host,
+            &session,
+            &policy,
+            system,
+            "second rejection"
+        ));
+        assert_eq!(failed_audit_events(&session).len(), 1);
+    }
+
+    #[test]
+    fn record_failed_compaction_pass_records_failed_outcome_audit_and_backoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
+        let provider: Arc<dyn Provider> = Arc::new(SummaryProvider::new(Vec::new()));
+        let config = ProviderConfig::default();
+        let history = vec![ChatMessage::text(Role::User, "existing context")];
+        let host = bound_host(
+            &session,
+            Conversation::from_messages(history.clone()),
+            &provider,
+            &config,
+        );
+        let policy = MaintenancePolicy::new(40_000, 75);
+        let system = "You are Brokk, a careful coding agent.";
+        let before = ContextSize::measure(&history, system, None);
+        let outcome = CompactionOutcome::Failed {
+            reason: "provider construction failed".to_string(),
+            usage: None,
+        };
+
+        record_failed_compaction_pass(&host, &session, &policy, system, &outcome);
+
+        let state = host.with_working(|working| working.maintenance_state().clone());
+        assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Failed));
+        assert!(state.diminishing);
+        assert_eq!(state.last_savings_tokens, 0);
+        let post_pass_estimate = host.with_working(|working| working.context_size(system).tokens());
+        assert_eq!(state.last_post_pass_estimate, Some(post_pass_estimate));
+        let failed = failed_audit_events(&session);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(
+            failed[0]["reason"],
+            "context compaction failed: provider construction failed"
+        );
+        assert_eq!(
+            failed[0]["before_tokens"].as_u64(),
+            Some(before.tokens() as u64)
+        );
+        assert_eq!(
+            failed[0]["after_tokens"].as_u64(),
+            Some(before.tokens() as u64)
+        );
+        assert_eq!(failed[0]["saved_tokens"].as_u64(), Some(0));
+    }
+}

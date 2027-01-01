@@ -5221,7 +5221,8 @@ async fn external_working_file_edit_during_maintenance_summary_is_ignored_and_ov
 }
 
 fn projected_context_estimate(runtime: &AgentRuntime) -> usize {
-    crate::estimator::context_estimate(&runtime.history(), &runtime.system_prompt(), None)
+    crate::estimator::ContextSize::measure(&runtime.history(), &runtime.system_prompt(), None)
+        .tokens()
 }
 
 fn inject_filler_to_target(runtime: &AgentRuntime, target_tokens: usize) {

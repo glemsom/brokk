@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use std::sync::LazyLock;
 
-use crate::estimator::estimate_messages_tokens;
+use crate::estimator::{estimate_messages_tokens, ContextSize};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, Role};
 
@@ -259,10 +259,12 @@ pub fn validate_summary(
 /// Rejects a replacement that does not shrink the history or exceeds the
 /// compaction result budget.
 pub fn validate_replacement_size(
-    old_tokens: usize,
-    new_tokens: usize,
+    old: ContextSize,
+    new: ContextSize,
     max_tokens: usize,
 ) -> Result<(), String> {
+    let old_tokens = old.tokens();
+    let new_tokens = new.tokens();
     if new_tokens >= old_tokens {
         return Err(format!(
             "compaction did not shrink context ({new_tokens} >= {old_tokens} tokens)"
@@ -495,14 +497,26 @@ mod tests {
 
     #[test]
     fn replacement_size_validation_rejects_non_shrinking_and_over_budget_results() {
-        assert!(validate_replacement_size(10_000, 4_000, 8_000).is_ok());
-        assert!(validate_replacement_size(10_000, 8_000, 8_000).is_ok());
-        let non_shrinking = validate_replacement_size(10_000, 10_000, 8_000).unwrap_err();
+        let old = ContextSize::measure(&[user(&"old context ".repeat(2_000))], "", None);
+        let small = ContextSize::measure(&[user("short summary")], "", None);
+        let medium = ContextSize::measure(&[user(&"medium context ".repeat(1_000))], "", None);
+        let large = ContextSize::measure(&[user(&"large context ".repeat(3_000))], "", None);
+        assert!(small.tokens() < medium.tokens());
+        assert!(medium.tokens() < old.tokens());
+        assert!(old.tokens() < large.tokens());
+
+        assert!(validate_replacement_size(old, small, old.tokens()).is_ok());
+        assert!(validate_replacement_size(old, medium, old.tokens()).is_ok());
+        let new = medium;
+        assert!(validate_replacement_size(old, new, new.tokens()).is_ok());
+        let boundary = validate_replacement_size(old, new, new.tokens() - 1).unwrap_err();
+        assert!(boundary.contains("budget"), "{boundary}");
+        let non_shrinking = validate_replacement_size(old, old, medium.tokens()).unwrap_err();
         assert!(
             non_shrinking.contains("did not shrink context"),
             "{non_shrinking}"
         );
-        let over_budget = validate_replacement_size(10_000, 7_000, 6_000).unwrap_err();
+        let over_budget = validate_replacement_size(old, medium, small.tokens()).unwrap_err();
         assert!(over_budget.contains("budget"), "{over_budget}");
     }
 }

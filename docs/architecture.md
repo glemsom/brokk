@@ -40,8 +40,9 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
 | `src/sessions.rs` | session discovery/index and transcript/metadata/tool-pairing verifier backing the `brokk sessions` CLI |
-| `src/working_context.rs` | harness-owned working-context files, owned conversation history, initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`) and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, and trim/compaction state transitions/file effects |
-| `src/context_maintenance.rs` | pure smart-zone maintenance policy: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts), and growth/savings/outcome arithmetic plus persisted maintenance state |
+| `src/working_context.rs` | harness-owned working-context files and owned `Session`/conversation: bound provider codec (`bind_provider`/`bind_codec`), initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`) and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, `ContextSize` measurements, pending provider-acceptance state, and trim/compaction state transitions/file effects with no per-call session or codec arguments |
+| `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts) over `ContextSize`, and growth/savings/outcome arithmetic plus persisted maintenance state; no IO or runtime orchestration |
+| `src/maintenance.rs` | single deep context-maintenance pass interface for automatic, manual, and last-resort triggers: smart-zone planning and backoff-skip audit, trim-then-compact orchestration, isolated compaction summary driver, pass outcome/failure classification, notices/audit/backoff/usage recording, and provider-rejection revert |
 | `src/sandbox.rs` | confinement contract: writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding; argv and the child `Command` are projections of it |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
@@ -53,13 +54,13 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 213); the rest of the file is tests |
 | `src/tool_record.rs` | per-call tool bookkeeping seam: announces a tool call (started event + transcript), allocates its capture sequence, and finishes it (transcript result, working-context append, finished event) exactly once, in one order |
-| `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, smart-zone trim-then-compact invocation, tool execution, malformed tool-argument repair, isolated compaction summary call and retry disposition |
+| `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, malformed tool-argument repair, retry disposition, and the `MaintenanceHost` adapter over runtime state; maintenance orchestration is delegated to `src/maintenance.rs` |
 | `src/compaction.rs` | pure compaction planner, task-focused summary contract, summary input/formatter, and replacement-size validation |
-| `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
+| `src/estimator.rs` | token estimates, calibrated context estimate, shared `ContextSize` measurement/savings, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
 | `src/pricing.rs` | optional per-model token price table and cost estimate |
 | `src/provider/retry.rs` | transient-failure classifier and bounded backoff policy |
-| `src/provider/failure.rs` | pure failed-round recovery rule table (overflow compaction, tool-call repair, bounded backoff) consumed by the turn loop; async actions stay in `src/turn.rs` |
+| `src/provider/failure.rs` | pure failed-round recovery rule table (overflow compaction, tool-call repair, bounded backoff) consumed by the turn loop; async recovery actions are driven by `src/turn.rs` through `src/maintenance.rs` |
 | `src/prompt.rs`, `templates/` | versioned system prompt template |
 | `templates/builtin-skills/` | embedded `SKILL.md` capability contracts (non-overwritable) |
 | `src/skills.rs` | skill loader, frontmatter, catalog, activation payload, embedded builtin skills |
@@ -498,15 +499,15 @@ files named by `Session` (`context.json`, `context.last-good.json`,
 `context.codec.json`, `context.maintenance.json`, and
 `context.archive-<id>.json`): atomic writes, byte hashing, sync bookkeeping,
 snapshot ordering, archive writes, codec identity and maintenance-state
-sidecars, one-time initial load validation, last-good recovery, and compaction
-orchestration. The model never receives a path or edits these files; after the
+sidecars, one-time initial load validation, last-good recovery, and trim/compaction
+state transitions and file effects. The model never receives a path or edits these files; after the
 one-time initial load every on-disk change is ignored and overwritten by the
 next sync. Wire-format encoding/decoding stays at the provider boundary through
 the narrow `ContextCodec` seam, which every `Provider` satisfies via its
 `encode_context`/`decode_context` methods.
 
 ```rust
-pub trait ContextCodec {
+pub trait ContextCodec: Send + Sync {
     fn name(&self) -> &str;
     fn wire_format(&self) -> WireFormat;
     fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value;
@@ -534,7 +535,7 @@ pub enum CompactionBegin {
     Failed(String), // no safe cut point
 }
 
-pub struct CompactionJob { /* old history, cut plan, summary input, generation snapshot */ }
+pub struct CompactionJob { /* old history, cut plan, summary input, generation snapshot, system */ }
 impl CompactionJob {
     pub fn summary_input(&self) -> &str;
 }
@@ -549,16 +550,21 @@ impl CompactionOutcome {
 }
 
 pub enum TrimOutcome {
-    Trimmed { archive: PathBuf, before_tokens: usize, after_tokens: usize,
-              saved_tokens: usize, messages_before: usize, messages_after: usize },
+    Trimmed { archive: PathBuf, before: ContextSize, after: ContextSize,
+              messages_before: usize, messages_after: usize },
     Unchanged,
     Failed { reason: String },
 }
+impl TrimOutcome {
+    pub fn saved_tokens(&self) -> usize;
+}
 
-pub struct WorkingContext { /* opaque file/snapshot/codec bookkeeping + owned Conversation */ }
+pub struct WorkingContext { /* owns Session, bound codec, file/snapshot bookkeeping, Conversation */ }
 
 impl WorkingContext {
-    pub fn new(conversation: Conversation) -> Self;
+    pub fn new(session: Session, conversation: Conversation) -> Self;
+    pub fn bind_provider(&mut self, provider: &Arc<dyn Provider>, config: &ProviderConfig);
+    pub fn bind_codec(&mut self, codec: Arc<dyn ContextCodec>, model: &str, base_url: &str);
     pub fn conversation(&self) -> &Conversation;
     pub fn append_user_message(&mut self, content: impl Into<String>);
     pub fn append_user_message_with_images(
@@ -567,56 +573,53 @@ impl WorkingContext {
     pub fn append_system_note(&mut self, content: impl Into<String>);
     pub fn append_tool_result(&mut self, call_id: impl Into<String>, content: impl Into<String>);
     pub fn commit_assistant_segment(&mut self, content: impl Into<String>, tool_calls: Vec<ToolCall>);
-    pub fn replace_history<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C, messages: Vec<ChatMessage>,
-    ); // replaces history and rewrites the context files
+    pub fn replace_history(&mut self, messages: Vec<ChatMessage>); // rewrites the context files
     pub fn take_notices(&mut self) -> Vec<AgentEvent>; // queued AgentEvent::Notice/CompactionNotice
-    pub fn reserialize_if_codec_changed<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C, provider_config: &ProviderConfig,
-    ) -> bool;
-    pub fn load_initial_if_needed<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C, vision: bool,
-    ) -> ContextLoadOutcome;
-    pub fn recover_corrupted_working_file<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C, reason: &str,
-    ); // last-good restore, or reset to current context without a usable snapshot
-    pub fn sync<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C);
-    pub fn trim<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C, policy: &MaintenancePolicy,
+    pub fn reserialize_if_codec_changed(&mut self) -> bool;
+    pub fn load_initial_if_needed(&mut self, vision: bool) -> ContextLoadOutcome;
+    pub fn recover_corrupted_working_file(&mut self, reason: &str); // last-good restore or reset
+    pub fn sync(&mut self);
+    pub fn trim(
+        &mut self, policy: &MaintenancePolicy, system: &str,
         current_turn_start: usize, vision: bool,
     ) -> TrimOutcome;
     pub fn maintenance_state(&self) -> &MaintenanceState;
-    pub fn load_maintenance_state_if_needed(&mut self, session: &Session);
+    pub fn load_maintenance_state_if_needed(&mut self);
     pub fn record_maintenance_pass(
-        &mut self, session: &Session, policy: &MaintenancePolicy,
-        outcome: MaintenanceOutcome, before_tokens: usize, after_tokens: usize,
+        &mut self, policy: &MaintenancePolicy, outcome: MaintenanceOutcome,
+        saved_tokens: usize, post_pass_estimate: usize,
     ) -> MaintenanceOutcome;
     pub fn accept_provider_result(&mut self);
-    pub fn revert_rejected_maintenance<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C,
-    ) -> bool; // restore pre-maintenance context, keeping appended messages
+    pub fn revert_rejected_maintenance(&mut self) -> bool; // restore pre-maintenance context, keeping appended messages
     pub fn begin_compaction(
-        &self, policy: &MaintenancePolicy, origin: CompactionOrigin,
+        &self, policy: &MaintenancePolicy, origin: CompactionOrigin, system: &str,
     ) -> CompactionBegin;
     pub(crate) fn anchor_round_usage(&mut self, usage: &Usage);
-    pub(crate) fn context_estimate(&self, system: &str) -> usize;
-    pub fn finish_compaction<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C, job: CompactionJob,
-        summary: CompactionSummary,
+    pub(crate) fn context_size(&self, system: &str) -> ContextSize;
+    pub fn finish_compaction(
+        &mut self, job: CompactionJob, summary: CompactionSummary,
     ) -> CompactionOutcome;
 }
 ```
 
-`WorkingContext` is the single owner of the live `Conversation` and all
-working-context bookkeeping (working-file hash, saved length, last-good length,
-codec identity, and archive/restore orchestration). Its constructor seeds the
-internal saved-length mark from the conversation length. The turn engine reads
-history through `conversation()` and performs user, assistant, tool-result, and
-system-note mutations only through the working context's narrow mutation
-methods (which wrap `Conversation`'s own mutations); it never obtains a mutable
-reference to the underlying conversation, and no lifecycle operation accepts a
-separate history argument from the caller. File, archive, and codec-sidecar
-helpers stay private to the module.
+`WorkingContext` is the single owner of the live `Conversation`, its `Session`
+handle, its bound provider codec, and all working-context bookkeeping
+(working-file hash, saved length, last-good length, codec identity, and
+archive/restore orchestration). Its constructor takes the session and
+conversation and seeds the internal saved-length mark from the conversation
+length; `bind_provider`/`bind_codec` install the codec once, and no lifecycle
+operation accepts a per-call session, codec, or history argument from the
+caller. The turn engine reads history through `conversation()` and performs
+user, assistant, tool-result, and system-note mutations only through the
+working context's narrow mutation methods (which wrap `Conversation`'s own
+mutations); it never obtains a mutable reference to the underlying
+conversation. File, archive, and codec-sidecar helpers stay private to the
+module.
+
+`context_size(system)` returns the projected next-request `ContextSize`
+(calibrated by the usage anchor when present); `ContextSize::measure(history,
+system, None)` is the shared unanchored measurement used by trim/compaction
+notices and by maintenance pass savings/audit arithmetic.
 
 `write_context_files` is the single context-write path: it encodes history once
 and atomically writes the working file, then writes last-good from the same
@@ -690,28 +693,30 @@ owns the context-estimator anchor, which only a reported usage round
 re-establishes.
 
 Deterministic trimming is owned by `WorkingContext::trim`: it asks the pure
-`context_maintenance::plan_trim` planner to collapse old failed/aborted tool
-pairs into one-line harness stubs and bound oversized old tool results with an
-archive pointer, validates the replacement through the harness-owned validator,
+`context_maintenance::plan_trim(messages, policy, current_turn_start,
+archive_ref, system)` planner to collapse old failed/aborted tool pairs into
+one-line harness stubs and bound oversized old tool results with an archive
+pointer, validates the replacement through the harness-owned validator,
 archives the pre-trim history before adoption, clears the stale estimator
 anchor, records `ContextTrimmed` plus a user notice with before/after/saved
-token estimates, and syncs working and last-good files. Unchanged or
+`ContextSize` token estimates, and syncs working and last-good files. Unchanged or
 non-shrinking plans write nothing and record nothing. The planner only touches
 messages outside both the recent verbatim tail and the current turn, never
 rewrites user messages, assistant final replies, harness notes, or active
 skill/capability contracts, preserves tool-call/result pairing, and is
 deterministic and idempotent.
 
-Compaction orchestration is a two-step seam so the turn engine supplies the
+Compaction orchestration is a two-step seam so `src/maintenance.rs` supplies the
 isolated provider summary call without owning context files or race checks.
 `begin_compaction` takes the frozen `MaintenancePolicy` (relative recent-tail
-budget and result budget = smart-zone trigger) and a `CompactionOrigin` that
-labels the notice, plans a safe cut, and returns a `CompactionJob` carrying the
-serialized summary input and pre-summary generation snapshot.
+budget and result budget = smart-zone trigger), a `CompactionOrigin` that
+labels the notice, and the system prompt used for `ContextSize` measurements;
+it plans a safe cut and returns a `CompactionJob` carrying the serialized
+summary input, system prompt, and pre-summary generation snapshot.
 `finish_compaction` consumes the injected `CompactionSummary`: interrupted,
 errored, refused, tool-calling, empty, incomplete, non-shrinking, or
 over-budget summaries fail without touching history, files, or the transcript,
-while the outcome still carries reported usage for the turn engine to account
+while the outcome still carries reported usage for `maintenance.rs` to account
 and emit as `UsageWithPurpose { purpose: Compaction }`. An in-memory generation
 change before the archive is written returns `EditWon`; a concurrent in-memory
 change after the archive is written rolls back by removing the archive.
@@ -727,15 +732,18 @@ validator/formatter stay in `src/compaction.rs`.
 `context.maintenance.json`, a raw estimate/outcome sidecar independent of the
 wire-format codec and untouched by codec-switch reserialization. The loader
 reads it once per runtime; missing or malformed state starts fresh with a
-warning. `record_maintenance_pass` classifies an adopted pass through the pure
-planner: total savings below the meaningful-savings floor record
-`MaintenanceOutcome::Diminishing` and set backoff, while meaningful savings
-record `Trimmed`/`Compacted` and reset diminishing. Failed or non-adopted
-passes record `MaintenanceOutcome::Failed` and backoff using the current
-post-pass estimate. Every recorded pass atomically writes the sidecar with the
-latest post-pass estimate, saved tokens, outcome, and backoff flag; thresholds,
-trigger, and growth delta are never persisted, so resume and provider changes
-apply the current configuration.
+warning. `record_maintenance_pass` takes separate `saved_tokens` (from the
+pass's consistent unanchored `ContextSize` before/after measurement) and
+`post_pass_estimate` (the projected next-request estimate backing off) and
+classifies an adopted pass through the pure planner: savings below the
+meaningful-savings floor record `MaintenanceOutcome::Diminishing` and set
+backoff, while meaningful savings record `Trimmed`/`Compacted` and reset
+diminishing. Failed or non-adopted passes record
+`MaintenanceOutcome::Failed` and backoff using the current post-pass estimate.
+Every recorded pass atomically writes the sidecar with the latest post-pass
+estimate, saved tokens, outcome, and backoff flag; thresholds, trigger, and
+growth delta are never persisted, so resume and provider changes apply the
+current configuration.
 
 Adopted trim and compaction results are tentatively pending provider
 acceptance: the first adoption in a pass retains the pre-pass history as its
@@ -744,8 +752,9 @@ baseline (later adoptions in the same pass only update the current length), and
 completes. A non-overflow provider context-validation rejection calls
 `revert_rejected_maintenance`, restoring that baseline plus any messages
 appended since adoption, syncing the working and last-good files, and returning
-true so the turn engine records a failed maintenance pass and backoff without a
-retry loop. Overflow errors never revert and still reach last-resort compaction.
+true; `maintenance::revert_rejected_maintenance` records the failed pass and
+audit event with the unified `ContextSize` measurement so the turn engine does
+not retry. Overflow errors never revert and still reach last-resort compaction.
 
 ### edit_validation.rs
 
@@ -897,10 +906,11 @@ recovery described under "working_context.rs" above, and owns the runtime's
 live `Conversation`. The runtime never offers the model a path or instructions
 to edit its transcript.
 
-- One-time initial load (resume): on the first loop iteration, when the harness
-  has not yet recorded a working-file hash, the runtime calls
-  `WorkingContext::load_initial_if_needed` with the active codec and frozen
-  provider `vision` flag. A valid persisted history replaces earlier history
+- One-time initial load (resume): on the first loop iteration, after binding the
+  provider codec on the working context, when the harness has not yet recorded a
+  working-file hash, the runtime calls
+  `WorkingContext::load_initial_if_needed` with the frozen provider `vision`
+  flag. A valid persisted history replaces earlier history
   while preserving items appended since the saved-length mark (the current
   prompt), updates last-good, and is quiet. Decode, injected-system,
   vision-gate, or provenance failures hand the reason to
@@ -948,11 +958,23 @@ own session and therefore its own independent working-context file and history.
 Automatic context maintenance runs synchronously at each provider-round
 boundary (loop top, after any tool results and before the next provider
 request), serialized inside the turn task and frozen with the turn's
-`context_window` and `context_maintenance.smart_zone_percent`. When the
-projected next request estimate reaches the smart-zone trigger
+`context_window` and `context_maintenance.smart_zone_percent`. `src/maintenance.rs`
+owns the single pass interface: automatic, manual (`/compact` / `brokk ctl
+compact`), and last-resort callers all enter `run_pass` with a `PassTrigger`,
+and the returned `PassReport` carries the already-classified outcome, optional
+formatted failure reason, skip decision, and raw compaction outcome when a
+caller needs retry or user-error decisions. The pass owns the smart-zone/backoff
+planning decision, trim-then-compact orchestration, isolated summary call,
+notices, audit events, backoff persistence, and compaction usage accounting and
+emission. `src/context_maintenance.rs` owns only the pure policy, trim planner,
+and state arithmetic; `src/working_context.rs` owns file/state effects; and
+`src/turn.rs` supplies the `MaintenanceHost` adapter over runtime state without
+re-classifying pass outcomes.
+
+When the projected next request estimate reaches the smart-zone trigger
 (`smart_zone_percent` of the configured window) and the window is compaction-
 eligible (larger than the 16K reserve; tiny windows keep only the stop-notice
-backstop), the runtime runs one deterministic trim pass over messages older
+backstop), the pass runs one deterministic trim over messages older
 than both the recent verbatim tail (15% of the window clamped to 8K–32K tokens,
 always leaving a summarizable prefix) and the current turn (the turn's user
 prompt onward). Failed, aborted, interrupted, timed-out, or invalid-argument
@@ -965,8 +987,8 @@ and current-turn messages are never rewritten. Before adoption the pre-trim
 history is archived as `context.archive-<id>.json`, the replacement passes
 `EditValidator::validate_harness_replacement`, history and files are rewritten,
 and `ContextTrimmed` plus an ordinary `AgentEvent::Notice` report before/after
-token estimates and saved tokens; unchanged or non-shrinking plans write
-nothing. The pure planner and policy constants live in
+`ContextSize` token estimates and saved tokens; unchanged or non-shrinking plans
+write nothing. The pure planner and policy constants live in
 `src/context_maintenance.rs` (including the post-trim compaction decision and
 growth-delta/meaningful-savings eligibility/classification arithmetic).
 
@@ -993,8 +1015,14 @@ the summary keeps the trimmed context/files and ends the turn without a
 compaction notice; concurrent external working-file edits are ignored and
 overwritten.
 
-After every pass the runtime records the projected post-pass estimate and
-outcome through `WorkingContext::record_maintenance_pass`, persisted in
+One `ContextSize` definition flows through the whole pass: `maintenance.rs`
+measures `ContextSize::measure(history, system, None)` at pass start and after
+the pass and computes `saved_tokens = after.saved_since(before)`; the same
+before/after sizes and saved tokens feed failure audit events, and the same
+saved tokens feed the meaningful-savings floor. The projected post-pass estimate
+for backoff is the separate anchored `working.context_size(system).tokens()`
+after the pass; both `saved_tokens` and `post_pass_estimate` are passed to
+`WorkingContext::record_maintenance_pass`, persisted in
 `context.maintenance.json` across crash/resume and provider/codec switches.
 A pass whose combined trim-plus-compaction savings fall below the
 meaningful-savings floor is classified as diminishing, and any failed or
@@ -1003,13 +1031,16 @@ that post-pass estimate. Successful maintenance resets eligibility to the
 normal smart-zone trigger while still recording the post-pass estimate.
 Automatic eligibility after backoff requires both reaching the smart-zone
 trigger and growing by the configured growth delta from the recorded estimate;
-until then each round skips maintenance without a provider call or user notice
-and records a `ContextMaintenanceSkipped` audit event with the reason and
-before/after/saved token sizes. Failed or non-adopted passes record
-`ContextMaintenanceFailed` with the factual reason and sizes; the previous
-context and files stay intact. Last-resort threshold/overflow compaction still
-attempts once regardless of maintenance backoff and records its own pass
-outcome when it runs.
+until then each round skips automatic maintenance without a provider call or
+user notice. Only the `BackingOff` skip decision records a
+`ContextMaintenanceSkipped` audit event (with the diminishing-returns reason,
+current projected estimate, recorded post-pass estimate, and zero saved
+tokens); other skip decisions are silent. Failed or non-adopted passes record
+`ContextMaintenanceFailed` with the factual reason and the pass's consistent
+before/after/saved `ContextSize` values; the previous context and files stay
+intact. Last-resort threshold/overflow compaction still attempts once
+regardless of maintenance backoff through the same pass interface
+(compaction-only, no trim) and records its own pass outcome when it runs.
 
 Last-resort compaction is a fallback, not a default threshold policy. It is
 attempted only when the next request estimate reaches the compaction threshold
@@ -1033,12 +1064,15 @@ and emitted as `AgentEvent::UsageWithPurpose` with `UsagePurpose::Compaction`
 gauge).
 `WorkingContext::begin_compaction`/`finish_compaction` own validation, race
 checks, archive and file effects, state reset, and the `ContextCompacted` audit
-event; the turn engine only supplies the isolated summary result and handles its
-retry/disposition. Automatic compaction stays a threshold/context-overflow
-fallback and still attempts once after maintenance backoff. Manual maintenance
-via the reserved main-tab `/compact` command or `brokk ctl compact` runs the
-same trim-then-compact maintenance pass below the smart-zone trigger, ignoring
-backoff, is idle-only (blocked while a turn or another compaction is running),
+event; `src/maintenance.rs` supplies the isolated summary result, applies and
+emits its usage, and classifies the outcome, while `turn.rs` only decides
+retry/stop disposition from the pass report and maps manual failures to error
+events. Automatic compaction stays a threshold/context-overflow fallback and
+still attempts once after maintenance backoff. Manual maintenance via the
+reserved main-tab `/compact` command or `brokk ctl compact` runs the same
+`maintenance::run_pass` trim-then-compact pass below the smart-zone trigger
+with `PassTrigger::Manual`, ignoring backoff, is idle-only (blocked while a turn
+or another compaction is running),
 and keeps the same failure/race semantics: failed, refused, interrupted,
 incomplete, non-shrinking, or over-budget summaries leave the pre-attempt
 context and files intact, while a concurrent in-memory history mutation wins
@@ -1097,10 +1131,14 @@ call present in `AssistantMessage.tool_calls` without a `tool_call` row was
 requested but never dispatched.
 
 Token estimation lives in `src/estimator.rs`, beside the meter:
-`estimate_text_tokens`, `estimate_messages_tokens`, `context_estimate`,
-`context_threshold`, `compaction_eligible`, `compaction_threshold`, and the
-shared `context_percent` / `context_percent_f64` / `context_fraction` helpers
-(public so the turn engine, compaction, meter, TUI, and tests consume one interface).
+`estimate_text_tokens`, `estimate_messages_tokens`,
+`ContextSize` (the shared measured context size with `measure(history, system,
+base)`, `tokens`, and `saved_since`), `context_threshold`,
+`compaction_eligible`, `compaction_threshold`, and the shared `context_percent`
+/ `context_percent_f64` / `context_fraction` helpers (public so the turn
+engine, maintenance, working context, compaction, meter, TUI, and tests consume
+one interface). Trim/compaction notices and maintenance pass savings, failure
+audit, and backoff savings floors all measure through `ContextSize`.
 The compaction planner depends on `estimator`, not on the turn engine.
 
 After every provider round trip (tool-call round, final reply, interrupt,

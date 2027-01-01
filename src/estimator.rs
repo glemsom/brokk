@@ -82,16 +82,31 @@ pub fn context_fraction(used: usize, window: usize) -> f64 {
     (used as f64 / window as f64).clamp(0.0, 1.0)
 }
 
+/// One measured context size, in estimated tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContextSize(usize);
+
+impl ContextSize {
+    pub fn measure(history: &[ChatMessage], system: &str, base: Option<(u64, usize)>) -> Self {
+        Self(context_estimate(history, system, base))
+    }
+
+    pub fn tokens(self) -> usize {
+        self.0
+    }
+
+    /// Tokens saved relative to `before` (the receiver is the after measurement).
+    pub fn saved_since(self, before: Self) -> usize {
+        before.0.saturating_sub(self.0)
+    }
+}
+
 /// Estimates the context size for the next provider call.
 ///
 /// With an API usage base, the reported total (input + output) is authoritative
 /// and only messages added since are estimated. Without one, the system prompt
 /// and the whole history are estimated.
-pub fn context_estimate(
-    history: &[ChatMessage],
-    system: &str,
-    base: Option<(u64, usize)>,
-) -> usize {
+fn context_estimate(history: &[ChatMessage], system: &str, base: Option<(u64, usize)>) -> usize {
     match base {
         Some((tokens, index)) if index <= history.len() => {
             tokens as usize + estimate_messages_tokens(&history[index..])
@@ -148,6 +163,30 @@ mod tests {
         assert_eq!(
             context_estimate(&history, "ignored", Some((5_000, 2))),
             expected
+        );
+    }
+
+    #[test]
+    fn context_size_measures_and_reports_savings() {
+        let before_history = vec![ChatMessage::text(Role::User, "old context text")];
+        let after_history = vec![ChatMessage::text(Role::User, "small")];
+        let before = ContextSize::measure(&before_history, "system", None);
+        let after = ContextSize::measure(&after_history, "system", None);
+        assert_eq!(
+            before.tokens(),
+            context_estimate(&before_history, "system", None)
+        );
+        assert_eq!(after.saved_since(before), before.tokens() - after.tokens());
+        assert_eq!(before.saved_since(before), 0);
+        assert_eq!(ContextSize::default().saved_since(before), before.tokens());
+        assert_eq!(
+            before.saved_since(ContextSize::default()),
+            0,
+            "savings saturate when the after measurement is larger"
+        );
+        assert_eq!(
+            ContextSize::measure(&[], "ignored", Some((1234, 0))).tokens(),
+            1234
         );
     }
 

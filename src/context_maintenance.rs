@@ -1,14 +1,13 @@
-//! Pure harness-owned context-maintenance planning.
-//!
-//! See `docs/architecture.md` (context_maintenance.rs contract). The planner
-//! owns smart-zone eligibility, the recent verbatim tail boundary, deterministic
-//! trim planning, and savings/tail policy arithmetic. It depends only on the
-//! estimator and provider message types, never on the turn engine or IO.
+//! Pure harness-owned context-maintenance policy, deterministic trim planning,
+//! and maintenance-state arithmetic. See `docs/architecture.md`
+//! (context_maintenance.rs contract).
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DEFAULT_SMART_ZONE_PERCENT, SMART_ZONE_MAX_PERCENT, SMART_ZONE_MIN_PERCENT};
-use crate::estimator::{compaction_eligible, estimate_messages_tokens, estimate_text_tokens};
+use crate::estimator::{
+    compaction_eligible, estimate_messages_tokens, estimate_text_tokens, ContextSize,
+};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, Role, ToolCall};
 
@@ -141,22 +140,25 @@ pub struct MaintenanceState {
 }
 
 /// Records an adopted maintenance pass and classifies it as diminishing when
-/// its total savings fall below the configured meaningful-savings floor.
+/// its savings fall below the configured meaningful-savings floor.
+///
+/// `saved_tokens` is the pass's unanchored before/after savings from the
+/// adopted rewrite, while `post_pass_estimate` is the separate projected
+/// request size used for backoff.
 pub fn record_successful_pass(
     state: &mut MaintenanceState,
     policy: &MaintenancePolicy,
     kind: MaintenanceOutcome,
-    before_tokens: usize,
-    after_tokens: usize,
+    saved_tokens: usize,
+    post_pass_estimate: usize,
 ) -> MaintenanceOutcome {
-    let saved = before_tokens.saturating_sub(after_tokens);
-    let outcome = if saved < policy.meaningful_savings_tokens() {
+    let outcome = if saved_tokens < policy.meaningful_savings_tokens() {
         MaintenanceOutcome::Diminishing
     } else {
         kind
     };
-    state.last_post_pass_estimate = Some(after_tokens);
-    state.last_savings_tokens = saved;
+    state.last_post_pass_estimate = Some(post_pass_estimate);
+    state.last_savings_tokens = saved_tokens;
     state.last_outcome = Some(outcome);
     state.diminishing = outcome == MaintenanceOutcome::Diminishing;
     outcome
@@ -166,11 +168,11 @@ pub fn record_successful_pass(
 /// backs off from the recorded post-pass estimate.
 pub fn record_failed_pass(
     state: &mut MaintenanceState,
-    before_tokens: usize,
-    after_tokens: usize,
+    saved_tokens: usize,
+    post_pass_estimate: usize,
 ) -> MaintenanceOutcome {
-    state.last_post_pass_estimate = Some(after_tokens);
-    state.last_savings_tokens = before_tokens.saturating_sub(after_tokens);
+    state.last_post_pass_estimate = Some(post_pass_estimate);
+    state.last_savings_tokens = saved_tokens;
     state.last_outcome = Some(MaintenanceOutcome::Failed);
     state.diminishing = true;
     MaintenanceOutcome::Failed
@@ -282,22 +284,24 @@ pub fn recent_tail_boundary(messages: &[ChatMessage], tail_budget_tokens: usize)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrimPlan {
     pub messages: Vec<ChatMessage>,
-    pub before_tokens: usize,
-    pub after_tokens: usize,
-    pub saved_tokens: usize,
+    pub before: ContextSize,
+    pub after: ContextSize,
     pub failed_pairs_collapsed: usize,
     pub oversized_results_trimmed: usize,
     pub changed: bool,
 }
 
 impl TrimPlan {
-    fn unchanged(messages: &[ChatMessage]) -> Self {
-        let tokens = estimate_messages_tokens(messages);
+    pub fn saved_tokens(&self) -> usize {
+        self.after.saved_since(self.before)
+    }
+
+    fn unchanged(messages: &[ChatMessage], system: &str) -> Self {
+        let size = ContextSize::measure(messages, system, None);
         Self {
             messages: messages.to_vec(),
-            before_tokens: tokens,
-            after_tokens: tokens,
-            saved_tokens: 0,
+            before: size,
+            after: size,
             failed_pairs_collapsed: 0,
             oversized_results_trimmed: 0,
             changed: false,
@@ -322,11 +326,12 @@ pub fn plan_trim(
     policy: &MaintenancePolicy,
     current_turn_start: usize,
     archive_ref: &str,
+    system: &str,
 ) -> TrimPlan {
     let tail_boundary = recent_tail_boundary(messages, policy.recent_tail_tokens());
     let old_limit = tail_boundary.min(current_turn_start.min(messages.len()));
     if old_limit == 0 {
-        return TrimPlan::unchanged(messages);
+        return TrimPlan::unchanged(messages, system);
     }
 
     let mut output = Vec::with_capacity(messages.len());
@@ -407,18 +412,17 @@ pub fn plan_trim(
         index += 1;
     }
 
-    let before_tokens = estimate_messages_tokens(messages);
-    let after_tokens = estimate_messages_tokens(&output);
+    let before = ContextSize::measure(messages, system, None);
+    let after = ContextSize::measure(&output, system, None);
     if failed_pairs_collapsed == 0 && oversized_results_trimmed == 0
-        || after_tokens >= before_tokens
+        || after.tokens() >= before.tokens()
     {
-        return TrimPlan::unchanged(messages);
+        return TrimPlan::unchanged(messages, system);
     }
     TrimPlan {
         messages: output,
-        before_tokens,
-        after_tokens,
-        saved_tokens: before_tokens - after_tokens,
+        before,
+        after,
         failed_pairs_collapsed,
         oversized_results_trimmed,
         changed: true,
@@ -772,12 +776,15 @@ mod tests {
             tail_filler(),
         ];
         let policy = policy();
-        let plan = plan_trim(&messages, &policy, messages.len(), ARCHIVE);
+        let plan = plan_trim(&messages, &policy, messages.len(), ARCHIVE, "");
 
         assert!(plan.changed);
         assert_eq!(plan.failed_pairs_collapsed, 1);
-        assert_eq!(plan.saved_tokens, plan.before_tokens - plan.after_tokens);
-        assert!(plan.after_tokens < plan.before_tokens);
+        assert_eq!(
+            plan.saved_tokens(),
+            plan.before.tokens() - plan.after.tokens()
+        );
+        assert!(plan.after.tokens() < plan.before.tokens());
 
         let stub = plan
             .messages
@@ -819,12 +826,12 @@ mod tests {
             messages.last().unwrap().content
         );
 
-        let idempotent = plan_trim(&plan.messages, &policy, plan.messages.len(), ARCHIVE);
+        let idempotent = plan_trim(&plan.messages, &policy, plan.messages.len(), ARCHIVE, "");
         assert!(!idempotent.changed);
-        assert_eq!(idempotent.saved_tokens, 0);
+        assert_eq!(idempotent.saved_tokens(), 0);
         assert_eq!(idempotent.messages, plan.messages);
 
-        let again = plan_trim(&messages, &policy, messages.len(), ARCHIVE);
+        let again = plan_trim(&messages, &policy, messages.len(), ARCHIVE, "");
         assert_eq!(again, plan, "trim planning is deterministic");
     }
 
@@ -867,7 +874,7 @@ mod tests {
                 tool_result("call-1", result),
                 tail_filler(),
             ];
-            let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+            let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
             assert!(plan.changed, "{result}");
             let stub = plan
                 .messages
@@ -906,7 +913,7 @@ mod tests {
             ),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
         assert!(plan.changed);
         let stub = plan
             .messages
@@ -934,12 +941,12 @@ mod tests {
             tool_result("call-big", &content),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
 
         assert!(plan.changed);
         assert_eq!(plan.oversized_results_trimmed, 1);
         assert_eq!(plan.failed_pairs_collapsed, 0);
-        assert!(plan.after_tokens < plan.before_tokens);
+        assert!(plan.after.tokens() < plan.before.tokens());
         let trimmed = plan
             .messages
             .iter()
@@ -977,11 +984,11 @@ mod tests {
             tool_result("call-small", small),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
         assert!(!plan.changed);
         assert_eq!(plan.messages, messages);
 
-        let idempotent = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        let idempotent = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
         assert!(!idempotent.changed);
     }
 
@@ -999,7 +1006,7 @@ mod tests {
         ];
         let boundary = recent_tail_boundary(&messages, policy().recent_tail_tokens());
         assert_eq!(boundary, 1, "failed pair should be inside the tail");
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
         assert!(!plan.changed, "tail messages are verbatim");
         assert_eq!(plan.messages, messages);
 
@@ -1011,7 +1018,7 @@ mod tests {
             tool_result("current-fail", failed_result),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), 0, ARCHIVE);
+        let plan = plan_trim(&messages, &policy(), 0, ARCHIVE, "");
         assert!(!plan.changed);
         assert_eq!(plan.messages, messages);
 
@@ -1036,7 +1043,7 @@ mod tests {
             ),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
         assert!(plan.changed);
         assert_eq!(plan.messages[0], messages[0]);
         assert_eq!(plan.messages[1], messages[1]);
@@ -1070,7 +1077,7 @@ mod tests {
             tool_result("ok", "exit code: 0 · elapsed 0.01s\n\nhi"),
             tail_filler(),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
         assert!(plan.changed);
         assert_eq!(plan.failed_pairs_collapsed, 1);
         let roles: Vec<Role> = plan.messages.iter().map(|message| message.role).collect();
@@ -1098,7 +1105,7 @@ mod tests {
             &mut state,
             &policy,
             MaintenanceOutcome::Trimmed,
-            80_000,
+            5_000,
             75_000,
         );
         assert_eq!(outcome, MaintenanceOutcome::Trimmed);
@@ -1111,7 +1118,7 @@ mod tests {
             &mut state,
             &policy,
             MaintenanceOutcome::Compacted,
-            80_000,
+            4_999,
             75_001,
         );
         assert_eq!(outcome, MaintenanceOutcome::Diminishing);
@@ -1121,20 +1128,20 @@ mod tests {
         assert!(state.diminishing);
 
         let mut failed = MaintenanceState::default();
-        let outcome = record_failed_pass(&mut failed, 80_000, 79_000);
+        let outcome = record_failed_pass(&mut failed, 1_000, 79_000);
         assert_eq!(outcome, MaintenanceOutcome::Failed);
         assert_eq!(failed.last_post_pass_estimate, Some(79_000));
         assert_eq!(failed.last_savings_tokens, 1_000);
         assert_eq!(failed.last_outcome, Some(MaintenanceOutcome::Failed));
         assert!(failed.diminishing);
 
-        // A pass that saved nothing or grew the context is diminishing.
+        // A pass that saved nothing is diminishing.
         let mut noise = MaintenanceState::default();
         let outcome = record_successful_pass(
             &mut noise,
             &policy,
             MaintenanceOutcome::Compacted,
-            70_000,
+            0,
             70_010,
         );
         assert_eq!(outcome, MaintenanceOutcome::Diminishing);
@@ -1240,7 +1247,7 @@ mod tests {
             // when no current turn blocks it.
             user(&text_with_tokens(8_500)),
         ];
-        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE);
+        let plan = plan_trim(&messages, &policy(), messages.len(), ARCHIVE, "");
         assert!(plan.changed);
 
         // With the boundary cutting between the assistant call and its result,
@@ -1253,7 +1260,7 @@ mod tests {
                 &format!("exit code: 0 · elapsed 0.02s\n\n{large}"),
             ),
         ];
-        let plan = plan_trim(&messages, &policy(), 2, ARCHIVE);
+        let plan = plan_trim(&messages, &policy(), 2, ARCHIVE, "");
         assert!(!plan.changed, "a current-turn result protects its call");
         assert_eq!(plan.messages, messages);
     }

@@ -1,4 +1,8 @@
-//! See `docs/architecture.md` (working_context.rs contract).
+//! Harness-owned working-context files, owned session/conversation and bound
+//! codec, and `ContextSize`-based trim/compaction state effects. See
+//! `docs/architecture.md` (working_context.rs contract).
+
+use std::sync::Arc;
 
 use crate::agent::AgentEvent;
 use crate::compaction;
@@ -6,7 +10,7 @@ use crate::config::{ProviderConfig, WireFormat};
 use crate::context_maintenance::{self, MaintenanceOutcome, MaintenancePolicy, MaintenanceState};
 use crate::conversation::Conversation;
 use crate::edit_validation::EditValidator;
-use crate::estimator::{context_estimate, estimate_messages_tokens};
+use crate::estimator::ContextSize;
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, ContextCodecError, ImagePart, Provider, ToolCall, Usage};
 use crate::session::{Session, TranscriptEvent};
@@ -37,7 +41,7 @@ impl CompactionOrigin {
 /// Every [`Provider`] satisfies it through its `encode_context` and
 /// `decode_context` methods, so wire-format logic stays at the provider
 /// boundary while tests can supply a fake codec without streaming support.
-pub trait ContextCodec {
+pub trait ContextCodec: Send + Sync {
     fn name(&self) -> &str;
     fn wire_format(&self) -> WireFormat;
     fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value;
@@ -59,6 +63,43 @@ impl<T: Provider + ?Sized> ContextCodec for T {
 
     fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError> {
         Provider::decode_context(self, bytes)
+    }
+}
+
+/// Adapts a type-erased provider handle to the codec seam.
+struct ProviderCodec(Arc<dyn Provider>);
+
+impl ContextCodec for ProviderCodec {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn wire_format(&self) -> WireFormat {
+        self.0.wire_format()
+    }
+
+    fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value {
+        self.0.encode_context(messages)
+    }
+
+    fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError> {
+        self.0.decode_context(bytes)
+    }
+}
+
+struct BoundCodec {
+    codec: Arc<dyn ContextCodec>,
+    model: String,
+    base_url: String,
+}
+
+impl std::fmt::Debug for BoundCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundCodec")
+            .field("codec", &self.codec.name())
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .finish()
     }
 }
 
@@ -103,6 +144,7 @@ pub struct CompactionJob {
     generation_before: u64,
     origin: CompactionOrigin,
     max_result_tokens: usize,
+    system: String,
 }
 
 impl CompactionJob {
@@ -142,9 +184,8 @@ impl CompactionOutcome {
 pub enum TrimOutcome {
     Trimmed {
         archive: std::path::PathBuf,
-        before_tokens: usize,
-        after_tokens: usize,
-        saved_tokens: usize,
+        before: ContextSize,
+        after: ContextSize,
         messages_before: usize,
         messages_after: usize,
     },
@@ -152,6 +193,15 @@ pub enum TrimOutcome {
     Failed {
         reason: String,
     },
+}
+
+impl TrimOutcome {
+    pub fn saved_tokens(&self) -> usize {
+        match self {
+            Self::Trimmed { before, after, .. } => after.saved_since(*before),
+            Self::Unchanged | Self::Failed { .. } => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -174,6 +224,8 @@ struct PendingMaintenance {
 /// Bookkeeping that travels with the harness-owned working-context files.
 #[derive(Debug)]
 pub struct WorkingContext {
+    session: Session,
+    codec: Option<BoundCodec>,
     file_hash: Option<u64>,
     saved_len: usize,
     last_good_len: usize,
@@ -190,9 +242,11 @@ pub struct WorkingContext {
 }
 
 impl WorkingContext {
-    pub fn new(conversation: Conversation) -> Self {
+    pub fn new(session: Session, conversation: Conversation) -> Self {
         let saved_len = conversation.len();
         Self {
+            session,
+            codec: None,
             file_hash: None,
             saved_len,
             last_good_len: 0,
@@ -206,6 +260,28 @@ impl WorkingContext {
         }
     }
 
+    pub fn bind_provider(&mut self, provider: &Arc<dyn Provider>, config: &ProviderConfig) {
+        self.codec = Some(BoundCodec {
+            codec: Arc::new(ProviderCodec(provider.clone())),
+            model: config.model.clone(),
+            base_url: config.base_url.clone(),
+        });
+    }
+
+    pub fn bind_codec(&mut self, codec: Arc<dyn ContextCodec>, model: &str, base_url: &str) {
+        self.codec = Some(BoundCodec {
+            codec,
+            model: model.to_string(),
+            base_url: base_url.to_string(),
+        });
+    }
+
+    fn bound_codec(&self) -> &BoundCodec {
+        self.codec.as_ref().expect(
+            "working context has no bound codec; call bind_provider or bind_codec before using it",
+        )
+    }
+
     /// The persisted post-pass maintenance state used for backoff decisions.
     pub fn maintenance_state(&self) -> &MaintenanceState {
         &self.maintenance_state
@@ -213,12 +289,12 @@ impl WorkingContext {
 
     /// Loads the maintenance sidecar once per runtime, like the codec sidecar.
     /// Missing or malformed state starts from the default (no backoff).
-    pub fn load_maintenance_state_if_needed(&mut self, session: &Session) {
+    pub fn load_maintenance_state_if_needed(&mut self) {
         if self.maintenance_loaded {
             return;
         }
         self.maintenance_loaded = true;
-        match std::fs::read(session.context_maintenance_path()) {
+        match std::fs::read(self.session.context_maintenance_path()) {
             Ok(bytes) => match serde_json::from_slice::<MaintenanceState>(&bytes) {
                 Ok(state) => self.maintenance_state = state,
                 Err(error) => {
@@ -240,29 +316,28 @@ impl WorkingContext {
     /// `Diminishing`; failures and non-adopted passes record `Failed`.
     pub fn record_maintenance_pass(
         &mut self,
-        session: &Session,
         policy: &MaintenancePolicy,
         outcome: MaintenanceOutcome,
-        before_tokens: usize,
-        after_tokens: usize,
+        saved_tokens: usize,
+        post_pass_estimate: usize,
     ) -> MaintenanceOutcome {
-        self.load_maintenance_state_if_needed(session);
+        self.load_maintenance_state_if_needed();
         let recorded = if outcome == MaintenanceOutcome::Failed {
             context_maintenance::record_failed_pass(
                 &mut self.maintenance_state,
-                before_tokens,
-                after_tokens,
+                saved_tokens,
+                post_pass_estimate,
             )
         } else {
             context_maintenance::record_successful_pass(
                 &mut self.maintenance_state,
                 policy,
                 outcome,
-                before_tokens,
-                after_tokens,
+                saved_tokens,
+                post_pass_estimate,
             )
         };
-        self.persist_maintenance_state(session);
+        self.persist_maintenance_state();
         recorded
     }
 
@@ -294,11 +369,7 @@ impl WorkingContext {
 
     /// Restores the pre-maintenance context after a provider context
     /// validation rejection, preserving messages appended after adoption.
-    pub fn revert_rejected_maintenance<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        codec: &C,
-    ) -> bool {
+    pub fn revert_rejected_maintenance(&mut self) -> bool {
         let Some(pending) = self.pending_maintenance.take() else {
             return false;
         };
@@ -309,11 +380,11 @@ impl WorkingContext {
         restored.extend(tail);
         self.conversation.replace_history(restored);
         self.usage_anchor = None;
-        self.sync(session, codec);
+        self.sync();
         true
     }
 
-    fn persist_maintenance_state(&self, session: &Session) {
+    fn persist_maintenance_state(&self) {
         let mut bytes = match serde_json::to_vec_pretty(&self.maintenance_state) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -322,7 +393,7 @@ impl WorkingContext {
             }
         };
         bytes.push(b'\n');
-        if let Err(error) = atomic_write(&session.context_maintenance_path(), &bytes) {
+        if let Err(error) = atomic_write(&self.session.context_maintenance_path(), &bytes) {
             tracing::warn!(%error, "failed to write maintenance state");
         }
     }
@@ -333,9 +404,9 @@ impl WorkingContext {
         self.usage_anchor = Some((total, self.conversation.len()));
     }
 
-    /// Estimates the context size of the next provider request.
-    pub(crate) fn context_estimate(&self, system: &str) -> usize {
-        context_estimate(self.conversation.messages(), system, self.usage_anchor)
+    /// Measures the context size of the next provider request.
+    pub(crate) fn context_size(&self, system: &str) -> ContextSize {
+        ContextSize::measure(self.conversation.messages(), system, self.usage_anchor)
     }
 
     pub fn conversation(&self) -> &Conversation {
@@ -374,15 +445,10 @@ impl WorkingContext {
 
     /// Replaces the conversation with a corrected copy of it and rewrites the
     /// context files.
-    pub fn replace_history<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        codec: &C,
-        messages: Vec<ChatMessage>,
-    ) {
+    pub fn replace_history(&mut self, messages: Vec<ChatMessage>) {
         self.conversation.replace_history(messages);
         self.usage_anchor = None;
-        self.sync(session, codec);
+        self.sync();
     }
 
     /// Drains user-facing notices produced by working-context outcomes for the
@@ -391,36 +457,33 @@ impl WorkingContext {
         std::mem::take(&mut self.pending_notices)
     }
 
-    fn record_notice(&mut self, session: &Session, message: String) {
-        self.push_notice(session, message, AgentEvent::Notice);
+    fn record_notice(&mut self, message: String) {
+        self.push_notice(message, AgentEvent::Notice);
     }
 
-    fn record_compaction_notice(&mut self, session: &Session, message: String) {
-        self.push_notice(session, message, AgentEvent::CompactionNotice);
+    fn record_compaction_notice(&mut self, message: String) {
+        self.push_notice(message, AgentEvent::CompactionNotice);
     }
 
-    fn push_notice(&mut self, session: &Session, message: String, kind: fn(String) -> AgentEvent) {
-        session.record_or_warn(&TranscriptEvent::notice(&message));
+    fn push_notice(&mut self, message: String, kind: fn(String) -> AgentEvent) {
+        self.session
+            .record_or_warn(&TranscriptEvent::notice(&message));
         self.pending_notices.push(kind(message));
     }
 
     /// Re-serializes before any initial load can decode a stale-schema file.
-    pub fn reserialize_if_codec_changed<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        codec: &C,
-        provider_config: &ProviderConfig,
-    ) -> bool {
+    pub fn reserialize_if_codec_changed(&mut self) -> bool {
+        let codec = self.bound_codec().codec.clone();
         let identity = CodecIdentity {
             provider: codec.name().to_string(),
             wire_format: codec.wire_format(),
-            model: provider_config.model.clone(),
-            base_url: provider_config.base_url.clone(),
+            model: self.bound_codec().model.clone(),
+            base_url: self.bound_codec().base_url.clone(),
         };
         let stored = match self.codec_identity.clone() {
             Some(existing) => Some(existing),
             None => {
-                let from_disk = read_codec_identity(&session.context_codec_path());
+                let from_disk = read_codec_identity(&self.session.context_codec_path());
                 if let Some(existing) = &from_disk {
                     self.codec_identity = Some(existing.clone());
                 }
@@ -430,10 +493,11 @@ impl WorkingContext {
         if stored.as_ref() == Some(&identity) {
             return false;
         }
-        let outcome = write_context_files(session, codec, self.conversation.messages());
+        let outcome =
+            write_context_files(&self.session, codec.as_ref(), self.conversation.messages());
         if outcome.working_hash.is_some() {
             self.codec_identity = Some(identity.clone());
-            write_codec_identity(session, &identity);
+            write_codec_identity(&self.session, &identity);
         }
         self.apply_write_outcome(outcome);
         true
@@ -457,23 +521,19 @@ impl WorkingContext {
     /// while preserving items appended since the saved-length mark (the current
     /// turn's prompt). Decode or validation failures return
     /// [`ContextLoadOutcome::Corrupted`] without mutating history.
-    pub fn load_initial_if_needed<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        codec: &C,
-        vision: bool,
-    ) -> ContextLoadOutcome {
+    pub fn load_initial_if_needed(&mut self, vision: bool) -> ContextLoadOutcome {
         if self.file_hash.is_some() {
             return ContextLoadOutcome::Unchanged;
         }
-        let Some(bytes) = self.read_unseen_working_file(session) else {
+        let Some(bytes) = self.read_unseen_working_file(&self.session) else {
             return ContextLoadOutcome::Unchanged;
         };
+        let codec = self.bound_codec().codec.clone();
 
         let decoded = codec
             .decode_context(&bytes)
             .map_err(|error| error.message().to_string());
-        let persisted_baseline = read_decodable_last_good(session, codec);
+        let persisted_baseline = read_decodable_last_good(&self.session, codec.as_ref());
         let plan = plan_initial_load(InitialLoadInputs {
             decoded,
             history: self.conversation.messages(),
@@ -486,7 +546,7 @@ impl WorkingContext {
             InitialLoadPlan::Load { new_history } => {
                 self.conversation.replace_history(new_history);
                 self.usage_anchor = None;
-                self.sync(session, codec);
+                self.sync();
                 ContextLoadOutcome::Loaded
             }
             InitialLoadPlan::Corrupt { reason } => ContextLoadOutcome::Corrupted { reason },
@@ -496,24 +556,15 @@ impl WorkingContext {
     /// Restores last-good after a corrupted persisted working file, keeping the
     /// current-turn tail. Falls back to the current in-memory context when no
     /// usable last-good snapshot exists.
-    pub fn recover_corrupted_working_file<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        codec: &C,
-        reason: &str,
-    ) {
-        if !self.restore_last_good(session, codec, reason) {
-            self.reset_after_corruption(session, codec, reason);
+    pub fn recover_corrupted_working_file(&mut self, reason: &str) {
+        if !self.restore_last_good(reason) {
+            self.reset_after_corruption(reason);
         }
     }
 
-    fn restore_last_good<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        codec: &C,
-        reason: &str,
-    ) -> bool {
-        let baseline = match read_last_good_file(session) {
+    fn restore_last_good(&mut self, reason: &str) -> bool {
+        let codec = self.bound_codec().codec.clone();
+        let baseline = match read_last_good_file(&self.session) {
             Ok(bytes) => match codec.decode_context(&bytes) {
                 Ok(messages) => messages,
                 Err(error) => {
@@ -528,13 +579,13 @@ impl WorkingContext {
         };
         let saved_len = self.saved_len.min(self.conversation.len());
         let tail = self.conversation.messages()[saved_len..].to_vec();
-        session.record_or_warn(&TranscriptEvent::context_restored(format!(
-            "corrupted working context: {reason}"
-        )));
-        self.record_notice(
-            session,
-            format!("working context corrupted: {reason}; last-good context restored"),
-        );
+        self.session
+            .record_or_warn(&TranscriptEvent::context_restored(format!(
+                "corrupted working context: {reason}"
+            )));
+        self.record_notice(format!(
+            "working context corrupted: {reason}; last-good context restored"
+        ));
         let mut restored = baseline;
         restored.extend(tail);
         restored.push(ChatMessage::text(
@@ -545,28 +596,23 @@ impl WorkingContext {
         ));
         self.conversation.replace_history(restored);
         self.usage_anchor = None;
-        self.sync(session, codec);
+        self.sync();
         true
     }
 
-    fn reset_after_corruption<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        codec: &C,
-        reason: &str,
-    ) {
-        session.record_or_warn(&TranscriptEvent::context_restored(format!(
-            "corrupted working context: {reason}; no last-good available"
-        )));
-        self.record_notice(
-            session,
-            format!("working context corrupted: {reason}; no last-good context available"),
-        );
+    fn reset_after_corruption(&mut self, reason: &str) {
+        self.session
+            .record_or_warn(&TranscriptEvent::context_restored(format!(
+                "corrupted working context: {reason}; no last-good available"
+            )));
+        self.record_notice(format!(
+            "working context corrupted: {reason}; no last-good context available"
+        ));
         self.conversation.append_system_note(format!(
             "{HARNESS_PREFIX} working context corrupted: {reason}; no last-good context available; starting from current context"
         ));
         self.usage_anchor = None;
-        self.sync(session, codec);
+        self.sync();
     }
 
     /// Reads the working file only before the harness has recorded its hash.
@@ -587,8 +633,10 @@ impl WorkingContext {
     }
 
     /// Writes the current history to the working file and advances last-good.
-    pub fn sync<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C) {
-        let outcome = write_context_files(session, codec, self.conversation.messages());
+    pub fn sync(&mut self) {
+        let codec = self.bound_codec().codec.clone();
+        let outcome =
+            write_context_files(&self.session, codec.as_ref(), self.conversation.messages());
         self.apply_write_outcome(outcome);
     }
 
@@ -600,21 +648,24 @@ impl WorkingContext {
     /// anchor, records the audit event and user notice, and rewrites the working
     /// and last-good files. Unchanged or non-shrinking plans leave history,
     /// files, and the transcript untouched.
-    pub fn trim<C: ContextCodec + ?Sized>(
+    pub fn trim(
         &mut self,
-        session: &Session,
-        codec: &C,
         policy: &MaintenancePolicy,
+        system: &str,
         current_turn_start: usize,
         vision: bool,
     ) -> TrimOutcome {
+        let codec = self.bound_codec().codec.clone();
         let old_history = self.conversation.snapshot();
-        let archive_path = session.context_archive_path(&uuid::Uuid::now_v7().to_string());
+        let archive_path = self
+            .session
+            .context_archive_path(&uuid::Uuid::now_v7().to_string());
         let plan = context_maintenance::plan_trim(
             &old_history,
             policy,
             current_turn_start,
             &archive_path.display().to_string(),
+            system,
         );
         if !plan.changed {
             return TrimOutcome::Unchanged;
@@ -626,13 +677,16 @@ impl WorkingContext {
                 reason: violation.reason().to_string(),
             };
         }
-        if let Err(error) = write_archive_at(&archive_path, &old_history, codec) {
+        if let Err(error) = write_archive_at(&archive_path, &old_history, codec.as_ref()) {
             return TrimOutcome::Failed {
                 reason: format!("failed to archive pre-trim context: {error}"),
             };
         }
         let messages_before = old_history.len();
         let messages_after = plan.messages.len();
+        let before = plan.before;
+        let after = plan.after;
+        let saved = after.saved_since(before);
         let pending_baseline = self
             .pending_maintenance
             .is_none()
@@ -640,27 +694,27 @@ impl WorkingContext {
         self.conversation.replace_history(plan.messages);
         self.note_maintenance_adoption(pending_baseline);
         self.usage_anchor = None;
-        session.record_or_warn(&TranscriptEvent::context_trimmed(
-            archive_path.display().to_string(),
-            plan.before_tokens as u64,
-            plan.after_tokens as u64,
-            plan.saved_tokens as u64,
-        ));
+        self.session
+            .record_or_warn(&TranscriptEvent::context_trimmed(
+                archive_path.display().to_string(),
+                before.tokens() as u64,
+                after.tokens() as u64,
+                saved as u64,
+            ));
         let notice = format!(
             "context trimmed: {} -> {} tokens ({} saved), {} -> {} messages",
-            plan.before_tokens,
-            plan.after_tokens,
-            plan.saved_tokens,
+            before.tokens(),
+            after.tokens(),
+            saved,
             messages_before,
             messages_after
         );
-        self.record_notice(session, notice);
-        self.sync(session, codec);
+        self.record_notice(notice);
+        self.sync();
         TrimOutcome::Trimmed {
             archive: archive_path,
-            before_tokens: plan.before_tokens,
-            after_tokens: plan.after_tokens,
-            saved_tokens: plan.saved_tokens,
+            before,
+            after,
             messages_before,
             messages_after,
         }
@@ -670,6 +724,7 @@ impl WorkingContext {
         &self,
         policy: &MaintenancePolicy,
         origin: CompactionOrigin,
+        system: &str,
     ) -> CompactionBegin {
         let plan = match compaction::plan_compaction(
             self.conversation.messages(),
@@ -687,24 +742,21 @@ impl WorkingContext {
             generation_before: self.conversation.generation(),
             origin,
             max_result_tokens: policy.trigger_tokens(),
+            system: system.to_string(),
         })
     }
 
     /// See `docs/architecture.md` for the compaction ownership contract.
-    pub fn finish_compaction<C: ContextCodec + ?Sized>(
+    pub fn finish_compaction(
         &mut self,
-        session: &Session,
-        codec: &C,
         job: CompactionJob,
         summary: CompactionSummary,
     ) -> CompactionOutcome {
-        self.finish_compaction_with(session, codec, job, summary, |_| {})
+        self.finish_compaction_with(job, summary, |_| {})
     }
 
-    fn finish_compaction_with<C: ContextCodec + ?Sized, F: FnOnce(&Session)>(
+    fn finish_compaction_with<F: FnOnce(&Session)>(
         &mut self,
-        session: &Session,
-        codec: &C,
         job: CompactionJob,
         summary: CompactionSummary,
         after_archive: F,
@@ -740,15 +792,16 @@ impl WorkingContext {
         new_history.push(compaction::format_summary_message(&summary.text));
         new_history.extend_from_slice(&job.old_history[job.plan.cut_index..]);
 
-        let old_tokens = estimate_messages_tokens(&job.old_history);
-        let new_tokens = estimate_messages_tokens(&new_history);
+        let old_size = ContextSize::measure(&job.old_history, &job.system, None);
+        let new_size = ContextSize::measure(&new_history, &job.system, None);
         if let Err(reason) =
-            compaction::validate_replacement_size(old_tokens, new_tokens, job.max_result_tokens)
+            compaction::validate_replacement_size(old_size, new_size, job.max_result_tokens)
         {
             return CompactionOutcome::Failed { reason, usage };
         }
 
-        let archive_path = match write_archive(session, &job.old_history, codec) {
+        let codec = self.bound_codec().codec.clone();
+        let archive_path = match write_archive(&self.session, &job.old_history, codec.as_ref()) {
             Ok(path) => path,
             Err(error) => {
                 return CompactionOutcome::Failed {
@@ -757,7 +810,7 @@ impl WorkingContext {
                 };
             }
         };
-        after_archive(session);
+        after_archive(&self.session);
         if self.edit_won(&job) {
             let _ = remove_archive(&archive_path);
             return CompactionOutcome::EditWon { usage };
@@ -773,22 +826,25 @@ impl WorkingContext {
         self.note_maintenance_adoption(pending_baseline);
         self.usage_anchor = None;
         let reported = usage.unwrap_or_default();
-        let saved_tokens = old_tokens - new_tokens;
-        session.record_or_warn(&TranscriptEvent::context_compacted(
-            archive_path.display().to_string(),
-            old_tokens as u64,
-            new_tokens as u64,
-            saved_tokens as u64,
-            reported.input_tokens,
-            reported.output_tokens,
-            reported.cached_tokens,
-        ));
+        let old_tokens = old_size.tokens();
+        let new_tokens = new_size.tokens();
+        let saved_tokens = new_size.saved_since(old_size);
+        self.session
+            .record_or_warn(&TranscriptEvent::context_compacted(
+                archive_path.display().to_string(),
+                old_tokens as u64,
+                new_tokens as u64,
+                saved_tokens as u64,
+                reported.input_tokens,
+                reported.output_tokens,
+                reported.cached_tokens,
+            ));
         let notice = format!(
             "{} {old_tokens} -> {new_tokens} tokens ({saved_tokens} saved), {old_len} -> {new_len} messages",
             job.origin.notice_prefix()
         );
-        self.record_compaction_notice(session, notice);
-        self.sync(session, codec);
+        self.record_compaction_notice(notice);
+        self.sync();
         CompactionOutcome::Compacted { usage }
     }
 

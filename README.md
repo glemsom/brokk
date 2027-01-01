@@ -348,7 +348,10 @@ tokens, and summary usage, and reports that usage with the compaction purpose
 without consuming a turn slot or moving the task context gauge. If trimming
 already lowers context below the trigger, no summarizer call is made.
 
-After each pass Brokk persists the post-pass context estimate and outcome in
+Every trim, compaction, failure, and skip record uses one consistent
+`ContextSize` token estimate; pass savings compare the before/after unanchored
+measurement, while backoff persists the projected post-pass estimate. After
+each pass Brokk persists that projected estimate and outcome in
 `context.maintenance.json`. If the combined trim and compaction savings are
 below the meaningful-savings floor the pass is treated as diminishing, and any
 failed or non-adopted pass also backs off from the recorded estimate. Another

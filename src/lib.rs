@@ -15,6 +15,7 @@ pub mod error;
 pub mod estimator;
 pub mod instructions;
 pub mod logging;
+mod maintenance;
 pub mod mcp;
 pub mod meter;
 pub mod pricing;
