@@ -11,8 +11,9 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
 - **Sandboxed shell** with a fixed base environment, writable workspace and
   session temp, and opt-in SSH-agent and Secret Service keyring forwarding.
 - **Harness-owned working context** written after each round, with validation,
-  last-good recovery, archive snapshots, and smart-zone deterministic trimming
-  of old failed tool calls and oversized results; the model never edits its own
+  last-good recovery, archive snapshots, smart-zone deterministic trimming of
+  old failed tool calls and oversized results, and task-focused compaction of
+  older history when trimming is not enough; the model never edits its own
   transcript.
 - **Escape hatch** (`brokk ctl`) for host-side actions such as opening a file,
   subagents, skill activation, and manual compaction.
@@ -326,6 +327,25 @@ the recent tail are never rewritten. The pre-trim history is archived as
 and a user notice plus `context_trimmed` audit event report before/after token
 estimates and saved tokens. Tiny windows where compaction is ineligible skip
 maintenance and keep the existing stop warning.
+
+If trimming alone does not bring the projected request below the smart-zone
+trigger, the same pass runs task-focused compaction over the trimmed snapshot
+while keeping a recent verbatim tail derived from the configured window (15%
+clamped to 8,000–32,000 tokens, always leaving a summarizable prefix). The
+isolated tool-free summarizer request treats transcript content as data and
+asks for the current task and user constraints, decisions and rejected
+alternatives, findings with exact paths/symbols/commands/identifiers,
+workspace/artifact state and verification status, failed attempts with
+one-line reasons, active skill and capability contracts verbatim, and next
+steps/open questions. The single marked `[harness]` summary replaces only the
+summarizable prefix after validation rejects empty, non-shrinking, over-budget,
+or tool-calling summaries; failures leave the trimmed context and files
+intact. Successful compaction archives the replaced history, rewrites the
+working and last-good files, emits a compaction notice plus
+`context_compacted` audit event with before/after token estimates, saved
+tokens, and summary usage, and reports that usage with the compaction purpose
+without consuming a turn slot or moving the task context gauge. If trimming
+already lowers context below the trigger, no summarizer call is made.
 
 A last-good snapshot is kept beside the working file, and a codec identity
 sidecar tracks the provider/model/wire format so switching providers or

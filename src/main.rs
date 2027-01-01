@@ -467,6 +467,9 @@ fn render_event(event: &TranscriptEvent) -> String {
             ts,
             turn,
             archive,
+            before_tokens,
+            after_tokens,
+            saved_tokens,
             summary_input_tokens,
             summary_output_tokens,
             summary_cached_tokens,
@@ -476,7 +479,7 @@ fn render_event(event: &TranscriptEvent) -> String {
                 summary_cached_tokens.map_or_else(|| "-".to_string(), |tokens| tokens.to_string());
             let _ = writeln!(
                 out,
-                "  archive={archive} summary_input_tokens={summary_input_tokens} summary_output_tokens={summary_output_tokens} summary_cached_tokens={cached}"
+                "  archive={archive} before_tokens={before_tokens} after_tokens={after_tokens} saved_tokens={saved_tokens} summary_input_tokens={summary_input_tokens} summary_output_tokens={summary_output_tokens} summary_cached_tokens={cached}"
             );
         }
         TranscriptEvent::ContextTrimmed {
