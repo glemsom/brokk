@@ -1051,6 +1051,134 @@ fn unsafe_posture_never_covers_the_ssh_directory() {
     assert!(!fixture.session_tmp.join(SHADOW_SSH_DIR).exists());
 }
 
+#[derive(Clone, Default)]
+struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
+    let log = CapturedLog::default();
+    let sink = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || sink.clone())
+        .finish();
+    let value = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (value, text)
+}
+
+#[test]
+fn normal_ssh_hiding_does_not_report_a_bypass_warning() {
+    let fixture = Fixture::new();
+    let (sandbox, log) = capture_warnings(|| fixture.sandbox(Posture::Bubblewrap));
+
+    assert!(sandbox.hides_ssh_keys());
+    assert!(sandbox.ssh_key_hiding_warning().is_none());
+    assert!(!log.contains("SSH key hiding"), "{log}");
+}
+
+#[test]
+fn a_writable_path_covering_ssh_reports_and_logs_the_bypass() {
+    let fixture = Fixture::new();
+    let home = fixture._tmp.path().join("home");
+    let ssh = home.join(".ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    let mut config = fixture.config.clone();
+    config.sandbox.extra_writable_paths.push(ssh.clone());
+    let mut host = fixture.host();
+    host.insert(OsString::from("HOME"), home.as_os_str().to_os_string());
+
+    let (sandbox, log) = capture_warnings(|| {
+        legacy_build_with_etc_ssh(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            &fixture.scratch_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+            &fixture.host_etc_ssh,
+            Some(&ssh),
+        )
+        .unwrap()
+    });
+
+    assert!(!sandbox.hides_ssh_keys());
+    let warning = sandbox
+        .ssh_key_hiding_warning()
+        .expect("a writable ~/.ssh bypass must be reported");
+    assert_eq!(warning, &SshKeyHidingWarning::WritablePath(ssh.clone()));
+    assert!(log.contains("SSH key hiding bypassed"), "{log}");
+    assert!(log.contains(&ssh.display().to_string()), "{log}");
+}
+
+#[test]
+fn an_unusable_host_home_reports_and_logs_the_bypass() {
+    let fixture = Fixture::new();
+    let mut host = fixture.host();
+    host.insert(OsString::from("HOME"), OsString::from("relative/home"));
+
+    let (sandbox, log) = capture_warnings(|| {
+        legacy_build_with_etc_ssh(
+            &fixture.config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            &fixture.scratch_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &host,
+            &fixture.host_etc_ssh,
+            Some(&fixture.host_ssh_dir),
+        )
+        .unwrap()
+    });
+
+    assert!(!sandbox.hides_ssh_keys());
+    assert_eq!(
+        sandbox.ssh_key_hiding_warning(),
+        Some(&SshKeyHidingWarning::UnusableHome)
+    );
+    assert!(log.contains("SSH key hiding bypassed"), "{log}");
+}
+
+#[test]
+fn unsafe_posture_and_disabled_hiding_do_not_report_bypass_warnings() {
+    let fixture = Fixture::new();
+    let (unsafe_sandbox, unsafe_log) = capture_warnings(|| fixture.sandbox(Posture::Unsafe));
+    assert!(unsafe_sandbox.ssh_key_hiding_warning().is_none());
+    assert!(!unsafe_log.contains("SSH key hiding"), "{unsafe_log}");
+
+    let mut config = fixture.config.clone();
+    config.sandbox.hide_ssh_keys = false;
+    let (disabled_sandbox, disabled_log) = capture_warnings(|| {
+        legacy_build_with_etc_ssh(
+            &config,
+            &fixture.workspace,
+            &fixture.session_tmp,
+            &fixture.scratch_tmp,
+            Posture::Bubblewrap,
+            &fixture.brokk_exe,
+            &fixture.host(),
+            &fixture.host_etc_ssh,
+            Some(&fixture.host_ssh_dir),
+        )
+        .unwrap()
+    });
+    assert!(disabled_sandbox.ssh_key_hiding_warning().is_none());
+    assert!(!disabled_log.contains("SSH key hiding"), "{disabled_log}");
+}
+
 /// A NUL byte in a host environment value has no argv encoding, so a sandbox
 /// carrying one must fail closed at build time instead of emitting a truncated
 /// variable. Reachable because only paths, not host env values, are validated

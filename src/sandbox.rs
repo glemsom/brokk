@@ -180,6 +180,32 @@ impl std::fmt::Display for Posture {
     }
 }
 
+/// Why requested SSH key hiding could not be applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshKeyHidingWarning {
+    /// A configured writable path covers `~/.ssh`, so a tmpfs there would be
+    /// shadowed by the writable bind and hand the private keys back.
+    WritablePath(PathBuf),
+    /// The host `HOME` is missing, relative, or otherwise unusable, so no
+    /// `~/.ssh` directory could be named for a tmpfs.
+    UnusableHome,
+}
+
+impl std::fmt::Display for SshKeyHidingWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WritablePath(path) => write!(
+                f,
+                "SSH key hiding bypassed: writable path {} covers ~/.ssh; private keys are exposed to the sandbox",
+                path.display()
+            ),
+            Self::UnusableHome => f.write_str(
+                "SSH key hiding bypassed: host HOME is unusable; private keys are exposed to the sandbox",
+            ),
+        }
+    }
+}
+
 /// The one writable-path set: workspace, configured extras, and the host
 /// directory behind the sandbox's `/tmp`. Both bwrap argv and the model-facing
 /// description derive from it.
@@ -300,6 +326,8 @@ pub struct Sandbox {
     ssh_config_shadow: Option<PathBuf>,
     /// In-sandbox `$HOME/.ssh` covered by a tmpfs, when key hiding is on.
     ssh_dir: Option<PathBuf>,
+    /// Why requested SSH key hiding did not apply, when it was bypassed.
+    ssh_key_warning: Option<SshKeyHidingWarning>,
     /// Host files re-bound read-only over the tmpfs, in emitted order.
     ssh_shadow_files: Vec<PathBuf>,
     /// Running D-Bus proxy shared by clones for the sandbox's lifetime.
@@ -472,17 +500,21 @@ impl Sandbox {
             Posture::Bubblewrap => prepare_xdg_env(&writable, host)?,
             Posture::Unsafe => Vec::new(),
         };
-        let (ssh_dir, ssh_shadow_files) = match ssh_hidden_target(posture, config, host, &writable)
-        {
-            Some(target) => match host_ssh_dir {
-                Some(host_ssh_dir) => {
-                    let shadow = create_shadow_ssh(layout.private_dir(), host_ssh_dir)?;
-                    (Some(target), shadow_files_in(&shadow))
+        let (ssh_dir, ssh_shadow_files, ssh_key_warning) =
+            match ssh_hiding_decision(posture, config, host, &writable) {
+                SshHidingDecision::Hidden(target) => match host_ssh_dir {
+                    Some(host_ssh_dir) => {
+                        let shadow = create_shadow_ssh(layout.private_dir(), host_ssh_dir)?;
+                        (Some(target), shadow_files_in(&shadow), None)
+                    }
+                    None => (Some(target), Vec::new(), None),
+                },
+                SshHidingDecision::Bypassed(warning) => {
+                    tracing::warn!(%warning, "SSH key hiding bypassed");
+                    (None, Vec::new(), Some(warning))
                 }
-                None => (Some(target), Vec::new()),
-            },
-            None => (None, Vec::new()),
-        };
+                SshHidingDecision::NotRequested => (None, Vec::new(), None),
+            };
         let env = sandbox_env(
             &config.sandbox.env_allowlist,
             host,
@@ -526,6 +558,7 @@ impl Sandbox {
             keyring_proxy,
             ssh_config_shadow,
             ssh_dir,
+            ssh_key_warning,
             ssh_shadow_files,
         })
     }
@@ -641,6 +674,12 @@ impl Sandbox {
     /// are not reachable, re-binding only the non-secret files over it.
     pub fn hides_ssh_keys(&self) -> bool {
         self.ssh_dir.is_some()
+    }
+
+    /// Why requested SSH key hiding was bypassed, or `None` when hiding
+    /// applied, was disabled, or does not apply to the posture.
+    pub fn ssh_key_hiding_warning(&self) -> Option<&SshKeyHidingWarning> {
+        self.ssh_key_warning.as_ref()
     }
 
     /// Whether the sandbox shares the host network.
@@ -1221,28 +1260,40 @@ fn sandbox_env(
     env
 }
 
-/// In-sandbox path of the `~/.ssh` directory the sandbox covers, or `None`
-/// when key hiding does not apply.
+enum SshHidingDecision {
+    NotRequested,
+    Hidden(PathBuf),
+    Bypassed(SshKeyHidingWarning),
+}
+
+/// Resolves whether SSH key hiding applies to the sandbox.
 ///
 /// Hiding applies to the bubblewrap posture only, needs an absolute host `HOME`
 /// (a relative one names no directory a tmpfs can cover), and yields to a
 /// configured writable path over `~/.ssh`: binding that directory writable
-/// would hand the keys back.
-fn ssh_hidden_target(
+/// would hand the keys back. Only an explicit hiding request that cannot apply
+/// is a bypass; the unsafe posture and `hide_ssh_keys = false` are not.
+fn ssh_hiding_decision(
     posture: Posture,
     config: &Config,
     host: &HashMap<OsString, OsString>,
     writable: &WritablePaths,
-) -> Option<PathBuf> {
+) -> SshHidingDecision {
     if !matches!(posture, Posture::Bubblewrap) || !config.sandbox.hide_ssh_keys {
-        return None;
+        return SshHidingDecision::NotRequested;
     }
-    let home = host_home(host).filter(|home| home.is_absolute())?;
+    let Some(home) = host_home(host).filter(|home| home.is_absolute()) else {
+        return SshHidingDecision::Bypassed(SshKeyHidingWarning::UnusableHome);
+    };
     let target = ssh_dir_under(&home);
-    if writable.all().iter().any(|path| target.starts_with(path)) {
-        return None;
+    if let Some(path) = writable
+        .all()
+        .into_iter()
+        .find(|path| target.starts_with(path))
+    {
+        return SshHidingDecision::Bypassed(SshKeyHidingWarning::WritablePath(path.to_path_buf()));
     }
-    Some(target)
+    SshHidingDecision::Hidden(target)
 }
 
 /// In-sandbox path of the covered `~/.ssh` directory: `$HOME` from the host

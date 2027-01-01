@@ -1,0 +1,25 @@
+---
+source: src/tui/settings.rs
+expression: text
+---
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                ╭ ⚙ settings non-secret configuration ─────────────────────────────────────────────────╮                
+                │── MCP WORKSPACE WARNING ──                                                           │                
+                │  ⚠ workspace .mcp.json lets this repository run host commands                        │                
+                │  ⚠ outside the sandbox; only enable it for repositories you trust                    │                
+                │  workspace servers run as your user and stay untrusted                               │                
+                │Enter confirm save   Esc cancel                                                       │                
+                │  🔒  keys stay in env vars — never stored in config.toml                              │                
+                ╰──────────────────────────────────────────────────────────────────────────────────────╯
