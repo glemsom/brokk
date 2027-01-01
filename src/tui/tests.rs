@@ -3227,6 +3227,82 @@ fn slash_opens_the_picker_and_enter_completes_the_skill_name() {
 }
 
 #[test]
+fn picker_lists_the_compact_built_in_ahead_of_the_skills() {
+    let mut app = app_with_fixture_skill();
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+
+    assert!(
+        app.input
+            .picker
+            .builtins
+            .iter()
+            .any(|row| { row.name == crate::tui::COMPACT_PICKER_NAME }),
+        "the built-in row is listed: {:?}",
+        app.input.picker.builtins
+    );
+    assert!(
+        app.input.picker.selected_is_builtin(),
+        "the built-in row leads the list"
+    );
+    assert_eq!(
+        app.input.picker.row_count(),
+        app.input.picker.builtins.len() + app.input.picker.matches.len()
+    );
+
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    assert!(
+        !app.input.picker.selected_is_builtin(),
+        "Down reaches the first skill past the built-in row"
+    );
+}
+
+#[test]
+fn picker_compact_built_in_row_actually_runs_compaction() {
+    let mut app = app_with_fixture_skill();
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app
+        .input
+        .picker
+        .builtins
+        .iter()
+        .any(|row| row.name == crate::tui::COMPACT_PICKER_NAME));
+
+    // Enter on the leading built-in row must dispatch compaction even though no
+    // text was typed, which the old query-matching interception allowed only
+    // after typing the full name.
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(action, AppAction::Compact);
+    assert!(!app.input.picker.open);
+    assert!(app.composer.is_empty());
+}
+
+#[test]
+fn palette_lists_manual_compaction_as_a_command() {
+    let mut app = sample_app();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+
+    let labels: Vec<&str> = app
+        .input
+        .palette
+        .matches
+        .iter()
+        .map(|hit| hit.entry.label)
+        .collect();
+    assert!(labels.contains(&"Compact context"), "{labels:?}");
+
+    let hit = app
+        .input
+        .palette
+        .matches
+        .iter()
+        .find(|hit| hit.entry.label == "Compact context")
+        .unwrap();
+    assert_eq!(hit.entry.action, AppAction::Compact);
+    assert_eq!(hit.entry.shortcut, "/compact");
+}
+
+#[test]
 fn typing_slash_compact_through_the_picker_dispatches_manual_compaction() {
     let mut app = app_with_fixture_skill();
     app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
@@ -3363,6 +3439,24 @@ fn picker_tab_does_not_override_compact_navigation_but_enter_does() {
     let enter = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(enter, AppAction::Compact);
     assert!(!app.input.picker.open);
+}
+
+/// The palette is not main-tab gated, so it is the only in-TUI route to
+/// compaction on a subagent tab.
+#[test]
+fn palette_compaction_reaches_a_subagent_tab() {
+    let mut app = app_with_fixture_skill();
+    let info = subagent_info(&app, "job-palette-compact", "other");
+    app.apply_subagent_event(SubagentUiEvent::Spawned(info));
+    app.activate_tab(1);
+    assert_eq!(app.active_tab(), 1);
+
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    type_text(&mut app, "compact");
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(action, AppAction::Compact);
+    assert!(!app.input.palette.open);
 }
 
 #[test]
@@ -4088,7 +4182,7 @@ fn ctrl_k_opens_the_palette_and_esc_dismisses_it() {
     let action = app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
     assert_eq!(action, AppAction::None);
     assert!(app.input.palette.open);
-    assert_eq!(app.input.palette.matches.len(), 15);
+    assert_eq!(app.input.palette.matches.len(), 16);
     assert!(app.composer.is_empty());
 
     let action = app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));

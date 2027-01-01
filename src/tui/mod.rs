@@ -2535,13 +2535,13 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 /// Reserved main-tab slash command that runs manual context compaction.
 pub const COMPACT_COMMAND: &str = "/compact";
 
+/// [`COMPACT_COMMAND`] without its leading slash, so it can name the picker's
+/// built-in row.
+pub const COMPACT_PICKER_NAME: &str = "compact";
+
 /// Whether composer text is exactly the reserved `/compact` command.
 pub(crate) fn is_compact_command(text: &str) -> bool {
     text.trim() == COMPACT_COMMAND
-}
-
-pub(crate) fn is_compact_picker_query(query: &str) -> bool {
-    COMPACT_COMMAND.strip_prefix('/') == Some(query.trim())
 }
 
 /// Parses `/<name> trailing text` into the name and trailing arguments.

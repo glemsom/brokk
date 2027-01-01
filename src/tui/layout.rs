@@ -222,7 +222,7 @@ pub(super) fn skill_picker_area(areas: &LayoutAreas, picker: &SkillPicker) -> Op
     if !picker.open || areas.main.width < 8 || areas.main.height < 4 {
         return None;
     }
-    let visible = picker.matches.len().min(8) as u16;
+    let visible = picker.row_count().min(8) as u16;
     let height = (visible + 2).max(3).min(areas.main.height);
     let width = areas.main.width.min(96);
     Some(Rect::new(

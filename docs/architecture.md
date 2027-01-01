@@ -2773,11 +2773,17 @@ The TUI owns:
 - slash commands are main-tab only: on a subagent tab `/` is ordinary text and
   never opens the picker or invokes a skill or compaction; follow-up text
   messages still work. `/compact` is a reserved built-in main-tab slash command
-  that runs manual working-context compaction: Enter on the `/` picker query
-  `compact`, direct Enter on `/compact`, and busy Enter on `/compact` all route
-  to the same idle-only guarded path. It shadows a skill named `compact`; the
-  picker keeps Tab for skill completion/navigation and only Enter activates the
-  built-in.
+  that runs manual working-context compaction: Enter on the `/` picker's
+  built-in row, direct Enter on `/compact`, and busy Enter on `/compact` all
+  route to the same idle-only guarded path. It shadows a skill named `compact`.
+  The picker keeps Tab for completion and only Enter activates the built-in, so
+  Tab on the built-in row still completes `/<name> ` rather than dispatching.
+  Built-in rows live in `tui::skill_picker::BUILTIN_ROWS`, lead the list, and
+  match on their name only — matching a command's description would let it claim
+  unrelated queries and make `Enter` act on a list that shows no match. The
+  command palette lists the same action as a `Compact context` entry, which is
+  how a session-bound `ctl compact` reaches a tab whose composer gate would
+  otherwise reject the slash command.
 - `tui/input.rs` owns the modal and anchored-overlay state (`InputOwner`:
   settings, palette, mission control, skill picker, `@` autocomplete, zoom) and
   the dispatch interface for key, mouse, and paste input. The shell renders

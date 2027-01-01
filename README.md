@@ -283,7 +283,9 @@ verbatim with hard newlines, including landing-page and padding rows.
   maintenance pass on demand, below the smart-zone trigger and bypassing
   backoff. It is idle-only, emits the same trim/compaction notices and audit
   events, and reports failures or an edit-won race without changing the
-  pre-attempt context. The picker query `compact` plus Enter activates it too.
+  pre-attempt context. The `/` picker lists it as a built-in row (matched by
+  name, not description), and Ctrl+K lists it as a `Compact context` command;
+  Enter runs it from either.
 - **Skills** live in `~/.agents/skills/<name>/SKILL.md` (user) and
   `<workspace>/.agents/skills/<name>/SKILL.md` (workspace). Workspace skills
   shadow same-named user skills. Open `/` to rescan and pick one; the first

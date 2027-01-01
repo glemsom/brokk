@@ -68,6 +68,12 @@ const ENTRIES: &[PaletteEntry] = &[
     },
     PaletteEntry {
         group: "Session",
+        label: "Compact context",
+        shortcut: "/compact",
+        action: PaletteAction::Compact,
+    },
+    PaletteEntry {
+        group: "Session",
         label: "Copy conversation",
         shortcut: "whole transcript",
         action: PaletteAction::CopyConversation,

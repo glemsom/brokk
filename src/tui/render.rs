@@ -676,29 +676,35 @@ pub(super) fn render_skill_picker(
     };
     frame.render_widget(Clear, area);
 
-    let items: Vec<ListItem> = if app.input.picker.matches.is_empty() {
-        vec![ListItem::new(Line::from(Span::styled(
+    let picker = &app.input.picker;
+    let mut items: Vec<ListItem> = picker
+        .builtins
+        .iter()
+        .map(|row| {
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:<20}", row.name), theme::accent_bold()),
+                Span::styled(row.description, theme::muted()),
+                Span::styled("  built-in", theme::warn()),
+            ]))
+        })
+        .collect();
+    if picker.matches.is_empty() && picker.builtins.is_empty() {
+        items.push(ListItem::new(Line::from(Span::styled(
             "  no matching skills — Esc closes ",
             theme::muted(),
-        )))]
-    } else {
-        app.input
-            .picker
-            .matches
-            .iter()
-            .map(|skill| {
-                let mut spans = vec![
-                    Span::styled(format!("{:<20}", skill.name), theme::accent_bold()),
-                    Span::styled(skill.description.clone(), theme::muted()),
-                ];
-                if app.input.picker.is_shadowed(&skill.name) {
-                    spans.push(Span::styled("  override (W over U)", theme::warn()));
-                }
-                ListItem::new(Line::from(spans))
-            })
-            .collect()
-    };
-    let matches = app.input.picker.matches.len();
+        ))));
+    }
+    items.extend(picker.matches.iter().map(|skill| {
+        let mut spans = vec![
+            Span::styled(format!("{:<20}", skill.name), theme::accent_bold()),
+            Span::styled(skill.description.clone(), theme::muted()),
+        ];
+        if picker.is_shadowed(&skill.name) {
+            spans.push(Span::styled("  override (W over U)", theme::warn()));
+        }
+        ListItem::new(Line::from(spans))
+    }));
+    let matches = picker.row_count();
     let meta = if app.input.picker.query.is_empty() {
         format!(
             "{matches} {} ",
@@ -730,13 +736,8 @@ pub(super) fn render_skill_picker(
         .highlight_style(highlight)
         .highlight_symbol("▸ ");
     let mut state = ListState::default();
-    if !app.input.picker.matches.is_empty() {
-        state.select(Some(
-            app.input
-                .picker
-                .selected
-                .min(app.input.picker.matches.len().saturating_sub(1)),
-        ));
+    if picker.row_count() > 0 {
+        state.select(Some(picker.selected.min(picker.row_count() - 1)));
     }
     frame.render_stateful_widget(list, area, &mut state);
 }

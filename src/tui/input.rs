@@ -25,7 +25,7 @@ use crate::tui::transcript::{Hitbox, HitboxAction, LinkTarget, PRIORITY_TRANSCRI
 use crate::tui::trust_panel::CopyField;
 use crate::tui::TabId;
 
-use super::{is_compact_command, is_compact_picker_query, parse_skill_command, App};
+use super::{is_compact_command, parse_skill_command, App};
 
 pub(crate) const SELECTION_DRAG_HINT: &str = "release to copy · Esc cancel";
 
@@ -361,14 +361,17 @@ impl InputOwner {
                 Some(self.settings_command(action))
             }
             InputSurface::SkillPicker => {
-                if key.code == KeyCode::Enter && is_compact_picker_query(&self.picker.query) {
+                let action = self.picker.handle_key(key);
+                // A built-in row closes the picker and runs its command instead
+                // of completing `/<name> ` into the composer.
+                if matches!(action, PickerAction::Builtin(_)) {
                     self.picker.close();
-                    return Some(Command::Compact);
                 }
-                Some(match self.picker.handle_key(key) {
+                Some(match action {
                     PickerAction::None => Command::None,
                     PickerAction::Cancel => Command::SkillPickerCancel,
                     PickerAction::Select(name) => Command::SkillPickerSelect(name),
+                    PickerAction::Builtin(command) => command,
                     PickerAction::Unknown(query) => Command::SkillPickerUnknown(query),
                 })
             }

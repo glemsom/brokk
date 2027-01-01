@@ -29,9 +29,9 @@ expression: text
 │                                                                                      │  ││Temp Path           [copy]││
 │                                                                                      │  ││/run/brokk/018f0a2c       ││
 │                                                                                      │  │╰──────────────────────────╯│
-│                                                                                      │  │                            │
-╭ / skills 4 matches ──────────────────────────────────────────────────────────────────╮  │╭ INSTRUCTIONS ────────────╮│
-│▸ mcp                 Call tools exposed by connected MCP servers. Use when a task nee│  ││— no AGENTS.md loaded     ││
+╭ / skills 5 matches ──────────────────────────────────────────────────────────────────╮  │                            │
+│▸ compact             trim and compact the working context now  built-in              │  │╭ INSTRUCTIONS ────────────╮│
+│  mcp                 Call tools exposed by connected MCP servers. Use when a task nee│  ││— no AGENTS.md loaded     ││
 │  subagents           Delegate a self-contained task to a background agent. Use when a│  │╰──────────────────────────╯│
 │  web-fetch           Fetch and read web pages, docs, and APIs beyond the one-line cur│  │                            │
 │  deploy              Deploy the app to staging                                       │  │                            │
