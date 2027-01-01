@@ -5,12 +5,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use brokk::config::WireFormat;
-use brokk::context_maintenance::{MaintenanceAttempt, MaintenancePolicy};
+use brokk::context_maintenance::MaintenancePolicy;
 use brokk::conversation::Conversation;
-use brokk::estimator::TokenDelta;
 use brokk::provider::{ChatMessage, ContextCodecError, Role};
 use brokk::session::{Session, TranscriptEvent};
-use brokk::working_context::{ContextCodec, WorkingContext};
+use brokk::working_context::{CompactionOutcome, ContextCodec, WorkingContext};
 
 struct TestCodec;
 
@@ -140,11 +139,13 @@ fn state_files_are_created_owner_only_without_temp_artifacts() {
 
     let policy = MaintenancePolicy::new(100_000, 75);
     let mut measured = working_context(&session);
-    measured.record_maintenance_pass(
+    measured.record_failed_compaction(
         &policy,
-        MaintenanceAttempt::Failed,
-        TokenDelta::new(100, 90),
-        90,
+        "",
+        &CompactionOutcome::Failed {
+            reason: "forced failure".to_string(),
+            usage: None,
+        },
     );
     assert_owner_only(&session.context_maintenance_path());
 
@@ -227,11 +228,13 @@ fn symlinked_sidecars_and_metadata_are_refused_without_touching_their_targets() 
     replace_with_symlink(&session.context_maintenance_path(), &victim);
     let policy = MaintenancePolicy::new(100_000, 75);
     let mut context = working_context(&session);
-    context.record_maintenance_pass(
+    context.record_failed_compaction(
         &policy,
-        MaintenanceAttempt::Failed,
-        TokenDelta::new(100, 90),
-        90,
+        "",
+        &CompactionOutcome::Failed {
+            reason: "forced failure".to_string(),
+            usage: None,
+        },
     );
     assert_eq!(std::fs::read(&victim).unwrap(), b"victim maintenance\n");
     assert_still_symlink_to(&session.context_maintenance_path(), &victim);
@@ -301,11 +304,13 @@ fn non_regular_state_targets_are_rejected() {
     let session = Session::create_in(root.path()).unwrap();
     std::fs::create_dir(session.context_maintenance_path()).unwrap();
     let policy = MaintenancePolicy::new(100_000, 75);
-    working_context(&session).record_maintenance_pass(
+    working_context(&session).record_failed_compaction(
         &policy,
-        MaintenanceAttempt::Failed,
-        TokenDelta::new(100, 90),
-        90,
+        "",
+        &CompactionOutcome::Failed {
+            reason: "forced failure".to_string(),
+            usage: None,
+        },
     );
     assert!(session.context_maintenance_path().is_dir());
 

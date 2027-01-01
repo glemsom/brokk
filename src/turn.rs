@@ -200,7 +200,6 @@ impl RuntimeCore {
                         let report = maintenance::run_pass(
                             &host,
                             PassRequest {
-                                session: &params.session,
                                 provider: &provider,
                                 provider_config: &provider_config,
                                 policy: &policy,
@@ -246,11 +245,7 @@ impl RuntimeCore {
                             usage: None,
                         };
                         maintenance::record_failed_compaction_pass(
-                            &host,
-                            &params.session,
-                            &policy,
-                            &system,
-                            &outcome,
+                            &host, &policy, &system, &outcome,
                         );
                         outcome
                     }
@@ -715,7 +710,6 @@ impl TurnEngine {
             let maintenance_report = maintenance::run_pass(
                 &host,
                 PassRequest {
-                    session: &self.params.session,
                     provider: &provider,
                     provider_config: &provider_config,
                     policy: &maintenance_policy,
@@ -764,7 +758,6 @@ impl TurnEngine {
                     let report = maintenance::run_pass(
                         &host,
                         PassRequest {
-                            session: &self.params.session,
                             provider: &provider,
                             provider_config: &provider_config,
                             policy: &maintenance_policy,
@@ -890,7 +883,6 @@ impl TurnEngine {
                 {
                     maintenance::revert_rejected_maintenance(
                         &host,
-                        &self.params.session,
                         &maintenance_policy,
                         &system,
                         message,
@@ -910,7 +902,6 @@ impl TurnEngine {
                             let report = maintenance::run_pass(
                                 &host,
                                 PassRequest {
-                                    session: &self.params.session,
                                     provider: &provider,
                                     provider_config: &provider_config,
                                     policy: &maintenance_policy,

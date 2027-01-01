@@ -2360,55 +2360,88 @@ fn trim_archives_before_adopting_stubs_and_records_notice_event_and_files() {
 #[test]
 fn maintenance_state_persists_and_restores_across_working_context_instances() {
     use crate::context_maintenance::{
-        MaintenanceAttempt, MaintenanceOutcome, MaintenancePolicy, MaintenanceState,
+        MaintenanceOutcome, MaintenancePolicy, MaintenanceState, PassTrigger,
     };
 
     let root = tempfile::tempdir().unwrap();
     let session = Session::create_in(root.path()).unwrap();
-    let policy = MaintenancePolicy::new(100_000, 75);
-    let seed = || working_context(&session, vec![ChatMessage::text(Role::User, "history")]);
+    let policy = MaintenancePolicy::new(100_000, 75); // floor 5_000
+    let seed = || {
+        working_context(
+            &session,
+            vec![ChatMessage::text(Role::User, token_filler(4_800))],
+        )
+    };
 
     let mut context = seed();
     context.load_maintenance_state_if_needed();
     assert_eq!(context.maintenance_state(), &MaintenanceState::default());
 
-    // Saving 4_900 of the 5_000 floor is diminishing and persists backward
-    // state with the post-pass estimate.
-    let recorded = context.record_maintenance_pass(
-        &policy,
-        MaintenanceAttempt::Trimmed,
-        TokenDelta::new(80_000, 75_100),
-        75_100,
+    // Saving below the meaningful-savings floor records diminishing backoff.
+    let PassStart::Proceed { before } = context.prepare_pass(PassTrigger::Manual, &policy, "")
+    else {
+        panic!("manual pass must proceed");
+    };
+    context.replace_history(vec![ChatMessage::text(Role::User, "small")]);
+    let after = context.unanchored_context_size("");
+    let saved = before.tokens().saturating_sub(after.tokens());
+    assert!(
+        saved > 0 && saved < policy.meaningful_savings_tokens(),
+        "saved={saved}"
     );
-    assert_eq!(recorded, MaintenanceOutcome::Diminishing);
+    let compacted = CompactionOutcome::Compacted { usage: None };
+    let settled = context.settle_pass(PassConclusion {
+        trigger: PassTrigger::Manual,
+        policy: &policy,
+        system: "",
+        before,
+        trim_failure: None,
+        compaction: Some(&compacted),
+        synthesized_trim_failure: false,
+    });
+    assert_eq!(settled.outcome, MaintenanceOutcome::Diminishing);
     let persisted: MaintenanceState =
         serde_json::from_slice(&std::fs::read(session.context_maintenance_path()).unwrap())
             .unwrap();
     assert!(persisted.diminishing);
-    assert_eq!(persisted.last_post_pass_estimate, Some(75_100));
-    assert_eq!(persisted.last_savings_tokens, 4_900);
+    assert_eq!(persisted.last_post_pass_estimate, Some(after.tokens()));
+    assert_eq!(persisted.last_savings_tokens, saved);
     assert_eq!(
         persisted.last_outcome,
         Some(MaintenanceOutcome::Diminishing)
     );
 
     // A fresh context instance (crash/resume) restores the same state.
-    let mut resumed = seed();
+    let mut resumed = working_context(
+        &session,
+        vec![ChatMessage::text(Role::User, token_filler(12_000))],
+    );
     resumed.load_maintenance_state_if_needed();
     assert_eq!(resumed.maintenance_state(), &persisted);
 
     // A successful pass resets diminishing while recording its post-pass size.
-    let recorded = resumed.record_maintenance_pass(
-        &policy,
-        MaintenanceAttempt::Compacted,
-        TokenDelta::new(90_000, 70_000),
-        70_000,
-    );
-    assert_eq!(recorded, MaintenanceOutcome::Compacted);
+    let PassStart::Proceed { before } = resumed.prepare_pass(PassTrigger::Manual, &policy, "")
+    else {
+        panic!("manual pass must proceed");
+    };
+    resumed.replace_history(vec![ChatMessage::text(Role::User, "small")]);
+    let after_success = resumed.unanchored_context_size("");
+    let saved_success = before.tokens().saturating_sub(after_success.tokens());
+    assert!(saved_success >= policy.meaningful_savings_tokens());
+    let settled = resumed.settle_pass(PassConclusion {
+        trigger: PassTrigger::Manual,
+        policy: &policy,
+        system: "",
+        before,
+        trim_failure: None,
+        compaction: Some(&compacted),
+        synthesized_trim_failure: false,
+    });
+    assert_eq!(settled.outcome, MaintenanceOutcome::Compacted);
     assert!(!resumed.maintenance_state().diminishing);
     assert_eq!(
         resumed.maintenance_state().last_post_pass_estimate,
-        Some(70_000)
+        Some(after_success.tokens())
     );
     let mut reloaded = seed();
     reloaded.load_maintenance_state_if_needed();
@@ -2416,12 +2449,11 @@ fn maintenance_state_persists_and_restores_across_working_context_instances() {
 
     // A failed pass records backoff without touching the context files.
     let context_before = std::fs::read(session.context_path()).ok();
-    let recorded = reloaded.record_maintenance_pass(
-        &policy,
-        MaintenanceAttempt::Failed,
-        TokenDelta::new(71_000, 71_000),
-        71_000,
-    );
+    let failed = CompactionOutcome::Failed {
+        reason: "forced failure".to_string(),
+        usage: None,
+    };
+    let recorded = reloaded.record_failed_compaction(&policy, "", &failed);
     assert_eq!(recorded, MaintenanceOutcome::Failed);
     assert!(reloaded.maintenance_state().diminishing);
     assert_eq!(
@@ -2450,11 +2482,13 @@ fn identity_switch_reserializes_without_rewriting_state_then_resets_on_load() {
     ];
     let mut original = working_context(&session, history.clone());
     original.sync();
-    original.record_maintenance_pass(
+    original.record_failed_compaction(
         &policy,
-        MaintenanceAttempt::Failed,
-        TokenDelta::new(80_000, 79_000),
-        79_000,
+        "",
+        &CompactionOutcome::Failed {
+            reason: "forced failure".to_string(),
+            usage: None,
+        },
     );
     let state_bytes = std::fs::read(session.context_maintenance_path()).unwrap();
 
@@ -2550,6 +2584,7 @@ fn restore_optional_file_refuses_symlink_targets() {
 
 #[test]
 fn rollback_restores_state_files_owner_only_and_removes_new_archives() {
+    use crate::context_maintenance::PassTrigger;
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -2565,7 +2600,11 @@ fn rollback_restores_state_files_owner_only_and_removes_new_archives() {
     let pre_last_good = std::fs::read(session.context_last_good_path()).unwrap();
     let pre_contracts = std::fs::read(session.context_contracts_path()).unwrap();
 
-    context.begin_maintenance_pass();
+    let policy = MaintenancePolicy::new(100_000, 75);
+    let PassStart::Proceed { before } = context.prepare_pass(PassTrigger::Manual, &policy, "")
+    else {
+        panic!("manual pass must proceed");
+    };
     context.append_contract_message("contract added during pass");
     context.sync();
     assert_ne!(
@@ -2578,7 +2617,20 @@ fn rollback_restores_state_files_owner_only_and_removes_new_archives() {
     context.sync();
     assert_ne!(std::fs::read(session.context_path()).unwrap(), pre_working);
 
-    context.rollback_maintenance_pass();
+    let failed = CompactionOutcome::Failed {
+        reason: "forced rollback".to_string(),
+        usage: None,
+    };
+    let settled = context.settle_pass(PassConclusion {
+        trigger: PassTrigger::Manual,
+        policy: &policy,
+        system: "",
+        before,
+        trim_failure: None,
+        compaction: Some(&failed),
+        synthesized_trim_failure: false,
+    });
+    assert_eq!(settled.outcome, MaintenanceOutcome::Failed);
 
     assert_eq!(std::fs::read(session.context_path()).unwrap(), pre_working);
     assert_eq!(
@@ -2693,16 +2745,16 @@ fn provider_identity_change_resets_persisted_maintenance_state() {
     );
     context.bind_codec(Arc::new(FakeCodec::chat()), "model-a", "http://one");
     context.sync();
-    context.record_maintenance_pass(
-        &policy,
-        MaintenanceAttempt::Failed,
-        TokenDelta::new(80_000, 79_000),
-        79_000,
-    );
+    let failed = CompactionOutcome::Failed {
+        reason: "forced failure".to_string(),
+        usage: None,
+    };
+    context.record_failed_compaction(&policy, "", &failed);
     assert!(context.maintenance_state().diminishing);
+    let initial_estimate = context.context_size("").tokens();
     assert_eq!(
         context.maintenance_state().last_post_pass_estimate,
-        Some(79_000)
+        Some(initial_estimate)
     );
 
     // Same identity keeps the persisted backoff state.
@@ -2710,7 +2762,7 @@ fn provider_identity_change_resets_persisted_maintenance_state() {
     assert!(context.maintenance_state().diminishing);
     assert_eq!(
         context.maintenance_state().last_post_pass_estimate,
-        Some(79_000)
+        Some(initial_estimate)
     );
 
     // A base URL change resets and persists the reset state for this provider.
@@ -2727,12 +2779,7 @@ fn provider_identity_change_resets_persisted_maintenance_state() {
     let mut second = WorkingContext::new(session.clone(), Conversation::from_messages(history));
     second.bind_codec(Arc::new(FakeCodec::chat()), "model-a", "http://two");
     second.sync();
-    second.record_maintenance_pass(
-        &policy,
-        MaintenanceAttempt::Failed,
-        TokenDelta::new(70_000, 69_000),
-        69_000,
-    );
+    second.record_failed_compaction(&policy, "", &failed);
     assert!(second.maintenance_state().diminishing);
     let mut switched = WorkingContext::new(
         session.clone(),
@@ -2821,6 +2868,447 @@ fn calibrated_compaction_notice_and_event_report_calibrated_measurements() {
         )),
         "{notice}"
     );
+}
+
+#[test]
+fn automatic_prepare_skips_below_trigger_and_coalesces_backoff_skips() {
+    use crate::context_maintenance::{
+        MaintenanceOutcome, MaintenancePolicy, MaintenanceSkip, MaintenanceState, PassTrigger,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create_in(root.path()).unwrap();
+    let policy = MaintenancePolicy::new(40_000, 75);
+    let mut context = working_context(
+        &session,
+        vec![ChatMessage::text(Role::User, "small context")],
+    );
+
+    assert_eq!(
+        context.prepare_pass(PassTrigger::Automatic, &policy, ""),
+        PassStart::Skipped(MaintenanceSkip::BelowTrigger)
+    );
+    assert!(context.maintenance_pass.is_none());
+
+    let state = MaintenanceState {
+        last_post_pass_estimate: Some(10_000),
+        last_savings_tokens: 1_000,
+        diminishing: true,
+        last_outcome: Some(MaintenanceOutcome::Diminishing),
+        calibration_identity: None,
+    };
+    std::fs::write(
+        session.context_maintenance_path(),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+    let backoff_policy = MaintenancePolicy::new(20_000, 50);
+    let mut backoff = working_context(
+        &session,
+        vec![ChatMessage::text(Role::User, token_filler(10_500))],
+    );
+    for round in 0..2 {
+        let start = backoff.prepare_pass(PassTrigger::Automatic, &backoff_policy, "");
+        assert!(
+            matches!(
+                start,
+                PassStart::Skipped(MaintenanceSkip::BackingOff { .. })
+            ),
+            "round {round}: {start:?}"
+        );
+    }
+    let skipped: Vec<serde_json::Value> = std::fs::read_to_string(session.transcript_path())
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|value| value["type"] == "context_maintenance_skipped")
+        .collect();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("diminishing returns"));
+    assert_eq!(skipped[0]["after_tokens"].as_u64(), Some(10_000));
+    assert_eq!(skipped[0]["saved_tokens"].as_u64(), Some(0));
+}
+
+#[test]
+fn automatic_pass_commits_trim_and_compaction_with_ordered_notices_and_state() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenancePolicy, PassTrigger};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let failed_call = assistant_with_call("call_fail");
+    let failed_result = ChatMessage::tool_result(
+        "call_fail",
+        format!(
+            "exit code: 7 · elapsed 0.02s\n\n{}",
+            text_with_tokens(40_000)
+        ),
+    );
+    let history = vec![
+        ChatMessage::text(Role::User, "old task"),
+        failed_call,
+        failed_result,
+        ChatMessage::text(
+            Role::User,
+            format!("old section {}", text_with_tokens(18_000)),
+        ),
+        ChatMessage::text(
+            Role::Assistant,
+            format!("old reply {}", text_with_tokens(12_000)),
+        ),
+        ChatMessage::text(
+            Role::User,
+            format!("recent section {}", text_with_tokens(4_000)),
+        ),
+        ChatMessage::text(Role::Assistant, "recent answer"),
+    ];
+    let mut context = working_context(&session, history);
+    let policy = MaintenancePolicy::new(40_000, 75);
+
+    let PassStart::Proceed { before } = context.prepare_pass(PassTrigger::Automatic, &policy, "")
+    else {
+        panic!("automatic pass must proceed above trigger");
+    };
+    let trim = context.trim(&policy, "", 7, true);
+    assert!(matches!(trim, TrimOutcome::Trimmed { .. }), "{trim:?}");
+    let job = match context.begin_compaction(&policy, CompactionOrigin::Maintenance, "", true) {
+        CompactionBegin::Ready(job) => job,
+        other => panic!("expected compaction job, got {other:?}"),
+    };
+    let outcome = context.finish_compaction(job, compaction_summary(&summary_text(), None));
+    assert!(
+        matches!(outcome, CompactionOutcome::Compacted { .. }),
+        "{outcome:?}"
+    );
+    let settled = context.settle_pass(PassConclusion {
+        trigger: PassTrigger::Automatic,
+        policy: &policy,
+        system: "",
+        before,
+        trim_failure: None,
+        compaction: Some(&outcome),
+        synthesized_trim_failure: false,
+    });
+
+    assert_eq!(settled.outcome, MaintenanceOutcome::Compacted);
+    assert_eq!(settled.failure, None);
+    assert!(matches!(
+        settled.notices.first(),
+        Some(AgentEvent::Notice(message)) if message.starts_with("context trimmed:")
+    ));
+    assert!(matches!(
+        settled.notices.last(),
+        Some(AgentEvent::CompactionNotice(message)) if message.starts_with("context compacted:")
+    ));
+    let types = transcript_types(&session);
+    let trimmed_at = types
+        .iter()
+        .position(|kind| kind == "context_trimmed")
+        .expect("trim audit");
+    let compacted_at = types
+        .iter()
+        .position(|kind| kind == "context_compacted")
+        .expect("compaction audit");
+    assert!(trimmed_at < compacted_at, "{types:?}");
+    assert!(context.conversation().snapshot()[0]
+        .content
+        .starts_with(compaction::SUMMARY_PREFIX.as_str()));
+    let state = context.maintenance_state();
+    assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Compacted));
+    assert!(!state.diminishing);
+}
+
+#[test]
+fn failed_compaction_rolls_back_trim_history_files_archives_and_records_failure() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenancePolicy, PassTrigger};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let failed_call = assistant_with_call("call_fail");
+    let failed_result = ChatMessage::tool_result(
+        "call_fail",
+        format!(
+            "exit code: 7 · elapsed 0.02s\n\n{}",
+            text_with_tokens(40_000)
+        ),
+    );
+    let old_history = vec![
+        ChatMessage::text(Role::User, format!("old task {}", text_with_tokens(9_000))),
+        failed_call,
+        failed_result,
+        ChatMessage::text(Role::User, format!("recent {}", text_with_tokens(8_500))),
+    ];
+    let mut context = working_context(&session, old_history.clone());
+    context.sync();
+    let pre_working = std::fs::read(session.context_path()).unwrap();
+    let policy = MaintenancePolicy::new(40_000, 75);
+
+    let PassStart::Proceed { before } = context.prepare_pass(PassTrigger::Manual, &policy, "")
+    else {
+        panic!("manual pass must proceed");
+    };
+    let trim = context.trim(&policy, "", 4, true);
+    let TrimOutcome::Trimmed { archive, .. } = trim else {
+        panic!("expected trim, got {trim:?}");
+    };
+    assert!(archive.exists());
+    assert_ne!(std::fs::read(session.context_path()).unwrap(), pre_working);
+    let outcome = match context.begin_compaction(&policy, CompactionOrigin::Maintenance, "", true) {
+        CompactionBegin::Ready(job) => {
+            let mut summary = compaction_summary("ignored", None);
+            summary.interrupted = true;
+            context.finish_compaction(job, summary)
+        }
+        CompactionBegin::Failed(reason) => CompactionOutcome::Failed {
+            reason,
+            usage: None,
+        },
+    };
+    assert!(
+        matches!(outcome, CompactionOutcome::Failed { .. }),
+        "{outcome:?}"
+    );
+    let settled = context.settle_pass(PassConclusion {
+        trigger: PassTrigger::Manual,
+        policy: &policy,
+        system: "",
+        before,
+        trim_failure: None,
+        compaction: Some(&outcome),
+        synthesized_trim_failure: false,
+    });
+
+    assert_eq!(settled.outcome, MaintenanceOutcome::Failed);
+    assert!(settled.notices.is_empty());
+    assert!(!archive.exists(), "rollback must remove the pass archive");
+    assert_eq!(context.conversation().snapshot(), old_history);
+    assert_eq!(std::fs::read(session.context_path()).unwrap(), pre_working);
+    assert!(!transcript_types(&session)
+        .iter()
+        .any(|kind| kind == "context_trimmed"));
+    let state = context.maintenance_state();
+    assert!(state.diminishing);
+    assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Failed));
+    assert_eq!(state.last_savings_tokens, 0);
+    assert_eq!(state.last_post_pass_estimate, Some(before.tokens()));
+    let failed: Vec<serde_json::Value> = std::fs::read_to_string(session.transcript_path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|value| value["type"] == "context_maintenance_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0]["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("context compaction failed:"));
+}
+
+#[test]
+fn manual_and_last_resort_passes_force_compaction_ignoring_trigger_and_backoff() {
+    use crate::context_maintenance::{
+        MaintenanceOutcome, MaintenancePolicy, MaintenanceSkip, MaintenanceState, PassTrigger,
+    };
+
+    for (trigger, origin, prefix) in [
+        (
+            PassTrigger::Manual,
+            CompactionOrigin::Maintenance,
+            "context compacted:",
+        ),
+        (
+            PassTrigger::LastResort,
+            CompactionOrigin::LastResort,
+            "last-resort compaction:",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Session::create_in(tmp.path()).unwrap();
+        let policy = MaintenancePolicy::new(100_000, 75);
+        let state = MaintenanceState {
+            last_post_pass_estimate: Some(20_000),
+            last_savings_tokens: 100,
+            diminishing: true,
+            last_outcome: Some(MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
+        };
+        std::fs::write(
+            session.context_maintenance_path(),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let mut context = working_context(&session, compaction_history());
+        assert!(
+            matches!(
+                context.prepare_pass(PassTrigger::Automatic, &policy, ""),
+                PassStart::Skipped(MaintenanceSkip::BackingOff { .. })
+            ),
+            "{trigger:?}"
+        );
+        let PassStart::Proceed { before } = context.prepare_pass(trigger, &policy, "") else {
+            panic!("{trigger:?} must ignore trigger and backoff");
+        };
+        let job = match context.begin_compaction(&policy, origin, "", true) {
+            CompactionBegin::Ready(job) => job,
+            other => panic!("expected compaction job for {trigger:?}, got {other:?}"),
+        };
+        let outcome = context.finish_compaction(job, compaction_summary(&summary_text(), None));
+        assert!(
+            matches!(outcome, CompactionOutcome::Compacted { .. }),
+            "{trigger:?}: {outcome:?}"
+        );
+        let settled = context.settle_pass(PassConclusion {
+            trigger,
+            policy: &policy,
+            system: "",
+            before,
+            trim_failure: None,
+            compaction: Some(&outcome),
+            synthesized_trim_failure: false,
+        });
+        assert_eq!(settled.outcome, MaintenanceOutcome::Compacted);
+        assert_eq!(settled.failure, None);
+        assert!(
+            settled.notices.iter().any(|event| matches!(
+                event,
+                AgentEvent::CompactionNotice(message) if message.starts_with(prefix)
+            )),
+            "{trigger:?}: {:?}",
+            settled.notices
+        );
+    }
+}
+
+#[test]
+fn provider_rejection_revert_restores_baseline_and_records_failed_audit() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenancePolicy};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let failed_call = assistant_with_call("call_fail");
+    let failed_result = ChatMessage::tool_result(
+        "call_fail",
+        format!(
+            "exit code: 7 · elapsed 0.02s\n\n{}",
+            text_with_tokens(40_000)
+        ),
+    );
+    let old_history = vec![
+        ChatMessage::text(Role::User, "old task"),
+        failed_call,
+        failed_result,
+        ChatMessage::text(Role::User, token_filler(8_500)),
+    ];
+    let mut context = working_context(&session, old_history.clone());
+    let policy = MaintenancePolicy::new(40_000, 75);
+    let trimmed = context.trim(&policy, "", 4, true);
+    assert!(matches!(trimmed, TrimOutcome::Trimmed { .. }));
+    assert_ne!(context.conversation().snapshot(), old_history);
+
+    assert!(context.revert_rejected_maintenance(&policy, "", "context validation rejected"));
+    assert_eq!(context.conversation().snapshot(), old_history);
+    let failed: Vec<serde_json::Value> = std::fs::read_to_string(session.transcript_path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|value| value["type"] == "context_maintenance_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(
+        failed[0]["reason"],
+        "provider rejected maintained context: context validation rejected"
+    );
+    assert_eq!(failed[0]["saved_tokens"].as_u64(), Some(0));
+    let state = context.maintenance_state();
+    assert_eq!(state.last_outcome, Some(MaintenanceOutcome::Failed));
+    assert!(state.diminishing);
+    assert_eq!(state.last_savings_tokens, 0);
+
+    assert!(!context.revert_rejected_maintenance(&policy, "", "second rejection"));
+    assert_eq!(
+        std::fs::read_to_string(session.transcript_path())
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .map(|value| value["type"] == "context_maintenance_failed")
+                    .unwrap_or(false)
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn settled_failure_reasons_redact_credentials_once() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenancePolicy, PassTrigger};
+
+    let secret = "sk-live-SECRET123456";
+    let policy = MaintenancePolicy::new(40_000, 75);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let mut context = working_context(
+        &session,
+        vec![ChatMessage::text(Role::User, "existing context")],
+    );
+    let PassStart::Proceed { before } = context.prepare_pass(PassTrigger::Manual, &policy, "")
+    else {
+        panic!("manual pass must proceed");
+    };
+    let outcome = CompactionOutcome::Failed {
+        reason: format!("provider returned https://user:hunter2@example.com/?api_key={secret}"),
+        usage: None,
+    };
+    let settled = context.settle_pass(PassConclusion {
+        trigger: PassTrigger::Manual,
+        policy: &policy,
+        system: "",
+        before,
+        trim_failure: None,
+        compaction: Some(&outcome),
+        synthesized_trim_failure: false,
+    });
+    assert_eq!(settled.outcome, MaintenanceOutcome::Failed);
+    let failure = settled.failure.expect("failure reason");
+    assert!(!failure.contains(secret), "{failure}");
+    assert!(!failure.contains("hunter2"), "{failure}");
+    assert!(failure.contains("[REDACTED]"), "{failure}");
+    let audit: Vec<serde_json::Value> = std::fs::read_to_string(session.transcript_path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|value| value["type"] == "context_maintenance_failed")
+        .collect();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["reason"], failure);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let mut context = working_context(
+        &session,
+        vec![ChatMessage::text(Role::User, "existing context")],
+    );
+    let PassStart::Proceed { before } = context.prepare_pass(PassTrigger::Manual, &policy, "")
+    else {
+        panic!("manual pass must proceed");
+    };
+    let raw_trim_failure = format!("validator rejected api_key={secret}");
+    let settled = context.settle_pass(PassConclusion {
+        trigger: PassTrigger::Manual,
+        policy: &policy,
+        system: "",
+        before,
+        trim_failure: Some(&raw_trim_failure),
+        compaction: None,
+        synthesized_trim_failure: true,
+    });
+    let failure = settled.failure.expect("synthesized trim failure");
+    assert!(failure.starts_with("context trim failed:"), "{failure}");
+    assert!(!failure.contains(secret), "{failure}");
+    assert!(failure.contains("[REDACTED]"), "{failure}");
 }
 
 fn decode_context_file(path: &std::path::Path, codec: &FakeCodec) -> Vec<ChatMessage> {

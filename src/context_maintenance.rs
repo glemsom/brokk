@@ -1,6 +1,6 @@
 //! Pure harness-owned context-maintenance policy, deterministic trim planning,
-//! and maintenance-state arithmetic. See `docs/architecture.md`
-//! (context_maintenance.rs contract).
+//! pass outcome classification, and maintenance-state arithmetic. See
+//! `docs/architecture.md` (context_maintenance.rs contract).
 
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +9,7 @@ use crate::config::{
 };
 use crate::estimator::{compaction_eligible, ContextSize, TokenCalibration, TokenDelta};
 use crate::meter::HARNESS_PREFIX;
-use crate::provider::{ChatMessage, Role, ToolCall};
+use crate::provider::{redact_credentials, ChatMessage, Role, ToolCall};
 
 /// Recent verbatim tail budget as a percentage of the configured window.
 pub const RECENT_TAIL_PERCENT: usize = 15;
@@ -217,6 +217,91 @@ pub enum MaintenanceAttempt {
     Trimmed,
     Compacted,
     Failed,
+}
+
+/// Which path requested a maintenance pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PassTrigger {
+    /// Smart-zone plan with backoff skip, deterministic trim, then conditional
+    /// compaction.
+    Automatic,
+    /// Ignore trigger and backoff; trim then force compaction.
+    Manual,
+    /// Ignore trigger and backoff; trim then force compaction.
+    LastResort,
+}
+
+/// The compaction result consumed by pass outcome classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionObservation<'a> {
+    Compacted,
+    Trimmed,
+    EditWon,
+    Failed(&'a str),
+}
+
+pub(crate) const NOT_ADOPTED_REASON: &str =
+    "context maintenance not adopted: context changed during compaction";
+
+/// Classifies one finished pass into its maintenance attempt and user-facing
+/// failure reason, redacting credentials from the final reason once.
+pub(crate) fn classify_pass(
+    trigger: PassTrigger,
+    trim_failure: Option<&str>,
+    compaction: Option<CompactionObservation<'_>>,
+    synthesized_trim_failure: bool,
+) -> (MaintenanceAttempt, Option<String>) {
+    let trim_failure = trim_failure.map(|reason| format!("context trim failed: {reason}"));
+    let (attempt, failure) = match trigger {
+        PassTrigger::Automatic => {
+            let mut attempt = match compaction {
+                Some(CompactionObservation::Compacted) => MaintenanceAttempt::Compacted,
+                Some(CompactionObservation::Trimmed) | None => MaintenanceAttempt::Trimmed,
+                Some(CompactionObservation::EditWon) => MaintenanceAttempt::Failed,
+                Some(CompactionObservation::Failed(_)) => MaintenanceAttempt::Failed,
+            };
+            let mut failure = trim_failure;
+            match compaction {
+                Some(CompactionObservation::Compacted)
+                | Some(CompactionObservation::Trimmed)
+                | None => {}
+                Some(CompactionObservation::EditWon) => {
+                    failure = Some(NOT_ADOPTED_REASON.to_string());
+                }
+                Some(CompactionObservation::Failed(reason)) => {
+                    failure = Some(format!("context compaction failed: {reason}"));
+                }
+            }
+            if failure.is_some() {
+                attempt = MaintenanceAttempt::Failed;
+            }
+            (attempt, failure)
+        }
+        PassTrigger::Manual | PassTrigger::LastResort => match compaction {
+            Some(CompactionObservation::Compacted) => (MaintenanceAttempt::Compacted, None),
+            Some(CompactionObservation::Trimmed) => (MaintenanceAttempt::Trimmed, None),
+            Some(CompactionObservation::EditWon) => (
+                MaintenanceAttempt::Failed,
+                Some(NOT_ADOPTED_REASON.to_string()),
+            ),
+            Some(CompactionObservation::Failed(reason)) => {
+                let failure = if synthesized_trim_failure {
+                    reason.to_string()
+                } else {
+                    format!("context compaction failed: {reason}")
+                };
+                (MaintenanceAttempt::Failed, Some(failure))
+            }
+            None if synthesized_trim_failure && trim_failure.is_some() => {
+                (MaintenanceAttempt::Failed, trim_failure)
+            }
+            None => (
+                MaintenanceAttempt::Failed,
+                Some("context maintenance produced no compaction outcome".to_string()),
+            ),
+        },
+    };
+    (attempt, failure.map(|reason| redact_credentials(&reason)))
 }
 
 /// Records an adopted maintenance pass and classifies it as diminishing when
@@ -1615,5 +1700,131 @@ mod tests {
         );
         assert!(!plan.changed, "a current-turn result protects its call");
         assert_eq!(plan.messages, messages);
+    }
+    #[test]
+    fn pass_outcome_classification_matches_triggers_and_failures() {
+        assert_eq!(
+            classify_pass(PassTrigger::Automatic, None, None, false),
+            (MaintenanceAttempt::Trimmed, None)
+        );
+        assert_eq!(
+            classify_pass(
+                PassTrigger::Automatic,
+                Some("validator rejected"),
+                None,
+                false
+            ),
+            (
+                MaintenanceAttempt::Failed,
+                Some("context trim failed: validator rejected".to_string())
+            )
+        );
+        assert_eq!(
+            classify_pass(
+                PassTrigger::Automatic,
+                None,
+                Some(CompactionObservation::Compacted),
+                false
+            ),
+            (MaintenanceAttempt::Compacted, None)
+        );
+        assert_eq!(
+            classify_pass(
+                PassTrigger::Automatic,
+                None,
+                Some(CompactionObservation::EditWon),
+                false
+            ),
+            (
+                MaintenanceAttempt::Failed,
+                Some(NOT_ADOPTED_REASON.to_string())
+            )
+        );
+        assert_eq!(
+            classify_pass(
+                PassTrigger::Automatic,
+                None,
+                Some(CompactionObservation::Failed("summary was empty")),
+                false
+            ),
+            (
+                MaintenanceAttempt::Failed,
+                Some("context compaction failed: summary was empty".to_string())
+            )
+        );
+
+        for trigger in [PassTrigger::Manual, PassTrigger::LastResort] {
+            assert_eq!(
+                classify_pass(trigger, None, Some(CompactionObservation::Compacted), false),
+                (MaintenanceAttempt::Compacted, None)
+            );
+            assert_eq!(
+                classify_pass(trigger, None, Some(CompactionObservation::EditWon), false),
+                (
+                    MaintenanceAttempt::Failed,
+                    Some(NOT_ADOPTED_REASON.to_string())
+                )
+            );
+            assert_eq!(
+                classify_pass(
+                    trigger,
+                    None,
+                    Some(CompactionObservation::Failed("compaction interrupted")),
+                    false
+                ),
+                (
+                    MaintenanceAttempt::Failed,
+                    Some("context compaction failed: compaction interrupted".to_string())
+                )
+            );
+            assert_eq!(
+                classify_pass(
+                    trigger,
+                    Some("validator rejected"),
+                    Some(CompactionObservation::Failed(
+                        "context trim failed: validator rejected"
+                    )),
+                    true
+                ),
+                (
+                    MaintenanceAttempt::Failed,
+                    Some("context trim failed: validator rejected".to_string())
+                )
+            );
+            assert_eq!(
+                classify_pass(trigger, Some("validator rejected"), None, true),
+                (
+                    MaintenanceAttempt::Failed,
+                    Some("context trim failed: validator rejected".to_string())
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn failure_classification_redacts_credentials_for_every_trigger() {
+        let secret = "sk-live-SECRET123456";
+        let reason = format!("upstream rejected Authorization: Bearer {secret}");
+        for trigger in [
+            PassTrigger::Automatic,
+            PassTrigger::Manual,
+            PassTrigger::LastResort,
+        ] {
+            let (attempt, failure) = classify_pass(
+                trigger,
+                None,
+                Some(CompactionObservation::Failed(&reason)),
+                false,
+            );
+            assert_eq!(attempt, MaintenanceAttempt::Failed);
+            let failure = failure.expect("failure reason");
+            assert!(!failure.contains(secret), "{failure}");
+            assert!(failure.contains("[REDACTED]"), "{failure}");
+        }
+        let synthesized = format!("api_key={secret}");
+        let (_, failure) = classify_pass(PassTrigger::Manual, Some(&synthesized), None, true);
+        let failure = failure.expect("synthesized failure");
+        assert!(!failure.contains(secret), "{failure}");
+        assert!(failure.contains("[REDACTED]"), "{failure}");
     }
 }

@@ -1,6 +1,7 @@
 //! Harness-owned working-context files, owned session/conversation and bound
-//! codec, and `ContextSize`-based trim/compaction state effects. See
-//! `docs/architecture.md` (working_context.rs contract).
+//! codec, `ContextSize`-based trim/compaction state effects, and the sealed
+//! maintenance-pass lifecycle with its transaction, outcome settlement, and
+//! backoff persistence. See `docs/architecture.md` (working_context.rs contract).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -9,13 +10,16 @@ use crate::agent::AgentEvent;
 use crate::compaction;
 use crate::config::{CodecIdentity, ProviderConfig, WireFormat};
 use crate::context_maintenance::{
-    self, MaintenanceAttempt, MaintenanceOutcome, MaintenancePolicy, MaintenanceState,
+    self, CompactionObservation, MaintenanceAttempt, MaintenanceOutcome, MaintenancePolicy,
+    MaintenanceSkip, MaintenanceState, PassTrigger,
 };
 use crate::conversation::Conversation;
 use crate::edit_validation::EditValidator;
 use crate::estimator::{ContextSize, TokenCalibration, TokenDelta};
 use crate::meter::HARNESS_PREFIX;
-use crate::provider::{ChatMessage, ContextCodecError, ImagePart, Provider, ToolCall, Usage};
+use crate::provider::{
+    redact_credentials, ChatMessage, ContextCodecError, ImagePart, Provider, ToolCall, Usage,
+};
 use crate::session::{Session, TranscriptEvent};
 use crate::state_file::atomic_write;
 
@@ -189,6 +193,15 @@ impl CompactionOutcome {
     }
 }
 
+fn compaction_observation(outcome: &CompactionOutcome) -> CompactionObservation<'_> {
+    match outcome {
+        CompactionOutcome::Compacted { .. } => CompactionObservation::Compacted,
+        CompactionOutcome::Trimmed => CompactionObservation::Trimmed,
+        CompactionOutcome::EditWon { .. } => CompactionObservation::EditWon,
+        CompactionOutcome::Failed { reason, .. } => CompactionObservation::Failed(reason),
+    }
+}
+
 /// Outcome of one synchronous deterministic trim pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrimOutcome {
@@ -257,6 +270,34 @@ struct MaintenancePassTransaction {
     pre_contracts_bytes: Option<Vec<u8>>,
     pre_archives: std::collections::BTreeSet<std::path::PathBuf>,
     actions: Vec<MaintenancePassAction>,
+}
+
+/// How a maintenance pass starts: either an automatic planning skip or an open
+/// transaction with the measured pre-pass context size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PassStart {
+    Skipped(MaintenanceSkip),
+    Proceed { before: ContextSize },
+}
+
+/// Inputs for settling one maintenance pass.
+pub(crate) struct PassConclusion<'a> {
+    pub trigger: PassTrigger,
+    pub policy: &'a MaintenancePolicy,
+    pub system: &'a str,
+    pub before: ContextSize,
+    /// Raw trim failure reason, before classification adds its prefix/redaction.
+    pub trim_failure: Option<&'a str>,
+    pub compaction: Option<&'a CompactionOutcome>,
+    pub synthesized_trim_failure: bool,
+}
+
+/// The classified, recorded, and settled result of one maintenance pass.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SettledPass {
+    pub outcome: MaintenanceOutcome,
+    pub failure: Option<String>,
+    pub notices: Vec<AgentEvent>,
 }
 
 /// Bookkeeping that travels with the harness-owned working-context files.
@@ -421,7 +462,7 @@ impl WorkingContext {
 
     /// Returns true once per uninterrupted backed-off episode so repeated
     /// automatic skips do not flood the transcript.
-    pub(crate) fn note_backoff_skip_transition(&mut self) -> bool {
+    fn note_backoff_skip_transition(&mut self) -> bool {
         if self.backoff_skip_recorded {
             false
         } else {
@@ -430,12 +471,12 @@ impl WorkingContext {
         }
     }
 
-    pub(crate) fn clear_backoff_skip_transition(&mut self) {
+    fn clear_backoff_skip_transition(&mut self) {
         self.backoff_skip_recorded = false;
     }
 
     /// Records a maintenance attempt and persists the post-pass estimate.
-    pub fn record_maintenance_pass(
+    fn record_pass_attempt(
         &mut self,
         policy: &MaintenancePolicy,
         attempt: MaintenanceAttempt,
@@ -455,9 +496,115 @@ impl WorkingContext {
         recorded
     }
 
+    /// Plans an automatic pass (or skips it with transition-coalesced audit),
+    /// then opens the pass transaction and returns the pre-pass size.
+    pub(crate) fn prepare_pass(
+        &mut self,
+        trigger: PassTrigger,
+        policy: &MaintenancePolicy,
+        system: &str,
+    ) -> PassStart {
+        if trigger == PassTrigger::Automatic {
+            self.load_maintenance_state_if_needed();
+            let estimate_before = self.unanchored_context_estimate(system);
+            let decision = context_maintenance::plan_maintenance(
+                policy,
+                estimate_before,
+                &self.maintenance_state,
+            );
+            if let context_maintenance::MaintenanceDecision::Skip(skip) = decision {
+                match skip {
+                    MaintenanceSkip::BackingOff {
+                        last_post_pass_estimate,
+                        growth_delta_tokens,
+                        required_tokens,
+                    } => {
+                        if self.note_backoff_skip_transition() {
+                            let reason = format!(
+                                "diminishing returns: projected {estimate_before} tokens is below retry threshold {required_tokens} (last post-pass {last_post_pass_estimate} + growth delta {growth_delta_tokens}; smart-zone trigger {})",
+                                policy.trigger_tokens()
+                            );
+                            self.session.record_or_warn(
+                                &TranscriptEvent::context_maintenance_skipped(
+                                    reason,
+                                    estimate_before as u64,
+                                    last_post_pass_estimate as u64,
+                                    0,
+                                ),
+                            );
+                        }
+                    }
+                    MaintenanceSkip::IneligibleWindow | MaintenanceSkip::BelowTrigger => {
+                        self.clear_backoff_skip_transition();
+                    }
+                }
+                return PassStart::Skipped(skip);
+            }
+        }
+        let before = self.unanchored_context_size(system);
+        self.open_pass_transaction();
+        PassStart::Proceed { before }
+    }
+
+    /// Classifies, commits or rolls back, records state/backoff and the failure
+    /// audit, and drains notices produced by the pass.
+    pub(crate) fn settle_pass(&mut self, conclusion: PassConclusion<'_>) -> SettledPass {
+        let compaction = conclusion.compaction.map(compaction_observation);
+        let (attempt, failure) = context_maintenance::classify_pass(
+            conclusion.trigger,
+            conclusion.trim_failure,
+            compaction,
+            conclusion.synthesized_trim_failure,
+        );
+        let rollback = conclusion.trim_failure.is_some()
+            || matches!(
+                conclusion.compaction,
+                Some(CompactionOutcome::Failed { .. } | CompactionOutcome::EditWon { .. })
+            );
+        let notices = if rollback {
+            self.rollback_pass_transaction();
+            Vec::new()
+        } else {
+            self.commit_pass_transaction();
+            self.take_notices()
+        };
+        let outcome = self.record_pass_result(
+            conclusion.policy,
+            conclusion.system,
+            conclusion.before,
+            attempt,
+            failure.clone(),
+        );
+        SettledPass {
+            outcome,
+            failure,
+            notices,
+        }
+    }
+
+    /// Records a compaction outcome that could not run through the normal pass.
+    pub fn record_failed_compaction(
+        &mut self,
+        policy: &MaintenancePolicy,
+        system: &str,
+        outcome: &CompactionOutcome,
+    ) -> MaintenanceOutcome {
+        let before = self.unanchored_context_size(system);
+        self.settle_pass(PassConclusion {
+            trigger: PassTrigger::Manual,
+            policy,
+            system,
+            before,
+            trim_failure: None,
+            compaction: Some(outcome),
+            synthesized_trim_failure: false,
+        })
+        .outcome
+    }
+
     /// Captures the pre-pass state so the whole trim-then-compact pass can be
     /// committed or rolled back as one unit.
-    pub(crate) fn begin_maintenance_pass(&mut self) {
+    fn open_pass_transaction(&mut self) {
         let pre_working_bytes = std::fs::read(self.session.context_path()).ok();
         let pre_last_good_bytes = std::fs::read(self.session.context_last_good_path()).ok();
         let pre_contracts_bytes = std::fs::read(self.session.context_contracts_path()).ok();
@@ -479,7 +626,7 @@ impl WorkingContext {
     }
 
     /// Flushes the buffered trim/compaction audit events and notices in order.
-    pub(crate) fn commit_maintenance_pass(&mut self) {
+    fn commit_pass_transaction(&mut self) {
         let Some(transaction) = self.maintenance_pass.take() else {
             return;
         };
@@ -504,7 +651,7 @@ impl WorkingContext {
 
     /// Restores the pre-pass context and files, keeping messages appended
     /// concurrently during the pass.
-    pub(crate) fn rollback_maintenance_pass(&mut self) {
+    fn rollback_pass_transaction(&mut self) {
         let Some(transaction) = self.maintenance_pass.take() else {
             return;
         };
@@ -601,8 +748,15 @@ impl WorkingContext {
     }
 
     /// Restores the pre-maintenance context after a provider context
-    /// validation rejection, preserving messages appended after adoption.
-    pub fn revert_rejected_maintenance(&mut self) -> bool {
+    /// validation rejection, preserving messages appended after adoption, and
+    /// records the failed backoff pass and audit event.
+    pub(crate) fn revert_rejected_maintenance(
+        &mut self,
+        policy: &MaintenancePolicy,
+        system: &str,
+        message: &str,
+    ) -> bool {
+        let before = self.unanchored_context_size(system);
         let Some(pending) = self.pending_maintenance.take() else {
             return false;
         };
@@ -624,7 +778,35 @@ impl WorkingContext {
         self.active_contracts = restored_contracts;
         self.usage_anchor = None;
         self.sync();
+        let failure =
+            redact_credentials(&format!("provider rejected maintained context: {message}"));
+        self.record_pass_result(
+            policy,
+            system,
+            before,
+            MaintenanceAttempt::Failed,
+            Some(failure),
+        );
         true
+    }
+
+    fn record_pass_result(
+        &mut self,
+        policy: &MaintenancePolicy,
+        system: &str,
+        before: ContextSize,
+        attempt: MaintenanceAttempt,
+        failure: Option<String>,
+    ) -> MaintenanceOutcome {
+        let after = self.unanchored_context_size(system);
+        let delta = TokenDelta::new(before.tokens(), after.tokens());
+        self.clear_backoff_skip_transition();
+        let recorded = self.record_pass_attempt(policy, attempt, delta, delta.after);
+        if let Some(reason) = failure {
+            self.session
+                .record_or_warn(&TranscriptEvent::context_maintenance_failed(reason, delta));
+        }
+        recorded
     }
 
     fn persist_maintenance_state(&self) {
