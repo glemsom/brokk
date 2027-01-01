@@ -46,10 +46,6 @@ pub struct MeterSnapshot {
     pub estimated_cost: Option<f64>,
 }
 
-/// Clamped context-window percentage at which the line nudges the agent to
-/// edit its working context file.
-const CONTEXT_HEAVY_PERCENT: usize = 60;
-
 /// Formats the one-line harness status note.
 pub fn format_status_line(snapshot: &MeterSnapshot) -> String {
     let minutes = snapshot.elapsed.as_secs_f64() / 60.0;
@@ -58,13 +54,8 @@ pub fn format_status_line(snapshot: &MeterSnapshot) -> String {
         .map(|cost| format!(" | est ${cost:.2}"))
         .unwrap_or_default();
     let percent = context_percent(snapshot.context_tokens, snapshot.context_window);
-    let heavy = if percent >= CONTEXT_HEAVY_PERCENT {
-        " — context heavy: edit the context file to drop failed tool calls and dead ends"
-    } else {
-        ""
-    };
     format!(
-        "{HARNESS_PREFIX} turn {} | context {}/{} tokens ({percent}%) | total in {} (cached {}) out {} | {:.1} min elapsed{cost}{heavy}",
+        "{HARNESS_PREFIX} turn {} | context {}/{} tokens ({percent}%) | total in {} (cached {}) out {} | {:.1} min elapsed{cost}",
         snapshot.turn,
         group_thousands(snapshot.context_tokens as u64),
         group_thousands(snapshot.context_window as u64),
@@ -124,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn appends_a_context_editing_nudge_once_the_window_is_at_least_sixty_percent_full() {
+    fn never_appends_a_context_editing_nudge_and_keeps_telemetry() {
         let snapshot = MeterSnapshot {
             turn: 2,
             context_tokens: 121_000,
@@ -136,16 +127,14 @@ mod tests {
             estimated_cost: None,
         };
 
-        insta::assert_snapshot!(format_status_line(&snapshot));
-
-        let boundary = MeterSnapshot {
-            context_tokens: 119_999,
-            ..snapshot
-        };
-        assert!(
-            !format_status_line(&boundary).contains("context heavy"),
-            "below 60% must not carry the nudge"
+        let line = format_status_line(&snapshot);
+        assert_eq!(
+            line,
+            "[harness] turn 2 | context 121,000/200,000 tokens (60%) | total in 5,000 (cached 0) out 500 | 1.0 min elapsed"
         );
+        assert!(!line.contains("context heavy"));
+        assert!(!line.contains("context file"));
+        assert!(!line.contains("edit the context"));
     }
 
     #[test]

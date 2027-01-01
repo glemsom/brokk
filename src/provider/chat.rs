@@ -157,7 +157,7 @@ pub fn build_request_body(model: &str, request: &ProviderRequest) -> Value {
     body
 }
 
-/// Encodes conversation messages as the editable Chat-native working context.
+/// Encodes conversation messages as the Chat-native working-context.
 ///
 /// The envelope holds only the message array; the system prompt and tool
 /// definitions are deliberately excluded.
@@ -167,7 +167,7 @@ pub fn encode_context(messages: &[ChatMessage]) -> Value {
     })
 }
 
-/// Parses and structurally validates an edited Chat-native working context.
+/// Parses and structurally validates a Chat-native working context.
 pub fn decode_context(bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError> {
     decode_context_items(bytes, "messages")?
         .iter()

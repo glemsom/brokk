@@ -1174,7 +1174,7 @@ async fn each_subagent_gets_its_own_initial_context_without_sharing_the_parent_h
 }
 
 #[tokio::test]
-async fn each_subagent_runtime_has_its_own_editable_context_file() {
+async fn each_subagent_runtime_has_its_own_working_context_file() {
     let provider = RecordingProvider::new();
     let harness = Harness::new(provider.clone());
 
@@ -1197,11 +1197,7 @@ async fn each_subagent_runtime_has_its_own_editable_context_file() {
     )
     .unwrap();
     let factory_provider = provider.clone();
-    let parent_system_prompt = crate::prompt::system_prompt(
-        &harness.workspace,
-        &parent_sandbox,
-        &parent_session.context_path(),
-    );
+    let parent_system_prompt = crate::prompt::system_prompt(&harness.workspace, &parent_sandbox);
     let parent = AgentRuntime::new(
         AgentParams {
             provider_factory: Arc::new(move |_config, _session| Ok(factory_provider.clone())),
@@ -1225,7 +1221,7 @@ async fn each_subagent_runtime_has_its_own_editable_context_file() {
     let parent_context_path = parent_dir.join("context.json");
     let parent_context_before = std::fs::read_to_string(&parent_context_path).unwrap();
     assert!(parent_context_before.contains("parent prompt"));
-    assert!(parent
+    assert!(!parent
         .system_prompt()
         .contains(&parent_context_path.display().to_string()));
 
@@ -1267,19 +1263,19 @@ async fn each_subagent_runtime_has_its_own_editable_context_file() {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     assert_eq!(requests.len(), 3);
-    assert!(requests[0]
-        .system
-        .contains(&parent_context_path.display().to_string()));
-    assert!(requests[1]
-        .system
-        .contains(&first.session_dir.join("context.json").display().to_string()));
-    assert!(requests[2].system.contains(
-        &second
-            .session_dir
-            .join("context.json")
-            .display()
-            .to_string()
-    ));
+    for (request, dir) in [
+        (&requests[0], &parent_dir),
+        (&requests[1], &first.session_dir),
+        (&requests[2], &second.session_dir),
+    ] {
+        assert!(
+            !request
+                .system
+                .contains(&dir.join("context.json").display().to_string()),
+            "system prompt must not expose the working-context path: {}",
+            request.system
+        );
+    }
 }
 
 #[tokio::test]

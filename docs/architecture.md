@@ -40,7 +40,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
 | `src/sessions.rs` | session discovery/index and transcript/metadata/tool-pairing verifier backing the `brokk sessions` CLI |
-| `src/working_context.rs` | editable working-context files, owned conversation history, last-good and archive snapshots, sync bookkeeping, provider/wire-format identity sidecar (`context.codec.json`) and crash-safe reserialization ordering, model-edit adoption/rejection, last-good recovery including provider-rejection retry, and compaction state transitions/file effects |
+| `src/working_context.rs` | harness-owned working-context files, owned conversation history, initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, provider/wire-format identity sidecar (`context.codec.json`) and crash-safe reserialization ordering, and compaction state transitions/file effects |
 | `src/sandbox.rs` | confinement contract: writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding; argv and the child `Command` are projections of it |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
@@ -48,7 +48,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
-| `src/edit_validation.rs` | edit-validation policy over decoded messages: injected-system, vision-gate, and provenance checks |
+| `src/edit_validation.rs` | harness validation policy over decoded messages: injected-system, vision-gate, and provenance checks |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 213); the rest of the file is tests |
 | `src/tool_record.rs` | per-call tool bookkeeping seam: announces a tool call (started event + transcript), allocates its capture sequence, and finishes it (transcript result, working-context append, finished event) exactly once, in one order |
@@ -58,7 +58,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/meter.rs` | model-facing per-turn status meter formatting |
 | `src/pricing.rs` | optional per-model token price table and cost estimate |
 | `src/provider/retry.rs` | transient-failure classifier and bounded backoff policy |
-| `src/provider/failure.rs` | pure failed-round recovery rule table (compaction, edit revert, tool-call repair, bounded backoff) consumed by the turn loop; async actions stay in `src/turn.rs` |
+| `src/provider/failure.rs` | pure failed-round recovery rule table (overflow compaction, tool-call repair, bounded backoff) consumed by the turn loop; async actions stay in `src/turn.rs` |
 | `src/prompt.rs`, `templates/` | versioned system prompt template |
 | `templates/builtin-skills/` | embedded `SKILL.md` capability contracts (non-overwritable) |
 | `src/skills.rs` | skill loader, frontmatter, catalog, activation payload, embedded builtin skills |
@@ -131,7 +131,7 @@ impl Conversation {
 }
 ```
 
-`replace_history` covers model-edit adoption and compaction; callers take any
+`replace_history` covers initial context loading and compaction; callers take any
 preserved tail from `messages()` or `snapshot()` before replacing. The counter
 saturates at `u64::MAX`.
 
@@ -278,7 +278,7 @@ impl Session {
     pub fn output_dir(&self) -> PathBuf;              // <dir>/output
     pub fn transcript_path(&self) -> PathBuf;         // <dir>/transcript.jsonl
     pub fn socket_path(&self) -> PathBuf;             // <dir>/brokk.sock
-    pub fn context_path(&self) -> PathBuf;            // <dir>/context.json (editable working context)
+    pub fn context_path(&self) -> PathBuf;            // <dir>/context.json (harness-owned working context)
     pub fn context_last_good_path(&self) -> PathBuf;  // <dir>/context.last-good.json
     pub fn context_codec_path(&self) -> PathBuf;      // <dir>/context.codec.json (codec sidecar)
     pub fn context_archive_path(&self, id: &str) -> PathBuf; // <dir>/context.archive-<id>.json
@@ -376,20 +376,19 @@ directories without `session.json` (metadata reads as `None`; `created_at`
 defaults to empty) and malformed sidecars (warn and continue); `read_meta`
 itself returns `Err` for a malformed existing file and `Ok(None)` when missing.
 
-The editable working-context file is separate from the append-only audit
-transcript: the transcript records what actually happened, while
-`context.json` is the model's working memory. `ContextEditLoaded`,
-`ContextEditRejected`, `ContextEditReverted`, `ContextRestored`, and
-`ContextCompacted` are additive events emitted only when a model edit is
-detected, rejected/reverted, the runtime restores last-good, or last-resort
-compaction succeeds; old transcripts without them remain readable.
-`ContextCompacted` records the original-context archive reference and the
-summary call's provider-reported usage. `context.last-good.json` and archive
-snapshots (`context.archive-<id>.json`, written before an adopted rewrite or a
-successful last-resort compaction and decodable by the active codec) are
-session-scoped recovery artifacts. The adoption archive is discoverable by that
-naming convention in the session directory; `ContextEditLoaded` records only
-the loaded message count.
+The harness-owned working-context file is separate from the append-only audit
+transcript: the transcript records what actually happened, while `context.json`
+is the model's derived working context that Brokk maintains. `ContextRestored`
+and `ContextCompacted` are additive events emitted when corrupted persisted
+context resets to last-good or last-resort compaction succeeds. The
+`ContextEditLoaded`, `ContextEditRejected`, and `ContextEditReverted` variants
+are retained in the audit enum so older transcripts still parse, but the
+harness no longer emits them. `ContextCompacted` records the original-context
+archive reference and the summary call's provider-reported usage.
+`context.last-good.json` and archive snapshots
+(`context.archive-<id>.json`, written before a successful last-resort
+compaction and decodable by the active codec) are session-scoped recovery
+artifacts.
 
 `Attachment` records metadata and the stored path only; image bytes are never
 embedded in the transcript.
@@ -471,14 +470,15 @@ and exits 1. Missing/ambiguous selectors are stderr errors with non-zero exit.
 
 ### working_context.rs
 
-`working_context` is the single owner of the editable working-context files
-named by `Session` (`context.json`, `context.last-good.json`,
+`working_context` is the single owner of the harness-owned working-context
+files named by `Session` (`context.json`, `context.last-good.json`,
 `context.codec.json`, and `context.archive-<id>.json`): atomic writes, byte
-hashing, sync bookkeeping, snapshot gating, archive writes, codec identity
-sidecars, model-edit adoption/rejection, last-good recovery including the
-provider-rejection retry decision and guard, and compaction orchestration.
-Wire-format encoding/decoding stays at the provider boundary through the narrow
-`ContextCodec` seam, which every `Provider` satisfies via its
+hashing, sync bookkeeping, snapshot ordering, archive writes, codec identity
+sidecars, one-time initial load validation, last-good recovery, and compaction
+orchestration. The model never receives a path or edits these files; after the
+one-time initial load every on-disk change is ignored and overwritten by the
+next sync. Wire-format encoding/decoding stays at the provider boundary through
+the narrow `ContextCodec` seam, which every `Provider` satisfies via its
 `encode_context`/`decode_context` methods.
 
 ```rust
@@ -489,16 +489,10 @@ pub trait ContextCodec {
     fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError>;
 }
 
-pub struct ChangedWorkingFile {
-    pub bytes: Vec<u8>,
-    pub initial_load: bool, // true before any working-file hash was recorded
-}
-
-pub enum EditOutcome {
+pub enum ContextLoadOutcome {
     Unchanged,
-    Adopted,
-    Rejected,
-    Corrupted { reason: String }, // initial load failed to decode; try last-good
+    Loaded,
+    Corrupted { reason: String }, // decode/validation failure; caller may recover
 }
 
 pub struct CompactionSummary {
@@ -513,25 +507,24 @@ pub struct CompactionSummary {
 
 pub enum CompactionBegin {
     Ready(CompactionJob),
-    EditWon,
     Failed(String), // no safe cut point
 }
 
-pub struct CompactionJob { /* old history, cut plan, summary input, pre-summary race snapshot */ }
+pub struct CompactionJob { /* old history, cut plan, summary input, generation snapshot */ }
 impl CompactionJob {
     pub fn summary_input(&self) -> &str;
 }
 
 pub enum CompactionOutcome {
     Compacted { usage: Option<Usage> },
-    EditWon { usage: Option<Usage> },
+    EditWon { usage: Option<Usage> }, // in-memory history mutation won the race
     Failed { reason: String, usage: Option<Usage> },
 }
 impl CompactionOutcome {
     pub fn usage(&self) -> Option<Usage>;
 }
 
-pub struct WorkingContext { /* opaque file/snapshot/codec/rejection bookkeeping + owned Conversation */ }
+pub struct WorkingContext { /* opaque file/snapshot/codec bookkeeping + owned Conversation */ }
 
 impl WorkingContext {
     pub fn new(conversation: Conversation) -> Self;
@@ -546,28 +539,18 @@ impl WorkingContext {
     pub fn replace_history<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, codec: &C, messages: Vec<ChatMessage>,
     ); // replaces history and rewrites the context files
-    pub fn take_notices(&mut self) -> Vec<AgentEvent>; // queued user-facing notices as AgentEvent::Notice/CompactionNotice
-    pub fn accept_provider_result<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C,
-    ) -> bool; // resets retry guard; promotes a pending edit to last-good
-    pub fn read_changed_file(&self, session: &Session) -> Option<ChangedWorkingFile>;
-    pub fn adopt_edit_if_changed<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C, vision: bool,
-    ) -> EditOutcome;
-    pub fn reject_edit<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C, reason: &str,
-    );
-    pub fn revert_rejected_edit_if_needed<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C, error_message: &str,
-    ) -> bool; // provider rejection decision, retry guard, restore, events, file rewrite
-    pub fn recover_corrupted_working_file<C: ContextCodec + ?Sized>(
-        &mut self, session: &Session, codec: &C, reason: &str,
-    ); // corrupted initial-load restore; falls back to reject_edit
-    pub fn sync<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C);
+    pub fn take_notices(&mut self) -> Vec<AgentEvent>; // queued AgentEvent::Notice/CompactionNotice
     pub fn reserialize_if_codec_changed<C: ContextCodec + ?Sized>(
         &mut self, session: &Session, codec: &C, provider_config: &ProviderConfig,
     ) -> bool;
-    pub fn begin_compaction(&self, session: &Session) -> CompactionBegin;
+    pub fn load_initial_if_needed<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, codec: &C, vision: bool,
+    ) -> ContextLoadOutcome;
+    pub fn recover_corrupted_working_file<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, codec: &C, reason: &str,
+    ); // last-good restore, or reset to current context without a usable snapshot
+    pub fn sync<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C);
+    pub fn begin_compaction(&self) -> CompactionBegin;
     pub(crate) fn anchor_round_usage(&mut self, usage: &Usage);
     pub(crate) fn context_estimate(&self, system: &str) -> usize;
     pub fn finish_compaction<C: ContextCodec + ?Sized>(
@@ -578,191 +561,111 @@ impl WorkingContext {
 ```
 
 `WorkingContext` is the single owner of the live `Conversation` and all
-working-context bookkeeping (working-file hash, saved length, last-good
-length, pending-edit and rejection-retry state, preserved tail, codec identity,
-and archive/restore orchestration). Its constructor seeds the internal
-saved-length mark from the conversation length. The turn engine reads history
-through `conversation()` and performs user, assistant, tool-result, and
+working-context bookkeeping (working-file hash, saved length, last-good length,
+codec identity, and archive/restore orchestration). Its constructor seeds the
+internal saved-length mark from the conversation length. The turn engine reads
+history through `conversation()` and performs user, assistant, tool-result, and
 system-note mutations only through the working context's narrow mutation
 methods (which wrap `Conversation`'s own mutations); it never obtains a mutable
 reference to the underlying conversation, and no lifecycle operation accepts a
 separate history argument from the caller. File, archive, and codec-sidecar
 helpers stay private to the module.
 
-- `src/tui/event_application.rs` owns the tab-level rules for applying one agent event or manager job state: the ordering between the session mutation, compaction-reply settlement, closing-tab removal, queued dispatch, and auto-close evaluation, returning `EventEffects` (including each removal's toast disposition) for the shell to execute. Its module docs carry the interface contract.
-- `src/tui/tabs.rs` owns the live `TabRegistry`: tab identity and order, active selection, subagent job and session routing, per-tab pending dispatches and pending compact replies, closing marks, auto-close policy and deferral state, and close/removal cleanup. Lifecycle operations — activation, session lookup, queue/compact-reply registration, close requests, settle-driven removal, auto-close evaluation and deferred-close sweeps, finished-subagent close batching, removal with left-neighbour fallback, and subagent registration — cross its interface; renderers read tabs through slice/index access while production mutations go through tab-scoped methods. `TabRegistry::request_close` owns close arbitration (unknown, main protection, duplicate close, cancelling a running tab into the closing set and dropping its pending dispatches, or removing a settled tab immediately), and `TabRegistry::remove_if_closing` removes a tab only after its cancelled turn or compaction settles; removal drops the tab's routing, pending dispatches, deferrals, and any pending compact reply with an error. Every removal returns a complete `RemovedTab` outcome (the tab, whether the active tab changed, and whether completion toasts survive); auto-close keeps toasts while manual/settled/finished closes dismiss them. `TabRegistry::consider_auto_close` and `TabRegistry::close_deferred_auto_closes` own the policy decision and return `AutoCloseOutcome::{None, Deferred, Removed}`; `App::apply_tab_removal` only handles the remaining view-local side effects (mission hitboxes and view reset) and status for that outcome. Immediate, settled, auto-close, and finished-close paths share it.
-- `src/tui/pixel.rs` owns the pixel-chrome choreography: the probed capabilities, the resolved pixel mode, the chrome and inline-image controllers, and the per-frame ordering that connects them (`plan` after the layout is known, `revalidate_after_draw` then `finish_frame` after the draw). The shell only sequences frames and snapshots view facts into `PlanFacts`; the single probe-miss `capabilities.cell_size` fallback and the ratatui-autoresize viewport check live here, not in the shell. Terminal chrome (title/progress/notifications) stays in `tui/effects.rs`.
-- `src/tui/attachments.rs` owns the pending composer `AttachmentDraft` and its capacity rule; attachment storage stays in `attachment.rs`.
-
-Every history mutation through `Conversation` advances
-its internal change counter, so no caller bumps a generation manually and there
-is no public generation accessor on either `Conversation` or `WorkingContext`.
-Compaction observes races against in-memory mutations only through that
-internal counter and the working-file hash.
-
 `write_context_files` is the single context-write path: it encodes history once
-and atomically writes the working file, then writes last-good only when
-requested and the working write succeeded; a working-file failure skips
-last-good so the snapshots never advance independently, and failed writes are
-logged warnings, never turn errors. `sync` uses it with last-good advance
-enabled only while no model edit is pending and records the returned
-hash/length; a last-good failure does not undo working-file bookkeeping.
-`write_last_good` shares its last-good write and warning path.
-`read_changed_file` hashes the on-disk working file and returns `None` when
-bytes match the last synced hash (or are missing/unreadable), so unchanged
-turns skip decoding.
-Both `sync` and `reserialize_if_codec_changed` record the returned hash/length
-and last-good length through one shared bookkeeping apply site so the two write
-paths cannot drift. `reserialize_if_codec_changed` is owned by `WorkingContext`
-itself: it builds the provider identity from the codec name, wire format,
-model, and base URL and compares it against the cached identity, reading the
-`context.codec.json` sidecar lazily from disk on first use so provider and
-wire-format switches are detected after a crash/resume; a malformed sidecar is
-treated as stale with a warning, and an unchanged identity writes nothing and
-returns false. On change it invokes `write_context_files` (with last-good
-advance enabled only while no model edit is pending) before updating identity;
-only when the working write succeeds does it update the in-memory identity and
-atomically persist the sidecar (pretty JSON plus newline), so a failed working
-write leaves the old sidecar for retry, a crash after the working rewrite but
-before the sidecar write makes the next resume detect a mismatch and
-re-serialize idempotently, and a sidecar write failure is logged without
-rolling back the working rewrite. It returns true on a changed identity even
-when the working write failed.
-Archive snapshots are written atomically in the active codec schema under
-`Session::context_archive_path` (for an adopted rewrite or a successful
-last-resort compaction); a concurrent edit can remove a compaction archive when
-it wins the compaction race.
+and atomically writes the working file, then writes last-good from the same
+encoding; a working-file failure skips last-good so the snapshots never advance
+independently, and failed writes are logged warnings, never turn errors. `sync`
+uses it and records the returned hash/length and last-good length through one
+shared bookkeeping apply site. `reserialize_if_codec_changed` is owned by
+`WorkingContext` itself: it builds the provider identity from the codec name,
+wire format, model, and base URL and compares it against the cached identity,
+reading the `context.codec.json` sidecar lazily from disk on first use so
+provider and wire-format switches are detected after a crash/resume; a
+malformed sidecar is treated as stale with a warning, and an unchanged identity
+writes nothing and returns false. On change it invokes `write_context_files`
+before updating identity; only when the working write succeeds does it update
+the in-memory identity and atomically persist the sidecar (pretty JSON plus
+newline), so a failed working write leaves the old sidecar for retry, a crash
+after the working rewrite but before the sidecar write makes the next resume
+detect a mismatch and re-serialize idempotently, and a sidecar write failure is
+logged without rolling back the working rewrite. It returns true on a changed
+identity even when the working write failed.
 
-`adopt_edit_if_changed` owns model-edit detection, adoption, and rejection. It
-reads a changed working file (never decoding unchanged bytes), decodes with
-the active codec, and delegates injected-system, vision-gate, and provenance
-policy to `EditValidator`, rejecting edits whose decoded messages carry image
-attachments while vision is disabled or that violate those checks. A valid edit first archives
-the pre-adoption history it is replacing with the existing atomic archive
-writer in the active codec schema, at `Session::context_archive_path`
-(`context.archive-<id>.json` in the session directory). Mid-session the
-archived history is the pre-adoption in-memory conversation, including the
-current-turn tail; on an initial load it is the decodable last-good baseline
-plus the current-turn tail when available, falling back to the fresh in-memory
-conversation. An archive write failure fails closed (rejection mid-session,
-corrupted-initial-load outcome on load) instead of replacing prior history. The
-valid edit then replaces prior history with the decoded native messages while
-preserving the tail appended since the last sync (the tail after the internal
-saved-length mark), appends the `[harness]` loaded note, advances the
-conversation change counter, updates adoption bookkeeping for last-good
-recovery, records `ContextEditLoaded`, and atomically rewrites the working
-file. Unchanged working files, rejected edits, refused validation,
-corrupted-initial-load outcomes, and last-good recovery never write an archive.
-Malformed, structurally invalid, vision-disallowed, injected-system, or
-provenance-violating edits go through `reject_edit`: the previous history is
-kept, a `[harness]` rejection note with the reason is appended, the conversation
-change counter advances, `ContextEditRejected` is recorded, and the working file
-is rewritten so the bad edit is not re-read. An injected-system edit is one
-whose decoded messages contain a `Role::System` message whose content does not
-start with `HARNESS_PREFIX` (`[harness]`); candidate system messages must be a
-sub-multiset of the prior baseline's system messages, so existing harness notes
-may be kept or dropped but new ones cannot be fabricated. Provenance checks run
-over the candidate post-adoption history (decoded edit plus the preserved tail):
-the candidate user-message multiset must equal the prior history's (matched by
-content and multiplicity; removals, rewrites, and additions are all rejected,
-with the rejection reason stating how many user messages would be lost without
-echoing their content), and tool pairing is symmetric: every `Role::Tool`
-result must reference a `tool_call_id` whose matching assistant tool call
-precedes it, and every assistant tool call must have a matching result
-(otherwise the reason names the orphaned tool results or unmatched calls and
-their call ids). On an initial load, the prior-history
+`load_initial_if_needed` owns the one-time persisted-context load at runtime
+start (the resume path). It is a no-op once the harness has recorded a
+working-file hash, so later external edits to `context.json` never change the
+model context and are overwritten by the next `sync`. On the first call with a
+persisted file it decodes with the active codec and delegates injected-system,
+vision-gate, and provenance policy to `EditValidator`. On resume the provenance
 baseline is the decodable last-good snapshot plus the current-turn tail when
-available (falling back to the fresh in-memory conversation when last-good is
-missing or unusable), because the persisted prior user turns are not yet in
-memory. Old assistant/tool turns
-remain freely prunable when each call and its result are dropped together. All
-checks run on decoded `ChatMessage`s in this format-agnostic path, so both Chat
-and Responses wire formats are covered without per-provider duplication. The
-`[harness]` content marker is a policy heuristic over decoded messages, not a
-security boundary. When an injected-system or provenance violation appears on an
-initial load (no recorded working-file hash), it is treated as a corrupted
-initial working file rather than rejected against the fresh in-memory
-conversation: initial-load decode failures and validation failures return
-`EditOutcome::Corrupted { reason }` without mutating history, and the caller
-hands that reason to `recover_corrupted_working_file`, which restores last-good
-while preserving items appended during the current turn, or falls back to
-`reject_edit` when no usable snapshot exists.
+available, falling back to the fresh in-memory conversation; the candidate is
+the decoded file plus the tail appended since the internal saved-length mark
+(the current prompt). A valid file replaces history with the decoded messages
+plus that tail and syncs both working and last-good quietly (no harness note,
+notice, archive, or transcript event). Decode or validation failures return
+`ContextLoadOutcome::Corrupted { reason }` without mutating history; the caller
+hands the reason to `recover_corrupted_working_file`, which restores last-good
+while preserving items appended during the current turn, appends a `[harness]`
+corrupted note, records `ContextRestored` and a user-facing notice, and syncs.
+Without a usable last-good snapshot it resets to the current in-memory context,
+records the same corruption events, and rewrites the files. A provider
+validation rejection surfaces through the normal failed-round path and never
+reverts or retries an edit.
 
-User-facing working-context notices ride the existing notice channel:
-adoption, refusal (including injected-system/provenance/vision/malformed
-rejections, initial-load recovery, and provider-rejected reverts), and
-successful last-resort compaction each append an existing
-`TranscriptEvent::Notice` line so the audit transcript stays append-only, and
-queue the same string for the turn engine to emit through `take_notices` — as
-`AgentEvent::Notice`, except a successful compaction's, which is tagged
-`AgentEvent::CompactionNotice` so consumers gate on the event kind rather than
-the notice text. An adopted rewrite states the
-working-context message counts before and after (`working context rewritten:
-N -> M messages`). `before` is the persisted prior working-context length: on
-initial load the decodable last-good baseline when available (falling back to
-the pre-adoption in-memory conversation), and mid-session the saved
-working-file length capped to the current conversation, excluding the
-current-turn tail. `after` is the adopted rewrite's decoded message count,
-excluding the preserved current-turn tail and harness edit-loaded note; a
-refusal carries the factual, count-based refusal
-reason without quoting message content; a successful compaction is
-labelled `last-resort compaction: N -> M messages` so it is distinguishable
-from a model's own rewrite. The notices are quiet and factual, never carry the
-rewritten message content, and render in the active main or subagent tab
-transcript through the existing tab-session notice path.
+The `EditValidator` checks run on decoded `ChatMessage`s in this
+format-agnostic path, so both Chat and Responses wire formats are covered
+without per-provider duplication. Injected-system detection requires every
+`Role::System` message to start with `[harness]`; provenance requires the
+candidate user-message multiset to equal the prior baseline's (removals,
+rewrites, and additions are rejected with count-based reasons that do not echo
+content), candidate system messages to be a sub-multiset of prior system
+messages (existing harness notes may be kept or dropped, not fabricated), and
+symmetric tool-call/result pairing (both orphaned results and missing-result
+calls are rejected while paired pruning is allowed). The `[harness]` prefix is
+a policy heuristic over decoded messages, not a security boundary.
 
-`accept_provider_result` is called after a provider round completes
-successfully: it resets the rejection retry guard and, when an edit is pending,
-promotes the current history to last-good. `revert_rejected_edit_if_needed`
-owns the provider-rejection decision and single-retry guard. It restores
-last-good only for a provider context-validation rejection of a pending edit
-when the guard is unused; context-overflow errors and unrelated bad requests
-never revert. On revert it preserves the current turn's tail, appends the
-cause-specific `[harness]` note, advances the conversation change counter,
-records `ContextEditReverted` then `ContextRestored`, and rewrites the working file
-(and last-good) through `sync`. `WorkingContext` also owns the
-context-estimator anchor, which only a reported usage round re-establishes.
+User-facing working-context notices ride the existing notice channel only for
+corrupted-file recovery and successful last-resort compaction; each appends an
+existing `TranscriptEvent::Notice` line so the audit transcript stays
+append-only and queues the same string for the turn engine to emit through
+`take_notices` as `AgentEvent::Notice`, except successful compaction which
+uses `AgentEvent::CompactionNotice`. Corruption notices state the factual
+reason without quoting message content and are labelled `working context
+corrupted: ...`; successful compaction is labelled `last-resort compaction: N
+-> M messages`. No model-edit loaded/refused/reverted notice or audit event is
+emitted. `WorkingContext` also owns the context-estimator anchor, which only a
+reported usage round re-establishes.
 
 Compaction orchestration is a two-step seam so the turn engine supplies the
 isolated provider summary call without owning context files or race checks.
-`begin_compaction` verifies the working file still matches the recorded hash
-(otherwise a pending model edit wins), plans a safe cut, and returns a
-`CompactionJob` carrying the serialized summary input and pre-summary
-generation/file-hash snapshot. `finish_compaction` consumes the injected
-`CompactionSummary`: interrupted, errored, refused, tool-calling, empty,
-incomplete, or non-shrinking summaries fail without touching history, files,
-or the transcript, while the outcome still carries reported usage for the
-turn engine to account and emit as `UsageWithPurpose { purpose: Compaction }`. A
-working-file hash mismatch or in-memory generation change before the archive is
-written returns `EditWon`; a concurrent edit after the archive is written rolls
-back by removing the archive. On success it writes exactly one atomic archive
-of the original context (independent of any earlier adoption archive), replaces
-the summarized prefix with the formatted summary message
-plus the kept recent tail, advances the conversation change counter, clears
-the estimator anchor and pending edit bookkeeping, records `ContextCompacted`, and
-rewrites the working and last-good files through `sync`. The pure
-planner/serializer/validator/formatter
-stay in `src/compaction.rs`.
-
-Unlike the initial-context message, an activated skill body sits in history like
-any other message and can therefore be summarized away — and dedupe means a
-repeat activation returns the short already-active note without re-delivering
-it. `SUMMARY_SYSTEM_PROMPT` instructs the summarizer to keep any activated skill
-contract or harness capability contract intact, including exact command syntax,
-because after compaction it may be the only copy left.
+`begin_compaction` plans a safe cut and returns a `CompactionJob` carrying the
+serialized summary input and pre-summary generation snapshot. `finish_compaction`
+consumes the injected `CompactionSummary`: interrupted, errored, refused,
+tool-calling, empty, incomplete, or non-shrinking summaries fail without
+touching history, files, or the transcript, while the outcome still carries
+reported usage for the turn engine to account and emit as
+`UsageWithPurpose { purpose: Compaction }`. An in-memory generation change
+before the archive is written returns `EditWon`; a concurrent in-memory change
+after the archive is written rolls back by removing the archive. External
+working-file edits never win and are overwritten. On success it writes exactly
+one atomic archive of the original context, replaces the summarized prefix with
+the formatted summary message plus the kept recent tail, advances the
+conversation change counter, clears the estimator anchor, records
+`ContextCompacted`, and rewrites the working and last-good files through
+`sync`. The pure planner/serializer/validator/formatter stay in
+`src/compaction.rs`.
 
 ### edit_validation.rs
 
-`edit_validation` owns the pure edit-validation policy over decoded
-`ChatMessage`s; it never reads files or assumes a wire format. The working
-context orchestrates when validation runs and turns a violation into either an
-initial-load `Corrupted` outcome or the rejection/last-good path.
+`edit_validation` owns the pure validation policy over decoded `ChatMessage`s;
+it never reads files or assumes a wire format. The working context orchestrates
+when validation runs during persisted-context loading and harness-owned history
+replacement.
 
 ```rust
 pub struct EditViolation { /* internal kind + factual reason */ }
 impl EditViolation {
     pub fn reason(&self) -> &str;
-    pub fn corrupts_initial_load(&self) -> bool; // injected system or provenance
 }
 
 pub struct EditValidator { /* frozen vision flag */ }
@@ -775,7 +678,7 @@ impl EditValidator {
 }
 ```
 
-`validate_decoded` rejects decoded edits containing a `Role::System` message
+`validate_decoded` rejects decoded messages containing a `Role::System` message
 whose content does not start with the `[harness]` prefix or, when `vision` is
 false, any image attachments. `validate_provenance` requires the candidate
 user-message multiset to equal the prior one (no removals, rewrites, or
@@ -787,518 +690,6 @@ rejected, while paired assistant-tool pruning remains allowed. The `[harness]`
 prefix is a policy heuristic over decoded messages, not a security boundary.
 Both checks operate on decoded native messages and therefore cover both Chat
 and Responses wire formats.
-
-### attachment.rs
-
-```rust
-pub enum AttachmentOrigin { Paste, DragDrop, Markdown, Path }
-pub struct Attachment {
-    pub id: String, pub mime: String, pub bytes: usize,
-    pub width: u32, pub height: u32, pub path: PathBuf,
-    pub origin: AttachmentOrigin, pub animated: bool, pub note: Option<String>,
-}
-pub const MAX_ATTACHMENTS: usize = 4;
-pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
-pub const MAX_DIMENSION: u32 = 2048;
-
-pub fn store(session: &Session, data: &[u8], mime_hint: Option<&str>,
-             origin: AttachmentOrigin) -> Result<Attachment, String>;
-pub struct KittyClipboard { pub mime: Option<String>, pub data: Vec<u8> }
-pub fn parse_kitty_clipboard_packet(packet: &str) -> Option<KittyClipboard>;
-pub struct KittyClipboardAssembler; // concatenates 4096-byte Kitty chunks until DONE
-```
-
-`store` accepts PNG/JPEG/GIF/WebP, rejects unsupported MIME hints, empty data,
-and input over 10 MiB with a clear message. Images with an edge over 2048 px are
-downscaled; animated GIFs are flattened to their first frame and re-encoded as
-PNG. Only the normalized bytes are written, under
-`<session>/attachments/<uuid>.<ext>`.
-
-The same validation/storage path is shared by every image source:
-
-- `store_path` reads a local path and calls `store`; it is used by
-  drag-and-drop, path paste, and markdown image references.
-- `normalize_drop_paths` turns a bracketed paste that is a `file://` URL or an
-  existing local image path (one per line, quotes allowed) into ordered paths.
-  Ordinary text, remote URLs, and unsupported files are not treated as drops;
-  an explicit `file://` payload is consumed with an actionable status instead of
-  inserting the raw path. Terminals without drag-and-drop simply never emit one,
-  and every path degrades to the normal text paste.
-- `resolve_local_image_path` accepts only relative/absolute local paths and
-  `file://` URLs whose extension and file exist. `http(s)` and other schemes
-  return `None`, so markdown can never trigger a network fetch.
-- `LIMITS_HINT` is the single one-line description of the documented limits
-  (`MAX_ATTACHMENTS` = 4 images per message, `MAX_ATTACHMENT_BYTES` = 10 MiB
-  each, `MAX_DIMENSION` = 2048 px longest edge). Count errors and unsupported
-  drops surface it in the composer status. Animated attachments carry a note
-  that motion is not preserved; the composer status repeats it once per attach
-  and the transcript placeholder shows a first-frame line.
-
-### sandbox.rs
-
-```rust
-pub enum Posture { Bubblewrap, Unsafe }
-
-pub struct WritablePaths {
-    pub workspace: PathBuf,
-    pub session_tmp: PathBuf,
-    pub extras: Vec<PathBuf>,
-    pub scratch: PathBuf,                             // host source bound at /tmp
-}
-impl WritablePaths {
-    pub fn all(&self) -> Vec<&Path>;
-    pub fn describe(&self) -> String; // one source for model-facing docs
-}
-
-/// One host path bound into the sandbox; `read_only` is the only difference
-/// between bwrap's `--ro-bind` and `--bind`.
-pub struct Mount { pub source: PathBuf, pub target: PathBuf, pub read_only: bool }
-
-pub struct Sandbox { /* posture, writable set, share_net, exe path, mounts, env */ }
-
-impl Sandbox {
-    pub fn new(config: &Config, workspace: &Path, session_tmp: &Path) -> Result<Self>;
-    pub fn with_posture(
-        config: &Config, workspace: &Path, session_tmp: &Path, posture: Posture,
-    ) -> Result<Self>;
-    pub fn with_brokk_exe(
-        config: &Config, workspace: &Path, session_tmp: &Path, posture: Posture,
-        brokk_exe: &Path,
-    ) -> Result<Self>;
-    pub fn with_socket_override(&self, socket: &Path) -> Result<Self>;
-    pub fn forwards_ssh_agent(&self) -> bool;
-    pub fn forwards_keyring(&self) -> bool;
-    pub fn shadows_ssh_config(&self) -> bool;
-    pub fn posture(&self) -> Posture;
-    pub fn writable(&self) -> &WritablePaths;
-    pub fn tmp_source(&self) -> &Path;                  // host source bound at /tmp
-    pub fn tmp_env(&self) -> &Path;                     // /tmp/<session-dir-basename>
-    pub fn describe_paths(&self) -> String;
-    pub fn share_net(&self) -> bool;                 // currently always true
-    pub fn brokk_exe(&self) -> &Path;
-    pub fn mounts(&self) -> Vec<Mount>;                 // structure; argv binds are emitted from it
-    pub fn argv(&self, command: &str) -> Vec<String>;   // projection of the launch
-    pub fn command(&self, command: &str) -> tokio::process::Command; // launch + stdio wiring
-    pub fn boot_check(&self) -> Result<BootReport>; // verifies host tools
-    pub fn boot_report(&self) -> BootReport;        // pure lookup for diagnostics
-}
-
-pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
-pub const MAX_TIMEOUT_SECS: u64 = 86_400;
-pub const SANDBOX_BROKK_BIN_DIR: &str = "/run/brokk/bin";
-pub const SANDBOX_BROKK_EXE: &str = "/run/brokk/bin/brokk";
-pub const SANDBOX_SSH_AGENT: &str = "/run/brokk/ssh_agent.sock";
-pub const SANDBOX_SSH_CONFIG_DIR: &str = "/etc/ssh"; // shadow copy of host /etc/ssh
-pub const HOST_ETC_SSH_DIR: &str = "/etc/ssh";
-pub const SHADOW_ETC_SSH_DIR: &str = "shadow-etc-ssh";
-pub const SANDBOX_KEYRING: &str = "/run/brokk/dbus.sock";
-```
-
-The writable-path set is constructed once and feeds both bwrap argv and the
-model-facing description. It includes the workspace, the session temp dir,
-configured extras, and the host directory behind the sandbox's `/tmp` scratch
-bind. `Sandbox::mounts()` is the same seam for confinement: one mount list is
-the source, the argv bind flags are emitted from it, and callers that care
-about a mount rather than a string read it structurally. Posture is session-wide.
-`with_socket_override` gives each subagent its own `BROKK_SOCK` while preserving
-the same confinement and writable set.
-
-Bubblewrap mounts one shared scratch tree at `/tmp` whose host source is the
-main session's `tmp/` directory. The main session and all subagents share it
-across turns and sandbox rebuilds, so `/tmp` is the explicit handoff area. Each
-agent (the main session and every subagent) eagerly creates its own
-`/tmp/<agent-session-id>` subdirectory — using the UUID basename of that
-agent's own session directory — and has `TMPDIR`, `TEMP`, and `TMP` set to it.
-The device tree is bwrap's own minimal tmpfs (`--dev /dev`), not a bind of the
-host's: the host set is a kernel-log side channel via `/dev/kmsg`, and its
-`/dev/shm` is a host tmpfs a sandboxed process can write to and the host can read
-back, which is a path out of the documented write scope. `--dev` is emitted after
-every bind, and the position is load-bearing: mounted earlier, the read-only root
-bind covers the new tree again, so `/dev/null` comes back owned by an unmapped id
-and every write to it fails, while `/dev/kmsg` reappears.
-
-This per-agent `TMPDIR` separation is a convention, not a security boundary:
-`/tmp` itself remains shared. The unsafe posture uses the host `/tmp` directly;
-its temp variables point at a host `/tmp/<agent-session-id>` directory and the
-rest of the host environment is inherited unchanged.
-
-Because `$HOME` is read-only in Bubblewrap, `prepare_xdg_env` forces
-`XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME` to directories under
-`/tmp/.brokk/xdg` (created under the shared scratch source at construction), so
-XDG-aware tools like devbox write inside the existing `/tmp` bind instead of
-failing on `$HOME`. The XDG directories remain shared across the main session
-and subagents. The redirect is forced ahead of the allowlist so host values
-cannot override it. A host XDG target that is covered by a writable path
-(workspace, session temp, `/tmp` scratch, or `extra_writable_paths`) is honored
-instead: that variable is not redirected, and an explicit host value is
-forwarded to the sandbox so tools use the path the user made writable (for
-example `~/.cache` for persistent Cargo builds). The unsafe posture does not
-redirect XDG variables; it inherits the host XDG environment naturally.
-
-Keyring forwarding starts a scoped D-Bus proxy at sandbox construction; see the
-Keyring forwarding section below for the runtime and lifetime contract.
-
-### SSH agent forwarding (opt-in)
-
-- `sandbox.forward_ssh_agent` (default `false`) or the session's `--ssh-agent`
-  CLI flag opts in. The flag is a per-session alternative to the config key;
-  forwarding is on when either is set. Both surface as build errors when the
-  host agent is unusable.
-- `sandbox.ssh_agent_socket` (default `none`) selects a dedicated agent socket
-  instead of the host `SSH_AUTH_SOCK`. Setting it enables forwarding even when
-  `forward_ssh_agent` is false: the explicit socket takes precedence and the
-  host environment variable is never consulted, so an explicit path can never
-  silently fall back to the host agent. This is the least-privilege lever:
-  point it at a dedicated (or filtered) agent that holds only the keys Brokk
-  should be able to use, leaving the user's full desktop agent untouched.
-- When opted in for the bubblewrap posture, the host `SSH_AUTH_SOCK` is
-  validated, then bound read-only into the sandbox at the fixed path
-  `/run/brokk/ssh_agent.sock` — a shadow mount on the `/run` tmpfs inside the
-  existing `/run/brokk` directory, created before the read-only remount — and
-  `SSH_AUTH_SOCK` is set to that path inside the sandbox. The host socket path
-  is never exposed as an env value, regardless of where the host agent lives.
-- Validation is fail-closed: a missing host `SSH_AUTH_SOCK`, a relative
-  resolved path, or a path that exists but is not a Unix socket each abort
-  with an actionable error naming the config key and remedies. The same
-  checks apply to `sandbox.ssh_agent_socket`; its errors additionally name
-  `sandbox.ssh_agent_socket` itself, so an invalid, missing, or non-socket
-  explicit path never degrades to automatic `SSH_AUTH_SOCK` forwarding.
-- `SSH_AUTH_SOCK` rule: when forwarding is on, an allowlisted host
-  `SSH_AUTH_SOCK` cannot override the forwarded fixed path — the allowlist
-  entry is dropped before the base environment is assembled. When forwarding
-  is off, no `SSH_AUTH_SOCK` is forced in either direction, so the allowlist
-  may carry it as it carries any other allowlisted name.
-- The unsafe posture ignores the setting: host environment, including any host
-  `SSH_AUTH_SOCK`, is inherited naturally.
-- Settings saves rebuild the sandbox when `env_allowlist`, `forward_ssh_agent`,
-  `ssh_agent_socket`, `forward_keyring`, `keyring_bus_address`,
-  `shadow_ssh_config`, `hide_ssh_keys`, or the writable-path set changes —
-  each is baked in at construction — so a live config reload can never leave an
-  obsolete sandbox behind. Existing subagent tabs keep their spawn-frozen
-  sandbox; only the
-  main runtime picks up the rebuilt one. The settings pane edits allowlist
-  names only, never values; absent host variables are skipped.
-
-### SSH client config shadow (on by default)
-
-OpenSSH refuses config files it does not own (root or the calling user), and
-inside the user namespace host-root-owned files appear owned by `nobody` — so
-the stock host `/etc/ssh` makes every `ssh`/`git push` in the sandbox fail
-with "Bad owner or permissions". The fix is a shadow copy, not an env var:
-
-- At sandbox construction, `create_shadow_etc_ssh` copies `/etc/ssh` into
-  `shadow-etc-ssh` under the session temp dir as the user, then the copy is
-  bound read-only over `/etc/ssh` inside bwrap. The user's `~/.ssh` is not
-  bound as-is: it is covered by a tmpfs with `config`, `known_hosts`, and
-  `*.pub` shadowed read-only over it (SSH key hiding below), so ssh works as if
-  the user were running it.
-- Only client-side config is copied; `ssh_host_*key` files are skipped
-  (unreadable and unused by a client). Symlinks are materialized as regular
-  files — ssh `lstat`s config files and rejects ones it does not own, and the
-  stock `ssh_config.d` entries are symlinks into read-only `/usr`.
-- The copy is a construction-time snapshot: drift on the host during a
-  session is deliberately ignored, and every sandbox rebuild (settings save,
-  subagent spawn) refreshes it.
-- `sandbox.shadow_ssh_config` (default `true`) disables the copy; ssh then
-  fails again inside the sandbox. The unsafe posture ignores the setting —
-  the host `/etc/ssh` is already usable there.
-- A missing or unreadable `/etc/ssh` aborts the sandbox build fail-closed; a
-  missing host `/etc/ssh` directory is a no-op (ssh falls back to built-in
-  defaults plus `~/.ssh`).
-
-### SSH key hiding (on by default)
-
-A private key is a credential: possession is identity. Because the bubblewrap
-posture binds the host root read-only, sandboxed commands could otherwise read
-`~/.ssh/id_*` and exfiltrate it — the top threat for an agent reading untrusted
-content. `sandbox.hide_ssh_keys` (default `true`) closes that path:
-
-- Inside the bubblewrap sandbox, a `--tmpfs` is mounted over `$HOME/.ssh`:
-  private keys do not exist there at all.
-- The non-secret files ssh needs are shadowed read-only over the tmpfs, using
-  the same session-temp shadow area and construction-time copy as
-  `shadow-etc-ssh`: `~/.ssh/config`, `~/.ssh/known_hosts`, and `*.pub` public
-  keys. Public keys are kept deliberately: they are public by definition and
-  needed for commit signing.
-- The rationale is the division of labor with SSH-agent forwarding: the agent
-  provides authentication as a signing oracle that never exposes key bytes.
-  With hiding on, an injected or prompt-compromised agent can still USE the
-  forwarded agent to authenticate, but cannot exfiltrate key material.
-- Creating keys (`ssh-keygen`) must happen outside the sandbox.
-- `sandbox.hide_ssh_keys = false` restores the old behavior — `~/.ssh` bound
-  as before, private keys readable — as an escape hatch. Hiding also steps
-  aside when a configured writable path covers `~/.ssh` (a writable bind there
-  would hand the keys back) or when the host `HOME` is unset or relative, so
-  there is no path a tmpfs could cover.
-- The covered path is the child's own `$HOME/.ssh`, and `HOME` is pinned to the
-  host value it was resolved from, so the tmpfs and the re-binds name one
-  directory.
-- The unsafe posture is unaffected: no binds, host environment inherited.
-
-### Keyring forwarding (opt-in)
-
-- `sandbox.forward_keyring` (default `false`) opts into exposing the host
-  session bus's Secret Service to sandboxed commands. This is a broader grant
-  than SSH-agent forwarding: it forwards Secret Service access (keyring secrets
-  readable by the user), not a single-signing-oracle capability. `gh` and
-  other keyring-backed CLIs can use it, but the grant is the Secret Service,
-  not "gh support".
-- `sandbox.keyring_bus_address` (default `none`) optionally names an explicit
-  host `DBUS_SESSION_BUS_ADDRESS` (a reachable `unix:path=/...` Unix socket)
-  to proxy. When forwarding is enabled, an explicit address is the sole source
-  and is never allowed to fall back to the host environment; an invalid
-  override fails sandbox construction rather than silently using
-  `DBUS_SESSION_BUS_ADDRESS`. When forwarding is off, this key has no effect
-  and adds nothing.
-- Scoped-proxy design: the host session bus and its address are never exposed
-  directly. Brokk starts a D-Bus proxy listening on a Unix socket under the
-  session temp dir (`keyring-<n>.sock`, mode `0600`) and read-only-binds it at
-  the fixed in-sandbox path `/run/brokk/dbus.sock` (`SANDBOX_KEYRING`). The
-  bind is created on the `/run` tmpfs before `--remount-ro`, and inside the
-  sandbox the environment forces
-  `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/brokk/dbus.sock`. The proxy handles
-  D-Bus authentication/`Hello`/`AddMatch`/`RemoveMatch` itself and forwards
-  only `org.freedesktop.secrets` traffic under `/org/freedesktop/secrets`
-  (Secret Service interfaces plus `org.freedesktop.DBus.Properties`,
-  `Introspectable`, and `Peer`); other calls get `AccessDenied`. Relayed
-  signals must pass Secret Service path/interface scoping and sender
-  verification against the Secret Service owner's unique bus name. Message
-  arguments, secrets, and credentials are never logged or included in errors.
-- `DBUS_SESSION_BUS_ADDRESS` rule: when forwarding is on, an allowlisted host
-  `DBUS_SESSION_BUS_ADDRESS` cannot override or leak past the forwarded fixed
-  path — the allowlist entry is dropped before the base environment is
-  assembled. When forwarding is off, no proxy, mount, or
-  `DBUS_SESSION_BUS_ADDRESS` is added; an allowlisted value is handled like
-  any other allowlisted name.
-- Validation is fail-closed, including a reachability probe: the address must
-  use a supported `unix:path` form, be absolute, name an existing Unix socket,
-  and accept a connection. Host-environment source errors name
-  `sandbox.forward_keyring` and list remedies (set `sandbox.keyring_bus_address`,
-  export a valid `DBUS_SESSION_BUS_ADDRESS` on the host, or disable
-  forwarding). Explicit-override errors name `sandbox.keyring_bus_address`
-  with fix-or-unset remedies, and never fall back to the host environment. The
-  unsafe posture ignores the setting: host environment is inherited naturally,
-  so forwarding is never claimed there.
-- Forwarding is baked in at sandbox construction. Constructing a sandbox with
-  forwarding on starts the proxy task and therefore requires an entered tokio
-  runtime (`src/main.rs` enters its runtime before building the sandbox). The
-  sandbox owns a refcounted handle to the proxy: clones of that one sandbox
-  (for example via `with_socket_override`, or a spawn-frozen clone retained by
-  a tab) share the proxy's lifetime, and it shuts down and removes its socket
-  when the last clone drops. Separately constructed sandboxes — including each
-  subagent's own `Sandbox::with_posture` — start their own proxy. Settings
-  saves rebuild the main sandbox when `forward_keyring`,
-  `keyring_bus_address`, or the other construction-baked sandbox fields change,
-  so an obsolete proxy is shut down once no clone still holds it.
-- Trust rail and settings: the trust rail's `TrustInfo` is derived from live
-  sources on every read. `keyring_forwarding` and `ssh_forwarding` come from
-  the live sandbox (`forwards_keyring()`, `forwards_ssh_agent()`) and
-  `writable_paths` from `sandbox.writable().all()`, so after a settings save
-  rebuilds the sandbox the rail cannot disagree with the mounts or writable
-  paths. The
-  posture line names `KEYRING` only when active (`BUBBLEWRAP + KEYRING`,
-  `BUBBLEWRAP + SSH/KEYRING`), the description adds
-  `Keyring: Secret Service proxied.`, and the unsafe posture never claims it.
-  The settings pane has a keyring toggle whose value describes the grant as
-  Secret Service secrets readable, not `gh` support.
-- Diagnostic note (the motivating case): in a sandboxed session without
-  keyring forwarding, `gh` cannot reach the session bus and reports
-  `The token in default is invalid / HTTP 401 — re-authenticate` even when the
-  token is fine. An empty credential surfaces as GitHub's auth error, not as a
-  keyring error. In sandboxed sessions, `gh` auth failures usually mean the
-  session bus is not reachable; re-running `gh auth login` will not help and is
-  not the fix. Enable keyring forwarding for the session, or provide a token
-  through environment/config as appropriate.
-
-### bash.rs
-
-```rust
-pub fn tool_definition() -> serde_json::Value; // { command: string, description: string, timeout?: integer }
-pub fn tool() -> &'static ToolDefinition;      // static definition built once
-
-pub struct BashCall {
-    pub command: String,
-    pub description: String,
-    pub timeout: Option<u64>,
-}
-impl BashCall {
-    pub fn new(
-        command: impl Into<String>,
-        description: impl Into<String>,
-        timeout: Option<u64>,
-    ) -> Self;
-    pub fn effective_timeout_secs(&self) -> u64; // default 120, clamp 1..=86_400
-}
-
-pub struct BashOutcome {
-    pub exit_code: Option<i32>,   // None when killed by a signal Brokk did not send
-    pub signal: Option<i32>,
-    pub output: String,           // inline text or pointer text shown to model
-    pub inline: bool,
-    pub path: Option<PathBuf>,    // capture file (written for every call)
-    pub bytes: u64,               // bytes written to the capture file (<= 64 MiB)
-    pub lines: u64,               // newline count; a trailing partial line is not counted
-    pub truncated: bool,          // 64 MiB capture cap hit
-    pub timed_out: bool,          // killed at its timeout; exit_code is Some(124)
-    pub interrupted: bool,        // killed by Esc; exit_code is Some(124)
-    pub elapsed: Duration,        // wall-clock spawn-to-status/capture duration
-}
-
-pub async fn execute(
-    sandbox: &Sandbox,
-    session: &Session,
-    call: &BashCall,
-    seq: usize,
-    cancel: tokio_util::sync::CancellationToken,
-) -> crate::error::Result<BashOutcome>;
-
-/// Formats a wall-clock duration for model-facing results, e.g. "0.25s".
-pub fn format_elapsed(elapsed: Duration) -> String;
-
-pub const INLINE_CAP_BYTES: usize = 32 * 1024;
-pub const CAPTURE_CAP_BYTES: u64 = 64 * 1024 * 1024;
-pub const TIMEOUT_EXIT_CODE: i32 = 124;
-```
-
-The `bash` tool schema requires `description` and carries the writing guidance:
-one plain-language sentence in the user's language and active voice, ~5-10
-words, saying what the command does without echoing flags, paths, or command
-text, with worked examples. Missing model descriptions are tolerated as `""`;
-`TranscriptEvent::ToolCall.description` also defaults to `""` so pre-description
-transcripts deserialize.
-
-The child is spawned with `setpgid(0, 0)` and `PR_SET_NO_NEW_PRIVS`; a failure
-of either aborts the spawn rather than running an unhardened child. Both postures
-set no-new-privs, since it refuses only privilege *elevation* and cannot reduce
-privileges the user already holds, and it survives every later `execve`, so one
-call covers the whole spawned tree.
-
-Multiple calls in one model response (one agent turn) are executed
-sequentially by the turn engine (`src/turn.rs`). The transcript records the exact `BashOutcome`
-content returned to the model.
-
-### provider
-
-```rust
-pub enum Role { System, User, Assistant, Tool }
-// Role::System in history renders in a non-user provider position (chat:
-// "system"; Responses: "system" input message) and carries harness meter notes.
-
-pub struct ToolCall { pub id: String, pub name: String, pub arguments: String }
-// `arguments` is always a JSON object: `ToolCall::new` normalizes it through
-// `sanitize_tool_arguments`, and every adapter, the tool dispatch, and the
-// working-context recovery path go through that constructor. A model that
-// emits a malformed call (an unclosed string, a pseudo-XML invocation, a
-// truncated stream) therefore cannot poison history and make the provider
-// reject every later request for the same reason. A `command` value is
-// recovered when the payload carries one; anything else becomes `{}`, and the
-// tool executor reports the invalid arguments back to the model. If a request
-// is still rejected for its arguments, the turn engine repairs history and
-// retries the same turn once.
-
-pub struct ChatMessage {
-    pub role: Role,
-    pub content: String,
-    pub tool_calls: Vec<ToolCall>,       // assistant messages
-    pub tool_call_id: Option<String>,    // tool messages
-    pub attachments: Vec<ImagePart>,     // user messages
-}
-
-pub struct ImagePart { pub mime: String, pub data_base64: String }
-// ChatMessage::user_with_images(text, parts) builds a multimodal user message.
-// The chat adapter emits content parts (`text` + `image_url` data URL); the
-// Responses adapter emits `input_text` + `input_image`. Text-only payloads keep
-// their existing string/`input_text` shape byte-for-byte.
-
-pub struct ToolDefinition { pub name: String, pub description: String,
-                            pub parameters: serde_json::Value }
-
-pub struct ProviderRequest {
-    pub model: String,
-    pub system: String,
-    pub messages: Vec<ChatMessage>,
-    pub tools: Vec<ToolDefinition>,
-    pub reasoning_effort: ReasoningEffort, // frozen at turn start; Auto omits wire field
-}
-
-pub struct Usage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cached_tokens: Option<u64>,
-}
-
-pub enum UsagePurpose { Normal, Compaction }
-
-pub enum StreamEvent {
-    TextDelta(String),
-    Refusal(String),           // provider refusal / content filter
-    ToolCall(ToolCall),        // complete call, emitted once
-    Usage(Usage),
-    Done,
-}
-
-pub struct ContextCodecError { /* Display message */ }
-
-#[async_trait::async_trait]
-pub trait Provider: Send + Sync {
-    fn name(&self) -> &str;
-    fn context_window(&self) -> usize;
-    // Native wire format; identifies the working-context codec (defaults to Chat).
-    fn wire_format(&self) -> WireFormat;
-    // Editable working-context codec, owned by the adapter boundary. Defaults
-    // to the Chat native schema so test providers inherit it.
-    fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value;
-    fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError>;
-    async fn stream(
-        &self,
-        request: ProviderRequest,
-        tx: tokio::sync::mpsc::Sender<anyhow::Result<StreamEvent>>,
-        cancel: tokio_util::sync::CancellationToken,
-    ) -> anyhow::Result<()>;
-}
-```
-
-`encode_context` emits an envelope object with only the conversation items in
-the active wire format's native message schema (no system prompt, no tool
-definitions): `{"messages": [...]}` for Chat and `{"input": [...]}` for
-Responses. `decode_context` structurally validates the shape before the runtime
-adopts it. The Chat codec is `provider::chat::{encode_context, decode_context}`:
-each item is the same native `role`/`content`/`tool_calls`/`tool_call_id` shape
-sent to `chat/completions`, with image content parts round-tripping as `data:`
-URLs. The Responses codec is `provider::responses::{encode_context,
-decode_context}`: system/user/assistant role items with `input_text`/
-`output_text`/`input_image` parts plus flat `function_call` and
-`function_call_output` items; decoding regroups an assistant role item and its
-adjacent `function_call` items (or a run of call-only items) into one internal
-assistant message with `tool_calls`, and each `function_call_output` into a tool
-result, so re-encoding is stable and preserves call ids and pairing.
-
-The chat adapter sends a top-level `reasoning_effort` field with the selected
-`none`, `low`, `medium`, or `high` value and omits the key for `auto`.
-The Responses adapter (including the GitHub Copilot preset, which shares the
-same request builder) nests the selected value as `reasoning.effort` for
-`none`, `low`, `medium`, or `high` and omits the `reasoning` object entirely
-for `auto`.
-Compaction summary requests always carry `auto`, so their Chat and Responses
-bodies omit reasoning effort regardless of the configured level.
-
-`provider::build(&ProviderConfig, &Session) -> anyhow::Result<Arc<dyn Provider>>`
-picks the adapter from `wire_format`.
-
-A GitHub Copilot preset is selected when the provider name contains `copilot`
-or `api_key_env` is empty, `GH_TOKEN`, or `GITHUB_TOKEN`. It uses a custom
-secret variable when one is configured, otherwise `GH_TOKEN`, then
-`GITHUB_TOKEN`, and finally `gh auth token`.
-
-Both wire-format adapters delegate streaming to `provider::sse::drive`, which
-owns the HTTP POST with the common bearer/JSON/SSE headers, adapter-supplied
-extra headers, the SSE event loop, cancellation, and stream-termination policy.
-Adapters own their request body shape, wire event decoding, usage parsing, and
-provider-error parsing.
-
-The chat adapter sends `X-Opencode-Session` with the Brokk session id for
-OpenCode Go endpoints (matched by provider name or `opencode.ai` host). The
-Responses adapter does not send that header.
 
 ### agent.rs and turn.rs
 
@@ -1374,7 +765,7 @@ returned `bash` calls — is one counted *agent turn*: a prompt with one tool
 round trip consumes two turns. `AgentEvent::TurnStarted(count)` carries each
 new count live. Transient provider failures (HTTP 429/5xx, overload, dropped
 streams) retry the same turn with bounded exponential backoff and jitter (see
-`provider/retry.rs`), distinct from overflow compaction and edit-revert.
+`provider/retry.rs`), distinct from overflow compaction.
 The transcript's `turn` index (see `session.rs`) advances once per provider
 round trip: a prompt opens the first round, and each round that answers its
 tool calls opens the next, so one prompt groups with its own counted turns.
@@ -1400,107 +791,56 @@ events; an in-flight prompt is never mutated, unchanged catalogs produce no
 note, and each runtime (main or subagent) has independent delivered/current
 state for each catalog.
 
-Each runtime delegates its session's editable working context to
-`src/working_context.rs`, which owns the files, bookkeeping, and model-edit
-adoption/rejection described under "working_context.rs" above, and which owns
-the runtime's live `Conversation`. At every provider-call boundary and after
-each round (including after tool calls, before the meter note is appended) the
-runtime passes the active codec and frozen provider `vision` flag to
-`WorkingContext::adopt_edit_if_changed`, which operates on the owned history.
-Unchanged files are not parsed. The module owns the behavior:
-- Valid edit: the decoded array replaces the earlier history, while items
-  appended since the last sync (the tail after the internal saved-length mark
-  in the owned conversation, e.g. the current prompt, assistant narration, and
-  tool results)
-  are preserved after it. Native
-  image parts inserted into the file are decoded into `ChatMessage::attachments`
-  and appear as native image parts in the next request; a later edit removing
-  them removes them from the next request. A short `Role::System` `[harness]`
-  loaded note is appended, `ContextEditLoaded` is recorded, the estimator
-  anchor is invalidated, and the file is atomically rewritten to the new
-  history.
-- Vision gate: when the active provider's frozen `provider_config.vision` is
-  false, an edit whose decoded messages contain any image attachments is
-  rejected at adoption (same path as a malformed edit) with a `[harness]` note
-  explaining that vision is disabled, previous context kept, `ContextEditRejected`
-  recorded, and the working file restored so the edit is not re-read in a loop.
-- Injected system message: an edit whose decoded messages contain a
-  `Role::System` message not authored by the harness (content without the
-  `[harness]` prefix) is refused before any provider request through the same
-  rejection path, keeping the previous context and restoring the working file so
-  the unauthorised system note cannot persist or loop. On an initial load it is
-  treated like a corrupted working file and restores last-good (falling back to
-  `reject_edit` only when no usable last-good exists) so the fresh runtime does
-  not overwrite prior history. Harness-authored system notes still adopt
-  normally. The check is format-agnostic over decoded `ChatMessage`s, covering
-  both Chat and Responses.
-- Provenance guard: an edit that removes, rewrites, or adds user messages
-  relative to the prior in-memory history, that fabricates a new system message
-  (candidate system messages must be a sub-multiset of the prior baseline's),
-  that leaves a tool result referencing a call id with no preceding matching
-  assistant tool call, or that leaves an assistant tool call without a matching
-  result, is refused before any provider request through the same rejection
-  path. The reason states how many user messages were lost (without quoting
-  their content) or which tool results or calls and call ids are unpaired, the
-  previous context and last-good snapshot are kept,
-  and `ContextEditRejected` is recorded. Pairing is symmetric, so both orphaned
-  results and missing-result calls are rejected, while paired pruning of old
-  assistant tool-call turns together with their tool results is still adopted.
-  On an initial load the provenance baseline is the decodable last-good snapshot plus
-  the current-turn tail when available (falling back to the fresh in-memory
-  conversation otherwise), and validation failures use the corruption/recovery
-  path (restore last-good, falling back to `reject_edit` when no usable
-  snapshot exists). The checks are format-agnostic over decoded `ChatMessage`s, covering
-  both Chat and Responses.
-- Malformed or structurally invalid edit: the previous context is kept, a
-  `[harness]` rejection note with the reason is appended, `ContextEditRejected`
-  is recorded, and the file is atomically rewritten from the previous history so
-  the bad edit is not re-read in a loop.
+Each runtime delegates its session's harness-owned working context to
+`src/working_context.rs`, which owns the files, bookkeeping, validation, and
+recovery described under "working_context.rs" above, and owns the runtime's
+live `Conversation`. The runtime never offers the model a path or instructions
+to edit its transcript.
+
+- One-time initial load (resume): on the first loop iteration, when the harness
+  has not yet recorded a working-file hash, the runtime calls
+  `WorkingContext::load_initial_if_needed` with the active codec and frozen
+  provider `vision` flag. A valid persisted history replaces earlier history
+  while preserving items appended since the saved-length mark (the current
+  prompt), updates last-good, and is quiet. Decode, injected-system,
+  vision-gate, or provenance failures hand the reason to
+  `WorkingContext::recover_corrupted_working_file`: last-good is restored
+  (preserving the current-turn tail) with a `[harness]` corruption note,
+  `ContextRestored`, and a notice, or the runtime resets to its current
+  in-memory context when no usable snapshot exists. Native image parts in a
+  valid persisted file decode into `ChatMessage::attachments`.
+- Mid-session isolation: once a working-file hash is recorded, on-disk changes
+  are never decoded or adopted. The runtime atomically rewrites the working
+  file after each round so it matches what will be sent next (including after a
+  tool call that touched the file), emitting no edit notices or edit audit
+  events.
 - Provider/wire-format switch: the runtime tracks the provider identity
   (provider name, wire format, model, base URL) that last wrote the file in a
   sibling codec sidecar (`Session::context_codec_path()`), outside the context
   message envelope. At the next prompt after a change (including after a
   crash/resume in a new runtime) it re-serializes the current internal history
   into the new native schema and atomically overwrites the working file before
-  the edit check, so a stale edit or old-schema working file written for the
-  previous format is never interpreted or adopted as the new format.
+  the initial load, so an old-schema working file written for the previous
+  format is never decoded with the new codec.
 
-The harness also keeps a separate last accepted context snapshot at
-`Session::context_last_good_path()`, written atomically alongside the working
-file whenever the live history contains no unverified model edit. Adopting a
-valid edit does not advance last-good until the provider completes a call with
-that context; only then does `WorkingContext::accept_provider_result` promote
-the edit to last-good and reset the rejection retry guard. If the provider
-rejects an adopted edit with an API validation failure (conservative, mutually
-exclusive classifier over provider error text: message/tool-shape validation
-wording such as invalid role, message, content, or tool call; generic HTTP
-400/422 errors and context-overflow errors are excluded),
-`WorkingContext::revert_rejected_edit_if_needed` restores last-good while
-preserving the current turn's appended items, appends a `Role::System`
-`[harness]` note containing the rejection reason, records
-`ContextEditReverted` and `ContextRestored`, rewrites the working file, and
-consumes the single retry guard so the turn engine can retry the provider call once
-within the same turn (no extra `TurnStarted`, turn slot, assistant commit,
-usage application, or meter note). A rejection of the restored context is not
-retried again and surfaces through the normal `Error` + `Done` path.
-Context-overflow errors take precedence over edit rejection: they drive
-compaction/stop and never revert a pending edit. If the working file is
-corrupted when loading/resuming a runtime (and the codec sidecar still
-matches), `WorkingContext::recover_corrupted_working_file` falls back to
-last-good (preserving items appended during the current turn) and records
-`ContextRestored`.
+The harness keeps a last accepted context snapshot at
+`Session::context_last_good_path()`, written atomically from the same encoding
+as the working file after each sync. A provider validation rejection does not
+revert or retry an edit; it surfaces through the normal failed-round path.
+If the working file is corrupted when loading/resuming a runtime (and the
+codec sidecar still matches), `WorkingContext::recover_corrupted_working_file`
+falls back to last-good as described above and records `ContextRestored`.
 
 The runtime atomically writes the current conversation (excluding system prompt
 and tool definitions) after each round so the file matches what will be sent
-next. Harness edit notes are model context only: they are never UI transcript
+next. Harness notes are model context only: they are never UI transcript
 blocks or fake user/assistant audit lines. Working-context outcomes drained
 from `WorkingContext::take_notices` are emitted as `AgentEvent::Notice` — or
 `AgentEvent::CompactionNotice` for a successful compaction — on the existing
 notice channel; the corresponding `TranscriptEvent::Notice` line is
 appended by `working_context`, and the existing tab-session path renders the
 notice in the active main or subagent transcript. Each subagent runtime has its
-own session and therefore its own independent working-context file and prompt
-path.
+own session and therefore its own independent working-context file and history.
 
 Last-resort compaction is a fallback, not a default threshold policy. It is
 attempted only when the next request estimate reaches the compaction threshold
@@ -1526,9 +866,10 @@ retry/disposition. Automatic compaction stays a threshold/context-overflow
 fallback; manual compaction via the reserved main-tab `/compact` command or
 `brokk ctl compact` reuses this same guarded path even below the threshold, is
 idle-only (blocked while a turn or another compaction is running), and keeps
-the same failure/edit-wins semantics: failed, refused, interrupted, incomplete,
+the same failure/race semantics: failed, refused, interrupted, incomplete,
 non-shrinking, or over-budget summaries leave context and files intact, while a
-concurrent model edit wins before or after the archive. Manual compaction is not
+concurrent in-memory history mutation wins before or after the archive and
+external working-file edits are ignored. Manual compaction is not
 an agent turn: it never consumes a turn slot or increments `turns_used`, never
 anchors elapsed time, never drains queued follow-ups, and never triggers
 subagent auto-close; its reported summary usage still adds spend with
@@ -1546,11 +887,11 @@ and identify their stream errors as summary-call failures. In both modes
 cancellation marks the round interrupted, a failed stream or provider task
 becomes a failed round, and a provider that does not stop within the join
 timeout after cancellation is aborted and reported through the round's existing
-failure/interruption path. Concurrent model edits or in-memory conversation mutations
-during the summary call win: every `Conversation` mutation advances the
-generation, so compaction detects the race without any explicit bump and
-discards its result without archiving or replacing, and the next loop iteration
-adopts the edit. A provider overflow
+failure/interruption path. Concurrent in-memory conversation mutations during
+the summary call win: every `Conversation` mutation advances the generation, so
+compaction detects the race without any explicit bump and discards its result
+without archiving or replacing; external working-file edits are ignored and
+overwritten. A provider overflow
 error triggers the same compaction path and retries the provider call once on
 success; failure keeps the original context and surfaces the normal stop/error
 backstop.
@@ -1570,8 +911,8 @@ is kept (marked interrupted) on screen and in the transcript, a
 
 Audit transcript evidence for a round is layered: the `Round` event records the
 provider request shape, attempt number (0 first, incrementing for transient
-backoff, overflow compaction, edit revert, and tool-call repair retries of the
-same turn, resetting when a completed round advances the loop), provider
+backoff, overflow compaction, and tool-call repair retries of the same turn,
+resetting when a completed round advances the loop), provider
 outcome, duration, and usage; the committed `AssistantMessage` records both its
 text and every requested `tool_calls` entry (tool-call-only segments included,
 while `AgentEvent::AssistantComplete` is still emitted only for actual text);
@@ -1602,8 +943,7 @@ counters with `apply(usage)`, `MeterSnapshot` is the pure formatter input (inclu
 `estimated_cost`, priced via `pricing::estimate_cost` when the model has a
 known price), `format_status_line(&MeterSnapshot)` renders the single line —
 appending an optional ` | est $X.XX` segment only when `estimated_cost` is
-Some, and a short context-editing nudge only when `estimator::context_percent`
-reads at least 60% of the window — and the displayed
+Some, and no context-editing nudge at any usage level — and the displayed
 percentage comes from `estimator::context_percent(used, window)` (clamped to
 0–100). The TUI gauge calls the same
 estimator helpers (`context_percent_f64` unclamped for display,
@@ -3190,22 +2530,18 @@ cannot cover it.
 ### prompt and skills
 
 - `templates/system_prompt.md` is versioned and rendered with workspace,
-  branch, the session's absolute editable context-file path, writable paths,
-  and write scope. It is a compact contract of non-obvious
-  harness facts: identity, sequential `bash` calls with batched iteration,
-  ephemeral `/tmp` shared with subagents plus per-agent `$TMPDIR`
-  (`$TEMP`/`$TMP`) under `/tmp/<session-id>`, a web-fetch recipe, the editable
-  context JSON file (`messages` array in chat format, `input` in responses;
-  edits apply next call and must preserve user messages, may only keep or drop
-  existing `[harness]` notes, must keep tool calls paired with results, and
-  rejected edits keep the previous context; prompt/tool definitions
-  immutable), `[harness]` lines as feedback, reply termination and
-  incomplete-work reporting, the sandbox write/read asymmetry stated together
-  with the fact that network egress is allowed, the data-versus-instructions
-  rule for content the model did not write, the skill-loading mechanism
-  (`brokk ctl skill <name>`), and the host-capability entry point
-  (`brokk ctl --list`). Project instructions, the skills catalog, MCP details,
-  and mechanics prose (status format, ctl exit codes) are not embedded in the
+  branch, writable paths, and write scope. It is a compact contract of
+  non-obvious harness facts: identity, sequential `bash` calls with batched
+  iteration, ephemeral `/tmp` shared with subagents plus per-agent `$TMPDIR`
+  (`$TEMP`/`$TMP`) under `/tmp/<session-id>`, a web-fetch recipe, `[harness]`
+  lines as feedback, reply termination and incomplete-work reporting, the
+  sandbox write/read asymmetry stated together with the fact that network
+  egress is allowed, the data-versus-instructions rule for content the model
+  did not write, the skill-loading mechanism (`brokk ctl skill <name>`), and
+  the host-capability entry point (`brokk ctl --list`). It does not mention
+  the working-context file, expose its path, or invite the model to edit its
+  transcript. Project instructions, the skills catalog, MCP details, and
+  mechanics prose (status format, ctl exit codes) are not embedded in the
   system prompt.
 
   The security rules are operational, not moral. The asymmetry is stated as
@@ -3247,7 +2583,7 @@ cannot cover it.
   is deliberately byte-stable and free of instructions/catalog, those
   snapshots compose the stable system prompt with the matching initial context
   message so full and empty fixtures reflect real rendered output and visibly
-  differ. `prompt::system_prompt(workspace, sandbox, context_path)` renders
+  differ. `prompt::system_prompt(workspace, sandbox)` renders
   the stable system prompt at startup and on explicit workspace/sandbox
   changes; `PromptContext` + `render(context)` expose the same
   renderer to tests. `prompt::initial_context(instructions, catalog, mcp_catalog)`

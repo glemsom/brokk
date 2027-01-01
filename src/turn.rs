@@ -24,8 +24,8 @@ pub(crate) use crate::provider::failure::LoopRetry;
 use crate::provider::failure::{self, RoundDisposition};
 use crate::provider::retry::{self, RetryPolicy};
 use crate::provider::{
-    is_provider_context_overflow, sanitize_tool_arguments, ChatMessage, ImagePart, Provider,
-    ProviderRequest, Role, ToolCall, Usage, UsagePurpose,
+    sanitize_tool_arguments, ChatMessage, ImagePart, Provider, ProviderRequest, Role, ToolCall,
+    Usage, UsagePurpose,
 };
 use crate::sandbox::Sandbox;
 use crate::session::{Session, TranscriptEvent, TranscriptToolCall, TranscriptUsage};
@@ -33,7 +33,7 @@ use crate::stream_collector::{
     collect_stream, CollectedStream, CollectorMode, RoundEnd, StreamSink,
 };
 use crate::working_context::{
-    CompactionBegin, CompactionOutcome, CompactionSummary, EditOutcome, WorkingContext,
+    CompactionBegin, CompactionOutcome, CompactionSummary, ContextLoadOutcome, WorkingContext,
 };
 
 /// The marker appended to a committed segment on the interruption path. The
@@ -181,7 +181,7 @@ impl RuntimeCore {
                             }
                             CompactionOutcome::EditWon { .. } => {
                                 let _ = tx.send(AgentEvent::Error(
-                                    "compaction aborted: a pending context edit won; original context kept"
+                                    "compaction aborted: context changed during compaction; original context kept"
                                         .to_string(),
                                 ));
                             }
@@ -267,7 +267,7 @@ pub(crate) struct AgentState {
     /// Latest MCP catalog section observed by this runtime, delivered at the
     /// next turn boundary only when it differs from the delivered one.
     current_mcp_catalog: String,
-    /// Editable working-context bookkeeping and its provider codec identity.
+    /// Harness-owned working-context bookkeeping and its provider codec identity.
     pub(crate) working: WorkingContext,
 }
 
@@ -290,15 +290,15 @@ impl AgentState {
         }
     }
 
-    fn adopt_context_edit_if_changed(
+    fn load_initial_context_if_needed(
         &mut self,
         session: &Session,
         provider: &dyn Provider,
         vision: bool,
     ) {
-        if let EditOutcome::Corrupted { reason } = self
+        if let ContextLoadOutcome::Corrupted { reason } = self
             .working
-            .adopt_edit_if_changed(session, provider, vision)
+            .load_initial_if_needed(session, provider, vision)
         {
             self.working
                 .recover_corrupted_working_file(session, provider, &reason);
@@ -514,10 +514,10 @@ impl TurnEngine {
         }
     }
 
-    fn adopt_context_edit_if_changed(&self, provider: &dyn Provider, vision: bool) {
+    fn load_initial_context_if_needed(&self, provider: &dyn Provider, vision: bool) {
         let notices = {
             let mut state = self.lock_state();
-            state.adopt_context_edit_if_changed(&self.params.session, provider, vision);
+            state.load_initial_context_if_needed(&self.params.session, provider, vision);
             state.working.take_notices()
         };
         self.emit_notices(notices);
@@ -526,8 +526,8 @@ impl TurnEngine {
     /// Heals malformed tool-call arguments in history after a provider rejected
     /// the request for them, returning whether anything changed.
     ///
-    /// An edit revert cannot help when the malformed call was never the model's
-    /// edit, so this runs after that path and repairs the call in place.
+    /// Malformed tool-call arguments in history are repaired in place so the
+    /// next attempt can succeed.
     fn repair_invalid_tool_calls(&self, provider: &dyn Provider) -> bool {
         let (repaired, history) = {
             let mut state = self.lock_state();
@@ -551,20 +551,6 @@ impl TurnEngine {
                 .replace_history(&self.params.session, provider, history);
         }
         true
-    }
-
-    fn revert_rejected_edit(&self, provider: &dyn Provider, error_message: &str) -> bool {
-        let (reverted, notices) = {
-            let mut state = self.lock_state();
-            let reverted = state.working.revert_rejected_edit_if_needed(
-                &self.params.session,
-                provider,
-                error_message,
-            );
-            (reverted, state.working.take_notices())
-        };
-        self.emit_notices(notices);
-        reverted
     }
 
     async fn run_turn(self, prompt: String, attachments: Vec<ImagePart>) {
@@ -632,7 +618,7 @@ impl TurnEngine {
 
         // A provider/wire-format switch invalidates the previous working file.
         // Re-serialize the current internal context into the new native schema
-        // and overwrite the file before the edit check so a stale edit from
+        // and overwrite the file before the initial load so a stale file from
         // the old schema is never interpreted as the new format.
         {
             let mut state = self.lock_state();
@@ -651,11 +637,11 @@ impl TurnEngine {
                 return Ok(());
             }
 
-            // Detect and adopt a model edit before building the next request,
-            // then write the current conversation so the working file matches
-            // what will be sent (including any prompt/note appended since the
-            // last turn).
-            self.adopt_context_edit_if_changed(provider.as_ref(), provider_config.vision);
+            // Load the persisted working context once at runtime start, then
+            // write the current conversation so the working file matches what
+            // will be sent (including any prompt/note appended since the last
+            // turn). On-disk edits after that first load are never adopted.
+            self.load_initial_context_if_needed(provider.as_ref(), provider_config.vision);
             self.lock_state()
                 .working
                 .sync(&self.params.session, provider.as_ref());
@@ -804,32 +790,18 @@ impl TurnEngine {
                                 }
                                 CompactionOutcome::Failed { reason, .. } => {
                                     tracing::warn!(%reason, "overflow-triggered compaction failed; keeping original context");
-                                    tried.mark_tried(true, false);
+                                    tried.mark_tried(false);
                                 }
                             }
                         }
-                        Some(failure::RecoveryAction::RevertEdit) => {
-                            if self.revert_rejected_edit(provider.as_ref(), message) {
-                                loop_state.retry = LoopRetry::EditReverted;
-                                break;
-                            }
-                            // Overflow errors never revert, so a planned
-                            // revert that reports no change must fall through
-                            // without re-planning.
-                            if is_provider_context_overflow(message) {
-                                break;
-                            }
-                            tried.mark_tried(true, false);
-                        }
-                        // A malformed tool call survives as invalid context
-                        // even after an edit revert, so the runtime heals
-                        // history itself before the next attempt.
+                        // The runtime heals malformed tool-call arguments in
+                        // history before retrying the same turn.
                         Some(failure::RecoveryAction::RepairToolCalls) => {
                             if self.repair_invalid_tool_calls(provider.as_ref()) {
                                 loop_state.retry = LoopRetry::InvalidToolCallsRepaired;
                                 break;
                             }
-                            tried.mark_tried(true, true);
+                            tried.mark_tried(true);
                         }
                         // The planned delay carries no jitter; the actual
                         // sleep delay is drawn here so the plan stays pure.
@@ -875,7 +847,6 @@ impl TurnEngine {
                         usage,
                         end,
                         context_window,
-                        vision: provider_config.vision,
                     },
                 )
                 .await
@@ -910,7 +881,6 @@ impl TurnEngine {
             usage,
             end,
             context_window,
-            vision,
         } = work;
         let has_calls = !calls.is_empty();
         match &end {
@@ -928,17 +898,6 @@ impl TurnEngine {
         }
 
         self.lock_state().apply_round_usage(usage, model);
-
-        // A provider that completed accepted whatever context was sent,
-        // including a pending model edit. Advance last-good now (before any
-        // tool call can adopt another unverified edit) and reset the rejection
-        // retry guard.
-        if matches!(&end, RoundEnd::Completed) {
-            let mut state = self.lock_state();
-            state
-                .working
-                .accept_provider_result(&self.params.session, provider);
-        }
 
         let disposition = failure::plan_round_disposition(&end, has_calls);
         // The planner cannot run tool calls; a call error fails the round even
@@ -968,9 +927,6 @@ impl TurnEngine {
             Ok(disposition)
         };
 
-        // A tool call may have edited the working-context file. Detect it
-        // before the harness rewrites the file with the meter note below.
-        self.adopt_context_edit_if_changed(provider, vision);
         {
             let system = self.system_prompt_string();
             let mut state = self.lock_state();
@@ -1010,8 +966,8 @@ impl TurnEngine {
     async fn run_tool_call(&self, mut call: ToolCall) -> Result<(), String> {
         let call_id = call.id.clone();
         // History only ever holds verified arguments, but a call can reach here
-        // without passing the boundary (a resumed session, a hand-edited
-        // working file), so it is normalized before dispatch.
+        // without passing the boundary (a resumed session, a persisted working
+        // file), so it is normalized before dispatch.
         let call = ToolCall::new(call.id, call.name, std::mem::take(&mut call.arguments));
         let parsed = parse_bash_call(&call.arguments);
 
@@ -1266,11 +1222,10 @@ async fn run_compaction(
 ) -> CompactionOutcome {
     let begin = {
         let state = lock_agent_state(state);
-        state.working.begin_compaction(session)
+        state.working.begin_compaction()
     };
     let job = match begin {
         CompactionBegin::Ready(job) => job,
-        CompactionBegin::EditWon => return CompactionOutcome::EditWon { usage: None },
         CompactionBegin::Failed(reason) => {
             return CompactionOutcome::Failed {
                 reason,
@@ -1315,7 +1270,6 @@ struct RoundWork<'a> {
     usage: Option<Usage>,
     end: RoundEnd,
     context_window: usize,
-    vision: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -1827,14 +1781,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turn_engine_adopts_and_rejects_model_edits_while_preserving_tail() {
+    async fn turn_engine_ignores_external_working_file_edits_and_rewrites_the_file() {
         let fixture = Fixture::new();
         let baseline = vec![
             ChatMessage::text(Role::User, "initial question"),
             ChatMessage::text(Role::Assistant, "initial answer"),
         ];
         let state = Arc::new(Mutex::new(state_with(Conversation::from_messages(
-            baseline,
+            baseline.clone(),
         ))));
         let sync_codec = ScriptedProvider::new(Vec::new());
         let provider_config = fixture.config.read().unwrap().provider.clone();
@@ -1847,72 +1801,61 @@ mod tests {
             );
         }
 
-        let adopted_edit = vec![
+        let external_edit = vec![
             ChatMessage::text(Role::User, "initial question"),
-            ChatMessage::text(Role::Assistant, "initial answer"),
             ChatMessage::text(Role::Assistant, "edited answer"),
         ];
         std::fs::write(
             fixture.session.context_path(),
-            crate::working_context::encode_context_bytes(&sync_codec, &adopted_edit),
+            crate::working_context::encode_context_bytes(&sync_codec, &external_edit),
         )
         .unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
-            StreamEvent::TextDelta("adopted reply".to_string()),
+            StreamEvent::TextDelta("reply".to_string()),
             StreamEvent::Done,
         ]]));
-        let adopt_requests = provider.clone();
+        let recorded = provider.clone();
         let provider: Arc<dyn Provider> = provider;
         let factory: ProviderFactory = Arc::new(move |_, _| Ok(provider.clone()));
         let (engine, _events) = fixture.engine(state.clone(), factory);
         engine.run_turn("follow up".to_string(), Vec::new()).await;
 
         let history = state.lock().unwrap().working.conversation().snapshot();
-        let edited_pos = history
-            .iter()
-            .position(|message| message.content == "edited answer")
-            .expect("adopted model edit");
-        let follow_up_pos = history
-            .iter()
-            .position(|message| message.content == "follow up")
-            .expect("prompt appended after last sync");
         assert!(
-            edited_pos < follow_up_pos,
-            "adopted edit keeps the tail after it"
+            !history
+                .iter()
+                .any(|message| message.content == "edited answer"),
+            "external working-file edits must not change model context"
         );
-        assert!(history
-            .iter()
-            .any(|message| message.content.contains("context edit loaded")));
-        assert!(history
-            .iter()
-            .any(|message| message.content == "adopted reply"));
+        assert!(history.iter().any(|message| message.content == "follow up"));
+        assert!(history.iter().any(|message| message.content == "reply"));
         {
-            let requests = adopt_requests
+            let requests = recorded
                 .requests
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert_eq!(requests.len(), 1);
-            assert!(requests[0]
+            assert!(!requests[0]
                 .messages
                 .iter()
                 .any(|message| message.content == "edited answer"));
-            assert!(requests[0]
+            assert!(!requests[0]
                 .messages
                 .iter()
-                .any(|message| message.content == "follow up"));
+                .any(|message| message.content.contains("context edit")));
         }
 
-        let rejected_edit = vec![ChatMessage::text(Role::Assistant, "smuggled rewrite")];
+        let smuggled = vec![ChatMessage::text(Role::Assistant, "smuggled rewrite")];
         std::fs::write(
             fixture.session.context_path(),
-            crate::working_context::encode_context_bytes(&sync_codec, &rejected_edit),
+            crate::working_context::encode_context_bytes(&sync_codec, &smuggled),
         )
         .unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
-            StreamEvent::TextDelta("reply after rejection".to_string()),
+            StreamEvent::TextDelta("second reply".to_string()),
             StreamEvent::Done,
         ]]));
-        let reject_requests = provider.clone();
+        let recorded = provider.clone();
         let provider: Arc<dyn Provider> = provider;
         let factory: ProviderFactory = Arc::new(move |_, _| Ok(provider.clone()));
         let (engine, _events) = fixture.engine(state.clone(), factory);
@@ -1924,43 +1867,37 @@ mod tests {
         assert!(!history
             .iter()
             .any(|message| message.content == "smuggled rewrite"));
-        let second_prompt_pos = history
+        assert!(!history
             .iter()
-            .position(|message| message.content == "second follow up")
-            .expect("second prompt preserved");
-        let rejected_note_pos = history
+            .any(|message| message.content.contains("context edit rejected")));
+        assert!(history
             .iter()
-            .position(|message| message.content.contains("context edit rejected"))
-            .expect("rejection note");
-        assert!(
-            second_prompt_pos < rejected_note_pos,
-            "the current-turn tail stays ahead of the rejection note"
+            .any(|message| message.content == "second follow up"));
+        assert!(history
+            .iter()
+            .any(|message| message.content == "second reply"));
+        let requests = recorded
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0]
+            .messages
+            .iter()
+            .any(|message| message.content == "smuggled rewrite"));
+        assert_eq!(
+            state.lock().unwrap().working.conversation().snapshot(),
+            fixture
+                .session
+                .context_path()
+                .exists()
+                .then(|| crate::provider::chat::decode_context(
+                    &std::fs::read(fixture.session.context_path()).unwrap()
+                )
+                .unwrap())
+                .unwrap(),
+            "the harness rewrites the working file to match its owned context"
         );
-        assert!(history
-            .iter()
-            .any(|message| message.content == "edited answer"));
-        assert!(history
-            .iter()
-            .any(|message| message.content == "reply after rejection"));
-        {
-            let requests = reject_requests
-                .requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            assert_eq!(requests.len(), 1);
-            assert!(requests[0]
-                .messages
-                .iter()
-                .any(|message| message.content == "second follow up"));
-            assert!(requests[0]
-                .messages
-                .iter()
-                .any(|message| message.content.contains("context edit rejected")));
-            assert!(!requests[0]
-                .messages
-                .iter()
-                .any(|message| message.content == "smuggled rewrite"));
-        }
     }
 
     #[test]
@@ -1969,7 +1906,7 @@ mod tests {
         assert!(!loop_state.same_turn());
         assert!(!loop_state.threshold_compaction_tried);
 
-        loop_state.retry = LoopRetry::EditReverted;
+        loop_state.retry = LoopRetry::InvalidToolCallsRepaired;
         assert!(loop_state.same_turn());
         loop_state.retry = LoopRetry::OverflowCompacted;
         assert!(loop_state.same_turn());
@@ -2048,11 +1985,10 @@ mod tests {
     }
 
     #[test]
-    fn adopting_a_model_edit_invalidates_the_context_estimate_anchor() {
+    fn initial_context_load_invalidates_the_context_estimate_anchor() {
         let fixture = Fixture::new();
         let mut state = state_with(Conversation::new("old"));
         let provider = ChatProvider;
-        state.working.sync(&fixture.session, &provider);
         // A zero-token anchor over the single-message history: the anchored
         // estimate is 0, so anything above it means the anchor is gone.
         state.working.anchor_round_usage(&Usage::default());
@@ -2064,12 +2000,12 @@ mod tests {
         )
         .unwrap();
 
-        state.adopt_context_edit_if_changed(&fixture.session, &provider, true);
+        state.load_initial_context_if_needed(&fixture.session, &provider, true);
 
         assert_eq!(
             state.working.context_estimate("ignored"),
             context_estimate(state.working.conversation().messages(), "ignored", None),
-            "an adopted edit invalidates the anchor"
+            "an initial load invalidates the anchor"
         );
         assert!(state
             .working

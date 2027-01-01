@@ -825,7 +825,7 @@ fn run(cli: Cli) -> ExitCode {
     // prompt was rendered from.
     let instructions = instructions::load(&workspace, &config.instructions);
     let config = Arc::new(RwLock::new(config));
-    let system_prompt = brokk::prompt::system_prompt(&workspace, &sandbox, &session.context_path());
+    let system_prompt = brokk::prompt::system_prompt(&workspace, &sandbox);
     let provider_factory: brokk::agent::ProviderFactory = Arc::new(brokk::provider::build);
     let (subagent_tx, subagent_rx) = tokio::sync::mpsc::unbounded_channel();
     let manager = Arc::new(SubagentManager::new(SubagentManagerParams {

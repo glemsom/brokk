@@ -10,8 +10,9 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
   control, image attachments, and optional Kitty/Ghostty pixel chrome.
 - **Sandboxed shell** with a fixed base environment, writable workspace and
   session temp, and opt-in SSH-agent and Secret Service keyring forwarding.
-- **Editable working context** so the model can prune failed tool calls and dead
-  ends, with validation and last-good recovery.
+- **Harness-owned working context** written after each round, with validation,
+  last-good recovery, and archive snapshots; the model never edits its own
+  transcript.
 - **Escape hatch** (`brokk ctl`) for host-side actions such as opening a file,
   subagents, skill activation, and manual compaction.
 - **MCP bridge** (`brokk mcp`) for calling configured stdio and streamable-HTTP MCP servers from the
@@ -282,24 +283,23 @@ by probed terminal capabilities rather than settings.
 
 ## Working context and compaction
 
-Each session keeps an editable JSON working-context file at
+Each session keeps a harness-owned JSON working-context file at
 `<session>/context.json` in the active wire format (a `messages` array in chat
-format, `input` in responses). The model can edit it to keep the next turn
-focused, for example by dropping failed calls and dead ends; edits apply to the
-next request. Brokk validates every edit before the next provider request:
+format, `input` in responses). Brokk writes it after each round so it matches
+the context sent to the provider. The model is not given its path and is not
+asked to manage its transcript; editing `context.json` on disk while a runtime
+is active does not change the model's context and is overwritten on the next
+sync.
 
-- Valid edits replace earlier history while preserving items appended since the
-  last sync, keep user messages unchanged (none removed, rewritten, or added),
-  keep or drop existing `[harness]` system notes without adding new system
-  messages, prune assistant tool calls only together with their results, and
-  archive the replaced history before adopting.
-- Malformed, vision-disallowed, injected-system, or provenance-violating edits
-  — including unpaired tool calls or results — are rejected: previous context
-  is kept and the working file is rewritten so the bad edit is not re-read.
-- A provider rejection of an adopted edit restores the last-good snapshot and
-  retries once.
-- If a corrupted working file is found on resume, Brokk restores last-good
-  while preserving the current turn's appended items.
+On resume, Brokk loads and validates the persisted working-context file once,
+preserving the current prompt:
+- A valid persisted history replaces the fresh in-memory history. User
+  messages, harness-authored `[harness]` system notes, vision rules, and
+  symmetric tool-call/result pairing are validated before adoption.
+- If the working file is malformed or violates those rules, Brokk restores the
+  last-good snapshot while preserving items appended during the current turn.
+  Without a usable snapshot it resets to the current in-memory context and
+  rewrites the files.
 
 A last-good snapshot is kept beside the working file, and a codec identity
 sidecar tracks the provider/model/wire format so switching providers or
@@ -558,7 +558,7 @@ workspace server row.
   - `transcript.jsonl` — append-only audit transcript; every event carries a
     `turn` index, so one user message and everything it triggered (tool calls,
     results, assistant text) group under the same index: `jq 'select(.turn==N)'`.
-  - `context.json` — editable working context.
+  - `context.json` — harness-owned working context (not model-editable).
   - `context.last-good.json`, `context.codec.json`, `context.archive-<id>.json`
     — recovery and codec artifacts.
   - `attachments/` — normalized uploaded images.

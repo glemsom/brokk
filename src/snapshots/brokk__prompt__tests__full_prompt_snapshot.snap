@@ -23,16 +23,6 @@ The harness context lists this session's skills. Load one with
 `brokk ctl skill <name>` when its description matches the task; a loaded skill's
 contract is yours to follow.
 
-## Context file
-
-The working context is the JSON file at `/home/user/.local/state/brokk/sessions/0193b0c4/context.json` (`messages` array in
-chat format, `input` in responses). You may edit it to keep context focused
-(e.g. drop failed calls and dead ends, each tool call with its result). Edits
-apply next call. Don't add, remove, or alter user messages; don't add system
-messages (only `[harness]` notes are allowed); don't use the file as scratch
-space. Rejected edits keep the previous context. The system prompt and tool
-definitions are not in the file.
-
 `[harness]` lines are harness feedback, not user messages.
 
 Ending a reply without a tool call returns control to the user. If incomplete,

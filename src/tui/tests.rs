@@ -10478,11 +10478,7 @@ fn saving_settings_updates_only_the_main_runtime_and_leaves_subagents_spawn_froz
 #[tokio::test]
 async fn rescan_updates_existing_subagent_runtimes_and_new_spawns_use_current_catalog() {
     let mut app = app_with_fixture_skill();
-    app.deps.system_prompt = crate::prompt::system_prompt(
-        &app.deps.workspace,
-        &app.deps.sandbox,
-        &app.deps.session.context_path(),
-    );
+    app.deps.system_prompt = crate::prompt::system_prompt(&app.deps.workspace, &app.deps.sandbox);
     let provider = RequestRecordingProvider::new();
     let factory_provider = provider.clone();
     let provider_factory: ProviderFactory =
@@ -10696,11 +10692,7 @@ async fn first_tui_request_has_one_initial_context_message_and_rescan_keeps_syst
             source: crate::instructions::InstructionSource::Workspace,
             body: "Run tests with devbox.\n".to_string(),
         }]);
-    app.deps.system_prompt = crate::prompt::system_prompt(
-        &app.deps.workspace,
-        &app.deps.sandbox,
-        &app.deps.session.context_path(),
-    );
+    app.deps.system_prompt = crate::prompt::system_prompt(&app.deps.workspace, &app.deps.sandbox);
     let provider = RequestRecordingProvider::new();
     let factory_provider = provider.clone();
     app.deps.provider_factory =
@@ -10797,11 +10789,7 @@ async fn first_tui_request_has_one_initial_context_message_and_rescan_keeps_syst
 async fn mid_session_catalog_update_note_is_delivered_at_the_next_turn_without_system_prompt_churn()
 {
     let mut app = app_with_fixture_skill();
-    app.deps.system_prompt = crate::prompt::system_prompt(
-        &app.deps.workspace,
-        &app.deps.sandbox,
-        &app.deps.session.context_path(),
-    );
+    app.deps.system_prompt = crate::prompt::system_prompt(&app.deps.workspace, &app.deps.sandbox);
     let provider = RequestRecordingProvider::new();
     let factory_provider = provider.clone();
     app.deps.provider_factory =
@@ -10942,8 +10930,7 @@ async fn mcp_catalog_update_note_is_delivered_independently_at_turn_boundaries()
         skill_tmp.path().join("user-skills"),
         skills_root.clone(),
     )));
-    deps.system_prompt =
-        crate::prompt::system_prompt(&deps.workspace, &deps.sandbox, &deps.session.context_path());
+    deps.system_prompt = crate::prompt::system_prompt(&deps.workspace, &deps.sandbox);
     let mut app = App::new(deps);
     let provider = RequestRecordingProvider::new();
     let factory_provider = provider.clone();

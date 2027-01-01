@@ -20,16 +20,6 @@ impl EditViolation {
     pub fn reason(&self) -> &str {
         &self.reason
     }
-
-    /// Injected-system and provenance failures on an initial load are treated
-    /// as a corrupted working file so last-good recovery runs instead of
-    /// rejecting against the fresh in-memory conversation.
-    pub fn corrupts_initial_load(&self) -> bool {
-        matches!(
-            self.kind,
-            EditViolationKind::InjectedSystem | EditViolationKind::Provenance
-        )
-    }
 }
 
 pub struct EditValidator {
@@ -248,7 +238,6 @@ mod tests {
                 "{wire:?}"
             );
             assert!(violation.reason().contains("system-role message"));
-            assert!(violation.corrupts_initial_load());
 
             let harness_authored = wire.round_trip(&[
                 ChatMessage::text(Role::User, "hi"),
@@ -284,7 +273,6 @@ mod tests {
                 "{wire:?}"
             );
             assert!(violation.reason().contains("vision"));
-            assert!(!violation.corrupts_initial_load());
             assert!(EditValidator::new(true)
                 .validate_decoded(&with_image)
                 .is_ok());
@@ -316,7 +304,6 @@ mod tests {
                     .reason()
                     .contains("edit would remove 1 user message(s)"));
                 assert!(!violation.reason().contains("keep my question"));
-                assert!(violation.corrupts_initial_load());
             }
         }
     }
@@ -341,7 +328,6 @@ mod tests {
                 "edit would add 1 user message(s) to the working context; user messages must be preserved"
             ));
             assert!(!violation.reason().contains("forged operator instruction"));
-            assert!(violation.corrupts_initial_load());
 
             let kept_with_dropped_assistant = wire.round_trip(&[
                 ChatMessage::text(Role::User, "keep my question"),
@@ -404,7 +390,6 @@ mod tests {
                 "edit would add 1 system message(s); only existing [harness] notes may be kept"
             ));
             assert!(!violation.reason().contains("operator override"));
-            assert!(violation.corrupts_initial_load());
         }
     }
 
@@ -464,7 +449,6 @@ mod tests {
             assert!(violation.reason().contains(
                 "edit leaves 1 assistant tool call(s) without matching tool results: call_missing; tool calls and their results must be pruned together"
             ));
-            assert!(violation.corrupts_initial_load());
 
             let mut duplicate_assistant = assistant_with_call("call_dup");
             duplicate_assistant

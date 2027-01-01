@@ -1951,11 +1951,8 @@ impl App {
         }
         // Rebuild only from workspace/sandbox: the stable system
         // prompt never embeds project instructions or the skills catalog.
-        self.deps.system_prompt = crate::prompt::system_prompt(
-            &self.deps.workspace,
-            &self.deps.sandbox,
-            &self.deps.session.context_path(),
-        );
+        self.deps.system_prompt =
+            crate::prompt::system_prompt(&self.deps.workspace, &self.deps.sandbox);
 
         if let Some(main) = self.tabs.main_mut() {
             if let Some(runtime) = main.session_mut().runtime_mut() {

@@ -70,3 +70,11 @@ do not exist inside the bubblewrap sandbox, while `config`, `known_hosts`, and
 because a private key is a credential — possession is identity — and agent
 forwarding is the only path to key material, as a signing oracle that never
 exposes key bytes. `sandbox.hide_ssh_keys` (default `true`) disables it.
+
+## Working context
+
+The harness-owned, derived view of the conversation sent to the provider for
+one runtime, persisted as `context.json` in the session directory in the active
+wire format. Brokk writes and reserializes it and recovers it from last-good on
+corruption; the model never edits it, and the append-only audit transcript
+remains the record of the actual conversation.

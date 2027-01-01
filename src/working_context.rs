@@ -7,10 +7,7 @@ use crate::conversation::Conversation;
 use crate::edit_validation::EditValidator;
 use crate::estimator::{context_estimate, estimate_messages_tokens};
 use crate::meter::HARNESS_PREFIX;
-use crate::provider::{
-    is_provider_context_overflow, is_provider_context_rejection, ChatMessage, ContextCodecError,
-    ImagePart, Provider, ToolCall, Usage,
-};
+use crate::provider::{ChatMessage, ContextCodecError, ImagePart, Provider, ToolCall, Usage};
 use crate::session::{Session, TranscriptEvent};
 
 /// Prefix of the user-facing compaction notice.
@@ -46,20 +43,14 @@ impl<T: Provider + ?Sized> ContextCodec for T {
     }
 }
 
-/// Working-file bytes that differ from the harness's last known hash.
-#[derive(Debug)]
-pub struct ChangedWorkingFile {
-    pub bytes: Vec<u8>,
-    /// True when the harness had not yet recorded any working-file hash.
-    pub initial_load: bool,
-}
-
+/// Outcome of the one-time initial load of a persisted working-context file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EditOutcome {
+pub enum ContextLoadOutcome {
+    /// No unseen persisted file was available (fresh session or already loaded).
     Unchanged,
-    Adopted,
-    Rejected,
-    /// Initial load failed to decode; the caller may recover from last-good.
+    Loaded,
+    /// The persisted file failed to decode or validate; the caller may recover
+    /// from last-good.
     Corrupted {
         reason: String,
     },
@@ -81,7 +72,6 @@ pub struct CompactionSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompactionBegin {
     Ready(CompactionJob),
-    EditWon,
     Failed(String),
 }
 
@@ -92,7 +82,6 @@ pub struct CompactionJob {
     plan: compaction::CompactionPlan,
     summary_input: String,
     generation_before: u64,
-    file_hash_before: Option<u64>,
 }
 
 impl CompactionJob {
@@ -135,15 +124,12 @@ struct CodecIdentity {
     base_url: String,
 }
 
-/// Bookkeeping that travels with the editable working-context files.
+/// Bookkeeping that travels with the harness-owned working-context files.
 #[derive(Debug)]
 pub struct WorkingContext {
     file_hash: Option<u64>,
     saved_len: usize,
     last_good_len: usize,
-    edit_pending: bool,
-    preserved_tail: Vec<ChatMessage>,
-    rejection_retried: bool,
     codec_identity: Option<CodecIdentity>,
     conversation: Conversation,
     pending_notices: Vec<AgentEvent>,
@@ -153,17 +139,6 @@ pub struct WorkingContext {
     usage_anchor: Option<(u64, usize)>,
 }
 
-/// Which recovery path is restoring the last-good working-context snapshot.
-#[derive(Debug, Clone, Copy)]
-enum RestoreCause<'a> {
-    /// The provider rejected an adopted model edit; preserve the current turn
-    /// tail captured when that edit was adopted and record the retry guard.
-    ProviderRejectedEdit(&'a str),
-    /// The working file was corrupted while loading/resuming; preserve items
-    /// appended during this runtime's current turn.
-    CorruptedWorkingFile(&'a str),
-}
-
 impl WorkingContext {
     pub fn new(conversation: Conversation) -> Self {
         let saved_len = conversation.len();
@@ -171,9 +146,6 @@ impl WorkingContext {
             file_hash: None,
             saved_len,
             last_good_len: 0,
-            edit_pending: false,
-            preserved_tail: Vec::new(),
-            rejection_retried: false,
             codec_identity: None,
             conversation,
             pending_notices: Vec::new(),
@@ -226,8 +198,8 @@ impl WorkingContext {
             .commit_assistant_segment(content, tool_calls);
     }
 
-    /// Replaces the conversation with a corrected copy of it, keeping the
-    /// pending-edit bookkeeping and rewriting the context files.
+    /// Replaces the conversation with a corrected copy of it and rewrites the
+    /// context files.
     pub fn replace_history<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
@@ -258,40 +230,7 @@ impl WorkingContext {
         self.pending_notices.push(kind(message));
     }
 
-    /// Clears pending-edit recovery bookkeeping so the next sync can advance
-    /// last-good from the current history (used after compaction).
-    fn clear_edit_pending(&mut self) {
-        self.edit_pending = false;
-        self.preserved_tail.clear();
-        self.rejection_retried = false;
-    }
-
-    fn mark_edit_adopted(&mut self, preserved_tail: Vec<ChatMessage>) {
-        self.edit_pending = true;
-        self.preserved_tail = preserved_tail;
-        self.rejection_retried = false;
-    }
-
-    /// Records a completed provider call. Resets the rejection retry guard and
-    /// promotes a pending edit to last-good. Returns true when a pending edit
-    /// was promoted.
-    pub fn accept_provider_result<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        codec: &C,
-    ) -> bool {
-        self.rejection_retried = false;
-        if self.edit_pending {
-            self.edit_pending = false;
-            self.preserved_tail.clear();
-            self.write_last_good(session, codec);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Re-serializes before any edit check can decode a stale-schema file.
+    /// Re-serializes before any initial load can decode a stale-schema file.
     pub fn reserialize_if_codec_changed<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
@@ -317,12 +256,7 @@ impl WorkingContext {
         if stored.as_ref() == Some(&identity) {
             return false;
         }
-        let outcome = write_context_files(
-            session,
-            codec,
-            self.conversation.messages(),
-            !self.edit_pending,
-        );
+        let outcome = write_context_files(session, codec, self.conversation.messages());
         if outcome.working_hash.is_some() {
             self.codec_identity = Some(identity.clone());
             write_codec_identity(session, &identity);
@@ -341,139 +275,61 @@ impl WorkingContext {
         }
     }
 
-    /// Writes the current history to the last-good snapshot without touching
-    /// the live working-file hash/length bookkeeping.
-    fn write_last_good<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C) {
-        let history_len = self.conversation.len();
-        if write_last_good_only(session, codec, self.conversation.messages()) {
-            self.last_good_len = history_len;
-        }
-    }
-
-    /// Unchanged files are never decoded.
-    pub fn adopt_edit_if_changed<C: ContextCodec + ?Sized>(
+    /// Loads the persisted working context once at the start of a runtime.
+    ///
+    /// Only the first call can read the working file; once the harness records
+    /// a working-file hash, later on-disk changes are ignored and overwritten by
+    /// [`WorkingContext::sync`]. A valid persisted history is adopted quietly
+    /// while preserving items appended since the saved-length mark (the current
+    /// turn's prompt). Decode or validation failures return
+    /// [`ContextLoadOutcome::Corrupted`] without mutating history.
+    pub fn load_initial_if_needed<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
         codec: &C,
         vision: bool,
-    ) -> EditOutcome {
-        let Some(ChangedWorkingFile {
-            bytes,
-            initial_load,
-        }) = self.read_changed_file(session)
-        else {
-            return EditOutcome::Unchanged;
+    ) -> ContextLoadOutcome {
+        if self.file_hash.is_some() {
+            return ContextLoadOutcome::Unchanged;
+        }
+        let Some(bytes) = self.read_unseen_working_file(session) else {
+            return ContextLoadOutcome::Unchanged;
         };
 
         let decoded = codec
             .decode_context(&bytes)
             .map_err(|error| error.message().to_string());
-        // Hoisted out of the decision core: the pure planner needs the
-        // persisted baseline as an already-read value on initial load. The
-        // trade-off: on a working file that fails to decode or validate, the
-        // last-good file is now read anyway, so its "last-good context file
-        // is invalid" warn can fire where the old code skipped it.
-        let persisted_baseline = if initial_load {
-            read_decodable_last_good(session, codec)
-        } else {
-            None
-        };
-
-        let plan = plan_edit_adoption(EditAdoptionInputs {
+        let persisted_baseline = read_decodable_last_good(session, codec);
+        let plan = plan_initial_load(InitialLoadInputs {
             decoded,
-            initial_load,
             history: self.conversation.messages(),
             saved_len: self.saved_len,
-            last_good_len: self.last_good_len,
             persisted_baseline: persisted_baseline.as_deref(),
-            edit_pending: self.edit_pending,
-            preserved_tail: &self.preserved_tail,
             vision,
         });
 
         match plan {
-            EditAdoptionPlan::Adopt {
-                prior,
-                new_history,
-                recovery_tail,
-                loaded,
-                rewritten_before,
-            } => {
-                if let Err(error) = write_archive(session, &prior, codec) {
-                    let reason = format!("failed to archive prior context: {error}");
-                    if initial_load {
-                        return EditOutcome::Corrupted { reason };
-                    }
-                    self.reject_edit(session, codec, &reason);
-                    return EditOutcome::Rejected;
-                }
+            InitialLoadPlan::Load { new_history } => {
                 self.conversation.replace_history(new_history);
                 self.usage_anchor = None;
-                self.mark_edit_adopted(recovery_tail);
-                session.record_or_warn(&TranscriptEvent::context_edit_loaded(loaded));
-                let notice =
-                    format!("working context rewritten: {rewritten_before} -> {loaded} messages");
-                self.record_notice(session, notice);
                 self.sync(session, codec);
-                EditOutcome::Adopted
+                ContextLoadOutcome::Loaded
             }
-            EditAdoptionPlan::Reject { reason } => {
-                self.reject_edit(session, codec, &reason);
-                EditOutcome::Rejected
-            }
-            EditAdoptionPlan::Corrupt { reason } => EditOutcome::Corrupted { reason },
+            InitialLoadPlan::Corrupt { reason } => ContextLoadOutcome::Corrupted { reason },
         }
     }
 
-    /// Rewrites the working file so the rejected edit is not re-read.
-    pub fn reject_edit<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        codec: &C,
-        reason: &str,
-    ) {
-        self.conversation.append_system_note(format!(
-            "{HARNESS_PREFIX} context edit rejected: {reason}; previous context kept"
-        ));
-        session.record_or_warn(&TranscriptEvent::context_edit_rejected(reason));
-        self.usage_anchor = None;
-        let notice = format!("working context rewrite refused: {reason}");
-        self.record_notice(session, notice);
-        self.sync(session, codec);
-    }
-
-    /// Reverts a pending model edit when the provider rejected the edited
-    /// context and the single retry guard has not been consumed. Context
-    /// overflow and unrelated bad requests never revert.
-    pub fn revert_rejected_edit_if_needed<C: ContextCodec + ?Sized>(
-        &mut self,
-        session: &Session,
-        codec: &C,
-        error_message: &str,
-    ) -> bool {
-        if is_provider_context_overflow(error_message)
-            || !is_provider_context_rejection(error_message)
-            || !self.edit_pending
-            || self.rejection_retried
-        {
-            return false;
-        }
-        self.restore_last_good(
-            session,
-            codec,
-            RestoreCause::ProviderRejectedEdit(error_message),
-        )
-    }
-
-    /// Falls back to `reject_edit` when no usable last-good snapshot exists.
+    /// Restores last-good after a corrupted persisted working file, keeping the
+    /// current-turn tail. Falls back to the current in-memory context when no
+    /// usable last-good snapshot exists.
     pub fn recover_corrupted_working_file<C: ContextCodec + ?Sized>(
         &mut self,
         session: &Session,
         codec: &C,
         reason: &str,
     ) {
-        if !self.restore_last_good(session, codec, RestoreCause::CorruptedWorkingFile(reason)) {
-            self.reject_edit(session, codec, reason);
+        if !self.restore_last_good(session, codec, reason) {
+            self.reset_after_corruption(session, codec, reason);
         }
     }
 
@@ -481,7 +337,7 @@ impl WorkingContext {
         &mut self,
         session: &Session,
         codec: &C,
-        cause: RestoreCause<'_>,
+        reason: &str,
     ) -> bool {
         let baseline = match read_last_good_file(session) {
             Ok(bytes) => match codec.decode_context(&bytes) {
@@ -496,91 +352,73 @@ impl WorkingContext {
                 return false;
             }
         };
-        let (note, tail, notice) = match cause {
-            RestoreCause::ProviderRejectedEdit(reason) => {
-                self.edit_pending = false;
-                self.rejection_retried = true;
-                session.record_or_warn(&TranscriptEvent::context_edit_reverted(reason));
-                session.record_or_warn(&TranscriptEvent::context_restored(format!(
-                    "provider rejected edited context: {reason}"
-                )));
-                (
-                    format!(
-                        "{HARNESS_PREFIX} context edit reverted: provider rejected edited context ({reason}); last-good context restored"
-                    ),
-                    std::mem::take(&mut self.preserved_tail),
-                    format!(
-                        "working context rewrite refused: provider rejected edited context ({reason}); last-good context restored"
-                    ),
-                )
-            }
-            RestoreCause::CorruptedWorkingFile(reason) => {
-                let saved_len = self.saved_len.min(self.conversation.len());
-                let tail = self.conversation.messages()[saved_len..].to_vec();
-                self.clear_edit_pending();
-                session.record_or_warn(&TranscriptEvent::context_restored(format!(
-                    "corrupted working context: {reason}"
-                )));
-                (
-                    format!(
-                        "{HARNESS_PREFIX} working context corrupted: {reason}; last-good context restored"
-                    ),
-                    tail,
-                    format!(
-                        "working context rewrite refused: {reason}; last-good context restored"
-                    ),
-                )
-            }
-        };
-        self.record_notice(session, notice);
+        let saved_len = self.saved_len.min(self.conversation.len());
+        let tail = self.conversation.messages()[saved_len..].to_vec();
+        session.record_or_warn(&TranscriptEvent::context_restored(format!(
+            "corrupted working context: {reason}"
+        )));
+        self.record_notice(
+            session,
+            format!("working context corrupted: {reason}; last-good context restored"),
+        );
         let mut restored = baseline;
         restored.extend(tail);
-        restored.push(ChatMessage::text(crate::provider::Role::System, note));
+        restored.push(ChatMessage::text(
+            crate::provider::Role::System,
+            format!(
+                "{HARNESS_PREFIX} working context corrupted: {reason}; last-good context restored"
+            ),
+        ));
         self.conversation.replace_history(restored);
         self.usage_anchor = None;
         self.sync(session, codec);
         true
     }
 
-    /// Unchanged or unreadable files are a no-op.
-    pub fn read_changed_file(&self, session: &Session) -> Option<ChangedWorkingFile> {
+    fn reset_after_corruption<C: ContextCodec + ?Sized>(
+        &mut self,
+        session: &Session,
+        codec: &C,
+        reason: &str,
+    ) {
+        session.record_or_warn(&TranscriptEvent::context_restored(format!(
+            "corrupted working context: {reason}; no last-good available"
+        )));
+        self.record_notice(
+            session,
+            format!("working context corrupted: {reason}; no last-good context available"),
+        );
+        self.conversation.append_system_note(format!(
+            "{HARNESS_PREFIX} working context corrupted: {reason}; no last-good context available; starting from current context"
+        ));
+        self.usage_anchor = None;
+        self.sync(session, codec);
+    }
+
+    /// Reads the working file only before the harness has recorded its hash.
+    /// Missing or unreadable files are a no-op.
+    fn read_unseen_working_file(&self, session: &Session) -> Option<Vec<u8>> {
         let bytes = match std::fs::read(session.context_path()) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
             Err(error) => {
-                tracing::warn!(%error, "failed to read editable context file");
+                tracing::warn!(%error, "failed to read working context file");
                 return None;
             }
         };
-        let hash = hash_bytes(&bytes);
-        if self.file_hash == Some(hash) {
+        if self.file_hash == Some(hash_bytes(&bytes)) {
             return None;
         }
-        Some(ChangedWorkingFile {
-            bytes,
-            initial_load: self.file_hash.is_none(),
-        })
+        Some(bytes)
     }
 
-    /// Last-good is not advanced while an unverified model edit is pending.
+    /// Writes the current history to the working file and advances last-good.
     pub fn sync<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C) {
-        let outcome = write_context_files(
-            session,
-            codec,
-            self.conversation.messages(),
-            !self.edit_pending,
-        );
+        let outcome = write_context_files(session, codec, self.conversation.messages());
         self.apply_write_outcome(outcome);
     }
 
-    /// An already-waiting model edit wins before any summary call.
-    pub fn begin_compaction(&self, session: &Session) -> CompactionBegin {
-        let file_hash_before = working_file_hash(session);
-        if file_hash_before != self.file_hash {
-            // A model edit is already waiting in the working file; let the
-            // next loop iteration adopt it instead of compacting over it.
-            return CompactionBegin::EditWon;
-        }
+    pub fn begin_compaction(&self) -> CompactionBegin {
         let plan = match compaction::plan_compaction(
             self.conversation.messages(),
             COMPACTION_KEEP_RECENT_TOKENS,
@@ -595,7 +433,6 @@ impl WorkingContext {
             plan,
             summary_input,
             generation_before: self.conversation.generation(),
-            file_hash_before,
         })
     }
 
@@ -640,9 +477,8 @@ impl WorkingContext {
             return CompactionOutcome::Failed { reason, usage };
         }
 
-        // A concurrent model edit to the working file (or any in-memory
-        // history mutation) wins over the automatic summary.
-        if self.edit_won(session, &job) {
+        // Any in-memory history mutation wins over the automatic summary.
+        if self.edit_won(&job) {
             return CompactionOutcome::EditWon { usage };
         }
 
@@ -671,7 +507,7 @@ impl WorkingContext {
             }
         };
         after_archive(session);
-        if self.edit_won(session, &job) {
+        if self.edit_won(&job) {
             let _ = remove_archive(&archive_path);
             return CompactionOutcome::EditWon { usage };
         }
@@ -680,7 +516,6 @@ impl WorkingContext {
         let new_len = new_history.len();
         self.conversation.replace_history(new_history);
         self.usage_anchor = None;
-        self.clear_edit_pending();
         let reported = usage.unwrap_or_default();
         session.record_or_warn(&TranscriptEvent::context_compacted(
             archive_path.display().to_string(),
@@ -694,104 +529,59 @@ impl WorkingContext {
         CompactionOutcome::Compacted { usage }
     }
 
-    fn edit_won(&self, session: &Session, job: &CompactionJob) -> bool {
-        working_file_hash(session) != job.file_hash_before
-            || self.conversation.generation() != job.generation_before
+    fn edit_won(&self, job: &CompactionJob) -> bool {
+        self.conversation.generation() != job.generation_before
     }
 }
 
-/// Inputs for [`plan_edit_adoption`]: the decoded candidate (or a decode
-/// failure), the load/routing flags, and the already-read baseline and
-/// pending-tail state. No `Session`, codec, or disk — the planner is pure.
+/// Inputs for [`plan_initial_load`]. The planner is pure: it takes the decoded
+/// candidate (or a decode failure), the in-memory history and saved-length
+/// mark, the already-read last-good baseline, and the frozen vision flag.
 #[derive(Debug)]
-struct EditAdoptionInputs<'a> {
+struct InitialLoadInputs<'a> {
     decoded: Result<Vec<ChatMessage>, String>,
-    initial_load: bool,
     history: &'a [ChatMessage],
     saved_len: usize,
-    last_good_len: usize,
     persisted_baseline: Option<&'a [ChatMessage]>,
-    edit_pending: bool,
-    preserved_tail: &'a [ChatMessage],
     vision: bool,
 }
 
-/// Pure decision for one working-file edit adoption. Validation *effects*
-/// (archive, notices, sync) stay in the IO wrapper; only routing decisions
-/// live here.
+/// Decision for loading the persisted working context at runtime start.
 #[derive(Debug)]
-enum EditAdoptionPlan {
-    Adopt {
-        prior: Vec<ChatMessage>,
-        new_history: Vec<ChatMessage>,
-        recovery_tail: Vec<ChatMessage>,
-        loaded: usize,
-        rewritten_before: usize,
-    },
-    Reject {
-        reason: String,
-    },
-    Corrupt {
-        reason: String,
-    },
+enum InitialLoadPlan {
+    Load { new_history: Vec<ChatMessage> },
+    Corrupt { reason: String },
 }
 
-fn plan_edit_adoption(inputs: EditAdoptionInputs) -> EditAdoptionPlan {
-    let EditAdoptionInputs {
+fn plan_initial_load(inputs: InitialLoadInputs) -> InitialLoadPlan {
+    let InitialLoadInputs {
         decoded,
-        initial_load,
         history,
         saved_len,
-        last_good_len,
         persisted_baseline,
-        edit_pending,
-        preserved_tail,
         vision,
     } = inputs;
 
     let messages = match decoded {
         Ok(messages) => messages,
-        Err(reason) => {
-            return if initial_load {
-                EditAdoptionPlan::Corrupt { reason }
-            } else {
-                EditAdoptionPlan::Reject { reason }
-            };
-        }
+        Err(reason) => return InitialLoadPlan::Corrupt { reason },
     };
 
     let validator = EditValidator::new(vision);
     if let Err(violation) = validator.validate_decoded(&messages) {
-        return if initial_load && violation.corrupts_initial_load() {
-            EditAdoptionPlan::Corrupt {
-                reason: violation.reason().to_string(),
-            }
-        } else {
-            EditAdoptionPlan::Reject {
-                reason: violation.reason().to_string(),
-            }
+        return InitialLoadPlan::Corrupt {
+            reason: violation.reason().to_string(),
         };
     }
 
-    let loaded = messages.len();
     let history_len = history.len();
     let saved_len = saved_len.min(history_len);
     let tail: Vec<ChatMessage> = history[saved_len..].to_vec();
     let mut candidate = messages.clone();
     candidate.extend(tail.iter().cloned());
 
-    // On initial load the fresh in-memory conversation lacks the persisted
-    // user turns; compare against last-good plus the current-turn tail instead.
-    // Notice counts use the persisted prior working-context length (last-good
-    // when available on initial load, otherwise the in-memory fallback;
-    // saved_len mid-session), excluding the current-turn tail.
-    let rewritten_before = if initial_load {
-        persisted_baseline
-            .map(<[ChatMessage]>::len)
-            .unwrap_or(history_len)
-    } else {
-        saved_len
-    };
+    // On resume the fresh in-memory conversation lacks the persisted user
+    // turns; compare against last-good plus the current-turn tail instead.
     let prior = match persisted_baseline {
         Some(baseline) => {
             let mut prior = baseline.to_vec();
@@ -802,48 +592,14 @@ fn plan_edit_adoption(inputs: EditAdoptionInputs) -> EditAdoptionPlan {
     };
 
     if let Err(violation) = validator.validate_provenance(&prior, &candidate) {
-        return if initial_load {
-            EditAdoptionPlan::Corrupt {
-                reason: violation.reason().to_string(),
-            }
-        } else {
-            EditAdoptionPlan::Reject {
-                reason: violation.reason().to_string(),
-            }
+        return InitialLoadPlan::Corrupt {
+            reason: violation.reason().to_string(),
         };
     }
 
-    let recovery_tail = if edit_pending {
-        let mut combined = preserved_tail.to_vec();
-        combined.extend(tail.iter().cloned());
-        combined
-    } else if initial_load {
-        tail.clone()
-    } else {
-        let last_good_len = last_good_len.min(history_len);
-        history[last_good_len..].to_vec()
-    };
-
     let mut new_history = messages;
     new_history.extend(tail);
-    new_history.push(ChatMessage::text(
-        crate::provider::Role::System,
-        format!("{HARNESS_PREFIX} context edit loaded ({loaded} messages); edited context adopted"),
-    ));
-
-    EditAdoptionPlan::Adopt {
-        prior,
-        new_history,
-        recovery_tail,
-        loaded,
-        rewritten_before,
-    }
-}
-
-fn working_file_hash(session: &Session) -> Option<u64> {
-    std::fs::read(session.context_path())
-        .ok()
-        .map(|bytes| hash_bytes(&bytes))
+    InitialLoadPlan::Load { new_history }
 }
 
 fn read_last_good_file(session: &Session) -> std::io::Result<Vec<u8>> {
@@ -966,21 +722,20 @@ struct ContextWriteOutcome {
     advanced_last_good: bool,
 }
 
-/// Writes the working file and, when requested, the last-good snapshot from
-/// one encoding. A working-file failure skips last-good so the snapshots never
-/// advance independently.
+/// Writes the working file and then the last-good snapshot from one encoding.
+/// A working-file failure skips last-good so the snapshots never advance
+/// independently.
 fn write_context_files<C: ContextCodec + ?Sized>(
     session: &Session,
     codec: &C,
     history: &[ChatMessage],
-    advance_last_good: bool,
 ) -> ContextWriteOutcome {
     let bytes = encode_context_bytes(codec, history);
     let history_len = history.len();
     let working_hash = match atomic_write(&session.context_path(), &bytes) {
         Ok(()) => Some(hash_bytes(&bytes)),
         Err(error) => {
-            tracing::warn!(%error, "failed to write editable context file");
+            tracing::warn!(%error, "failed to write working context file");
             return ContextWriteOutcome {
                 working_hash: None,
                 history_len,
@@ -988,21 +743,12 @@ fn write_context_files<C: ContextCodec + ?Sized>(
             };
         }
     };
-    let advanced_last_good = advance_last_good && write_last_good_bytes(session, &bytes);
+    let advanced_last_good = write_last_good_bytes(session, &bytes);
     ContextWriteOutcome {
         working_hash,
         history_len,
         advanced_last_good,
     }
-}
-
-fn write_last_good_only<C: ContextCodec + ?Sized>(
-    session: &Session,
-    codec: &C,
-    history: &[ChatMessage],
-) -> bool {
-    let bytes = encode_context_bytes(codec, history);
-    write_last_good_bytes(session, &bytes)
 }
 
 fn write_last_good_bytes(session: &Session, bytes: &[u8]) -> bool {

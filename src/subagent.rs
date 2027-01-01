@@ -307,8 +307,7 @@ impl SubagentManager {
 
         // Snapshot the config at spawn time: a later settings change belongs to
         // the main agent and must not leak into this job.
-        let system_prompt =
-            crate::prompt::system_prompt(&self.params.workspace, &sandbox, &session.context_path());
+        let system_prompt = crate::prompt::system_prompt(&self.params.workspace, &sandbox);
         // Each subagent gets its own fresh initial context message built from
         // the spawn-frozen instruction set and the current shared skills
         // catalog; it never shares or mutates the parent runtime's history.

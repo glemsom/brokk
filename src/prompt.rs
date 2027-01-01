@@ -6,8 +6,8 @@
 //! tested without a templating dependency.
 //!
 //! The prompt is a single contract: identity, sequential `bash` calls with
-//! batched iteration, a web-fetch recipe, the editable context-file invitation,
-//! reply termination, and a short security/trust/escape-hatch contract. The
+//! batched iteration, a web-fetch recipe, reply termination, and a short
+//! security/trust/escape-hatch contract. The
 //! `bash` tool contract (cwd, capture, timeout, exit codes) lives in
 //! [`crate::bash::tool_definition`], not here. Catalog, instruction, and
 //! skills-activation content live in [`initial_context`], not the always-on
@@ -35,7 +35,6 @@ pub const TEMPLATE: &str = include_str!("../templates/system_prompt.md");
 pub struct PromptContext {
     pub workspace: String,
     pub git_branch: String,
-    pub context_path: String,
     pub writable_paths: String,
     pub write_scope: String,
 }
@@ -43,11 +42,10 @@ pub struct PromptContext {
 impl PromptContext {
     /// Builds the context from the live workspace and sandbox, using the
     /// workspace's current git branch.
-    pub fn for_session(workspace: &Path, sandbox: &Sandbox, context_path: &Path) -> Self {
+    pub fn for_session(workspace: &Path, sandbox: &Sandbox) -> Self {
         Self::new(
             workspace,
             sandbox,
-            context_path,
             crate::tui::trust_panel::read_git_branch(workspace),
         )
     }
@@ -56,12 +54,7 @@ impl PromptContext {
     ///
     /// The live entry point uses [`PromptContext::for_session`]; tests inject a
     /// fixed branch here so prompt snapshots stay deterministic.
-    pub fn new(
-        workspace: &Path,
-        sandbox: &Sandbox,
-        context_path: &Path,
-        git_branch: impl Into<String>,
-    ) -> Self {
+    pub fn new(workspace: &Path, sandbox: &Sandbox, git_branch: impl Into<String>) -> Self {
         let write_scope = match sandbox.posture() {
             Posture::Bubblewrap => {
                 "Workspace and the paths above are writable; host root is read-only.".to_string()
@@ -73,7 +66,6 @@ impl PromptContext {
         Self {
             workspace: workspace.display().to_string(),
             git_branch: git_branch.into(),
-            context_path: context_path.display().to_string(),
             writable_paths: sandbox.describe_paths(),
             write_scope,
         }
@@ -109,7 +101,6 @@ pub fn render(context: &PromptContext) -> String {
     for (placeholder, value) in [
         ("workspace", context.workspace.as_str()),
         ("git_branch", context.git_branch.as_str()),
-        ("context_path", context.context_path.as_str()),
         ("writable_paths", context.writable_paths.as_str()),
         ("write_scope", context.write_scope.as_str()),
     ] {
@@ -124,12 +115,8 @@ pub fn render(context: &PromptContext) -> String {
 /// are delivered in the runtime's single initial context message built by
 /// [`initial_context`], so this prompt stays byte-stable across turns and
 /// skill-catalog rescans.
-pub fn system_prompt(workspace: &Path, sandbox: &Sandbox, context_path: &Path) -> String {
-    render(&PromptContext::for_session(
-        workspace,
-        sandbox,
-        context_path,
-    ))
+pub fn system_prompt(workspace: &Path, sandbox: &Sandbox) -> String {
+    render(&PromptContext::for_session(workspace, sandbox))
 }
 
 /// Normalizes a rendered MCP catalog section, making an empty one explicit.
@@ -246,8 +233,6 @@ mod tests {
         PromptContext {
             workspace: "/home/user/project".to_string(),
             git_branch: "feature/skills".to_string(),
-            context_path: "/home/user/.local/state/brokk/sessions/0193b0c4/context.json"
-                .to_string(),
             writable_paths: writable.describe(),
             write_scope: "Workspace and the paths above are writable; host root is read-only."
                 .to_string(),
@@ -493,9 +478,6 @@ mod tests {
             "`$TMPDIR` (`$TEMP`, `$TMP`)",
             "this agent's own `/tmp/<session-id>` subdirectory",
             "Web:",
-            "## Context file",
-            "edit it to keep",
-            "Edits apply next call",
             "`[harness]` lines are harness feedback",
             "Ending a reply without a tool call",
             "## Security",
@@ -517,6 +499,9 @@ mod tests {
             "`for`/`while`",
             "`find | xargs`",
             "Prefer `rg`",
+            "## Context file",
+            "working context",
+            "edit it",
         ] {
             assert!(
                 !text.contains(moved),
@@ -689,63 +674,40 @@ mod tests {
     }
 
     #[test]
-    fn documents_the_editable_context_file_purpose_and_mechanism_without_prescribing_how() {
+    fn prompt_and_initial_context_carry_no_context_file_path_or_editing_invitation() {
         let path = "/home/user/.local/state/brokk/sessions/0193b0c4/context.json";
         let initial = initial_context(&fixture_instruction_set(), &fixture_catalog(), "");
         let prompt = render(&fixture());
 
-        for text in std::iter::once(&initial).chain(std::iter::once(&prompt)) {
+        for text in [&initial, &prompt] {
             let lower = text.to_lowercase();
-            for advice in ["prune", "condense", "delete old", "summarize", "shorten"] {
+            assert!(
+                !text.contains(path),
+                "context path leaked into prompt: {text}"
+            );
+            assert!(
+                !text.contains("context.json"),
+                "context file name leaked into prompt: {text}"
+            );
+            for forbidden in [
+                "context file",
+                "working context",
+                "edit the context",
+                "edit it to keep",
+                "rewrite the transcript",
+                "prune",
+                "condense",
+                "delete old",
+                "summarize",
+                "shorten",
+            ] {
                 assert!(
-                    !lower.contains(advice),
-                    "prompt or initial context must not give prescriptive pruning advice ({advice}): {text}"
+                    !lower.contains(forbidden),
+                    "prompt must not invite context self-editing ({forbidden}): {text}"
                 );
             }
         }
-        assert!(prompt.contains("## Context file"), "{prompt}");
-        assert!(
-            prompt.contains("failed calls and dead ends"),
-            "working-context section must name the safe hygiene edit: {prompt}"
-        );
-        assert!(
-            prompt.contains("focused"),
-            "working-context section must state its purpose: {prompt}"
-        );
-        assert!(prompt.contains(path), "{prompt}");
-        let flat = flattened(&prompt);
-        assert!(
-            flat.contains("The working context is the JSON file"),
-            "working-context section must describe the JSON file: {prompt}"
-        );
-        assert!(
-            flat.contains("`messages` array in chat format, `input` in responses"),
-            "working-context section must name the messages and input keys: {prompt}"
-        );
-        assert!(
-            flat.contains("Edits apply next call."),
-            "edits must apply on the next call: {prompt}"
-        );
-        assert!(
-            flat.contains("Don't add, remove, or alter user messages"),
-            "user messages must be untouched: {prompt}"
-        );
-        assert!(
-            flat.contains("don't add system messages (only `[harness]` notes are allowed)"),
-            "system messages must be disallowed except harness notes: {prompt}"
-        );
-        assert!(
-            flat.contains("Rejected edits keep the previous context."),
-            "rejected edits must preserve the previous context: {prompt}"
-        );
-        assert!(
-            flat.contains("The system prompt and tool definitions are not in the file."),
-            "immutability guarantee must remain: {prompt}"
-        );
-        assert!(
-            !initial.contains("compaction"),
-            "compaction guidance must only appear once compaction is triggered: {initial}"
-        );
+        assert!(prompt.contains("`[harness]` lines are harness feedback"));
     }
 
     #[test]

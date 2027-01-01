@@ -4,8 +4,8 @@
 //! `RoundEnd::Failed` and the stop-vs-compact-vs-proceed decision before a
 //! request. Tokio-free by construction.
 
+use super::is_provider_context_overflow;
 use super::retry::{backoff_delay, is_retryable_provider_error, RetryPolicy};
-use super::{is_provider_context_overflow, is_provider_context_rejection};
 use crate::estimator::{
     compaction_eligible, compaction_threshold, context_percent, context_threshold,
 };
@@ -17,9 +17,6 @@ use std::time::Duration;
 pub(crate) enum RecoveryAction {
     /// Context-overflow error: compact context, then retry the same turn.
     CompactOverflow,
-    /// Provider rejected the edited context: revert the pending edit, then
-    /// retry the same turn.
-    RevertEdit,
     /// History contains malformed tool-call arguments: repair them in place,
     /// then retry the same turn.
     RepairToolCalls,
@@ -55,9 +52,6 @@ pub(crate) fn plan_round_disposition(end: &RoundEnd, has_calls: bool) -> RoundDi
 pub(crate) enum LoopRetry {
     /// A normal iteration: count a new agent turn and apply threshold gating.
     None,
-    /// Retry the same provider turn after reverting a rejected context edit;
-    /// threshold gating stays active and no new turn slot is consumed.
-    EditReverted,
     /// Retry the same provider turn after overflow-triggered compaction; the
     /// threshold gate is bypassed for this retry and no new turn slot is used.
     OverflowCompacted,
@@ -77,15 +71,13 @@ pub(crate) enum LoopRetry {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TriedRules {
     pub compact: bool,
-    pub revert: bool,
     pub repair: bool,
 }
 
 impl TriedRules {
-    pub(crate) fn mark_tried(&mut self, revert: bool, repair: bool) {
+    pub(crate) fn mark_tried(&mut self, repair: bool) {
         *self = Self {
             compact: true,
-            revert,
             repair,
         };
     }
@@ -94,7 +86,6 @@ impl TriedRules {
     fn repaired() -> Self {
         Self {
             compact: true,
-            revert: true,
             repair: true,
         }
     }
@@ -114,9 +105,6 @@ pub(crate) fn next_recovery(
         && !tried.compact
     {
         return Some(RecoveryAction::CompactOverflow);
-    }
-    if is_provider_context_rejection(error) && !tried.revert {
-        return Some(RecoveryAction::RevertEdit);
     }
     if !tried.repair {
         return Some(RecoveryAction::RepairToolCalls);
@@ -235,26 +223,28 @@ mod tests {
     }
 
     #[test]
-    fn provider_rejection_plans_edit_revert() {
-        let plan = next_recovery(
-            "provider returned HTTP 400: invalid role in messages[2]",
-            LoopRetry::None,
-            0,
-            TriedRules::default(),
+    fn non_overflow_provider_rejection_repairs_then_gives_up() {
+        let error = "provider returned HTTP 400: invalid role in messages[2]";
+        assert_eq!(
+            next_recovery(error, LoopRetry::None, 0, TriedRules::default()),
+            Some(RecoveryAction::RepairToolCalls)
         );
-        assert_eq!(plan, Some(RecoveryAction::RevertEdit));
+        assert_eq!(
+            next_recovery(error, LoopRetry::None, 0, TriedRules::repaired()),
+            None
+        );
     }
 
     #[test]
-    fn overflow_compacts_once_then_reverts_then_repairs() {
+    fn overflow_compacts_once_then_repairs() {
         let error = "provider error: context length exceeded";
         let default = TriedRules::default();
         assert_eq!(
             next_recovery(error, LoopRetry::None, 0, default),
             Some(RecoveryAction::CompactOverflow)
         );
-        // Overflow never reverts (gated in the action); compaction failure
-        // falls through repair, then the error is exhausted.
+        // Compaction failure or a repeated overflow falls through repair, then
+        // the error is exhausted.
         assert_eq!(
             next_recovery(error, LoopRetry::OverflowCompacted, 0, default),
             Some(RecoveryAction::RepairToolCalls)
@@ -313,7 +303,7 @@ mod tests {
             ContextGate::Proceed
         );
         assert_eq!(
-            gate(100_000, 128_000, LoopRetry::EditReverted, true),
+            gate(100_000, 128_000, LoopRetry::TransientBackoff, true),
             ContextGate::Proceed
         );
     }

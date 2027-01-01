@@ -9,7 +9,7 @@
 //! - `tmp/` — host side of the sandbox's shared `/tmp` scratch mount
 //! - `brokk.sock` — escape-hatch socket
 //! - `transcript.jsonl` — append-only, one self-describing JSON line per event
-//! - `context.json` — editable model working-context file (not the audit log)
+//! - `context.json` — harness-owned working-context file (not the audit log)
 //! - `context.last-good.json` — recovery copy of the last accepted context
 //! - `context.codec.json` — sidecar metadata naming the codec that wrote it
 //! - `context.archive-<id>.json` — archived context snapshots (adopted rewrites and last-resort compaction)
@@ -266,7 +266,7 @@ impl Session {
         self.dir.join("brokk.sock")
     }
 
-    /// Path of the model-editable working-context file, inside the session
+    /// Path of the harness-owned working-context file, inside the session
     /// directory and separate from the append-only audit transcript.
     pub fn context_path(&self) -> PathBuf {
         self.dir.join(CONTEXT_FILE)
@@ -566,32 +566,35 @@ pub enum TranscriptEvent {
         turn: u64,
         message: String,
     },
-    /// A valid model edit to the editable working context was loaded after the
-    /// pre-adoption history was archived under `context.archive-<id>.json`.
+    /// Legacy audit record (no longer emitted): a valid model edit to the
+    /// working context was loaded after the pre-adoption history was archived
+    /// under `context.archive-<id>.json`. Kept so older transcripts still parse.
     ContextEditLoaded {
         ts: String,
         #[serde(default)]
         turn: u64,
         messages: u64,
     },
-    /// A model edit to the editable working context was rejected; the previous
-    /// context was kept and the working file rewritten.
+    /// Legacy audit record (no longer emitted): a model edit to the working
+    /// context was rejected; the previous context was kept and the working file
+    /// rewritten. Kept so older transcripts still parse.
     ContextEditRejected {
         ts: String,
         #[serde(default)]
         turn: u64,
         reason: String,
     },
-    /// The provider rejected an adopted context edit; the runtime reverted to
-    /// the last-good snapshot and retried once.
+    /// Legacy audit record (no longer emitted): the provider rejected an
+    /// adopted context edit; the runtime reverted to the last-good snapshot and
+    /// retried once. Kept so older transcripts still parse.
     ContextEditReverted {
         ts: String,
         #[serde(default)]
         turn: u64,
         reason: String,
     },
-    /// The runtime restored the working context from the last-good snapshot
-    /// (provider rejection or a corrupted working file on load).
+    /// The runtime restored or reset the working context after a corrupted
+    /// working file failed to load or validate.
     ContextRestored {
         ts: String,
         #[serde(default)]

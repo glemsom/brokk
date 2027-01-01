@@ -186,7 +186,7 @@ impl ImagePart {
     }
 }
 
-/// A structural validation failure decoding an editable working context.
+/// A structural validation failure decoding an working context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextCodecError {
     message: String,
@@ -334,11 +334,11 @@ pub trait Provider: Send + Sync {
     }
     /// Serializes conversation messages in this adapter's native working-context
     /// schema (no system prompt or tool definitions). Defaults to the Chat wire
-    /// format so test providers inherit the same editable-context codec.
+    /// format so test providers inherit the same working-context codec.
     fn encode_context(&self, messages: &[ChatMessage]) -> serde_json::Value {
         chat::encode_context(messages)
     }
-    /// Parses an edited working-context file in this adapter's native schema.
+    /// Parses an working-context file in this adapter's native schema.
     /// Defaults to the Chat wire format.
     fn decode_context(&self, bytes: &[u8]) -> Result<Vec<ChatMessage>, ContextCodecError> {
         chat::decode_context(bytes)

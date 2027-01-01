@@ -182,7 +182,7 @@ pub fn build_request_body(model: &str, request: &ProviderRequest) -> Value {
     body
 }
 
-/// Encodes conversation messages as the editable Responses-native working
+/// Encodes conversation messages as the Responses-native working
 /// context.
 ///
 /// The envelope holds only the flat `input` item array; the system prompt and
