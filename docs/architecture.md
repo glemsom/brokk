@@ -3986,9 +3986,9 @@ cannot cover it.
 - Builtin skills (`SkillSource::Builtin`) are `mcp`, `subagents`, and `web-fetch`
   — the capability contracts the model cannot discover on its own. They are
   embedded with `include_str!` from `templates/builtin-skills/<name>/SKILL.md`
-  and parsed by the same `SKILL.md` path, so `brokk ctl skill <name>` and the
-  `/` picker treat them exactly like scanned skills (same wrapper, same dedupe,
-  same `skill_invoked` audit event, with `source: builtin`). Three invariants:
+  and parsed by the same `SKILL.md` path, so `brokk ctl skill <name>` treats
+  them exactly like scanned skills (same wrapper, same dedupe, same
+  `skill_invoked` audit event, with `source: builtin`). Four invariants:
   - **Non-overwritable.** Builtins are layered after both roots, so neither can
     replace one. A filesystem entry sharing a builtin's name is dropped with a
     log warning and is *not* recorded in `shadowed`, which means "a user skill
@@ -4003,6 +4003,14 @@ cannot cover it.
     third-party content, not the harness's own contract; `catalog()` filters by
     source rather than returning `empty_catalog()` wholesale. `set_builtins`
     lets a test drop the layer and assert the scanned-root contract alone.
+  - **Model-only.** Builtins set `user-invocable: false` in their frontmatter.
+    The composer `/` picker filters `Skill::user_invocable` so capability
+    contracts are not presented as user commands, and slash submission refuses
+    a non-user-invocable skill (`not a user-invocable skill: /<name>`) while
+    keeping it resolvable through the model catalog and `brokk ctl skill`.
+    `user-invocable` is parsed like `disable-model-invocation` (literal
+    `false` only, default `true`); a scanned skill may opt out of user
+    invocation with the same key.
 
   Shadowing is decided after builtins are layered, from a snapshot of the user
   layer, so a name lost to a builtin never counts as a shadowed override.

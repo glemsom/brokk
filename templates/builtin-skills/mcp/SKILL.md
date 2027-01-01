@@ -1,6 +1,7 @@
 ---
 name: mcp
 description: Call tools exposed by connected MCP servers. Use when a task needs a server's tool rather than something bash can do.
+user-invocable: false
 ---
 
 # MCP servers

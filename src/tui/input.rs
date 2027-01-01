@@ -980,10 +980,17 @@ impl App {
         if self.active_tab() == 0 && self.attachments.is_empty() {
             if let Some((name, args)) = parse_skill_command(&text) {
                 return match self.resolve_skill(name) {
-                    Some(skill) => Command::InvokeSkill {
+                    Some(skill) if skill.user_invocable => Command::InvokeSkill {
                         skill,
                         args: args.to_string(),
                     },
+                    Some(_) => {
+                        self.composer.set_text(&text);
+                        let message = format!("not a user-invocable skill: /{name}");
+                        self.push_block(BlockKind::Error, message.clone());
+                        self.set_status(message, Duration::from_secs(5));
+                        return Command::None;
+                    }
                     None => {
                         self.composer.set_text(&text);
                         let message = format!("unknown skill: /{name}");

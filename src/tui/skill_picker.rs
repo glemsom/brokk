@@ -93,7 +93,12 @@ impl SkillPicker {
     /// Rescans `loader` and opens the picker over the fresh catalog.
     pub fn open(&mut self, loader: &mut SkillLoader) {
         loader.scan();
-        self.all = loader.skills().to_vec();
+        self.all = loader
+            .skills()
+            .iter()
+            .filter(|skill| skill.user_invocable)
+            .cloned()
+            .collect();
         self.shadowed = loader
             .shadowed()
             .iter()
@@ -347,6 +352,48 @@ mod tests {
         assert_eq!(picker.matches.len(), 1);
         assert!(picker.is_shadowed("deploy"));
         assert!(!picker.is_shadowed("other"));
+    }
+
+    #[test]
+    fn builtin_capability_contracts_are_not_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut loader =
+            SkillLoader::with_roots(tmp.path().join("user"), tmp.path().join("workspace"));
+        let mut picker = SkillPicker::new();
+        picker.open(&mut loader);
+
+        assert!(
+            picker.matches.is_empty(),
+            "model-only builtins must stay out of the picker: {:?}",
+            picker.matches
+        );
+        assert!(picker.builtins.iter().all(|row| row.name != "mcp"));
+    }
+
+    #[test]
+    fn user_invocable_false_hides_a_scanned_skill_from_the_picker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user");
+        for (name, extra) in [("visible", ""), ("model-only", "user-invocable: false\n")] {
+            let dir = user.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(crate::skills::SKILL_FILE),
+                format!("---\nname: {name}\ndescription: D\n{extra}---\nbody\n"),
+            )
+            .unwrap();
+        }
+        let mut loader = SkillLoader::with_roots(&user, tmp.path().join("workspace"));
+        without_builtins(&mut loader);
+        let mut picker = picker_without_builtins();
+        picker.open(&mut loader);
+
+        let names: Vec<&str> = picker
+            .matches
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        assert_eq!(names, ["visible"]);
     }
 
     #[test]

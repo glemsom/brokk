@@ -1,6 +1,7 @@
 ---
 name: web-fetch
 description: Fetch and read web pages, docs, and APIs beyond the one-line curl recipe in the system prompt. Use when a fetch needs more than a plain GET.
+user-invocable: false
 ---
 
 # Fetching web content

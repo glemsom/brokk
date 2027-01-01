@@ -1,5 +1,6 @@
 ---
 name: subagents
+user-invocable: false
 description: Delegate a self-contained task to a background agent. Use when a task can run in parallel, or would flood the main context with exploration.
 ---
 

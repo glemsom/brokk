@@ -291,7 +291,11 @@ verbatim with hard newlines, including landing-page and padding rows.
   shadow same-named user skills. Open `/` to rescan and pick one; the first
   activation inserts the canonical skill payload as its own context message,
   and later activations return a short already-active note unless
-  `brokk ctl skill --force <name>` is used.
+  `brokk ctl skill --force <name>` is used. The embedded builtin capability
+  contracts (`mcp`, `subagents`, `web-fetch`) are model-only: they carry
+  `user-invocable: false`, stay out of the `/` picker, and `/mcp` (or a
+  user-authored skill with `user-invocable: false`) is refused on submission;
+  `disable-model-invocation: true` is the mirror-image model opt-out.
 - **Project instructions** are read once at startup from
   `~/.config/brokk/AGENTS.md` (or `$BROKK_INSTRUCTIONS`) and the workspace root
   `AGENTS.md`, falling back to `CLAUDE.md`. Each file is capped at 32 KiB with

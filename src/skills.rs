@@ -142,6 +142,9 @@ pub struct Skill {
     /// `disable-model-invocation: true` — excluded from the model-facing
     /// catalog, still invocable explicitly.
     pub disable_model_invocation: bool,
+    /// `user-invocable: false` — hidden from the composer `/` picker and
+    /// rejected on slash submission, still model-invocable.
+    pub user_invocable: bool,
 }
 
 /// The stable closing sentinel for the activation wrapper.
@@ -643,7 +646,8 @@ fn is_lowercase_kebab_case(name: &str) -> bool {
 
 fn parse_skill(text: &str, dir: &Path, source: SkillSource) -> Result<Skill, String> {
     let (frontmatter, body) = split_frontmatter(text)?;
-    let (name, description, disable_model_invocation) = parse_frontmatter(frontmatter)?;
+    let (name, description, disable_model_invocation, user_invocable) =
+        parse_frontmatter(frontmatter)?;
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     Ok(Skill {
         name,
@@ -653,6 +657,7 @@ fn parse_skill(text: &str, dir: &Path, source: SkillSource) -> Result<Skill, Str
         body: body.to_string(),
         source,
         disable_model_invocation,
+        user_invocable,
     })
 }
 
@@ -681,11 +686,12 @@ fn split_frontmatter(text: &str) -> Result<(&str, &str), String> {
     Err("missing closing `---` line".to_string())
 }
 
-fn parse_frontmatter(frontmatter: &str) -> Result<(String, String, bool), String> {
+fn parse_frontmatter(frontmatter: &str) -> Result<(String, String, bool, bool), String> {
     let lines: Vec<&str> = frontmatter.lines().collect();
     let mut name = None;
     let mut description = None;
     let mut disable_model_invocation = false;
+    let mut user_invocable = true;
     let mut index = 0;
 
     while index < lines.len() {
@@ -713,6 +719,10 @@ fn parse_frontmatter(frontmatter: &str) -> Result<(String, String, bool), String
             // value leaves the skill model-invocable; only a literal `true`
             // hides it.
             "disable-model-invocation" => disable_model_invocation = is_true(&value),
+            // Claude Code extension key mirroring `disable-model-invocation`.
+            // Absent, malformed, or any other value leaves the skill
+            // user-invocable; only a literal `false` hides it.
+            "user-invocable" => user_invocable = !is_false(&value),
             // Unknown keys are tolerated: skills written for other agents may
             // carry extra metadata. Only name/description are required. Skip
             // any indented children so nested mappings cannot masquerade as
@@ -730,7 +740,9 @@ fn parse_frontmatter(frontmatter: &str) -> Result<(String, String, bool), String
     let name = name.filter(|value| !value.trim().is_empty());
     let description = description.filter(|value| !value.trim().is_empty());
     match (name, description) {
-        (Some(name), Some(description)) => Ok((name, description, disable_model_invocation)),
+        (Some(name), Some(description)) => {
+            Ok((name, description, disable_model_invocation, user_invocable))
+        }
         (None, _) => Err("frontmatter is missing `name`".to_string()),
         (_, None) => Err("frontmatter is missing `description`".to_string()),
     }
@@ -740,6 +752,12 @@ fn parse_frontmatter(frontmatter: &str) -> Result<(String, String, bool), String
 /// or plain). Anything else — `yes`, `1`, garbage — is not `true`.
 fn is_true(value: &str) -> bool {
     value.eq_ignore_ascii_case("true")
+}
+
+/// Whether a frontmatter scalar is the literal `false` (YAML booleans, quoted
+/// or plain). Anything else — `no`, `0`, garbage — is not `false`.
+fn is_false(value: &str) -> bool {
+    value.eq_ignore_ascii_case("false")
 }
 
 /// The style, chomping, and optional indentation of a `|` or `>` block scalar.
@@ -1084,6 +1102,7 @@ mod tests {
                 .get(name)
                 .unwrap_or_else(|| panic!("{name} must resolve"));
             assert_eq!(skill.source, SkillSource::Builtin, "{name}");
+            assert!(!skill.user_invocable, "{name} must stay model-only");
         }
     }
 
@@ -1879,6 +1898,69 @@ mod tests {
                     .iter()
                     .any(|line| line.starts_with(&format!("- {visible} "))),
                 "{visible} missing: {catalog}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_invocable_false_only_hides_user_invocation() {
+        let (_tmp, user, workspace) = fixture();
+        write_skill(
+            &user,
+            "model-only",
+            "---\nname: model-only\ndescription: Model-only contract\nuser-invocable: false\n---\nbody\n",
+        );
+
+        let loader = scanned_loader(&user, &workspace);
+
+        let skill = loader.get("model-only").expect("still loaded");
+        assert!(!skill.user_invocable);
+        assert!(
+            loader.catalog().contains("- model-only — "),
+            "a model-only skill stays in the model catalog"
+        );
+    }
+
+    #[test]
+    fn user_invocable_only_hides_on_literal_false() {
+        let (_tmp, user, workspace) = fixture();
+        for (dir, value) in [
+            ("plain-false", "false"),
+            ("quoted-false", "\"false\""),
+            ("plain-no", "no"),
+            ("plain-zero", "0"),
+            ("garbage", "maybe"),
+            ("absent-value", ""),
+        ] {
+            write_skill(
+                &user,
+                dir,
+                &format!("---\nname: {dir}\ndescription: D\nuser-invocable: {value}\n---\nbody\n"),
+            );
+        }
+        write_skill(
+            &user,
+            "no-key",
+            "---\nname: no-key\ndescription: D\n---\nbody\n",
+        );
+
+        let loader = scanned_loader(&user, &workspace);
+        for hidden in ["plain-false", "quoted-false"] {
+            assert!(
+                !loader.get(hidden).unwrap().user_invocable,
+                "{hidden} must not be user-invocable"
+            );
+        }
+        for visible in [
+            "plain-no",
+            "plain-zero",
+            "garbage",
+            "absent-value",
+            "no-key",
+        ] {
+            assert!(
+                loader.get(visible).unwrap().user_invocable,
+                "{visible} must stay user-invocable"
             );
         }
     }

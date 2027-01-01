@@ -3211,13 +3211,16 @@ fn slash_opens_the_picker_and_enter_completes_the_skill_name() {
         AppAction::None
     );
     assert!(app.input.picker.open);
-    // The picker lists the builtin capability contracts alongside workspace
-    // skills; typing filters down to the one skill under test.
-    assert!(
-        app.input.picker.matches.len() > 1,
-        "builtins should be listed: {:?}",
-        app.input.picker.matches
-    );
+    // Builtin capability contracts are model-only and stay out of the picker;
+    // only the user-invocable workspace skill under test is listed.
+    let names: Vec<&str> = app
+        .input
+        .picker
+        .matches
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    assert_eq!(names, ["deploy"], "model-only builtins must not be listed");
 
     app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -4019,6 +4022,21 @@ fn unknown_slash_error_keeps_the_typed_text_and_sends_nothing() {
         .blocks
         .iter()
         .all(|block| block.kind != BlockKind::User));
+}
+
+#[test]
+fn model_only_builtin_skill_is_refused_on_slash_submission() {
+    let mut app = app_with_fixture_skill();
+    app.handle_paste("/mcp");
+
+    let action = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert_eq!(action, AppAction::None);
+    assert_eq!(app.composer.text(), "/mcp");
+    let blocks = &app.tabs[0].transcript_snapshot().blocks;
+    assert!(blocks.iter().any(|block| block.kind == BlockKind::Error
+        && block.body.contains("not a user-invocable skill: /mcp")));
+    assert!(blocks.iter().all(|block| block.kind != BlockKind::User));
 }
 
 #[test]
