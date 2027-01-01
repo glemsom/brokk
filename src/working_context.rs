@@ -16,6 +16,7 @@ use crate::estimator::{ContextSize, TokenDelta};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, ContextCodecError, ImagePart, Provider, ToolCall, Usage};
 use crate::session::{Session, TranscriptEvent};
+use crate::state_file::atomic_write;
 
 /// Prefix of the user-facing last-resort compaction notice.
 const COMPACTION_NOTICE_PREFIX: &str = "last-resort compaction:";
@@ -1138,26 +1139,6 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hasher.write(bytes);
     hasher.finish()
-}
-
-/// Writes `bytes` to `path` via a sibling temp file and atomic rename.
-pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("context");
-    let temp = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::now_v7()));
-    let result = (|| {
-        std::fs::write(&temp, bytes)?;
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
 }
 
 pub(crate) fn encode_context_bytes<C: ContextCodec + ?Sized>(
