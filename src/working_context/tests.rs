@@ -2874,6 +2874,7 @@ fn calibrated_compaction_notice_and_event_report_calibrated_measurements() {
 fn automatic_prepare_skips_below_trigger_and_coalesces_backoff_skips() {
     use crate::context_maintenance::{
         MaintenanceOutcome, MaintenancePolicy, MaintenanceSkip, MaintenanceState, PassTrigger,
+        PASS_COOLDOWN_ROUNDS,
     };
 
     let root = tempfile::tempdir().unwrap();
@@ -2894,6 +2895,7 @@ fn automatic_prepare_skips_below_trigger_and_coalesces_backoff_skips() {
         last_post_pass_estimate: Some(10_000),
         last_savings_tokens: 1_000,
         diminishing: true,
+        rounds_since_pass: PASS_COOLDOWN_ROUNDS,
         last_outcome: Some(MaintenanceOutcome::Diminishing),
         calibration_identity: None,
     };
@@ -2930,6 +2932,313 @@ fn automatic_prepare_skips_below_trigger_and_coalesces_backoff_skips() {
         .contains("diminishing returns"));
     assert_eq!(skipped[0]["after_tokens"].as_u64(), Some(10_000));
     assert_eq!(skipped[0]["saved_tokens"].as_u64(), Some(0));
+}
+
+#[test]
+fn automatic_pass_cooldown_skips_rounds_until_expired_and_coalesces_audit() {
+    use crate::context_maintenance::{
+        MaintenancePolicy, MaintenanceSkip, MaintenanceState, PassTrigger, PASS_COOLDOWN_ROUNDS,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create_in(root.path()).unwrap();
+    // 40K window at 75%: trigger 30K, growth delta 8K. A 31K context is above
+    // the trigger with no backoff, so only the cooldown can skip it.
+    let policy = MaintenancePolicy::new(40_000, 75);
+    let state = MaintenanceState {
+        last_post_pass_estimate: Some(20_000),
+        last_savings_tokens: 9_000,
+        diminishing: false,
+        rounds_since_pass: 0,
+        last_outcome: Some(crate::context_maintenance::MaintenanceOutcome::Compacted),
+        calibration_identity: None,
+    };
+    std::fs::write(
+        session.context_maintenance_path(),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+    let mut context = working_context(
+        &session,
+        vec![ChatMessage::text(Role::User, token_filler(31_000))],
+    );
+    // Every quiet round skips with the full remaining count (planning does
+    // not consume the cooldown; reported round usage does), and the skip is
+    // audited once per uninterrupted episode.
+    for round in 0..3 {
+        let start = context.prepare_pass(PassTrigger::Automatic, &policy, "");
+        assert_eq!(
+            start,
+            PassStart::Skipped(MaintenanceSkip::Cooldown {
+                rounds_remaining: PASS_COOLDOWN_ROUNDS
+            }),
+            "round {round}"
+        );
+    }
+    let skipped: Vec<serde_json::Value> = std::fs::read_to_string(session.transcript_path())
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|value| value["type"] == "context_maintenance_skipped")
+        .collect();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("cooldown after automatic maintenance pass"));
+    assert_eq!(skipped[0]["saved_tokens"].as_u64(), Some(0));
+
+    // Reported round usage advances the cooldown; after exactly
+    // PASS_COOLDOWN_ROUNDS rounds the pass is planned again.
+    use crate::provider::Usage;
+    let usage = || Usage {
+        input_tokens: 31_000,
+        output_tokens: 0,
+        cached_tokens: None,
+    };
+    for elapsed in 1..PASS_COOLDOWN_ROUNDS {
+        context.anchor_round_usage(&usage(), "");
+        assert_eq!(
+            context.prepare_pass(PassTrigger::Automatic, &policy, ""),
+            PassStart::Skipped(MaintenanceSkip::Cooldown {
+                rounds_remaining: PASS_COOLDOWN_ROUNDS - elapsed
+            }),
+            "after {elapsed} rounds"
+        );
+    }
+    context.anchor_round_usage(&usage(), "");
+    let PassStart::Proceed { .. } = context.prepare_pass(PassTrigger::Automatic, &policy, "")
+    else {
+        panic!("cooldown must expire after {PASS_COOLDOWN_ROUNDS} rounds");
+    };
+}
+
+#[test]
+fn adopted_passes_stamp_the_cooldown_and_rollback_and_last_resort_do_not() {
+    use crate::context_maintenance::{MaintenanceOutcome, PassTrigger};
+
+    // An adopted automatic pass stamps the cooldown.
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create_in(root.path()).unwrap();
+    let policy = compaction_policy();
+    let mut context = working_context(&session, compaction_history());
+    let compacted = CompactionOutcome::Compacted { usage: None };
+    let PassStart::Proceed { before } = context.prepare_pass(PassTrigger::Automatic, &policy, "")
+    else {
+        // Above the trigger with no backoff the automatic pass proceeds.
+        panic!("automatic pass must proceed on a fresh context above the trigger");
+    };
+    let job = match context.begin_compaction(&policy, CompactionOrigin::Maintenance, "", true) {
+        CompactionBegin::Ready(job) => job,
+        other => panic!("expected compaction job, got {other:?}"),
+    };
+    let outcome = context.finish_compaction(job, compaction_summary(&summary_text(), None));
+    assert!(
+        matches!(outcome, CompactionOutcome::Compacted { .. }),
+        "{outcome:?}"
+    );
+    context.settle_pass(PassConclusion {
+        trigger: PassTrigger::Automatic,
+        policy: &policy,
+        system: "",
+        before,
+        trim_failure: None,
+        compaction: Some(&compacted),
+        synthesized_trim_failure: false,
+    });
+    assert_eq!(
+        context.maintenance_state().rounds_since_pass,
+        0,
+        "an adopted automatic pass stamps the cooldown"
+    );
+
+    // A rolled-back pass does not consume a cooldown window.
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create_in(root.path()).unwrap();
+    let mut context = working_context(&session, compaction_history());
+    let PassStart::Proceed { before } = context.prepare_pass(PassTrigger::Manual, &policy, "")
+    else {
+        panic!("manual pass must proceed");
+    };
+    let failed = CompactionOutcome::Failed {
+        reason: "forced failure".to_string(),
+        usage: None,
+    };
+    let settled = context.settle_pass(PassConclusion {
+        trigger: PassTrigger::Manual,
+        policy: &policy,
+        system: "",
+        before,
+        trim_failure: None,
+        compaction: Some(&failed),
+        synthesized_trim_failure: false,
+    });
+    assert_eq!(settled.outcome, MaintenanceOutcome::Failed);
+    assert_eq!(
+        context.maintenance_state().rounds_since_pass,
+        crate::context_maintenance::PASS_COOLDOWN_ROUNDS,
+        "a rolled-back pass must not stamp the cooldown"
+    );
+
+    // A last-resort pass never stamps: the overflow-recovery safety net
+    // retries right after one and must not be gated.
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create_in(root.path()).unwrap();
+    let mut context = working_context(&session, compaction_history());
+    let compacted = CompactionOutcome::Compacted { usage: None };
+    let PassStart::Proceed { before } = context.prepare_pass(PassTrigger::LastResort, &policy, "")
+    else {
+        panic!("last-resort pass must proceed");
+    };
+    let job = match context.begin_compaction(&policy, CompactionOrigin::LastResort, "", true) {
+        CompactionBegin::Ready(job) => job,
+        other => panic!("expected compaction job, got {other:?}"),
+    };
+    context.finish_compaction(job, compaction_summary(&summary_text(), None));
+    context.settle_pass(PassConclusion {
+        trigger: PassTrigger::LastResort,
+        policy: &policy,
+        system: "",
+        before,
+        trim_failure: None,
+        compaction: Some(&compacted),
+        synthesized_trim_failure: false,
+    });
+    assert_eq!(
+        context.maintenance_state().rounds_since_pass,
+        crate::context_maintenance::PASS_COOLDOWN_ROUNDS,
+        "last-resort passes must not stamp the cooldown"
+    );
+}
+
+#[test]
+fn cooldown_skip_records_again_when_backoff_gives_way_to_cooldown() {
+    use crate::context_maintenance::{
+        MaintenanceOutcome, MaintenancePolicy, MaintenanceSkip, MaintenanceState, PassTrigger,
+        PASS_COOLDOWN_ROUNDS,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create_in(root.path()).unwrap();
+    // 40K window at 50%: trigger 20K, growth delta 8K, savings floor 4K. A
+    // 25K context is above the trigger but below the 28K backoff retry
+    // threshold, so the first skip is BackingOff.
+    let policy = MaintenancePolicy::new(40_000, 50);
+    let state = MaintenanceState {
+        last_post_pass_estimate: Some(20_000),
+        last_savings_tokens: 1_000,
+        diminishing: true,
+        rounds_since_pass: PASS_COOLDOWN_ROUNDS,
+        last_outcome: Some(MaintenanceOutcome::Diminishing),
+        calibration_identity: None,
+    };
+    std::fs::write(
+        session.context_maintenance_path(),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+    let history = vec![
+        ChatMessage::text(Role::User, token_filler(12_000)),
+        ChatMessage::text(Role::User, token_filler(12_000)),
+    ];
+    let mut context = working_context(&session, history);
+    let skip_events = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(session.transcript_path())
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|value| value["type"] == "context_maintenance_skipped")
+            .collect()
+    };
+
+    // Backed off below the growth threshold: one backoff skip event.
+    assert!(matches!(
+        context.prepare_pass(PassTrigger::Automatic, &policy, ""),
+        PassStart::Skipped(MaintenanceSkip::BackingOff { .. })
+    ));
+    assert_eq!(skip_events().len(), 1, "{:?}", skip_events());
+
+    // Grow past the retry threshold so an adopted, above-floor pass runs and
+    // stamps the cooldown instead of setting diminishing again.
+    context.append_user_message(token_filler(6_000));
+    let PassStart::Proceed { before } = context.prepare_pass(PassTrigger::Automatic, &policy, "")
+    else {
+        panic!("growth past the retry threshold must proceed");
+    };
+    let job = match context.begin_compaction(&policy, CompactionOrigin::Maintenance, "", true) {
+        CompactionBegin::Ready(job) => job,
+        other => panic!("expected compaction job, got {other:?}"),
+    };
+    let outcome = context.finish_compaction(job, compaction_summary(&summary_text(), None));
+    assert!(
+        matches!(outcome, CompactionOutcome::Compacted { .. }),
+        "{outcome:?}"
+    );
+    let compacted = CompactionOutcome::Compacted { usage: None };
+    let settled = context.settle_pass(PassConclusion {
+        trigger: PassTrigger::Automatic,
+        policy: &policy,
+        system: "",
+        before,
+        trim_failure: None,
+        compaction: Some(&compacted),
+        synthesized_trim_failure: false,
+    });
+    assert_eq!(settled.outcome, MaintenanceOutcome::Compacted);
+    assert!(!context.maintenance_state().diminishing);
+    assert_eq!(context.maintenance_state().rounds_since_pass, 0);
+
+    // Grow back above the trigger: the cooldown skip reason replaces the
+    // backoff reason, so one new audit event records the transition.
+    context.append_user_message(token_filler(21_000));
+    for round in 0..2 {
+        assert!(
+            matches!(
+                context.prepare_pass(PassTrigger::Automatic, &policy, ""),
+                PassStart::Skipped(MaintenanceSkip::Cooldown { .. })
+            ),
+            "round {round}"
+        );
+    }
+    let events = skip_events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("diminishing returns"));
+    assert!(events[1]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("cooldown after automatic maintenance pass"));
+}
+
+#[test]
+fn manual_and_last_resort_passes_ignore_the_automatic_cooldown() {
+    use crate::context_maintenance::PassTrigger;
+
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create_in(root.path()).unwrap();
+    let policy = compaction_policy();
+    let state = MaintenanceState {
+        last_post_pass_estimate: Some(10_000),
+        last_savings_tokens: 100,
+        diminishing: true,
+        rounds_since_pass: 0,
+        last_outcome: Some(crate::context_maintenance::MaintenanceOutcome::Diminishing),
+        calibration_identity: None,
+    };
+    std::fs::write(
+        session.context_maintenance_path(),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+
+    for trigger in [PassTrigger::Manual, PassTrigger::LastResort] {
+        let mut context = working_context(&session, compaction_history());
+        let PassStart::Proceed { .. } = context.prepare_pass(trigger, &policy, "") else {
+            panic!("{trigger:?} must proceed during an active cooldown");
+        };
+    }
 }
 
 #[test]
@@ -3110,6 +3419,7 @@ fn failed_compaction_rolls_back_trim_history_files_archives_and_records_failure(
 fn manual_and_last_resort_passes_force_compaction_ignoring_trigger_and_backoff() {
     use crate::context_maintenance::{
         MaintenanceOutcome, MaintenancePolicy, MaintenanceSkip, MaintenanceState, PassTrigger,
+        PASS_COOLDOWN_ROUNDS,
     };
 
     for (trigger, origin, prefix) in [
@@ -3131,6 +3441,7 @@ fn manual_and_last_resort_passes_force_compaction_ignoring_trigger_and_backoff()
             last_post_pass_estimate: Some(20_000),
             last_savings_tokens: 100,
             diminishing: true,
+            rounds_since_pass: PASS_COOLDOWN_ROUNDS,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
             calibration_identity: None,
         };

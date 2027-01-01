@@ -284,6 +284,11 @@ impl RuntimeCore {
         self.lock().busy
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_maintenance_cooldown(&self) {
+        self.lock().working.expire_pass_cooldown_for_test();
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, AgentState> {
         self.state
             .lock()

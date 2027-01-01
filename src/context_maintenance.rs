@@ -20,6 +20,11 @@ pub const MAX_RECENT_TAIL_TOKENS: usize = 32_000;
 pub const GROWTH_DELTA_PERCENT: usize = 10;
 pub const MIN_GROWTH_DELTA_TOKENS: usize = 8_000;
 
+/// Provider rounds a successful automatic pass keeps automatic passes away.
+/// A compaction can legitimately land exactly at the smart-zone trigger, which
+/// would otherwise re-arm another automatic pass in the very next round.
+pub const PASS_COOLDOWN_ROUNDS: u32 = 3;
+
 /// Meaningful-savings floor, as a percentage with a token floor.
 pub const MIN_MEANINGFUL_SAVINGS_PERCENT: usize = 5;
 pub const MIN_MEANINGFUL_SAVINGS_TOKENS: usize = 4_000;
@@ -179,7 +184,7 @@ pub enum MaintenanceOutcome {
 /// Only estimates and outcomes live here; thresholds and growth deltas are
 /// recomputed from the current configuration so configuration changes apply on
 /// resume and provider/codec switches.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintenanceState {
     #[serde(default)]
     pub last_post_pass_estimate: Option<usize>,
@@ -187,12 +192,37 @@ pub struct MaintenanceState {
     pub last_savings_tokens: usize,
     #[serde(default)]
     pub diminishing: bool,
+    /// Provider rounds elapsed since the last adopted maintenance pass,
+    /// capped at `PASS_COOLDOWN_ROUNDS`. Defaults to expired so fresh state
+    /// and legacy sidecars (which lack the field) stay fully eligible; an
+    /// adopted pass stamps it back to zero.
+    #[serde(default = "expired_rounds_since_pass")]
+    pub rounds_since_pass: u32,
     #[serde(default)]
     pub last_outcome: Option<MaintenanceOutcome>,
     /// Provider/model/wire/base-URL identity whose token units the persisted
     /// estimates use. Absent in legacy sidecars, which are treated as current.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration_identity: Option<CodecIdentity>,
+}
+
+/// Expired default: no recorded pass, so no cooldown anywhere, including
+/// legacy sidecars that predate the counter.
+fn expired_rounds_since_pass() -> u32 {
+    PASS_COOLDOWN_ROUNDS
+}
+
+impl Default for MaintenanceState {
+    fn default() -> Self {
+        Self {
+            last_post_pass_estimate: None,
+            last_savings_tokens: 0,
+            diminishing: false,
+            rounds_since_pass: expired_rounds_since_pass(),
+            last_outcome: None,
+            calibration_identity: None,
+        }
+    }
 }
 
 /// The two successful maintenance kinds recorded in persisted state.
@@ -371,6 +401,17 @@ pub fn record_attempt(
     }
 }
 
+/// Restarts the automatic-pass cooldown after an adopted pass. Automatic and
+/// manual passes stamp it; a rolled-back pass must not, because it did not
+/// change the context. Last-resort passes deliberately never stamp: the
+/// overflow-recovery safety net retries right after one and must not be gated.
+pub(crate) fn stamp_pass_cooldown(state: &mut MaintenanceState, trigger: PassTrigger) {
+    if trigger == PassTrigger::LastResort {
+        return;
+    }
+    state.rounds_since_pass = 0;
+}
+
 /// Why automatic maintenance is not attempted for this request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenanceSkip {
@@ -380,6 +421,9 @@ pub enum MaintenanceSkip {
         last_post_pass_estimate: usize,
         growth_delta_tokens: usize,
         required_tokens: usize,
+    },
+    Cooldown {
+        rounds_remaining: u32,
     },
 }
 
@@ -392,8 +436,9 @@ pub enum MaintenanceDecision {
 
 /// Decides whether one automatic maintenance pass should run.
 ///
-/// Backoff is checked before the smart-zone trigger so a backed-off runtime
-/// below the trigger still reports why it is skipping.
+/// Backoff is checked before the trigger and cooldown so a backed-off runtime
+/// still reports the growth it must recover, the most actionable reason; the
+/// cooldown applies on top of whatever the backoff arithmetic allows.
 pub fn plan_maintenance(
     policy: &MaintenancePolicy,
     projected_estimate: usize,
@@ -419,6 +464,11 @@ pub fn plan_maintenance(
     }
     if projected_estimate < trigger {
         return MaintenanceDecision::Skip(MaintenanceSkip::BelowTrigger);
+    }
+    if state.rounds_since_pass < PASS_COOLDOWN_ROUNDS {
+        return MaintenanceDecision::Skip(MaintenanceSkip::Cooldown {
+            rounds_remaining: PASS_COOLDOWN_ROUNDS - state.rounds_since_pass,
+        });
     }
     MaintenanceDecision::Maintain
 }
@@ -839,6 +889,7 @@ mod tests {
         let window = MaintenancePolicy::new(100_000, 75);
         assert!(window.maintenance_eligible());
         let fresh = MaintenanceState::default();
+        assert_eq!(fresh.rounds_since_pass, PASS_COOLDOWN_ROUNDS);
         assert_eq!(
             plan_maintenance(&window, 74_999, &fresh),
             MaintenanceDecision::Skip(MaintenanceSkip::BelowTrigger)
@@ -1573,6 +1624,7 @@ mod tests {
             last_post_pass_estimate: Some(70_000),
             last_savings_tokens: 2_000,
             diminishing: true,
+            rounds_since_pass: PASS_COOLDOWN_ROUNDS,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
             calibration_identity: None,
         };
@@ -1637,11 +1689,96 @@ mod tests {
     }
 
     #[test]
+    fn automatic_pass_cooldown_gates_exactly_pass_cooldown_rounds() {
+        let policy = MaintenancePolicy::new(100_000, 75); // trigger 75_000
+        let mut state = MaintenanceState::default();
+
+        // A successful pass clears diminishing and re-arms instantly, but the
+        // cooldown still holds automatic passes away.
+        let outcome = record_successful_pass(
+            &mut state,
+            &policy,
+            MaintenanceSuccess::Compacted,
+            TokenDelta::new(80_000, 75_000),
+            75_000,
+        );
+        assert_eq!(outcome, MaintenanceOutcome::Compacted);
+        assert!(!state.diminishing);
+        assert_eq!(state.rounds_since_pass, PASS_COOLDOWN_ROUNDS);
+        stamp_pass_cooldown(&mut state, PassTrigger::Automatic);
+        assert_eq!(
+            plan_maintenance(&policy, 90_000, &state),
+            MaintenanceDecision::Skip(MaintenanceSkip::Cooldown {
+                rounds_remaining: PASS_COOLDOWN_ROUNDS
+            })
+        );
+
+        assert_eq!(state.rounds_since_pass, 0);
+
+        // The cooldown expires after exactly PASS_COOLDOWN_ROUNDS rounds.
+        for elapsed in 1..PASS_COOLDOWN_ROUNDS {
+            state.rounds_since_pass = elapsed;
+            assert_eq!(
+                plan_maintenance(&policy, 90_000, &state),
+                MaintenanceDecision::Skip(MaintenanceSkip::Cooldown {
+                    rounds_remaining: PASS_COOLDOWN_ROUNDS - elapsed
+                }),
+                "round {elapsed}"
+            );
+        }
+        state.rounds_since_pass = PASS_COOLDOWN_ROUNDS;
+        assert_eq!(
+            plan_maintenance(&policy, 90_000, &state),
+            MaintenanceDecision::Maintain
+        );
+        // Rounds past the cap stay eligible.
+        state.rounds_since_pass = PASS_COOLDOWN_ROUNDS + 5;
+        assert_eq!(
+            plan_maintenance(&policy, 90_000, &state),
+            MaintenanceDecision::Maintain
+        );
+
+        // Failed passes are gated by the cooldown too, and backoff keeps
+        // precedence as the more informative reason.
+        let mut failed = MaintenanceState::default();
+        record_failed_pass(&mut failed, TokenDelta::new(80_000, 79_000), 79_000);
+        assert!(failed.diminishing);
+        stamp_pass_cooldown(&mut failed, PassTrigger::Automatic);
+        assert_eq!(
+            plan_maintenance(&policy, 74_999, &failed),
+            MaintenanceDecision::Skip(MaintenanceSkip::BackingOff {
+                last_post_pass_estimate: 79_000,
+                growth_delta_tokens: 10_000,
+                required_tokens: 89_000,
+            })
+        );
+        // Backoff satisfied but the cooldown still runs: the pass that caused
+        // the backoff stamped it.
+        assert_eq!(
+            plan_maintenance(&policy, 90_000, &failed),
+            MaintenanceDecision::Skip(MaintenanceSkip::Cooldown {
+                rounds_remaining: PASS_COOLDOWN_ROUNDS
+            })
+        );
+        // A cooldown skip still respects the trigger and eligibility.
+        assert_eq!(
+            plan_maintenance(&policy, 74_999, &state),
+            MaintenanceDecision::Skip(MaintenanceSkip::BelowTrigger)
+        );
+        let tiny = MaintenancePolicy::new(16_000, 75);
+        assert_eq!(
+            plan_maintenance(&tiny, 20_000, &state),
+            MaintenanceDecision::Skip(MaintenanceSkip::IneligibleWindow)
+        );
+    }
+
+    #[test]
     fn maintenance_state_round_trips_through_json_and_defaults_missing_fields() {
         let state = MaintenanceState {
             last_post_pass_estimate: Some(72_000),
             last_savings_tokens: 4_321,
             diminishing: true,
+            rounds_since_pass: PASS_COOLDOWN_ROUNDS,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
             calibration_identity: None,
         };
@@ -1654,6 +1791,41 @@ mod tests {
         assert_eq!(empty.last_post_pass_estimate, None);
         assert!(!empty.diminishing);
         assert_eq!(empty.last_outcome, None);
+        assert_eq!(empty.rounds_since_pass, PASS_COOLDOWN_ROUNDS);
+
+        // A legacy sidecar without the cooldown field resumes with full
+        // eligibility: the absent counter defaults to elapsed, never to a
+        // fabricated cooldown, so the existing backoff arithmetic decides.
+        let legacy = MaintenanceState {
+            last_post_pass_estimate: Some(72_000),
+            last_savings_tokens: 100,
+            diminishing: true,
+            rounds_since_pass: 1,
+            last_outcome: Some(MaintenanceOutcome::Diminishing),
+            calibration_identity: None,
+        };
+        let mut legacy_json = serde_json::to_value(&legacy).unwrap();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("rounds_since_pass");
+        let resumed: MaintenanceState = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(resumed.rounds_since_pass, PASS_COOLDOWN_ROUNDS);
+        assert!(resumed.diminishing);
+        assert_eq!(resumed.last_post_pass_estimate, Some(72_000));
+        let policy = MaintenancePolicy::new(100_000, 75);
+        assert_eq!(
+            plan_maintenance(&policy, 81_999, &resumed),
+            MaintenanceDecision::Skip(MaintenanceSkip::BackingOff {
+                last_post_pass_estimate: 72_000,
+                growth_delta_tokens: 10_000,
+                required_tokens: 82_000,
+            })
+        );
+        assert_eq!(
+            plan_maintenance(&policy, 82_000, &resumed),
+            MaintenanceDecision::Maintain
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::compaction;
 use crate::config::{CodecIdentity, ProviderConfig, WireFormat};
 use crate::context_maintenance::{
     self, CompactionObservation, MaintenanceAttempt, MaintenanceOutcome, MaintenancePolicy,
-    MaintenanceSkip, MaintenanceState, PassTrigger,
+    MaintenanceSkip, MaintenanceState, PassTrigger, PASS_COOLDOWN_ROUNDS,
 };
 use crate::conversation::Conversation;
 use crate::edit_validation::EditValidator;
@@ -272,6 +272,14 @@ struct MaintenancePassTransaction {
     actions: Vec<MaintenancePassAction>,
 }
 
+/// Which kind of automatic skip is currently being audited, so a run records
+/// at most one transcript event per uninterrupted episode of that kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkipEpisode {
+    BackingOff,
+    Cooldown,
+}
+
 /// How a maintenance pass starts: either an automatic planning skip or an open
 /// transaction with the measured pre-pass context size.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,6 +298,12 @@ pub(crate) struct PassConclusion<'a> {
     pub trim_failure: Option<&'a str>,
     pub compaction: Option<&'a CompactionOutcome>,
     pub synthesized_trim_failure: bool,
+}
+
+/// Which pass triggered a settled recording and whether it was adopted.
+pub(crate) struct SettledAdoption {
+    pub trigger: PassTrigger,
+    pub adopted: bool,
 }
 
 /// The classified, recorded, and settled result of one maintenance pass.
@@ -323,7 +337,10 @@ pub struct WorkingContext {
     calibration_identity: Option<CodecIdentity>,
     maintenance_state: MaintenanceState,
     maintenance_loaded: bool,
-    backoff_skip_recorded: bool,
+    /// Set when an adopted pass stamps the cooldown: the provider round the
+    /// pass ran in is not quiet, so it must not consume a cooldown round.
+    skip_cooldown_round: bool,
+    skip_episode_recorded: Option<SkipEpisode>,
     pending_maintenance: Option<PendingMaintenance>,
     maintenance_pass: Option<MaintenancePassTransaction>,
     resumed_tail: Option<(usize, usize)>,
@@ -347,7 +364,8 @@ impl WorkingContext {
             calibration_identity: None,
             maintenance_state: MaintenanceState::default(),
             maintenance_loaded: false,
-            backoff_skip_recorded: false,
+            skip_cooldown_round: false,
+            skip_episode_recorded: None,
             pending_maintenance: None,
             maintenance_pass: None,
             resumed_tail: None,
@@ -460,22 +478,26 @@ impl WorkingContext {
         }
     }
 
-    /// Returns true once per uninterrupted backed-off episode so repeated
-    /// automatic skips do not flood the transcript.
-    fn note_backoff_skip_transition(&mut self) -> bool {
-        if self.backoff_skip_recorded {
+    /// Returns true once per uninterrupted skip episode of the given kind, so
+    /// repeated automatic skips do not flood the transcript. A change of skip
+    /// kind (backoff <-> cooldown) starts a new episode and records again,
+    /// because the audited reason would otherwise go stale.
+    fn note_skip_transition(&mut self, episode: SkipEpisode) -> bool {
+        if self.skip_episode_recorded == Some(episode) {
             false
         } else {
-            self.backoff_skip_recorded = true;
+            self.skip_episode_recorded = Some(episode);
             true
         }
     }
 
-    fn clear_backoff_skip_transition(&mut self) {
-        self.backoff_skip_recorded = false;
+    fn clear_skip_transition(&mut self) {
+        self.skip_episode_recorded = None;
     }
 
-    /// Records a maintenance attempt and persists the post-pass estimate.
+    /// Records a maintenance attempt and persists the post-pass estimate;
+    /// stamping the cooldown for adopted passes happens in `record_pass_result`
+    /// so the pure recording path stays trigger-agnostic.
     fn record_pass_attempt(
         &mut self,
         policy: &MaintenancePolicy,
@@ -519,7 +541,7 @@ impl WorkingContext {
                         growth_delta_tokens,
                         required_tokens,
                     } => {
-                        if self.note_backoff_skip_transition() {
+                        if self.note_skip_transition(SkipEpisode::BackingOff) {
                             let reason = format!(
                                 "diminishing returns: projected {estimate_before} tokens is below retry threshold {required_tokens} (last post-pass {last_post_pass_estimate} + growth delta {growth_delta_tokens}; smart-zone trigger {})",
                                 policy.trigger_tokens()
@@ -534,8 +556,24 @@ impl WorkingContext {
                             );
                         }
                     }
+                    MaintenanceSkip::Cooldown { rounds_remaining } => {
+                        if self.note_skip_transition(SkipEpisode::Cooldown) {
+                            let reason = format!(
+                                "cooldown after automatic maintenance pass: {rounds_remaining} quiet round(s) remain (smart-zone trigger {})",
+                                policy.trigger_tokens()
+                            );
+                            self.session.record_or_warn(
+                                &TranscriptEvent::context_maintenance_skipped(
+                                    reason,
+                                    estimate_before as u64,
+                                    estimate_before as u64,
+                                    0,
+                                ),
+                            );
+                        }
+                    }
                     MaintenanceSkip::IneligibleWindow | MaintenanceSkip::BelowTrigger => {
-                        self.clear_backoff_skip_transition();
+                        self.clear_skip_transition();
                     }
                 }
                 return PassStart::Skipped(skip);
@@ -574,6 +612,10 @@ impl WorkingContext {
             conclusion.before,
             attempt,
             failure.clone(),
+            SettledAdoption {
+                trigger: conclusion.trigger,
+                adopted: !rollback,
+            },
         );
         SettledPass {
             outcome,
@@ -786,10 +828,20 @@ impl WorkingContext {
             before,
             MaintenanceAttempt::Failed,
             Some(failure),
+            SettledAdoption {
+                trigger: PassTrigger::Automatic,
+                // The provider rejected the adopted rewrite, so the runtime
+                // is back where the pass started: the reverted pass must not
+                // start a cooldown window of its own.
+                adopted: false,
+            },
         );
         true
     }
 
+    /// Records one settled pass. `settled` reports whether the pass was
+    /// adopted; a rolled-back or provider-reverted pass passes `false` so it
+    /// records backoff without stamping the cooldown.
     fn record_pass_result(
         &mut self,
         policy: &MaintenancePolicy,
@@ -797,11 +849,19 @@ impl WorkingContext {
         before: ContextSize,
         attempt: MaintenanceAttempt,
         failure: Option<String>,
+        settled: SettledAdoption,
     ) -> MaintenanceOutcome {
         let after = self.unanchored_context_size(system);
         let delta = TokenDelta::new(before.tokens(), after.tokens());
-        self.clear_backoff_skip_transition();
+        self.clear_skip_transition();
         let recorded = self.record_pass_attempt(policy, attempt, delta, delta.after);
+        if settled.adopted {
+            context_maintenance::stamp_pass_cooldown(&mut self.maintenance_state, settled.trigger);
+            // The provider round the pass ran in is not quiet: it must not
+            // consume one of the cooldown's rounds.
+            self.skip_cooldown_round = true;
+            self.persist_maintenance_state();
+        }
         if let Some(reason) = failure {
             self.session
                 .record_or_warn(&TranscriptEvent::context_maintenance_failed(reason, delta));
@@ -832,6 +892,33 @@ impl WorkingContext {
         if let Some(calibration) = TokenCalibration::from_usage(total, raw) {
             self.calibration = calibration;
         }
+        self.advance_pass_cooldown();
+    }
+
+    /// Test hook: clears the automatic-pass cooldown so a test can drive the
+    /// next turn past a pass the cooldown would otherwise gate.
+    #[cfg(test)]
+    pub(crate) fn expire_pass_cooldown_for_test(&mut self) {
+        self.load_maintenance_state_if_needed();
+        self.maintenance_state.rounds_since_pass = PASS_COOLDOWN_ROUNDS;
+        self.skip_cooldown_round = false;
+        self.persist_maintenance_state();
+    }
+
+    /// Advances the automatic-pass cooldown by one provider round.
+    ///
+    /// Every completed provider round reaches `anchor_round_usage` exactly
+    /// once, so rounds that never planned a pass (no usage reported because
+    /// the provider call failed) simply do not count toward the cooldown.
+    fn advance_pass_cooldown(&mut self) {
+        if std::mem::take(&mut self.skip_cooldown_round) {
+            return;
+        }
+        if self.maintenance_state.rounds_since_pass >= PASS_COOLDOWN_ROUNDS {
+            return;
+        }
+        self.maintenance_state.rounds_since_pass += 1;
+        self.persist_maintenance_state();
     }
 
     /// Measures the context size of the next provider request.

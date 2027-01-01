@@ -150,5 +150,8 @@ edits its own working context, and the append-only conversation transcript
 remains the truthful record. After a pass that saves less than the
 meaningful-savings floor, or that fails, the runtime backs off and persists its
 post-pass estimate until the context grows enough to retry
-(`context.maintenance.json`); repeated backed-off rounds record one skip audit
-event on transition rather than flooding the transcript.
+(`context.maintenance.json`); any adopted pass additionally starts a fixed
+round-based cooldown that keeps automatic passes away for a few provider rounds
+(manual and last-resort passes are never gated and last-resort never starts it);
+repeated backed-off or cooldown rounds record one skip audit event on transition
+rather than flooding the transcript.

@@ -716,7 +716,7 @@ mod tests {
 
     #[tokio::test]
     async fn automatic_backoff_skip_records_audit_and_does_not_mutate_state() {
-        use crate::context_maintenance::MaintenanceState;
+        use crate::context_maintenance::{MaintenanceState, PASS_COOLDOWN_ROUNDS};
 
         let tmp = tempfile::tempdir().unwrap();
         let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
@@ -724,6 +724,7 @@ mod tests {
             last_post_pass_estimate: Some(10_000),
             last_savings_tokens: 1_000,
             diminishing: true,
+            rounds_since_pass: PASS_COOLDOWN_ROUNDS,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
             calibration_identity: None,
         };
@@ -791,7 +792,7 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_backoff_skips_coalesce_and_record_again_on_transition() {
-        use crate::context_maintenance::MaintenanceState;
+        use crate::context_maintenance::{MaintenanceState, PASS_COOLDOWN_ROUNDS};
 
         let tmp = tempfile::tempdir().unwrap();
         let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
@@ -799,6 +800,7 @@ mod tests {
             last_post_pass_estimate: Some(10_000),
             last_savings_tokens: 1_000,
             diminishing: true,
+            rounds_since_pass: PASS_COOLDOWN_ROUNDS,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
             calibration_identity: None,
         };
@@ -1452,7 +1454,7 @@ mod tests {
 
     #[tokio::test]
     async fn calibrated_estimate_crosses_backoff_retry_threshold() {
-        use crate::context_maintenance::MaintenanceState;
+        use crate::context_maintenance::{MaintenanceState, PASS_COOLDOWN_ROUNDS};
 
         let tmp = tempfile::tempdir().unwrap();
         let session = Session::create_in(&tmp.path().join("sessions")).unwrap();
@@ -1472,6 +1474,7 @@ mod tests {
             last_post_pass_estimate: Some(25_000),
             last_savings_tokens: 100,
             diminishing: true,
+            rounds_since_pass: PASS_COOLDOWN_ROUNDS,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
             calibration_identity: None,
         };

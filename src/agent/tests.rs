@@ -5415,6 +5415,10 @@ async fn diminishing_trim_backs_off_until_growth_then_compacts_once() {
         .iter()
         .any(|event| matches!(event, AgentEvent::CompactionNotice(_))));
 
+    // The trim pass stamped the automatic-pass cooldown; expire it so the
+    // growth-retry turn below exercises backoff growth, not the cooldown.
+    runtime.expire_maintenance_cooldown();
+
     let required = trigger.max(last_post + growth_delta);
     inject_filler_to_target(&runtime, trigger + 500);
     let backed_off_estimate = projected_context_estimate(&runtime);
@@ -5435,8 +5439,12 @@ async fn diminishing_trim_backs_off_until_growth_then_compacts_once() {
         AgentEvent::Notice(_) | AgentEvent::CompactionNotice(_)
     )));
     let state_after_skip = read_maintenance_state(&harness);
+    let mut expected_skip_state = state;
+    // The cooldown-expiry hook above is the only intended difference; the
+    // skip itself must not touch any backoff arithmetic.
+    expected_skip_state.rounds_since_pass = crate::context_maintenance::PASS_COOLDOWN_ROUNDS;
     assert_eq!(
-        state_after_skip, state,
+        state_after_skip, expected_skip_state,
         "backoff state unchanged while skipped"
     );
     let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
@@ -5786,7 +5794,7 @@ async fn manual_compaction_trims_before_compacting_below_the_trigger() {
 
 #[tokio::test]
 async fn manual_compaction_bypasses_backoff_state() {
-    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState};
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState, PASS_COOLDOWN_ROUNDS};
 
     let harness = Harness::new(Posture::Unsafe);
     configure_maintenance_fixture(&harness, WireFormat::Chat);
@@ -5799,6 +5807,7 @@ async fn manual_compaction_bypasses_backoff_state() {
             last_post_pass_estimate: Some(40_000),
             last_savings_tokens: 1_000,
             diminishing: true,
+            rounds_since_pass: PASS_COOLDOWN_ROUNDS,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
             calibration_identity: None,
         },
@@ -5999,7 +6008,7 @@ async fn manual_compaction_concurrent_in_memory_mutation_wins() {
 
 #[tokio::test]
 async fn last_resort_threshold_compaction_still_runs_after_maintenance_backoff() {
-    use crate::context_maintenance::MaintenanceState;
+    use crate::context_maintenance::{MaintenanceState, PASS_COOLDOWN_ROUNDS};
 
     let harness = Harness::new(Posture::Unsafe);
     configure_maintenance_fixture(&harness, WireFormat::Chat);
@@ -6013,6 +6022,7 @@ async fn last_resort_threshold_compaction_still_runs_after_maintenance_backoff()
             last_post_pass_estimate: Some(60_000),
             last_savings_tokens: 1_000,
             diminishing: true,
+            rounds_since_pass: PASS_COOLDOWN_ROUNDS,
             last_outcome: Some(crate::context_maintenance::MaintenanceOutcome::Diminishing),
             calibration_identity: None,
         },
@@ -6064,8 +6074,108 @@ async fn last_resort_threshold_compaction_still_runs_after_maintenance_backoff()
 }
 
 #[tokio::test]
+async fn overflow_recovery_ignores_the_cooldown_stamped_by_a_successful_pass() {
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenancePolicy};
+
+    let harness = Harness::new(Posture::Unsafe);
+    configure_maintenance_fixture(&harness, WireFormat::Chat);
+    let policy = MaintenancePolicy::new(80_000, 50);
+    let trigger = policy.trigger_tokens();
+    let savings_floor = policy.meaningful_savings_tokens();
+
+    let provider = MockProvider::new(vec![
+        // Turn 1: a failing tool pair the automatic trim can excerpt.
+        Script::Events(vec![
+            tool_call("fail-big", "printf 'x%.0s' {1..60000}; exit 3"),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("first turn done"), StreamEvent::Done]),
+        // Turn 2: above the trigger the automatic pass trims, then compacts
+        // (the summary script), then answers the task; the successful pass
+        // stamps the cooldown.
+        Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(500, 30),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("trimmed turn done"), StreamEvent::Done]),
+        // Turn 3 overflows: the cooldown must not gate overflow recovery.
+        Script::Error(
+            "provider returned HTTP 400: context_length_exceeded: maximum context length exceeded"
+                .to_string(),
+        ),
+        // Last-resort summary call, then the retried request and its answer.
+        Script::Events(vec![
+            text_delta(&summary_text()),
+            usage(500, 40),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![StreamEvent::Done]),
+        Script::Events(vec![
+            text_delta("recovered after overflow"),
+            StreamEvent::Done,
+        ]),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+
+    let mut first = runtime.spawn_turn("run failing check".to_string()).unwrap();
+    drain(&mut first).await;
+    first.join.await.unwrap();
+
+    inject_filler_to_target(&runtime, trigger + 120);
+    let mut second = runtime
+        .spawn_turn("continue after trim".to_string())
+        .unwrap();
+    let second_events = drain(&mut second).await;
+    second.join.await.unwrap();
+
+    let state = read_maintenance_state(&harness);
+    assert!(
+        state.last_savings_tokens >= savings_floor,
+        "the turn-2 pass must save above the floor: saved={}",
+        state.last_savings_tokens
+    );
+    assert_eq!(
+        state.last_outcome,
+        Some(MaintenanceOutcome::Compacted),
+        "the turn-2 pass must be a real successful pass"
+    );
+    assert_eq!(
+        state.rounds_since_pass, 0,
+        "the adopted pass stamps the cooldown"
+    );
+    assert!(!state.diminishing);
+
+    // Grow to just under the last-resort threshold (min(90% stop, window-16K
+    // reserve) = 64K): the gate cannot compact below the reserve, and the
+    // provider overflow below is the only recovery left.
+    inject_filler_to_target(&runtime, 63_000);
+    let mut third = runtime
+        .spawn_turn("overflow under cooldown".to_string())
+        .unwrap();
+    let events = drain(&mut third).await;
+    third.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert!(
+        requests.len() >= 5,
+        "expected task rounds, overflow, last-resort summary, and retry: {requests:?}"
+    );
+    let last = requests.last().expect("a request");
+    assert!(!last.tools.is_empty(), "the retried request carries tools");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionNotice(message) if message.starts_with("last-resort compaction:")
+    )));
+    assert!(second_events.iter().any(|event| matches!(
+        event,
+        AgentEvent::CompactionNotice(message) if message.starts_with("context compacted:")
+    )));
+}
+
+#[tokio::test]
 async fn last_resort_overflow_compaction_still_runs_after_maintenance_backoff() {
-    use crate::context_maintenance::MaintenanceState;
+    use crate::context_maintenance::{MaintenanceState, PASS_COOLDOWN_ROUNDS};
 
     let harness = Harness::new(Posture::Unsafe);
     configure_maintenance_fixture(&harness, WireFormat::Chat);
@@ -6077,6 +6187,7 @@ async fn last_resort_overflow_compaction_still_runs_after_maintenance_backoff() 
             last_post_pass_estimate: Some(40_000),
             last_savings_tokens: 1_000,
             diminishing: true,
+            rounds_since_pass: PASS_COOLDOWN_ROUNDS,
             last_outcome: Some(crate::context_maintenance::MaintenanceOutcome::Diminishing),
             calibration_identity: None,
         },
@@ -6837,7 +6948,7 @@ async fn maintenance_uses_unanchored_estimate_for_eligibility_events_and_state()
 
 #[tokio::test]
 async fn last_resort_compaction_trims_a_failed_tool_pair_before_summarizing() {
-    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState};
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState, PASS_COOLDOWN_ROUNDS};
 
     let harness = Harness::new(Posture::Unsafe);
     configure_maintenance_fixture(&harness, WireFormat::Chat);
@@ -6850,6 +6961,7 @@ async fn last_resort_compaction_trims_a_failed_tool_pair_before_summarizing() {
             last_post_pass_estimate: Some(60_000),
             last_savings_tokens: 1_000,
             diminishing: true,
+            rounds_since_pass: PASS_COOLDOWN_ROUNDS,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
             calibration_identity: None,
         },
@@ -6938,7 +7050,7 @@ async fn last_resort_compaction_trims_a_failed_tool_pair_before_summarizing() {
 
 #[tokio::test]
 async fn repeated_backed_off_provider_rounds_record_one_skip_event() {
-    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState};
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState, PASS_COOLDOWN_ROUNDS};
 
     let harness = Harness::new(Posture::Unsafe);
     configure_maintenance_fixture(&harness, WireFormat::Chat);
@@ -6946,6 +7058,7 @@ async fn repeated_backed_off_provider_rounds_record_one_skip_event() {
         last_post_pass_estimate: Some(40_000),
         last_savings_tokens: 1_000,
         diminishing: true,
+        rounds_since_pass: PASS_COOLDOWN_ROUNDS,
         last_outcome: Some(MaintenanceOutcome::Diminishing),
         calibration_identity: None,
     };
@@ -6980,7 +7093,7 @@ async fn repeated_backed_off_provider_rounds_record_one_skip_event() {
 
 #[tokio::test]
 async fn backed_off_round_below_trigger_records_skip_event_with_sizes() {
-    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState};
+    use crate::context_maintenance::{MaintenanceOutcome, MaintenanceState, PASS_COOLDOWN_ROUNDS};
 
     let harness = Harness::new(Posture::Unsafe);
     configure_maintenance_fixture(&harness, WireFormat::Chat);
@@ -6990,6 +7103,7 @@ async fn backed_off_round_below_trigger_records_skip_event_with_sizes() {
             last_post_pass_estimate: Some(40_000),
             last_savings_tokens: 1_000,
             diminishing: true,
+            rounds_since_pass: PASS_COOLDOWN_ROUNDS,
             last_outcome: Some(MaintenanceOutcome::Diminishing),
             calibration_identity: None,
         },

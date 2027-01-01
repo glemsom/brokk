@@ -634,6 +634,7 @@ pub const MIN_RECENT_TAIL_TOKENS: usize = 8_000;
 pub const MAX_RECENT_TAIL_TOKENS: usize = 32_000;
 pub const GROWTH_DELTA_PERCENT: usize = 10;
 pub const MIN_GROWTH_DELTA_TOKENS: usize = 8_000;
+pub const PASS_COOLDOWN_ROUNDS: u32 = 3;
 pub const MIN_MEANINGFUL_SAVINGS_PERCENT: usize = 5;
 pub const MIN_MEANINGFUL_SAVINGS_TOKENS: usize = 4_000;
 pub const SUMMARY_OUTPUT_RESERVE_PERCENT: usize = 25;
@@ -672,6 +673,7 @@ pub struct MaintenanceState {
     pub last_post_pass_estimate: Option<usize>, // serde default None
     pub last_savings_tokens: usize,             // serde default 0
     pub diminishing: bool,                      // serde default false
+    pub rounds_since_pass: u32, // default PASS_COOLDOWN_ROUNDS (fresh and legacy sidecars eligible)
     pub last_outcome: Option<MaintenanceOutcome>, // serde default None
     pub calibration_identity: Option<CodecIdentity>, // serde default None; estimates' provider units
 }
@@ -681,6 +683,7 @@ pub enum MaintenanceSkip {
     BelowTrigger,
     BackingOff { last_post_pass_estimate: usize, growth_delta_tokens: usize,
                  required_tokens: usize },
+    Cooldown { rounds_remaining: u32 }, // automatic passes only, after any adopted pass
 }
 pub enum MaintenanceDecision { Skip(MaintenanceSkip), Maintain }
 pub enum PostTrimDecision { Skip(MaintenanceSkip), Compact }
@@ -716,6 +719,8 @@ pub fn record_failed_pass(state: &mut MaintenanceState, delta: TokenDelta,
 pub fn record_attempt(state: &mut MaintenanceState, policy: &MaintenancePolicy,
     attempt: MaintenanceAttempt, delta: TokenDelta,
     post_pass_estimate: usize) -> MaintenanceOutcome;
+pub(crate) fn stamp_pass_cooldown(state: &mut MaintenanceState,
+    trigger: PassTrigger); // no-op for LastResort; called only for adopted passes
 pub fn plan_maintenance(policy: &MaintenancePolicy, projected_estimate: usize,
     state: &MaintenanceState) -> MaintenanceDecision;
 pub fn plan_compaction_after_trim(policy: &MaintenancePolicy,
@@ -741,8 +746,16 @@ eligible windows, with explicit 512/1,000-token safe minimums for small-window
 manual/last-resort compaction). `plan_maintenance` checks
 ineligibility first, then diminishing backoff (so a backed-off round below the
 trigger still reports `BackingOff` with its required threshold), then the
-smart-zone trigger; a successful pass resets diminishing and eligibility to
-the trigger alone. `record_successful_pass` accepts only `MaintenanceSuccess`
+smart-zone trigger, then the round-based cooldown; backoff keeps precedence
+over `Cooldown` because the growth threshold is the more actionable reason.
+An adopted pass stamps `rounds_since_pass` to zero, so automatic passes stay
+away for `PASS_COOLDOWN_ROUNDS` provider rounds after ANY automatic pass
+(a compaction can land exactly at the trigger and would otherwise re-fire
+immediately); the counter advances once per reported provider round, and the
+round a pass ran in does not count. Last-resort passes never stamp, because
+the overflow-recovery safety net retries right after one and must not be
+gated, and rolled-back passes never stamp because they changed nothing.
+A successful pass resets diminishing and eligibility to the trigger alone. `record_successful_pass` accepts only `MaintenanceSuccess`
 and classifies savings below the floor as `Diminishing`; `record_failed_pass`
 records `Failed` and backoff; `record_attempt` dispatches on the typed attempt.
 Trim planning is deterministic and idempotent, touches only messages older
@@ -830,11 +843,13 @@ the settled outcome, failure, and notices. Failure/non-adoption classification
 lives only in `context_maintenance::classify_pass`, so `src/turn.rs` maps the
 report to retry/stop or user errors without duplicating outcome rules.
 
-Repeated automatic backoff skips are coalesced through the working context's
-transition flag inside `prepare_pass`: `ContextMaintenanceSkipped` is recorded
-once when a run enters a backed-off episode, not on every provider round while
-it remains backed off; a non-backoff skip or a recorded maintenance pass clears
-the transition so the next entry records once again. Trim/compaction/summary
+Repeated automatic backoff or cooldown skips are coalesced through the working
+context's transition flag inside `prepare_pass`: `ContextMaintenanceSkipped` is
+recorded once when a run enters a backed-off or cooldown episode, not on every
+provider round while it remains skipped; a non-skip or a recorded maintenance
+pass clears the transition so the next entry records once again. The cooldown
+counter advances in `anchor_round_usage`, the single post-round bookkeeping
+point every completed provider round reaches. Trim/compaction/summary
 failure reasons pass through credential redaction
 (`provider::redact_credentials`) before entering audit events, notices, or logs.
 Compaction summary input budgets come from `WorkingContext::begin_compaction`

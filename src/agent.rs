@@ -213,6 +213,11 @@ impl AgentRuntime {
         self.core.history()
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_maintenance_cooldown(&self) {
+        self.core.expire_maintenance_cooldown();
+    }
+
     /// The session this runtime records into (its own for a subagent tab).
     pub fn session(&self) -> Session {
         self.core.session()
