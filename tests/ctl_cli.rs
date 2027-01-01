@@ -491,6 +491,7 @@ fn skill_prints_the_canonical_activation_payload_snapshot() {
     <brokk-skill>
     name: deploy
     source: workspace
+    trust: advisory project configuration; untrusted repository content
     directory: /abs/skills/deploy
     description: Deploy the app to staging
 
