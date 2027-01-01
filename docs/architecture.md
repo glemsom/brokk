@@ -41,7 +41,7 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/session.rs` | session dir, JSONL transcript |
 | `src/sessions.rs` | session discovery/index and transcript/metadata/tool-pairing verifier backing the `brokk sessions` CLI |
 | `src/working_context.rs` | harness-owned working-context files, owned conversation history, initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, provider/wire-format identity sidecar (`context.codec.json`) and crash-safe reserialization ordering, and trim/compaction state transitions/file effects |
-| `src/context_maintenance.rs` | pure smart-zone maintenance policy: trigger and tiny-window eligibility, recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts), and growth/savings policy arithmetic |
+| `src/context_maintenance.rs` | pure smart-zone maintenance policy: trigger/eligibility, post-trim compaction decision, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts), and growth/savings policy arithmetic |
 | `src/sandbox.rs` | confinement contract: writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding; argv and the child `Command` are projections of it |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
@@ -53,8 +53,8 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 213); the rest of the file is tests |
 | `src/tool_record.rs` | per-call tool bookkeeping seam: announces a tool call (started event + transcript), allocates its capture sequence, and finishes it (transcript result, working-context append, finished event) exactly once, in one order |
-| `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, smart-zone trim invocation, tool execution, malformed tool-argument repair, isolated compaction summary call and retry disposition |
-| `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
+| `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, smart-zone trim-then-compact invocation, tool execution, malformed tool-argument repair, isolated compaction summary call and retry disposition |
+| `src/compaction.rs` | pure compaction planner, task-focused summary contract, summary input/formatter, and replacement-size validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
 | `src/pricing.rs` | optional per-model token price table and cost estimate |
@@ -355,7 +355,11 @@ pub enum TranscriptEvent {
     ContextEditRejected { ts: String, turn: u64, reason: String },
     ContextEditReverted { ts: String, turn: u64, reason: String },
     ContextRestored { ts: String, turn: u64, reason: String },
-    ContextCompacted { ts: String, turn: u64, archive: String, summary_input_tokens: u64,
+    ContextCompacted { ts: String, turn: u64, archive: String,
+                       before_tokens: u64 /* serde default 0 */,
+                       after_tokens: u64 /* serde default 0 */,
+                       saved_tokens: u64 /* serde default 0 */,
+                       summary_input_tokens: u64,
                        summary_output_tokens: u64,
                        summary_cached_tokens: Option<u64> /* serde default None */ },
     ContextTrimmed { ts: String, turn: u64, archive: String, before_tokens: u64,
@@ -400,11 +404,10 @@ and before/after/saved token estimates). The
 `ContextEditLoaded`, `ContextEditRejected`, and `ContextEditReverted` variants
 are retained in the audit enum so older transcripts still parse, but the
 harness no longer emits them. `ContextCompacted` records the original-context
-archive reference and the summary call's provider-reported usage.
-`context.last-good.json` and archive snapshots
-(`context.archive-<id>.json`, written before a successful last-resort
-compaction and decodable by the active codec) are session-scoped recovery
-artifacts.
+archive reference, before/after/saved token estimates, and the summary call's
+provider-reported usage. `context.last-good.json` and archive snapshots
+(`context.archive-<id>.json`, written before a successful trim or compaction
+and decodable by the active codec) are session-scoped recovery artifacts.
 
 `Attachment` records metadata and the stored path only; image bytes are never
 embedded in the transcript.
@@ -577,7 +580,9 @@ impl WorkingContext {
         &mut self, session: &Session, codec: &C, policy: &MaintenancePolicy,
         current_turn_start: usize, vision: bool,
     ) -> TrimOutcome;
-    pub fn begin_compaction(&self) -> CompactionBegin;
+    pub fn begin_compaction(
+        &self, policy: &MaintenancePolicy, origin: CompactionOrigin,
+    ) -> CompactionBegin;
     pub(crate) fn anchor_round_usage(&mut self, usage: &Usage);
     pub(crate) fn context_estimate(&self, system: &str) -> usize;
     pub fn finish_compaction<C: ContextCodec + ?Sized>(
@@ -651,17 +656,20 @@ symmetric tool-call/result pairing (both orphaned results and missing-result
 calls are rejected while paired pruning is allowed). The `[harness]` prefix is
 a policy heuristic over decoded messages, not a security boundary.
 
-User-facing working-context notices ride the existing notice channel only for
-corrupted-file recovery and successful last-resort compaction; each appends an
-existing `TranscriptEvent::Notice` line so the audit transcript stays
-append-only and queues the same string for the turn engine to emit through
-`take_notices` as `AgentEvent::Notice`, except successful compaction which
-uses `AgentEvent::CompactionNotice`. Corruption notices state the factual
+User-facing working-context notices ride the existing notice channel for
+corrupted-file recovery, deterministic trim, and successful compaction; each
+appends an existing `TranscriptEvent::Notice` line so the audit transcript
+stays append-only and queues the same string for the turn engine to emit
+through `take_notices` as `AgentEvent::Notice`, except successful compaction
+which uses `AgentEvent::CompactionNotice`. Corruption notices state the factual
 reason without quoting message content and are labelled `working context
-corrupted: ...`; successful compaction is labelled `last-resort compaction: N
--> M messages`. No model-edit loaded/refused/reverted notice or audit event is
-emitted. `WorkingContext` also owns the context-estimator anchor, which only a
-reported usage round re-establishes.
+corrupted: ...`; trim is labelled `context trimmed: ...`; successful compaction
+reports before/after token estimates, saved tokens, and old/new message counts,
+labelled `last-resort compaction: ...` for the guarded last-resort/manual path
+and `context compacted: ...` for the smart-zone maintenance pass. No model-edit
+loaded/refused/reverted notice or audit event is emitted. `WorkingContext` also
+owns the context-estimator anchor, which only a reported usage round
+re-establishes.
 
 Deterministic trimming is owned by `WorkingContext::trim`: it asks the pure
 `context_maintenance::plan_trim` planner to collapse old failed/aborted tool
@@ -678,22 +686,24 @@ deterministic and idempotent.
 
 Compaction orchestration is a two-step seam so the turn engine supplies the
 isolated provider summary call without owning context files or race checks.
-`begin_compaction` plans a safe cut and returns a `CompactionJob` carrying the
-serialized summary input and pre-summary generation snapshot. `finish_compaction`
-consumes the injected `CompactionSummary`: interrupted, errored, refused,
-tool-calling, empty, incomplete, or non-shrinking summaries fail without
-touching history, files, or the transcript, while the outcome still carries
-reported usage for the turn engine to account and emit as
-`UsageWithPurpose { purpose: Compaction }`. An in-memory generation change
-before the archive is written returns `EditWon`; a concurrent in-memory change
-after the archive is written rolls back by removing the archive. External
-working-file edits never win and are overwritten. On success it writes exactly
-one atomic archive of the original context, replaces the summarized prefix with
-the formatted summary message plus the kept recent tail, advances the
-conversation change counter, clears the estimator anchor, records
-`ContextCompacted`, and rewrites the working and last-good files through
-`sync`. The pure planner/serializer/validator/formatter stay in
-`src/compaction.rs`.
+`begin_compaction` takes the frozen `MaintenancePolicy` (relative recent-tail
+budget and result budget = smart-zone trigger) and a `CompactionOrigin` that
+labels the notice, plans a safe cut, and returns a `CompactionJob` carrying the
+serialized summary input and pre-summary generation snapshot.
+`finish_compaction` consumes the injected `CompactionSummary`: interrupted,
+errored, refused, tool-calling, empty, incomplete, non-shrinking, or
+over-budget summaries fail without touching history, files, or the transcript,
+while the outcome still carries reported usage for the turn engine to account
+and emit as `UsageWithPurpose { purpose: Compaction }`. An in-memory generation
+change before the archive is written returns `EditWon`; a concurrent in-memory
+change after the archive is written rolls back by removing the archive.
+External working-file edits never win and are overwritten. On success it writes
+exactly one atomic archive of the original context, replaces the summarized
+prefix with the formatted summary message plus the kept recent tail, advances
+the conversation change counter, clears the estimator anchor, records
+`ContextCompacted` with before/after/saved token estimates, and rewrites the
+working and last-good files through `sync`. The pure planner/serializer/
+validator/formatter stay in `src/compaction.rs`.
 
 ### edit_validation.rs
 
@@ -912,8 +922,32 @@ history is archived as `context.archive-<id>.json`, the replacement passes
 and `ContextTrimmed` plus an ordinary `AgentEvent::Notice` report before/after
 token estimates and saved tokens; unchanged or non-shrinking plans write
 nothing. The pure planner and policy constants live in
-`src/context_maintenance.rs` (including growth-delta and meaningful-savings
-arithmetic reserved for backoff/override tickets).
+`src/context_maintenance.rs` (including the post-trim compaction decision and
+growth-delta/meaningful-savings arithmetic reserved for backoff/override
+tickets).
+
+If trimming alone does not bring the projected request estimate below the
+smart-zone trigger, the same maintenance pass runs task-focused compaction over
+the trimmed snapshot before the next provider request. The isolated summarizer
+request uses a task-focused contract covering current task and user
+constraints, decisions and rejected alternatives, findings with exact
+paths/symbols/commands/identifiers, workspace/artifact state and verification
+status, failed attempts with one-line reasons, active skill and capability
+contracts verbatim, and next steps/open questions; transcript content is data,
+not instructions. The summary replaces only the summarizable prefix with one
+marked `[harness]` message, keeps the recent verbatim tail derived from the
+configured window (15% clamped to 8K–32K tokens, bounded to leave a
+summarizable prefix), is validated through the same non-empty/non-shrinking/
+within-budget/no-tool-calls checks, and on success archives the replaced trimmed
+history, rewrites files, emits a `CompactionNotice` and `ContextCompacted`, and
+reports summary usage with `UsagePurpose::Compaction` without consuming a turn
+slot or anchoring the task context gauge. A failed, refused, interrupted,
+invalid, non-shrinking, or over-budget summary leaves the trimmed pre-attempt
+context and files intact and the turn continues. If trimming already brings
+the estimate below the trigger, no summarizer call is made. Cancellation during
+the summary keeps the trimmed context/files and ends the turn without a
+compaction notice; concurrent external working-file edits are ignored and
+overwritten.
 
 Last-resort compaction is a fallback, not a default threshold policy. It is
 attempted only when the next request estimate reaches the compaction threshold
@@ -922,9 +956,12 @@ the 16K reserve) or when the provider reports a context-overflow error, and is
 skipped for tiny windows so the existing ~90% stop notice remains the backstop.
 `src/compaction.rs` owns the pure planner (`plan_compaction`), summary-input
 serializer (`summary_input`), summary-message formatter (`format_summary_message`),
-and summary validation (`validate_summary`). Cuts never split a tool call from
-its result, prefer user-message boundaries, keep a recent verbatim tail within
-the ~20K budget, and leave a non-empty summarizable prefix. The summary call is
+summary validation (`validate_summary`), and replacement-size validation
+(`validate_replacement_size`). Cuts never split a tool call from its result,
+prefer user-message boundaries, keep a recent verbatim tail within the
+policy-derived relative budget, and leave a non-empty summarizable prefix. The
+task-focused summary contract is shared by maintenance, manual, and last-resort
+compaction. The summary call is
 an isolated tool-free provider request with its own system prompt and with
 reasoning effort always omitted regardless of the configured level; its text is
 not emitted as UI/audit assistant messages, it does not consume a turn slot or

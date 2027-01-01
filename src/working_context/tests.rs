@@ -883,6 +883,10 @@ fn transcript_types(session: &Session) -> Vec<String> {
         .collect()
 }
 
+fn compaction_policy() -> MaintenancePolicy {
+    MaintenancePolicy::new(40_000, 75)
+}
+
 fn compaction_history() -> Vec<ChatMessage> {
     vec![
         ChatMessage::text(
@@ -895,7 +899,7 @@ fn compaction_history() -> Vec<ChatMessage> {
         ),
         ChatMessage::text(
             Role::User,
-            format!("recent section {}", text_with_tokens(12_000)),
+            format!("recent section {}", text_with_tokens(4_000)),
         ),
         ChatMessage::text(Role::Assistant, "recent answer"),
     ]
@@ -910,7 +914,7 @@ fn compaction_success_archives_replaces_resets_and_rewrites_files() {
     let mut context = working_context(old_history.clone());
     context.sync(&session, &codec);
 
-    let job = match context.begin_compaction() {
+    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -947,7 +951,7 @@ fn compaction_success_archives_replaces_resets_and_rewrites_files() {
     assert!(history[0].content.contains("Earlier work is summarized"));
     assert_eq!(
         history[1].content,
-        "recent section ".to_owned() + &text_with_tokens(12_000)
+        "recent section ".to_owned() + &text_with_tokens(4_000)
     );
     assert_eq!(history.last().unwrap().content, "recent answer");
     assert!(!history
@@ -991,7 +995,7 @@ fn compaction_success_records_distinct_user_facing_notice_with_counts() {
     let old_len = old_history.len();
     let mut context = working_context(old_history);
     context.sync(&session, &codec);
-    let job = match context.begin_compaction() {
+    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1004,12 +1008,14 @@ fn compaction_success_records_distinct_user_facing_notice_with_counts() {
     assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
     let new_len = context.conversation().len();
     let notices = notice_messages(&session);
-    assert_eq!(
-        notices,
-        [format!(
-            "last-resort compaction: {old_len} -> {new_len} messages"
-        )]
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].starts_with("last-resort compaction: "),
+        "{notices:?}"
     );
+    assert!(notices[0].ends_with(&format!("{old_len} -> {new_len} messages")));
+    assert!(notices[0].contains("tokens ("), "{notices:?}");
+    assert!(notices[0].contains("saved"), "{notices:?}");
     assert!(!notices[0].contains("rewritten"));
 }
 
@@ -1022,7 +1028,7 @@ fn external_working_file_edit_between_begin_and_finish_is_ignored() {
     let mut context = working_context(old_history.clone());
     context.sync(&session, &codec);
 
-    let job = match context.begin_compaction() {
+    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1072,7 +1078,7 @@ fn in_memory_history_mutation_between_begin_and_finish_wins() {
     context.sync(&session, &codec);
     let working_bytes = std::fs::read(session.context_path()).unwrap();
 
-    let job = match context.begin_compaction() {
+    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1107,7 +1113,7 @@ fn external_working_file_edit_after_archive_is_overwritten() {
     let mut context = working_context(old_history.clone());
     context.sync(&session, &codec);
 
-    let job = match context.begin_compaction() {
+    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1153,7 +1159,7 @@ fn non_shrinking_summary_is_rejected_preserving_context_files_and_usage() {
     let working_bytes = std::fs::read(session.context_path()).unwrap();
     let last_good_bytes = std::fs::read(session.context_last_good_path()).unwrap();
 
-    let job = match context.begin_compaction() {
+    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
@@ -1162,7 +1168,7 @@ fn non_shrinking_summary_is_rejected_preserving_context_files_and_usage() {
         output_tokens: 30,
         cached_tokens: None,
     };
-    let oversized_summary = format!("## Task state\n{}", text_with_tokens(24_000));
+    let oversized_summary = format!("## Task state\n{}", text_with_tokens(40_000));
     context.anchor_round_usage(&usage);
     let outcome = context.finish_compaction(
         &session,
@@ -1199,6 +1205,82 @@ fn non_shrinking_summary_is_rejected_preserving_context_files_and_usage() {
     assert!(!transcript_types(&session)
         .iter()
         .any(|kind| kind == "context_compacted"));
+}
+
+#[test]
+fn over_budget_summary_is_rejected_preserving_context_files_and_usage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let codec = FakeCodec::chat();
+    let old_history = vec![
+        ChatMessage::text(Role::User, format!("old a {}", text_with_tokens(19_000))),
+        ChatMessage::text(Role::User, format!("old b {}", text_with_tokens(19_000))),
+        ChatMessage::text(Role::User, "trigger compaction"),
+    ];
+    let mut context = working_context(old_history.clone());
+    context.sync(&session, &codec);
+    let working_bytes = std::fs::read(session.context_path()).unwrap();
+    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort) {
+        CompactionBegin::Ready(job) => job,
+        other => panic!("expected compaction job, got {other:?}"),
+    };
+    let usage = crate::provider::Usage {
+        input_tokens: 400,
+        output_tokens: 30,
+        cached_tokens: None,
+    };
+    let over_budget_summary = format!("## Task state\n{}", text_with_tokens(33_000));
+    let outcome = context.finish_compaction(
+        &session,
+        &codec,
+        job,
+        compaction_summary(&over_budget_summary, Some(usage)),
+    );
+
+    match outcome {
+        CompactionOutcome::Failed {
+            reason,
+            usage: reported,
+        } => {
+            assert!(reason.contains("budget"), "{reason}");
+            assert_eq!(reported, Some(usage));
+        }
+        other => panic!("expected over-budget failure, got {other:?}"),
+    }
+    assert_eq!(context.conversation().snapshot(), old_history);
+    assert_eq!(
+        std::fs::read(session.context_path()).unwrap(),
+        working_bytes
+    );
+    assert!(archive_files(&session).is_empty());
+    assert!(!transcript_types(&session)
+        .iter()
+        .any(|kind| kind == "context_compacted"));
+}
+
+#[test]
+fn maintenance_compaction_uses_a_maintenance_notice_label() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let codec = FakeCodec::chat();
+    let mut context = working_context(compaction_history());
+    context.sync(&session, &codec);
+    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::Maintenance) {
+        CompactionBegin::Ready(job) => job,
+        other => panic!("expected compaction job, got {other:?}"),
+    };
+    let outcome = context.finish_compaction(
+        &session,
+        &codec,
+        job,
+        compaction_summary(&summary_text(), None),
+    );
+    assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
+    let notices = notice_messages(&session);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].starts_with("context compacted: "), "{notices:?}");
+    assert!(notices[0].contains("tokens ("), "{notices:?}");
+    assert!(notices[0].contains("saved"), "{notices:?}");
 }
 
 #[test]
@@ -1250,7 +1332,8 @@ fn failed_refused_empty_tool_calling_and_interrupted_summaries_keep_usage_and_co
         let mut context = working_context(old_history.clone());
         context.sync(&session, &codec);
         let working_bytes = std::fs::read(session.context_path()).unwrap();
-        let job = match context.begin_compaction() {
+        let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort)
+        {
             CompactionBegin::Ready(job) => job,
             other => panic!("{label}: expected compaction job, got {other:?}"),
         };
@@ -1301,7 +1384,7 @@ fn successful_compaction_archives_and_rewrites_files_without_edit_events() {
     let mut context = working_context(before_compaction.clone());
     context.sync(&session, &codec);
 
-    let job = match context.begin_compaction() {
+    let job = match context.begin_compaction(&compaction_policy(), CompactionOrigin::LastResort) {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };

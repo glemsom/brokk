@@ -3451,8 +3451,8 @@ async fn slash_compact_command_renders_notice_and_trust_usage() {
         .runtime()
         .cloned()
         .unwrap();
-    runtime.inject_user_message(format!("old {}", large_context_block(1200)));
-    runtime.inject_user_message(format!("recent {}", large_context_block(600)));
+    runtime.inject_user_message(format!("old {}", large_context_block(5000)));
+    runtime.inject_user_message(format!("recent {}", large_context_block(1000)));
 
     app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
     for ch in "compact".chars() {
@@ -3500,8 +3500,8 @@ async fn ctl_compact_request_runs_guarded_path_and_replies_after_done() {
         .runtime()
         .cloned()
         .unwrap();
-    runtime.inject_user_message(format!("old {}", large_context_block(1200)));
-    runtime.inject_user_message(format!("recent {}", large_context_block(600)));
+    runtime.inject_user_message(format!("old {}", large_context_block(5000)));
+    runtime.inject_user_message(format!("recent {}", large_context_block(1000)));
     let session_id = app.tabs[0]
         .transcript_snapshot()
         .telemetry()
@@ -3668,8 +3668,8 @@ async fn compaction_done_does_not_drain_a_queued_message_or_count_as_a_turn() {
         .runtime()
         .cloned()
         .unwrap();
-    runtime.inject_user_message(format!("old {}", large_context_block(1200)));
-    runtime.inject_user_message(format!("recent {}", large_context_block(600)));
+    runtime.inject_user_message(format!("old {}", large_context_block(5000)));
+    runtime.inject_user_message(format!("recent {}", large_context_block(1000)));
     app.tabs[0]
         .session_mut()
         .queue_message(QueuedMessage::text("queued follow-up"));
@@ -3721,8 +3721,8 @@ async fn compact_request_routes_to_subagent_tab_and_done_does_not_auto_close() {
     let info = subagent_info(&app, "job-compact-subagent", "compact worker");
     let session_id = info.session_id.clone();
     let runtime = info.runtime.clone();
-    runtime.inject_user_message(format!("old {}", large_context_block(1200)));
-    runtime.inject_user_message(format!("recent {}", large_context_block(600)));
+    runtime.inject_user_message(format!("old {}", large_context_block(5000)));
+    runtime.inject_user_message(format!("recent {}", large_context_block(1000)));
     app.apply_subagent_event(SubagentUiEvent::Spawned(info));
     let tab_id = app.tabs[1].id;
     app.apply_agent_event(tab_id, AgentEvent::Done);
@@ -3823,8 +3823,8 @@ async fn closing_a_tab_with_pending_ctl_compact_reply_fails_the_reply_once() {
     let info = subagent_info(&app, "job-compact-close", "close worker");
     let session_id = info.session_id.clone();
     let runtime = info.runtime.clone();
-    runtime.inject_user_message(format!("old {}", large_context_block(1200)));
-    runtime.inject_user_message(format!("recent {}", large_context_block(600)));
+    runtime.inject_user_message(format!("old {}", large_context_block(5000)));
+    runtime.inject_user_message(format!("recent {}", large_context_block(1000)));
     app.apply_subagent_event(SubagentUiEvent::Spawned(info));
     let tab_id = app.tabs[1].id;
     app.apply_agent_event(tab_id, AgentEvent::Done);

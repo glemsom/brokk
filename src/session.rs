@@ -603,12 +603,19 @@ pub enum TranscriptEvent {
     },
     /// The runtime compacted old context into a summary, archiving the original
     /// conversation before replacing the summarized prefix. Includes the
-    /// summary call's provider-reported usage.
+    /// before/after/saved token estimates and the summary call's
+    /// provider-reported usage.
     ContextCompacted {
         ts: String,
         #[serde(default)]
         turn: u64,
         archive: String,
+        #[serde(default)]
+        before_tokens: u64,
+        #[serde(default)]
+        after_tokens: u64,
+        #[serde(default)]
+        saved_tokens: u64,
         summary_input_tokens: u64,
         summary_output_tokens: u64,
         #[serde(default)]
@@ -846,6 +853,9 @@ impl TranscriptEvent {
 
     pub fn context_compacted(
         archive: impl Into<String>,
+        before_tokens: u64,
+        after_tokens: u64,
+        saved_tokens: u64,
         summary_input_tokens: u64,
         summary_output_tokens: u64,
         summary_cached_tokens: Option<u64>,
@@ -854,6 +864,9 @@ impl TranscriptEvent {
             ts: now(),
             turn: 0,
             archive: archive.into(),
+            before_tokens,
+            after_tokens,
+            saved_tokens,
             summary_input_tokens,
             summary_output_tokens,
             summary_cached_tokens,
@@ -1243,6 +1256,9 @@ mod tests {
                 "context_compacted",
                 TranscriptEvent::context_compacted(
                     "/tmp/session/context.archive-1.json",
+                    5000,
+                    1800,
+                    3200,
                     1200,
                     300,
                     Some(100),
@@ -1304,7 +1320,7 @@ mod tests {
             TranscriptEvent::context_edit_rejected("bad shape"),
             TranscriptEvent::context_edit_reverted("provider rejected messages"),
             TranscriptEvent::context_restored("corrupted working context"),
-            TranscriptEvent::context_compacted("/tmp/a.json", 10, 5, Some(2)),
+            TranscriptEvent::context_compacted("/tmp/a.json", 1000, 400, 600, 10, 5, Some(2)),
             TranscriptEvent::context_trimmed("/tmp/b.json", 500, 400, 100),
         ];
 
@@ -1411,6 +1427,9 @@ mod tests {
                 ts: "2026-12-12T10:04:00.000Z".to_string(),
                 turn: 0,
                 archive: "/tmp/s/context.archive-1.json".to_string(),
+                before_tokens: 0,
+                after_tokens: 0,
+                saved_tokens: 0,
                 summary_input_tokens: 120,
                 summary_output_tokens: 30,
                 summary_cached_tokens: None,

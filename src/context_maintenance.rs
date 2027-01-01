@@ -140,6 +140,28 @@ pub fn plan_maintenance(
     }
 }
 
+/// Whether a maintenance pass still needs task-focused compaction after trim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostTrimDecision {
+    Skip(MaintenanceSkip),
+    Compact,
+}
+
+/// Decides whether compaction follows deterministic trim in the same pass.
+pub fn plan_compaction_after_trim(
+    policy: &MaintenancePolicy,
+    post_trim_estimate: usize,
+) -> PostTrimDecision {
+    if !policy.maintenance_eligible() {
+        return PostTrimDecision::Skip(MaintenanceSkip::IneligibleWindow);
+    }
+    if post_trim_estimate >= policy.trigger_tokens() {
+        PostTrimDecision::Compact
+    } else {
+        PostTrimDecision::Skip(MaintenanceSkip::BelowTrigger)
+    }
+}
+
 /// Index of the first message kept in the recent verbatim tail.
 ///
 /// The suffix is bounded by `tail_budget_tokens`, but the newest message is
@@ -549,13 +571,51 @@ mod tests {
     }
 
     #[test]
+    fn compaction_after_trim_runs_only_when_still_at_or_above_the_smart_zone() {
+        let policy = MaintenancePolicy::new(100_000, 75);
+        assert_eq!(
+            plan_compaction_after_trim(&policy, 74_999),
+            PostTrimDecision::Skip(MaintenanceSkip::BelowTrigger)
+        );
+        assert_eq!(
+            plan_compaction_after_trim(&policy, 75_000),
+            PostTrimDecision::Compact
+        );
+        assert_eq!(
+            plan_compaction_after_trim(&policy, 95_000),
+            PostTrimDecision::Compact
+        );
+
+        let tiny = MaintenancePolicy::new(16_000, 75);
+        assert_eq!(
+            plan_compaction_after_trim(&tiny, 16_000),
+            PostTrimDecision::Skip(MaintenanceSkip::IneligibleWindow)
+        );
+    }
+
+    #[test]
     fn policy_arithmetic_matches_tail_growth_and_savings_floors() {
         assert_eq!(recent_tail_budget(40_000), 8_000);
         assert_eq!(recent_tail_budget(100_000), 15_000);
         assert_eq!(recent_tail_budget(200_000), 30_000);
         assert_eq!(recent_tail_budget(400_000), 32_000);
         assert_eq!(recent_tail_budget(20_000), 8_000);
+        assert_eq!(recent_tail_budget(10_000), 5_000);
+        assert_eq!(recent_tail_budget(2_000), 1_000);
+        assert_eq!(recent_tail_budget(0), 0);
         assert!(recent_tail_budget(20_000) <= 20_000 / 2);
+
+        // The tail budget always leaves room outside the tail for a
+        // summarizable prefix.
+        for window in [16_001, 20_000, 40_000, 80_000, 200_000, 1_000_000] {
+            let policy = MaintenancePolicy::new(window, SMART_ZONE_MIN_PERCENT);
+            assert!(
+                policy.recent_tail_tokens() < window,
+                "window={window} tail={}",
+                policy.recent_tail_tokens()
+            );
+            assert!(policy.recent_tail_tokens() <= window / 2);
+        }
 
         assert_eq!(growth_delta(40_000), 8_000);
         assert_eq!(growth_delta(100_000), 10_000);

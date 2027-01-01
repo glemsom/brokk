@@ -1,7 +1,7 @@
 //! See `docs/architecture.md` (working_context.rs contract).
 
 use crate::agent::AgentEvent;
-use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
+use crate::compaction;
 use crate::config::{ProviderConfig, WireFormat};
 use crate::context_maintenance::{self, MaintenancePolicy};
 use crate::conversation::Conversation;
@@ -11,8 +11,26 @@ use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, ContextCodecError, ImagePart, Provider, ToolCall, Usage};
 use crate::session::{Session, TranscriptEvent};
 
-/// Prefix of the user-facing compaction notice.
+/// Prefix of the user-facing last-resort compaction notice.
 const COMPACTION_NOTICE_PREFIX: &str = "last-resort compaction:";
+/// Prefix of a smart-zone maintenance compaction notice.
+const MAINTENANCE_COMPACTION_NOTICE_PREFIX: &str = "context compacted:";
+
+/// Which path requested a compaction, used to label its user-facing notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionOrigin {
+    LastResort,
+    Maintenance,
+}
+
+impl CompactionOrigin {
+    fn notice_prefix(self) -> &'static str {
+        match self {
+            Self::LastResort => COMPACTION_NOTICE_PREFIX,
+            Self::Maintenance => MAINTENANCE_COMPACTION_NOTICE_PREFIX,
+        }
+    }
+}
 
 /// The narrow codec seam the working-context module encodes and decodes with.
 ///
@@ -83,6 +101,8 @@ pub struct CompactionJob {
     plan: compaction::CompactionPlan,
     summary_input: String,
     generation_before: u64,
+    origin: CompactionOrigin,
+    max_result_tokens: usize,
 }
 
 impl CompactionJob {
@@ -505,10 +525,14 @@ impl WorkingContext {
         }
     }
 
-    pub fn begin_compaction(&self) -> CompactionBegin {
+    pub fn begin_compaction(
+        &self,
+        policy: &MaintenancePolicy,
+        origin: CompactionOrigin,
+    ) -> CompactionBegin {
         let plan = match compaction::plan_compaction(
             self.conversation.messages(),
-            COMPACTION_KEEP_RECENT_TOKENS,
+            policy.recent_tail_tokens(),
         ) {
             Some(plan) => plan,
             None => return CompactionBegin::Failed("no safe compaction cut point".to_string()),
@@ -520,6 +544,8 @@ impl WorkingContext {
             plan,
             summary_input,
             generation_before: self.conversation.generation(),
+            origin,
+            max_result_tokens: policy.trigger_tokens(),
         })
     }
 
@@ -575,13 +601,10 @@ impl WorkingContext {
 
         let old_tokens = estimate_messages_tokens(&job.old_history);
         let new_tokens = estimate_messages_tokens(&new_history);
-        if new_tokens >= old_tokens {
-            return CompactionOutcome::Failed {
-                reason: format!(
-                    "compaction did not shrink context ({new_tokens} >= {old_tokens} tokens)"
-                ),
-                usage,
-            };
+        if let Err(reason) =
+            compaction::validate_replacement_size(old_tokens, new_tokens, job.max_result_tokens)
+        {
+            return CompactionOutcome::Failed { reason, usage };
         }
 
         let archive_path = match write_archive(session, &job.old_history, codec) {
@@ -604,13 +627,20 @@ impl WorkingContext {
         self.conversation.replace_history(new_history);
         self.usage_anchor = None;
         let reported = usage.unwrap_or_default();
+        let saved_tokens = old_tokens - new_tokens;
         session.record_or_warn(&TranscriptEvent::context_compacted(
             archive_path.display().to_string(),
+            old_tokens as u64,
+            new_tokens as u64,
+            saved_tokens as u64,
             reported.input_tokens,
             reported.output_tokens,
             reported.cached_tokens,
         ));
-        let notice = format!("{COMPACTION_NOTICE_PREFIX} {old_len} -> {new_len} messages");
+        let notice = format!(
+            "{} {old_tokens} -> {new_tokens} tokens ({saved_tokens} saved), {old_len} -> {new_len} messages",
+            job.origin.notice_prefix()
+        );
         self.record_compaction_notice(session, notice);
         self.sync(session, codec);
         CompactionOutcome::Compacted { usage }

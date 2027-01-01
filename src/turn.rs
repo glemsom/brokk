@@ -16,7 +16,7 @@ use crate::agent::{AgentEvent, AgentHandle, AgentParams, CompactionHandle, INTER
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::compaction;
 use crate::config::{ProviderConfig, ReasoningEffort};
-use crate::context_maintenance::{self, MaintenanceDecision, MaintenancePolicy};
+use crate::context_maintenance::{self, MaintenanceDecision, MaintenancePolicy, PostTrimDecision};
 use crate::conversation::Conversation;
 use crate::estimator::estimate_messages_tokens;
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
@@ -34,8 +34,8 @@ use crate::stream_collector::{
     collect_stream, CollectedStream, CollectorMode, RoundEnd, StreamSink,
 };
 use crate::working_context::{
-    CompactionBegin, CompactionOutcome, CompactionSummary, ContextLoadOutcome, TrimOutcome,
-    WorkingContext,
+    CompactionBegin, CompactionOrigin, CompactionOutcome, CompactionSummary, ContextLoadOutcome,
+    TrimOutcome, WorkingContext,
 };
 
 /// The marker appended to a committed segment on the interruption path. The
@@ -158,19 +158,29 @@ impl RuntimeCore {
         let params = (*self.params).clone();
         let join = tokio::spawn(async move {
             let outcome = {
-                let provider_config = params
-                    .config
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .provider
-                    .clone();
+                let (provider_config, smart_zone_percent) = {
+                    let config = params
+                        .config
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    (
+                        config.provider.clone(),
+                        config.context_maintenance.smart_zone_percent,
+                    )
+                };
+                let policy =
+                    MaintenancePolicy::new(provider_config.context_window, smart_zone_percent);
                 match (params.provider_factory)(&provider_config, &params.session) {
                     Ok(provider) => {
                         let outcome = run_compaction(
                             &state,
                             &params.session,
                             &provider,
-                            &provider_config,
+                            CompactionCall {
+                                provider_config: &provider_config,
+                                policy: &policy,
+                                origin: CompactionOrigin::LastResort,
+                            },
                             &cancel_task,
                             Some(&tx),
                         )
@@ -654,7 +664,7 @@ impl TurnEngine {
 
             let model = provider_config.model.clone();
             let system = self.system_prompt_string();
-            let (history, estimate, maintenance_notices) = {
+            let trim_notices = {
                 let mut state = self.lock_state();
                 state.provider_model = model.clone();
                 let estimate_before = state.working.context_estimate(&system);
@@ -681,14 +691,57 @@ impl TurnEngine {
                     }
                     notices = state.working.take_notices();
                 }
-                let working = &state.working;
-                (
-                    working.conversation().snapshot(),
-                    working.context_estimate(&system),
-                    notices,
+                notices
+            };
+            self.emit_notices(trim_notices);
+
+            let compact_after_trim = {
+                let state = self.lock_state();
+                let estimate_after_trim = state.working.context_estimate(&system);
+                matches!(
+                    context_maintenance::plan_compaction_after_trim(
+                        &maintenance_policy,
+                        estimate_after_trim
+                    ),
+                    PostTrimDecision::Compact
                 )
             };
-            self.emit_notices(maintenance_notices);
+            if compact_after_trim {
+                match run_compaction(
+                    &self.state,
+                    &self.params.session,
+                    &provider,
+                    CompactionCall {
+                        provider_config: &provider_config,
+                        policy: &maintenance_policy,
+                        origin: CompactionOrigin::Maintenance,
+                    },
+                    &self.cancel,
+                    Some(&self.events),
+                )
+                .await
+                {
+                    CompactionOutcome::Compacted { .. } | CompactionOutcome::EditWon { .. } => {}
+                    CompactionOutcome::Failed { reason, .. } => {
+                        tracing::warn!(
+                            %reason,
+                            "context maintenance compaction failed; keeping trimmed context"
+                        );
+                    }
+                }
+                if self.cancel.is_cancelled() {
+                    self.commit_assistant_segment("", true, &[]);
+                    return Ok(());
+                }
+            }
+
+            let (history, estimate) = {
+                let state = self.lock_state();
+                (
+                    state.working.conversation().snapshot(),
+                    state.working.context_estimate(&system),
+                )
+            };
             let iteration_retry = loop_state.retry;
             match failure::plan_context_gate(
                 estimate,
@@ -699,7 +752,10 @@ impl TurnEngine {
                 failure::ContextGate::Proceed => {}
                 failure::ContextGate::TryCompaction => {
                     loop_state.threshold_compaction_tried = true;
-                    match self.attempt_compaction(&provider, &provider_config).await {
+                    match self
+                        .attempt_compaction(&provider, &provider_config, &maintenance_policy)
+                        .await
+                    {
                         CompactionOutcome::Compacted { .. } | CompactionOutcome::EditWon { .. } => {
                             continue;
                         }
@@ -814,7 +870,14 @@ impl TurnEngine {
                     ) {
                         None => break,
                         Some(failure::RecoveryAction::CompactOverflow) => {
-                            match self.attempt_compaction(&provider, &provider_config).await {
+                            match self
+                                .attempt_compaction(
+                                    &provider,
+                                    &provider_config,
+                                    &maintenance_policy,
+                                )
+                                .await
+                            {
                                 CompactionOutcome::Compacted { .. }
                                 | CompactionOutcome::EditWon { .. } => {
                                     loop_state.retry = LoopRetry::OverflowCompacted;
@@ -983,12 +1046,17 @@ impl TurnEngine {
         &self,
         provider: &Arc<dyn Provider>,
         provider_config: &ProviderConfig,
+        policy: &MaintenancePolicy,
     ) -> CompactionOutcome {
         run_compaction(
             &self.state,
             &self.params.session,
             provider,
-            provider_config,
+            CompactionCall {
+                provider_config,
+                policy,
+                origin: CompactionOrigin::LastResort,
+            },
             &self.cancel,
             Some(&self.events),
         )
@@ -1244,17 +1312,28 @@ async fn request_compaction_summary(
 ///
 /// Supplies the isolated summary call and applies/emits reported usage; the
 /// working-context contract lives in `docs/architecture.md`.
+struct CompactionCall<'a> {
+    provider_config: &'a ProviderConfig,
+    policy: &'a MaintenancePolicy,
+    origin: CompactionOrigin,
+}
+
 async fn run_compaction(
     state: &Arc<Mutex<AgentState>>,
     session: &Session,
     provider: &Arc<dyn Provider>,
-    provider_config: &ProviderConfig,
+    call: CompactionCall<'_>,
     cancel: &CancellationToken,
     events: Option<&mpsc::UnboundedSender<AgentEvent>>,
 ) -> CompactionOutcome {
+    let CompactionCall {
+        provider_config,
+        policy,
+        origin,
+    } = call;
     let begin = {
         let state = lock_agent_state(state);
-        state.working.begin_compaction()
+        state.working.begin_compaction(policy, origin)
     };
     let job = match begin {
         CompactionBegin::Ready(job) => job,
@@ -2468,7 +2547,11 @@ mod tests {
         let provider: Arc<dyn Provider> = provider;
 
         let outcome = engine
-            .attempt_compaction(&provider, &ProviderConfig::default())
+            .attempt_compaction(
+                &provider,
+                &ProviderConfig::default(),
+                &MaintenancePolicy::default(),
+            )
             .await;
 
         assert!(
