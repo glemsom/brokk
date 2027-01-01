@@ -947,7 +947,7 @@ fn compaction_success_archives_replaces_resets_and_rewrites_files() {
         output_tokens: 50,
         cached_tokens: Some(100),
     };
-    context.anchor_round_usage(&usage);
+    context.anchor_round_usage(&usage, "");
     let outcome = context.finish_compaction(job, compaction_summary(&summary_text(), Some(usage)));
 
     let history = context.conversation().snapshot();
@@ -1390,7 +1390,7 @@ fn non_shrinking_summary_is_rejected_preserving_context_files_and_usage() {
         cached_tokens: None,
     };
     let oversized_summary = format!("## Task state\n{}", text_with_tokens(40_000));
-    context.anchor_round_usage(&usage);
+    context.anchor_round_usage(&usage, "");
     let outcome =
         context.finish_compaction(job, compaction_summary(&oversized_summary, Some(usage)));
 
@@ -1562,7 +1562,7 @@ fn failed_refused_empty_tool_calling_and_interrupted_summaries_keep_usage_and_co
             cached_tokens: Some(3),
         };
         summary.usage = Some(usage);
-        context.anchor_round_usage(&usage);
+        context.anchor_round_usage(&usage, "");
         let outcome = context.finish_compaction(job, summary);
 
         match outcome {
@@ -1612,11 +1612,14 @@ fn successful_compaction_archives_and_rewrites_files_without_edit_events() {
         CompactionBegin::Ready(job) => job,
         other => panic!("expected compaction job, got {other:?}"),
     };
-    context.anchor_round_usage(&crate::provider::Usage {
-        input_tokens: 4_999,
-        output_tokens: 1,
-        cached_tokens: None,
-    });
+    context.anchor_round_usage(
+        &crate::provider::Usage {
+            input_tokens: 4_999,
+            output_tokens: 1,
+            cached_tokens: None,
+        },
+        "",
+    );
     let outcome = context.finish_compaction(
         job,
         compaction_summary(&summary_text(), Some(Default::default())),
@@ -2443,6 +2446,140 @@ fn rollback_restores_state_files_owner_only_and_removes_new_archives() {
         })
         .collect();
     assert!(temp_artifacts.is_empty(), "{temp_artifacts:?}");
+}
+
+#[test]
+fn calibration_recomputes_from_usage_and_resets_on_provider_or_model_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let history = vec![ChatMessage::text(
+        Role::User,
+        format!("history {}", text_with_tokens(4_000)),
+    )];
+    let mut context = WorkingContext::new(
+        session.clone(),
+        Conversation::from_messages(history.clone()),
+    );
+    context.bind_codec(Arc::new(FakeCodec::chat()), "model-a", "http://localhost");
+
+    assert_eq!(context.calibration, TokenCalibration::IDENTITY);
+    let raw = context.unanchored_context_estimate("");
+    assert_eq!(raw, ContextSize::measure(&history, "", None).tokens());
+    assert!(raw >= 4_000);
+    let usage = crate::provider::Usage {
+        input_tokens: (raw * 2) as u64,
+        output_tokens: 0,
+        cached_tokens: None,
+    };
+    context.anchor_round_usage(&usage, "");
+
+    assert_eq!(context.calibration.factor(), 2.0);
+    assert_eq!(context.unanchored_context_estimate(""), raw * 2);
+
+    // Re-binding the same provider/model keeps the learned calibration.
+    context.bind_codec(Arc::new(FakeCodec::chat()), "model-a", "http://changed");
+    assert_eq!(context.calibration.factor(), 2.0);
+
+    // A model change resets to identity.
+    context.bind_codec(Arc::new(FakeCodec::chat()), "model-b", "http://localhost");
+    assert_eq!(context.calibration, TokenCalibration::IDENTITY);
+    assert_eq!(context.unanchored_context_estimate(""), raw);
+
+    // A provider change with the same model also resets to identity.
+    context.anchor_round_usage(&usage, "");
+    assert_eq!(context.calibration.factor(), 2.0);
+    context.bind_codec(
+        Arc::new(FakeCodec::responses()),
+        "model-b",
+        "http://localhost",
+    );
+    assert_eq!(context.calibration, TokenCalibration::IDENTITY);
+
+    // A fresh runtime (resume) starts from identity and recomputes from new usage.
+    let mut resumed = WorkingContext::new(session, Conversation::from_messages(history));
+    resumed.bind_codec(
+        Arc::new(FakeCodec::responses()),
+        "model-b",
+        "http://localhost",
+    );
+    assert_eq!(resumed.calibration, TokenCalibration::IDENTITY);
+    resumed.anchor_round_usage(&usage, "");
+    assert_eq!(resumed.calibration.factor(), 2.0);
+}
+
+#[test]
+fn calibrated_compaction_notice_and_event_report_calibrated_measurements() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session = Session::create_in(tmp.path()).unwrap();
+    let old_history = compaction_history();
+    let mut context = working_context(&session, old_history.clone());
+    context.bind_codec(
+        Arc::new(FakeCodec::chat()),
+        "calibrated-model",
+        "http://localhost",
+    );
+    let raw_old = ContextSize::measure(&old_history, "", None).tokens();
+    let usage = crate::provider::Usage {
+        input_tokens: (raw_old * 2) as u64,
+        output_tokens: 0,
+        cached_tokens: None,
+    };
+    context.anchor_round_usage(&usage, "");
+    assert_eq!(context.calibration.factor(), 2.0);
+
+    let job = match context.begin_compaction(
+        &compaction_policy(),
+        CompactionOrigin::Maintenance,
+        "",
+        true,
+    ) {
+        CompactionBegin::Ready(job) => job,
+        other => panic!("expected compaction job, got {other:?}"),
+    };
+    let outcome = context.finish_compaction(job, compaction_summary(&summary_text(), None));
+    assert!(
+        matches!(outcome, CompactionOutcome::Compacted { .. }),
+        "{outcome:?}"
+    );
+
+    let calibration = context.calibration;
+    assert_eq!(calibration.factor(), 2.0);
+    let new_history = context.conversation().snapshot();
+    let old_size = ContextSize::measure_with_calibration(&old_history, "", None, calibration);
+    let new_size = ContextSize::measure_with_calibration(&new_history, "", None, calibration);
+    assert_eq!(old_size.tokens(), raw_old * 2);
+    assert!(new_size.tokens() < old_size.tokens());
+    let saved = new_size.saved_since(old_size);
+
+    let event = std::fs::read_to_string(session.transcript_path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|line| line["type"] == "context_compacted")
+        .expect("context_compacted event");
+    assert_eq!(
+        event["before_tokens"].as_u64(),
+        Some(old_size.tokens() as u64)
+    );
+    assert_eq!(
+        event["after_tokens"].as_u64(),
+        Some(new_size.tokens() as u64)
+    );
+    assert_eq!(event["saved_tokens"].as_u64(), Some(saved as u64));
+
+    let notice = notice_messages(&session)
+        .into_iter()
+        .find(|message| message.starts_with("context compacted:"))
+        .expect("compaction notice");
+    assert!(
+        notice.contains(&format!(
+            "{} -> {} tokens ({} saved)",
+            old_size.tokens(),
+            new_size.tokens(),
+            saved
+        )),
+        "{notice}"
+    );
 }
 
 fn decode_context_file(path: &std::path::Path, codec: &FakeCodec) -> Vec<ChatMessage> {

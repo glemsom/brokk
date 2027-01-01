@@ -15,7 +15,6 @@ use crate::agent::{AgentEvent, AgentHandle, AgentParams, CompactionHandle, INTER
 use crate::bash::{self, BashCall, BashOutcome};
 use crate::context_maintenance::MaintenancePolicy;
 use crate::conversation::Conversation;
-use crate::estimator::estimate_messages_tokens;
 use crate::maintenance::{self, MaintenanceHost, PassRequest, PassTrigger};
 use crate::meter::{format_status_line, MeterSnapshot, UsageTotals};
 use crate::pricing;
@@ -375,9 +374,9 @@ impl AgentState {
 
     /// Applies the latest usage snapshot from one provider round trip exactly
     /// once.
-    fn apply_round_usage(&mut self, usage: Option<Usage>, model: &str) {
+    fn apply_round_usage(&mut self, usage: Option<Usage>, model: &str, system: &str) {
         if let Some(usage) = usage {
-            self.working.anchor_round_usage(&usage);
+            self.working.anchor_round_usage(&usage, system);
             self.usage_totals.apply(&usage);
             if let Some(cost) = pricing::estimate_cost(model, &usage) {
                 self.estimated_cost += cost;
@@ -448,7 +447,10 @@ impl AgentState {
         for _ in 0..8 {
             let line = self.render_status_line(context_tokens, context_window, elapsed);
             let note = ChatMessage::text(Role::System, line.clone());
-            let next = base_estimate + estimate_messages_tokens(std::slice::from_ref(&note));
+            let next = base_estimate
+                + self
+                    .working
+                    .calibrated_messages_tokens(std::slice::from_ref(&note));
             if next == context_tokens {
                 self.working.append_system_note(line);
                 return;
@@ -981,6 +983,7 @@ impl TurnEngine {
             match self
                 .finish_round(
                     &model,
+                    &system,
                     RoundWork {
                         text: &text,
                         calls,
@@ -1012,6 +1015,7 @@ impl TurnEngine {
     async fn finish_round(
         &self,
         model: &str,
+        system: &str,
         work: RoundWork<'_>,
     ) -> Result<RoundDisposition, String> {
         let RoundWork {
@@ -1036,7 +1040,7 @@ impl TurnEngine {
             }
         }
 
-        self.lock_state().apply_round_usage(usage, model);
+        self.lock_state().apply_round_usage(usage, model, system);
         self.lock_state().working.accept_provider_result();
 
         let disposition = failure::plan_round_disposition(&end, has_calls);
@@ -1971,6 +1975,7 @@ mod tests {
                 cached_tokens: Some(2),
             }),
             "unknown-model",
+            "",
         );
         assert_eq!(state.working.context_size("ignored").tokens(), 15);
         assert_eq!(state.usage_totals.input_tokens, 10);
@@ -2000,7 +2005,7 @@ mod tests {
             .bind_provider(&provider, &ProviderConfig::default());
         // A zero-token anchor over the single-message history: the anchored
         // estimate is 0, so anything above it means the anchor is gone.
-        state.working.anchor_round_usage(&Usage::default());
+        state.working.anchor_round_usage(&Usage::default(), "");
         assert_eq!(state.working.conversation().len(), 1);
         assert_eq!(state.working.context_size("").tokens(), 0);
         std::fs::write(

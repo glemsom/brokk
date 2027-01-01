@@ -12,7 +12,7 @@ use crate::context_maintenance::{
 };
 use crate::conversation::Conversation;
 use crate::edit_validation::EditValidator;
-use crate::estimator::{ContextSize, TokenDelta};
+use crate::estimator::{ContextSize, TokenCalibration, TokenDelta};
 use crate::meter::HARNESS_PREFIX;
 use crate::provider::{ChatMessage, ContextCodecError, ImagePart, Provider, ToolCall, Usage};
 use crate::session::{Session, TranscriptEvent};
@@ -272,6 +272,8 @@ pub struct WorkingContext {
     /// history length it covered. The anchor is stale once history is rewritten;
     /// only a reported usage round re-anchors it.
     usage_anchor: Option<(u64, usize)>,
+    calibration: TokenCalibration,
+    calibration_identity: Option<(String, String)>,
     maintenance_state: MaintenanceState,
     maintenance_loaded: bool,
     backoff_skip_recorded: bool,
@@ -294,6 +296,8 @@ impl WorkingContext {
             active_contracts: std::collections::BTreeSet::new(),
             pending_notices: Vec::new(),
             usage_anchor: None,
+            calibration: TokenCalibration::IDENTITY,
+            calibration_identity: None,
             maintenance_state: MaintenanceState::default(),
             maintenance_loaded: false,
             backoff_skip_recorded: false,
@@ -304,19 +308,32 @@ impl WorkingContext {
     }
 
     pub fn bind_provider(&mut self, provider: &Arc<dyn Provider>, config: &ProviderConfig) {
-        self.codec = Some(BoundCodec {
-            codec: Arc::new(ProviderCodec(provider.clone())),
-            model: config.model.clone(),
-            base_url: config.base_url.clone(),
-        });
+        self.bind_codec_inner(
+            Arc::new(ProviderCodec(provider.clone())),
+            &config.model,
+            &config.base_url,
+        );
     }
 
     pub fn bind_codec(&mut self, codec: Arc<dyn ContextCodec>, model: &str, base_url: &str) {
+        self.bind_codec_inner(codec, model, base_url);
+    }
+
+    fn bind_codec_inner(&mut self, codec: Arc<dyn ContextCodec>, model: &str, base_url: &str) {
+        let identity = (codec.name().to_string(), model.to_string());
+        if self.calibration_identity.as_ref() != Some(&identity) {
+            self.calibration = TokenCalibration::IDENTITY;
+            self.calibration_identity = Some(identity);
+        }
         self.codec = Some(BoundCodec {
             codec,
             model: model.to_string(),
             base_url: base_url.to_string(),
         });
+    }
+
+    pub(crate) fn calibrated_messages_tokens(&self, messages: &[ChatMessage]) -> usize {
+        self.calibration.messages_tokens(messages)
     }
 
     fn bound_codec(&self) -> &BoundCodec {
@@ -481,7 +498,16 @@ impl WorkingContext {
     /// Full unanchored context estimate used consistently for maintenance
     /// eligibility, savings, and persisted post-pass state.
     pub(crate) fn unanchored_context_estimate(&self, system: &str) -> usize {
-        ContextSize::measure(self.conversation.messages(), system, None).tokens()
+        self.unanchored_context_size(system).tokens()
+    }
+
+    pub(crate) fn unanchored_context_size(&self, system: &str) -> ContextSize {
+        ContextSize::measure_with_calibration(
+            self.conversation.messages(),
+            system,
+            None,
+            self.calibration,
+        )
     }
 
     /// Marks the adopted maintenance result as awaiting provider acceptance.
@@ -556,15 +582,25 @@ impl WorkingContext {
         }
     }
 
-    /// Anchors the context estimate to the history this provider round covered.
-    pub(crate) fn anchor_round_usage(&mut self, usage: &Usage) {
+    /// Anchors the context estimate to the history this provider round covered
+    /// and recalibrates the unanchored estimator from the reported usage.
+    pub(crate) fn anchor_round_usage(&mut self, usage: &Usage, system: &str) {
         let total = usage.input_tokens.saturating_add(usage.output_tokens);
         self.usage_anchor = Some((total, self.conversation.len()));
+        let raw = ContextSize::measure(self.conversation.messages(), system, None).tokens();
+        if let Some(calibration) = TokenCalibration::from_usage(total, raw) {
+            self.calibration = calibration;
+        }
     }
 
     /// Measures the context size of the next provider request.
     pub(crate) fn context_size(&self, system: &str) -> ContextSize {
-        ContextSize::measure(self.conversation.messages(), system, self.usage_anchor)
+        ContextSize::measure_with_calibration(
+            self.conversation.messages(),
+            system,
+            self.usage_anchor,
+            self.calibration,
+        )
     }
 
     pub fn conversation(&self) -> &Conversation {
@@ -871,6 +907,7 @@ impl WorkingContext {
             current_turn_start,
             &archive_path.display().to_string(),
             system,
+            self.calibration,
         );
         if !plan.changed {
             return TrimOutcome::Unchanged;
@@ -934,17 +971,21 @@ impl WorkingContext {
             self.conversation.messages(),
             policy.recent_tail_tokens(),
             &active_contracts,
+            self.calibration,
         ) {
             Some(plan) => plan,
             None => return CompactionBegin::Failed("no safe compaction cut point".to_string()),
         };
-        let budget = match policy.compaction_budget() {
+        let budget = match policy.compaction_budget(self.calibration) {
             Ok(budget) => budget,
             Err(reason) => return CompactionBegin::Failed(reason),
         };
         let old_history = self.conversation.snapshot();
-        let summary_input =
-            compaction::summary_input(&old_history[..plan.cut_index], budget.summary_input_tokens);
+        let summary_input = compaction::summary_input(
+            &old_history[..plan.cut_index],
+            budget.summary_input_tokens,
+            self.calibration,
+        );
         CompactionBegin::Ready(CompactionJob {
             old_history,
             plan,
@@ -1017,8 +1058,18 @@ impl WorkingContext {
             };
         }
 
-        let old_size = ContextSize::measure(&job.old_history, &job.system, None);
-        let new_size = ContextSize::measure(&new_history, &job.system, None);
+        let old_size = ContextSize::measure_with_calibration(
+            &job.old_history,
+            &job.system,
+            None,
+            self.calibration,
+        );
+        let new_size = ContextSize::measure_with_calibration(
+            &new_history,
+            &job.system,
+            None,
+            self.calibration,
+        );
         if let Err(reason) =
             compaction::validate_replacement_size(old_size, new_size, job.max_result_tokens)
         {
