@@ -27,7 +27,6 @@
 //! turn N" is a filter rather than an inference over interleaved events.
 
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,6 +37,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::estimator::TokenDelta;
+use crate::state_file::{append_owner_only, atomic_write};
 
 pub const SKILL_ACTIVATIONS_FILE: &str = "skills.json";
 
@@ -123,7 +123,7 @@ impl SkillActivations {
                 .and_then(|_| serde_json::to_vec(&*active).ok())
         };
         if let (Some(path), Some(bytes)) = (&self.path, snapshot) {
-            if let Err(error) = std::fs::write(path, bytes) {
+            if let Err(error) = atomic_write(path, &bytes) {
                 tracing::warn!(
                     path = %path.display(),
                     %error,
@@ -539,11 +539,7 @@ impl Session {
         })?;
         line.push('\n');
 
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.transcript_path())?;
-        file.write_all(line.as_bytes())?;
+        append_owner_only(&self.transcript_path(), line.as_bytes())?;
         Ok(())
     }
 
@@ -1057,26 +1053,6 @@ impl TranscriptEvent {
 /// Current UTC time as RFC3339 with millisecond precision.
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
-/// Writes `bytes` to `path` via a sibling temp file and rename.
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("session");
-    let temp = parent.join(format!(".{name}.tmp-{}", Uuid::now_v7()));
-    let result = (|| {
-        std::fs::write(&temp, bytes)?;
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
 }
 
 /// The next turn index after the highest `turn` present in an existing
