@@ -22,7 +22,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::config::{validate_env_name, Config, ReasoningEffort, WireFormat};
+use crate::config::{
+    validate_env_name, Config, ReasoningEffort, WireFormat, SMART_ZONE_MAX_PERCENT,
+    SMART_ZONE_MIN_PERCENT,
+};
 use crate::tui::theme;
 
 /// What the pane asks the TUI to do after a key or mouse event.
@@ -45,6 +48,8 @@ pub enum Target {
     ReasoningEffort,
     /// Context window in tokens.
     ContextWindow,
+    /// Smart-zone maintenance trigger percentage of the context window.
+    SmartZonePercent,
     /// Environment variable name that holds the key (read-only).
     ApiKeyEnv,
     SessionTurnCap,
@@ -79,6 +84,7 @@ enum TextTarget {
     BaseUrl,
     Model,
     ContextWindow,
+    SmartZonePercent,
     SessionTurnCap,
     SubagentMaxJobs,
     ExtraPath,
@@ -154,6 +160,7 @@ impl SettingsPane {
             Target::WireFormat,
             Target::ReasoningEffort,
             Target::ContextWindow,
+            Target::SmartZonePercent,
             Target::ApiKeyEnv,
             Target::SessionTurnCap,
             Target::SubagentMaxJobs,
@@ -332,6 +339,7 @@ impl SettingsPane {
             Target::BaseUrl => self.begin_edit(TextTarget::BaseUrl),
             Target::Model => self.begin_edit(TextTarget::Model),
             Target::ContextWindow => self.begin_edit(TextTarget::ContextWindow),
+            Target::SmartZonePercent => self.begin_edit(TextTarget::SmartZonePercent),
             Target::SessionTurnCap => self.begin_edit(TextTarget::SessionTurnCap),
             Target::SubagentMaxJobs => self.begin_edit(TextTarget::SubagentMaxJobs),
             Target::AddExtra => self.begin_edit(TextTarget::ExtraPath),
@@ -362,6 +370,11 @@ impl SettingsPane {
             TextTarget::BaseUrl => self.config.provider.base_url.clone(),
             TextTarget::Model => self.config.provider.model.clone(),
             TextTarget::ContextWindow => self.config.provider.context_window.to_string(),
+            TextTarget::SmartZonePercent => self
+                .config
+                .context_maintenance
+                .smart_zone_percent
+                .to_string(),
             TextTarget::SessionTurnCap => self.config.session_turn_cap.to_string(),
             TextTarget::SubagentMaxJobs => self.config.subagent_max_concurrent_jobs.to_string(),
             TextTarget::ExtraPath => String::new(),
@@ -494,6 +507,17 @@ impl SettingsPane {
                 }
                 self.config.provider.context_window = parsed;
             }
+            TextTarget::SmartZonePercent => {
+                let parsed = value
+                    .parse::<u8>()
+                    .map_err(|_| "smart zone percent must be a whole number".to_string())?;
+                if !(SMART_ZONE_MIN_PERCENT..=SMART_ZONE_MAX_PERCENT).contains(&parsed) {
+                    return Err(format!(
+                        "smart zone percent must be between {SMART_ZONE_MIN_PERCENT} and {SMART_ZONE_MAX_PERCENT}"
+                    ));
+                }
+                self.config.context_maintenance.smart_zone_percent = parsed;
+            }
             TextTarget::SessionTurnCap => {
                 let parsed = value
                     .parse::<u32>()
@@ -609,6 +633,7 @@ impl SettingsPane {
         if self.config.session_turn_cap == 0 {
             return Err("session turn cap must be greater than zero".to_string());
         }
+        self.config.context_maintenance.validate()?;
         let mut seen = Vec::new();
         for path in &self.config.sandbox.extra_writable_paths {
             if !path.is_absolute() {
@@ -875,6 +900,15 @@ impl SettingsPane {
                 false,
             ),
             field(
+                Target::SmartZonePercent,
+                "smart_zone_percent",
+                format!(
+                    "{}% of context window",
+                    self.config.context_maintenance.smart_zone_percent
+                ),
+                false,
+            ),
+            field(
                 Target::ApiKeyEnv,
                 "api_key_env",
                 if provider.api_key_env.is_empty() {
@@ -1045,6 +1079,7 @@ impl SettingsPane {
                 TextTarget::BaseUrl => Target::BaseUrl,
                 TextTarget::Model => Target::Model,
                 TextTarget::ContextWindow => Target::ContextWindow,
+                TextTarget::SmartZonePercent => Target::SmartZonePercent,
                 TextTarget::SessionTurnCap => Target::SessionTurnCap,
                 TextTarget::SubagentMaxJobs => Target::SubagentMaxJobs,
                 TextTarget::ExtraPath => Target::AddExtra,
@@ -1178,6 +1213,51 @@ mod tests {
         assert!(!pane.is_editing());
         assert_eq!(pane.config().provider.model, "next-model");
         assert!(pane.error().is_none());
+    }
+
+    #[test]
+    fn smart_zone_percent_edits_validates_range_and_saves() {
+        let mut pane = SettingsPane::new(&Config::default());
+        navigate_to(&mut pane, Target::SmartZonePercent);
+        assert_eq!(pane.handle_key(plain(KeyCode::Enter)), SettingsAction::None);
+        assert!(pane.is_editing());
+        assert_eq!(pane.config().context_maintenance.smart_zone_percent, 75);
+
+        for invalid in ["49", "86"] {
+            clear_edit(&mut pane);
+            type_text(&mut pane, invalid);
+            pane.handle_key(plain(KeyCode::Enter));
+            assert!(pane.is_editing(), "{invalid} keeps the field open");
+            assert!(
+                pane.error()
+                    .is_some_and(|error| error.contains("between 50 and 85")),
+                "{:?}",
+                pane.error()
+            );
+        }
+
+        clear_edit(&mut pane);
+        type_text(&mut pane, "60");
+        pane.handle_key(plain(KeyCode::Enter));
+        assert!(!pane.is_editing());
+        assert_eq!(pane.config().context_maintenance.smart_zone_percent, 60);
+
+        let action = pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let SettingsAction::Save(config) = action else {
+            panic!("expected save, got {action:?}");
+        };
+        assert_eq!(config.context_maintenance.smart_zone_percent, 60);
+
+        let mut invalid = Config::default();
+        invalid.context_maintenance.smart_zone_percent = 90;
+        let mut invalid_pane = SettingsPane::new(&invalid);
+        assert_eq!(
+            invalid_pane.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            SettingsAction::None
+        );
+        assert!(invalid_pane
+            .error()
+            .is_some_and(|error| error.contains("between 50 and 85")));
     }
 
     #[test]

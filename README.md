@@ -11,7 +11,8 @@ the model run `bash` commands in your workspace inside a Bubblewrap sandbox.
 - **Sandboxed shell** with a fixed base environment, writable workspace and
   session temp, and opt-in SSH-agent and Secret Service keyring forwarding.
 - **Harness-owned working context** written after each round, with validation,
-  last-good recovery, and archive snapshots; the model never edits its own
+  last-good recovery, archive snapshots, and smart-zone deterministic trimming
+  of old failed tool calls and oversized results; the model never edits its own
   transcript.
 - **Escape hatch** (`brokk ctl`) for host-side actions such as opening a file,
   subagents, skill activation, and manual compaction.
@@ -71,6 +72,9 @@ never stores API keys.
 ```toml
 session_turn_cap = 250
 subagent_auto_close = "off" # "off" | "successful" | "all"
+
+[context_maintenance]
+smart_zone_percent = 75     # 50–85; share of context_window that starts maintenance
 
 [provider]
 name = "openai"
@@ -139,8 +143,14 @@ Key points:
 - **`vision`** controls whether image attachments may be sent. With `vision =
   false`, an image-bearing turn is rejected before it starts; images are never
   silently dropped.
-- **`context_window`** is the token budget used for context gauges, the ~90%
-  stop warning, and last-resort compaction.
+- **`context_window`** is the desired working budget (smart-zone budget) used
+  for context gauges, the ~90% stop warning, automatic maintenance, and
+  last-resort compaction, even when the model advertises a larger window.
+- **`context_maintenance.smart_zone_percent`** sets when automatic context
+  maintenance starts as a percentage of `context_window` (default `75`,
+  allowed range `50–85`); invalid values fail config loading, and the settings
+  overlay validates and persists it. Maintenance at the trigger runs one
+  deterministic trim pass before the next provider request.
 - **MCP servers** live under `[mcp.servers.<name>]`. Stdio servers use
   `transport = "stdio"`, `command`, optional `args`, and optional `env_from`
   (host environment variable names resolved into the child by the host process,
@@ -266,8 +276,8 @@ verbatim with hard newlines, including landing-page and padding rows.
 ### Settings overlay
 
 `Ctrl+S` / `F2` opens the settings pane for non-secret configuration: provider
-name, base URL, model, wire format, reasoning effort, context window, turn cap,
-vision, extra writable paths, sandbox env var names (`sandbox.env_allowlist`:
+name, base URL, model, wire format, reasoning effort, context window, smart-zone
+percent, turn cap, vision, extra writable paths, sandbox env var names (`sandbox.env_allowlist`:
 names only, never values), SSH-agent forwarding, keyring forwarding, skills,
 `AGENTS.md`, notifications, the MCP master toggle, `.mcp.json` workspace
 servers (inert while MCP is off), and subagent auto-close. `api_key_env` is
@@ -301,13 +311,29 @@ preserving the current prompt:
   Without a usable snapshot it resets to the current in-memory context and
   rewrites the files.
 
+At each provider-round boundary, when the projected next request reaches the
+configured smart-zone percentage of `context_window` (default 75%), Brokk runs
+a deterministic trim pass before the next provider request. It only looks
+outside the recent verbatim tail (roughly the last 15% of the window, clamped
+to 8,000–32,000 tokens) and outside the current turn. Old failed, aborted, or
+interrupted tool call/result pairs collapse into one short `[harness]` stub
+retaining the tool name, command/argument summary, failure classification, and
+one-line error; oversized old tool results become a bounded head/tail excerpt
+plus a pointer to the archived full history. User messages, assistant final
+replies, harness notes, active skill contracts, tool-call/result pairing, and
+the recent tail are never rewritten. The pre-trim history is archived as
+`context.archive-<id>.json` before adoption, the working file is rewritten,
+and a user notice plus `context_trimmed` audit event report before/after token
+estimates and saved tokens. Tiny windows where compaction is ineligible skip
+maintenance and keep the existing stop warning.
+
 A last-good snapshot is kept beside the working file, and a codec identity
 sidecar tracks the provider/model/wire format so switching providers or
 resuming after a crash re-serializes the working file safely. Last-resort
-compaction runs only near the context limit or after a provider context-overflow
-error, and manual `/compact` or `brokk ctl compact` reuses the same guarded path
-below the threshold. Compaction summary requests always omit reasoning effort,
-even when the configured provider level is explicit.
+compaction remains the safety net near the context limit or after a provider
+context-overflow error, and manual `/compact` or `brokk ctl compact` reuses the
+same guarded path below the threshold. Compaction summary requests always omit
+reasoning effort, even when the configured provider level is explicit.
 
 ## Sandbox and host capabilities
 
@@ -560,7 +586,7 @@ workspace server row.
     results, assistant text) group under the same index: `jq 'select(.turn==N)'`.
   - `context.json` — harness-owned working context (not model-editable).
   - `context.last-good.json`, `context.codec.json`, `context.archive-<id>.json`
-    — recovery and codec artifacts.
+    — recovery, codec, and pre-trim/pre-compaction archive artifacts.
   - `attachments/` — normalized uploaded images.
   - `mcp/` — normalized binary content blocks returned by MCP tools.
   - `output/` — captured tool output files.

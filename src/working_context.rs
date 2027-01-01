@@ -3,6 +3,7 @@
 use crate::agent::AgentEvent;
 use crate::compaction::{self, COMPACTION_KEEP_RECENT_TOKENS};
 use crate::config::{ProviderConfig, WireFormat};
+use crate::context_maintenance::{self, MaintenancePolicy};
 use crate::conversation::Conversation;
 use crate::edit_validation::EditValidator;
 use crate::estimator::{context_estimate, estimate_messages_tokens};
@@ -114,6 +115,23 @@ impl CompactionOutcome {
             }
         }
     }
+}
+
+/// Outcome of one synchronous deterministic trim pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrimOutcome {
+    Trimmed {
+        archive: std::path::PathBuf,
+        before_tokens: usize,
+        after_tokens: usize,
+        saved_tokens: usize,
+        messages_before: usize,
+        messages_after: usize,
+    },
+    Unchanged,
+    Failed {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -418,6 +436,75 @@ impl WorkingContext {
         self.apply_write_outcome(outcome);
     }
 
+    /// Runs one deterministic trim pass over history older than both the
+    /// recent verbatim tail and the current turn.
+    ///
+    /// Archives the pre-trim history before adoption, validates the replacement
+    /// through the harness-owned provenance rules, clears the stale estimator
+    /// anchor, records the audit event and user notice, and rewrites the working
+    /// and last-good files. Unchanged or non-shrinking plans leave history,
+    /// files, and the transcript untouched.
+    pub fn trim<C: ContextCodec + ?Sized>(
+        &mut self,
+        session: &Session,
+        codec: &C,
+        policy: &MaintenancePolicy,
+        current_turn_start: usize,
+        vision: bool,
+    ) -> TrimOutcome {
+        let old_history = self.conversation.snapshot();
+        let archive_path = session.context_archive_path(&uuid::Uuid::now_v7().to_string());
+        let plan = context_maintenance::plan_trim(
+            &old_history,
+            policy,
+            current_turn_start,
+            &archive_path.display().to_string(),
+        );
+        if !plan.changed {
+            return TrimOutcome::Unchanged;
+        }
+        if let Err(violation) =
+            EditValidator::new(vision).validate_harness_replacement(&old_history, &plan.messages)
+        {
+            return TrimOutcome::Failed {
+                reason: violation.reason().to_string(),
+            };
+        }
+        if let Err(error) = write_archive_at(&archive_path, &old_history, codec) {
+            return TrimOutcome::Failed {
+                reason: format!("failed to archive pre-trim context: {error}"),
+            };
+        }
+        let messages_before = old_history.len();
+        let messages_after = plan.messages.len();
+        self.conversation.replace_history(plan.messages);
+        self.usage_anchor = None;
+        session.record_or_warn(&TranscriptEvent::context_trimmed(
+            archive_path.display().to_string(),
+            plan.before_tokens as u64,
+            plan.after_tokens as u64,
+            plan.saved_tokens as u64,
+        ));
+        let notice = format!(
+            "context trimmed: {} -> {} tokens ({} saved), {} -> {} messages",
+            plan.before_tokens,
+            plan.after_tokens,
+            plan.saved_tokens,
+            messages_before,
+            messages_after
+        );
+        self.record_notice(session, notice);
+        self.sync(session, codec);
+        TrimOutcome::Trimmed {
+            archive: archive_path,
+            before_tokens: plan.before_tokens,
+            after_tokens: plan.after_tokens,
+            saved_tokens: plan.saved_tokens,
+            messages_before,
+            messages_after,
+        }
+    }
+
     pub fn begin_compaction(&self) -> CompactionBegin {
         let plan = match compaction::plan_compaction(
             self.conversation.messages(),
@@ -634,9 +721,17 @@ fn write_archive<C: ContextCodec + ?Sized>(
 ) -> std::io::Result<std::path::PathBuf> {
     let archive_id = uuid::Uuid::now_v7().to_string();
     let path = session.context_archive_path(&archive_id);
-    let bytes = encode_context_bytes(codec, history);
-    atomic_write(&path, &bytes)?;
+    write_archive_at(&path, history, codec)?;
     Ok(path)
+}
+
+fn write_archive_at<C: ContextCodec + ?Sized>(
+    path: &std::path::Path,
+    history: &[ChatMessage],
+    codec: &C,
+) -> std::io::Result<()> {
+    let bytes = encode_context_bytes(codec, history);
+    atomic_write(path, &bytes)
 }
 
 fn remove_archive(path: &std::path::Path) -> std::io::Result<()> {

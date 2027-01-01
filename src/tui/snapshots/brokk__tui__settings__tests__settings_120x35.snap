@@ -3,7 +3,6 @@ source: src/tui/settings.rs
 expression: text
 ---
                                                                                                                         
-                                                                                                                        
                 ╭ ⚙ settings non-secret configuration ─────────────────────────────────────────────────╮                
                 │── Provider ──                                                                        │                
                 │▸ name                    openai                                                      │                
@@ -12,6 +11,7 @@ expression: text
                 │  wire_format             chat                                                        │                
                 │  reasoning_effort        auto · provider default (field omitted)                     │                
                 │  context_window          200000                                                      │                
+                │  smart_zone_percent      75% of context window                                       │                
                 │  api_key_env             OPENAI_API_KEY                                              │                
                 │  secret source: $OPENAI_API_KEY (never stored in config)                             │                
                 │── Session ──                                                                         │                

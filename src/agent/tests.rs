@@ -4409,3 +4409,335 @@ fn wait_until_gone(pid: i32, limit: Duration) -> bool {
     }
     false
 }
+
+fn decode_context_for(wire: WireFormat, bytes: &[u8]) -> Vec<ChatMessage> {
+    match wire {
+        WireFormat::Chat => crate::provider::chat::decode_context(bytes).unwrap(),
+        WireFormat::Responses => crate::provider::responses::decode_context(bytes).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn smart_zone_trim_trims_old_failures_and_oversized_results_in_both_wire_formats() {
+    for wire in [WireFormat::Chat, WireFormat::Responses] {
+        let harness = Harness::new(Posture::Unsafe);
+        {
+            let mut config = harness.config.write().unwrap();
+            config.provider.context_window = 80_000;
+            config.provider.wire_format = wire;
+            config.context_maintenance.smart_zone_percent = 50;
+        }
+        let scripts = vec![
+            Script::Events(vec![
+                tool_call("fail-1", "echo boom; exit 3"),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![
+                tool_call("big-1", "printf 'alpha beta gamma delta %.0s' {1..1000}"),
+                StreamEvent::Done,
+            ]),
+            Script::Events(vec![text_delta("old attempt done"), StreamEvent::Done]),
+            Script::Events(vec![text_delta("continued after trim"), StreamEvent::Done]),
+        ];
+        let provider = match wire {
+            WireFormat::Chat => MockProvider::new(scripts),
+            WireFormat::Responses => MockProvider::responses(scripts),
+        };
+        let runtime = harness.runtime(provider.clone());
+        runtime.inject_user_message(format!("old filler {}", text_with_tokens(30_000)));
+
+        let mut first = runtime.spawn_turn("run checks".to_string()).unwrap();
+        let first_events = drain(&mut first).await;
+        first.join.await.unwrap();
+        assert_eq!(runtime.turns_used(), 3, "{wire:?}");
+
+        runtime.inject_user_message(format!("recent filler {}", text_with_tokens(14_000)));
+        let mut second = runtime.spawn_turn("now continue".to_string()).unwrap();
+        let second_events = drain(&mut second).await;
+        second.join.await.unwrap();
+        assert_eq!(runtime.turns_used(), 4, "{wire:?} trim is not a turn");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 4, "{wire:?}");
+        assert!(
+            requests.iter().all(|request| !request.tools.is_empty()),
+            "{wire:?} trim must not make a summarizer call"
+        );
+        let archives = archive_files(&harness);
+        assert_eq!(archives.len(), 1, "{wire:?}");
+        let archive_text = archives[0].display().to_string();
+
+        let messages = &requests[3].messages;
+        let stub = messages
+            .iter()
+            .find(|message| {
+                message.role == Role::System
+                    && message.content.starts_with(HARNESS_PREFIX)
+                    && message.content.contains("trimmed failed tool call")
+            })
+            .unwrap_or_else(|| panic!("{wire:?} missing failed-tool stub: {messages:?}"));
+        assert!(
+            stub.content.contains("bash"),
+            "{:?} {:?}",
+            wire,
+            stub.content
+        );
+        assert!(
+            stub.content.contains("echo boom; exit 3"),
+            "{:?} {:?}",
+            wire,
+            stub.content
+        );
+        assert!(
+            stub.content.contains("exit code: 3"),
+            "{:?} {:?}",
+            wire,
+            stub.content
+        );
+        assert!(
+            stub.content.contains("boom"),
+            "{:?} {:?}",
+            wire,
+            stub.content
+        );
+        assert!(!messages
+            .iter()
+            .any(|message| message.tool_calls.iter().any(|call| call.id == "fail-1")));
+        assert!(!messages
+            .iter()
+            .any(|message| message.tool_call_id.as_deref() == Some("fail-1")));
+
+        let big_result = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("big-1"))
+            .unwrap_or_else(|| panic!("{wire:?} missing paired big result"));
+        assert_eq!(big_result.role, Role::Tool, "{wire:?}");
+        assert!(
+            big_result.content.contains("chars trimmed"),
+            "{wire:?} {:?}",
+            big_result.content
+        );
+        assert!(
+            big_result.content.contains("full output archived at"),
+            "{wire:?} {:?}",
+            big_result.content
+        );
+        assert!(
+            big_result.content.contains(&archive_text),
+            "{wire:?} {:?}",
+            big_result.content
+        );
+        assert!(big_result.content.len() < 2_000, "{wire:?}");
+        assert!(big_result.content.contains("exit code: 0"), "{wire:?}");
+
+        for prefix in [
+            "old filler ",
+            "recent filler ",
+            "run checks",
+            "now continue",
+        ] {
+            assert!(
+                messages.iter().any(
+                    |message| message.role == Role::User && message.content.starts_with(prefix)
+                ),
+                "{wire:?} lost user message {prefix:?}"
+            );
+        }
+        assert!(messages.iter().any(
+            |message| message.role == Role::Assistant && message.content == "old attempt done"
+        ));
+        assert!(messages.iter().any(|message| {
+            message.role == Role::System
+                && message.content.starts_with(HARNESS_PREFIX)
+                && message.content.contains("turn 1")
+        }));
+
+        let archived = decode_context_for(wire, &std::fs::read(&archives[0]).unwrap());
+        assert!(archived.iter().any(|message| {
+            message.role == Role::Tool
+                && message.tool_call_id.as_deref() == Some("fail-1")
+                && message.content.contains("exit code: 3")
+        }));
+        assert!(archived.iter().any(|message| {
+            message.role == Role::Tool
+                && message.tool_call_id.as_deref() == Some("big-1")
+                && message.content.len() > 10_000
+        }));
+        assert!(archived
+            .iter()
+            .any(|message| message.content == "old attempt done"));
+
+        let history = runtime.history();
+        assert_eq!(
+            decode_context_for(wire, &harness.context_bytes()),
+            history,
+            "{wire:?}"
+        );
+        assert_eq!(
+            decode_context_for(
+                wire,
+                &std::fs::read(harness.session.context_last_good_path()).unwrap()
+            ),
+            history,
+            "{wire:?}"
+        );
+        assert!(history
+            .iter()
+            .any(|message| message.content.contains("trimmed failed tool call")));
+        let history_big = history
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("big-1"))
+            .unwrap();
+        assert!(history_big.content.contains("chars trimmed"));
+        assert!(history_big.content.len() < 2_000);
+
+        let trim_notice = second_events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::Notice(message) if message.starts_with("context trimmed:") => {
+                    Some(message.as_str())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{wire:?} missing trim notice: {second_events:?}"));
+        assert!(trim_notice.contains("saved"), "{trim_notice}");
+        assert!(
+            !first_events
+                .iter()
+                .chain(second_events.iter())
+                .any(|event| matches!(event, AgentEvent::CompactionNotice(_))),
+            "{wire:?}"
+        );
+        assert!(
+            !first_events
+                .iter()
+                .chain(second_events.iter())
+                .any(|event| matches!(event, AgentEvent::UsageWithPurpose { .. })),
+            "{wire:?}"
+        );
+
+        let types = harness.transcript_types();
+        let trimmed_index = types
+            .iter()
+            .position(|kind| kind == "context_trimmed")
+            .unwrap_or_else(|| panic!("{wire:?} missing context_trimmed: {types:?}"));
+        let notice_index = types
+            .iter()
+            .position(|kind| kind == "notice")
+            .unwrap_or_else(|| panic!("{wire:?} missing notice: {types:?}"));
+        let last_round = types.iter().rposition(|kind| kind == "round").unwrap();
+        assert!(
+            trimmed_index < notice_index && notice_index < last_round,
+            "{wire:?} {types:?}"
+        );
+        assert!(
+            !types.iter().any(|kind| kind == "context_compacted"),
+            "{wire:?}"
+        );
+
+        let transcript = std::fs::read_to_string(harness.session.transcript_path()).unwrap();
+        let event = transcript
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|line| line["type"] == "context_trimmed")
+            .unwrap();
+        assert_eq!(event["archive"], archive_text, "{wire:?}");
+        let before = event["before_tokens"].as_u64().unwrap();
+        let after = event["after_tokens"].as_u64().unwrap();
+        let saved = event["saved_tokens"].as_u64().unwrap();
+        assert_eq!(before - after, saved, "{wire:?}");
+        assert!(saved > 0, "{wire:?}");
+    }
+}
+
+#[tokio::test]
+async fn smart_zone_trim_skips_tiny_windows_and_preserves_the_current_turn() {
+    // Tiny windows where compaction is ineligible are not put into a trim loop.
+    let harness = Harness::new(Posture::Unsafe);
+    {
+        let mut config = harness.config.write().unwrap();
+        config.provider.context_window = 16_000;
+    }
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![
+            tool_call("fail-tiny", "echo nope; exit 5"),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("failed once"), StreamEvent::Done]),
+        Script::Events(vec![text_delta("still running"), StreamEvent::Done]),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+    runtime.inject_user_message(format!("old tiny filler {}", text_with_tokens(4_000)));
+    let mut first = runtime.spawn_turn("run failing check".to_string()).unwrap();
+    drain(&mut first).await;
+    first.join.await.unwrap();
+    runtime.inject_user_message(format!("recent tiny filler {}", text_with_tokens(8_500)));
+    let mut second = runtime.spawn_turn("continue tiny".to_string()).unwrap();
+    let second_events = drain(&mut second).await;
+    second.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    let messages = &requests[2].messages;
+    assert!(messages.iter().any(|message| {
+        message.role == Role::Tool
+            && message.tool_call_id.as_deref() == Some("fail-tiny")
+            && message.content.contains("exit code: 5")
+            && message.content.contains("nope")
+    }));
+    assert!(!messages
+        .iter()
+        .any(|message| message.content.contains("trimmed failed tool call")));
+    assert!(archive_files(&harness).is_empty());
+    assert!(!harness
+        .transcript_types()
+        .iter()
+        .any(|kind| kind == "context_trimmed"));
+    assert!(!second_events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::Notice(_))));
+
+    // Messages inside the current turn are never trimmed, even when the turn
+    // grows past the recent-tail budget inside one turn.
+    let harness = Harness::new(Posture::Unsafe);
+    {
+        let mut config = harness.config.write().unwrap();
+        config.provider.context_window = 80_000;
+        config.context_maintenance.smart_zone_percent = 50;
+    }
+    let provider = MockProvider::new(vec![
+        Script::Events(vec![
+            tool_call("big-a", "printf 'alpha beta gamma delta %.0s' {1..1400}"),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![
+            tool_call("big-b", "printf 'alpha beta gamma delta %.0s' {1..1400}"),
+            StreamEvent::Done,
+        ]),
+        Script::Events(vec![text_delta("done"), StreamEvent::Done]),
+    ]);
+    let runtime = harness.runtime(provider.clone());
+    runtime.inject_user_message(format!("old large filler {}", text_with_tokens(39_000)));
+    let mut handle = runtime
+        .spawn_turn("run two big commands".to_string())
+        .unwrap();
+    drain(&mut handle).await;
+    handle.join.await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    let messages = &requests[2].messages;
+    for call_id in ["big-a", "big-b"] {
+        let result = messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some(call_id))
+            .unwrap_or_else(|| panic!("missing full current-turn result {call_id}"));
+        assert!(result.content.len() > 30_000, "{call_id} was trimmed");
+        assert!(!result.content.contains("chars trimmed"), "{call_id}");
+    }
+    assert!(archive_files(&harness).is_empty());
+    assert!(!harness
+        .transcript_types()
+        .iter()
+        .any(|kind| kind == "context_trimmed"));
+}

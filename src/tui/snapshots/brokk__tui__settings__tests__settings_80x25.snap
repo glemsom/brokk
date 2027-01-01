@@ -11,6 +11,7 @@ expression: text
   │  wire_format             chat                                            │  
   │  reasoning_effort        auto · provider default (field omitted)         │  
   │  context_window          200000                                          │  
+  │  smart_zone_percent      75% of context window                           │  
   │  api_key_env             OPENAI_API_KEY                                  │  
   │  secret source: $OPENAI_API_KEY (never stored in config)                 │  
   │── Session ──                                                             │  
@@ -22,7 +23,6 @@ expression: text
   │  no env names configured                                                 │  
   │  add env                 Enter an env var name (never its value) · Del re│  
   │  SSH agent               off · sandbox cannot reach agent keys           │  
-  │  keyring                 off · sandbox cannot reach keyring              │  
   │↑/↓ move   Enter edit/toggle   Del remove row   Ctrl+S save   Esc cancel  │  
   │  🔒  keys stay in env vars — never stored in config.toml                  │  
   ╰──────────────────────────────────────────────────────────────────────────╯

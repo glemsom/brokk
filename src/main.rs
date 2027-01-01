@@ -479,6 +479,20 @@ fn render_event(event: &TranscriptEvent) -> String {
                 "  archive={archive} summary_input_tokens={summary_input_tokens} summary_output_tokens={summary_output_tokens} summary_cached_tokens={cached}"
             );
         }
+        TranscriptEvent::ContextTrimmed {
+            ts,
+            turn,
+            archive,
+            before_tokens,
+            after_tokens,
+            saved_tokens,
+        } => {
+            out.push_str(&event_header(*turn, ts, "context_trimmed"));
+            let _ = writeln!(
+                out,
+                "  archive={archive} before_tokens={before_tokens} after_tokens={after_tokens} saved_tokens={saved_tokens}"
+            );
+        }
     }
     out
 }

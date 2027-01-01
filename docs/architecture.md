@@ -40,7 +40,8 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/config.rs` | typed `Config`, defaults, load/save |
 | `src/session.rs` | session dir, JSONL transcript |
 | `src/sessions.rs` | session discovery/index and transcript/metadata/tool-pairing verifier backing the `brokk sessions` CLI |
-| `src/working_context.rs` | harness-owned working-context files, owned conversation history, initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, provider/wire-format identity sidecar (`context.codec.json`) and crash-safe reserialization ordering, and compaction state transitions/file effects |
+| `src/working_context.rs` | harness-owned working-context files, owned conversation history, initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, provider/wire-format identity sidecar (`context.codec.json`) and crash-safe reserialization ordering, and trim/compaction state transitions/file effects |
+| `src/context_maintenance.rs` | pure smart-zone maintenance policy: trigger and tiny-window eligibility, recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts), and growth/savings policy arithmetic |
 | `src/sandbox.rs` | confinement contract: writable-path set, mount list (`Mount`), env allowlist, boot check, opt-in SSH-agent and keyring forwarding; argv and the child `Command` are projections of it |
 | `src/dbus_proxy.rs` | scoped D-Bus proxy exposing only `org.freedesktop.secrets` to sandboxed commands |
 | `src/bash.rs` | `bash` tool schema, execution, output capture |
@@ -48,11 +49,11 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | `src/provider/responses.rs` | Responses API SSE, Copilot |
 | `src/provider/sse.rs` | shared provider SSE request/event driver, cancellation and stream termination policy |
 | `src/conversation.rs` | live conversation history and its internal change counter; the only owner of message mutations |
-| `src/edit_validation.rs` | harness validation policy over decoded messages: injected-system, vision-gate, and provenance checks |
+| `src/edit_validation.rs` | harness validation policy over decoded messages: injected-system, vision-gate, provenance checks, and harness-owned replacement validation |
 | `src/stream_collector.rs` | shared provider-stream collector: channel setup, cancellation, post-cancel join timeout, and round-end classification for ordinary turns and compaction summaries |
 | `src/agent.rs` | public agent runtime interface, events, and handles; delegates to the turn engine. Public surface ends before `mod tests` (~line 213); the rest of the file is tests |
 | `src/tool_record.rs` | per-call tool bookkeeping seam: announces a tool call (started event + transcript), allocates its capture sequence, and finishes it (transcript result, working-context append, finished event) exactly once, in one order |
-| `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, tool execution, malformed tool-argument repair, isolated compaction summary call and retry disposition |
+| `src/turn.rs` | turn engine: runtime core and shared state handles, turn driving, post-round bookkeeping, smart-zone trim invocation, tool execution, malformed tool-argument repair, isolated compaction summary call and retry disposition |
 | `src/compaction.rs` | pure last-resort compaction planner, summary formatter, summary validation |
 | `src/estimator.rs` | token estimates, calibrated context estimate, stop/compaction thresholds, and shared context percentage math |
 | `src/meter.rs` | model-facing per-turn status meter formatting |
@@ -148,9 +149,14 @@ pub struct Config {
     pub mcp: McpConfig,
     pub subagent_auto_close: AutoCloseMode, // Off | Successful | All
     pub subagent_max_concurrent_jobs: usize, // default 4; parallel subagent job cap
+    pub context_maintenance: ContextMaintenanceConfig,
 }
 
 pub enum AutoCloseMode { Off, Successful, All } // serde snake_case, default Off
+
+pub struct ContextMaintenanceConfig {
+    pub smart_zone_percent: u8, // default 75; constrained to 50..=85 at load/save
+}
 
 pub struct ProviderConfig {
     pub name: String,
@@ -208,6 +214,12 @@ only remaining terminal field.
 a missing field means `auto` and any other value fails config parsing. Config
 round-trips preserve the selected value, and existing config files without the
 field keep loading; wire mapping is specified under `provider` below.
+
+`context_maintenance.smart_zone_percent` is the percentage of the configured
+`provider.context_window` at which automatic context maintenance starts. It
+defaults to `75`, accepts only `50..=85` (out-of-range values fail config
+parsing and settings validation), and round-trips under
+`[context_maintenance]`. Missing sections and fields load the default.
 
 `subagent_auto_close` is `off` by default. `successful` closes settled
 subagent tabs whose turn completed without error or interruption; `all` also
@@ -346,6 +358,8 @@ pub enum TranscriptEvent {
     ContextCompacted { ts: String, turn: u64, archive: String, summary_input_tokens: u64,
                        summary_output_tokens: u64,
                        summary_cached_tokens: Option<u64> /* serde default None */ },
+    ContextTrimmed { ts: String, turn: u64, archive: String, before_tokens: u64,
+                     after_tokens: u64, saved_tokens: u64 },
 }
 ```
 
@@ -378,9 +392,11 @@ itself returns `Err` for a malformed existing file and `Ok(None)` when missing.
 
 The harness-owned working-context file is separate from the append-only audit
 transcript: the transcript records what actually happened, while `context.json`
-is the model's derived working context that Brokk maintains. `ContextRestored`
-and `ContextCompacted` are additive events emitted when corrupted persisted
-context resets to last-good or last-resort compaction succeeds. The
+is the model's derived working context that Brokk maintains. `ContextRestored`,
+`ContextCompacted`, and `ContextTrimmed` are additive events emitted when
+corrupted persisted context resets to last-good, compaction succeeds, or the
+smart-zone trim adopts a deterministic trim plan (carrying the pre-trim archive
+and before/after/saved token estimates). The
 `ContextEditLoaded`, `ContextEditRejected`, and `ContextEditReverted` variants
 are retained in the audit enum so older transcripts still parse, but the
 harness no longer emits them. `ContextCompacted` records the original-context
@@ -524,6 +540,13 @@ impl CompactionOutcome {
     pub fn usage(&self) -> Option<Usage>;
 }
 
+pub enum TrimOutcome {
+    Trimmed { archive: PathBuf, before_tokens: usize, after_tokens: usize,
+              saved_tokens: usize, messages_before: usize, messages_after: usize },
+    Unchanged,
+    Failed { reason: String },
+}
+
 pub struct WorkingContext { /* opaque file/snapshot/codec bookkeeping + owned Conversation */ }
 
 impl WorkingContext {
@@ -550,6 +573,10 @@ impl WorkingContext {
         &mut self, session: &Session, codec: &C, reason: &str,
     ); // last-good restore, or reset to current context without a usable snapshot
     pub fn sync<C: ContextCodec + ?Sized>(&mut self, session: &Session, codec: &C);
+    pub fn trim<C: ContextCodec + ?Sized>(
+        &mut self, session: &Session, codec: &C, policy: &MaintenancePolicy,
+        current_turn_start: usize, vision: bool,
+    ) -> TrimOutcome;
     pub fn begin_compaction(&self) -> CompactionBegin;
     pub(crate) fn anchor_round_usage(&mut self, usage: &Usage);
     pub(crate) fn context_estimate(&self, system: &str) -> usize;
@@ -636,6 +663,19 @@ corrupted: ...`; successful compaction is labelled `last-resort compaction: N
 emitted. `WorkingContext` also owns the context-estimator anchor, which only a
 reported usage round re-establishes.
 
+Deterministic trimming is owned by `WorkingContext::trim`: it asks the pure
+`context_maintenance::plan_trim` planner to collapse old failed/aborted tool
+pairs into one-line harness stubs and bound oversized old tool results with an
+archive pointer, validates the replacement through the harness-owned validator,
+archives the pre-trim history before adoption, clears the stale estimator
+anchor, records `ContextTrimmed` plus a user notice with before/after/saved
+token estimates, and syncs working and last-good files. Unchanged or
+non-shrinking plans write nothing and record nothing. The planner only touches
+messages outside both the recent verbatim tail and the current turn, never
+rewrites user messages, assistant final replies, harness notes, or active
+skill/capability contracts, preserves tool-call/result pairing, and is
+deterministic and idempotent.
+
 Compaction orchestration is a two-step seam so the turn engine supplies the
 isolated provider summary call without owning context files or race checks.
 `begin_compaction` plans a safe cut and returns a `CompactionJob` carrying the
@@ -675,6 +715,9 @@ impl EditValidator {
     pub fn validate_provenance(
         &self, prior: &[ChatMessage], candidate: &[ChatMessage],
     ) -> Result<(), EditViolation>;
+    pub fn validate_harness_replacement(
+        &self, prior: &[ChatMessage], candidate: &[ChatMessage],
+    ) -> Result<(), EditViolation>;
 }
 ```
 
@@ -688,8 +731,13 @@ fabricated), and enforces symmetric tool-call/result pairing: both orphaned
 `Role::Tool` results and assistant tool calls without matching results are
 rejected, while paired assistant-tool pruning remains allowed. The `[harness]`
 prefix is a policy heuristic over decoded messages, not a security boundary.
-Both checks operate on decoded native messages and therefore cover both Chat
-and Responses wire formats.
+`validate_harness_replacement` is the harness-owned replacement path used by
+trim (and later compaction): it enforces decoded-message rules (every system
+message is `[harness]`-prefixed and vision gating), exact user-message coverage,
+and symmetric tool-call/result pairing, while allowing the harness to add or
+replace its own `[harness]` notes rather than requiring them to match an
+existing note. Both checks operate on decoded native messages and therefore
+cover both Chat and Responses wire formats.
 
 ### agent.rs and turn.rs
 
@@ -841,6 +889,31 @@ notice channel; the corresponding `TranscriptEvent::Notice` line is
 appended by `working_context`, and the existing tab-session path renders the
 notice in the active main or subagent transcript. Each subagent runtime has its
 own session and therefore its own independent working-context file and history.
+
+Automatic context maintenance runs synchronously at each provider-round
+boundary (loop top, after any tool results and before the next provider
+request), serialized inside the turn task and frozen with the turn's
+`context_window` and `context_maintenance.smart_zone_percent`. When the
+projected next request estimate reaches the smart-zone trigger
+(`smart_zone_percent` of the configured window) and the window is compaction-
+eligible (larger than the 16K reserve; tiny windows keep only the stop-notice
+backstop), the runtime runs one deterministic trim pass over messages older
+than both the recent verbatim tail (15% of the window clamped to 8K–32K tokens,
+always leaving a summarizable prefix) and the current turn (the turn's user
+prompt onward). Failed, aborted, interrupted, timed-out, or invalid-argument
+tool pairs collapse to one `[harness]` system stub carrying tool name,
+command/argument summary, exit/failure classification, and one-line error;
+oversized successful old tool results become a bounded head/tail excerpt plus a
+pointer to the pre-trim archive. User messages, assistant final text, harness
+notes, active skill/capability contracts, valid pairing, recent-tail messages,
+and current-turn messages are never rewritten. Before adoption the pre-trim
+history is archived as `context.archive-<id>.json`, the replacement passes
+`EditValidator::validate_harness_replacement`, history and files are rewritten,
+and `ContextTrimmed` plus an ordinary `AgentEvent::Notice` report before/after
+token estimates and saved tokens; unchanged or non-shrinking plans write
+nothing. The pure planner and policy constants live in
+`src/context_maintenance.rs` (including growth-delta and meaningful-savings
+arithmetic reserved for backoff/override tickets).
 
 Last-resort compaction is a fallback, not a default threshold policy. It is
 attempted only when the next request estimate reaches the compaction threshold

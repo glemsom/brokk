@@ -31,6 +31,58 @@ pub struct Config {
     /// Maximum number of subagent jobs allowed to run in parallel; local LLM
     /// setups with limited capacity may want a smaller value.
     pub subagent_max_concurrent_jobs: usize,
+    pub context_maintenance: ContextMaintenanceConfig,
+}
+
+/// Safe range for [`ContextMaintenanceConfig::smart_zone_percent`].
+pub const SMART_ZONE_MIN_PERCENT: u8 = 50;
+pub const SMART_ZONE_MAX_PERCENT: u8 = 85;
+pub const DEFAULT_SMART_ZONE_PERCENT: u8 = 75;
+
+/// Harness-owned context-maintenance settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextMaintenanceConfig {
+    /// Percentage of `provider.context_window` at which automatic maintenance
+    /// starts; constrained to [`SMART_ZONE_MIN_PERCENT`]..=[`SMART_ZONE_MAX_PERCENT`].
+    #[serde(deserialize_with = "deserialize_smart_zone_percent")]
+    pub smart_zone_percent: u8,
+}
+
+impl Default for ContextMaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            smart_zone_percent: DEFAULT_SMART_ZONE_PERCENT,
+        }
+    }
+}
+
+impl ContextMaintenanceConfig {
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if (SMART_ZONE_MIN_PERCENT..=SMART_ZONE_MAX_PERCENT).contains(&self.smart_zone_percent) {
+            Ok(())
+        } else {
+            Err(format!(
+                "smart_zone_percent must be between {SMART_ZONE_MIN_PERCENT} and {SMART_ZONE_MAX_PERCENT}"
+            ))
+        }
+    }
+}
+
+fn deserialize_smart_zone_percent<'de, D>(deserializer: D) -> std::result::Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    let value = u8::deserialize(deserializer)?;
+    if (SMART_ZONE_MIN_PERCENT..=SMART_ZONE_MAX_PERCENT).contains(&value) {
+        Ok(value)
+    } else {
+        Err(D::Error::custom(format!(
+            "smart_zone_percent must be between {SMART_ZONE_MIN_PERCENT} and {SMART_ZONE_MAX_PERCENT}"
+        )))
+    }
 }
 
 /// Provider connection settings.
@@ -496,6 +548,7 @@ impl Default for Config {
             mcp: McpConfig::default(),
             subagent_auto_close: AutoCloseMode::default(),
             subagent_max_concurrent_jobs: 4,
+            context_maintenance: ContextMaintenanceConfig::default(),
         }
     }
 }
@@ -608,6 +661,60 @@ mod tests {
         assert!(config.sandbox.shadow_ssh_config);
         assert!(config.sandbox.hide_ssh_keys);
         assert!(!config.provider.api_key_env.is_empty());
+    }
+
+    #[test]
+    fn smart_zone_percent_defaults_validates_and_round_trips() {
+        let config = Config::default();
+        assert_eq!(config.context_maintenance.smart_zone_percent, 75);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("maintenance.toml");
+
+        let mut configured = Config::default();
+        configured.context_maintenance.smart_zone_percent = 60;
+        configured.save_to(&path).unwrap();
+        let serialized = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            serialized.contains("smart_zone_percent = 60"),
+            "{serialized}"
+        );
+        assert_eq!(Config::load_from(&path).unwrap(), configured);
+
+        std::fs::write(&path, "[context_maintenance]\n").unwrap();
+        assert_eq!(
+            Config::load_from(&path)
+                .unwrap()
+                .context_maintenance
+                .smart_zone_percent,
+            75
+        );
+
+        for valid in [50, 85] {
+            std::fs::write(
+                &path,
+                format!("[context_maintenance]\nsmart_zone_percent = {valid}\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                Config::load_from(&path)
+                    .unwrap()
+                    .context_maintenance
+                    .smart_zone_percent,
+                valid
+            );
+        }
+        for invalid in [0, 49, 86, 100] {
+            std::fs::write(
+                &path,
+                format!("[context_maintenance]\nsmart_zone_percent = {invalid}\n"),
+            )
+            .unwrap();
+            assert!(
+                Config::load_from(&path).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -797,6 +904,9 @@ mouse_capture = false
             mcp: McpConfig::default(),
             subagent_auto_close: AutoCloseMode::All,
             subagent_max_concurrent_jobs: 4,
+            context_maintenance: ContextMaintenanceConfig {
+                smart_zone_percent: 65,
+            },
         };
 
         config.save_to(&path).unwrap();

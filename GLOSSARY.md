@@ -78,3 +78,19 @@ one runtime, persisted as `context.json` in the session directory in the active
 wire format. Brokk writes and reserializes it and recovers it from last-good on
 corruption; the model never edits it, and the append-only audit transcript
 remains the record of the actual conversation.
+
+## Smart zone
+
+The configured `provider.context_window` treated as the budget within which the
+agent is expected to work at full quality, independent of the model's physical
+maximum. `context_maintenance.smart_zone_percent` (default 75%, range 50–85)
+sets the projected-request threshold that triggers automatic context
+maintenance inside this zone.
+
+## Context maintenance
+
+Harness-owned upkeep of a runtime's working context: a deterministic trim of
+old failed tool calls and oversized tool results into bounded stubs/excerpts,
+followed by guarded task-focused compaction when needed, with notices and
+append-only audit events. The model never edits its own working context, and
+the append-only conversation transcript remains the truthful record.
