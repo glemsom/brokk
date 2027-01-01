@@ -32,6 +32,7 @@ pub mod subagent;
 #[cfg(test)]
 mod test_support;
 mod tool_record;
+pub mod transcript;
 pub mod tui;
 mod turn;
 pub mod working_context;

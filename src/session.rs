@@ -38,7 +38,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::estimator::TokenDelta;
-use crate::state_file::{append_owner_only, atomic_write};
+use crate::state_file::atomic_write;
 
 pub const SKILL_ACTIVATIONS_FILE: &str = "skills.json";
 
@@ -244,7 +244,7 @@ impl SessionLayout {
     }
 
     pub fn transcript_path(&self) -> PathBuf {
-        self.dir.join("transcript.jsonl")
+        self.dir.join(crate::transcript::TRANSCRIPT_FILE)
     }
 
     pub fn socket_path(&self) -> PathBuf {
@@ -521,7 +521,7 @@ impl Session {
             }
         };
         let created_at = meta.map(|meta| meta.created_at).unwrap_or_default();
-        let next_turn = resume_next_turn(&layout.transcript_path());
+        let next_turn = crate::transcript::next_turn(&layout.transcript_path());
         Ok(Self {
             id,
             layout,
@@ -546,13 +546,7 @@ impl Session {
     pub fn record(&self, event: &TranscriptEvent) -> Result<()> {
         let mut event = event.clone();
         event.stamp_turn(self.turns.current());
-        let mut line = serde_json::to_string(&event).map_err(|source| {
-            Error::other(format!("failed to serialize transcript event: {source}"))
-        })?;
-        line.push('\n');
-
-        append_owner_only(&self.transcript_path(), line.as_bytes())?;
-        Ok(())
+        crate::transcript::append(&self.transcript_path(), &event)
     }
 
     /// Records one transcript event without aborting the turn on failure.
@@ -815,6 +809,28 @@ impl TranscriptEvent {
         *slot = turn;
     }
 
+    pub(crate) fn turn(&self) -> u64 {
+        match self {
+            Self::UserMessage { turn, .. }
+            | Self::AssistantMessage { turn, .. }
+            | Self::Round { turn, .. }
+            | Self::ToolCall { turn, .. }
+            | Self::ToolResult { turn, .. }
+            | Self::SkillInvoked { turn, .. }
+            | Self::Attachment { turn, .. }
+            | Self::Error { turn, .. }
+            | Self::Notice { turn, .. }
+            | Self::ContextEditLoaded { turn, .. }
+            | Self::ContextEditRejected { turn, .. }
+            | Self::ContextEditReverted { turn, .. }
+            | Self::ContextRestored { turn, .. }
+            | Self::ContextCompacted { turn, .. }
+            | Self::ContextTrimmed { turn, .. }
+            | Self::ContextMaintenanceSkipped { turn, .. }
+            | Self::ContextMaintenanceFailed { turn, .. } => *turn,
+        }
+    }
+
     pub fn user_message(content: impl Into<String>) -> Self {
         Self::UserMessage {
             ts: now(),
@@ -1065,27 +1081,6 @@ impl TranscriptEvent {
 /// Current UTC time as RFC3339 with millisecond precision.
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
-/// The next turn index after the highest `turn` present in an existing
-/// transcript. Missing files, malformed lines, and lines without a `turn`
-/// field do not contribute a new index; absent any lines the result is `0`.
-fn resume_next_turn(transcript: &Path) -> u64 {
-    let Ok(contents) = std::fs::read_to_string(transcript) else {
-        return 0;
-    };
-    let mut max_turn: Option<u64> = None;
-    for line in contents.lines() {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let turn = value
-            .get("turn")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        max_turn = Some(max_turn.map_or(turn, |max| max.max(turn)));
-    }
-    max_turn.map_or(0, |max| max + 1)
 }
 
 /// Returns the sessions root: `$XDG_STATE_HOME/brokk/sessions` (or

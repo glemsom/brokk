@@ -38,9 +38,10 @@ architecture as implemented. `GLOSSARY.md` owns the domain vocabulary; the
 | Module | Responsibility |
 |---|---|
 | `src/config.rs` | typed `Config`, defaults, load/save |
-| `src/session.rs` | session directory, `SessionLayout` separating harness-private state from sandbox-visible artifact roots/scratch/socket, JSONL transcript, metadata and skill-activation persistence through hardened state writes |
+| `src/transcript.rs` | append-only transcript file contract: hardened event append, tolerant typed reading with malformed-line reporting, and turn-resume scanning |
+| `src/session.rs` | session directory, `SessionLayout` separating harness-private state from sandbox-visible artifact roots/scratch/socket, metadata and skill-activation persistence through hardened state writes; delegates transcript file IO to `src/transcript.rs` |
 | `src/state_file.rs` | private hardened writer for host-owned session state and artifacts: no-follow/regular/current-owner validation, owner-only `0600` creation, atomic temp-file-and-rename, append, create-new, and private-directory helpers |
-| `src/sessions.rs` | session discovery/index and transcript/metadata/tool-pairing verifier backing the `brokk sessions` CLI |
+| `src/sessions.rs` | session discovery/index and metadata/tool-pairing verifier backing the `brokk sessions` CLI; consumes the transcript reader |
 | `src/working_context.rs` | harness-owned working-context files and owned `Session`/conversation: bound provider codec (`bind_provider`/`bind_codec`), initial-load/resume validation and last-good recovery, archive snapshots, sync bookkeeping, codec (`context.codec.json`), active-contract (`context.contracts.json`), and maintenance/backoff (`context.maintenance.json`) sidecars, crash-safe reserialization ordering, `ContextSize` measurements, provider-usage calibration, harness-owned active-contract bookkeeping, pending provider-acceptance state, and trim/compaction state transitions/file effects with no per-call session or codec arguments |
 | `src/context_maintenance.rs` | pure smart-zone maintenance policy and arithmetic: trigger/eligibility with diminishing-returns backoff, post-trim compaction decision, summary-input/result and small-window budgets, relative recent verbatim tail boundary, deterministic trim planning (failed-tool stubs, oversized-result excerpts) over calibrated `ContextSize`, and growth/savings/outcome arithmetic plus persisted maintenance state; no IO or runtime orchestration |
 | `src/maintenance.rs` | single deep context-maintenance pass interface for automatic, manual, and last-resort triggers: smart-zone planning and transition-coalesced backoff-skip audit, trim-then-compact orchestration, isolated compaction summary driver, pass outcome/failure classification with credential-redacted failure reasons, notices/audit/backoff/usage recording, and provider-rejection revert |
@@ -293,6 +294,30 @@ and errors on malformed TOML. `Config::load_from(path)` and `save_to(path)` are
 the explicit-path forms used by tests. `Config::save()` writes the live config
 back with secrets never included.
 
+### transcript.rs
+
+`src/transcript.rs` owns the append-only `transcript.jsonl` file contract shared
+by the session writer and the session reader/verifier:
+
+```rust
+pub const TRANSCRIPT_FILE: &str = "transcript.jsonl";
+pub struct MalformedLine { pub line: usize, pub error: String }
+
+pub fn append(path: &Path, event: &TranscriptEvent) -> Result<()>;
+pub fn read(path: &Path) -> Result<(Vec<TranscriptEvent>, Vec<MalformedLine>)>;
+pub fn next_turn(path: &Path) -> u64;
+```
+
+`append` serializes one `TranscriptEvent` as a JSON line (with trailing newline)
+through the hardened `state_file::append_owner_only` writer. `read` is tolerant:
+a missing file is an empty transcript, blank lines are skipped, parseable lines
+become typed events, and malformed lines are collected with their 1-based line
+number and `serde_json` error text. `next_turn` scans the same parsed events
+(malformed lines skipped): no events resumes at `0`, otherwise it returns the
+highest recorded `turn` plus one; legacy lines without a `turn` field parse as
+turn `0`, so a legacy-only transcript resumes at `1`. `sessions.rs` re-exports
+`MalformedLine` so `sessions::MalformedLine` stays public.
+
 ### session.rs
 
 ```rust
@@ -455,10 +480,11 @@ event recorded outside a driven turn (a TUI notice, a skill activation) lands in
 the most recent one. The index is per session, starts at `0`, and increases
 monotonically; it is unrelated to the turn cap counter, which counts
 *consumed* turns. Lines written before grouping existed omit the field and read
-back as turn `0`. `Session::open` scans `transcript.jsonl` (skipping malformed
-lines) and resumes the turn counter after the highest recorded `turn`, so a
-reopened session never reuses a turn index; a missing/empty transcript starts
-at `0` and legacy lines without `turn` resume at `1`.
+back as turn `0`. `Session::open` scans `transcript.jsonl` through
+`transcript::next_turn` (skipping malformed lines) and resumes the turn counter
+after the highest recorded `turn`, so a reopened session never reuses a turn
+index; a missing/empty transcript starts at `0` and legacy lines without `turn`
+resume at `1`.
 
 `Session::create_in` writes an initial `<session>/session.json` metadata sidecar
 (`SESSION_SCHEMA_VERSION = 1`, `brokk_version` from the crate version,
@@ -548,7 +574,10 @@ pub fn verify_session(dir: &Path) -> Result<SessionInspection>;
 `list_sessions` scans direct UUID-named child directories under the root
 (missing root or non-directory entries are ignored), newest first by UUID v7,
 reads `session.json` best-effort (malformed metadata yields `meta: None`), and
-counts parseable/malformed lines in `transcript.jsonl`. `resolve_session`
+counts parseable/malformed lines in `transcript.jsonl` via `transcript::read`.
+`transcript.rs` owns the transcript filename constant, append path, tolerant
+typed reader, and turn-resume scan; `MalformedLine` is re-exported here.
+`resolve_session`
 accepts an existing session directory path, a full UUID under the root, or a
 unique UUID prefix. `inspect_session`/`verify_session` read the metadata
 sidecar and every non-blank transcript line without aborting on malformed

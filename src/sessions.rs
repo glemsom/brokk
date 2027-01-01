@@ -9,8 +9,9 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::session::{Session, SessionMeta, TranscriptEvent};
+use crate::transcript;
 
-const TRANSCRIPT_FILE: &str = "transcript.jsonl";
+pub use crate::transcript::MalformedLine;
 
 /// Summary of one indexed session directory.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,13 +22,6 @@ pub struct SessionSummary {
     pub event_count: usize,
     pub malformed_lines: usize,
     pub last_timestamp: Option<String>,
-}
-
-/// One unparseable transcript line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MalformedLine {
-    pub line: usize,
-    pub error: String,
 }
 
 /// One verification finding from session metadata or tool-call pairing.
@@ -68,7 +62,7 @@ pub fn list_sessions(root: &Path) -> Result<Vec<SessionSummary>> {
     let mut summaries = Vec::with_capacity(dirs.len());
     for (id, dir) in dirs {
         let meta = Session::read_meta_in(&dir).ok().flatten();
-        let (events, malformed) = parse_transcript(&dir.join(TRANSCRIPT_FILE))?;
+        let (events, malformed) = transcript::read(&dir.join(transcript::TRANSCRIPT_FILE))?;
         let last_timestamp = events.last().map(|event| event_ts(event).to_string());
         summaries.push(SessionSummary {
             id: id.to_string(),
@@ -159,7 +153,7 @@ pub fn inspect_session(dir: &Path) -> Result<SessionInspection> {
         }
     };
 
-    let (events, malformed) = parse_transcript(&dir.join(TRANSCRIPT_FILE))?;
+    let (events, malformed) = transcript::read(&dir.join(transcript::TRANSCRIPT_FILE))?;
     let event_count = events.len();
     for line in &malformed {
         issues.push(VerifyIssue {
@@ -213,38 +207,12 @@ fn scan_session_dirs(root: &Path) -> Result<Vec<(Uuid, PathBuf)>> {
 }
 
 fn looks_like_session_dir(dir: &Path) -> bool {
-    dir.join(TRANSCRIPT_FILE).exists()
+    dir.join(transcript::TRANSCRIPT_FILE).exists()
         || dir.join(crate::session::SESSION_META_FILE).exists()
         || dir
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| Uuid::parse_str(name).is_ok())
-}
-
-fn parse_transcript(path: &Path) -> Result<(Vec<TranscriptEvent>, Vec<MalformedLine>)> {
-    let contents = match std::fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        Err(error) => return Err(error.into()),
-    };
-
-    let mut events = Vec::new();
-    let mut malformed = Vec::new();
-    for (index, line) in contents.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<TranscriptEvent>(line) {
-            Ok(event) => events.push(event),
-            Err(error) => malformed.push(MalformedLine {
-                line: index + 1,
-                error: error.to_string(),
-            }),
-        }
-    }
-    Ok((events, malformed))
 }
 
 fn verify_tool_pairing(events: &[TranscriptEvent], issues: &mut Vec<VerifyIssue>) {
@@ -420,7 +388,7 @@ mod tests {
             .record(&TranscriptEvent::user_message("hi"))
             .unwrap();
         std::fs::write(
-            legacy_dir.join(TRANSCRIPT_FILE),
+            legacy_dir.join(transcript::TRANSCRIPT_FILE),
             format!(
                 "{}\nnot-json\n{}\n",
                 event_line(&TranscriptEvent::user_message("a")),
