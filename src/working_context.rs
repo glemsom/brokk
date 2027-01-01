@@ -861,7 +861,10 @@ impl WorkingContext {
             None => return CompactionBegin::Failed("no safe compaction cut point".to_string()),
         };
         let old_history = self.conversation.snapshot();
-        let summary_input = compaction::summary_input(&old_history[..plan.cut_index]);
+        let summary_input = compaction::summary_input(
+            &old_history[..plan.cut_index],
+            policy.summary_input_budget_tokens(),
+        );
         CompactionBegin::Ready(CompactionJob {
             old_history,
             plan,
